@@ -1,0 +1,27 @@
+# ESP-IDF build artifacts
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# Android build artifacts
+.gradle/
+android_agent/app/build/
+android_agent/local.properties
+
+# macOS
+.DS_Store
+
+# Python Agent Server artifacts
+agent_server/.venv/
+agent_server/.pytest_cache/
+agent_server/*.db
+agent_server/.env
+agent_server/outbox/
+__pycache__/
+*.pyc
+
+# Local ESP32 starter experiments (excluded from TouchLink repo)
+hello_esp32s3/
+touch_ui_starter/

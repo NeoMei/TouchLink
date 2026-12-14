@@ -1,0 +1,392 @@
+#include "board_hw.h"
+#include "ble_agent.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "bsp/esp-bsp.h"
+#include "driver/i2c_master.h"
+#include "esp_codec_dev.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
+#include "freertos/task.h"
+#include "nvs.h"
+
+static const char *TAG = "board_hw";
+
+#define AXP2101_ADDR  0x34
+#define PCF85063_ADDR 0x51
+
+#define AXP_REG_STATUS1      0x00
+#define AXP_REG_STATUS2      0x01
+#define AXP_REG_CHIP_ID      0x03
+#define AXP_REG_ADC_CTRL     0x30
+#define AXP_REG_VBAT_H       0x34
+#define AXP_REG_VBAT_L       0x35
+#define AXP_REG_BAT_PERCENT  0xA4
+
+#define PCF_REG_SECONDS      0x04
+
+static i2c_master_dev_handle_t s_axp_dev = NULL;
+static i2c_master_dev_handle_t s_rtc_dev = NULL;
+static esp_codec_dev_handle_t s_spk_dev = NULL;
+
+static portMUX_TYPE s_hw_mux = portMUX_INITIALIZER_UNLOCKED;
+static board_battery_t s_bat = { .percent = -1 };
+static board_alarm_t s_alarm = { .enabled = false, .hour = 7, .minute = 30, .ringing = false };
+static bool s_rtc_valid = false;
+static struct tm s_cached_tm = {0};
+static int s_last_triggered_min = -1;
+static volatile bool s_test_chime_req = false;
+
+static uint8_t bcd2dec(uint8_t v) { return (uint8_t)(((v >> 4) * 10) + (v & 0x0F)); }
+static uint8_t dec2bcd(uint8_t v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
+
+static esp_err_t i2c_read_regs(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t *buf, size_t len)
+{
+    if (!dev) return ESP_ERR_INVALID_STATE;
+    return i2c_master_transmit_receive(dev, &reg, 1, buf, len, 100);
+}
+
+static esp_err_t i2c_write_reg(i2c_master_dev_handle_t dev, uint8_t reg, uint8_t val)
+{
+    if (!dev) return ESP_ERR_INVALID_STATE;
+    uint8_t data[2] = { reg, val };
+    return i2c_master_transmit(dev, data, sizeof(data), 100);
+}
+
+/* ---------- AXP2101 Battery ---------- */
+
+static void axp2101_poll(void)
+{
+    if (!s_axp_dev) return;
+    uint8_t st1 = 0, st2 = 0, soc = 0, vh = 0, vl = 0;
+    if (i2c_read_regs(s_axp_dev, AXP_REG_STATUS1, &st1, 1) != ESP_OK) return;
+    i2c_read_regs(s_axp_dev, AXP_REG_STATUS2, &st2, 1);
+    i2c_read_regs(s_axp_dev, AXP_REG_BAT_PERCENT, &soc, 1);
+    i2c_read_regs(s_axp_dev, AXP_REG_VBAT_H, &vh, 1);
+    i2c_read_regs(s_axp_dev, AXP_REG_VBAT_L, &vl, 1);
+
+    board_battery_t b = {
+        .present = (st1 & (1 << 3)) != 0,
+        .vbus_good = (st1 & (1 << 5)) != 0,
+        .charging = ((st2 >> 5) & 0x03) == 1,
+        .percent = (st1 & (1 << 3)) ? (soc <= 100 ? (int)soc : 100) : -1,
+        .voltage_mv = (((int)(vh & 0x3F)) << 8) | (int)vl,
+    };
+
+    portENTER_CRITICAL(&s_hw_mux);
+    s_bat = b;
+    portEXIT_CRITICAL(&s_hw_mux);
+
+    if (b.percent >= 0) {
+        ble_agent_set_battery_level((uint8_t)b.percent);
+    }
+}
+
+/* ---------- PCF85063 RTC ---------- */
+
+static void rtc_poll(void)
+{
+    if (!s_rtc_dev) return;
+    uint8_t raw[7] = {0};
+    if (i2c_read_regs(s_rtc_dev, PCF_REG_SECONDS, raw, sizeof(raw)) != ESP_OK) return;
+
+    struct tm t = {0};
+    t.tm_sec  = bcd2dec(raw[0] & 0x7F);
+    t.tm_min  = bcd2dec(raw[1] & 0x7F);
+    t.tm_hour = bcd2dec(raw[2] & 0x3F);
+    t.tm_mday = bcd2dec(raw[3] & 0x3F);
+    t.tm_wday = raw[4] & 0x07;
+    t.tm_mon  = bcd2dec(raw[5] & 0x1F) - 1;
+    t.tm_year = 100 + bcd2dec(raw[6]); // 2000 + YY -> tm_year since 1900
+
+    bool valid = (t.tm_year >= 124 && t.tm_mon >= 0 && t.tm_mon <= 11 &&
+                  t.tm_mday >= 1 && t.tm_mday <= 31 && t.tm_hour <= 23 && t.tm_min <= 59);
+
+    portENTER_CRITICAL(&s_hw_mux);
+    s_cached_tm = t;
+    s_rtc_valid = valid;
+    portEXIT_CRITICAL(&s_hw_mux);
+}
+
+esp_err_t board_rtc_set_unix(int64_t epoch_sec, int tz_offset_sec)
+{
+    if (!s_rtc_dev) return ESP_ERR_INVALID_STATE;
+    time_t local_ts = (time_t)(epoch_sec + tz_offset_sec);
+    struct tm t = {0};
+    gmtime_r(&local_ts, &t);
+
+    int yr = t.tm_year - 100;
+    if (yr < 0) yr = 0;
+    if (yr > 99) yr = 99;
+
+    uint8_t buf[8] = {
+        PCF_REG_SECONDS,
+        dec2bcd((uint8_t)t.tm_sec) & 0x7F, // clear OS flag
+        dec2bcd((uint8_t)t.tm_min),
+        dec2bcd((uint8_t)t.tm_hour),
+        dec2bcd((uint8_t)t.tm_mday),
+        (uint8_t)(t.tm_wday & 0x07),
+        dec2bcd((uint8_t)(t.tm_mon + 1)),
+        dec2bcd((uint8_t)yr),
+    };
+    esp_err_t err = i2c_master_transmit(s_rtc_dev, buf, sizeof(buf), 100);
+    if (err == ESP_OK) {
+        rtc_poll();
+        ESP_LOGI(TAG, "RTC synced: %04d-%02d-%02d %02d:%02d:%02d",
+                 t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                 t.tm_hour, t.tm_min, t.tm_sec);
+    } else {
+        ESP_LOGE(TAG, "RTC write failed: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+bool board_rtc_get_time(struct tm *out_tm)
+{
+    bool valid;
+    portENTER_CRITICAL(&s_hw_mux);
+    if (out_tm) *out_tm = s_cached_tm;
+    valid = s_rtc_valid;
+    portEXIT_CRITICAL(&s_hw_mux);
+    return valid;
+}
+
+/* ---------- NVS Alarm Persistence ---------- */
+
+static void alarm_load_nvs(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("touchlink", NVS_READONLY, &h) == ESP_OK) {
+        uint8_t en = 0, hr = 7, mn = 30;
+        nvs_get_u8(h, "alm_en", &en);
+        nvs_get_u8(h, "alm_hr", &hr);
+        nvs_get_u8(h, "alm_mn", &mn);
+        nvs_close(h);
+        if (hr < 24 && mn < 60) {
+            portENTER_CRITICAL(&s_hw_mux);
+            s_alarm.enabled = (en != 0);
+            s_alarm.hour = hr;
+            s_alarm.minute = mn;
+            portEXIT_CRITICAL(&s_hw_mux);
+        }
+    }
+}
+
+static void alarm_save_nvs(bool en, uint8_t hr, uint8_t mn)
+{
+    nvs_handle_t h;
+    if (nvs_open("touchlink", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, "alm_en", en ? 1 : 0);
+        nvs_set_u8(h, "alm_hr", hr);
+        nvs_set_u8(h, "alm_mn", mn);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+/* ---------- ES8311 Synthesized Chime Speaker ---------- */
+
+static void ensure_speaker_open(void)
+{
+    if (s_spk_dev) return;
+    s_spk_dev = bsp_audio_codec_speaker_init();
+    if (!s_spk_dev) {
+        ESP_LOGW(TAG, "Speaker init returned NULL");
+        return;
+    }
+    esp_codec_dev_sample_info_t fs = {
+        .bits_per_sample = 16,
+        .channel = 2,
+        .sample_rate = 16000,
+    };
+    esp_codec_dev_open(s_spk_dev, &fs);
+    esp_codec_dev_set_out_vol(s_spk_dev, 75);
+}
+
+static void play_tone(float freq_hz, int duration_ms)
+{
+    ensure_speaker_open();
+    if (!s_spk_dev) return;
+
+    const int sr = 16000;
+    const int total_samples = (sr * duration_ms) / 1000;
+    int16_t buf[256 * 2]; // 256 stereo frames
+    int idx = 0;
+
+    while (idx < total_samples) {
+        int chunk = total_samples - idx;
+        if (chunk > 256) chunk = 256;
+        for (int i = 0; i < chunk; i++) {
+            int n = idx + i;
+            float env = 1.0f;
+            if (n < 160) env = (float)n / 160.0f;
+            else if (n > total_samples - 320) env = (float)(total_samples - n) / 320.0f;
+            if (env < 0.0f) env = 0.0f;
+            float s = sinf(2.0f * 3.14159265f * freq_hz * ((float)n / (float)sr));
+            int16_t sample = (int16_t)(s * env * 12000.0f);
+            buf[i * 2] = sample;
+            buf[i * 2 + 1] = sample;
+        }
+        esp_codec_dev_write(s_spk_dev, buf, chunk * 2 * sizeof(int16_t));
+        idx += chunk;
+    }
+}
+
+static void play_chime_phrase(void)
+{
+    play_tone(523.25f, 120); // C5
+    play_tone(659.25f, 120); // E5
+    play_tone(783.99f, 140); // G5
+    play_tone(1046.5f, 220); // C6
+}
+
+static void board_hw_task(void *arg)
+{
+    (void)arg;
+    int poll_sec = 0;
+    int ring_elapsed_sec = 0;
+
+    while (1) {
+        rtc_poll();
+        if (poll_sec % 5 == 0) {
+            axp2101_poll();
+        }
+        poll_sec++;
+
+        if (s_test_chime_req) {
+            s_test_chime_req = false;
+            play_chime_phrase();
+        }
+
+        /* Check alarm trigger */
+        struct tm now = {0};
+        bool valid = board_rtc_get_time(&now);
+        board_alarm_t alm = board_alarm_get();
+        if (valid && alm.enabled && !alm.ringing) {
+            int cur_min_key = now.tm_hour * 60 + now.tm_min;
+            if (now.tm_hour == alm.hour && now.tm_min == alm.minute &&
+                now.tm_sec <= 2 && s_last_triggered_min != cur_min_key) {
+                s_last_triggered_min = cur_min_key;
+                ring_elapsed_sec = 0;
+                portENTER_CRITICAL(&s_hw_mux);
+                s_alarm.ringing = true;
+                portEXIT_CRITICAL(&s_hw_mux);
+                ESP_LOGI(TAG, "ALARM RINGING! (%02d:%02d)", alm.hour, alm.minute);
+            }
+        }
+
+        alm = board_alarm_get();
+        if (alm.ringing) {
+            play_chime_phrase();
+            ring_elapsed_sec += 2;
+            if (ring_elapsed_sec >= 60) {
+                board_alarm_dismiss();
+            }
+            vTaskDelay(pdMS_TO_TICKS(600));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+    }
+}
+
+/* ---------- Public API ---------- */
+
+esp_err_t board_hw_init(void)
+{
+    i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
+    if (!bus) {
+        ESP_LOGE(TAG, "Failed to get BSP I2C handle");
+        return ESP_FAIL;
+    }
+
+    i2c_device_config_t axp_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = AXP2101_ADDR,
+        .scl_speed_hz = 400000,
+    };
+    if (i2c_master_bus_add_device(bus, &axp_cfg, &s_axp_dev) == ESP_OK) {
+        uint8_t chip_id = 0;
+        if (i2c_read_regs(s_axp_dev, AXP_REG_CHIP_ID, &chip_id, 1) == ESP_OK) {
+            /* Enable battery voltage ADC (bit 0) */
+            uint8_t adc = 0;
+            if (i2c_read_regs(s_axp_dev, AXP_REG_ADC_CTRL, &adc, 1) == ESP_OK) {
+                i2c_write_reg(s_axp_dev, AXP_REG_ADC_CTRL, adc | 0x01);
+            }
+            axp2101_poll();
+            board_battery_t b = board_get_battery();
+            ESP_LOGI(TAG, "AXP2101 ready (id=0x%02x) | bat=%d%% %dmV chg=%d usb=%d",
+                     chip_id, b.percent, b.voltage_mv, b.charging, b.vbus_good);
+        }
+    }
+
+    i2c_device_config_t rtc_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = PCF85063_ADDR,
+        .scl_speed_hz = 400000,
+    };
+    if (i2c_master_bus_add_device(bus, &rtc_cfg, &s_rtc_dev) == ESP_OK) {
+        rtc_poll();
+        struct tm t = {0};
+        if (board_rtc_get_time(&t)) {
+            ESP_LOGI(TAG, "PCF85063 RTC valid: %04d-%02d-%02d %02d:%02d:%02d",
+                     t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
+                     t.tm_hour, t.tm_min, t.tm_sec);
+        } else {
+            ESP_LOGI(TAG, "PCF85063 RTC detected (waiting for BLE time sync)");
+        }
+    }
+
+    alarm_load_nvs();
+    xTaskCreate(board_hw_task, "board_hw", 4096, NULL, 3, NULL);
+    return ESP_OK;
+}
+
+board_battery_t board_get_battery(void)
+{
+    board_battery_t out;
+    portENTER_CRITICAL(&s_hw_mux);
+    out = s_bat;
+    portEXIT_CRITICAL(&s_hw_mux);
+    return out;
+}
+
+board_alarm_t board_alarm_get(void)
+{
+    board_alarm_t out;
+    portENTER_CRITICAL(&s_hw_mux);
+    out = s_alarm;
+    portEXIT_CRITICAL(&s_hw_mux);
+    return out;
+}
+
+void board_alarm_set(bool enabled, uint8_t hour, uint8_t minute)
+{
+    hour %= 24;
+    minute %= 60;
+    portENTER_CRITICAL(&s_hw_mux);
+    s_alarm.enabled = enabled;
+    s_alarm.hour = hour;
+    s_alarm.minute = minute;
+    if (!enabled) s_alarm.ringing = false;
+    s_last_triggered_min = -1;
+    portEXIT_CRITICAL(&s_hw_mux);
+    alarm_save_nvs(enabled, hour, minute);
+    ESP_LOGI(TAG, "Alarm set: %02u:%02u (%s)", hour, minute, enabled ? "ON" : "OFF");
+}
+
+void board_alarm_dismiss(void)
+{
+    portENTER_CRITICAL(&s_hw_mux);
+    s_alarm.ringing = false;
+    portEXIT_CRITICAL(&s_hw_mux);
+    ESP_LOGI(TAG, "Alarm dismissed");
+}
+
+void board_alarm_play_test_chime(void)
+{
+    s_test_chime_req = true;
+}

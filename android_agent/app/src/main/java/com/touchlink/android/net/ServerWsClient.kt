@@ -1,0 +1,282 @@
+package com.touchlink.android.net
+
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
+import android.util.DisplayMetrics
+import android.view.WindowManager
+import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.capture.ScreenCaptureManager
+import com.touchlink.android.model.AgentSettings
+import com.touchlink.android.model.BleConnState
+import com.touchlink.android.model.WsConnState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.random.Random
+
+class ServerWsClient(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val dispatcher: RpcDispatcher,
+    private val screenCapture: ScreenCaptureManager,
+) {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .pingInterval(25, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var ws: WebSocket? = null
+    @Volatile
+    private var shouldReconnect = false
+    @Volatile
+    private var currentSettings: AgentSettings? = null
+    @Volatile
+    private var registerReqId: String? = null
+
+    private var heartbeatJob: Job? = null
+    private var reconnectJob: Job? = null
+    private var backoffMs = 1500L
+
+    fun start(settings: AgentSettings) {
+        currentSettings = settings
+        shouldReconnect = true
+        backoffMs = 1500L
+        connectInternal()
+    }
+
+    fun stop(reason: String = "用户断开托管") {
+        shouldReconnect = false
+        reconnectJob?.cancel()
+        heartbeatJob?.cancel()
+        dispatcher.cancelActiveWork(reason)
+        runCatching { ws?.close(1000, reason) }
+        ws = null
+        AgentRuntime.setWsState(WsConnState.DISCONNECTED)
+        AgentRuntime.log("WS", "已断开 Server 连接: $reason")
+    }
+
+    fun pushEvent(eventType: String, payload: JSONObject) {
+        val activeWs = ws ?: return
+        if (AgentRuntime.wsState.value != WsConnState.REGISTERED) return
+        val frame = JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("method", "event.push")
+            put(
+                "params",
+                JSONObject()
+                    .put("type", eventType)
+                    .put("ts_ms", System.currentTimeMillis())
+                    .put("payload", payload)
+            )
+        }
+        activeWs.send(frame.toString())
+    }
+
+    private fun connectInternal() {
+        val s = currentSettings ?: return
+        val baseUrl = s.serverWsUrl.trim()
+        if (baseUrl.isEmpty()) {
+            AgentRuntime.log("WS", "请先配置 Server WebSocket 地址")
+            AgentRuntime.setWsState(WsConnState.DISCONNECTED)
+            return
+        }
+
+        val sep = if (baseUrl.contains('?')) '&' else '?'
+        val fullUrl = "${baseUrl}${sep}device_id=${s.deviceId}"
+
+        runCatching { ws?.cancel() }
+        ws = null
+        AgentRuntime.setWsState(WsConnState.CONNECTING)
+        AgentRuntime.log("WS", "正在连接 $fullUrl")
+
+        val reqBuilder = Request.Builder()
+            .url(fullUrl)
+            .addHeader("X-Protocol-Version", "1.0")
+        if (s.deviceToken.isNotBlank()) {
+            reqBuilder.addHeader("Authorization", "Bearer ${s.deviceToken}")
+        }
+
+        ws = client.newWebSocket(reqBuilder.build(), wsListener)
+    }
+
+    private val wsListener = object : WebSocketListener() {
+        override fun onOpen(webSocket: WebSocket, response: Response) {
+            backoffMs = 1500L
+            AgentRuntime.setWsState(WsConnState.CONNECTED)
+            AgentRuntime.log("WS", "WebSocket 建连成功，发送设备注册...")
+            sendRegister(webSocket)
+            startHeartbeatLoop(webSocket)
+        }
+
+        override fun onMessage(webSocket: WebSocket, text: String) {
+            runCatching {
+                val obj = JSONObject(text)
+                val id = if (obj.has("id") && !obj.isNull("id")) obj.optString("id") else null
+                val method = obj.optString("method", "")
+
+                // Response to our device.register request
+                if (method.isEmpty() && id != null && id == registerReqId) {
+                    if (obj.has("error")) {
+                        val errMsg = obj.optJSONObject("error")?.optString("message", "register failed")
+                        AgentRuntime.log("WS", "设备注册失败: $errMsg")
+                    } else {
+                        AgentRuntime.setWsState(WsConnState.REGISTERED)
+                        AgentRuntime.log("WS", "设备注册成功，已进入在线待命池！")
+                    }
+                    return
+                }
+
+                if (method.isNotEmpty()) {
+                    val params = obj.optJSONObject("params") ?: JSONObject()
+                    dispatcher.dispatchAsync(id, method, params) { reply ->
+                        webSocket.send(reply.toString())
+                    }
+                }
+            }.onFailure { err ->
+                AgentRuntime.log("WS", "解析下行消息失败: ${err.message}")
+            }
+        }
+
+        override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            AgentRuntime.log("WS", "服务端关闭连接 ($code): $reason")
+            webSocket.close(1000, null)
+        }
+
+        override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+            handleDisconnected("closed($code): $reason")
+        }
+
+        override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            val httpInfo = response?.let { " HTTP ${it.code}" }.orEmpty()
+            handleDisconnected("${t.message ?: "network error"}$httpInfo")
+        }
+    }
+
+    private fun handleDisconnected(reason: String) {
+        heartbeatJob?.cancel()
+        if (ws != null) ws = null
+        AgentRuntime.setWsState(WsConnState.DISCONNECTED)
+        AgentRuntime.log("WS", "连接断开: $reason")
+        if (!shouldReconnect) return
+
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            val waitMs = backoffMs + Random.nextLong(100L, 600L)
+            AgentRuntime.log("WS", "${waitMs / 1000.0}s 后自动重连...")
+            delay(waitMs)
+            backoffMs = min(30_000L, (backoffMs * 1.8).toLong())
+            if (shouldReconnect) {
+                connectInternal()
+            }
+        }
+    }
+
+    private fun sendRegister(webSocket: WebSocket) {
+        val s = currentSettings ?: return
+        val ble = AgentRuntime.ble(context)
+        val (w, h) = getDisplaySize()
+        val caps = AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+        val probe = listOf("com.tencent.mm", "com.ss.android.ugc.aweme", "com.android.settings")
+        val installed = probe.filter { pkg ->
+            runCatching { context.packageManager.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false)
+        }
+
+        val reqId = "reg_" + UUID.randomUUID().toString().take(8)
+        registerReqId = reqId
+
+        val params = JSONObject().apply {
+            put("device_id", s.deviceId)
+            put("pool_name", s.poolName)
+            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("android_api", Build.VERSION.SDK_INT)
+            put("screen_w", w)
+            put("screen_h", h)
+            put("capabilities", JSONArray(caps))
+            put("installed_packages", JSONArray(installed))
+            put("esp32_ready", ble.state.value == BleConnState.READY)
+            put("esp32_touch_ready", ble.espTouchReady.value)
+            put("esp32_battery", ble.espBatteryPercent.value)
+            put("phone_battery", getPhoneBatteryPercent())
+            put("app_version", "0.2.0")
+        }
+
+        val frame = JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", reqId)
+            put("method", "device.register")
+            put("params", params)
+        }
+        webSocket.send(frame.toString())
+    }
+
+    private fun startHeartbeatLoop(webSocket: WebSocket) {
+        heartbeatJob?.cancel()
+        heartbeatJob = scope.launch {
+            while (isActive && ws === webSocket) {
+                delay(15_000L)
+                val ble = AgentRuntime.ble(context)
+                val caps = AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+                val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                val params = JSONObject().apply {
+                    put("foreground_pkg", AgentAccessibilityService.currentPackage.value)
+                    put("a11y_enabled", AgentAccessibilityService.connected.value)
+                    put("capabilities", JSONArray(caps))
+                    put("esp32_ready", ble.state.value == BleConnState.READY)
+                    put("esp32_touch_ready", ble.espTouchReady.value)
+                    put("esp32_battery", ble.espBatteryPercent.value)
+                    put("phone_battery", getPhoneBatteryPercent())
+                    put("screen_on", pm.isInteractive)
+                    put("active_task_id", AgentRuntime.activeTaskId.value ?: JSONObject.NULL)
+                }
+                val frame = JSONObject().apply {
+                    put("jsonrpc", "2.0")
+                    put("method", "device.heartbeat")
+                    put("params", params)
+                }
+                if (!webSocket.send(frame.toString())) break
+            }
+        }
+    }
+
+    private fun getPhoneBatteryPercent(): Int {
+        return runCatching {
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val level = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+            val scale = intent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+            if (level >= 0 && scale > 0) (level * 100) / scale else -1
+        }.getOrDefault(-1)
+    }
+
+    private fun getDisplaySize(): Pair<Int, Int> {
+        val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm.currentWindowMetrics.bounds
+            max(1, b.width()) to max(1, b.height())
+        } else {
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(dm)
+            max(1, dm.widthPixels) to max(1, dm.heightPixels)
+        }
+    }
+}

@@ -1,0 +1,206 @@
+package com.touchlink.android.net
+
+import android.content.Context
+import android.os.Build
+import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.capture.ScreenCaptureManager
+import com.touchlink.android.exec.BatchRunner
+import com.touchlink.android.exec.ExecPolicy
+import com.touchlink.android.exec.HybridActionRouter
+import com.touchlink.android.exec.ObservationCollector
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+
+class RpcDispatcher(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val router: HybridActionRouter,
+    private val batchRunner: BatchRunner,
+    private val observer: ObservationCollector,
+    private val screenCapture: ScreenCaptureManager,
+    private val onTaskUiUpdate: (title: String, subtitle: String, running: Boolean) -> Unit,
+) {
+    companion object {
+        private val DEFAULT_PROBE_PACKAGES = listOf(
+            "com.tencent.mm",
+            "com.ss.android.ugc.aweme",
+            "com.android.settings",
+            "com.taobao.taobao",
+            "com.eg.android.AlipayGphone",
+        )
+    }
+
+    @Volatile
+    private var activeExecJob: Job? = null
+
+    fun cancelActiveWork(reason: String) {
+        activeExecJob?.cancel(CancellationException(reason))
+        activeExecJob = null
+        router.esp32Executor.emergencyStop()
+        AgentRuntime.setActiveTask(null)
+        AgentRuntime.setStatus(reason)
+        onTaskUiUpdate("TouchLink · 灵指 · 在线", reason, false)
+    }
+
+    fun dispatchAsync(
+        reqId: String?,
+        method: String,
+        params: JSONObject,
+        sendReply: (JSONObject) -> Unit,
+    ) {
+        if (method == "task.cancel" || method == "emergency.stop") {
+            val reason = params.optString("reason", "服务端下发取消")
+            cancelActiveWork(reason)
+            if (reqId != null) {
+                sendReply(rpcSuccess(reqId, JSONObject().put("ok", true).put("reason", reason)))
+            }
+            return
+        }
+
+        val job = scope.launch {
+            val taskId = params.optString("task_id", "").ifBlank { null }
+            try {
+                if (taskId != null) {
+                    AgentRuntime.setActiveTask(taskId)
+                }
+                val result = when (method) {
+                    "device.capabilities" -> handleCapabilities(params)
+                    "observe.snapshot" -> handleObserve(params)
+                    "action.exec" -> handleExec(params)
+                    "action.batch" -> handleBatch(params)
+                    "env.reset" -> handleEnvReset(params)
+                    else -> {
+                        if (reqId != null) {
+                            sendReply(rpcError(reqId, -32601, "Method not found: $method"))
+                        }
+                        return@launch
+                    }
+                }
+                if (reqId != null) {
+                    sendReply(rpcSuccess(reqId, result))
+                }
+            } catch (ce: CancellationException) {
+                router.esp32Executor.emergencyStop()
+                if (reqId != null) {
+                    sendReply(rpcError(reqId, -32001, "Cancelled: ${ce.message ?: "aborted"}"))
+                }
+            } catch (t: Throwable) {
+                AgentRuntime.log("RPC", "$method 异常: ${t.message}")
+                if (reqId != null) {
+                    sendReply(rpcError(reqId, -32000, t.message ?: "Execution failed"))
+                }
+            } finally {
+                if (method == "env.reset") {
+                    AgentRuntime.setActiveTask(null)
+                    onTaskUiUpdate("TouchLink · 灵指 · 在线", "等待 Server 下发任务", false)
+                }
+            }
+        }
+
+        if (method == "action.exec" || method == "action.batch") {
+            activeExecJob = job
+        }
+    }
+
+    private fun handleCapabilities(params: JSONObject): JSONObject {
+        val probeArr = params.optJSONArray("probe_packages")
+        val toProbe = if (probeArr != null && probeArr.length() > 0) {
+            List(probeArr.length()) { i -> probeArr.optString(i, "") }.filter { it.isNotBlank() }
+        } else {
+            DEFAULT_PROBE_PACKAGES
+        }
+        val installed = toProbe.filter { router.intentExecutor.isPackageInstalled(it) }
+        val caps = AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+        return JSONObject().apply {
+            put("capabilities", JSONArray(caps))
+            put("installed_packages", JSONArray(installed))
+            put("android_api", Build.VERSION.SDK_INT)
+            put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("foreground_pkg", AgentAccessibilityService.currentPackage.value)
+        }
+    }
+
+    private suspend fun handleObserve(params: JSONObject): JSONObject {
+        val includeTree = params.optBoolean("include_tree", true)
+        val includeScreenshot = params.optBoolean("include_screenshot", false)
+        val quality = params.optInt("screenshot_quality", 72)
+        val maxNodes = params.optInt("max_nodes", 140)
+        val maskPwd = params.optBoolean("mask_passwords", true)
+        val obs = observer.collect(includeTree, includeScreenshot, quality, maxNodes, maskPwd)
+        return JSONObject().put("ok", true).put("observation", obs)
+    }
+
+    private suspend fun handleExec(params: JSONObject): JSONObject {
+        val actionObj = params.optJSONObject("action") ?: params
+        val policy = ExecPolicy.fromJson(params.optJSONObject("policy") ?: params)
+        val returnObserve = params.optBoolean("return_observe", true)
+        val includeScreenshot = params.optBoolean("include_screenshot", false)
+        val maxNodes = params.optInt("max_nodes", 140)
+
+        val actType = actionObj.optString("type", "unknown")
+        AgentRuntime.setStatus("远程执行: $actType")
+        onTaskUiUpdate("远程任务执行中", "动作: $actType", true)
+
+        val res = router.execute(actionObj, policy)
+        val out = res.toJson()
+        if (returnObserve) {
+            val obs = observer.collect(
+                includeTree = true,
+                includeScreenshot = includeScreenshot,
+                maxNodes = maxNodes,
+            )
+            out.put("observation", obs)
+        }
+        return out
+    }
+
+    private suspend fun handleBatch(params: JSONObject): JSONObject {
+        val count = params.optJSONArray("steps")?.length() ?: 0
+        AgentRuntime.setStatus("执行端侧宏 ($count 步)")
+        onTaskUiUpdate("远程宏执行中", "共 $count 步", true)
+        return batchRunner.executeBatch(params)
+    }
+
+    private suspend fun handleEnvReset(params: JSONObject): JSONObject {
+        val goHome = params.optBoolean("go_home", true)
+        val clearClipboard = params.optBoolean("clear_clipboard", true)
+        val releaseBle = params.optBoolean("release_ble", true)
+
+        if (releaseBle) {
+            router.esp32Executor.emergencyStop()
+        }
+        if (clearClipboard) {
+            router.intentExecutor.execute(JSONObject().put("type", "clipboard_set").put("text", ""))
+        }
+        if (goHome) {
+            router.execute(
+                JSONObject().put("type", "global_action").put("act", "home"),
+                ExecPolicy(executor = "auto", fallback = "esp32", verifyChange = false),
+            )
+        }
+        AgentRuntime.log("RST", "已完成跨任务环境清理")
+        return JSONObject().put("ok", true)
+    }
+
+    private fun rpcSuccess(id: String, result: JSONObject): JSONObject = JSONObject().apply {
+        put("jsonrpc", "2.0")
+        put("id", id)
+        put("result", result)
+    }
+
+    private fun rpcError(id: String, code: Int, message: String): JSONObject = JSONObject().apply {
+        put("jsonrpc", "2.0")
+        put("id", id)
+        put(
+            "error",
+            JSONObject()
+                .put("code", code)
+                .put("message", message)
+        )
+    }
+}

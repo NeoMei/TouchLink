@@ -1,0 +1,113 @@
+# TouchLink · 灵指
+
+**软硬双驱的多租户手机 Agent 平台（Hybrid Soft + Hardware HID Mobile Agent Platform）**
+
+> 85%+ 日常操作走端侧原生 **Intent / AccessibilityService 语义树**毫秒级完成；遇到禁止软件自动化、安全键盘或强风控 App 时，无缝降级至 **ESP32-S3 BLE 物理触摸屏/键盘（HID）** 兜底执行，由多租户中控 Server 统一调度、分析反馈并触发下一跳任务。
+
+---
+
+## 核心架构
+
+```text
+[多租户业务系统 / 定时巡检任务]
+          │ REST API (X-API-Key) & HMAC Webhook / SMTP 邮件
+          ▼
+┌──────────────────────────────────────────────────────────┐
+│            TouchLink Server · 灵指中枢 (FastAPI)          │
+│  • 多租户隔离 & AppGroup 策略中心（规则状态机 / LLM / VLM）│
+│  • 设备池能力路由（标准效率池 vs 纯净硬件风控池）& 独占锁  │
+│  • Reverse WebSocket (JSON-RPC 2.0) 反向长连接网关        │
+│  • 内置定时巡检 + 跨轮次新消息指纹去重 + 摘要邮件推送     │
+└──────────────────────────▲───────────────────────────────┘
+                           │ Outbound WSS (免 USB / 免公网 IP / 穿 NAT)
+┌──────────────────────────▼───────────────────────────────┐
+│            TouchLink Agent · 灵指节点 (Android)           │
+│  HybridActionRouter 三层混合路由 + 端侧复合宏 (Batch)：   │
+│   ├─ L1: Android Intent / DeepLink / 亮屏 / 剪贴板        │
+│   ├─ L2: AccessibilityService 精简 UI 树 & 节点直点/直填  │
+│   └─ L3: 点击失效 / 密码框 / 风控包名 -> 自动降级 ESP32   │
+└──────────────────────────┬───────────────────────────────┘
+                           │ BLE GATT + HID (绝对触控 + 键盘 + 急停)
+                           ▼
+            [ TouchLink HID · ESP32-S3 硬件节点 ]
+```
+
+详细系统设计见 [docs/system_design.md](docs/system_design.md)。
+
+---
+
+## 仓库目录结构
+
+| 目录 | 角色 | 技术栈 | 说明 |
+| :--- | :--- | :--- | :--- |
+| [`agent_server/`](agent_server) | **TouchLink Server（灵指中枢）** | Python 3.12 · FastAPI · SQLAlchemy · Redis/Memory | 多租户控制面、设备能力调度、Reverse WS 网关、微信/抖音新消息巡检与邮件汇总 |
+| [`android_agent/`](android_agent) | **TouchLink Agent（灵指节点）** | Kotlin · Jetpack Compose · AccessibilityService · OkHttp WS | 端侧三层混合执行节点（`com.touchlink.android`），支持 Server 托管与本地调试双模式 |
+| [`esp_agent/`](esp_agent) | **TouchLink HID（灵指硬件）** | C · ESP-IDF · NimBLE · LVGL 9 | ESP32-S3 蓝牙复合 HID 外设（设备名 `TouchLink`，支持绝对坐标触摸屏、键盘、媒体键与一键急停） |
+| [`docs/`](docs) | **架构设计文档** | Markdown · Mermaid | 完整协议规范、领域模型、自动降级状态机与实施说明 |
+
+---
+
+## 核心特性
+
+- **三层混合执行（L1 → L2 → L3）**：
+  - **L1（Intent / 系统 API）**：直接拉起目标 App、跳转 Deep Link、点亮屏幕，跳过翻桌面找图标。
+  - **L2（无障碍语义树）**：端侧自动裁剪无意义容器与悬浮球、脱敏密码框、归一化坐标至 `0..1000`（单帧仅 2~5KB），支持直点与直接注入中文。
+  - **L3（ESP32 BLE HID 硬件兜底）**：当无障碍点击后界面 Hash 无变化、命中密码框/自绘控件或处于纯净风控池时，自动通过蓝牙发送硬件级绝对坐标触控/按键。
+- **多租户与双设备池风控隔离**：
+  - 支持租户专属机与公共共享池隔离、设备级独占 Lease 锁、任务结束自动 `env.reset` 清理剪贴板与现场。
+  - 标准池（`intent + a11y + esp32`）负责高效率日常应用；纯净硬件池（`clean_os + esp32_touch`，不开无障碍）专门承接强风控 App。
+- **开箱即用的实战场景（微信 + 抖音定期新消息巡检 & 邮件汇总）**：
+  - 定时按序巡检微信与抖音，跨轮次持久化去重，**仅在发现真正新消息时**通过 LLM 或内置 HTML 模板整理并发一封汇总邮件（无新消息绝不打扰）。
+- **安全与人工兜底**：
+  - 手机悬浮球一键物理急停实时上报 `HUMAN_STOP_TRIGGERED` 并同步释放 ESP32 所有按键/触点；
+  - 检测到 `FLAG_SECURE` 受保护界面自动转 `human_intervention` 挂起并回调通知人工接管。
+
+---
+
+## 快速开始
+
+### 1. 启动多租户中控 Server
+
+```bash
+cd agent_server
+cp .env.example .env
+uv sync --extra dev
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+- 首次启动会自动初始化默认租户（`X-API-Key: tk_demo_local_dev_key`）、微信/抖音巡检应用组、每 10 分钟定时任务与演示设备（`touchlink-demo-01` / `devtok_demo_local_dev_token`）。
+- 完整 API 文档：`http://127.0.0.1:8000/docs`
+- 邮件配置及手动触发命令见 [`agent_server/README.md`](agent_server/README.md)。
+
+### 2. 编译安装 Android 节点
+
+```bash
+cd android_agent
+./gradlew assembleDebug
+# 安装 app/build/outputs/apk/debug/app-debug.apk 到 Android 手机
+```
+
+在手机上开启 **无障碍服务 → TouchLink · 灵指无障碍执行**，蓝牙配对 `TouchLink`（ESP32-S3），在 App 右上角「配置」中填入 Server WS 地址、Device ID 与 Token，点击 **「接入 Server 托管」** 即可。
+
+### 3. 烧录 ESP32-S3 硬件固件（可选，开启 L3 硬件兜底）
+
+```bash
+cd esp_agent
+idf.py set-target esp32s3
+idf.py build flash monitor
+```
+
+硬件默认适配 Waveshare ESP32-S3-Touch-LCD-1.83（带触摸状态屏与急停按钮），上电后广播蓝牙设备 **`TouchLink`**。
+
+---
+
+## 运行自动化测试
+
+```bash
+cd agent_server
+uv run pytest -v
+```
+
+## License
+
+[MIT License](LICENSE)

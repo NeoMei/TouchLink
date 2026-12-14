@@ -1,0 +1,90 @@
+package com.touchlink.android.exec
+
+import com.touchlink.android.agent.AgentRuntime
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import org.json.JSONArray
+import org.json.JSONObject
+
+class BatchRunner(
+    private val router: HybridActionRouter,
+    private val observer: ObservationCollector,
+) {
+    suspend fun executeBatch(params: JSONObject): JSONObject {
+        val t0 = System.currentTimeMillis()
+        val stepsArr = params.optJSONArray("steps") ?: JSONArray()
+        val stopOnError = params.optBoolean("stop_on_error", true)
+        val returnFinalObserve = params.optBoolean("return_final_observe", true)
+        val includeScreenshot = params.optBoolean("include_screenshot", false)
+        val maxNodes = params.optInt("max_nodes", 140)
+        val defaultPolicy = ExecPolicy.fromJson(params.optJSONObject("policy"))
+
+        val stepResults = JSONArray()
+        var allOk = true
+        var lastActualExecutor = "none"
+        var lastFallbackReason: String? = null
+
+        for (i in 0 until stepsArr.length()) {
+            currentCoroutineContext().ensureActive()
+            val stepObj = stepsArr.optJSONObject(i) ?: continue
+            val actionObj = stepObj.optJSONObject("action") ?: stepObj
+            val stepPolicy = if (stepObj.has("policy")) {
+                ExecPolicy.fromJson(stepObj.optJSONObject("policy"))
+            } else {
+                defaultPolicy
+            }
+            val onFail = stepObj.optString("on_fail", if (stopOnError) "abort" else "continue").lowercase()
+            val waitAfterMs = stepObj.optLong("wait_after_ms", 0L).coerceIn(0L, 10_000L)
+
+            val res = try {
+                router.execute(actionObj, stepPolicy)
+            } catch (ce: CancellationException) {
+                router.esp32Executor.emergencyStop()
+                throw ce
+            }
+
+            lastActualExecutor = res.executorActual
+            if (!res.fallbackReason.isNullOrBlank()) {
+                lastFallbackReason = res.fallbackReason
+            }
+
+            stepResults.put(
+                res.toJson().apply {
+                    put("index", i)
+                    put("type", actionObj.optString("type", ""))
+                }
+            )
+
+            if (!res.ok) {
+                allOk = false
+                AgentRuntime.log("BAT", "Batch 第 ${i + 1} 步失败: ${res.detail}")
+                if (onFail == "abort") break
+            } else if (waitAfterMs > 0) {
+                delay(waitAfterMs)
+            }
+        }
+
+        val observation = if (returnFinalObserve) {
+            observer.collect(
+                includeTree = true,
+                includeScreenshot = includeScreenshot,
+                maxNodes = maxNodes,
+            )
+        } else {
+            null
+        }
+
+        return JSONObject().apply {
+            put("ok", allOk)
+            put("executed_steps", stepResults.length())
+            put("total_steps", stepsArr.length())
+            put("executor_actual", lastActualExecutor)
+            if (!lastFallbackReason.isNullOrBlank()) put("fallback_reason", lastFallbackReason)
+            put("latency_ms", System.currentTimeMillis() - t0)
+            put("steps", stepResults)
+            if (observation != null) put("observation", observation)
+        }
+    }
+}
