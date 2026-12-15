@@ -4,13 +4,21 @@ idf_component_register(
         "ble_agent.c"
         "board_hw.c"
         "cmd_engine.c"
+        "wifi_mgr.c"
+        "ws_direct.c"
         "ui_app.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp32_s3_touch_lcd_1_83
         lvgl__lvgl
+        espressif__cjson
+        espressif__esp_websocket_client
         nvs_flash
         bt
+        esp_wifi
+        esp_netif
+        esp_event
+        lwip
         esp_timer
         esp_driver_i2c
 )

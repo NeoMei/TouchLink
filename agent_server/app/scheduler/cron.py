@@ -62,6 +62,19 @@ class CronScheduler:
             )
             due_jobs = list(res.scalars().all())
             for job in due_jobs:
+                # Prevent backlog pileup: skip if a previous batch for this job is still running
+                running_res = await session.execute(
+                    select(DigestBatch.id).where(
+                        DigestBatch.scheduled_job_id == job.id,
+                        DigestBatch.status == "running",
+                    ).limit(1)
+                )
+                if running_res.scalar_one_or_none() is not None:
+                    job.next_run_at = now + timedelta(seconds=max(30, job.interval_seconds))
+                    await session.commit()
+                    logger.info("Skipping scheduled job %s: previous digest batch still running", job.name)
+                    continue
+
                 batch = await self.trigger_job(session, job)
                 if batch is not None:
                     created_batches.append(batch.id)

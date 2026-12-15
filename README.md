@@ -1,6 +1,12 @@
-# TouchLink · 灵指
+<p align="center">
+  <img src="docs/assets/touchlink_logo.png" width="128" alt="TouchLink · 灵指 Logo" />
+</p>
 
-**软硬双驱的多租户手机 Agent 平台（Hybrid Soft + Hardware HID Mobile Agent Platform）**
+<h1 align="center">TouchLink · 灵指</h1>
+
+<p align="center">
+  <strong>软硬双驱的多租户手机 Agent 平台（Hybrid Soft + Hardware HID Mobile Agent Platform）</strong>
+</p>
 
 > 85%+ 日常操作走端侧原生 **Intent / AccessibilityService 语义树**毫秒级完成；遇到禁止软件自动化、安全键盘或强风控 App 时，无缝降级至 **ESP32-S3 BLE 物理触摸屏/键盘（HID）** 兜底执行，由多租户中控 Server 统一调度、分析反馈并触发下一跳任务。
 
@@ -42,7 +48,7 @@
 | :--- | :--- | :--- | :--- |
 | [`agent_server/`](agent_server) | **TouchLink Server（灵指中枢）** | Python 3.12 · FastAPI · SQLAlchemy · Redis/Memory | 多租户控制面、设备能力调度、Reverse WS 网关、微信/抖音新消息巡检与邮件汇总 |
 | [`android_agent/`](android_agent) | **TouchLink Agent（灵指节点）** | Kotlin · Jetpack Compose · AccessibilityService · OkHttp WS | 端侧三层混合执行节点（`com.touchlink.android`），支持 Server 托管与本地调试双模式 |
-| [`esp_agent/`](esp_agent) | **TouchLink HID（灵指硬件）** | C · ESP-IDF · NimBLE · LVGL 9 | ESP32-S3 蓝牙复合 HID 外设（设备名 `TouchLink`，支持绝对坐标触摸屏、键盘、媒体键与一键急停） |
+| [`esp_agent/`](esp_agent) | **TouchLink HID（灵指硬件）** | C · ESP-IDF · NimBLE · LVGL 9 | ESP32-S3 蓝牙复合 HID 外设（设备名 `TouchLink`，支持绝对坐标触摸屏、键盘、媒体键、屏端 Wi-Fi 配网与 `Sym+` 全符号键盘、以及「有 App 用 App，无 App 直连 Server」双模仲裁） |
 | [`docs/`](docs) | **架构设计文档** | Markdown · Mermaid | 完整协议规范、领域模型、自动降级状态机与实施说明 |
 
 ---
@@ -57,7 +63,9 @@
   - 支持租户专属机与公共共享池隔离、设备级独占 Lease 锁、任务结束自动 `env.reset` 清理剪贴板与现场。
   - 标准池（`intent + a11y + esp32`）负责高效率日常应用；纯净硬件池（`clean_os + esp32_touch`，不开无障碍）专门承接强风控 App。
 - **开箱即用的实战场景（微信 + 抖音定期新消息巡检 & 邮件汇总）**：
-  - 定时按序巡检微信与抖音，跨轮次持久化去重，**仅在发现真正新消息时**通过 LLM 或内置 HTML 模板整理并发一封汇总邮件（无新消息绝不打扰）。
+  - 定时按序巡检微信与抖音，自动适配 ColorOS/MIUI 微信双开弹窗选择主微信；若微信屏蔽无障碍节点树（`node_count == 0`），自动按需触发 1 次零弹窗截屏走 VLM 提取未读；跨轮次持久化去重，**仅在发现真正新消息时**通过 LLM 或内置 HTML 模板整理并发一封汇总邮件（无新消息绝不打扰）。
+- **ESP32-S3 双模自治与屏端配网**：
+  - 支持在 1.83 寸触摸屏上直接扫描连接 2.4GHz Wi-Fi（内置 `Sym+` 完整 ASCII 符号键盘与 SNTP 自动校时），并实现「Android App 已连则走蓝牙本地托管，未连 App 则自动直连 TouchLink Server（`clean_hw` 纯净池）」双模仲裁。
 - **安全与人工兜底**：
   - 手机悬浮球一键物理急停实时上报 `HUMAN_STOP_TRIGGERED` 并同步释放 ESP32 所有按键/触点；
   - 检测到 `FLAG_SECURE` 受保护界面自动转 `human_intervention` 挂起并回调通知人工接管。

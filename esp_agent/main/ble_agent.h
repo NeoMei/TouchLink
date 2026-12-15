@@ -31,6 +31,8 @@ ble_agent_state_t ble_agent_get_state(void);
 bool ble_agent_is_connected(void);
 bool ble_agent_is_hid_ready(void);
 bool ble_agent_is_touch_ready(void);
+/** True when the TouchLink mobile app is actively subscribed to NUS GATT */
+bool ble_agent_is_app_connected(void);
 
 /** Low-level BLE HID report senders */
 esp_err_t ble_agent_send_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);

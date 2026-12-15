@@ -786,6 +786,11 @@ bool ble_agent_is_touch_ready(void)
     return s_encrypted && s_sub_touch;
 }
 
+bool ble_agent_is_app_connected(void)
+{
+    return s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_sub_nus_tx;
+}
+
 static esp_err_t send_notify_handle(uint16_t handle, const void *data, size_t len)
 {
     if (s_conn_handle == BLE_HS_CONN_HANDLE_NONE || handle == 0) {

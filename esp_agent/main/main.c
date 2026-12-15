@@ -2,6 +2,8 @@
 #include "board_hw.h"
 #include "cmd_engine.h"
 #include "ui_app.h"
+#include "wifi_mgr.h"
+#include "ws_direct.h"
 
 #include "bsp/display.h"
 #include "bsp/esp-bsp.h"
@@ -67,6 +69,8 @@ void app_main(void)
     ESP_ERROR_CHECK(board_hw_init());
     ESP_ERROR_CHECK(cmd_engine_init(on_cmd_log));
     ESP_ERROR_CHECK(ble_agent_init(on_ble_rx, on_ble_state));
+    ESP_ERROR_CHECK(wifi_mgr_init());
+    ESP_ERROR_CHECK(ws_direct_init());
 
     ESP_LOGI(TAG, "TouchLink initialized successfully.");
 }

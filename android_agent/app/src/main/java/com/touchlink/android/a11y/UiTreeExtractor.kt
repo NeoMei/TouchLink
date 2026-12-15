@@ -98,7 +98,6 @@ object UiTreeExtractor {
 
             val nodePkg = node.packageName?.toString().orEmpty()
             if (nodePkg == OWN_PACKAGE) return
-            if (!node.isVisibleToUser) return
 
             node.getBoundsInScreen(rect)
             val validBounds = rect.width() > 0 && rect.height() > 0 &&
@@ -132,7 +131,9 @@ object UiTreeExtractor {
             if (isPassword) flags.add("password")
             if (!node.isEnabled) flags.add("disabled")
 
-            val meaningful = validBounds && (
+            // Note: Do NOT early-return on !isVisibleToUser for container nodes (WeChat/ColorOS often mark
+            // wrapper ViewGroups invisible while child TextViews are visible on screen).
+            val meaningful = validBounds && (node.isVisibleToUser || text.isNotEmpty() || desc.isNotEmpty()) && (
                 text.isNotEmpty() ||
                     desc.isNotEmpty() ||
                     node.isClickable ||

@@ -167,25 +167,34 @@ class AgentAccessibilityService : AccessibilityService() {
 
     fun getActiveAppRoot(): AccessibilityNodeInfo? {
         val active = rootInActiveWindow
-        if (active != null && active.packageName?.toString() != OWN_PACKAGE) {
+        val activePkg = active?.packageName?.toString().orEmpty()
+        if (active != null && activePkg.isNotEmpty() && activePkg != OWN_PACKAGE && activePkg != "com.android.systemui") {
             return active
         }
         @Suppress("DEPRECATION")
         runCatching { active?.recycle() }
 
-        // Fallback: inspect interactive windows and pick the top application window
+        // Fallback: inspect interactive windows and pick the largest non-overlay application window
         val winList = runCatching { windows }.getOrNull().orEmpty()
         var best: AccessibilityNodeInfo? = null
+        var bestArea = -1L
+        val rBounds = Rect()
         for (w in winList) {
             if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
             val r = w.root ?: continue
-            if (r.packageName?.toString() == OWN_PACKAGE) {
+            val rPkg = r.packageName?.toString().orEmpty()
+            if (rPkg == OWN_PACKAGE || rPkg == "com.android.systemui") {
                 @Suppress("DEPRECATION")
                 runCatching { r.recycle() }
                 continue
             }
-            if (best == null) {
+            w.getBoundsInScreen(rBounds)
+            val area = rBounds.width().toLong() * rBounds.height().toLong()
+            if (area > bestArea) {
+                @Suppress("DEPRECATION")
+                runCatching { best?.recycle() }
                 best = r
+                bestArea = area
             } else {
                 @Suppress("DEPRECATION")
                 runCatching { r.recycle() }
@@ -238,7 +247,6 @@ class AgentAccessibilityService : AccessibilityService() {
 
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
             if (depth > 42) return
-            if (!node.isVisibleToUser) return
             if (node.packageName?.toString() == OWN_PACKAGE) return
 
             val matched = if (targetSummary != null) {

@@ -352,6 +352,15 @@ async def test_wechat_douyin_patrol_dedup_fallback_and_email(live_server):
                         "latency_ms": 980,
                         "observation": _douyin_tree(state["douyin_rows"]),
                     }
+            if method == "action.exec":
+                act = params.get("action") or {}
+                if act.get("type") == "tap_coord":
+                    return {
+                        "ok": True,
+                        "executor_actual": "a11y",
+                        "latency_ms": 180,
+                        "observation": _wechat_tree(state["wechat_rows"]),
+                    }
             return {"ok": True, "executor_actual": "a11y"}
 
         ws, ws_task = await _start_mock_device(
@@ -607,6 +616,9 @@ async def test_bootstrap_and_cron_scheduler_tick(tmp_path: Path):
 
             dev = await session.get(Device, "touchlink-demo-01")
             assert dev is not None
+            esp_dev = await session.get(Device, "touchlink-esp-01")
+            assert esp_dev is not None
+            assert esp_dev.pool_name == "clean_hw"
 
             jobs = list((await session.execute(select(ScheduledJob))).scalars().all())
             assert len(jobs) == 1
@@ -623,6 +635,170 @@ async def test_bootstrap_and_cron_scheduler_tick(tmp_path: Path):
             assert batch.app_group_codes == ["wechat_msg_check", "douyin_msg_check"]
             tasks = list((await session.execute(select(Task).where(Task.digest_batch_id == batch.id))).scalars().all())
             assert len(tasks) == 2
+
+
+async def test_wechat_multiapp_and_empty_a11y_1shot_vlm_fallback(live_server, monkeypatch):
+    """
+    Verifies two real-world Android 15 / ColorOS WeChat behaviors:
+    1. MultiAppResolverActivity dual-app popup -> automatically taps Primary WeChat (微信).
+    2. WeChat hides Accessibility tree (node_count == 0) -> triggers 1-shot observe.snapshot
+       with include_screenshot=True -> VLM extracts unread messages -> digest email delivered.
+    """
+    from app.handlers.llm_client import ModelClient
+
+    base = live_server["base_url"]
+    ws_url = live_server["ws_url"]
+    admin_hdr = {"X-Admin-Key": settings.admin_api_key}
+
+    vlm_calls: list[dict[str, Any]] = []
+
+    async def fake_complete_vision(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str,
+        model_override: str | None = None,
+        expect_json: bool = True,
+        temperature: float = 0.1,
+    ) -> str:
+        vlm_calls.append({"user_prompt": user_prompt, "b64_len": len(screenshot_b64)})
+        return json.dumps(
+            {
+                "messages": [
+                    {
+                        "conversation": "架构讨论群",
+                        "content": "TouchLink VLM 兜底测试通过！",
+                        "unread_count": 2,
+                        "msg_time_label": "00:15",
+                    }
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+    monkeypatch.setattr(ModelClient, "is_configured", property(lambda self: True))
+    monkeypatch.setattr(ModelClient, "complete_vision", fake_complete_vision)
+
+    async with httpx.AsyncClient(base_url=base, timeout=15.0) as client:
+        ten = (
+            await client.post(
+                "/api/v1/tenants",
+                headers=admin_hdr,
+                json={"code": "vlm_ten", "name": "VLM Test", "default_email_to": "vlm@example.com"},
+            )
+        ).json()
+        hdr = {"X-API-Key": ten["api_key"]}
+        await client.post(
+            "/api/v1/app-groups",
+            headers=hdr,
+            json={
+                "code": "wechat_msg_check",
+                "name": "微信巡检",
+                "target_packages": ["com.tencent.mm"],
+                "required_capabilities": ["intent", "a11y"],
+                "handler_type": "wechat_msg_check",
+            },
+        )
+        dev = (
+            await client.post("/api/v1/devices/provision", headers=admin_hdr, json={"device_id": "phone-vlm-01"})
+        ).json()
+
+        rpc_trace: list[str] = []
+
+        async def coloros_wechat_mock(method: str, params: dict[str, Any], _ws):
+            rpc_trace.append(method)
+            if method == "env.reset":
+                return {"ok": True}
+            if method == "action.batch":
+                steps = params.get("steps") or []
+                act_types = [(s.get("action") or {}).get("type") for s in steps]
+                # Step 1: open_app pops up ColorOS MultiAppResolverActivity
+                if "open_app" in act_types:
+                    return {
+                        "ok": True,
+                        "executor_actual": "intent",
+                        "latency_ms": 320,
+                        "observation": {
+                            "pkg": "com.android.launcher",
+                            "activity": "com.oplus.multiapp.chooser.MultiAppResolverActivity",
+                            "node_count": 2,
+                            "nodes": [
+                                {"id": 1, "cls": "TextView", "text": "微信", "bounds": [210, 810, 410, 860], "flags": ["clickable"]},
+                                {"id": 2, "cls": "TextView", "text": "微信分身", "bounds": [590, 810, 820, 860], "flags": ["clickable"]},
+                            ],
+                        },
+                    }
+                # Step 2: handler selected primary WeChat -> WeChat opens with hidden A11y tree (node_count=0)
+                return {
+                    "ok": True,
+                    "executor_actual": "a11y",
+                    "latency_ms": 480,
+                    "observation": {
+                        "pkg": "com.tencent.mm",
+                        "activity": "com.tencent.mm.ui.LauncherUI",
+                        "node_count": 0,
+                        "nodes": [],
+                        "screenshot_b64": None,
+                        "screenshot_source": "none",
+                        "screenshot_blocked": False,
+                    },
+                }
+            if method == "observe.snapshot":
+                assert params.get("include_screenshot") is True
+                return {
+                    "ok": True,
+                    "executor_actual": "a11y",
+                    "latency_ms": 210,
+                    "observation": {
+                        "pkg": "com.tencent.mm",
+                        "activity": "com.tencent.mm.ui.LauncherUI",
+                        "node_count": 0,
+                        "nodes": [],
+                        "screenshot_b64": "ZmFrZV9qcGVnX2J5dGVz",
+                        "screenshot_source": "a11y_screenshot",
+                        "screenshot_blocked": False,
+                    },
+                }
+            return {"ok": True, "executor_actual": "a11y"}
+
+        ws, wt = await _start_mock_device(
+            ws_url,
+            "phone-vlm-01",
+            dev["device_token"],
+            capabilities=["intent", "a11y", "esp32_touch"],
+            installed_packages=["com.tencent.mm"],
+            handler_fn=coloros_wechat_mock,
+        )
+
+        try:
+            sched = (
+                await client.post(
+                    "/api/v1/schedules",
+                    headers=hdr,
+                    json={
+                        "name": "微信 VLM 兜底巡检",
+                        "app_group_codes": ["wechat_msg_check"],
+                        "interval_seconds": 600,
+                        "email_to": "vlm@example.com",
+                    },
+                )
+            ).json()
+            batch = (await client.post(f"/api/v1/schedules/{sched['id']}/trigger", headers=hdr)).json()
+            digest = await _wait_digest_done(client, hdr, batch["id"])
+            assert digest["status"] == "emailed"
+            assert digest["new_message_count"] == 1
+            assert digest["messages"][0]["conversation"] == "架构讨论群"
+            assert "VLM 兜底测试通过" in digest["messages"][0]["content"]
+            assert len(vlm_calls) == 1
+            assert "observe.snapshot" in rpc_trace
+
+            tasks = (await client.get("/api/v1/tasks", headers=hdr)).json()
+            assert len(tasks) == 1
+            detail = (await client.get(f"/api/v1/tasks/{tasks[0]['id']}", headers=hdr)).json()
+            assert detail["output_result"]["extraction_mode"] == "vision_extracted"
+        finally:
+            await ws.close()
+            await wt
 
 
 async def _wait_digest_done(client: httpx.AsyncClient, headers: dict[str, str], batch_id: str) -> dict[str, Any]:

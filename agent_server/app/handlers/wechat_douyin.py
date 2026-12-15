@@ -5,6 +5,68 @@ from typing import Any
 
 from app.core.protocol import ObservationEnvelope, RpcExecutionResult, UiNode
 from app.handlers.base import AppGroupConfig, BaseAppGroupHandler, HandlerDecision, TaskRuntimeContext
+from app.handlers.llm_client import ModelClient, extract_json_object
+
+
+VISION_MSG_EXTRACT_PROMPT = """你是一个手机消息巡检解析器。请仔细查看这张手机聊天列表截图（微信或抖音消息列表），只提取**带有未读红点或未读数字角标**的会话！
+规则：
+1. 忽略已读会话（没有任何红点或未读数字角标的会话）。
+2. 忽略顶部标题栏、搜索栏、底部导航栏。
+3. 必须严格输出一个合法 JSON 对象，不要输出任何多余解释：
+{
+  "messages": [
+    {
+      "conversation": "联系人或群聊名称",
+      "content": "最新一条消息预览文本",
+      "unread_count": 1,
+      "msg_time_label": "时间标签如23:50，没有则留空字符串"
+    }
+  ]
+}
+如果屏幕上没有任何未读红点/角标，返回 {"messages": []}。
+"""
+
+
+async def _extract_unread_via_vision(
+    obs: ObservationEnvelope,
+    platform: str,
+    llm_client: ModelClient | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Runs single-shot VLM extraction on an on-demand screenshot when A11y tree is empty."""
+    client = llm_client or ModelClient()
+    if not client.is_configured:
+        return [], "vision_skipped_no_llm_key"
+    if not obs.screenshot_b64:
+        return [], "vision_skipped_no_screenshot"
+
+    user_prompt = f"当前平台：{'微信' if platform == 'wechat' else '抖音'}。请提取截图中所有带未读标记的会话消息："
+    raw = await client.complete_vision(
+        system_prompt=VISION_MSG_EXTRACT_PROMPT,
+        user_prompt=user_prompt,
+        screenshot_b64=obs.screenshot_b64,
+        expect_json=True,
+    )
+    parsed = extract_json_object(raw)
+    raw_items = parsed.get("messages") or []
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        conv = str(item.get("conversation") or "").strip()
+        content = str(item.get("content") or "").strip()
+        if not conv and not content:
+            continue
+        out.append(
+            {
+                "platform": platform,
+                "conversation": conv or "未知会话",
+                "sender": conv or "未知会话",
+                "content": content or "(有未读新消息)",
+                "unread_count": max(1, int(item.get("unread_count") or 1)),
+                "msg_time_label": str(item.get("msg_time_label") or "").strip(),
+            }
+        )
+    return out, "vision_extracted"
 
 
 TIME_PATTERNS = re.compile(
@@ -175,12 +237,16 @@ def parse_chat_detail_messages(
 class WeChatMsgHandler(BaseAppGroupHandler):
     """
     巡检微信 (com.tencent.mm) 新消息：
-    1. L1 直接拉起微信 + L2 确保停在「微信」聊天页（失败自动降级 ESP32）
-    2. 解析紧凑 UI 树提取未读会话列表
-    3. 可选点入未读会话读取最新详细消息正文再返回
+    1. L1 直接拉起微信 + 自动处理 ColorOS/MIUI 双开弹窗选择主微信
+    2. 优先解析紧凑 UI 树提取未读会话列表
+    3. 若微信屏蔽无障碍树 (node_count == 0)，自动按需触发 1 次零弹窗截屏 + VLM 提取未读消息
+    4. 可选点入未读会话读取最新详细消息正文再返回
     """
 
     WECHAT_PKG = "com.tencent.mm"
+
+    def __init__(self, llm_client: ModelClient | None = None) -> None:
+        self.llm = llm_client
 
     async def on_start(self, task: TaskRuntimeContext, group: AppGroupConfig) -> HandlerDecision:
         policy = group.policy or {}
@@ -198,33 +264,20 @@ class WeChatMsgHandler(BaseAppGroupHandler):
             },
             "steps": [
                 {"action": {"type": "wake_screen"}, "wait_after_ms": 200, "on_fail": "continue"},
-                {"action": {"type": "open_app", "package": self.WECHAT_PKG}, "wait_after_ms": 1400},
                 {
                     "action": {
-                        "type": "wait_node",
-                        "selector": {"text": "微信"},
-                        "state": "appear",
-                        "timeout_ms": 4000,
+                        "type": "open_app",
+                        "package": self.WECHAT_PKG,
                     },
-                    "on_fail": "continue",
-                },
-                {
-                    "action": {
-                        "type": "click_node",
-                        "selector": {"text": "微信"},
-                        "x": 125,
-                        "y": 955,
-                    },
-                    "wait_after_ms": 700,
-                    "on_fail": "continue",
+                    "wait_after_ms": 1800,
                 },
             ],
         }
         return HandlerDecision(
             kind="batch",
             directive=batch,
-            context_patch={"stage": "list_scan", "collected_messages": [], "pending_chats": []},
-            reason="L1拉起微信并切换至聊天列表",
+            context_patch={"stage": "list_scan", "handled_multiapp": False, "tapped_tab": False, "collected_messages": [], "pending_chats": []},
+            reason="L1拉起微信并检测是否弹出双开选择框",
         )
 
     async def on_observation(
@@ -249,10 +302,80 @@ class WeChatMsgHandler(BaseAppGroupHandler):
         pending: list[dict[str, Any]] = list(task.context_state.get("pending_chats", []))
 
         if stage == "list_scan":
+            # Auto-handle ColorOS / MIUI dual-app resolver popup -> always pick Primary WeChat
+            is_multiapp = (
+                obs.pkg in ("com.oplus.multiapp", "com.miui.securitycore")
+                or "MultiAppResolverActivity" in (obs.activity or "")
+            )
+            if is_multiapp and not task.context_state.get("handled_multiapp", False):
+                return HandlerDecision(
+                    kind="batch",
+                    directive={
+                        "task_id": task.task_id,
+                        "stop_on_error": False,
+                        "return_final_observe": True,
+                        "policy": {"executor": "auto", "fallback": "esp32", "verify_change": True},
+                        "steps": [
+                            {
+                                "action": {
+                                    "type": "click_node",
+                                    "selector": {"text": "微信", "index": 0},
+                                    "x": 310,
+                                    "y": 835,
+                                },
+                                "wait_after_ms": 2200,
+                            },
+                            {"action": {"type": "tap_coord", "x": 125, "y": 955}, "wait_after_ms": 700, "on_fail": "continue"},
+                        ],
+                    },
+                    context_patch={"handled_multiapp": True, "tapped_tab": True},
+                    reason="检测到系统应用双开选择框，自动选择主微信并进入聊天列表",
+                )
+
+            if obs.pkg and obs.pkg != self.WECHAT_PKG:
+                return HandlerDecision(
+                    kind="fail",
+                    reason=f"未能切入微信（当前前台为 {obs.pkg} / {obs.activity}）",
+                )
+            if not task.context_state.get("tapped_tab", False):
+                return HandlerDecision(
+                    kind="exec",
+                    directive={
+                        "task_id": task.task_id,
+                        "executor": "auto",
+                        "fallback": "esp32",
+                        "verify_change": False,
+                        "return_observe": True,
+                        "action": {"type": "tap_coord", "x": 125, "y": 955},
+                    },
+                    context_patch={"tapped_tab": True},
+                    reason="切换到主微信底部「微信」消息列表页",
+                )
             ignore = {"微信", "通讯录", "发现", "我", "搜索", "折叠的群聊"}
             found = parse_chat_list_messages(obs, platform="wechat", only_unread=only_unread, ignore_titles=ignore)
+            extraction_mode = "a11y_tree"
 
-            if open_unread and found:
+            # WeChat on newer Android/ColorOS hides its Accessibility tree (node_count == 0).
+            # Automatically fall back to a single zero-prompt on-demand screenshot + VLM extraction!
+            if obs.node_count == 0 and not task.context_state.get("vision_tried", False):
+                if not obs.screenshot_b64:
+                    return HandlerDecision(
+                        kind="observe",
+                        directive={
+                            "include_tree": True,
+                            "include_screenshot": True,
+                            "screenshot_quality": 78,
+                        },
+                        context_patch={"vision_tried": True},
+                        reason="微信隐藏无障碍节点树(node_count=0)，自动触发 1 次按需零弹窗截屏走 VLM 提取",
+                    )
+
+            if obs.node_count == 0 and obs.screenshot_b64:
+                found, extraction_mode = await _extract_unread_via_vision(obs, platform="wechat", llm_client=self.llm)
+            elif obs.node_count == 0 and task.context_state.get("vision_tried", False):
+                extraction_mode = "vision_skipped_no_screenshot"
+
+            if open_unread and found and extraction_mode == "a11y_tree":
                 queue = found[:max_open]
                 first = queue[0]
                 return HandlerDecision(
@@ -284,10 +407,11 @@ class WeChatMsgHandler(BaseAppGroupHandler):
                 output_result={
                     "platform": "wechat",
                     "pkg": obs.pkg or self.WECHAT_PKG,
+                    "extraction_mode": extraction_mode,
                     "messages": found,
                     "unread_count": len(found),
                 },
-                reason=f"微信巡检完成，发现 {len(found)} 条候选消息",
+                reason=f"微信巡检完成({extraction_mode})，发现 {len(found)} 条候选消息",
             )
 
         if stage == "chat_detail":
@@ -416,6 +540,11 @@ class DouyinMsgHandler(BaseAppGroupHandler):
         pending: list[dict[str, Any]] = list(task.context_state.get("pending_chats", []))
 
         if stage == "list_scan":
+            if obs.pkg and obs.pkg != self.DOUYIN_PKG:
+                return HandlerDecision(
+                    kind="fail",
+                    reason=f"未能切入抖音（当前前台为 {obs.pkg}），请确认已开启 TouchLink「悬浮窗 / 后台弹出界面」权限",
+                )
             # Detect if still stuck on home video feed (common popup/overlay) -> force ESP32 tap on 消息 tab
             all_texts = {n.text.strip() for n in obs.nodes if n.text.strip()}
             on_feed_not_msg = ("推荐" in all_texts and "关注" in all_texts and "私信" not in all_texts and "新朋友" not in all_texts)

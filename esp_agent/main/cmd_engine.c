@@ -1,6 +1,8 @@
 #include "cmd_engine.h"
 #include "ble_agent.h"
 #include "board_hw.h"
+#include "wifi_mgr.h"
+#include "ws_direct.h"
 
 #include <ctype.h>
 #include <inttypes.h>
@@ -302,6 +304,40 @@ static void execute_json(cJSON *root)
     if (strcmp(cmd, "ping") == 0) {
         emit_log("RX: ping");
         send_ping_reply();
+        return;
+    }
+    if (strcmp(cmd, "wifi_set") == 0) {
+        const cJSON *jssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+        const cJSON *jpass = cJSON_GetObjectItemCaseSensitive(root, "pass");
+        if (cJSON_IsString(jssid) && jssid->valuestring && jssid->valuestring[0]) {
+            wifi_mgr_connect(jssid->valuestring, cJSON_IsString(jpass) ? jpass->valuestring : "");
+            emit_log("WiFi: %.18s", jssid->valuestring);
+            ble_agent_tx_notify("{\"ok\":true,\"cmd\":\"wifi_set\"}");
+        } else {
+            ble_agent_tx_notify("{\"ok\":false,\"err\":\"missing ssid\"}");
+        }
+        return;
+    }
+    if (strcmp(cmd, "wifi_status") == 0) {
+        wifi_mgr_status_t ws = wifi_mgr_get_status();
+        char reply[192];
+        snprintf(reply, sizeof(reply),
+                 "{\"ok\":true,\"cmd\":\"wifi_status\",\"state\":%d,\"ssid\":\"%s\",\"ip\":\"%s\",\"rssi\":%d}",
+                 (int)ws.state, ws.ssid, ws.ip, (int)ws.rssi);
+        ble_agent_tx_notify(reply);
+        return;
+    }
+    if (strcmp(cmd, "server_set") == 0) {
+        const cJSON *jurl = cJSON_GetObjectItemCaseSensitive(root, "url");
+        const cJSON *jid = cJSON_GetObjectItemCaseSensitive(root, "device_id");
+        const cJSON *jtok = cJSON_GetObjectItemCaseSensitive(root, "token");
+        wifi_mgr_set_server_cfg(
+            cJSON_IsString(jurl) ? jurl->valuestring : NULL,
+            cJSON_IsString(jid) ? jid->valuestring : NULL,
+            cJSON_IsString(jtok) ? jtok->valuestring : NULL);
+        ws_direct_notify_config_changed();
+        emit_log("Server cfg saved");
+        ble_agent_tx_notify("{\"ok\":true,\"cmd\":\"server_set\"}");
         return;
     }
     if (strcmp(cmd, "set_time") == 0) {

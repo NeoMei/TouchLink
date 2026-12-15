@@ -15,11 +15,27 @@ logger = logging.getLogger("agent_server.bootstrap")
 DEMO_TENANT_API_KEY = "tk_demo_local_dev_key"
 DEMO_DEVICE_ID = "touchlink-demo-01"
 DEMO_DEVICE_TOKEN = "devtok_demo_local_dev_token"
+DEMO_ESP_DEVICE_ID = "touchlink-esp-01"
+DEMO_ESP_DEVICE_TOKEN = "devtok_esp_local_dev_token"
 
 
 async def bootstrap_demo_if_empty(db: DatabaseManager) -> None:
-    """Seeds an out-of-the-box multi-AppGroup setup (WeChat + Douyin patrol + Clean-OS demo) on first boot."""
+    """Seeds an out-of-the-box multi-AppGroup setup (WeChat + Douyin patrol + Clean-OS ESP32) on boot."""
     async with db.session_factory() as session:
+        # Ensure standalone ESP32 direct-WS device exists even on upgraded dev DBs
+        esp_dev = await session.get(Device, DEMO_ESP_DEVICE_ID)
+        if esp_dev is None:
+            session.add(
+                Device(
+                    id=DEMO_ESP_DEVICE_ID,
+                    tenant_id=None,
+                    pool_name="clean_hw",
+                    token_hash=hash_secret(DEMO_ESP_DEVICE_TOKEN),
+                    status="offline",
+                )
+            )
+            await session.commit()
+
         cnt = await session.execute(select(func.count(Tenant.id)))
         if (cnt.scalar() or 0) > 0:
             return
@@ -131,7 +147,9 @@ async def bootstrap_demo_if_empty(db: DatabaseManager) -> None:
         logger.info("Bootstrapped default multi-tenant demo configuration:")
         logger.info("  Tenant Code      : %s", tenant.code)
         logger.info("  Tenant X-API-Key : %s", DEMO_TENANT_API_KEY)
-        logger.info("  Device ID        : %s", DEMO_DEVICE_ID)
+        logger.info("  Device ID        : %s (Android App)", DEMO_DEVICE_ID)
         logger.info("  Device Token     : %s", DEMO_DEVICE_TOKEN)
+        logger.info("  ESP32 Direct ID  : %s (Standalone Wi-Fi)", DEMO_ESP_DEVICE_ID)
+        logger.info("  ESP32 Direct Tok : %s", DEMO_ESP_DEVICE_TOKEN)
         logger.info("  Scheduled Job    : %s (every 600s -> %s)", patrol_job.name, patrol_job.email_to)
         logger.info("=" * 68)
