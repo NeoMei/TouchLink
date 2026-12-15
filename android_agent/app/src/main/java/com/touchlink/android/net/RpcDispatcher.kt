@@ -128,10 +128,11 @@ class RpcDispatcher(
     private suspend fun handleObserve(params: JSONObject): JSONObject {
         val includeTree = params.optBoolean("include_tree", true)
         val includeScreenshot = params.optBoolean("include_screenshot", false)
-        val quality = params.optInt("screenshot_quality", 72)
+        val quality = params.optInt("screenshot_quality", 84)
+        val maxDim = params.optInt("screenshot_max_dim", 1440).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
         val maskPwd = params.optBoolean("mask_passwords", true)
-        val obs = observer.collect(includeTree, includeScreenshot, quality, maxNodes, maskPwd)
+        val obs = observer.collect(includeTree, includeScreenshot, quality, maxNodes, maskPwd, maxDim)
         return JSONObject().put("ok", true).put("observation", obs)
     }
 

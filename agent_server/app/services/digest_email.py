@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -15,9 +16,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.security import message_fingerprint
 from app.db.models import DigestBatch, ObservedMessage, Task, utcnow
-from app.handlers.llm_client import ModelClient
+from app.handlers.llm_client import ModelClient, extract_json_object
 
 logger = logging.getLogger("agent_server.digest")
+
+
+def _strip_markdown(text: str) -> str:
+    """Removes raw Markdown bold/italic/heading markers so HTML/plain emails stay clean."""
+    s = re.sub(r"\*\*(.*?)\*\*", r"\1", text)
+    s = re.sub(r"__(.*?)__", r"\1", s)
+    s = re.sub(r"(?<!\*)\*([^\*\n]+)\*(?!\*)", r"\1", s)
+    s = re.sub(r"^#{1,6}\s+", "", s, flags=re.MULTILINE)
+    return s.strip()
 
 
 class DigestEmailService:
@@ -121,13 +131,20 @@ class DigestEmailService:
             await session.commit()
             return batch
 
-        summary_text = await self._build_summary(new_messages, use_llm=batch.use_llm_summary)
+        summary_text, headline, highlights = await self._build_summary(new_messages, use_llm=batch.use_llm_summary)
         now_str = datetime.now(timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
         platforms = sorted({m.platform for m in new_messages})
         plat_cn = " / ".join({"wechat": "微信", "douyin": "抖音"}.get(p, p) for p in platforms)
         subject = f"{batch.email_subject_prefix} {plat_cn} 发现 {len(new_messages)} 条新消息 ({now_str})"
 
-        plain_body, html_body = self._render_email(subject, summary_text, new_messages, now_str)
+        plain_body, html_body = self._render_email(
+            subject=subject,
+            summary_text=summary_text,
+            messages=new_messages,
+            now_str=now_str,
+            headline=headline,
+            highlights=highlights,
+        )
         delivery_status, outbox_path = await self._deliver_email(
             to_email=batch.email_to,
             subject=subject,
@@ -145,7 +162,7 @@ class DigestEmailService:
         await session.commit()
         return batch
 
-    async def _build_summary(self, messages: list[ObservedMessage], use_llm: bool) -> str:
+    async def _build_summary(self, messages: list[ObservedMessage], use_llm: bool) -> tuple[str, str, list[str]]:
         if use_llm and self.llm.is_configured:
             items = [
                 {
@@ -158,12 +175,26 @@ class DigestEmailService:
                 for m in messages
             ]
             sys_prompt = (
-                "你是用户的个人消息助理。请把手机刚刚巡检收集到的微信和抖音新消息整理成简洁清晰的中文要点汇总，"
-                "按重要/待回复优先排序，先给出 2~3 句总体提要，再分平台列出关键联系人与消息内容。不要编造未出现的信息。"
+                "你是用户的个人消息助理。请把手机刚刚巡检收集到的微信和抖音新消息整理成清晰、高信息密度的中文速览。\n"
+                "要求：\n"
+                "1. 必须直接说明**具体消息内容是什么**，不要空泛地只说“有几条未读”；\n"
+                "2. 按“私聊/重要工作群/待回复”优先排序；\n"
+                "3. 严禁使用任何 Markdown 符号（不要出现 **、*、#、`）；\n"
+                "4. 不要编造未出现的信息，严格输出合法 JSON 对象：\n"
+                '{"headline": "1句话总览本轮最关键的新消息内容(20~50字)", "highlights": ["【会话名】具体消息内容要点与建议动作"]}'
             )
             user_prompt = f"新消息 JSON：\n{json.dumps(items, ensure_ascii=False, indent=2)}"
             try:
-                return (await self.llm.complete_text(sys_prompt, user_prompt)).strip()
+                raw = await self.llm.complete_text(sys_prompt, user_prompt, expect_json=True)
+                parsed = extract_json_object(raw)
+                headline = _strip_markdown(str(parsed.get("headline") or "").strip())
+                raw_hl = parsed.get("highlights") or []
+                highlights = [_strip_markdown(str(x).strip()) for x in raw_hl if str(x).strip()]
+                if headline or highlights:
+                    lines = [headline] if headline else []
+                    for h in highlights:
+                        lines.append(f"• {h}")
+                    return "\n".join(lines), headline, highlights
             except Exception as exc:
                 logger.warning("LLM digest summary failed, falling back to template: %s", exc)
 
@@ -172,15 +203,18 @@ class DigestEmailService:
         for m in messages:
             by_platform.setdefault(m.platform, []).append(m)
 
-        lines: list[str] = [f"共检测到 {len(messages)} 条新消息："]
-        for plat, items in by_platform.items():
-            label = {"wechat": "微信", "douyin": "抖音"}.get(plat, plat)
-            lines.append(f"\n【{label}】({len(items)} 条)")
-            for m in items:
-                time_part = f" [{m.msg_time_label}]" if m.msg_time_label else ""
-                unread_part = f" ({m.unread_count}条未读)" if m.unread_count > 1 else ""
-                lines.append(f"- {m.conversation}{unread_part}{time_part}：{m.content}")
-        return "\n".join(lines)
+        plat_parts = [
+            f"{ {'wechat': '微信', 'douyin': '抖音'}.get(p, p) } {len(items)} 条"
+            for p, items in by_platform.items()
+        ]
+        headline = f"本次巡检共发现 {len(messages)} 条新消息（{'，'.join(plat_parts)}），详细内容如下："
+        highlights: list[str] = []
+        for m in messages:
+            time_part = f" · {m.msg_time_label}" if m.msg_time_label else ""
+            unread_part = f"（{m.unread_count}条未读）" if m.unread_count > 1 else ""
+            highlights.append(f"【{m.conversation}】{unread_part}{time_part}：{m.content}")
+        summary_text = "\n".join([headline] + [f"• {h}" for h in highlights])
+        return summary_text, headline, highlights
 
     @staticmethod
     def _render_email(
@@ -188,50 +222,111 @@ class DigestEmailService:
         summary_text: str,
         messages: list[ObservedMessage],
         now_str: str,
+        headline: str = "",
+        highlights: list[str] | None = None,
     ) -> tuple[str, str]:
-        plain_body = f"{subject}\n巡检时间：{now_str}\n\n{summary_text}\n"
-
-        rows_html: list[str] = []
+        plain_lines = [subject, f"巡检时间：{now_str}", ""]
+        if headline:
+            plain_lines.append(headline)
+        if highlights:
+            for h in highlights:
+                plain_lines.append(f"  - {h}")
+        else:
+            plain_lines.append(summary_text)
+        plain_lines.append("\n--- 消息明细 ---")
         for m in messages:
-            plat_badge = "微信" if m.platform == "wechat" else ("抖音" if m.platform == "douyin" else m.platform)
-            badge_bg = "#07C160" if m.platform == "wechat" else ("#111827" if m.platform == "douyin" else "#3B82F6")
-            rows_html.append(
+            plat_cn = "微信" if m.platform == "wechat" else ("抖音" if m.platform == "douyin" else m.platform)
+            t_str = f" [{m.msg_time_label}]" if m.msg_time_label else ""
+            u_str = f" ({m.unread_count}条未读)" if m.unread_count > 1 else ""
+            plain_lines.append(f"[{plat_cn}] {m.conversation}{u_str}{t_str}\n    {m.content}")
+        plain_body = "\n".join(plain_lines) + "\n"
+
+        # Group messages by platform for clean visual sections
+        by_platform: dict[str, list[ObservedMessage]] = {}
+        for m in messages:
+            by_platform.setdefault(m.platform, []).append(m)
+
+        sections_html: list[str] = []
+        for plat, items in by_platform.items():
+            plat_label = "微信" if plat == "wechat" else ("抖音" if plat == "douyin" else plat)
+            badge_bg = "#07C160" if plat == "wechat" else ("#111827" if plat == "douyin" else "#2563EB")
+
+            cards: list[str] = []
+            for m in items:
+                unread_pill = (
+                    f'<span style="display:inline-block;margin-left:8px;padding:1px 8px;border-radius:999px;'
+                    f'background:#FEE2E2;color:#B91C1C;font-size:11px;font-weight:600;vertical-align:middle;">'
+                    f'{m.unread_count} 条未读</span>'
+                    if m.unread_count > 0
+                    else ""
+                )
+                time_html = (
+                    f'<span style="color:#64748B;font-size:12px;white-space:nowrap;">{html.escape(m.msg_time_label)}</span>'
+                    if m.msg_time_label
+                    else ""
+                )
+                cards.append(
+                    f"""
+                    <div style="border:1px solid #E2E8F0;border-radius:10px;padding:14px 16px;margin-bottom:10px;background:#FFFFFF;">
+                      <table role="presentation" style="width:100%;border-collapse:collapse;">
+                        <tr>
+                          <td style="padding:0;vertical-align:middle;">
+                            <span style="font-size:15px;font-weight:700;color:#0F172A;vertical-align:middle;">{html.escape(m.conversation)}</span>{unread_pill}
+                          </td>
+                          <td style="padding:0;text-align:right;vertical-align:middle;">{time_html}</td>
+                        </tr>
+                      </table>
+                      <div style="margin-top:8px;padding:10px 12px;background:#F8FAFC;border-radius:8px;font-size:14px;line-height:1.65;color:#1E293B;word-break:break-word;">
+                        {html.escape(m.content)}
+                      </div>
+                    </div>
+                    """
+                )
+
+            sections_html.append(
                 f"""
-                <tr>
-                  <td style="padding:10px;border-bottom:1px solid #e5e7eb;">
-                    <span style="display:inline-block;padding:2px 8px;border-radius:999px;background:{badge_bg};color:#fff;font-size:12px;">{html.escape(plat_badge)}</span>
-                  </td>
-                  <td style="padding:10px;border-bottom:1px solid #e5e7eb;font-weight:600;">{html.escape(m.conversation)}</td>
-                  <td style="padding:10px;border-bottom:1px solid #e5e7eb;">{html.escape(m.content)}</td>
-                  <td style="padding:10px;border-bottom:1px solid #e5e7eb;color:#6b7280;font-size:12px;">{html.escape(m.msg_time_label or "-")}</td>
-                </tr>
+                <div style="margin-top:22px;">
+                  <div style="margin-bottom:10px;">
+                    <span style="display:inline-block;padding:3px 10px;border-radius:999px;background:{badge_bg};color:#FFFFFF;font-size:12px;font-weight:700;vertical-align:middle;">{html.escape(plat_label)}</span>
+                    <span style="margin-left:8px;font-size:13px;color:#64748B;vertical-align:middle;">共 {len(items)} 个未读会话</span>
+                  </div>
+                  {''.join(cards)}
+                </div>
                 """
             )
 
-        summary_html = html.escape(summary_text).replace("\n", "<br>")
+        hl_items = highlights or []
+        if hl_items:
+            hl_list_html = "".join(
+                f'<li style="margin:6px 0;color:#334155;font-size:13.5px;line-height:1.65;">{html.escape(h)}</li>'
+                for h in hl_items
+            )
+            highlights_block = f'<ul style="margin:8px 0 0 0;padding-left:18px;">{hl_list_html}</ul>'
+        else:
+            highlights_block = ""
+
+        headline_text = headline or _strip_markdown(summary_text)
         html_body = f"""<!DOCTYPE html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><title>{html.escape(subject)}</title></head>
-<body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#f8fafc;padding:24px;color:#0f172a;">
-  <div style="max-width:680px;margin:0 auto;background:#ffffff;border-radius:12px;padding:24px;box-shadow:0 2px 10px rgba(0,0,0,0.06);">
-    <h2 style="margin:0 0 8px 0;color:#0f172a;">{html.escape(subject)}</h2>
-    <p style="margin:0 0 16px 0;color:#64748b;font-size:13px;">巡检时间：{html.escape(now_str)}</p>
-    <div style="background:#f1f5f9;border-left:4px solid #2563eb;padding:12px 16px;border-radius:6px;margin-bottom:20px;line-height:1.6;">
-      {summary_html}
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(subject)}</title></head>
+<body style="margin:0;padding:24px 12px;background:#F1F5F9;font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei','Segoe UI',sans-serif;color:#0F172A;">
+  <div style="max-width:640px;margin:0 auto;background:#FFFFFF;border-radius:16px;overflow:hidden;border:1px solid #E2E8F0;box-shadow:0 4px 16px rgba(15,23,42,0.06);">
+    <div style="background:#0F172A;padding:20px 24px;color:#FFFFFF;">
+      <div style="font-size:11px;letter-spacing:0.08em;text-transform:uppercase;color:#38BDF8;font-weight:700;">TOUCHLINK · 灵指消息巡检</div>
+      <div style="margin-top:6px;font-size:19px;font-weight:700;line-height:1.35;">发现 {len(messages)} 条未读新消息</div>
+      <div style="margin-top:6px;font-size:12px;color:#94A3B8;">巡检时间：{html.escape(now_str)}</div>
     </div>
-    <table style="width:100%;border-collapse:collapse;font-size:14px;">
-      <thead>
-        <tr style="background:#f8fafc;text-align:left;color:#475569;">
-          <th style="padding:10px;border-bottom:2px solid #e2e8f0;">平台</th>
-          <th style="padding:10px;border-bottom:2px solid #e2e8f0;">会话/联系人</th>
-          <th style="padding:10px;border-bottom:2px solid #e2e8f0;">新消息内容</th>
-          <th style="padding:10px;border-bottom:2px solid #e2e8f0;">时间</th>
-        </tr>
-      </thead>
-      <tbody>
-        {''.join(rows_html)}
-      </tbody>
-    </table>
+    <div style="padding:20px 24px 24px 24px;">
+      <div style="background:#F0F7FF;border:1px solid #DBEAFE;border-left:4px solid #2563EB;border-radius:10px;padding:14px 16px;">
+        <div style="font-size:12px;font-weight:700;color:#1D4ED8;margin-bottom:4px;">智能速览</div>
+        <div style="font-size:14.5px;font-weight:600;color:#0F172A;line-height:1.6;">{html.escape(headline_text)}</div>
+        {highlights_block}
+      </div>
+      {''.join(sections_html)}
+      <div style="margin-top:24px;padding-top:14px;border-top:1px solid #F1F5F9;font-size:12px;color:#94A3B8;text-align:center;">
+        由 TouchLink · 灵指中枢自动巡检并跨轮次去重生成 · 无新消息不打扰
+      </div>
+    </div>
   </div>
 </body>
 </html>"""

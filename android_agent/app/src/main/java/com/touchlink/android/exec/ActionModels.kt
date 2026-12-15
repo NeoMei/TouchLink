@@ -73,9 +73,10 @@ class ObservationCollector(
     suspend fun collect(
         includeTree: Boolean = true,
         includeScreenshot: Boolean = false,
-        screenshotQuality: Int = 72,
+        screenshotQuality: Int = 84,
         maxNodes: Int = 140,
         maskPasswords: Boolean = true,
+        screenshotMaxDim: Int = 1440,
     ): JSONObject {
         val a11y = AgentAccessibilityService.instance
         val envelope = if (includeTree && a11y != null) {
@@ -97,7 +98,10 @@ class ObservationCollector(
         if (includeScreenshot) {
             val cap: ScreenshotCaptureResult = when {
                 a11y != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
-                    val res = a11y.takeScreenshotJpegBase64(quality = screenshotQuality)
+                    val res = a11y.takeScreenshotJpegBase64(
+                        quality = screenshotQuality,
+                        maxDim = screenshotMaxDim,
+                    )
                     if (res.jpegBase64 != null || res.blocked) {
                         res
                     } else if (screenCapture?.isActive() == true) {

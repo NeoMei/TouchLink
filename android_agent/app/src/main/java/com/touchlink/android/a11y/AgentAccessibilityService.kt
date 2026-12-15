@@ -443,7 +443,7 @@ class AgentAccessibilityService : AccessibilityService() {
     /**
      * Zero-prompt on-demand screenshot via Android 11+ (API 30) AccessibilityService API.
      */
-    suspend fun takeScreenshotJpegBase64(quality: Int = 72, maxDim: Int = 720): ScreenshotCaptureResult {
+    suspend fun takeScreenshotJpegBase64(quality: Int = 84, maxDim: Int = 1440): ScreenshotCaptureResult {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return ScreenshotCaptureResult(null, "a11y_unsupported", false)
         }

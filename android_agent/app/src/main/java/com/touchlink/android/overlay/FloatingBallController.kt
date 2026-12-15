@@ -182,11 +182,8 @@ class FloatingBallController(
         card.addView(content, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         card.addView(badgeWrap, LinearLayout.LayoutParams(collapsedSizePx, cardHeightPx))
 
-        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+        val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            flags = flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
-        }
 
         val lp = WindowManager.LayoutParams(
             expandedWidthPx,
@@ -198,9 +195,6 @@ class FloatingBallController(
             gravity = Gravity.TOP or Gravity.END
             x = dp(10)
             y = (screenHeight() * 0.36f).toInt()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                blurBehindRadius = dp(18)
-            }
         }
 
         // Dedicated Stop button (only visible when expanded + running)
@@ -308,8 +302,8 @@ class FloatingBallController(
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(28).toFloat()
-            setColor(Color.parseColor("#8C1E293B"))
-            setStroke(dp(1), Color.parseColor("#66FFFFFF"))
+            setColor(Color.parseColor("#D91E293B"))
+            setStroke(dp(1), Color.parseColor("#55FFFFFF"))
         }
     }
 

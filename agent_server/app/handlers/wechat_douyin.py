@@ -8,22 +8,44 @@ from app.handlers.base import AppGroupConfig, BaseAppGroupHandler, HandlerDecisi
 from app.handlers.llm_client import ModelClient, extract_json_object
 
 
-VISION_MSG_EXTRACT_PROMPT = """你是一个手机消息巡检解析器。请仔细查看这张手机聊天列表截图（微信或抖音消息列表），只提取**带有未读红点或未读数字角标**的会话！
-规则：
-1. 忽略已读会话（没有任何红点或未读数字角标的会话）。
-2. 忽略顶部标题栏、搜索栏、底部导航栏。
-3. 必须严格输出一个合法 JSON 对象，不要输出任何多余解释：
+DEFAULT_WECHAT_IGNORE_CONVS = {
+    "微信",
+    "通讯录",
+    "发现",
+    "我",
+    "搜索",
+    "微信运动",
+    "腾讯新闻",
+    "服务号",
+    "订阅号消息",
+    "微信支付",
+    "微信团队",
+    "公众号",
+    "折叠的群聊",
+    "折叠置顶聊天",
+}
+
+VISION_MSG_EXTRACT_PROMPT = """你是一个高精度的手机聊天列表 OCR 与未读消息解析器。请仔细查看这张手机聊天列表截图（微信或抖音消息列表），只提取**带有未读红点或红色未读数字角标**的真实聊天会话（联系人或群聊）！
+
+提取规则（非常重要）：
+1. **必须逐字读取第二行灰色预览正文（content）**：每个聊天项第一行是深色会话名，紧挨着下方第二行是灰色的小字消息预览（例如 `张三: 明天上午10点开会`、`[2条] 李四: 合同已发邮箱`、`[图片]`、`[语音]`、`[链接] xxx`）。只要图里看得到第二行灰字，就必须完整、原样抄录到 `content` 中！如果第二行有 `[N条]` 前缀，也保留正文并把数字提取到 `unread_count`。
+2. **必须读取右侧时间标签（msg_time_label）**：如 `00:42`、`23:18`、`昨天`、`星期一`，看不到才留空字符串。
+3. **过滤低价值系统通知与已读会话**：
+   - 忽略没有任何红点/未读数字角标的已读会话；
+   - 忽略顶部标题栏、搜索栏、底部导航栏；
+   - 忽略「微信运动」「腾讯新闻」「服务号」「订阅号消息」「微信支付」「微信团队」「折叠的群聊」「公众号」等非真人/非群聊通知。
+4. 严格输出一个合法 JSON 对象，不要输出 Markdown 代码块或任何多余文字：
 {
   "messages": [
     {
-      "conversation": "联系人或群聊名称",
-      "content": "最新一条消息预览文本",
+      "conversation": "联系人或群聊完整名称",
+      "content": "第二行灰色最新消息预览原文（务必逐字提取）",
       "unread_count": 1,
-      "msg_time_label": "时间标签如23:50，没有则留空字符串"
+      "msg_time_label": "右侧时间标签如00:42"
     }
   ]
 }
-如果屏幕上没有任何未读红点/角标，返回 {"messages": []}。
+如果没有符合条件的未读会话，返回 {"messages": []}。
 """
 
 
@@ -31,6 +53,7 @@ async def _extract_unread_via_vision(
     obs: ObservationEnvelope,
     platform: str,
     llm_client: ModelClient | None = None,
+    ignore_titles: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Runs single-shot VLM extraction on an on-demand screenshot when A11y tree is empty."""
     client = llm_client or ModelClient()
@@ -39,7 +62,12 @@ async def _extract_unread_via_vision(
     if not obs.screenshot_b64:
         return [], "vision_skipped_no_screenshot"
 
-    user_prompt = f"当前平台：{'微信' if platform == 'wechat' else '抖音'}。请提取截图中所有带未读标记的会话消息："
+    ignore = ignore_titles or set()
+    user_prompt = (
+        f"当前平台：{'微信' if platform == 'wechat' else '抖音'}。"
+        "请仔细放大阅读截图中每一个带未读红点或数字角标的聊天行，"
+        "务必准确提取：1) 会话名称；2) 紧贴名称下方的灰色消息预览正文原文；3) 未读条数；4) 右侧时间。"
+    )
     raw = await client.complete_vision(
         system_prompt=VISION_MSG_EXTRACT_PROMPT,
         user_prompt=user_prompt,
@@ -56,12 +84,14 @@ async def _extract_unread_via_vision(
         content = str(item.get("content") or "").strip()
         if not conv and not content:
             continue
+        if conv in ignore:
+            continue
         out.append(
             {
                 "platform": platform,
                 "conversation": conv or "未知会话",
                 "sender": conv or "未知会话",
-                "content": content or "(有未读新消息)",
+                "content": content or "(预览未显示具体文本)",
                 "unread_count": max(1, int(item.get("unread_count") or 1)),
                 "msg_time_label": str(item.get("msg_time_label") or "").strip(),
             }
@@ -351,12 +381,18 @@ class WeChatMsgHandler(BaseAppGroupHandler):
                     context_patch={"tapped_tab": True},
                     reason="切换到主微信底部「微信」消息列表页",
                 )
-            ignore = {"微信", "通讯录", "发现", "我", "搜索", "折叠的群聊"}
+            base_ignore = (
+                {"微信", "通讯录", "发现", "我", "搜索", "折叠的群聊"}
+                if cfg.get("include_system_notifications", False)
+                else set(DEFAULT_WECHAT_IGNORE_CONVS)
+            )
+            extra_ignore = {str(x).strip() for x in (cfg.get("ignore_conversations") or []) if str(x).strip()}
+            ignore = base_ignore | extra_ignore
             found = parse_chat_list_messages(obs, platform="wechat", only_unread=only_unread, ignore_titles=ignore)
             extraction_mode = "a11y_tree"
 
             # WeChat on newer Android/ColorOS hides its Accessibility tree (node_count == 0).
-            # Automatically fall back to a single zero-prompt on-demand screenshot + VLM extraction!
+            # Automatically fall back to a single zero-prompt on-demand HD screenshot + VLM extraction!
             if obs.node_count == 0 and not task.context_state.get("vision_tried", False):
                 if not obs.screenshot_b64:
                     return HandlerDecision(
@@ -364,14 +400,20 @@ class WeChatMsgHandler(BaseAppGroupHandler):
                         directive={
                             "include_tree": True,
                             "include_screenshot": True,
-                            "screenshot_quality": 78,
+                            "screenshot_quality": 86,
+                            "screenshot_max_dim": 1600,
                         },
                         context_patch={"vision_tried": True},
-                        reason="微信隐藏无障碍节点树(node_count=0)，自动触发 1 次按需零弹窗截屏走 VLM 提取",
+                        reason="微信隐藏无障碍节点树(node_count=0)，自动触发 1 次高清按需零弹窗截屏走 VLM 提取",
                     )
 
             if obs.node_count == 0 and obs.screenshot_b64:
-                found, extraction_mode = await _extract_unread_via_vision(obs, platform="wechat", llm_client=self.llm)
+                found, extraction_mode = await _extract_unread_via_vision(
+                    obs,
+                    platform="wechat",
+                    llm_client=self.llm,
+                    ignore_titles=ignore,
+                )
             elif obs.node_count == 0 and task.context_state.get("vision_tried", False):
                 extraction_mode = "vision_skipped_no_screenshot"
 
