@@ -538,6 +538,7 @@ async def test_flag_secure_human_intervention_and_emergency_stop(live_server):
                 "target_packages": ["com.tencent.mm"],
                 "required_capabilities": ["intent", "a11y"],
                 "handler_type": "wechat_msg_check",
+                "handler_config_json": {"only_unread": True, "open_unread_chats": True, "max_open_chats": 3},
             },
         )
         dev = (
@@ -670,14 +671,44 @@ async def test_wechat_multiapp_and_empty_a11y_1shot_vlm_fallback(live_server, mo
                         "content": "TouchLink VLM 兜底测试通过！",
                         "unread_count": 2,
                         "msg_time_label": "00:15",
+                        "tap_x": 460,
+                        "tap_y": 240,
                     }
                 ]
             },
             ensure_ascii=False,
         )
 
+    async def fake_complete_vision_router(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        screenshot_b64: str,
+        model_override: str | None = None,
+        expect_json: bool = True,
+        temperature: float = 0.1,
+    ) -> str:
+        if "聊天详情页" in system_prompt:
+            vlm_calls.append({"stage": "detail", "b64_len": len(screenshot_b64)})
+            return json.dumps(
+                {
+                    "chat_title": "架构讨论群",
+                    "messages": [
+                        {
+                            "sender": "王工",
+                            "content": "TouchLink VLM 兜底测试通过！明天上午10点同步生产发布计划。",
+                            "msg_time_label": "00:15",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        return await fake_complete_vision(
+            self, system_prompt, user_prompt, screenshot_b64, model_override, expect_json, temperature
+        )
+
     monkeypatch.setattr(ModelClient, "is_configured", property(lambda self: True))
-    monkeypatch.setattr(ModelClient, "complete_vision", fake_complete_vision)
+    monkeypatch.setattr(ModelClient, "complete_vision", fake_complete_vision_router)
 
     async with httpx.AsyncClient(base_url=base, timeout=15.0) as client:
         ten = (
@@ -697,6 +728,7 @@ async def test_wechat_multiapp_and_empty_a11y_1shot_vlm_fallback(live_server, mo
                 "target_packages": ["com.tencent.mm"],
                 "required_capabilities": ["intent", "a11y"],
                 "handler_type": "wechat_msg_check",
+                "handler_config_json": {"only_unread": True, "open_unread_chats": True, "max_open_chats": 3},
             },
         )
         dev = (
@@ -729,17 +761,33 @@ async def test_wechat_multiapp_and_empty_a11y_1shot_vlm_fallback(live_server, mo
                         },
                     }
                 # Step 2: handler selected primary WeChat -> WeChat opens with hidden A11y tree (node_count=0)
+                if "click_node" in act_types:
+                    return {
+                        "ok": True,
+                        "executor_actual": "a11y",
+                        "latency_ms": 480,
+                        "observation": {
+                            "pkg": "com.tencent.mm",
+                            "activity": "com.tencent.mm.ui.LauncherUI",
+                            "node_count": 0,
+                            "nodes": [],
+                            "screenshot_b64": None,
+                            "screenshot_source": "none",
+                            "screenshot_blocked": False,
+                        },
+                    }
+                # Step 4: handler tapped into unread chat -> returns HD screenshot of chat detail
                 return {
                     "ok": True,
                     "executor_actual": "a11y",
-                    "latency_ms": 480,
+                    "latency_ms": 620,
                     "observation": {
                         "pkg": "com.tencent.mm",
-                        "activity": "com.tencent.mm.ui.LauncherUI",
+                        "activity": "com.tencent.mm.ui.chatting.ChattingUI",
                         "node_count": 0,
                         "nodes": [],
-                        "screenshot_b64": None,
-                        "screenshot_source": "none",
+                        "screenshot_b64": "ZmFrZV9jaGF0X2RldGFpbF9qcGVn",
+                        "screenshot_source": "a11y",
                         "screenshot_blocked": False,
                     },
                 }
@@ -788,14 +836,22 @@ async def test_wechat_multiapp_and_empty_a11y_1shot_vlm_fallback(live_server, mo
             assert digest["status"] == "emailed"
             assert digest["new_message_count"] == 1
             assert digest["messages"][0]["conversation"] == "架构讨论群"
-            assert "VLM 兜底测试通过" in digest["messages"][0]["content"]
-            assert len(vlm_calls) == 1
+            assert "明天上午10点同步生产发布计划" in digest["messages"][0]["content"]
+            assert len(vlm_calls) == 2  # 1 chat list + 1 chat detail
             assert "observe.snapshot" in rpc_trace
+
+            # Verify execution channel audit & sender are rendered in HTML email
+            html_out = Path(digest["outbox_path"]).read_text(encoding="utf-8")
+            assert "王工" in html_out
+            assert "本次操作方式与内容获取通道" in html_out
+            assert "L1 Intent 系统直达" in html_out
+            assert "按需高清截屏 + DeepSeek-Flash 视觉解析" in html_out
 
             tasks = (await client.get("/api/v1/tasks", headers=hdr)).json()
             assert len(tasks) == 1
             detail = (await client.get(f"/api/v1/tasks/{tasks[0]['id']}", headers=hdr)).json()
             assert detail["output_result"]["extraction_mode"] == "vision_extracted"
+            assert detail["output_result"]["opened_chats_count"] == 1
         finally:
             await ws.close()
             await wt

@@ -70,10 +70,10 @@ async def bootstrap_demo_if_empty(db: DatabaseManager) -> None:
             handler_type="wechat_msg_check",
             handler_config_json={
                 "only_unread": True,
-                "open_unread_chats": False,
-                "max_open_chats": 3,
+                "open_unread_chats": True,
+                "max_open_chats": 5,
             },
-            default_max_steps=10,
+            default_max_steps=24,
         )
 
         # AppGroup 2: Douyin new message check (L1 Intent + L2 A11y + automatic ESP32 fallback on video feed)
@@ -95,10 +95,10 @@ async def bootstrap_demo_if_empty(db: DatabaseManager) -> None:
             handler_type="douyin_msg_check",
             handler_config_json={
                 "only_unread": True,
-                "open_unread_chats": False,
-                "max_open_chats": 3,
+                "open_unread_chats": True,
+                "max_open_chats": 5,
             },
-            default_max_steps=10,
+            default_max_steps=24,
         )
 
         # AppGroup 3: Example strict Clean-OS hardware-only pool group
