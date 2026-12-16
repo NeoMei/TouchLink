@@ -1,14 +1,19 @@
 package com.touchlink.android.exec
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.BleConnState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 class Esp32Executor(private val context: Context) {
@@ -18,12 +23,35 @@ class Esp32Executor(private val context: Context) {
     suspend fun ensureReady(): Boolean {
         val ble = AgentRuntime.ble(context)
         if (ble.state.value == BleConnState.READY) return true
-        ble.connectOrScan()
-        repeat(10) {
+        if (ble.state.value == BleConnState.DISCONNECTED) {
+            ble.connectOrScan()
+        }
+        repeat(12) {
             delay(200)
             if (ble.state.value == BleConnState.READY) return true
         }
         return false
+    }
+
+    /** Transforms logical viewport 0..1000 coordinates into physical panel 0..1000 HID digitizer coordinates. */
+    private fun mapForRotation(x: Int, y: Int): Pair<Int, Int> {
+        val rot = AgentAccessibilityService.instance?.getDisplayRotationDegrees() ?: 0
+        val cx = x.coerceIn(0, 1000)
+        val cy = y.coerceIn(0, 1000)
+        return when (rot) {
+            90 -> cy to (1000 - cx)
+            180 -> (1000 - cx) to (1000 - cy)
+            270 -> (1000 - cy) to cx
+            else -> cx to cy
+        }
+    }
+
+    private fun parseAckOk(ack: String?): Boolean {
+        if (ack.isNullOrBlank()) return false
+        return runCatching {
+            val obj = JSONObject(ack)
+            obj.optBoolean("ok", true)
+        }.getOrElse { !ack.contains("\"ok\":false") }
     }
 
     suspend fun execute(
@@ -53,28 +81,31 @@ class Esp32Executor(private val context: Context) {
             "esp_tap", "tap_coord", "click_node" -> {
                 val rawX = overrideCenter?.first ?: action.optInt("x", 500)
                 val rawY = overrideCenter?.second ?: action.optInt("y", 500)
-                val (x, y) = if (overrideCenter != null) rawX to rawY else jitterPt(rawX, rawY)
+                val (jx, jy) = if (overrideCenter != null) rawX to rawY else jitterPt(rawX, rawY)
+                val (x, y) = mapForRotation(jx, jy)
                 val cmd = JSONObject().put("cmd", "tap_abs").put("x", x).put("y", y).toString()
                 val ack = ble.sendCommandAndWait(cmd)
-                val ok = ack != null && !ack.contains("\"ok\":false")
+                val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 tap($x,$y) ok=$ok")
-                ExecResult(ok, "esp32", fallbackReason, "esp_tap($x,$y)", System.currentTimeMillis() - t0, x to y)
+                ExecResult(ok, "esp32", fallbackReason, "esp_tap($x,$y)", System.currentTimeMillis() - t0, jx to jy)
             }
             "esp_double_tap", "double_tap" -> {
-                val (x, y) = jitterPt(overrideCenter?.first ?: action.optInt("x", 500), overrideCenter?.second ?: action.optInt("y", 500))
+                val (jx, jy) = jitterPt(overrideCenter?.first ?: action.optInt("x", 500), overrideCenter?.second ?: action.optInt("y", 500))
+                val (x, y) = mapForRotation(jx, jy)
                 val cmd = JSONObject().put("cmd", "double_tap").put("x", x).put("y", y).toString()
                 val ack = ble.sendCommandAndWait(cmd)
-                val ok = ack != null && !ack.contains("\"ok\":false")
-                ExecResult(ok, "esp32", fallbackReason, "esp_double_tap($x,$y)", System.currentTimeMillis() - t0, x to y)
+                val ok = parseAckOk(ack)
+                ExecResult(ok, "esp32", fallbackReason, "esp_double_tap($x,$y)", System.currentTimeMillis() - t0, jx to jy)
             }
             "esp_long_press", "long_click_node" -> {
-                val (x, y) = jitterPt(overrideCenter?.first ?: action.optInt("x", 500), overrideCenter?.second ?: action.optInt("y", 500))
+                val (jx, jy) = jitterPt(overrideCenter?.first ?: action.optInt("x", 500), overrideCenter?.second ?: action.optInt("y", 500))
+                val (x, y) = mapForRotation(jx, jy)
                 val rawMs = action.optInt("ms", 680).coerceIn(300, 2000)
                 val ms = if (humanize == HumanizeMode.OFF) rawMs else Humanizer.gaussianInt(rawMs.toDouble(), 70.0, 480, 1400)
                 val cmd = JSONObject().put("cmd", "long_press").put("x", x).put("y", y).put("ms", ms).toString()
                 val ack = ble.sendCommandAndWait(cmd, timeoutMs = ms + 2000L)
-                val ok = ack != null && !ack.contains("\"ok\":false")
-                ExecResult(ok, "esp32", fallbackReason, "esp_long_press($x,$y)", System.currentTimeMillis() - t0, x to y)
+                val ok = parseAckOk(ack)
+                ExecResult(ok, "esp32", fallbackReason, "esp_long_press($x,$y)", System.currentTimeMillis() - t0, jx to jy)
             }
             "esp_swipe", "swipe_coord", "scroll_node", "drag" -> {
                 val (rx1, ry1, rx2, ry2) = if (type == "scroll_node") {
@@ -93,26 +124,94 @@ class Esp32Executor(private val context: Context) {
                     )
                 }
                 val defaultMs = if (type == "drag") 650L else 380L
-                val prof = Humanizer.buildSwipeProfile(rx1, ry1, rx2, ry2, action.optLong("ms", defaultMs), humanize)
-                val cmd = JSONObject()
-                    .put("cmd", "swipe")
-                    .put("x1", prof.x1)
-                    .put("y1", prof.y1)
-                    .put("x2", prof.x2)
-                    .put("y2", prof.y2)
-                    .put("ms", prof.durationMs.toInt().coerceIn(120, 1800))
-                    .toString()
-                val ack = ble.sendCommandAndWait(cmd, timeoutMs = prof.durationMs + 2200L)
-                val ok = ack != null && !ack.contains("\"ok\":false")
-                AgentRuntime.log("L3", "ESP32 ${if (type == "drag") "drag" else "swipe"}(${prof.x1},${prof.y1}->${prof.x2},${prof.y2}, ${prof.durationMs}ms) ok=$ok")
+                val reqMs = action.optLong("ms", defaultMs)
+                val precise = action.optBoolean("precise", false)
+
+                // Try unified minimum-jerk touch_stream if it fits within MTU; fallback cleanly to firmware swipe
+                val pts = Humanizer.synthesizeSwipeTrajectory(
+                    rx1, ry1, rx2, ry2, reqMs, humanize, segments = 8, preciseEndStop = precise,
+                )
+                val ptsJson = JSONArray()
+                var prevT = 0L
+                for (pt in pts) {
+                    val dt = (pt.tMs - prevT).coerceAtLeast(0L)
+                    prevT = pt.tMs
+                    val (mx, my) = mapForRotation(pt.x, pt.y)
+                    ptsJson.put(JSONArray().put(dt).put(mx).put(my).put(if (pt.down) 1 else 0))
+                }
+                val streamCmd = JSONObject().put("cmd", "touch_stream").put("pts", ptsJson).toString()
+                var ack: String? = null
+                var ok = false
+                if (streamCmd.toByteArray(Charsets.UTF_8).size <= ble.maxPayloadBytes() - 12) {
+                    ack = ble.sendCommandAndWait(streamCmd, timeoutMs = prevT + 2200L)
+                    ok = parseAckOk(ack)
+                }
+                if (!ok) {
+                    val prof = Humanizer.buildSwipeProfile(rx1, ry1, rx2, ry2, reqMs, humanize)
+                    val (mx1, my1) = mapForRotation(prof.x1, prof.y1)
+                    val (mx2, my2) = mapForRotation(prof.x2, prof.y2)
+                    val cmd = JSONObject()
+                        .put("cmd", "swipe")
+                        .put("x1", mx1)
+                        .put("y1", my1)
+                        .put("x2", mx2)
+                        .put("y2", my2)
+                        .put("ms", prof.durationMs.toInt().coerceIn(120, 1800))
+                        .toString()
+                    ack = ble.sendCommandAndWait(cmd, timeoutMs = prof.durationMs + 2200L)
+                    ok = parseAckOk(ack)
+                }
+                AgentRuntime.log("L3", "ESP32 ${if (type == "drag") "drag" else "swipe"} ok=$ok")
                 ExecResult(ok, "esp32", fallbackReason, "esp_$type", System.currentTimeMillis() - t0)
             }
             "esp_scroll" -> {
                 val v = action.optInt("v", -3)
                 val cmd = JSONObject().put("cmd", "scroll").put("v", v).toString()
                 val ack = ble.sendCommandAndWait(cmd)
-                val ok = ack != null && !ack.contains("\"ok\":false")
+                val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_scroll($v)", System.currentTimeMillis() - t0)
+            }
+            "esp_pinch", "pinch" -> {
+                val rawCx = action.optInt("cx", action.optInt("x", 500))
+                val rawCy = action.optInt("cy", action.optInt("y", 500))
+                val (cx, cy) = mapForRotation(rawCx, rawCy)
+                val dir = if (action.optString("direction", action.optString("dir", "in")).lowercase() == "out") "out" else "in"
+                val rawMs = action.optInt("ms", 400).coerceIn(150, 2000)
+                val ms = if (humanize == HumanizeMode.OFF) rawMs else Humanizer.gaussianInt(rawMs.toDouble(), 55.0, 240, 820)
+                val cmd = JSONObject()
+                    .put("cmd", "pinch")
+                    .put("cx", cx)
+                    .put("cy", cy)
+                    .put("dir", dir)
+                    .put("r1", action.optInt("r1", 80))
+                    .put("r2", action.optInt("r2", 280))
+                    .put("ms", ms)
+                    .put("angle", action.optInt("angle", 45))
+                    .toString()
+                val ack = ble.sendCommandAndWait(cmd, timeoutMs = ms + 2200L)
+                val ok = parseAckOk(ack)
+                AgentRuntime.log("L3", "ESP32 pinch($dir, $cx,$cy, ${ms}ms) ok=$ok")
+                ExecResult(ok, "esp32", fallbackReason, "esp_pinch($dir)", System.currentTimeMillis() - t0)
+            }
+            "esp_rotate", "rotate" -> {
+                val rawCx = action.optInt("cx", action.optInt("x", 500))
+                val rawCy = action.optInt("cy", action.optInt("y", 500))
+                val (cx, cy) = mapForRotation(rawCx, rawCy)
+                val r = action.optInt("r", 180).coerceIn(60, 340)
+                val deg = action.optInt("deg", 90).coerceIn(-360, 360)
+                val ms = action.optInt("ms", 450).coerceIn(180, 2000)
+                val cmd = JSONObject()
+                    .put("cmd", "rotate")
+                    .put("cx", cx)
+                    .put("cy", cy)
+                    .put("r", r)
+                    .put("deg", deg)
+                    .put("ms", ms)
+                    .toString()
+                val ack = ble.sendCommandAndWait(cmd, timeoutMs = ms + 2200L)
+                val ok = parseAckOk(ack)
+                AgentRuntime.log("L3", "ESP32 rotate(${deg}deg, $cx,$cy, ${ms}ms) ok=$ok")
+                ExecResult(ok, "esp32", fallbackReason, "esp_rotate($deg)", System.currentTimeMillis() - t0)
             }
             "esp_paste_text", "set_text" -> {
                 val focusX = overrideCenter?.first ?: if (action.has("x")) action.optInt("x") else null
@@ -149,18 +248,44 @@ class Esp32Executor(private val context: Context) {
                 val ack: String? = if (isPureAscii && text.length <= 48 && (action.optBoolean("direct_type", false) || humanize == HumanizeMode.STEALTH)) {
                     ble.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
                 } else {
-                    val clipOk = runCatching {
+                    val clipOk = try {
                         withContext(Dispatchers.Main) {
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("touchlink", text))
+                            val clip = ClipData.newPlainText("touchlink", text)
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                clip.description.extras = PersistableBundle().apply {
+                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                }
+                            }
+                            cm.setPrimaryClip(clip)
                         }
                         true
-                    }.getOrDefault(false)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        false
+                    }
 
                     if (clipOk) {
                         delay(Humanizer.keyCadenceDelayMs(humanize))
                         val pasteCmd = JSONObject().put("cmd", "key").put("mod", 1).put("code", 25).toString()
-                        ble.sendCommandAndWait(pasteCmd)
+                        val pasteAck = ble.sendCommandAndWait(pasteCmd)
+                        // Best-effort clipboard hygiene after paste
+                        delay(80L)
+                        try {
+                            withContext(Dispatchers.Main) {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                                    cm.clearPrimaryClip()
+                                } else {
+                                    cm.setPrimaryClip(ClipData.newPlainText("touchlink", ""))
+                                }
+                            }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                        }
+                        pasteAck
                     } else if (isPureAscii && text.length <= 64) {
                         ble.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
                     } else {
@@ -173,9 +298,9 @@ class Esp32Executor(private val context: Context) {
                     val enterCmd = JSONObject().put("cmd", "key").put("mod", 0).put("code", 40).toString()
                     ble.sendCommandAndWait(enterCmd)
                 }
-                val ok = ack != null && !ack.contains("\"ok\":false")
-                AgentRuntime.log("L3", "ESP32 paste_text(${text.take(12)}, clear=$clearFirst) ok=$ok")
-                ExecResult(ok, "esp32", fallbackReason, "esp_paste(${text.take(12)})", System.currentTimeMillis() - t0)
+                val ok = parseAckOk(ack)
+                AgentRuntime.log("L3", "ESP32 paste_text(len=${text.length}, clear=$clearFirst) ok=$ok")
+                ExecResult(ok, "esp32", fallbackReason, "esp_paste(len=${text.length})", System.currentTimeMillis() - t0)
             }
             "esp_text" -> {
                 val s = action.optString("text", action.optString("s", ""))
@@ -224,6 +349,6 @@ class Esp32Executor(private val context: Context) {
     }
 
     fun emergencyStop() {
-        AgentRuntime.ble(context).sendCommand("stop")
+        AgentRuntime.ble(context).sendEmergencyStopWithRetry()
     }
 }

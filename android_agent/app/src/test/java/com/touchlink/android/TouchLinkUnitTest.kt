@@ -1,0 +1,104 @@
+package com.touchlink.android
+
+import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.a11y.UiTreeExtractor
+import com.touchlink.android.a11y.UiTreeSnapshot
+import com.touchlink.android.exec.ExecPolicy
+import com.touchlink.android.exec.HumanizeMode
+import com.touchlink.android.exec.Humanizer
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import kotlin.random.Random
+
+class TouchLinkUnitTest {
+
+    @Test
+    fun minimumJerkIsMonotonicAndSmoothAtEndpoints() {
+        assertEquals(0.0, Humanizer.minimumJerk(0.0), 1e-9)
+        assertEquals(0.5, Humanizer.minimumJerk(0.5), 1e-9)
+        assertEquals(1.0, Humanizer.minimumJerk(1.0), 1e-9)
+        var prev = -1.0
+        for (i in 0..20) {
+            val v = Humanizer.minimumJerk(i / 20.0)
+            assertTrue("Expected monotonic progression at step $i", v >= prev)
+            prev = v
+        }
+        // Slow start & slow end compared to mid-swipe
+        val dStart = Humanizer.minimumJerk(0.1) - Humanizer.minimumJerk(0.0)
+        val dMid = Humanizer.minimumJerk(0.55) - Humanizer.minimumJerk(0.45)
+        val dEnd = Humanizer.minimumJerk(1.0) - Humanizer.minimumJerk(0.9)
+        assertTrue(dMid > dStart * 3.0)
+        assertTrue(dMid > dEnd * 3.0)
+    }
+
+    @Test
+    fun trajectorySynthesisIsMonotonicBoundedAndSupportsPreciseStop() {
+        Humanizer.resetSession(Random(42))
+        val pts = Humanizer.synthesizeSwipeTrajectory(
+            x1 = 500, y1 = 800, x2 = 500, y2 = 200,
+            requestedMs = 400L, mode = HumanizeMode.STEALTH,
+            segments = 8, preciseEndStop = true,
+        )
+        // start + 8 segments + precise dwell + finger up = 11 points
+        assertEquals(11, pts.size)
+        assertTrue(pts.first().down)
+        assertFalse(pts.last().down)
+        // Precise dwell point repeats destination coordinates before lift
+        assertEquals(pts[pts.size - 3].x, pts[pts.size - 2].x)
+        assertEquals(pts[pts.size - 3].y, pts[pts.size - 2].y)
+        assertTrue(pts[pts.size - 2].tMs > pts[pts.size - 3].tMs)
+
+        for (i in 1 until pts.size) {
+            assertTrue(pts[i].tMs >= pts[i - 1].tMs)
+            assertTrue(pts[i].x in 0..1000)
+            assertTrue(pts[i].y in 0..1000)
+        }
+    }
+
+    @Test
+    fun uiDiffDetectsAddedRemovedAndUnchangedStates() {
+        val n1 = UiNodeSummary(1, "TextView", "", "首页", "", intArrayOf(0, 0, 100, 100), listOf("clickable"))
+        val n2 = UiNodeSummary(2, "TextView", "", "消息", "", intArrayOf(100, 0, 200, 100), listOf("clickable"))
+        val n3 = UiNodeSummary(3, "TextView", "", "提交成功", "", intArrayOf(100, 200, 400, 300), emptyList())
+
+        val s1 = UiTreeSnapshot(100L, "com.demo", "Main", 1080, 2400, "hash1", listOf(n1, n2), snapshotId = "snap_1")
+        val s1Same = UiTreeSnapshot(200L, "com.demo", "Main", 1080, 2400, "hash1", listOf(n1, n2), snapshotId = "snap_2")
+        val s2 = UiTreeSnapshot(300L, "com.demo", "Detail", 1080, 2400, "hash2", listOf(n1, n3), snapshotId = "snap_3")
+
+        val noChange = UiTreeExtractor.computeUiDiff(s1, s1Same)
+        assertNotNull(noChange)
+        assertFalse(noChange!!.getBoolean("changed"))
+
+        val diff = UiTreeExtractor.computeUiDiff(s1, s2)
+        assertNotNull(diff)
+        assertTrue(diff!!.getBoolean("changed"))
+        assertEquals("提交成功", diff.getJSONArray("added").getString(0))
+        assertEquals("消息", diff.getJSONArray("removed").getString(0))
+    }
+
+    @Test
+    fun execPolicyParsesSnapshotIdIdempotentAndExpect() {
+        val raw = JSONObject(
+            """
+            {
+              "executor": "auto",
+              "fallback": "esp32",
+              "snapshot_id": "snap_19",
+              "idempotent": false,
+              "deadline_ms": 25000,
+              "expect": {"type": "node_appears", "selector": {"text": "已发送"}, "timeout_ms": 3000}
+            }
+            """.trimIndent()
+        )
+        val policy = ExecPolicy.fromJson(raw)
+        assertEquals("snap_19", policy.snapshotId)
+        assertFalse(policy.idempotent)
+        assertEquals(25000L, policy.deadlineMs)
+        assertNotNull(policy.expect)
+        assertEquals("node_appears", policy.expect!!.getString("type"))
+    }
+}

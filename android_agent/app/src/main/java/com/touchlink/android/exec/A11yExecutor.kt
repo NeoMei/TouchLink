@@ -13,24 +13,29 @@ class A11yExecutor {
 
     fun isAvailable(): Boolean = AgentAccessibilityService.instance != null
 
-    suspend fun execute(action: JSONObject, humanize: HumanizeMode = HumanizeMode.NATURAL): ExecResult {
+    suspend fun execute(
+        action: JSONObject,
+        humanize: HumanizeMode = HumanizeMode.NATURAL,
+        snapshotId: String? = null,
+    ): ExecResult {
         val t0 = System.currentTimeMillis()
         val svc = AgentAccessibilityService.instance
             ?: return ExecResult(
                 ok = false,
                 executorActual = "a11y",
                 fallbackReason = "a11y_disabled",
+                errorCode = "A11Y_OFF",
                 detail = "AccessibilityService not connected",
                 latencyMs = System.currentTimeMillis() - t0,
             )
 
         val type = action.optString("type", "").lowercase()
         return when (type) {
-            "click_node" -> clickNode(svc, action, longClick = false, humanize = humanize, t0 = t0)
-            "long_click_node" -> clickNode(svc, action, longClick = true, humanize = humanize, t0 = t0)
-            "double_tap" -> doubleTap(svc, action, humanize, t0)
-            "set_text" -> setText(svc, action, humanize, t0)
-            "scroll_node" -> scrollNode(svc, action, humanize, t0)
+            "click_node" -> clickNode(svc, action, longClick = false, humanize = humanize, snapshotId = snapshotId, t0 = t0)
+            "long_click_node" -> clickNode(svc, action, longClick = true, humanize = humanize, snapshotId = snapshotId, t0 = t0)
+            "double_tap" -> doubleTap(svc, action, humanize, snapshotId, t0)
+            "set_text" -> setText(svc, action, humanize, snapshotId, t0)
+            "scroll_node" -> scrollNode(svc, action, humanize, snapshotId, t0)
             "wait_node" -> waitNode(svc, action, t0)
             "tap_coord" -> {
                 val rawX = action.optInt("x", 500)
@@ -50,20 +55,22 @@ class A11yExecutor {
                 )
             }
             "swipe_coord" -> {
-                val prof = Humanizer.buildSwipeProfile(
-                    x1 = action.optInt("x1", 500),
-                    y1 = action.optInt("y1", 760),
-                    x2 = action.optInt("x2", 500),
-                    y2 = action.optInt("y2", 260),
-                    requestedMs = action.optLong("ms", 360L),
-                    mode = humanize,
-                )
-                val ok = svc.dispatchNormSwipe(
-                    prof.x1, prof.y1, prof.x2, prof.y2, prof.durationMs,
-                    ctrlX = if (humanize != HumanizeMode.OFF) prof.ctrlX else null,
-                    ctrlY = if (humanize != HumanizeMode.OFF) prof.ctrlY else null,
-                )
-                AgentRuntime.log("L2", "a11y swipe(${prof.x1},${prof.y1}->${prof.x2},${prof.y2}, ${prof.durationMs}ms) ok=$ok")
+                val x1 = action.optInt("x1", 500)
+                val y1 = action.optInt("y1", 760)
+                val x2 = action.optInt("x2", 500)
+                val y2 = action.optInt("y2", 260)
+                val reqMs = action.optLong("ms", 360L)
+                val precise = action.optBoolean("precise", false)
+                val ok = if (humanize != HumanizeMode.OFF || precise) {
+                    val pts = Humanizer.synthesizeSwipeTrajectory(
+                        x1 = x1, y1 = y1, x2 = x2, y2 = y2,
+                        requestedMs = reqMs, mode = humanize, segments = 6, preciseEndStop = precise,
+                    )
+                    svc.dispatchNormTrajectory(pts)
+                } else {
+                    svc.dispatchNormSwipe(x1, y1, x2, y2, reqMs)
+                }
+                AgentRuntime.log("L2", "a11y swipe($x1,$y1->$x2,$y2, precise=$precise) ok=$ok")
                 ExecResult(
                     ok = ok,
                     executorActual = "a11y",
@@ -143,12 +150,13 @@ class A11yExecutor {
         svc: AgentAccessibilityService,
         action: JSONObject,
         humanize: HumanizeMode,
+        snapshotId: String?,
         t0: Long,
     ): ExecResult {
         var target: Pair<Int, Int>? = null
         val selObj = action.optJSONObject("selector")
         if (selObj != null && selObj.length() > 0) {
-            val (node, summary) = svc.findMatchingNode(NodeSelector.fromJson(selObj))
+            val (node, summary) = svc.findMatchingNode(NodeSelector.fromJson(selObj), snapshotId)
             @Suppress("DEPRECATION")
             runCatching { node?.recycle() }
             target = summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
@@ -181,7 +189,9 @@ class A11yExecutor {
             "recents" -> svc.performGlobalNamedAction("recents")
             "enter", "search", "done" -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    val (node, _) = svc.findMatchingNode(NodeSelector(editableOnly = true))
+                    // Prefer currently input-focused editable field instead of first editable node in tree
+                    val node = svc.findFocusedEditableNode()
+                        ?: svc.findMatchingNode(NodeSelector(editableOnly = true)).first
                     if (node != null) {
                         try {
                             node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
@@ -213,10 +223,11 @@ class A11yExecutor {
         action: JSONObject,
         longClick: Boolean,
         humanize: HumanizeMode,
+        snapshotId: String?,
         t0: Long,
     ): ExecResult {
         val selector = NodeSelector.fromJson(action.optJSONObject("selector"))
-        val (node, summary) = svc.findMatchingNode(selector)
+        val (node, summary) = svc.findMatchingNode(selector, snapshotId)
         val touchPoint = summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
             ?: if (action.has("x") && action.has("y")) {
                 Humanizer.jitterCoord(action.optInt("x"), action.optInt("y"), humanize, maxRadius = 6)
@@ -330,6 +341,7 @@ class A11yExecutor {
         svc: AgentAccessibilityService,
         action: JSONObject,
         humanize: HumanizeMode,
+        snapshotId: String?,
         t0: Long,
     ): ExecResult {
         val text = action.optString("text", "")
@@ -342,7 +354,7 @@ class A11yExecutor {
         } else {
             NodeSelector(editableOnly = true)
         }
-        val (node, summary) = svc.findMatchingNode(selector)
+        val (node, summary) = svc.findMatchingNode(selector, snapshotId)
         val center = summary?.let { Humanizer.jitterPointInBounds(it.bounds, humanize) }
             ?: if (action.has("x") && action.has("y")) {
                 Humanizer.jitterCoord(action.optInt("x"), action.optInt("y"), humanize, maxRadius = 6)
@@ -420,32 +432,60 @@ class A11yExecutor {
         svc: AgentAccessibilityService,
         action: JSONObject,
         humanize: HumanizeMode,
+        snapshotId: String?,
         t0: Long,
     ): ExecResult {
         val dir = action.optString("direction", "down").lowercase()
+        val precise = action.optBoolean("precise", false)
         val selObj = action.optJSONObject("selector")
-        val selector = if (selObj != null && selObj.length() > 0) {
+        val hasExplicitSel = selObj != null && selObj.length() > 0
+        val selector = if (hasExplicitSel) {
             NodeSelector.fromJson(selObj)
         } else {
             NodeSelector(scrollableOnly = true)
         }
 
-        val (x1, y1, x2, y2) = when (dir) {
+        // Compute swipe coordinates inside the matched container bounds when a selector is given!
+        var (x1, y1, x2, y2) = when (dir) {
             "up" -> listOf(510, 310, 495, 750)
             "left" -> listOf(810, 510, 190, 495)
             "right" -> listOf(190, 510, 810, 495)
             else -> listOf(515, 755, 495, 305)
         }
+        val (matchedNode, matchedSummary) = svc.findMatchingNode(selector, snapshotId)
+        if (matchedSummary != null && matchedSummary.bounds.size == 4) {
+            val b = matchedSummary.bounds
+            val w = (b[2] - b[0]).coerceAtLeast(100)
+            val h = (b[3] - b[1]).coerceAtLeast(100)
+            val cx = (b[0] + b[2]) / 2
+            val cy = (b[1] + b[3]) / 2
+            val padX = (w * 0.18).toInt().coerceAtLeast(20)
+            val padY = (h * 0.18).toInt().coerceAtLeast(20)
+            val coords = when (dir) {
+                "up" -> listOf(cx, b[1] + padY, cx, b[3] - padY)
+                "left" -> listOf(b[2] - padX, cy, b[0] + padX, cy)
+                "right" -> listOf(b[0] + padX, cy, b[2] - padX, cy)
+                else -> listOf(cx, b[3] - padY, cx, b[1] + padY)
+            }
+            x1 = coords[0].coerceIn(20, 980)
+            y1 = coords[1].coerceIn(40, 960)
+            x2 = coords[2].coerceIn(20, 980)
+            y2 = coords[3].coerceIn(40, 960)
+        }
 
-        // In humanized modes, prefer curved Bezier touch swipe (real finger scroll events) over synthetic ACTION_SCROLL
+        // In humanized modes (unless deterministic precise=true without gesture), dispatch minimum-jerk variable-velocity trajectory
         if (humanize != HumanizeMode.OFF) {
-            val prof = Humanizer.buildSwipeProfile(x1, y1, x2, y2, requestedMs = 420L, mode = humanize)
-            val ok = svc.dispatchNormSwipe(
-                prof.x1, prof.y1, prof.x2, prof.y2, prof.durationMs,
-                ctrlX = prof.ctrlX,
-                ctrlY = prof.ctrlY,
+            @Suppress("DEPRECATION")
+            runCatching { matchedNode?.recycle() }
+            val pts = Humanizer.synthesizeSwipeTrajectory(
+                x1 = x1, y1 = y1, x2 = x2, y2 = y2,
+                requestedMs = action.optLong("ms", 420L),
+                mode = humanize,
+                segments = 6,
+                preciseEndStop = precise,
             )
-            AgentRuntime.log("L2", "human_scroll($dir, ${prof.durationMs}ms) ok=$ok")
+            val ok = svc.dispatchNormTrajectory(pts)
+            AgentRuntime.log("L2", "human_scroll($dir, precise=$precise) ok=$ok")
             return ExecResult(
                 ok = ok,
                 executorActual = "a11y",
@@ -456,22 +496,22 @@ class A11yExecutor {
         }
 
         var ok = false
-        val (node, _) = svc.findMatchingNode(selector)
-        if (node != null) {
+        if (matchedNode != null) {
             try {
                 val actId = if (dir == "up" || dir == "right") {
                     AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
                 } else {
                     AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
                 }
-                ok = node.performAction(actId)
+                ok = matchedNode.performAction(actId)
             } finally {
                 @Suppress("DEPRECATION")
-                runCatching { node.recycle() }
+                runCatching { matchedNode.recycle() }
             }
         }
         if (!ok) {
-            ok = svc.dispatchNormSwipe(x1, y1, x2, y2, 300L)
+            val pts = Humanizer.synthesizeSwipeTrajectory(x1, y1, x2, y2, 320L, HumanizeMode.OFF, segments = 5, preciseEndStop = precise)
+            ok = svc.dispatchNormTrajectory(pts)
         }
         AgentRuntime.log("L2", "scroll_node($dir) ok=$ok")
         return ExecResult(
@@ -481,6 +521,47 @@ class A11yExecutor {
             detail = "scroll($dir)",
             latencyMs = System.currentTimeMillis() - t0,
         )
+    }
+
+    /**
+     * Local post-condition assertion (`expect: {type, selector, package, timeout_ms}`) so the phone
+     * verifies whether an action actually achieved its intended UI outcome without extra server round-trips.
+     */
+    suspend fun verifyExpect(expect: JSONObject, beforeTreeHash: String? = null): Boolean {
+        val svc = AgentAccessibilityService.instance ?: return false
+        val type = expect.optString("type", "").lowercase()
+        val timeoutMs = expect.optLong("timeout_ms", 2500L).coerceIn(200L, 12_000L)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        val selObj = expect.optJSONObject("selector")
+        val targetPkg = expect.optString("package", "").trim()
+
+        while (System.currentTimeMillis() <= deadline) {
+            val met = when (type) {
+                "node_appears" -> {
+                    val (node, _) = svc.findMatchingNode(NodeSelector.fromJson(selObj))
+                    val found = node != null
+                    @Suppress("DEPRECATION")
+                    runCatching { node?.recycle() }
+                    found
+                }
+                "node_gone" -> {
+                    val (node, _) = svc.findMatchingNode(NodeSelector.fromJson(selObj))
+                    val gone = node == null
+                    @Suppress("DEPRECATION")
+                    runCatching { node?.recycle() }
+                    gone
+                }
+                "pkg_is" -> targetPkg.isNotEmpty() && AgentAccessibilityService.currentPackage.value == targetPkg
+                "text_changed", "ui_changed" -> {
+                    if (beforeTreeHash.isNullOrEmpty()) true
+                    else svc.captureUiTree(maxNodes = 90, updateCache = false).treeHash != beforeTreeHash
+                }
+                else -> true
+            }
+            if (met) return true
+            delay(180L)
+        }
+        return false
     }
 
     private suspend fun waitNode(

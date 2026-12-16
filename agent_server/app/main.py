@@ -49,9 +49,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        settings.validate_runtime_config()
         await db_mgr.init_db()
         if do_bootstrap:
             await bootstrap_demo_if_empty(db_mgr)
+        await dispatcher.reconcile_orphaned_tasks()
         if start_background_loops:
             dispatcher.start()
             cron.start()
@@ -60,13 +62,25 @@ def create_app(
         finally:
             await cron.stop()
             await dispatcher.stop()
+            await webhooks.close()
+            # Close shared LLM client pools if present on handlers
+            for h in getattr(handlers, "_handlers", {}).values():
+                llm = getattr(h, "llm", None)
+                if llm is not None and hasattr(llm, "close"):
+                    try:
+                        await llm.close()
+                    except Exception:
+                        pass
             await lease_backend.close()
             await db_mgr.close()
 
     app = FastAPI(
         title="TouchLink Server · 灵指中枢",
-        version="0.3.0",
+        version="0.4.0",
         description="TouchLink（灵指）多租户混合执行手机 Agent 控制面（L1 Intent + L2 Accessibility + L3 ESP32 BLE HID）",
+        docs_url=None if settings.is_prod else "/docs",
+        redoc_url=None if settings.is_prod else "/redoc",
+        openapi_url=None if settings.is_prod else "/openapi.json",
         lifespan=lifespan,
     )
 
@@ -89,10 +103,32 @@ def create_app(
     app.include_router(ws_device.router)
 
     @app.get("/health")
+    @app.get("/healthz")
     async def health():
         return {
             "status": "ok",
+            "env": settings.app_env,
             "online_devices": len(ws_hub.connected_device_ids()),
+            "active_tasks": len(dispatcher._running_jobs),
+        }
+
+    @app.get("/readyz")
+    async def readyz():
+        # Verify DB connectivity with a lightweight query
+        from sqlalchemy import text
+
+        async with db_mgr.session_factory() as session:
+            await session.execute(text("SELECT 1"))
+        return {"ready": True, "online_devices": len(ws_hub.connected_device_ids())}
+
+    @app.get("/metrics")
+    async def metrics():
+        brain = handlers._handlers.get("agentic_mobile")
+        llm_stats = brain.llm.metrics_snapshot() if brain and hasattr(brain, "llm") and hasattr(brain.llm, "metrics_snapshot") else {}
+        return {
+            "ws": ws_hub.metrics_snapshot(),
+            "dispatcher": dispatcher.metrics_snapshot(),
+            "llm": llm_stats,
         }
 
     return app

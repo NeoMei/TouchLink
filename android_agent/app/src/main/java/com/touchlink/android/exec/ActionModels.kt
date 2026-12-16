@@ -7,6 +7,7 @@ import android.view.WindowManager
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.a11y.ScreenshotCaptureResult
 import com.touchlink.android.a11y.SomAnnotator
+import com.touchlink.android.a11y.UiTreeExtractor
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.capture.ScreenCaptureManager
 import org.json.JSONArray
@@ -23,6 +24,10 @@ data class ExecPolicy(
     val esp32OnlyPackages: Set<String> = emptySet(),
     val jitterMinMs: Long = 0L,
     val jitterMaxMs: Long = 0L,
+    val snapshotId: String? = null,
+    val idempotent: Boolean = true,
+    val expect: JSONObject? = null,
+    val deadlineMs: Long = 0L,
 ) {
     companion object {
         fun fromJson(obj: JSONObject?): ExecPolicy {
@@ -49,6 +54,10 @@ data class ExecPolicy(
                 esp32OnlyPackages = pkgSet,
                 jitterMinMs = jMin.coerceIn(0L, 1500L),
                 jitterMaxMs = jMax.coerceIn(jMin.coerceIn(0L, 1500L), 2500L),
+                snapshotId = obj.optString("snapshot_id", "").ifBlank { null },
+                idempotent = obj.optBoolean("idempotent", true),
+                expect = obj.optJSONObject("expect"),
+                deadlineMs = obj.optLong("deadline_ms", 0L).coerceIn(0L, 180_000L),
             )
         }
     }
@@ -62,11 +71,15 @@ data class ExecResult(
     val latencyMs: Long = 0L,
     val resolvedCenterNorm: Pair<Int, Int>? = null,
     val data: JSONObject? = null,
+    val expectMet: Boolean? = null,
+    val errorCode: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("ok", ok)
         put("executor_actual", executorActual)
         if (!fallbackReason.isNullOrBlank()) put("fallback_reason", fallbackReason)
+        if (!errorCode.isNullOrBlank()) put("error_code", errorCode)
+        if (expectMet != null) put("expect_met", expectMet)
         if (detail.isNotBlank()) put("detail", detail)
         put("latency_ms", latencyMs)
         if (data != null) put("data", data)
@@ -85,6 +98,12 @@ class ObservationCollector(
     private val context: Context,
     private val screenCapture: ScreenCaptureManager?,
 ) {
+    @Volatile
+    private var previousObservedSnapshot: UiTreeSnapshot? = null
+
+    @Volatile
+    private var lastEventCursorMs: Long = 0L
+
     suspend fun collect(
         includeTree: Boolean = true,
         includeScreenshot: Boolean = false,
@@ -116,13 +135,17 @@ class ObservationCollector(
     ): CollectedObservation {
         val a11y = AgentAccessibilityService.instance
         val snap: UiTreeSnapshot? = if (includeTree && a11y != null) {
-            a11y.captureUiTree(maxNodes = maxNodes, maskPasswords = maskPasswords)
+            a11y.captureUiTree(maxNodes = maxNodes, maskPasswords = maskPasswords, updateCache = true)
         } else {
             null
         }
 
         val envelope = if (snap != null) {
-            snap.toJson()
+            snap.toJson().apply {
+                val diff = UiTreeExtractor.computeUiDiff(previousObservedSnapshot, snap)
+                if (diff != null) put("ui_diff", diff)
+                previousObservedSnapshot = snap
+            }
         } else {
             val (w, h) = getDisplaySize()
             JSONObject().apply {
@@ -136,6 +159,20 @@ class ObservationCollector(
                 put("ime_visible", false)
                 put("window_count", 0)
                 put("nodes", JSONArray())
+            }
+        }
+
+        // Attach recent Toasts and system action feedback events since previous observation
+        if (a11y != null) {
+            val toasts = a11y.getRecentToasts(windowMs = 8_000L)
+            if (toasts.isNotEmpty()) {
+                envelope.put("recent_toasts", JSONArray(toasts))
+            }
+            val nowMs = System.currentTimeMillis()
+            val evts = a11y.eventsSince(lastEventCursorMs)
+            lastEventCursorMs = nowMs
+            if (evts.isNotEmpty()) {
+                envelope.put("last_action_events", JSONArray(evts.takeLast(12)))
             }
         }
 

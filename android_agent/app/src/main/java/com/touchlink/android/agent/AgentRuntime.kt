@@ -30,6 +30,9 @@ object AgentRuntime {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
+    private val _devicePaused = MutableStateFlow(false)
+    val devicePaused: StateFlow<Boolean> = _devicePaused.asStateFlow()
+
     private val _activeTaskId = MutableStateFlow<String?>(null)
     val activeTaskId: StateFlow<String?> = _activeTaskId.asStateFlow()
 
@@ -45,7 +48,12 @@ object AgentRuntime {
     private val _logs = MutableStateFlow<List<LogLine>>(emptyList())
     val logs: StateFlow<List<LogLine>> = _logs.asStateFlow()
 
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val logLock = Any()
+    private val timeFmt = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss", Locale.US) }
+
+    fun setDevicePaused(paused: Boolean) {
+        _devicePaused.value = paused
+    }
 
     fun ble(context: Context): EspAgentBleClient {
         return bleClient ?: synchronized(this) {
@@ -118,6 +126,7 @@ object AgentRuntime {
             if (bleReady) {
                 add("esp32_hid")
                 if (touchReady) add("esp32_touch")
+                if (ble.espMultitouchReady.value) add("esp32_multitouch")
             }
         }
     }
@@ -125,16 +134,20 @@ object AgentRuntime {
     fun log(tag: String, message: String) {
         android.util.Log.i("TouchLink", "[$tag] $message")
         val entry = LogLine(
-            time = timeFmt.format(Date()),
+            time = timeFmt.get()!!.format(Date()),
             tag = tag,
             message = message,
         )
-        val cur = _logs.value
-        val next = if (cur.size >= 200) cur.drop(cur.size - 199) + entry else cur + entry
-        _logs.value = next
+        synchronized(logLock) {
+            val cur = _logs.value
+            val next = if (cur.size >= 200) cur.drop(cur.size - 199) + entry else cur + entry
+            _logs.value = next
+        }
     }
 
     fun clearLogs() {
-        _logs.value = emptyList()
+        synchronized(logLock) {
+            _logs.value = emptyList()
+        }
     }
 }

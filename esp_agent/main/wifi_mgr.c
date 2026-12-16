@@ -9,10 +9,11 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_sntp.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/portmacro.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 
@@ -24,7 +25,17 @@ static const char *TAG = "wifi_mgr";
 #define DEFAULT_SRV_DEVID  "touchlink-esp-01"
 #define DEFAULT_SRV_TOKEN  "devtok_esp_local_dev_token"
 
-static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+static SemaphoreHandle_t s_lock = NULL;
+
+static inline void lock_state(void)
+{
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+}
+
+static inline void unlock_state(void)
+{
+    if (s_lock) xSemaphoreGive(s_lock);
+}
 
 static wifi_mgr_status_t s_status = {
     .state = WIFI_MGR_DISCONNECTED,
@@ -97,9 +108,9 @@ static void on_sntp_sync(struct timeval *tv)
     if (!tv || tv->tv_sec < 1700000000LL) return;
     /* Sync SNTP UTC time into onboard PCF85063 RTC with UTC+8 default offset */
     board_rtc_set_unix((int64_t)tv->tv_sec, 28800);
-    portENTER_CRITICAL(&s_mux);
+    lock_state();
     s_status.ntp_synced = true;
-    portEXIT_CRITICAL(&s_mux);
+    unlock_state();
     ESP_LOGI(TAG, "SNTP synced -> PCF85063 RTC updated (ts=%lld)", (long long)tv->tv_sec);
 }
 
@@ -125,11 +136,11 @@ static void apply_sta_config_and_connect(const char *ssid, const char *pass)
 
     esp_wifi_disconnect();
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_config(WIFI_IF_STA, &cfg));
-    portENTER_CRITICAL(&s_mux);
+    lock_state();
     s_status.state = WIFI_MGR_CONNECTING;
     snprintf(s_status.ssid, sizeof(s_status.ssid), "%s", ssid);
     s_status.ip[0] = '\0';
-    portEXIT_CRITICAL(&s_mux);
+    unlock_state();
 
     esp_err_t rc = esp_wifi_connect();
     if (rc != ESP_OK) {
@@ -140,14 +151,16 @@ static void apply_sta_config_and_connect(const char *ssid, const char *pass)
 static void wifi_reconnect_worker(void *arg)
 {
     (void)arg;
+    uint32_t backoff_ms = 4000;
     while (1) {
-        vTaskDelay(pdMS_TO_TICKS(8000));
+        uint32_t jitter_ms = esp_random() % 1200U;
+        vTaskDelay(pdMS_TO_TICKS(backoff_ms + jitter_ms));
         bool need_retry = false;
         bool is_connected = false;
         char ssid_copy[33] = "";
         char pass_copy[65] = "";
 
-        portENTER_CRITICAL(&s_mux);
+        lock_state();
         if (s_auto_reconnect && !s_status.scanning && s_status.state == WIFI_MGR_DISCONNECTED && s_saved_ssid[0] != '\0') {
             need_retry = true;
             snprintf(ssid_copy, sizeof(ssid_copy), "%s", s_saved_ssid);
@@ -155,18 +168,20 @@ static void wifi_reconnect_worker(void *arg)
         } else if (s_status.state == WIFI_MGR_CONNECTED) {
             is_connected = true;
         }
-        portEXIT_CRITICAL(&s_mux);
+        unlock_state();
 
         if (is_connected) {
+            backoff_ms = 4000; /* Reset backoff once connected */
             wifi_ap_record_t ap = {0};
             if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-                portENTER_CRITICAL(&s_mux);
+                lock_state();
                 s_status.rssi = ap.rssi;
-                portEXIT_CRITICAL(&s_mux);
+                unlock_state();
             }
         } else if (need_retry && s_wifi_started) {
-            ESP_LOGI(TAG, "Auto-reconnecting Wi-Fi: %s", ssid_copy);
+            ESP_LOGI(TAG, "Auto-reconnecting Wi-Fi: %s (backoff=%ums)", ssid_copy, (unsigned)backoff_ms);
             apply_sta_config_and_connect(ssid_copy, pass_copy);
+            backoff_ms = backoff_ms < 32000 ? backoff_ms * 2 : 32000;
         }
     }
 }
@@ -183,11 +198,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)data;
         ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%d)", ev ? ev->reason : -1);
-        portENTER_CRITICAL(&s_mux);
+        lock_state();
         s_status.state = WIFI_MGR_DISCONNECTED;
         s_status.ip[0] = '\0';
         s_status.rssi = 0;
-        portEXIT_CRITICAL(&s_mux);
+        unlock_state();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
         uint16_t ap_num = 0;
         esp_wifi_scan_get_ap_num(&ap_num);
@@ -222,12 +237,12 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
         free(recs);
 
-        portENTER_CRITICAL(&s_mux);
+        lock_state();
         memcpy(s_scan_aps, parsed, parsed_cnt * sizeof(wifi_mgr_ap_t));
         s_scan_count = parsed_cnt;
         s_scan_seq++;
         s_status.scanning = false;
-        portEXIT_CRITICAL(&s_mux);
+        unlock_state();
         ESP_LOGI(TAG, "Wi-Fi scan complete: %u unique SSIDs", (unsigned)parsed_cnt);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
@@ -236,11 +251,11 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             rssi = ap.rssi;
         }
-        portENTER_CRITICAL(&s_mux);
+        lock_state();
         s_status.state = WIFI_MGR_CONNECTED;
         snprintf(s_status.ip, sizeof(s_status.ip), IPSTR, IP2STR(&ev->ip_info.ip));
         s_status.rssi = rssi;
-        portEXIT_CRITICAL(&s_mux);
+        unlock_state();
         ESP_LOGI(TAG, "Wi-Fi connected: SSID=%s IP=%s RSSI=%d", s_status.ssid, s_status.ip, rssi);
         start_sntp_once();
     }
@@ -248,6 +263,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 
 esp_err_t wifi_mgr_init(void)
 {
+    if (!s_lock) {
+        s_lock = xSemaphoreCreateMutex();
+        if (!s_lock) return ESP_ERR_NO_MEM;
+    }
     load_nvs_config();
 
     ESP_ERROR_CHECK(esp_netif_init());
@@ -280,13 +299,13 @@ esp_err_t wifi_mgr_init(void)
 esp_err_t wifi_mgr_start_scan(void)
 {
     if (!s_wifi_started) return ESP_ERR_INVALID_STATE;
-    portENTER_CRITICAL(&s_mux);
+    lock_state();
     if (s_status.scanning) {
-        portEXIT_CRITICAL(&s_mux);
+        unlock_state();
         return ESP_OK;
     }
     s_status.scanning = true;
-    portEXIT_CRITICAL(&s_mux);
+    unlock_state();
 
     wifi_scan_config_t sc = {
         .ssid = NULL,
@@ -299,9 +318,9 @@ esp_err_t wifi_mgr_start_scan(void)
     };
     esp_err_t rc = esp_wifi_scan_start(&sc, false);
     if (rc != ESP_OK) {
-        portENTER_CRITICAL(&s_mux);
+        lock_state();
         s_status.scanning = false;
-        portEXIT_CRITICAL(&s_mux);
+        unlock_state();
         ESP_LOGW(TAG, "esp_wifi_scan_start failed: %s", esp_err_to_name(rc));
     }
     return rc;
@@ -309,24 +328,24 @@ esp_err_t wifi_mgr_start_scan(void)
 
 size_t wifi_mgr_get_scan_results(wifi_mgr_ap_t *out_aps, size_t max_count, uint32_t *out_seq)
 {
-    portENTER_CRITICAL(&s_mux);
+    lock_state();
     size_t n = s_scan_count < max_count ? s_scan_count : max_count;
     if (out_aps && n > 0) {
         memcpy(out_aps, s_scan_aps, n * sizeof(wifi_mgr_ap_t));
     }
     if (out_seq) *out_seq = s_scan_seq;
-    portEXIT_CRITICAL(&s_mux);
+    unlock_state();
     return n;
 }
 
 esp_err_t wifi_mgr_connect(const char *ssid, const char *password)
 {
     if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
-    portENTER_CRITICAL(&s_mux);
+    lock_state();
     snprintf(s_saved_ssid, sizeof(s_saved_ssid), "%s", ssid);
     snprintf(s_saved_pass, sizeof(s_saved_pass), "%s", password ? password : "");
     s_auto_reconnect = true;
-    portEXIT_CRITICAL(&s_mux);
+    unlock_state();
 
     save_wifi_nvs(s_saved_ssid, s_saved_pass);
     if (s_wifi_started) {
@@ -337,7 +356,7 @@ esp_err_t wifi_mgr_connect(const char *ssid, const char *password)
 
 esp_err_t wifi_mgr_forget(void)
 {
-    portENTER_CRITICAL(&s_mux);
+    lock_state();
     s_saved_ssid[0] = '\0';
     s_saved_pass[0] = '\0';
     s_auto_reconnect = false;
@@ -345,7 +364,7 @@ esp_err_t wifi_mgr_forget(void)
     s_status.ssid[0] = '\0';
     s_status.ip[0] = '\0';
     s_status.rssi = 0;
-    portEXIT_CRITICAL(&s_mux);
+    unlock_state();
 
     save_wifi_nvs("", "");
     if (s_wifi_started) {
@@ -357,9 +376,9 @@ esp_err_t wifi_mgr_forget(void)
 wifi_mgr_status_t wifi_mgr_get_status(void)
 {
     wifi_mgr_status_t copy;
-    portENTER_CRITICAL(&s_mux);
+    lock_state();
     copy = s_status;
-    portEXIT_CRITICAL(&s_mux);
+    unlock_state();
     return copy;
 }
 
@@ -371,15 +390,15 @@ bool wifi_mgr_is_connected(void)
 touchlink_server_cfg_t wifi_mgr_get_server_cfg(void)
 {
     touchlink_server_cfg_t copy;
-    portENTER_CRITICAL(&s_mux);
+    lock_state();
     copy = s_srv_cfg;
-    portEXIT_CRITICAL(&s_mux);
+    unlock_state();
     return copy;
 }
 
 esp_err_t wifi_mgr_set_server_cfg(const char *ws_url, const char *device_id, const char *token)
 {
-    portENTER_CRITICAL(&s_mux);
+    lock_state();
     if (ws_url && ws_url[0]) {
         snprintf(s_srv_cfg.ws_url, sizeof(s_srv_cfg.ws_url), "%s", ws_url);
     }
@@ -390,7 +409,7 @@ esp_err_t wifi_mgr_set_server_cfg(const char *ws_url, const char *device_id, con
         snprintf(s_srv_cfg.token, sizeof(s_srv_cfg.token), "%s", token);
     }
     touchlink_server_cfg_t copy = s_srv_cfg;
-    portEXIT_CRITICAL(&s_mux);
+    unlock_state();
 
     nvs_handle_t h;
     if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {

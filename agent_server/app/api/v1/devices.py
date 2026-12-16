@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.auth import get_current_tenant, get_db_session, require_admin
 from app.core.security import generate_token, hash_secret
 from app.db.models import Device, Tenant
@@ -63,26 +64,62 @@ async def list_devices(
         select(Device).where((Device.tenant_id == tenant.id) | (Device.tenant_id.is_(None)))
     )
     ws_hub = request.app.state.ws_hub
-    return [
-        {
-            "device_id": d.id,
-            "tenant_id": d.tenant_id,
-            "scope": "dedicated" if d.tenant_id == tenant.id else "shared",
-            "pool_name": d.pool_name,
-            "model_name": d.model_name,
-            "status": d.status,
-            "ws_connected": ws_hub.is_connected(d.id),
-            "capabilities": d.capabilities,
-            "installed_packages": d.installed_packages,
-            "foreground_pkg": d.foreground_pkg,
-            "phone_battery": d.phone_battery,
-            "esp32_ready": d.esp32_ready,
-            "esp32_touch_ready": d.esp32_touch_ready,
-            "esp32_battery": d.esp32_battery,
-            "last_heartbeat_at": d.last_heartbeat_at.isoformat() if d.last_heartbeat_at else None,
-        }
-        for d in res.scalars().all()
-    ]
+    results = []
+    for d in res.scalars().all():
+        is_dedicated = d.tenant_id == tenant.id
+        sess = ws_hub.get_session(d.id)
+        hide_shared_details = (not is_dedicated) and settings.is_prod
+        results.append(
+            {
+                "device_id": d.id,
+                "tenant_id": d.tenant_id,
+                "scope": "dedicated" if is_dedicated else "shared",
+                "pool_name": d.pool_name,
+                "model_name": d.model_name,
+                "status": d.status,
+                "ws_connected": ws_hub.is_connected(d.id),
+                "paused": ws_hub.is_paused(d.id),
+                "protocol_version": sess.protocol_version if sess else "",
+                "firmware_version": sess.firmware_version if sess else "",
+                "capabilities": d.capabilities,
+                "installed_packages": [] if hide_shared_details else d.installed_packages,
+                "foreground_pkg": "" if hide_shared_details else d.foreground_pkg,
+                "phone_battery": d.phone_battery,
+                "esp32_ready": d.esp32_ready,
+                "esp32_touch_ready": d.esp32_touch_ready,
+                "esp32_battery": d.esp32_battery,
+                "last_heartbeat_at": d.last_heartbeat_at.isoformat() if d.last_heartbeat_at else None,
+            }
+        )
+    return results
+
+
+@router.post("/{device_id}/pause")
+async def pause_device(
+    device_id: str,
+    request: Request,
+    tenant: Tenant = Depends(get_current_tenant),
+    session: AsyncSession = Depends(get_db_session),
+):
+    dev = await session.get(Device, device_id)
+    if dev is None or (dev.tenant_id is not None and dev.tenant_id != tenant.id):
+        raise HTTPException(status_code=404, detail="Device not found")
+    await request.app.state.dispatcher.handle_device_event(device_id, "DEVICE_PAUSED", {})
+    return {"ok": True, "device_id": device_id, "paused": True}
+
+
+@router.post("/{device_id}/resume")
+async def resume_device(
+    device_id: str,
+    request: Request,
+    tenant: Tenant = Depends(get_current_tenant),
+    session: AsyncSession = Depends(get_db_session),
+):
+    dev = await session.get(Device, device_id)
+    if dev is None or (dev.tenant_id is not None and dev.tenant_id != tenant.id):
+        raise HTTPException(status_code=404, detail="Device not found")
+    await request.app.state.dispatcher.handle_device_event(device_id, "DEVICE_RESUMED", {})
+    return {"ok": True, "device_id": device_id, "paused": False}
 
 
 @router.post("/{device_id}/stop")

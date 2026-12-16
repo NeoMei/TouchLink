@@ -1,10 +1,12 @@
 package com.touchlink.android.a11y
 
 import android.graphics.Rect
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -17,6 +19,11 @@ data class UiNodeSummary(
     val bounds: IntArray, // [x1, y1, x2, y2] normalized 0..1000
     val flags: List<String>,
     val win: String = "app", // "top" | "dialog" | "app"
+    val hint: String = "",
+    val stateDesc: String = "",
+    val canScroll: List<String> = emptyList(),
+    val depth: Int = 0,
+    val src: String = "a11y",
 ) {
     fun centerNorm(): Pair<Int, Int> {
         val cx = ((bounds[0] + bounds[2]) / 2).coerceIn(0, 1000)
@@ -34,6 +41,8 @@ data class UiNodeSummary(
         if (res.isNotEmpty()) put("res", res)
         if (text.isNotEmpty()) put("text", text)
         if (desc.isNotEmpty()) put("desc", desc)
+        if (hint.isNotEmpty()) put("hint", hint)
+        if (stateDesc.isNotEmpty()) put("state_desc", stateDesc)
         put("bounds", JSONArray().apply {
             bounds.forEach { put(it) }
         })
@@ -42,9 +51,16 @@ data class UiNodeSummary(
                 flags.forEach { put(it) }
             })
         }
+        if (canScroll.isNotEmpty()) {
+            put("can_scroll", JSONArray().apply {
+                canScroll.forEach { put(it) }
+            })
+        }
         if (win.isNotEmpty() && win != "app") {
             put("win", win)
         }
+        if (depth > 0) put("depth", depth)
+        if (src != "a11y") put("src", src)
     }
 }
 
@@ -59,15 +75,23 @@ data class UiTreeSnapshot(
     val imeVisible: Boolean = false,
     val imeBounds: IntArray? = null,
     val windowCount: Int = 1,
+    val snapshotId: String = "",
+    val rotation: Int = 0,
+    val loading: Boolean = false,
+    val truncatedNodes: Int = 0,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("ts_ms", tsMs)
+        if (snapshotId.isNotEmpty()) put("snapshot_id", snapshotId)
         put("pkg", pkg)
         put("activity", activity)
         put("screen_w", screenW)
         put("screen_h", screenH)
+        put("rotation", rotation)
         put("tree_hash", treeHash)
         put("node_count", nodes.size)
+        put("truncated_nodes", truncatedNodes)
+        put("loading", loading)
         put("ime_visible", imeVisible)
         if (imeBounds != null && imeBounds.size == 4) {
             put("ime_bounds", JSONArray().apply { imeBounds.forEach { put(it) } })
@@ -89,15 +113,55 @@ data class WindowRootEntry(
 object UiTreeExtractor {
     private const val OWN_PACKAGE = "com.touchlink.android"
     private const val MAX_RAW_CANDIDATES = 1400
+    private val snapshotSeq = AtomicLong(1L)
+
+    fun nextSnapshotId(): String = "snap_${snapshotSeq.getAndIncrement()}"
+
+    /**
+     * Computes a compact semantic diff between two UI snapshots so the cloud brain
+     * immediately sees what appeared, disappeared, or changed after the last action.
+     */
+    fun computeUiDiff(prev: UiTreeSnapshot?, curr: UiTreeSnapshot): JSONObject? {
+        if (prev == null) return null
+        val prevLabels = prev.nodes.mapNotNull { labelOf(it) }.toSet()
+        val currLabels = curr.nodes.mapNotNull { labelOf(it) }.toSet()
+        val added = (currLabels - prevLabels).take(8)
+        val removed = (prevLabels - currLabels).take(8)
+        val pkgChanged = prev.pkg != curr.pkg
+        val hashChanged = prev.treeHash != curr.treeHash
+        if (!pkgChanged && !hashChanged && added.isEmpty() && removed.isEmpty()) {
+            return JSONObject().put("changed", false)
+        }
+        return JSONObject().apply {
+            put("changed", true)
+            if (pkgChanged) put("pkg_changed", "${prev.pkg} -> ${curr.pkg}")
+            if (added.isNotEmpty()) put("added", JSONArray(added))
+            if (removed.isNotEmpty()) put("removed", JSONArray(removed))
+            put("node_delta", curr.nodes.size - prev.nodes.size)
+        }
+    }
+
+    private fun labelOf(n: UiNodeSummary): String? {
+        val raw = when {
+            n.text.isNotEmpty() -> n.text
+            n.desc.isNotEmpty() -> n.desc
+            else -> ""
+        }.trim()
+        return raw.takeIf { it.isNotEmpty() }?.take(36)
+    }
 
     private data class CandidateNode(
         val cls: String,
         val res: String,
         val text: String,
         val desc: String,
+        val hint: String,
+        val stateDesc: String,
         val bounds: IntArray,
         val flags: List<String>,
+        val canScroll: List<String>,
         val win: String,
+        val depth: Int,
         val zOrder: Int,
         val score: Int,
     )
@@ -110,6 +174,7 @@ object UiTreeExtractor {
         activity: String,
         maxNodes: Int = 140,
         maskPasswords: Boolean = true,
+        rotation: Int = 0,
     ): UiTreeSnapshot {
         val list = if (root != null) {
             val r = Rect()
@@ -128,6 +193,7 @@ object UiTreeExtractor {
             maskPasswords = maskPasswords,
             imeVisible = false,
             imeBounds = null,
+            rotation = rotation,
         )
     }
 
@@ -141,10 +207,12 @@ object UiTreeExtractor {
         maskPasswords: Boolean = true,
         imeVisible: Boolean = false,
         imeBounds: IntArray? = null,
+        rotation: Int = 0,
     ): UiTreeSnapshot {
         val safeW = max(1, screenW)
         val safeH = max(1, screenH)
         val now = System.currentTimeMillis()
+        val snapId = nextSnapshotId()
         if (windows.isEmpty()) {
             return UiTreeSnapshot(
                 tsMs = now,
@@ -157,6 +225,8 @@ object UiTreeExtractor {
                 imeVisible = imeVisible,
                 imeBounds = imeBounds,
                 windowCount = 0,
+                snapshotId = snapId,
+                rotation = rotation,
             )
         }
 
@@ -166,6 +236,7 @@ object UiTreeExtractor {
 
         val candidates = ArrayList<CandidateNode>(192)
         val rect = Rect()
+        var loadingDetected = false
 
         // Track normalized coverage rects of higher-Z modal/dialog windows for occlusion filtering
         val upperModalNormRects = ArrayList<IntArray>()
@@ -187,6 +258,9 @@ object UiTreeExtractor {
 
                 val rawCls = node.className?.toString().orEmpty()
                 val cls = rawCls.substringAfterLast('.')
+                if (validBounds && node.isVisibleToUser && cls.contains("ProgressBar", ignoreCase = true)) {
+                    loadingDetected = true
+                }
                 val rawRes = node.viewIdResourceName.orEmpty()
                 val res = rawRes.substringAfter(":id/", rawRes)
 
@@ -199,6 +273,12 @@ object UiTreeExtractor {
                 }
                 val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
                 val desc = if (rawDesc.length > 200) rawDesc.take(200) else rawDesc
+                val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    node.hintText?.toString()?.trim().orEmpty().take(64)
+                } else ""
+                val stateDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    node.stateDescription?.toString()?.trim().orEmpty().take(40)
+                } else ""
 
                 val flags = ArrayList<String>(6)
                 if (node.isClickable) flags.add("clickable")
@@ -212,10 +292,18 @@ object UiTreeExtractor {
                 if (isPassword) flags.add("password")
                 if (!node.isEnabled) flags.add("disabled")
 
+                val canScroll = ArrayList<String>(2)
+                if (node.isScrollable) {
+                    val acts = runCatching { node.actionList }.getOrNull().orEmpty()
+                    if (acts.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }) canScroll.add("fwd")
+                    if (acts.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD }) canScroll.add("back")
+                }
+
                 // Do NOT early-return on !isVisibleToUser for containers (WeChat/ColorOS quirk)
                 val meaningful = validBounds && (node.isVisibleToUser || text.isNotEmpty() || desc.isNotEmpty()) && (
                     text.isNotEmpty() ||
                         desc.isNotEmpty() ||
+                        hint.isNotEmpty() ||
                         node.isClickable ||
                         node.isEditable ||
                         node.isScrollable ||
@@ -242,11 +330,10 @@ object UiTreeExtractor {
                         if (node.isScrollable) score += 16
                         if (text.isNotEmpty()) score += 18
                         if (desc.isNotEmpty()) score += 14
+                        if (hint.isNotEmpty()) score += 6
                         if (res.isNotEmpty()) score += 6
                         if (node.isFocused || node.isSelected) score += 8
-                        // Slight boost for bottom nav bar & top action bar so they are never truncated
                         if (cy >= 880 || cy <= 130) score += 12
-                        // Penalize huge full-screen wrapper layouts with no text
                         val area = (nb[2] - nb[0]) * (nb[3] - nb[1])
                         if (area > 600_000 && text.isEmpty() && desc.isEmpty()) score -= 25
 
@@ -256,9 +343,13 @@ object UiTreeExtractor {
                                 res = res,
                                 text = text,
                                 desc = desc,
+                                hint = hint,
+                                stateDesc = stateDesc,
                                 bounds = nb,
                                 flags = flags,
+                                canScroll = canScroll,
                                 win = entry.label,
+                                depth = (depth / 3).coerceIn(0, 5),
                                 zOrder = entry.zOrder,
                                 score = score,
                             )
@@ -285,7 +376,7 @@ object UiTreeExtractor {
             }
         }
 
-        // Deduplicate near-identical overlapping nodes (e.g. clickable FrameLayout wrapping same-bounds TextView)
+        // Deduplicate near-identical overlapping nodes
         val deduped = ArrayList<CandidateNode>(candidates.size)
         for (cand in candidates) {
             val dupIdx = deduped.indexOfFirst { existing ->
@@ -300,18 +391,20 @@ object UiTreeExtractor {
             if (dupIdx < 0) {
                 deduped.add(cand)
             } else {
-                // Merge flags and keep higher-scoring representative
                 val existing = deduped[dupIdx]
                 val mergedFlags = (existing.flags + cand.flags).distinct()
+                val mergedScroll = (existing.canScroll + cand.canScroll).distinct()
                 val better = if (cand.score > existing.score) cand else existing
                 deduped[dupIdx] = better.copy(
                     flags = mergedFlags,
+                    canScroll = mergedScroll,
                     res = better.res.ifEmpty { if (better === cand) existing.res else cand.res },
+                    hint = better.hint.ifEmpty { if (better === cand) existing.hint else cand.hint },
                 )
             }
         }
 
-        // Priority select top maxNodes, then re-sort into natural visual reading order (top-most window first, then Y bands, then X)
+        val truncatedCount = max(0, deduped.size - maxNodes)
         val selected = if (deduped.size > maxNodes) {
             deduped.sortedByDescending { it.score }.take(maxNodes)
         } else {
@@ -334,6 +427,10 @@ object UiTreeExtractor {
                 bounds = c.bounds,
                 flags = c.flags,
                 win = c.win,
+                hint = c.hint,
+                stateDesc = c.stateDesc,
+                canScroll = c.canScroll,
+                depth = c.depth,
             )
         }
 
@@ -361,6 +458,10 @@ object UiTreeExtractor {
             imeVisible = imeVisible,
             imeBounds = imeBounds,
             windowCount = windows.size,
+            snapshotId = snapId,
+            rotation = rotation,
+            loading = loadingDetected,
+            truncatedNodes = truncatedCount,
         )
     }
 

@@ -58,14 +58,28 @@ class EspAgentBleClient(private val context: Context) {
     private val _espTouchReady = MutableStateFlow(false)
     val espTouchReady: StateFlow<Boolean> = _espTouchReady.asStateFlow()
 
+    private val _espMultitouchReady = MutableStateFlow(false)
+    val espMultitouchReady: StateFlow<Boolean> = _espMultitouchReady.asStateFlow()
+
+    @Volatile
     private var gatt: BluetoothGatt? = null
+    @Volatile
     private var rxChar: BluetoothGattCharacteristic? = null
+    @Volatile
     private var txChar: BluetoothGattCharacteristic? = null
+    @Volatile
+    private var negotiatedMtu: Int = 23
+    @Volatile
     private var scanning = false
 
     private val ackMutex = Mutex()
+    private val cmdSeq = java.util.concurrent.atomic.AtomicInteger(1)
+    @Volatile
+    private var pendingAckId: Int? = null
     @Volatile
     private var pendingAck: CompletableDeferred<String>? = null
+    @Volatile
+    private var readyFallbackRunnable: Runnable? = null
 
     @SuppressLint("MissingPermission")
     fun connectOrScan() {
@@ -155,6 +169,7 @@ class EspAgentBleClient(private val context: Context) {
         _state.value = BleConnState.DISCONNECTED
         _espHidReady.value = false
         _espTouchReady.value = false
+        _espMultitouchReady.value = false
     }
 
     @SuppressLint("MissingPermission")
@@ -162,6 +177,11 @@ class EspAgentBleClient(private val context: Context) {
         val g = gatt ?: return false
         val rx = rxChar ?: return false
         val bytes = cmd.toByteArray(Charsets.UTF_8)
+        val maxPayload = (negotiatedMtu - 3).coerceAtLeast(20)
+        if (bytes.size > maxPayload) {
+            AgentRuntime.log("BLE", "指令超 MTU (${bytes.size}B > ${maxPayload}B)")
+            return false
+        }
         val ok = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             g.writeCharacteristic(
                 rx,
@@ -176,38 +196,100 @@ class EspAgentBleClient(private val context: Context) {
             @Suppress("DEPRECATION")
             g.writeCharacteristic(rx)
         }
+        val logSummary = redactSensitiveCmd(cmd)
         if (ok) {
-            AgentRuntime.log("TX", cmd)
+            AgentRuntime.log("TX", logSummary)
         } else {
-            AgentRuntime.log("BLE", "发送失败: $cmd")
+            AgentRuntime.log("BLE", "发送失败: $logSummary")
         }
         return ok
     }
 
+    /** Sends emergency stop with brief retries so a busy GATT write queue never drops a stop! */
+    fun sendEmergencyStopWithRetry() {
+        val payload = """{"cmd":"stop"}"""
+        if (sendCommand(payload)) return
+        mainHandler.postDelayed({
+            if (!sendCommand(payload)) {
+                mainHandler.postDelayed({ sendCommand(payload) }, 60L)
+            }
+        }, 45L)
+    }
+
+    fun maxPayloadBytes(): Int = (negotiatedMtu - 3).coerceAtLeast(20)
+
+    private fun redactSensitiveCmd(cmd: String): String {
+        if (!cmd.startsWith("{")) return cmd.take(64)
+        return runCatching {
+            val obj = org.json.JSONObject(cmd)
+            val name = obj.optString("cmd", "?")
+            if (name in setOf("wifi_set", "server_set", "text")) {
+                """{"cmd":"$name","redacted":true}"""
+            } else {
+                cmd.take(120)
+            }
+        }.getOrElse { cmd.take(64) }
+    }
+
     suspend fun sendCommandAndWait(cmd: String, timeoutMs: Long = 2500L): String? = ackMutex.withLock {
+        val seq = cmdSeq.getAndIncrement()
+        val wireCmd = if (cmd.trimStart().startsWith("{")) {
+            runCatching {
+                org.json.JSONObject(cmd).apply {
+                    if (!has("id")) put("id", seq)
+                }.toString()
+            }.getOrDefault(cmd)
+        } else {
+            cmd
+        }
+        val expectedId = if (wireCmd.trimStart().startsWith("{")) {
+            runCatching { org.json.JSONObject(wireCmd).optInt("id", seq) }.getOrDefault(seq)
+        } else null
+
         val waiter = CompletableDeferred<String>()
+        pendingAckId = expectedId
         pendingAck = waiter
-        if (!sendCommand(cmd)) {
+        if (!sendCommand(wireCmd)) {
             pendingAck = null
+            pendingAckId = null
             return@withLock null
         }
         val reply = withTimeoutOrNull(timeoutMs) { waiter.await() }
         if (pendingAck === waiter) {
             pendingAck = null
+            pendingAckId = null
         }
         reply
+    }
+
+    private fun markReadyAndInit() {
+        readyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        readyFallbackRunnable = null
+        if (_state.value == BleConnState.READY) return
+        _state.value = BleConnState.READY
+        AgentRuntime.log("BLE", "TouchLink GATT 指令通道已就绪 (MTU=$negotiatedMtu)！")
+        mainHandler.postDelayed({ syncTimeToEsp32() }, 250L)
+        mainHandler.postDelayed({ sendCommand("""{"cmd":"ping"}""") }, 650L)
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                negotiatedMtu = 23
                 AgentRuntime.log("BLE", "GATT 已连接，请求 MTU 247 并发现服务...")
-                g.requestMtu(247)
+                if (!g.requestMtu(247)) {
+                    g.discoverServices()
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 AgentRuntime.log("BLE", "GATT 已断开 (status=$status)")
+                readyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+                readyFallbackRunnable = null
                 rxChar = null
                 txChar = null
+                pendingAck?.cancel()
+                pendingAck = null
+                pendingAckId = null
                 _state.value = BleConnState.DISCONNECTED
                 _espHidReady.value = false
                 _espTouchReady.value = false
@@ -218,7 +300,10 @@ class EspAgentBleClient(private val context: Context) {
 
         @SuppressLint("MissingPermission")
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            AgentRuntime.log("BLE", "MTU=$mtu (status=$status)，开始发现服务")
+            if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
+                negotiatedMtu = mtu
+            }
+            AgentRuntime.log("BLE", "MTU=$negotiatedMtu (status=$status)，开始发现服务")
             g.discoverServices()
         }
 
@@ -248,17 +333,24 @@ class EspAgentBleClient(private val context: Context) {
                         @Suppress("DEPRECATION")
                         g.writeDescriptor(cccd)
                     }
+                    // Wait for onDescriptorWrite, with 800ms safety fallback
+                    val fallback = Runnable { markReadyAndInit() }
+                    readyFallbackRunnable = fallback
+                    mainHandler.postDelayed(fallback, 800L)
+                    return
                 }
             }
-            _state.value = BleConnState.READY
-            AgentRuntime.log("BLE", "TouchLink GATT 指令通道已就绪！")
-            // Auto-sync phone wall-clock time to ESP32 PCF85063 RTC & query battery
-            mainHandler.postDelayed({
-                syncTimeToEsp32()
-            }, 350L)
-            mainHandler.postDelayed({
-                sendCommand("ping")
-            }, 700L)
+            markReadyAndInit()
+        }
+
+        override fun onDescriptorWrite(
+            g: BluetoothGatt,
+            descriptor: BluetoothGattDescriptor,
+            status: Int,
+        ) {
+            if (descriptor.uuid == UUID_CCCD) {
+                markReadyAndInit()
+            }
         }
 
         override fun onCharacteristicChanged(
@@ -292,13 +384,18 @@ class EspAgentBleClient(private val context: Context) {
     private fun handleTxNotify(value: ByteArray) {
         val text = value.toString(Charsets.UTF_8)
         AgentRuntime.log("RX", text)
+        var parsedObj: org.json.JSONObject? = null
         runCatching {
             val obj = org.json.JSONObject(text)
+            parsedObj = obj
             if (obj.has("hid")) {
                 _espHidReady.value = obj.optBoolean("hid", false)
             }
             if (obj.has("touch")) {
                 _espTouchReady.value = obj.optBoolean("touch", false)
+            }
+            if (obj.has("mt")) {
+                _espMultitouchReady.value = obj.optBoolean("mt", false)
             }
             if (obj.has("bat")) {
                 val bat = obj.optInt("bat", -1)
@@ -309,6 +406,22 @@ class EspAgentBleClient(private val context: Context) {
                 }
             }
         }
-        pendingAck?.complete(text)
+        val waiter = pendingAck ?: return
+        val expectedId = pendingAckId
+        val obj = parsedObj
+        if (obj != null) {
+            // Strict id matching when firmware echoes `id`; ignore unsolicited status/telemetry notifies!
+            if (expectedId != null && obj.has("id")) {
+                if (obj.optInt("id", -1) == expectedId) {
+                    waiter.complete(text)
+                }
+                return
+            }
+            // Legacy firmware without `id`: only complete if frame actually has `ok` or `cmd`
+            if (!obj.has("ok") && !obj.has("cmd")) {
+                return
+            }
+        }
+        waiter.complete(text)
     }
 }

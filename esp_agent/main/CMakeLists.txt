@@ -14,6 +14,8 @@ idf_component_register(
         espressif__cjson
         espressif__esp_websocket_client
         nvs_flash
+        app_update
+        mbedtls
         bt
         esp_wifi
         esp_netif

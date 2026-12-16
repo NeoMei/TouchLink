@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
+import time
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
+from pydantic import ValidationError
 
+from app.config import settings
 from app.core.protocol import DeviceEventPush, DeviceHeartbeatParams, DeviceRegisterParams
-from app.core.security import hash_secret
+from app.core.security import constant_time_equals, hash_secret
 from app.db.models import Device, utcnow
 
 logger = logging.getLogger("agent_server.ws_device")
@@ -20,17 +25,17 @@ async def device_ws_endpoint(
 ):
     auth_header = websocket.headers.get("authorization", "")
     token = auth_header.removeprefix("Bearer ").strip() if auth_header.lower().startswith("bearer ") else ""
-    if not token:
+    if not token and not settings.is_prod:
         token = websocket.query_params.get("token", "").strip()
 
     db = websocket.app.state.db
     ws_hub = websocket.app.state.ws_hub
     dispatcher = websocket.app.state.dispatcher
 
-    # Verify device_id + bearer token against provisioned Device table
+    # Verify device_id + bearer token against provisioned Device table (constant-time)
     async with db.session_factory() as session:
         dev = await session.get(Device, device_id)
-        if dev is None or not token or dev.token_hash != hash_secret(token):
+        if dev is None or not token or not constant_time_equals(dev.token_hash, hash_secret(token)):
             await websocket.close(code=4401, reason="Unauthorized device credentials")
             return
 
@@ -40,8 +45,33 @@ async def device_ws_endpoint(
 
     try:
         while True:
-            frame = await websocket.receive_json()
+            try:
+                if not session_obj.registered:
+                    raw_text = await asyncio.wait_for(
+                        websocket.receive_text(),
+                        timeout=settings.ws_handshake_timeout_sec,
+                    )
+                else:
+                    raw_text = await websocket.receive_text()
+            except asyncio.TimeoutError:
+                logger.warning("Device %s failed to send device.register within %.1fs", device_id, settings.ws_handshake_timeout_sec)
+                await websocket.close(code=4408, reason="Registration handshake timeout")
+                break
+
+            if len(raw_text.encode("utf-8", errors="ignore")) > settings.ws_max_frame_bytes:
+                ws_hub.frames_rejected += 1
+                logger.warning("Device %s sent oversized frame (%d chars)", device_id, len(raw_text))
+                continue
+
+            try:
+                frame = json.loads(raw_text)
+            except json.JSONDecodeError:
+                ws_hub.frames_rejected += 1
+                await _safe_send_error(ws_hub, device_id, None, -32700, "Parse error: invalid JSON")
+                continue
+
             if not isinstance(frame, dict):
+                ws_hub.frames_rejected += 1
                 continue
 
             ws_hub.touch(device_id)
@@ -54,64 +84,154 @@ async def device_ws_endpoint(
                 continue
 
             params = frame.get("params") or {}
-            if method == "device.register":
-                reg = DeviceRegisterParams.model_validate(params)
-                async with db.session_factory() as db_sess:
-                    dev_row = await db_sess.get(Device, device_id)
-                    if dev_row is not None:
-                        dev_row.pool_name = reg.pool_name or dev_row.pool_name
-                        dev_row.model_name = reg.model
-                        dev_row.android_api = reg.android_api
-                        dev_row.screen_w = reg.screen_w
-                        dev_row.screen_h = reg.screen_h
-                        dev_row.capabilities = reg.capabilities
-                        dev_row.installed_packages = reg.installed_packages
-                        dev_row.esp32_ready = reg.esp32_ready
-                        dev_row.esp32_touch_ready = reg.esp32_touch_ready
-                        dev_row.esp32_battery = reg.esp32_battery
-                        dev_row.phone_battery = reg.phone_battery
-                        dev_row.status = "idle"
-                        dev_row.last_heartbeat_at = utcnow()
-                        await db_sess.commit()
+            if not isinstance(params, dict):
+                ws_hub.frames_rejected += 1
+                await _safe_send_error(ws_hub, device_id, req_id, -32602, "Invalid params: expected object")
+                continue
 
-                ws_hub.mark_registered(device_id)
-                if req_id:
-                    await ws_hub.send_raw(
+            try:
+                if method == "device.register":
+                    reg = DeviceRegisterParams.model_validate(params)
+                    async with db.session_factory() as db_sess:
+                        dev_row = await db_sess.get(Device, device_id)
+                        if dev_row is not None:
+                            dev_row.pool_name = reg.pool_name or dev_row.pool_name
+                            dev_row.model_name = reg.model
+                            dev_row.android_api = reg.android_api
+                            dev_row.screen_w = reg.screen_w
+                            dev_row.screen_h = reg.screen_h
+                            dev_row.capabilities = reg.capabilities
+                            dev_row.installed_packages = reg.installed_packages
+                            dev_row.esp32_ready = reg.esp32_ready
+                            dev_row.esp32_touch_ready = reg.esp32_touch_ready
+                            dev_row.esp32_battery = reg.esp32_battery
+                            dev_row.phone_battery = reg.phone_battery
+                            # Keep "busy" if a task is currently holding lease on this device across brief reconnect
+                            if dev_row.status != "busy":
+                                dev_row.status = "idle"
+                            dev_row.last_heartbeat_at = utcnow()
+                            await db_sess.commit()
+
+                    ws_hub.mark_registered(
                         device_id,
-                        {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "device_id": device_id}},
+                        protocol_version=reg.protocol_version,
+                        supported_methods=reg.supported_methods,
+                        firmware_version=reg.firmware_version,
+                        reset_reason=reg.reset_reason,
+                        min_free_heap=reg.min_free_heap,
                     )
-                # Trigger scheduler right away in case tasks were waiting for this device
-                await dispatcher.dispatch_once()
+                    if req_id:
+                        await ws_hub.send_raw(
+                            device_id,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "ok": True,
+                                    "device_id": device_id,
+                                    "server_protocol_version": "1.1",
+                                    "heartbeat_interval_sec": 15,
+                                },
+                            },
+                        )
+                    # Non-blocking wake-up so WS receive loop never stalls waiting on DB/scheduler
+                    dispatcher.request_dispatch()
 
-            elif method == "device.heartbeat":
-                hb = DeviceHeartbeatParams.model_validate(params)
-                async with db.session_factory() as db_sess:
-                    dev_row = await db_sess.get(Device, device_id)
-                    if dev_row is not None:
-                        dev_row.foreground_pkg = hb.foreground_pkg
-                        if hb.capabilities:
-                            dev_row.capabilities = hb.capabilities
-                        dev_row.esp32_ready = hb.esp32_ready
-                        dev_row.esp32_touch_ready = hb.esp32_touch_ready
-                        dev_row.esp32_battery = hb.esp32_battery
-                        dev_row.phone_battery = hb.phone_battery
-                        dev_row.last_heartbeat_at = utcnow()
-                        if dev_row.status == "offline":
-                            dev_row.status = "idle"
-                        await db_sess.commit()
+                elif method == "device.heartbeat":
+                    hb = DeviceHeartbeatParams.model_validate(params)
+                    session_obj.paused = hb.paused
+                    session_obj.uptime_s = hb.uptime_s
+                    session_obj.min_free_heap = hb.min_free_heap
+                    session_obj.rssi = hb.rssi
+                    if hb.firmware_version:
+                        session_obj.firmware_version = hb.firmware_version
 
-            elif method == "event.push":
-                evt = DeviceEventPush.model_validate(params)
-                await dispatcher.handle_device_event(device_id, evt.type, evt.payload)
+                    # Throttle DB writes: flush only on meaningful telemetry change or periodic interval
+                    bat_bucket_phone = hb.phone_battery // 5 if hb.phone_battery >= 0 else -1
+                    bat_bucket_esp = hb.esp32_battery // 5 if hb.esp32_battery >= 0 else -1
+                    snapshot_key = (
+                        hb.foreground_pkg,
+                        tuple(hb.capabilities) if hb.capabilities else (),
+                        hb.esp32_ready,
+                        hb.esp32_touch_ready,
+                        hb.paused,
+                        bat_bucket_phone,
+                        bat_bucket_esp,
+                    )
+                    now_mono = time.monotonic()
+                    need_flush = (
+                        snapshot_key != session_obj.last_flushed_snapshot
+                        or (now_mono - session_obj.last_db_flush_mono) >= settings.heartbeat_db_flush_sec
+                    )
+                    if need_flush:
+                        resumed_from_pause = False
+                        async with db.session_factory() as db_sess:
+                            dev_row = await db_sess.get(Device, device_id)
+                            if dev_row is not None:
+                                dev_row.foreground_pkg = hb.foreground_pkg
+                                if hb.capabilities:
+                                    dev_row.capabilities = hb.capabilities
+                                dev_row.esp32_ready = hb.esp32_ready
+                                dev_row.esp32_touch_ready = hb.esp32_touch_ready
+                                dev_row.esp32_battery = hb.esp32_battery
+                                dev_row.phone_battery = hb.phone_battery
+                                dev_row.last_heartbeat_at = utcnow()
+                                if hb.paused and dev_row.status == "idle":
+                                    dev_row.status = "paused"
+                                elif not hb.paused and dev_row.status in ("offline", "paused"):
+                                    resumed_from_pause = dev_row.status == "paused"
+                                    dev_row.status = "idle"
+                                await db_sess.commit()
+                        session_obj.last_flushed_snapshot = snapshot_key
+                        session_obj.last_db_flush_mono = now_mono
+                        if resumed_from_pause:
+                            dispatcher.request_dispatch()
+
+                elif method == "event.push":
+                    evt = DeviceEventPush.model_validate(params)
+                    await dispatcher.handle_device_event(device_id, evt.type, evt.payload)
+
+                elif method == "device.ping":
+                    if req_id:
+                        await ws_hub.send_raw(
+                            device_id,
+                            {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "ts_ms": int(time.time() * 1000)}},
+                        )
+
+                else:
+                    ws_hub.frames_rejected += 1
+                    await _safe_send_error(ws_hub, device_id, req_id, -32601, f"Unknown method: {method}")
+
+            except ValidationError as exc:
+                ws_hub.frames_rejected += 1
+                logger.warning("Device %s sent invalid params for %s: %s", device_id, method, exc.errors()[0] if exc.errors() else exc)
+                await _safe_send_error(ws_hub, device_id, req_id, -32602, f"Invalid params for {method}")
+            except Exception as exc:
+                logger.warning("Device %s frame handler error for %s: %s", device_id, method, exc)
+                await _safe_send_error(ws_hub, device_id, req_id, -32000, f"Handler error: {exc}")
 
     except WebSocketDisconnect:
         logger.info("Device %s disconnected", device_id)
     except Exception as exc:
         logger.warning("Device %s WS loop error: %s", device_id, exc)
     finally:
-        await ws_hub.detach(device_id, session_obj)
-        async with db.session_factory() as db_sess:
-            dev_row = await db_sess.get(Device, device_id)
-            if dev_row is not None:
-                dev_row.status = "offline"
-                await db_sess.commit()
+        was_current = await ws_hub.detach(device_id, session_obj)
+        # Only mark offline if no newer replacement session has already taken over this device_id
+        if was_current:
+            async with db.session_factory() as db_sess:
+                dev_row = await db_sess.get(Device, device_id)
+                if dev_row is not None and dev_row.status != "busy":
+                    dev_row.status = "offline"
+                    await db_sess.commit()
+
+
+async def _safe_send_error(ws_hub, device_id: str, req_id, code: int, message: str) -> None:
+    if req_id is None:
+        return
+    try:
+        await ws_hub.send_raw(
+            device_id,
+            {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}},
+        )
+    except Exception:
+        pass

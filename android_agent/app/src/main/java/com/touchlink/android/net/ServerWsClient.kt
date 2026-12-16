@@ -3,6 +3,10 @@ package com.touchlink.android.net
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
@@ -56,21 +60,57 @@ class ServerWsClient(
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var backoffMs = 1500L
+    private var networkCallbackRegistered = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (shouldReconnect && ws == null) {
+                AgentRuntime.log("WS", "检测到网络恢复，立即尝试重连...")
+                backoffMs = 1500L
+                reconnectJob?.cancel()
+                connectInternal()
+            }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        if (networkCallbackRegistered) return
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            val req = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(req, networkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered) return
+        runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(networkCallback)
+        }
+        networkCallbackRegistered = false
+    }
 
     fun start(settings: AgentSettings) {
         currentSettings = settings
         shouldReconnect = true
         backoffMs = 1500L
+        registerNetworkCallback()
         connectInternal()
     }
 
     fun stop(reason: String = "用户断开托管") {
         shouldReconnect = false
+        unregisterNetworkCallback()
         reconnectJob?.cancel()
         heartbeatJob?.cancel()
         dispatcher.cancelActiveWork(reason)
-        runCatching { ws?.close(1000, reason) }
+        val old = ws
         ws = null
+        runCatching { old?.close(1000, reason) }
         AgentRuntime.setWsState(WsConnState.DISCONNECTED)
         AgentRuntime.log("WS", "已断开 Server 连接: $reason")
     }
@@ -111,7 +151,7 @@ class ServerWsClient(
 
         val reqBuilder = Request.Builder()
             .url(fullUrl)
-            .addHeader("X-Protocol-Version", "1.0")
+            .addHeader("X-Protocol-Version", "1.1")
         if (s.deviceToken.isNotBlank()) {
             reqBuilder.addHeader("Authorization", "Bearer ${s.deviceToken}")
         }
@@ -121,6 +161,7 @@ class ServerWsClient(
 
     private val wsListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
+            if (webSocket !== ws) return
             backoffMs = 1500L
             AgentRuntime.setWsState(WsConnState.CONNECTED)
             AgentRuntime.log("WS", "WebSocket 建连成功，发送设备注册...")
@@ -129,6 +170,7 @@ class ServerWsClient(
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
+            if (webSocket !== ws) return
             runCatching {
                 val obj = JSONObject(text)
                 val id = if (obj.has("id") && !obj.isNull("id")) obj.optString("id") else null
@@ -139,6 +181,7 @@ class ServerWsClient(
                     if (obj.has("error")) {
                         val errMsg = obj.optJSONObject("error")?.optString("message", "register failed")
                         AgentRuntime.log("WS", "设备注册失败: $errMsg")
+                        webSocket.close(1000, "register failed")
                     } else {
                         AgentRuntime.setWsState(WsConnState.REGISTERED)
                         AgentRuntime.log("WS", "设备注册成功，已进入在线待命池！")
@@ -146,10 +189,18 @@ class ServerWsClient(
                     return
                 }
 
+                if (method == "server.draining") {
+                    AgentRuntime.log("WS", "收到服务端维护切换通知，准备重连...")
+                    backoffMs = 1000L
+                    return
+                }
+
                 if (method.isNotEmpty()) {
                     val params = obj.optJSONObject("params") ?: JSONObject()
                     dispatcher.dispatchAsync(id, method, params) { reply ->
-                        webSocket.send(reply.toString())
+                        if (webSocket === ws) {
+                            webSocket.send(reply.toString())
+                        }
                     }
                 }
             }.onFailure { err ->
@@ -158,34 +209,47 @@ class ServerWsClient(
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+            if (webSocket !== ws) return
             AgentRuntime.log("WS", "服务端关闭连接 ($code): $reason")
             webSocket.close(1000, null)
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            handleDisconnected("closed($code): $reason")
+            if (webSocket !== ws) return
+            val stopRetry = (code == 4401)
+            handleDisconnected("closed($code): $reason", authRejected = stopRetry)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            if (webSocket !== ws) return
             val httpInfo = response?.let { " HTTP ${it.code}" }.orEmpty()
-            handleDisconnected("${t.message ?: "network error"}$httpInfo")
+            val stopRetry = (response?.code == 401 || response?.code == 403)
+            handleDisconnected("${t.message ?: "network error"}$httpInfo", authRejected = stopRetry)
         }
     }
 
-    private fun handleDisconnected(reason: String) {
+    private fun handleDisconnected(reason: String, authRejected: Boolean = false) {
         heartbeatJob?.cancel()
-        if (ws != null) ws = null
+        ws = null
+        // Immediately stop any in-flight gestures when socket drops so phone never taps blindly!
+        dispatcher.cancelActiveWork("连接断开，中止本地动作")
         AgentRuntime.setWsState(WsConnState.DISCONNECTED)
         AgentRuntime.log("WS", "连接断开: $reason")
+        if (authRejected) {
+            shouldReconnect = false
+            AgentRuntime.log("WS", "鉴权被拒 (4401/401)，已停止自动重连，请检查 Device ID 与 Token")
+            return
+        }
         if (!shouldReconnect) return
 
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            val waitMs = backoffMs + Random.nextLong(100L, 600L)
-            AgentRuntime.log("WS", "${waitMs / 1000.0}s 后自动重连...")
+            // Full-jitter exponential backoff to prevent thundering-herd reconnect storms
+            val waitMs = Random.nextLong(500L, backoffMs.coerceAtLeast(1000L) + 1L)
+            AgentRuntime.log("WS", "${"%.1f".format(waitMs / 1000.0)}s 后自动重连...")
             delay(waitMs)
             backoffMs = min(30_000L, (backoffMs * 1.8).toLong())
-            if (shouldReconnect) {
+            if (shouldReconnect && ws == null) {
                 connectInternal()
             }
         }
@@ -229,7 +293,23 @@ class ServerWsClient(
             put("esp32_touch_ready", ble.espTouchReady.value)
             put("esp32_battery", ble.espBatteryPercent.value)
             put("phone_battery", getPhoneBatteryPercent())
-            put("app_version", "0.3.0")
+            put("app_version", "0.4.0")
+            put("protocol_version", "1.1")
+            put(
+                "supported_methods",
+                JSONArray(
+                    listOf(
+                        "device.capabilities",
+                        "device.list_apps",
+                        "observe.snapshot",
+                        "action.exec",
+                        "action.batch",
+                        "task.cancel",
+                        "emergency.stop",
+                        "env.reset",
+                    )
+                )
+            )
         }
 
         val frame = JSONObject().apply {
@@ -258,6 +338,7 @@ class ServerWsClient(
                     put("esp32_battery", ble.espBatteryPercent.value)
                     put("phone_battery", getPhoneBatteryPercent())
                     put("screen_on", pm.isInteractive)
+                    put("paused", AgentRuntime.devicePaused.value)
                     put("active_task_id", AgentRuntime.activeTaskId.value ?: JSONObject.NULL)
                 }
                 val frame = JSONObject().apply {

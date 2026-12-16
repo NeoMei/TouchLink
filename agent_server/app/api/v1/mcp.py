@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
+import uuid
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -128,7 +130,8 @@ def _tool_result(content: list[dict[str, Any]], is_error: bool = False) -> dict[
 async def _resolve_device(request: Request, tenant: Tenant, device_id: str | None) -> tuple[Device | None, str | None]:
     db = request.app.state.db
     ws_hub = request.app.state.ws_hub
-    online_ids = ws_hub.connected_device_ids()
+    lease = request.app.state.lease
+    online_ids = [did for did in ws_hub.connected_device_ids() if not ws_hub.is_paused(did)]
     async with db.session_factory() as session:
         if device_id:
             dev = await session.get(Device, device_id)
@@ -136,6 +139,11 @@ async def _resolve_device(request: Request, tenant: Tenant, device_id: str | Non
                 return None, f"Device '{device_id}' not found or not accessible by tenant"
             if not ws_hub.is_connected(device_id):
                 return None, f"Device '{device_id}' is currently offline"
+            if ws_hub.is_paused(device_id) or dev.status == "paused":
+                return None, f"Device '{device_id}' is currently paused"
+            owner = await lease.owner(device_id)
+            if owner is not None or dev.status == "busy":
+                return None, f"Device '{device_id}' is busy executing another task"
             return dev, None
 
         if not online_ids:
@@ -144,15 +152,32 @@ async def _resolve_device(request: Request, tenant: Tenant, device_id: str | Non
         res = await session.execute(
             select(Device).where(
                 Device.id.in_(online_ids),
+                Device.status == "idle",
                 or_(Device.tenant_id.is_(None), Device.tenant_id == tenant.id),
             )
         )
-        candidates = list(res.scalars().all())
+        candidates = []
+        for d in res.scalars().all():
+            if await lease.owner(d.id) is None:
+                candidates.append(d)
         if not candidates:
-            return None, "No online devices accessible by this tenant"
+            return None, "No idle online devices accessible by this tenant"
         # Prefer tenant-dedicated idle device first
-        candidates.sort(key=lambda d: (1 if d.tenant_id == tenant.id else 0, 1 if d.status == "idle" else 0), reverse=True)
+        candidates.sort(key=lambda d: (1 if d.tenant_id == tenant.id else 0, 1 if d.esp32_touch_ready else 0), reverse=True)
         return candidates[0], None
+
+
+@asynccontextmanager
+async def _acquire_mcp_lease(request: Request, device_id: str, ttl_sec: int = 45):
+    lease = request.app.state.lease
+    token = f"mcp_{uuid.uuid4().hex[:12]}"
+    ok = await lease.acquire(device_id, token, ttl_sec)
+    if not ok:
+        raise RpcCallError(f"Device '{device_id}' is busy (lease held)", code=-32011)
+    try:
+        yield token
+    finally:
+        await lease.release(device_id, token)
 
 
 @router.post("/mcp")
@@ -242,12 +267,13 @@ async def _dispatch_mcp_tool(
         if err or dev is None:
             return _tool_result([{"type": "text", "text": err or "Device unavailable"}], is_error=True)
         try:
-            rpc_res = await ws_hub.call_rpc(
-                dev.id,
-                "device.list_apps",
-                {"query": str(args.get("query") or ""), "limit": int(args.get("limit") or 80)},
-                timeout=15.0,
-            )
+            async with _acquire_mcp_lease(request, dev.id, ttl_sec=20):
+                rpc_res = await ws_hub.call_rpc(
+                    dev.id,
+                    "device.list_apps",
+                    {"query": str(args.get("query") or ""), "limit": int(args.get("limit") or 80)},
+                    timeout=15.0,
+                )
             return _tool_result([{"type": "text", "text": json.dumps(rpc_res, ensure_ascii=False, indent=2)}])
         except RpcCallError as exc:
             return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
@@ -257,23 +283,24 @@ async def _dispatch_mcp_tool(
         if err or dev is None:
             return _tool_result([{"type": "text", "text": err or "Device unavailable"}], is_error=True)
         try:
-            rpc_res = await ws_hub.call_rpc(
-                dev.id,
-                "observe.snapshot",
-                {
-                    "include_tree": bool(args.get("include_tree", True)),
-                    "include_screenshot": bool(args.get("include_screenshot", True)),
-                    "som_overlay": bool(args.get("som_overlay", True)),
-                    "max_nodes": int(args.get("max_nodes") or 120),
-                },
-                timeout=20.0,
-            )
+            async with _acquire_mcp_lease(request, dev.id, ttl_sec=25):
+                rpc_res = await ws_hub.call_rpc(
+                    dev.id,
+                    "observe.snapshot",
+                    {
+                        "include_tree": bool(args.get("include_tree", True)),
+                        "include_screenshot": bool(args.get("include_screenshot", True)),
+                        "som_overlay": bool(args.get("som_overlay", True)),
+                        "max_nodes": int(args.get("max_nodes") or 120),
+                    },
+                    timeout=20.0,
+                )
         except RpcCallError as exc:
             return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
 
         obs = ObservationEnvelope.model_validate(rpc_res.get("observation") or {})
         summary_text = (
-            f"device={dev.id} pkg={obs.pkg} activity={obs.activity} "
+            f"device={dev.id} snapshot_id={obs.snapshot_id} pkg={obs.pkg} activity={obs.activity} "
             f"windows={obs.window_count} ime_visible={obs.ime_visible} "
             f"nodes={obs.node_count} som_overlay={obs.som_overlay} blocked={obs.screenshot_blocked}\n"
             f"{format_compact_ui_tree(obs.nodes, limit=100)}"
@@ -291,20 +318,21 @@ async def _dispatch_mcp_tool(
         if not isinstance(action, dict):
             return _tool_result([{"type": "text", "text": "Missing valid 'action' object"}], is_error=True)
         try:
-            rpc_res = await ws_hub.call_rpc(
-                dev.id,
-                "action.exec",
-                {
-                    "executor": str(args.get("executor") or "auto"),
-                    "fallback": str(args.get("fallback") or "esp32"),
-                    "humanize": str(args.get("humanize") or "stealth"),
-                    "return_observe": bool(args.get("return_observe", True)),
-                    "include_screenshot": bool(args.get("include_screenshot", False)),
-                    "som_overlay": bool(args.get("som_overlay", True)),
-                    "action": action,
-                },
-                timeout=30.0,
-            )
+            async with _acquire_mcp_lease(request, dev.id, ttl_sec=35):
+                rpc_res = await ws_hub.call_rpc(
+                    dev.id,
+                    "action.exec",
+                    {
+                        "executor": str(args.get("executor") or "auto"),
+                        "fallback": str(args.get("fallback") or "esp32"),
+                        "humanize": str(args.get("humanize") or "stealth"),
+                        "return_observe": bool(args.get("return_observe", True)),
+                        "include_screenshot": bool(args.get("include_screenshot", False)),
+                        "som_overlay": bool(args.get("som_overlay", True)),
+                        "action": action,
+                    },
+                    timeout=30.0,
+                )
         except RpcCallError as exc:
             return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
 
@@ -323,18 +351,19 @@ async def _dispatch_mcp_tool(
         if not isinstance(steps, list) or not steps:
             return _tool_result([{"type": "text", "text": "Missing non-empty 'steps' array"}], is_error=True)
         try:
-            rpc_res = await ws_hub.call_rpc(
-                dev.id,
-                "action.batch",
-                {
-                    "steps": steps,
-                    "stop_on_error": bool(args.get("stop_on_error", True)),
-                    "return_final_observe": True,
-                    "include_screenshot": bool(args.get("include_screenshot", False)),
-                    "som_overlay": bool(args.get("som_overlay", True)),
-                },
-                timeout=45.0,
-            )
+            async with _acquire_mcp_lease(request, dev.id, ttl_sec=60):
+                rpc_res = await ws_hub.call_rpc(
+                    dev.id,
+                    "action.batch",
+                    {
+                        "steps": steps,
+                        "stop_on_error": bool(args.get("stop_on_error", True)),
+                        "return_final_observe": True,
+                        "include_screenshot": bool(args.get("include_screenshot", False)),
+                        "som_overlay": bool(args.get("som_overlay", True)),
+                    },
+                    timeout=45.0,
+                )
         except RpcCallError as exc:
             return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
 

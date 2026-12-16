@@ -34,12 +34,22 @@ bool ble_agent_is_touch_ready(void);
 /** True when the TouchLink mobile app is actively subscribed to NUS GATT */
 bool ble_agent_is_app_connected(void);
 
+/** Single contact slot for multi-touch digitizer reports */
+typedef struct {
+    bool down;
+    uint8_t id;   /* contact identifier (0 or 1) */
+    uint16_t x;   /* 0..32767 */
+    uint16_t y;   /* 0..32767 */
+} ble_touch_contact_t;
+
 /** Low-level BLE HID report senders */
 esp_err_t ble_agent_send_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel);
 esp_err_t ble_agent_send_keyboard(uint8_t modifier, const uint8_t keys[6]);
 esp_err_t ble_agent_send_consumer(uint16_t usage);
-/** Absolute touchscreen digitizer report: x, y in 0..32767 (native Android direct touch) */
+/** Single-finger absolute touchscreen digitizer report: x, y in 0..32767 */
 esp_err_t ble_agent_send_touch(bool down, uint16_t x, uint16_t y);
+/** Multi-touch (up to 2 concurrent contacts) absolute digitizer report with Scan Time */
+esp_err_t ble_agent_send_multitouch(const ble_touch_contact_t *contacts, uint8_t count);
 void ble_agent_release_all(void);
 
 /** Send UTF-8/JSON response over custom GATT TX characteristic */

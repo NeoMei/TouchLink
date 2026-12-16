@@ -55,10 +55,13 @@
 
 ## 核心特性
 
-- **三层混合执行（L1 → L2 → L3）与端侧 SoM 视觉接地**：
+- **三层混合执行（L1 → L2 → L3）与硬件双指多点触控**：
   - **L1（Intent / 系统 API）**：全量可启动应用发现、直接拉起目标 App、跳转 Deep Link、点亮屏幕，跳过翻桌面找图标。
-  - **L2（多窗口无障碍语义树 + 端侧 SoM）**：多窗口融合（自动置顶弹窗 `win=dialog` 与输入法状态 `ime_visible`）、交互节点优先保留与遮挡裁剪、页面稳定防抖（UI Settling）、端侧原生 `Canvas` 绘制 Set-of-Mark（SoM）编号框，完整支持点击/双击/长按/拖拽/双指缩放/清空直填中文。
-  - **L3（ESP32 BLE HID 硬件兜底）**：当无障碍点击后界面 Hash 无变化、命中密码框/自绘控件或处于纯净风控池时，自动通过蓝牙发送硬件级绝对坐标触控/按键。
+  - **L2（多窗口语义感知 + 动作反馈 + 端侧 SoM）**：多窗口融合（置顶弹窗 `win=dialog`、输入法状态 `ime_visible`、加载态 `loading`、`can_scroll`、`depth`/`hint`、`snapshot_id` 缓存与步间 `ui_diff`）、系统动作反馈事件（`VIEW_CLICKED/SCROLLED/TEXT_CHANGED`）与 **Toast 实时捕获**、端侧 `expect` 后置断言与防误双击保护、Minimum-Jerk 分段变速手势、原生 `Canvas` SoM 编号框。
+  - **L3（ESP32-S3 BLE HID 2 指多点触控 + `touch_stream`）**：标准 2 指并行多点触控数字化仪（含 Contact ID / Contact Count / 100µs Scan Time / Contact Count Max Feature Report），支持硬件 `pinch` 双指缩放、`rotate` 双指旋转与微秒定速单/双指 `touch_stream` 轨迹回放；同时支持双槽 OTA 分区表（`ota_0`/`ota_1` + 回滚确认）、`wss://` 根证书包、实体电源键短按息屏/长按关机与 <5ms 急停释放。
+- **高可靠服务端调度、连接韧性与安全基线**：
+  - 原子条件认领杜绝并发重复派发；步骤循环采用短 DB 事务释放连接池；断线宽限期内支持按 `(task_id, step_id)` 幂等续跑，启动自动孤儿任务回收；WS 单帧异常隔离、握手/发送超时与心跳写库节流。
+  - MCP 接口强制 Lease 隔离、Webhook SSRF 防护 + V2 防重放签名、`APP_ENV=prod` 强密钥自检、`/healthz` / `/readyz` / `/metrics` 监控端点；LLM 客户端支持连接池复用、并发限流、指数退避重试与 JSON 自动修复。
 - **云端驱动的通用自主认知大脑（Plan → Act → Reflect → 自愈）**：
   - 全部通过轻量 HTTP 云端 API 推理（兼容 GLM / Qwen-VL / 豆包 / Gemini，**零本地大模型内存开销**）；
   - Server 端 `AgenticMobileHandler` 与 Android 本机自主模式均具备动态子目标规划、跨 App 工作记忆（Working Memory）、完整动作轨迹与步后验证反思、三阶卡死自愈（SoM 视觉升级 → ESP32 物理点击 → 回退恢复）以及可沉淀的 **App 经验技巧库（`/api/v1/skills`）**；

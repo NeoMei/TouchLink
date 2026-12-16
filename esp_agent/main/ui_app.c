@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "bsp/display.h"
+#include "bsp/esp-bsp.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -23,6 +24,14 @@ static char s_pending_peer[20] = "";
 static char s_pending_log[64] = "Pair Bluetooth: TouchLink";
 static bool s_ble_dirty = true;
 static bool s_log_dirty = true;
+
+/* Screen power state (owned by LVGL task; requests posted from other tasks) */
+static volatile bool s_req_screen_toggle = false;
+static volatile bool s_req_power_off = false;
+static volatile bool s_req_power_off_failed = false;
+static volatile bool s_screen_on = true;
+static int s_brightness = 80;
+static lv_obj_t *s_off_modal = NULL;
 
 /* LVGL widget handles */
 static lv_obj_t *s_tileview = NULL;
@@ -97,6 +106,52 @@ void ui_app_post_cmd_log(const char *summary)
     snprintf(s_pending_log, sizeof(s_pending_log), "%s", summary);
     s_log_dirty = true;
     portEXIT_CRITICAL(&s_ui_mux);
+}
+
+void ui_app_post_screen_toggle(void)
+{
+    s_req_screen_toggle = true;
+}
+
+void ui_app_post_power_off(bool failed)
+{
+    if (failed) {
+        s_req_power_off_failed = true;
+    } else {
+        s_req_power_off = true;
+    }
+}
+
+bool ui_app_is_screen_on(void)
+{
+    return s_screen_on;
+}
+
+/* Must run in LVGL context. Screen off = backlight off + touch ignored (no ghost taps). */
+static void apply_screen_on(bool on)
+{
+    if (on == s_screen_on) return;
+    lv_indev_t *indev = bsp_display_get_input_dev();
+
+    if (on) {
+        if (indev) {
+            lv_indev_reset(indev, NULL);
+            lv_indev_enable(indev, true);
+        }
+        lv_obj_invalidate(lv_screen_active());
+        lv_refr_now(NULL);
+        bsp_display_brightness_set(s_brightness);
+    } else {
+        bsp_display_brightness_set(0);
+        if (indev) {
+            lv_indev_reset(indev, NULL);
+            lv_indev_enable(indev, false);
+        }
+        /* Abort any half-finished touchpad drag / slider grab */
+        s_pad_active = false;
+        if (s_tileview) lv_obj_add_flag(s_tileview, LV_OBJ_FLAG_SCROLLABLE);
+    }
+    s_screen_on = on;
 }
 
 /* ---------- Helper: Page indicator dots (4 pages) ---------- */
@@ -633,6 +688,7 @@ static void slider_event_cb(lv_event_t *e)
     } else if (code == LV_EVENT_VALUE_CHANGED) {
         lv_obj_t *slider = lv_event_get_target(e);
         int32_t v = lv_slider_get_value(slider);
+        s_brightness = (int)v;
         bsp_display_brightness_set((int)v);
         lv_label_set_text_fmt(s_bright_lbl, "Light %" PRId32 "%%", v);
     }
@@ -857,6 +913,35 @@ static void ui_refresh_timer_cb(lv_timer_t *timer)
     }
     portEXIT_CRITICAL(&s_ui_mux);
 
+    /* Power key requests */
+    if (s_req_power_off) {
+        s_req_power_off = false;
+        s_req_screen_toggle = false;
+        if (s_off_modal) {
+            lv_obj_remove_flag(s_off_modal, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_move_foreground(s_off_modal);
+        }
+        if (s_screen_on) {
+            lv_refr_now(NULL);
+        } else {
+            apply_screen_on(true);
+        }
+        lv_indev_t *indev = bsp_display_get_input_dev();
+        if (indev) lv_indev_enable(indev, false);
+    }
+    if (s_req_power_off_failed) {
+        s_req_power_off_failed = false;
+        if (s_off_modal) lv_obj_add_flag(s_off_modal, LV_OBJ_FLAG_HIDDEN);
+        lv_indev_t *indev = bsp_display_get_input_dev();
+        if (indev && s_screen_on) lv_indev_enable(indev, true);
+        log_dirty = true;
+        snprintf(log_copy, sizeof(log_copy), "Power off failed");
+    }
+    if (s_req_screen_toggle) {
+        s_req_screen_toggle = false;
+        apply_screen_on(!s_screen_on);
+    }
+
     if (ble_dirty && s_badge_pill && s_badge_lbl) {
         switch (st) {
         case BLE_AGENT_STATE_HID_READY:
@@ -990,6 +1075,9 @@ static void ui_refresh_timer_cb(lv_timer_t *timer)
         }
 
         board_alarm_t alm = board_alarm_get();
+        if (alm.ringing && !s_screen_on) {
+            apply_screen_on(true); /* wake the display so the alarm can be dismissed */
+        }
         if (s_alm_modal) {
             if (alm.ringing) {
                 lv_obj_remove_flag(s_alm_modal, LV_OBJ_FLAG_HIDDEN);
@@ -1068,6 +1156,29 @@ void ui_app_create(void)
     lv_obj_set_style_text_font(mlbl, &lv_font_montserrat_20, 0);
     lv_obj_set_style_text_color(mlbl, lv_color_hex(0xFFFFFF), 0);
     lv_obj_center(mlbl);
+
+    /* Fullscreen "Powering off" overlay (shown on PWR key long press) */
+    s_off_modal = lv_obj_create(scr);
+    lv_obj_set_size(s_off_modal, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_off_modal, lv_color_hex(0x020617), 0);
+    lv_obj_set_style_bg_opa(s_off_modal, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_off_modal, 0, 0);
+    lv_obj_set_style_radius(s_off_modal, 0, 0);
+    lv_obj_set_flex_flow(s_off_modal, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_off_modal, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_row(s_off_modal, 10, 0);
+    lv_obj_remove_flag(s_off_modal, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_off_modal, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *otitle = lv_label_create(s_off_modal);
+    lv_label_set_text(otitle, LV_SYMBOL_POWER "  Powering off");
+    lv_obj_set_style_text_font(otitle, &lv_font_montserrat_24, 0);
+    lv_obj_set_style_text_color(otitle, lv_color_hex(0xF8FAFC), 0);
+
+    lv_obj_t *osub = lv_label_create(s_off_modal);
+    lv_label_set_text(osub, "Release the power key");
+    lv_obj_set_style_text_font(osub, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(osub, lv_color_hex(0x94A3B8), 0);
 
     lv_timer_create(ui_refresh_timer_cb, 100, NULL);
 }

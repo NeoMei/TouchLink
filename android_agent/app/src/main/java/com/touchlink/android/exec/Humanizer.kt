@@ -33,12 +33,56 @@ data class HumanSwipeProfile(
     val durationMs: Long,
 )
 
+/** Unified sampled touch point (normalized 0..1000) shared by L2 A11y continueStroke & L3 ESP32 touch_stream. */
+data class TouchPoint(
+    val tMs: Long,
+    val x: Int,
+    val y: Int,
+    val down: Boolean = true,
+)
+
 /**
- * Biologically plausible human touch, timing, and gesture synthesizer.
- * Replaces robotic constant-speed straight lines, exact geometric centers, and fixed delays
- * with Box-Muller Gaussian distributions, thumb-arc Bezier curves, and human reaction cadence.
+ * Per-session motor profile for consistent handedness, swipe cadence, and tap dwell within a session
+ * (real users don't flip left/right handedness on every swipe).
+ */
+data class SessionMotorProfile(
+    val arcSign: Double,      // +1.0 or -1.0 (consistent handedness thumb-arc direction)
+    val speedScale: Double,   // 0.85..1.18 personal tempo multiplier
+    val dwellBiasMs: Double,  // -12..+18 ms personal finger dwell offset
+    val thumbBiasX: Double,   // -0.08..+0.08 slight left/right landing preference inside bounds
+)
+
+/**
+ * Biologically plausible human touch, timing, and gesture synthesizer:
+ * - Session-consistent motor profile (handedness, tempo, thumb bias)
+ * - Minimum-jerk velocity profile s(u) = 10u^3 - 15u^4 + 6u^5 (zero start/end jerk)
+ * - Low-frequency correlated tremor (AR(1) smoothed noise) instead of white noise
+ * - Optional controlled zero-velocity end-stop for deterministic list scrolling
  */
 object Humanizer {
+    @Volatile
+    var sessionProfile: SessionMotorProfile = createSessionProfile()
+        private set
+
+    fun createSessionProfile(rng: Random = Random.Default): SessionMotorProfile {
+        return SessionMotorProfile(
+            arcSign = if (rng.nextDouble() < 0.78) 1.0 else -1.0,
+            speedScale = 0.88 + rng.nextDouble() * 0.28,
+            dwellBiasMs = -10.0 + rng.nextDouble() * 24.0,
+            thumbBiasX = -0.06 + rng.nextDouble() * 0.12,
+        )
+    }
+
+    fun resetSession(rng: Random = Random.Default) {
+        sessionProfile = createSessionProfile(rng)
+    }
+
+    /** Minimum-jerk scalar progress s(u) in [0, 1] for u in [0, 1]: zero velocity & acceleration at endpoints. */
+    fun minimumJerk(u: Double): Double {
+        val c = u.coerceIn(0.0, 1.0)
+        val c3 = c * c * c
+        return c3 * (10.0 - 15.0 * c + 6.0 * c * c)
+    }
 
     /** Box-Muller standard normal sample N(0, 1). */
     private fun nextGaussian(): Double {
@@ -61,7 +105,7 @@ object Humanizer {
 
     /**
      * Picks a natural human tap point inside the safe inner 60% of a UI node's [bounds] (0..1000),
-     * avoiding robotic repeated taps on the exact mathematical center.
+     * avoiding robotic repeated taps on the exact mathematical center while respecting session thumb bias.
      */
     fun jitterPointInBounds(bounds: IntArray, mode: HumanizeMode): Pair<Int, Int> {
         val x1 = bounds[0].coerceIn(0, 1000)
@@ -81,10 +125,10 @@ object Humanizer {
         val safeMinY = min(cy, y1 + marginY)
         val safeMaxY = max(cy, y2 - marginY)
 
-        // Cap stdDev so wide full-row containers still land near a natural thumb zone
+        val biasedCx = cx + (w * sessionProfile.thumbBiasX)
         val stdX = min(w * 0.14, if (mode == HumanizeMode.STEALTH) 36.0 else 24.0)
         val stdY = min(h * 0.14, if (mode == HumanizeMode.STEALTH) 16.0 else 12.0)
-        val rx = gaussianInt(cx.toDouble(), stdX, safeMinX, safeMaxX)
+        val rx = gaussianInt(biasedCx, stdX, safeMinX, safeMaxX)
         val ry = gaussianInt(cy.toDouble(), stdY, safeMinY, safeMaxY)
         return rx.coerceIn(1, 999) to ry.coerceIn(1, 999)
     }
@@ -102,8 +146,8 @@ object Humanizer {
     /** Realistic human finger contact dwell duration for a single tap. */
     fun tapDwellMs(mode: HumanizeMode): Long = when (mode) {
         HumanizeMode.OFF -> 52L
-        HumanizeMode.NATURAL -> gaussianLong(94.0, 22.0, 62L, 155L)
-        HumanizeMode.STEALTH -> gaussianLong(112.0, 26.0, 74L, 178L)
+        HumanizeMode.NATURAL -> gaussianLong(94.0 + sessionProfile.dwellBiasMs, 20.0, 58L, 160L)
+        HumanizeMode.STEALTH -> gaussianLong(112.0 + sessionProfile.dwellBiasMs, 24.0, 70L, 185L)
     }
 
     /** Tiny micro-slip (in pixels) that occurs naturally between finger down and finger lift. */
@@ -118,13 +162,13 @@ object Humanizer {
     /** Gap between two taps in a human double-tap. */
     fun doubleTapGapMs(mode: HumanizeMode): Long = when (mode) {
         HumanizeMode.OFF -> 105L
-        HumanizeMode.NATURAL -> gaussianLong(118.0, 22.0, 82L, 168L)
-        HumanizeMode.STEALTH -> gaussianLong(130.0, 26.0, 90L, 185L)
+        HumanizeMode.NATURAL -> gaussianLong(118.0 * sessionProfile.speedScale, 20.0, 82L, 175L)
+        HumanizeMode.STEALTH -> gaussianLong(130.0 * sessionProfile.speedScale, 24.0, 90L, 195L)
     }
 
     /**
      * Synthesizes a curved human thumb-arc swipe profile (quadratic Bezier)
-     * with slightly randomized start/end points and organic swipe speed.
+     * with session-consistent arc direction and organic swipe duration.
      */
     fun buildSwipeProfile(
         x1: Int,
@@ -146,13 +190,13 @@ object Humanizer {
             )
         }
 
-        val endJitter = if (mode == HumanizeMode.STEALTH) 34 else 22
+        val endJitter = if (mode == HumanizeMode.STEALTH) 30 else 20
         val sx = gaussianInt(x1.toDouble(), endJitter * 0.5, (x1 - endJitter).coerceAtLeast(30), (x1 + endJitter).coerceAtMost(970))
         val sy = gaussianInt(y1.toDouble(), endJitter * 0.5, (y1 - endJitter).coerceAtLeast(60), (y1 + endJitter).coerceAtMost(940))
         val ex = gaussianInt(x2.toDouble(), endJitter * 0.5, (x2 - endJitter).coerceAtLeast(30), (x2 + endJitter).coerceAtMost(970))
         val ey = gaussianInt(y2.toDouble(), endJitter * 0.5, (y2 - endJitter).coerceAtLeast(60), (y2 + endJitter).coerceAtMost(940))
 
-        // Midpoint offset perpendicular to swipe vector to emulate natural thumb arc
+        // Midpoint offset perpendicular to swipe vector using session-consistent handedness arcSign
         val midX = (sx + ex) / 2.0
         val midY = (sy + ey) / 2.0
         val dx = (ex - sx).toDouble()
@@ -160,20 +204,85 @@ object Humanizer {
         val dist = max(1.0, sqrt(dx * dx + dy * dy))
         val perpX = -dy / dist
         val perpY = dx / dist
-        val arcSign = if (Random.nextBoolean()) 1.0 else -1.0
+        val arcSign = sessionProfile.arcSign
         val arcMag = gaussianInt(
-            mean = if (mode == HumanizeMode.STEALTH) 42.0 else 28.0,
-            stdDev = 12.0,
-            minVal = 12,
-            maxVal = 68,
+            mean = if (mode == HumanizeMode.STEALTH) 40.0 else 26.0,
+            stdDev = 10.0,
+            minVal = 10,
+            maxVal = 64,
         ) * arcSign
 
         val ctrlX = (midX + perpX * arcMag).roundToInt().coerceIn(20, 980)
         val ctrlY = (midY + perpY * arcMag).roundToInt().coerceIn(40, 960)
 
-        val baseMean = max(requestedMs.toDouble(), if (mode == HumanizeMode.STEALTH) 490.0 else 390.0)
-        val dur = gaussianLong(baseMean, 85.0, 260L, 860L)
+        val baseMean = max(requestedMs.toDouble(), if (mode == HumanizeMode.STEALTH) 480.0 else 380.0) * sessionProfile.speedScale
+        val dur = gaussianLong(baseMean, 75.0, 240L, 920L)
         return HumanSwipeProfile(sx, sy, ctrlX, ctrlY, ex, ey, dur)
+    }
+
+    /**
+     * Unified trajectory generator shared by L2 A11y (segmented continueStroke) and L3 ESP32 (touch_stream).
+     * Applies Minimum-Jerk velocity curve + smooth AR(1) correlated tremor + optional zero-velocity end hold
+     * (prevents inertial fling overshoot when precise list pagination is desired).
+     */
+    fun synthesizeSwipeTrajectory(
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        requestedMs: Long,
+        mode: HumanizeMode,
+        segments: Int = 10,
+        preciseEndStop: Boolean = false,
+    ): List<TouchPoint> {
+        val prof = buildSwipeProfile(x1, y1, x2, y2, requestedMs, mode)
+        val n = segments.coerceIn(4, 24)
+        val pts = ArrayList<TouchPoint>(n + 3)
+
+        pts.add(TouchPoint(0L, prof.x1, prof.y1, down = true))
+
+        // Correlated AR(1) tremor state (smooth low-frequency hand micro-movement, zero at endpoints)
+        var tremorX = 0.0
+        var tremorY = 0.0
+        val tremorScale = when (mode) {
+            HumanizeMode.OFF -> 0.0
+            HumanizeMode.NATURAL -> 2.2
+            HumanizeMode.STEALTH -> 3.5
+        }
+
+        for (i in 1..n) {
+            val u = i.toDouble() / n.toDouble()
+            val s = if (mode == HumanizeMode.OFF) u else minimumJerk(u)
+            val omt = 1.0 - s
+            var bx = omt * omt * prof.x1 + 2.0 * omt * s * prof.ctrlX + s * s * prof.x2
+            var by = omt * omt * prof.y1 + 2.0 * omt * s * prof.ctrlY + s * s * prof.y2
+
+            if (tremorScale > 0.0 && i < n) {
+                val env = 4.0 * u * (1.0 - u) // envelope vanishes smoothly at start & end
+                tremorX = 0.65 * tremorX + nextGaussian() * tremorScale
+                tremorY = 0.65 * tremorY + nextGaussian() * tremorScale
+                bx += tremorX * env
+                by += tremorY * env
+            }
+            val tMs = (prof.durationMs * u).roundToInt().toLong().coerceAtLeast(pts.last().tMs + 10L)
+            pts.add(
+                TouchPoint(
+                    tMs = tMs,
+                    x = bx.roundToInt().coerceIn(1, 999),
+                    y = by.roundToInt().coerceIn(1, 999),
+                    down = true,
+                )
+            )
+        }
+
+        if (preciseEndStop) {
+            // Brief dwell at destination zeroes out Android VelocityTracker fling velocity
+            val last = pts.last()
+            pts.add(TouchPoint(last.tMs + 95L, last.x, last.y, down = true))
+        }
+        val finalPt = pts.last()
+        pts.add(TouchPoint(finalPt.tMs + 15L, finalPt.x, finalPt.y, down = false))
+        return pts
     }
 
     /**

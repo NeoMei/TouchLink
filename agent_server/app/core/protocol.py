@@ -11,9 +11,15 @@ class UiNode(BaseModel):
     res: str = ""
     text: str = ""
     desc: str = ""
+    hint: str = ""
+    state_desc: str = ""
     bounds: list[int] = Field(default_factory=lambda: [0, 0, 0, 0])
     flags: list[str] = Field(default_factory=list)
+    can_scroll: list[str] = Field(default_factory=list)
     win: str = ""
+    parent: int | None = None
+    depth: int = 0
+    src: str = "a11y"
 
     @property
     def center(self) -> tuple[int, int]:
@@ -24,16 +30,23 @@ class UiNode(BaseModel):
 
 class ObservationEnvelope(BaseModel):
     ts_ms: int = 0
+    snapshot_id: str = ""
     pkg: str = ""
     activity: str = ""
     screen_w: int = 1080
     screen_h: int = 2400
+    rotation: int = 0
     tree_hash: str = ""
     node_count: int = 0
+    truncated_nodes: int = 0
+    loading: bool = False
     ime_visible: bool = False
     ime_bounds: list[int] | None = None
     window_count: int = 1
     nodes: list[UiNode] = Field(default_factory=list)
+    recent_toasts: list[str] = Field(default_factory=list)
+    last_action_events: list[str] = Field(default_factory=list)
+    ui_diff: dict[str, Any] | None = None
     screenshot_b64: str | None = None
     screenshot_source: str = "none"
     screenshot_blocked: bool = False
@@ -55,6 +68,11 @@ class DeviceRegisterParams(BaseModel):
     esp32_battery: int = -1
     phone_battery: int = -1
     app_version: str = ""
+    protocol_version: str = "1.0"
+    supported_methods: list[str] = Field(default_factory=list)
+    firmware_version: str = ""
+    reset_reason: str = ""
+    min_free_heap: int = -1
 
 
 class DeviceHeartbeatParams(BaseModel):
@@ -66,7 +84,12 @@ class DeviceHeartbeatParams(BaseModel):
     esp32_battery: int = -1
     phone_battery: int = -1
     screen_on: bool = True
+    paused: bool = False
     active_task_id: str | None = None
+    uptime_s: int = -1
+    min_free_heap: int = -1
+    rssi: int = 0
+    firmware_version: str = ""
 
 
 class DeviceEventPush(BaseModel):
@@ -79,6 +102,8 @@ class RpcExecutionResult(BaseModel):
     ok: bool = False
     executor_actual: str = ""
     fallback_reason: str = ""
+    error_code: str = ""
+    expect_met: bool | None = None
     detail: str = ""
     latency_ms: int = 0
     data: dict[str, Any] | None = None

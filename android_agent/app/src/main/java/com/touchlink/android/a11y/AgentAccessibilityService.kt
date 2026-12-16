@@ -10,11 +10,13 @@ import android.os.Build
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.Display
+import android.view.Surface
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.exec.TouchPoint
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.max
@@ -92,6 +95,17 @@ class AgentAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastSnapshot: UiTreeSnapshot? = null
 
+    private val snapshotCacheLock = Any()
+    private val snapshotCache = LinkedHashMap<String, UiTreeSnapshot>(6, 0.75f, false)
+
+    private val eventBufferLock = Any()
+    private val recentToasts = ArrayDeque<Pair<Long, String>>(10)
+    private val recentActionEvents = ArrayDeque<Pair<Long, String>>(24)
+
+    private val screenshotExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "touchlink-screenshot").apply { isDaemon = true }
+    }
+
     @Volatile
     private var lastEventTimeMs: Long = 0L
 
@@ -126,6 +140,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     _currentActivity.value = cls
                 }
                 if (pkgChanged) {
+                    recordActionEvent(now, "WINDOW_STATE:$pkg")
                     eventListener?.invoke(
                         "FOREGROUND_CHANGED",
                         JSONObject().put("pkg", pkg).put("class_name", cls)
@@ -133,24 +148,95 @@ class AgentAccessibilityService : AccessibilityService() {
                 }
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-            AccessibilityEvent.TYPE_VIEW_SCROLLED,
-            AccessibilityEvent.TYPE_VIEW_CLICKED,
-            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+            AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                 lastEventTimeMs = now
             }
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                lastEventTimeMs = now
+                val label = event.text?.firstOrNull()?.toString()?.take(20).orEmpty()
+                recordActionEvent(now, if (label.isNotEmpty()) "VIEW_CLICKED:$label" else "VIEW_CLICKED")
+            }
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                lastEventTimeMs = now
+                val delta = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    "(${event.scrollDeltaX},${event.scrollDeltaY})"
+                } else {
+                    "(${event.fromIndex}-${event.toIndex}/${event.itemCount})"
+                }
+                recordActionEvent(now, "VIEW_SCROLLED$delta")
+            }
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                lastEventTimeMs = now
+                recordActionEvent(now, "VIEW_TEXT_CHANGED")
+            }
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                lastEventTimeMs = now
+                recordActionEvent(now, "VIEW_FOCUSED")
+            }
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
+                val cls = event.className?.toString().orEmpty()
                 val texts = event.text?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }.orEmpty()
                 if (texts.isNotEmpty()) {
-                    eventListener?.invoke(
-                        "NOTIFICATION_RECEIVED",
-                        JSONObject()
-                            .put("pkg", pkg)
-                            .put("title", texts.firstOrNull().orEmpty())
-                            .put("text", texts.joinToString(" | "))
-                            .put("ts_ms", now)
-                    )
+                    val joined = texts.joinToString(" | ").take(160)
+                    if (cls.contains("Toast", ignoreCase = true)) {
+                        synchronized(eventBufferLock) {
+                            while (recentToasts.size >= 8) recentToasts.removeFirst()
+                            recentToasts.addLast(now to joined)
+                        }
+                        recordActionEvent(now, "TOAST:${joined.take(40)}")
+                    } else {
+                        eventListener?.invoke(
+                            "NOTIFICATION_RECEIVED",
+                            JSONObject()
+                                .put("pkg", pkg)
+                                .put("title", texts.firstOrNull().orEmpty())
+                                .put("text", joined)
+                                .put("ts_ms", now)
+                        )
+                    }
                 }
             }
+        }
+    }
+
+    private fun recordActionEvent(tsMs: Long, tag: String) {
+        synchronized(eventBufferLock) {
+            while (recentActionEvents.size >= 24) recentActionEvents.removeFirst()
+            recentActionEvents.addLast(tsMs to tag)
+        }
+    }
+
+    fun getRecentToasts(windowMs: Long = 8_000L): List<String> {
+        val cutoff = System.currentTimeMillis() - windowMs
+        synchronized(eventBufferLock) {
+            while (recentToasts.isNotEmpty() && recentToasts.first().first < cutoff) {
+                recentToasts.removeFirst()
+            }
+            return recentToasts.map { it.second }.distinct()
+        }
+    }
+
+    fun eventsSince(sinceMs: Long): List<String> {
+        synchronized(eventBufferLock) {
+            return recentActionEvents.filter { it.first >= sinceMs }.map { it.second }
+        }
+    }
+
+    fun getDisplayRotationDegrees(): Int {
+        val rot = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display?.rotation ?: Surface.ROTATION_0
+            } else {
+                val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.rotation
+            }
+        }.getOrDefault(Surface.ROTATION_0)
+        return when (rot) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
         }
     }
 
@@ -165,6 +251,7 @@ class AgentAccessibilityService : AccessibilityService() {
         _connected.value = false
         eventListener?.invoke("A11Y_STATE_CHANGED", JSONObject().put("enabled", false))
         AgentRuntime.log("A11Y", "无障碍服务已断开")
+        runCatching { screenshotExecutor.shutdownNow() }
         super.onDestroy()
     }
 
@@ -324,8 +411,13 @@ class AgentAccessibilityService : AccessibilityService() {
         return best
     }
 
-    fun captureUiTree(maxNodes: Int = 140, maskPasswords: Boolean = true): UiTreeSnapshot {
+    fun captureUiTree(
+        maxNodes: Int = 140,
+        maskPasswords: Boolean = true,
+        updateCache: Boolean = true,
+    ): UiTreeSnapshot {
         val (w, h) = getScreenSize()
+        val rot = getDisplayRotationDegrees()
         val collected = collectInteractiveWindows(w, h)
         return try {
             val snap = UiTreeExtractor.extractMultiWindow(
@@ -338,8 +430,18 @@ class AgentAccessibilityService : AccessibilityService() {
                 maskPasswords = maskPasswords,
                 imeVisible = collected.imeVisible,
                 imeBounds = collected.imeBoundsNorm,
+                rotation = rot,
             )
-            lastSnapshot = snap
+            if (updateCache) {
+                lastSnapshot = snap
+                synchronized(snapshotCacheLock) {
+                    snapshotCache[snap.snapshotId] = snap
+                    while (snapshotCache.size > 4) {
+                        val oldest = snapshotCache.keys.firstOrNull() ?: break
+                        snapshotCache.remove(oldest)
+                    }
+                }
+            }
             if (snap.pkg.isNotBlank()) {
                 _currentPackage.value = snap.pkg
             }
@@ -354,20 +456,39 @@ class AgentAccessibilityService : AccessibilityService() {
 
     fun getLastSnapshot(): UiTreeSnapshot? = lastSnapshot
 
-    fun getCachedNodeSummary(nodeId: Int): UiNodeSummary? {
-        return lastSnapshot?.nodes?.firstOrNull { it.id == nodeId }
+    fun getCachedNodeSummary(nodeId: Int, snapshotId: String? = null): UiNodeSummary? {
+        val snap = if (!snapshotId.isNullOrBlank()) {
+            synchronized(snapshotCacheLock) { snapshotCache[snapshotId] } ?: lastSnapshot
+        } else {
+            lastSnapshot
+        }
+        return snap?.nodes?.firstOrNull { it.id == nodeId }
+    }
+
+    /** Returns the currently input-focused editable AccessibilityNodeInfo (caller must recycle). */
+    fun findFocusedEditableNode(): AccessibilityNodeInfo? {
+        val focused = runCatching { findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+        if (focused != null && focused.packageName?.toString() != OWN_PACKAGE && focused.isEditable) {
+            return focused
+        }
+        @Suppress("DEPRECATION")
+        runCatching { focused?.recycle() }
+        return null
     }
 
     /**
      * Finds a live AccessibilityNodeInfo matching [selector] across all visible app windows (top-to-bottom).
      * Caller MUST recycle the returned node after use.
      */
-    fun findMatchingNode(selector: NodeSelector): Pair<AccessibilityNodeInfo?, UiNodeSummary?> {
+    fun findMatchingNode(
+        selector: NodeSelector,
+        snapshotId: String? = null,
+    ): Pair<AccessibilityNodeInfo?, UiNodeSummary?> {
         val (screenW, screenH) = getScreenSize()
         val collected = collectInteractiveWindows(screenW, screenH)
         if (collected.appWindows.isEmpty()) return null to null
 
-        val targetSummary = selector.nodeId?.let { getCachedNodeSummary(it) }
+        val targetSummary = selector.nodeId?.let { getCachedNodeSummary(it, snapshotId) }
         val matches = ArrayList<AccessibilityNodeInfo>()
         val rect = Rect()
 
@@ -582,6 +703,48 @@ class AgentAccessibilityService : AccessibilityService() {
         return dispatchGestureAsync(GestureDescription.Builder().addStroke(stroke).build())
     }
 
+    /**
+     * Dispatches a multi-segment variable-velocity trajectory using API 26+ continueStroke,
+     * giving L2 Accessibility gestures real acceleration/deceleration and controllable end-velocity
+     * instead of Android's default constant-velocity Path interpolation.
+     */
+    suspend fun dispatchNormTrajectory(points: List<TouchPoint>): Boolean {
+        val activePts = points.filter { it.down }
+        if (activePts.size < 2) return false
+        val (w, h) = getScreenSize()
+
+        fun toPx(pt: TouchPoint): Pair<Float, Float> {
+            val px = (pt.x.coerceIn(0, 1000) * w / 1000f).coerceIn(1f, (w - 1).toFloat())
+            val py = (pt.y.coerceIn(0, 1000) * h / 1000f).coerceIn(1f, (h - 1).toFloat())
+            return px to py
+        }
+
+        // Collapse into 4..8 velocity-shaped strokes so GestureDescription stays responsive
+        val segCount = activePts.size - 1
+        var prevStroke: GestureDescription.StrokeDescription? = null
+        for (i in 0 until segCount) {
+            val p0 = activePts[i]
+            val p1 = activePts[i + 1]
+            val (x0, y0) = toPx(p0)
+            val (x1, y1) = toPx(p1)
+            val segDur = (p1.tMs - p0.tMs).coerceIn(12L, 800L)
+            val isLast = (i == segCount - 1)
+            val segPath = Path().apply {
+                moveTo(x0, y0)
+                lineTo(x1, y1)
+            }
+            val stroke = if (prevStroke == null) {
+                GestureDescription.StrokeDescription(segPath, 0L, segDur, !isLast)
+            } else {
+                prevStroke.continueStroke(segPath, 0L, segDur, !isLast)
+            }
+            val ok = dispatchGestureAsync(GestureDescription.Builder().addStroke(stroke).build())
+            if (!ok) return false
+            prevStroke = stroke
+        }
+        return true
+    }
+
     suspend fun dispatchNormDrag(
         x1: Int,
         y1: Int,
@@ -707,7 +870,7 @@ class AgentAccessibilityService : AccessibilityService() {
             try {
                 takeScreenshot(
                     Display.DEFAULT_DISPLAY,
-                    mainExecutor,
+                    screenshotExecutor,
                     object : TakeScreenshotCallback {
                         override fun onSuccess(screenshot: ScreenshotResult) {
                             lastScreenshotTimeMs = System.currentTimeMillis()
@@ -723,29 +886,27 @@ class AgentAccessibilityService : AccessibilityService() {
                                 val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
                                 hw.recycle()
                                 try {
-                                    if (isNearlyBlack(soft)) {
-                                        ScreenshotCaptureResult(null, "a11y", blocked = true)
+                                    // On API 30+, FLAG_SECURE triggers onFailure(ERROR_TAKE_SCREENSHOT_SECURE_WINDOW)
+                                    // directly; do NOT misclassify legitimate dark-mode apps via brightness heuristic!
+                                    val scaled = scaleBitmap(soft, maxDim)
+                                    val vHash = computeDHash(scaled)
+                                    val finalBmp = if (!somNodes.isNullOrEmpty()) {
+                                        SomAnnotator.annotateBitmap(scaled, somNodes)
                                     } else {
-                                        val scaled = scaleBitmap(soft, maxDim)
-                                        val vHash = computeDHash(scaled)
-                                        val finalBmp = if (!somNodes.isNullOrEmpty()) {
-                                            SomAnnotator.annotateBitmap(scaled, somNodes)
-                                        } else {
-                                            scaled
-                                        }
-                                        val baos = ByteArrayOutputStream()
-                                        finalBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), baos)
-                                        if (finalBmp !== scaled) finalBmp.recycle()
-                                        if (scaled !== soft) scaled.recycle()
-                                        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
-                                        ScreenshotCaptureResult(
-                                            jpegBase64 = b64,
-                                            source = "a11y",
-                                            blocked = false,
-                                            somApplied = !somNodes.isNullOrEmpty(),
-                                            visualHash = vHash,
-                                        )
+                                        scaled
                                     }
+                                    val baos = ByteArrayOutputStream()
+                                    finalBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), baos)
+                                    if (finalBmp !== scaled) finalBmp.recycle()
+                                    if (scaled !== soft) scaled.recycle()
+                                    val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+                                    ScreenshotCaptureResult(
+                                        jpegBase64 = b64,
+                                        source = "a11y",
+                                        blocked = false,
+                                        somApplied = !somNodes.isNullOrEmpty(),
+                                        visualHash = vHash,
+                                    )
                                 } finally {
                                     soft.recycle()
                                 }

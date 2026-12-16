@@ -7,7 +7,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.auth import get_current_tenant, get_db_session
+from app.core.security import validate_webhook_url
 from app.db.models import AppGroup, Task, TaskStep, Tenant
 
 router = APIRouter(prefix="/api/v1/tasks", tags=["tasks"])
@@ -18,7 +20,7 @@ class CreateTaskRequest(BaseModel):
     input_payload: dict[str, Any] = Field(default_factory=dict)
     external_ref_id: str | None = None
     priority: int = Field(default=5, ge=1, le=20)
-    max_steps: int | None = Field(default=None, ge=1, le=50)
+    max_steps: int | None = Field(default=None, ge=1, le=80)
     callback_url: str = ""
 
 
@@ -29,6 +31,13 @@ async def create_task(
     tenant: Tenant = Depends(get_current_tenant),
     session: AsyncSession = Depends(get_db_session),
 ):
+    effective_cb = (req.callback_url or tenant.default_callback_url).strip()
+    if effective_cb:
+        try:
+            validate_webhook_url(effective_cb, allow_private=settings.effective_allow_private_webhooks)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid callback_url: {exc}") from exc
+
     if req.external_ref_id:
         existing_res = await session.execute(
             select(Task).where(

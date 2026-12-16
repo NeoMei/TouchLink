@@ -24,6 +24,15 @@ typedef struct {
     bool ringing;
 } board_alarm_t;
 
+/** AXP2101 PWR physical key events */
+typedef enum {
+    BOARD_PWR_KEY_SHORT = 0,       // short press (released before long-press threshold)
+    BOARD_PWR_KEY_LONG,            // long press reached (~2s) -> shutdown sequence started
+    BOARD_PWR_KEY_POWEROFF_FAILED, // PMIC shutdown command did not take effect
+} board_pwr_key_event_t;
+
+typedef void (*board_pwr_key_cb_t)(board_pwr_key_event_t evt);
+
 /** Initialize shared I2C peripherals (PCF85063 RTC, AXP2101 PMIC), load alarm from NVS, start background monitor */
 esp_err_t board_hw_init(void);
 
@@ -41,6 +50,16 @@ board_alarm_t board_alarm_get(void);
 void board_alarm_set(bool enabled, uint8_t hour, uint8_t minute);
 void board_alarm_dismiss(void);
 void board_alarm_play_test_chime(void);
+
+/**
+ * Register PWR key handler (called from the power-key task, keep it short / non-blocking).
+ * Short press -> BOARD_PWR_KEY_SHORT. Long press (~2s) -> BOARD_PWR_KEY_LONG, then the board
+ * waits for key release and powers off through the AXP2101.
+ */
+void board_set_power_key_cb(board_pwr_key_cb_t cb);
+
+/** Cut system power via AXP2101 software power-off (does not return on success) */
+void board_power_off(void);
 
 #ifdef __cplusplus
 }

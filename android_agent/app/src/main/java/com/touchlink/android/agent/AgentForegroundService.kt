@@ -1,5 +1,6 @@
 package com.touchlink.android.agent
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,10 +8,14 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.touchlink.android.MainActivity
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.capture.ScreenCaptureManager
@@ -61,7 +66,8 @@ class AgentForegroundService : Service() {
         private const val NOTIF_ID = 1001
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var loopJob: Job? = null
     private lateinit var capture: ScreenCaptureManager
     private lateinit var floatingBall: FloatingBallController
@@ -102,8 +108,10 @@ class AgentForegroundService : Service() {
             observer = observer,
             screenCapture = capture,
             onTaskUiUpdate = { title, subtitle, running ->
-                floatingBall.update(title, subtitle, running)
-                updateNotif("$title • $subtitle")
+                mainHandler.post {
+                    floatingBall.update(title, subtitle, running)
+                    updateNotif("$title • $subtitle")
+                }
             }
         )
         wsClient = ServerWsClient(this, scope, rpcDispatcher, capture)
@@ -145,6 +153,7 @@ class AgentForegroundService : Service() {
 
     private fun startRemoteHosting() {
         val settings = SettingsStore(this).load()
+        AgentRuntime.setDevicePaused(false)
         startInForeground(
             content = "Server 托管待命 (${settings.deviceId})",
             withMediaProjection = capture.isActive(),
@@ -216,17 +225,23 @@ class AgentForegroundService : Service() {
     private fun handleEmergencyStop(reason: String) {
         loopJob?.cancel()
         loopJob = null
+        AgentRuntime.setDevicePaused(true)
         rpcDispatcher.cancelActiveWork(reason)
-        wsClient.pushEvent("HUMAN_STOP_TRIGGERED", JSONObject().put("reason", reason))
+        wsClient.pushEvent(
+            "HUMAN_STOP_TRIGGERED",
+            JSONObject().put("reason", reason).put("pause_device", true),
+        )
         AgentRuntime.setRunning(false, reason)
-        AgentRuntime.log("AGT", reason)
-        if (AgentRuntime.remoteActive.value || AgentRuntime.sessionActive.value) {
-            floatingBall.update("TouchLink · 灵指", reason, running = false)
-            updateNotif("待命 • $reason")
-        } else {
-            floatingBall.hide()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+        AgentRuntime.log("AGT", "$reason（设备已暂停接单，重新点「接入 Server 托管」恢复）")
+        mainHandler.post {
+            if (AgentRuntime.remoteActive.value || AgentRuntime.sessionActive.value) {
+                floatingBall.update("TouchLink · 已暂停", reason, running = false)
+                updateNotif("已暂停 • $reason")
+            } else {
+                floatingBall.hide()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
     }
 
@@ -312,8 +327,10 @@ class AgentForegroundService : Service() {
                 val a11yNow = AgentAccessibilityService.instance != null
                 val espNow = ble.state.value == BleConnState.READY
 
-                updateNotif("第 $step/${settings.maxSteps} 步：感知与规划...")
-                floatingBall.update("第 $step/${settings.maxSteps} 步", "多模态感知中...", running = true)
+                mainHandler.post {
+                    updateNotif("第 $step/${settings.maxSteps} 步：感知与规划...")
+                    floatingBall.update("第 $step/${settings.maxSteps} 步", "多模态感知中...", running = true)
+                }
 
                 // Adaptive perception: capture UI tree first; attach lightweight SoM screenshot on step 1, stuck, sparse tree, or explicit request
                 val preSnap = if (a11yNow) observer.collectDetailed(includeTree = true, includeScreenshot = false, maxNodes = 120) else null
@@ -382,8 +399,10 @@ class AgentForegroundService : Service() {
                 }
                 AgentRuntime.setPlanAndThought(currentPlan, dec.thought)
                 AgentRuntime.log("LLM", "Step $step [${dec.decision}/${dec.executor}] ${dec.thought}")
-                updateNotif("第 $step 步：${dec.thought.take(28)}")
-                floatingBall.update("第 $step/${settings.maxSteps} 步", dec.thought, running = true)
+                mainHandler.post {
+                    updateNotif("第 $step 步：${dec.thought.take(28)}")
+                    floatingBall.update("第 $step/${settings.maxSteps} 步", dec.thought, running = true)
+                }
 
                 when (dec.decision) {
                     "done" -> {
@@ -494,18 +513,50 @@ class AgentForegroundService : Service() {
         stopSelf()
     }
 
+    private fun hasBluetoothConnectPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+                PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
     private fun startInForeground(content: String, withMediaProjection: Boolean) {
         val notif = buildNotification(content)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
-            if (withMediaProjection) {
-                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                // On Android 14/15 (API 34/35): use SPECIAL_USE instead of DATA_SYNC (avoids 6h timeout crash),
+                // and only add CONNECTED_DEVICE when Bluetooth permission is actually granted!
+                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                if (hasBluetoothConnectPermission()) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                }
+                if (withMediaProjection) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+                startForeground(NOTIF_ID, notif, type)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                if (hasBluetoothConnectPermission()) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                }
+                if (withMediaProjection) {
+                    type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+                startForeground(NOTIF_ID, notif, type)
+            } else {
+                startForeground(NOTIF_ID, notif)
             }
-            startForeground(NOTIF_ID, notif, type)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        } catch (t: Throwable) {
+            AgentRuntime.log("FGS", "startForeground 异常 (${t.javaClass.simpleName}): ${t.message}")
+            runCatching { startForeground(NOTIF_ID, notif) }
         }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        AgentRuntime.log("FGS", "收到系统前台服务超时回调 (type=$fgsType)，优雅退出")
+        closeFullSession("系统前台服务配额超时，已安全断开")
     }
 
     private fun updateNotif(content: String) {

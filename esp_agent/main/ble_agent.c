@@ -4,6 +4,10 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 #include "host/ble_hs.h"
 #include "host/ble_store.h"
 #include "host/util/util.h"
@@ -34,10 +38,13 @@ static const char *TAG = "ble_agent";
 #define UUID_CHR_HID_PROTO     0x2A4E
 #define UUID_DSC_HID_RPT_REF   0x2908
 
-#define RPT_ID_KEYBOARD 1
-#define RPT_ID_MOUSE    2
-#define RPT_ID_CONSUMER 3
-#define RPT_ID_TOUCH    4
+#define RPT_ID_KEYBOARD  1
+#define RPT_ID_MOUSE     2
+#define RPT_ID_CONSUMER  3
+#define RPT_ID_TOUCH     4
+#define RPT_ID_TOUCH_MAX 5
+
+#define RPT_REF_ARG(id, type) ((void *)(uintptr_t)(((uint32_t)(type) << 8) | (uint32_t)(id)))
 
 /* Nordic UART Service (NUS) 128-bit UUIDs (little-endian byte order)
  * Service: 6E400001-B5A3-F393-E0A9-E50E24DCCA9E
@@ -130,11 +137,14 @@ static const uint8_t s_hid_report_map[] = {
     0x81, 0x00,       //   Input (Data, Array)
     0xC0,             // End Collection
 
-    // --- Report ID 4: Absolute Touchscreen (Digitizer, 5 bytes: flags + X16 + Y16) ---
+    // --- Report ID 4: 2-Finger Multi-Touch Digitizer (Parallel Mode, 15 bytes) ---
+    // Layout: [Slot0(6B): flags, id, X16, Y16] [Slot1(6B): flags, id, X16, Y16] [ContactCount(1B)] [ScanTime(2B)]
+    // --- Report ID 5: Feature Report (1 byte): Contact Count Maximum = 2 ---
     0x05, 0x0D,       // Usage Page (Digitizers)
     0x09, 0x04,       // Usage (Touch Screen)
     0xA1, 0x01,       // Collection (Application)
     0x85, RPT_ID_TOUCH,
+    // Finger 0 (6 bytes)
     0x09, 0x22,       //   Usage (Finger)
     0xA1, 0x02,       //   Collection (Logical)
     0x09, 0x42,       //     Usage (Tip Switch)
@@ -147,6 +157,12 @@ static const uint8_t s_hid_report_map[] = {
     0x81, 0x02,       //     Input (Data, Var, Abs) - In Range (bit 1)
     0x95, 0x06,       //     Report Count (6)
     0x81, 0x03,       //     Input (Const, Var, Abs) - Padding (6 bits)
+    0x09, 0x51,       //     Usage (Contact Identifier)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x25, 0x7F,       //     Logical Maximum (127)
+    0x75, 0x08,       //     Report Size (8)
+    0x95, 0x01,       //     Report Count (1)
+    0x81, 0x02,       //     Input (Data, Var, Abs) - Contact ID (1 byte)
     0x05, 0x01,       //     Usage Page (Generic Desktop)
     0x09, 0x30,       //     Usage (X)
     0x09, 0x31,       //     Usage (Y)
@@ -154,8 +170,63 @@ static const uint8_t s_hid_report_map[] = {
     0x26, 0xFF, 0x7F, //     Logical Maximum (32767)
     0x75, 0x10,       //     Report Size (16)
     0x95, 0x02,       //     Report Count (2)
-    0x81, 0x02,       //     Input (Data, Var, Abs) - X16, Y16
+    0x81, 0x02,       //     Input (Data, Var, Abs) - X16, Y16 (4 bytes)
     0xC0,             //   End Collection (Logical)
+    // Finger 1 (6 bytes)
+    0x05, 0x0D,       //   Usage Page (Digitizers)
+    0x09, 0x22,       //   Usage (Finger)
+    0xA1, 0x02,       //   Collection (Logical)
+    0x09, 0x42,       //     Usage (Tip Switch)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x25, 0x01,       //     Logical Maximum (1)
+    0x75, 0x01,       //     Report Size (1)
+    0x95, 0x01,       //     Report Count (1)
+    0x81, 0x02,       //     Input (Data, Var, Abs) - Tip Switch (bit 0)
+    0x09, 0x32,       //     Usage (In Range)
+    0x81, 0x02,       //     Input (Data, Var, Abs) - In Range (bit 1)
+    0x95, 0x06,       //     Report Count (6)
+    0x81, 0x03,       //     Input (Const, Var, Abs) - Padding (6 bits)
+    0x09, 0x51,       //     Usage (Contact Identifier)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x25, 0x7F,       //     Logical Maximum (127)
+    0x75, 0x08,       //     Report Size (8)
+    0x95, 0x01,       //     Report Count (1)
+    0x81, 0x02,       //     Input (Data, Var, Abs) - Contact ID (1 byte)
+    0x05, 0x01,       //     Usage Page (Generic Desktop)
+    0x09, 0x30,       //     Usage (X)
+    0x09, 0x31,       //     Usage (Y)
+    0x15, 0x00,       //     Logical Minimum (0)
+    0x26, 0xFF, 0x7F, //     Logical Maximum (32767)
+    0x75, 0x10,       //     Report Size (16)
+    0x95, 0x02,       //     Report Count (2)
+    0x81, 0x02,       //     Input (Data, Var, Abs) - X16, Y16 (4 bytes)
+    0xC0,             //   End Collection (Logical)
+    // Report-level Contact Count (1 byte) + Scan Time (2 bytes, 100us ticks)
+    0x05, 0x0D,       //   Usage Page (Digitizers)
+    0x09, 0x54,       //   Usage (Contact Count)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x02,       //   Logical Maximum (2)
+    0x75, 0x08,       //   Report Size (8)
+    0x95, 0x01,       //   Report Count (1)
+    0x81, 0x02,       //   Input (Data, Var, Abs) - Contact Count (1 byte)
+    0x09, 0x56,       //   Usage (Scan Time)
+    0x55, 0x0C,       //   Unit Exponent (-4 => 100us)
+    0x66, 0x01, 0x10, //   Unit (SI Linear: Seconds)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x27, 0xFF, 0xFF, 0x00, 0x00, // Logical Maximum (65535)
+    0x75, 0x10,       //   Report Size (16)
+    0x95, 0x01,       //   Report Count (1)
+    0x81, 0x02,       //   Input (Data, Var, Abs) - Scan Time (2 bytes)
+    0x55, 0x00,       //   Unit Exponent (0)
+    0x65, 0x00,       //   Unit (None)
+    // Feature Report ID 5: Contact Count Maximum (required by Linux hid-multitouch / Android)
+    0x85, RPT_ID_TOUCH_MAX,
+    0x09, 0x55,       //   Usage (Contact Count Maximum)
+    0x15, 0x00,       //   Logical Minimum (0)
+    0x25, 0x02,       //   Logical Maximum (2)
+    0x75, 0x08,       //   Report Size (8)
+    0x95, 0x01,       //   Report Count (1)
+    0xB1, 0x02,       //   Feature (Data, Var, Abs)
     0xC0,             // End Collection (Application)
 };
 
@@ -176,8 +247,10 @@ static uint8_t s_battery_level = 95;
 static uint8_t s_last_kbd_rpt[8] = {0};
 static uint8_t s_last_mouse_rpt[4] = {0};
 static uint8_t s_last_cons_rpt[2] = {0};
-static uint8_t s_last_touch_rpt[5] = {0};
-static char s_last_tx_msg[128] = "{\"ready\":true}";
+static uint8_t s_last_touch_rpt[15] = {0};
+static const uint8_t s_touch_max_contacts = 2;
+static char s_last_tx_msg[256] = "{\"ready\":true}";
+static SemaphoreHandle_t s_hid_mux = NULL;
 
 /* GATT value handles */
 static uint16_t s_hdl_bat_lvl = 0;
@@ -185,14 +258,16 @@ static uint16_t s_hdl_hid_kbd = 0;
 static uint16_t s_hdl_hid_mouse = 0;
 static uint16_t s_hdl_hid_cons = 0;
 static uint16_t s_hdl_hid_touch = 0;
+static uint16_t s_hdl_hid_touch_max = 0;
 static uint16_t s_hdl_nus_tx = 0;
 
 /* CCCD subscription flags */
-static bool s_sub_kbd = false;
-static bool s_sub_mouse = false;
-static bool s_sub_cons = false;
-static bool s_sub_touch = false;
-static bool s_sub_nus_tx = false;
+static volatile bool s_sub_kbd = false;
+static volatile bool s_sub_mouse = false;
+static volatile bool s_sub_cons = false;
+static volatile bool s_sub_touch = false;
+static volatile bool s_sub_nus_tx = false;
+static volatile bool s_app_active = false; /* true only when Mobile App actively subscribed or sent NUS data */
 static bool s_sub_bat = false;
 static bool s_encrypted = false;
 
@@ -263,8 +338,11 @@ static int gatt_access_hid(uint16_t conn_handle, uint16_t attr_handle,
     uintptr_t tag = (uintptr_t)arg;
 
     if (ctxt->op == BLE_GATT_ACCESS_OP_READ_DSC) {
-        /* Report Reference Descriptor (0x2908): [report_id, report_type(1=Input)] */
-        uint8_t ref[2] = { (uint8_t)tag, 0x01 };
+        /* Report Reference Descriptor (0x2908): [report_id, report_type(1=Input, 3=Feature)] */
+        uint8_t rpt_id = (uint8_t)(tag & 0xFF);
+        uint8_t rpt_type = (uint8_t)((tag >> 8) & 0xFF);
+        if (rpt_type == 0) rpt_type = 0x01;
+        uint8_t ref[2] = { rpt_id, rpt_type };
         return os_mbuf_append(ctxt->om, ref, sizeof(ref)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
     }
 
@@ -306,6 +384,8 @@ static int gatt_access_hid(uint16_t conn_handle, uint16_t attr_handle,
                 return os_mbuf_append(ctxt->om, s_last_cons_rpt, sizeof(s_last_cons_rpt)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
             } else if (attr_handle == s_hdl_hid_touch) {
                 return os_mbuf_append(ctxt->om, s_last_touch_rpt, sizeof(s_last_touch_rpt)) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+            } else if (attr_handle == s_hdl_hid_touch_max) {
+                return os_mbuf_append(ctxt->om, &s_touch_max_contacts, 1) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
             }
         }
         return 0;
@@ -323,7 +403,7 @@ static int gatt_access_nus(uint16_t conn_handle, uint16_t attr_handle,
     uintptr_t is_rx = (uintptr_t)arg;
 
     if (is_rx && ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
-        char buf[256];
+        char buf[384];
         uint16_t len = OS_MBUF_PKTLEN(ctxt->om);
         if (len >= sizeof(buf)) {
             len = sizeof(buf) - 1;
@@ -331,7 +411,21 @@ static int gatt_access_nus(uint16_t conn_handle, uint16_t attr_handle,
         uint16_t out_len = 0;
         ble_hs_mbuf_to_flat(ctxt->om, buf, len, &out_len);
         buf[out_len] = '\0';
-        ESP_LOGI(TAG, "GATT RX (%u B): %s", out_len, buf);
+
+        /* Reject unencrypted sensitive config commands (wifi_set / server_set) */
+        bool is_sensitive = (strstr(buf, "\"wifi_set\"") != NULL || strstr(buf, "\"server_set\"") != NULL);
+        if (is_sensitive && !s_encrypted) {
+            ESP_LOGW(TAG, "Rejected unencrypted sensitive GATT write (%u B)", out_len);
+            ble_agent_tx_notify("{\"ok\":false,\"err\":\"enc_required\"}");
+            return BLE_ATT_ERR_INSUFFICIENT_ENC;
+        }
+
+        s_app_active = true;
+        if (is_sensitive || strstr(buf, "\"text\"") != NULL) {
+            ESP_LOGI(TAG, "GATT RX (%u B): [redacted sensitive payload]", out_len);
+        } else {
+            ESP_LOGI(TAG, "GATT RX (%u B): %.96s", out_len, buf);
+        }
         if (s_rx_cb && out_len > 0) {
             s_rx_cb(buf, out_len);
         }
@@ -459,7 +553,7 @@ static const struct ble_gatt_svc_def s_gatt_svcs[] = {
                     {0}
                 },
             },
-            /* Input Report 4: Absolute Touchscreen (Digitizer) */
+            /* Input Report 4: 2-Finger Multi-Touch Digitizer */
             {
                 .uuid = BLE_UUID16_DECLARE(UUID_CHR_HID_REPORT),
                 .access_cb = gatt_access_hid,
@@ -470,7 +564,23 @@ static const struct ble_gatt_svc_def s_gatt_svcs[] = {
                         .uuid = BLE_UUID16_DECLARE(UUID_DSC_HID_RPT_REF),
                         .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC,
                         .access_cb = gatt_access_hid,
-                        .arg = (void *)(uintptr_t)RPT_ID_TOUCH,
+                        .arg = RPT_REF_ARG(RPT_ID_TOUCH, 0x01),
+                    },
+                    {0}
+                },
+            },
+            /* Feature Report 5: Multi-Touch Contact Count Maximum (=2) */
+            {
+                .uuid = BLE_UUID16_DECLARE(UUID_CHR_HID_REPORT),
+                .access_cb = gatt_access_hid,
+                .val_handle = &s_hdl_hid_touch_max,
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC,
+                .descriptors = (struct ble_gatt_dsc_def[]) {
+                    {
+                        .uuid = BLE_UUID16_DECLARE(UUID_DSC_HID_RPT_REF),
+                        .att_flags = BLE_ATT_F_READ | BLE_ATT_F_READ_ENC,
+                        .access_cb = gatt_access_hid,
+                        .arg = RPT_REF_ARG(RPT_ID_TOUCH_MAX, 0x03),
                     },
                     {0}
                 },
@@ -506,9 +616,9 @@ static const struct ble_gatt_svc_def s_gatt_svcs[] = {
 
 static void request_fast_conn_params(uint16_t conn_handle)
 {
-    /* 15.0 ms (12 * 1.25ms) with latency=0 is accepted by BOTH iOS and Android */
+    /* 7.5 ms (6 * 1.25ms) to 15.0 ms (12 * 1.25ms): up to 133Hz HID on modern Android, 15ms fallback on iOS */
     struct ble_gap_upd_params upd = {
-        .itvl_min = 12,
+        .itvl_min = 6,
         .itvl_max = 12,
         .latency = 0,
         .supervision_timeout = 400,
@@ -573,6 +683,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         s_sub_touch = false;
         s_sub_nus_tx = false;
         s_sub_bat = false;
+        s_app_active = false;
         start_advertising();
         return 0;
 
@@ -610,6 +721,12 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
             s_sub_touch = event->subscribe.cur_notify;
         } else if (event->subscribe.attr_handle == s_hdl_nus_tx) {
             s_sub_nus_tx = event->subscribe.cur_notify;
+            /* Only mark Mobile App active on explicit CCCD write, NOT stale bonded CCCD restore! */
+            if (!event->subscribe.cur_notify) {
+                s_app_active = false;
+            } else if (event->subscribe.reason == BLE_GAP_SUBSCRIBE_REASON_WRITE) {
+                s_app_active = true;
+            }
         } else if (event->subscribe.attr_handle == s_hdl_bat_lvl) {
             s_sub_bat = event->subscribe.cur_notify;
         }
@@ -691,6 +808,14 @@ static void start_advertising(void)
 static void on_nimble_reset(int reason)
 {
     ESP_LOGE(TAG, "NimBLE reset reason=%d", reason);
+    s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    s_encrypted = false;
+    s_sub_kbd = false;
+    s_sub_mouse = false;
+    s_sub_cons = false;
+    s_sub_touch = false;
+    s_sub_nus_tx = false;
+    s_app_active = false;
 }
 
 static void on_nimble_sync(void)
@@ -725,6 +850,9 @@ esp_err_t ble_agent_init(ble_agent_rx_cb_t rx_cb, ble_agent_state_cb_t state_cb)
 {
     s_rx_cb = rx_cb;
     s_state_cb = state_cb;
+    if (!s_hid_mux) {
+        s_hid_mux = xSemaphoreCreateMutex();
+    }
 
     esp_err_t ret = nimble_port_init();
     if (ret != ESP_OK) {
@@ -788,7 +916,7 @@ bool ble_agent_is_touch_ready(void)
 
 bool ble_agent_is_app_connected(void)
 {
-    return s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_sub_nus_tx;
+    return s_conn_handle != BLE_HS_CONN_HANDLE_NONE && s_sub_nus_tx && s_app_active;
 }
 
 static esp_err_t send_notify_handle(uint16_t handle, const void *data, size_t len)
@@ -804,20 +932,36 @@ static esp_err_t send_notify_handle(uint16_t handle, const void *data, size_t le
     return rc == 0 ? ESP_OK : ESP_FAIL;
 }
 
+static esp_err_t send_notify_with_retry(uint16_t handle, const void *data, size_t len, int retries)
+{
+    esp_err_t rc = ESP_FAIL;
+    for (int i = 0; i <= retries; i++) {
+        rc = send_notify_handle(handle, data, len);
+        if (rc == ESP_OK || rc == ESP_ERR_INVALID_STATE) {
+            return rc;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    return rc;
+}
+
 esp_err_t ble_agent_send_mouse(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
 {
+    if (s_hid_mux) xSemaphoreTake(s_hid_mux, pdMS_TO_TICKS(50));
     s_last_mouse_rpt[0] = buttons & 0x07;
     s_last_mouse_rpt[1] = (uint8_t)dx;
     s_last_mouse_rpt[2] = (uint8_t)dy;
     s_last_mouse_rpt[3] = (uint8_t)wheel;
-    if (!s_sub_mouse) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    return send_notify_handle(s_hdl_hid_mouse, s_last_mouse_rpt, sizeof(s_last_mouse_rpt));
+    esp_err_t rc = s_sub_mouse
+        ? send_notify_handle(s_hdl_hid_mouse, s_last_mouse_rpt, sizeof(s_last_mouse_rpt))
+        : ESP_ERR_INVALID_STATE;
+    if (s_hid_mux) xSemaphoreGive(s_hid_mux);
+    return rc;
 }
 
 esp_err_t ble_agent_send_keyboard(uint8_t modifier, const uint8_t keys[6])
 {
+    if (s_hid_mux) xSemaphoreTake(s_hid_mux, pdMS_TO_TICKS(50));
     s_last_kbd_rpt[0] = modifier;
     s_last_kbd_rpt[1] = 0;
     if (keys) {
@@ -825,52 +969,98 @@ esp_err_t ble_agent_send_keyboard(uint8_t modifier, const uint8_t keys[6])
     } else {
         memset(&s_last_kbd_rpt[2], 0, 6);
     }
-    if (!s_sub_kbd) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    return send_notify_handle(s_hdl_hid_kbd, s_last_kbd_rpt, sizeof(s_last_kbd_rpt));
+    esp_err_t rc = s_sub_kbd
+        ? send_notify_handle(s_hdl_hid_kbd, s_last_kbd_rpt, sizeof(s_last_kbd_rpt))
+        : ESP_ERR_INVALID_STATE;
+    if (s_hid_mux) xSemaphoreGive(s_hid_mux);
+    return rc;
 }
 
 esp_err_t ble_agent_send_consumer(uint16_t usage)
 {
+    if (s_hid_mux) xSemaphoreTake(s_hid_mux, pdMS_TO_TICKS(50));
     s_last_cons_rpt[0] = (uint8_t)(usage & 0xFF);
     s_last_cons_rpt[1] = (uint8_t)((usage >> 8) & 0xFF);
-    if (!s_sub_cons) {
-        return ESP_ERR_INVALID_STATE;
+    esp_err_t rc = s_sub_cons
+        ? send_notify_handle(s_hdl_hid_cons, s_last_cons_rpt, sizeof(s_last_cons_rpt))
+        : ESP_ERR_INVALID_STATE;
+    if (s_hid_mux) xSemaphoreGive(s_hid_mux);
+    return rc;
+}
+
+esp_err_t ble_agent_send_multitouch(const ble_touch_contact_t *contacts, uint8_t count)
+{
+    if (count > 2) count = 2;
+    if (count > 0 && !contacts) return ESP_ERR_INVALID_ARG;
+
+    if (s_hid_mux) xSemaphoreTake(s_hid_mux, pdMS_TO_TICKS(50));
+    memset(s_last_touch_rpt, 0, sizeof(s_last_touch_rpt));
+
+    bool any_down = false;
+    for (uint8_t i = 0; i < count; i++) {
+        uint16_t x = contacts[i].x > 32767 ? 32767 : contacts[i].x;
+        uint16_t y = contacts[i].y > 32767 ? 32767 : contacts[i].y;
+        uint8_t off = i * 6;
+        s_last_touch_rpt[off + 0] = contacts[i].down ? 0x03 : 0x00; /* bit0=TipSwitch, bit1=InRange */
+        s_last_touch_rpt[off + 1] = contacts[i].id & 0x7F;
+        s_last_touch_rpt[off + 2] = (uint8_t)(x & 0xFF);
+        s_last_touch_rpt[off + 3] = (uint8_t)((x >> 8) & 0xFF);
+        s_last_touch_rpt[off + 4] = (uint8_t)(y & 0xFF);
+        s_last_touch_rpt[off + 5] = (uint8_t)((y >> 8) & 0xFF);
+        if (contacts[i].down) any_down = true;
     }
-    return send_notify_handle(s_hdl_hid_cons, s_last_cons_rpt, sizeof(s_last_cons_rpt));
+    /* Contact Count: parallel mode reports how many contact slots in this frame carry valid press/release data */
+    s_last_touch_rpt[12] = count;
+    uint16_t scan_time = (uint16_t)((esp_timer_get_time() / 100LL) & 0xFFFF);
+    s_last_touch_rpt[13] = (uint8_t)(scan_time & 0xFF);
+    s_last_touch_rpt[14] = (uint8_t)((scan_time >> 8) & 0xFF);
+
+    esp_err_t rc;
+    if (!s_sub_touch) {
+        rc = ESP_ERR_INVALID_STATE;
+    } else if (!any_down) {
+        /* Retry all-fingers-up release reports so touch never gets stuck on transient mbuf exhaustion */
+        rc = send_notify_with_retry(s_hdl_hid_touch, s_last_touch_rpt, sizeof(s_last_touch_rpt), 3);
+    } else {
+        rc = send_notify_handle(s_hdl_hid_touch, s_last_touch_rpt, sizeof(s_last_touch_rpt));
+    }
+    if (s_hid_mux) xSemaphoreGive(s_hid_mux);
+    return rc;
 }
 
 esp_err_t ble_agent_send_touch(bool down, uint16_t x, uint16_t y)
 {
-    if (x > 32767) x = 32767;
-    if (y > 32767) y = 32767;
-    s_last_touch_rpt[0] = down ? 0x03 : 0x00; // bit0=TipSwitch, bit1=InRange
-    s_last_touch_rpt[1] = (uint8_t)(x & 0xFF);
-    s_last_touch_rpt[2] = (uint8_t)((x >> 8) & 0xFF);
-    s_last_touch_rpt[3] = (uint8_t)(y & 0xFF);
-    s_last_touch_rpt[4] = (uint8_t)((y >> 8) & 0xFF);
-    if (!s_sub_touch) {
-        return ESP_ERR_INVALID_STATE;
-    }
-    return send_notify_handle(s_hdl_hid_touch, s_last_touch_rpt, sizeof(s_last_touch_rpt));
+    ble_touch_contact_t c = { .down = down, .id = 0, .x = x, .y = y };
+    return ble_agent_send_multitouch(&c, 1);
 }
 
 void ble_agent_release_all(void)
 {
-    uint8_t zero_keys[6] = {0};
+    if (s_hid_mux) xSemaphoreTake(s_hid_mux, pdMS_TO_TICKS(80));
     if (s_sub_mouse) {
-        ble_agent_send_mouse(0, 0, 0, 0);
+        memset(s_last_mouse_rpt, 0, sizeof(s_last_mouse_rpt));
+        send_notify_with_retry(s_hdl_hid_mouse, s_last_mouse_rpt, sizeof(s_last_mouse_rpt), 2);
     }
     if (s_sub_kbd) {
-        ble_agent_send_keyboard(0, zero_keys);
+        memset(s_last_kbd_rpt, 0, sizeof(s_last_kbd_rpt));
+        send_notify_with_retry(s_hdl_hid_kbd, s_last_kbd_rpt, sizeof(s_last_kbd_rpt), 2);
     }
     if (s_sub_cons) {
-        ble_agent_send_consumer(0);
+        memset(s_last_cons_rpt, 0, sizeof(s_last_cons_rpt));
+        send_notify_with_retry(s_hdl_hid_cons, s_last_cons_rpt, sizeof(s_last_cons_rpt), 2);
     }
     if (s_sub_touch) {
-        ble_agent_send_touch(false, 0, 0);
+        /* Release BOTH finger slots (id=0 and id=1) cleanly */
+        memset(s_last_touch_rpt, 0, sizeof(s_last_touch_rpt));
+        s_last_touch_rpt[1] = 0;
+        s_last_touch_rpt[7] = 1;
+        s_last_touch_rpt[12] = 2;
+        uint16_t scan_time = (uint16_t)((esp_timer_get_time() / 100LL) & 0xFFFF);
+        s_last_touch_rpt[13] = (uint8_t)(scan_time & 0xFF);
+        s_last_touch_rpt[14] = (uint8_t)((scan_time >> 8) & 0xFF);
+        send_notify_with_retry(s_hdl_hid_touch, s_last_touch_rpt, sizeof(s_last_touch_rpt), 3);
     }
+    if (s_hid_mux) xSemaphoreGive(s_hid_mux);
 }
 
 esp_err_t ble_agent_tx_notify(const char *msg)

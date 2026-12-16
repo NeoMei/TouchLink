@@ -1,6 +1,6 @@
 [project]
 name = "touchlink-server"
-version = "0.3.0"
+version = "0.4.0"
 description = "TouchLink (灵指) — Multi-tenant hybrid Android + ESP32 HID orchestration server"
 requires-python = ">=3.11"
 dependencies = [

@@ -11,8 +11,13 @@ import com.touchlink.android.exec.HybridActionRouter
 import com.touchlink.android.exec.ObservationCollector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -33,18 +38,44 @@ class RpcDispatcher(
             "com.taobao.taobao",
             "com.eg.android.AlipayGphone",
         )
+        private const val MAX_IDEMPOTENCY_ENTRIES = 64
+    }
+
+    private val execMutex = Mutex()
+    private val cacheLock = Any()
+    private val stepResultCache = object : LinkedHashMap<String, String>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            return size > MAX_IDEMPOTENCY_ENTRIES
+        }
     }
 
     @Volatile
     private var activeExecJob: Job? = null
 
-    fun cancelActiveWork(reason: String) {
+    @Volatile
+    private var activeExecTaskId: String? = null
+
+    fun cancelActiveWork(reason: String, onlyForTaskId: String? = null) {
+        val currentTid = activeExecTaskId
+        if (!onlyForTaskId.isNullOrBlank() && currentTid != null && currentTid != onlyForTaskId) {
+            AgentRuntime.log("RPC", "忽略过期任务取消 ($onlyForTaskId != $currentTid)")
+            return
+        }
         activeExecJob?.cancel(CancellationException(reason))
         activeExecJob = null
+        activeExecTaskId = null
         router.esp32Executor.emergencyStop()
         AgentRuntime.setActiveTask(null)
         AgentRuntime.setStatus(reason)
         onTaskUiUpdate("TouchLink · 灵指 · 在线", reason, false)
+    }
+
+    private fun idempotencyKey(method: String, params: JSONObject): String? {
+        if (method != "action.exec" && method != "action.batch") return null
+        val tid = params.optString("task_id", "").trim()
+        val sid = params.optInt("step_id", -1)
+        if (tid.isEmpty() || sid <= 0) return null
+        return "$tid:$sid:$method"
     }
 
     fun dispatchAsync(
@@ -55,40 +86,102 @@ class RpcDispatcher(
     ) {
         if (method == "task.cancel" || method == "emergency.stop") {
             val reason = params.optString("reason", "服务端下发取消")
-            cancelActiveWork(reason)
+            val targetTid = if (method == "task.cancel") params.optString("task_id", "").ifBlank { null } else null
+            cancelActiveWork(reason, onlyForTaskId = targetTid)
             if (reqId != null) {
                 sendReply(rpcSuccess(reqId, JSONObject().put("ok", true).put("reason", reason)))
             }
             return
         }
 
-        val job = scope.launch {
+        // Fast idempotency hit: if server retried the same (task_id, step_id) after a brief reconnect, return cached result!
+        val idemKey = idempotencyKey(method, params)
+        if (idemKey != null) {
+            val cached = synchronized(cacheLock) { stepResultCache[idemKey] }
+            if (cached != null) {
+                AgentRuntime.log("RPC", "命中幂等缓存 $idemKey，跳过重复执行")
+                if (reqId != null) {
+                    sendReply(rpcSuccess(reqId, JSONObject(cached)))
+                }
+                return
+            }
+        }
+
+        // Reject overlapping mutating executions cleanly with BUSY (-32012) instead of corrupting UI state
+        if ((method == "action.exec" || method == "action.batch") && activeExecJob?.isActive == true) {
+            AgentRuntime.log("RPC", "拒绝并发 $method：已有动作正在执行")
+            if (reqId != null) {
+                sendReply(rpcError(reqId, -32012, "BUSY: another action is already in flight"))
+            }
+            return
+        }
+
+        // env.reset MUST abort any leftover execution job first
+        if (method == "env.reset") {
+            activeExecJob?.cancel(CancellationException("Interrupted by env.reset"))
+            activeExecJob = null
+            activeExecTaskId = null
+        }
+
+        val job = scope.launch(Dispatchers.Default) {
             val taskId = params.optString("task_id", "").ifBlank { null }
-            try {
+            val deadlineMs = params.optLong("deadline_ms", 0L).coerceIn(0L, 180_000L)
+            val isMutating = method in setOf("observe.snapshot", "action.exec", "action.batch", "env.reset")
+
+            suspend fun runHandler(): JSONObject {
                 if (taskId != null) {
                     AgentRuntime.setActiveTask(taskId)
+                    activeExecTaskId = taskId
                 }
-                val result = when (method) {
+                return when (method) {
                     "device.capabilities" -> handleCapabilities(params)
                     "device.list_apps" -> handleListApps(params)
                     "observe.snapshot" -> handleObserve(params)
                     "action.exec" -> handleExec(params)
                     "action.batch" -> handleBatch(params)
                     "env.reset" -> handleEnvReset(params)
-                    else -> {
-                        if (reqId != null) {
-                            sendReply(rpcError(reqId, -32601, "Method not found: $method"))
-                        }
-                        return@launch
+                    else -> throw IllegalArgumentException("METHOD_NOT_FOUND:$method")
+                }
+            }
+
+            try {
+                val result = if (isMutating) {
+                    execMutex.withLock {
+                        if (deadlineMs > 0L) withTimeout(deadlineMs) { runHandler() } else runHandler()
+                    }
+                } else {
+                    runHandler()
+                }
+
+                if (idemKey != null) {
+                    synchronized(cacheLock) {
+                        stepResultCache[idemKey] = result.toString()
                     }
                 }
                 if (reqId != null) {
                     sendReply(rpcSuccess(reqId, result))
                 }
+            } catch (te: TimeoutCancellationException) {
+                router.esp32Executor.emergencyStop()
+                AgentRuntime.log("RPC", "$method 超时 (${deadlineMs}ms)")
+                if (reqId != null) {
+                    sendReply(rpcError(reqId, -32008, "Step deadline exceeded (${deadlineMs}ms)"))
+                }
             } catch (ce: CancellationException) {
                 router.esp32Executor.emergencyStop()
                 if (reqId != null) {
                     sendReply(rpcError(reqId, -32001, "Cancelled: ${ce.message ?: "aborted"}"))
+                }
+            } catch (iae: IllegalArgumentException) {
+                if (iae.message?.startsWith("METHOD_NOT_FOUND:") == true) {
+                    if (reqId != null) {
+                        sendReply(rpcError(reqId, -32601, "Method not found: $method"))
+                    }
+                } else {
+                    AgentRuntime.log("RPC", "$method 参数异常: ${iae.message}")
+                    if (reqId != null) {
+                        sendReply(rpcError(reqId, -32602, iae.message ?: "Invalid params"))
+                    }
                 }
             } catch (t: Throwable) {
                 AgentRuntime.log("RPC", "$method 异常: ${t.message}")
@@ -96,6 +189,10 @@ class RpcDispatcher(
                     sendReply(rpcError(reqId, -32000, t.message ?: "Execution failed"))
                 }
             } finally {
+                if (method == "action.exec" || method == "action.batch") {
+                    activeExecJob = null
+                    activeExecTaskId = null
+                }
                 if (method == "env.reset") {
                     AgentRuntime.setActiveTask(null)
                     onTaskUiUpdate("TouchLink · 灵指 · 在线", "等待 Server 下发任务", false)

@@ -10,17 +10,22 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "esp_app_desc.h"
+#include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 static const char *TAG = "ws_direct";
 
-#define WS_RX_BUF_SIZE 4096
-#define WS_RPC_QUEUE_DEPTH 4
+#define WS_RX_BUF_SIZE     4096
+#define WS_RPC_QUEUE_DEPTH 8
 
 typedef struct {
     char *json_text;
@@ -31,6 +36,7 @@ static volatile bool s_cfg_dirty = false;
 static volatile bool s_ws_connected = false;
 static volatile bool s_registered = false;
 
+static SemaphoreHandle_t s_ws_mux = NULL;
 static esp_websocket_client_handle_t s_client = NULL;
 static QueueHandle_t s_rpc_queue = NULL;
 static char s_rx_buf[WS_RX_BUF_SIZE];
@@ -40,10 +46,13 @@ static int64_t s_last_hb_us = 0;
 
 static void ws_send_str(const char *str)
 {
-    if (!s_client || !str || !esp_websocket_client_is_connected(s_client)) {
-        return;
+    if (!str || !s_ws_mux) return;
+    if (xSemaphoreTake(s_ws_mux, pdMS_TO_TICKS(1500)) == pdTRUE) {
+        if (s_client && esp_websocket_client_is_connected(s_client)) {
+            esp_websocket_client_send_text(s_client, str, (int)strlen(str), pdMS_TO_TICKS(2000));
+        }
+        xSemaphoreGive(s_ws_mux);
     }
-    esp_websocket_client_send_text(s_client, str, (int)strlen(str), pdMS_TO_TICKS(2000));
 }
 
 static void ws_send_json(cJSON *obj)
@@ -56,10 +65,35 @@ static void ws_send_json(cJSON *obj)
     }
 }
 
+static bool sleep_abortable_gen(int ms, uint32_t gen)
+{
+    while (ms > 0) {
+        if (cmd_engine_get_abort_gen() != gen) return false;
+        int slice = ms > 15 ? 15 : ms;
+        vTaskDelay(pdMS_TO_TICKS(slice));
+        ms -= slice;
+    }
+    return cmd_engine_get_abort_gen() == gen;
+}
+
+static const char *reset_reason_name(esp_reset_reason_t r)
+{
+    switch (r) {
+    case ESP_RST_POWERON: return "poweron";
+    case ESP_RST_SW:      return "sw";
+    case ESP_RST_PANIC:   return "panic";
+    case ESP_RST_INT_WDT: return "int_wdt";
+    case ESP_RST_TASK_WDT:return "task_wdt";
+    case ESP_RST_BROWNOUT:return "brownout";
+    default:              return "other";
+    }
+}
+
 static void send_device_register(void)
 {
     touchlink_server_cfg_t cfg = wifi_mgr_get_server_cfg();
     board_battery_t bat = board_get_battery();
+    const esp_app_desc_t *app = esp_app_get_description();
     bool touch_ok = ble_agent_is_touch_ready();
     bool hid_ok = ble_agent_is_hid_ready();
 
@@ -82,6 +116,7 @@ static void send_device_register(void)
     cJSON_AddItemToArray(caps, cJSON_CreateString("esp32_hid"));
     if (touch_ok) {
         cJSON_AddItemToArray(caps, cJSON_CreateString("esp32_touch"));
+        cJSON_AddItemToArray(caps, cJSON_CreateString("esp32_multitouch"));
     }
 
     cJSON_AddArrayToObject(params, "installed_packages");
@@ -89,7 +124,11 @@ static void send_device_register(void)
     cJSON_AddBoolToObject(params, "esp32_touch_ready", touch_ok);
     cJSON_AddNumberToObject(params, "esp32_battery", bat.percent);
     cJSON_AddNumberToObject(params, "phone_battery", -1);
-    cJSON_AddStringToObject(params, "app_version", "0.2.0-esp");
+    cJSON_AddStringToObject(params, "app_version", app ? app->version : "0.4.0-esp");
+    cJSON_AddStringToObject(params, "protocol_version", "1.1");
+    cJSON_AddStringToObject(params, "firmware_version", app ? app->version : "0.4.0-esp");
+    cJSON_AddStringToObject(params, "reset_reason", reset_reason_name(esp_reset_reason()));
+    cJSON_AddNumberToObject(params, "min_free_heap", (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
 
     ws_send_json(root);
     cJSON_Delete(root);
@@ -98,6 +137,8 @@ static void send_device_register(void)
 static void send_device_heartbeat(void)
 {
     board_battery_t bat = board_get_battery();
+    wifi_mgr_status_t wst = wifi_mgr_get_status();
+    const esp_app_desc_t *app = esp_app_get_description();
     bool touch_ok = ble_agent_is_touch_ready();
     bool hid_ok = ble_agent_is_hid_ready();
 
@@ -115,6 +156,7 @@ static void send_device_heartbeat(void)
     cJSON_AddItemToArray(caps, cJSON_CreateString("esp32_hid"));
     if (touch_ok) {
         cJSON_AddItemToArray(caps, cJSON_CreateString("esp32_touch"));
+        cJSON_AddItemToArray(caps, cJSON_CreateString("esp32_multitouch"));
     }
 
     cJSON_AddBoolToObject(params, "esp32_ready", hid_ok);
@@ -122,17 +164,28 @@ static void send_device_heartbeat(void)
     cJSON_AddNumberToObject(params, "esp32_battery", bat.percent);
     cJSON_AddNumberToObject(params, "phone_battery", -1);
     cJSON_AddBoolToObject(params, "screen_on", true);
+    cJSON_AddNumberToObject(params, "uptime_s", (double)(esp_timer_get_time() / 1000000LL));
+    cJSON_AddNumberToObject(params, "min_free_heap", (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(params, "rssi", (int)wst.rssi);
+    cJSON_AddStringToObject(params, "firmware_version", app ? app->version : "0.4.0-esp");
 
     ws_send_json(root);
     cJSON_Delete(root);
 }
 
-/* Map a TouchLink Server action object to local ESP32 HID cmd_engine execution */
-static bool execute_server_action(const cJSON *action)
+/* Synchronously execute a TouchLink Server action through cmd_engine and return REAL completion status */
+static bool execute_server_action(const cJSON *action, uint32_t gen, char *err_buf, size_t err_sz)
 {
-    if (!cJSON_IsObject(action)) return false;
+    if (err_buf && err_sz > 0) err_buf[0] = '\0';
+    if (!cJSON_IsObject(action)) {
+        if (err_buf) snprintf(err_buf, err_sz, "invalid_action");
+        return false;
+    }
     const cJSON *jtype = cJSON_GetObjectItemCaseSensitive(action, "type");
-    if (!cJSON_IsString(jtype) || !jtype->valuestring) return false;
+    if (!cJSON_IsString(jtype) || !jtype->valuestring) {
+        if (err_buf) snprintf(err_buf, err_sz, "missing_type");
+        return false;
+    }
     const char *type = jtype->valuestring;
 
     if (strcmp(type, "wait") == 0) {
@@ -141,29 +194,28 @@ static bool execute_server_action(const cJSON *action)
         if (cJSON_IsNumber(jms)) ms = jms->valueint;
         if (ms < 50) ms = 50;
         if (ms > 10000) ms = 10000;
-        vTaskDelay(pdMS_TO_TICKS(ms));
-        return true;
+        bool ok = sleep_abortable_gen(ms, gen);
+        if (!ok && err_buf) snprintf(err_buf, err_sz, "aborted");
+        return ok;
     }
 
-    char cmd_buf[224];
-    int wait_ms = 120;
+    char cmd_buf[360];
+    uint32_t timeout_ms = 4000;
 
     if (strcmp(type, "esp_tap") == 0 || strcmp(type, "tap_coord") == 0 || strcmp(type, "click_node") == 0) {
         int x = cJSON_IsNumber(cJSON_GetObjectItem(action, "x")) ? cJSON_GetObjectItem(action, "x")->valueint : 500;
         int y = cJSON_IsNumber(cJSON_GetObjectItem(action, "y")) ? cJSON_GetObjectItem(action, "y")->valueint : 500;
         snprintf(cmd_buf, sizeof(cmd_buf), "{\"cmd\":\"tap_abs\",\"x\":%d,\"y\":%d}", x, y);
-        wait_ms = 120;
-    } else if (strcmp(type, "esp_double_tap") == 0) {
+    } else if (strcmp(type, "esp_double_tap") == 0 || strcmp(type, "double_tap") == 0) {
         int x = cJSON_IsNumber(cJSON_GetObjectItem(action, "x")) ? cJSON_GetObjectItem(action, "x")->valueint : 500;
         int y = cJSON_IsNumber(cJSON_GetObjectItem(action, "y")) ? cJSON_GetObjectItem(action, "y")->valueint : 500;
         snprintf(cmd_buf, sizeof(cmd_buf), "{\"cmd\":\"double_tap\",\"x\":%d,\"y\":%d}", x, y);
-        wait_ms = 220;
     } else if (strcmp(type, "esp_long_press") == 0 || strcmp(type, "long_click_node") == 0) {
         int x = cJSON_IsNumber(cJSON_GetObjectItem(action, "x")) ? cJSON_GetObjectItem(action, "x")->valueint : 500;
         int y = cJSON_IsNumber(cJSON_GetObjectItem(action, "y")) ? cJSON_GetObjectItem(action, "y")->valueint : 500;
         int ms = cJSON_IsNumber(cJSON_GetObjectItem(action, "ms")) ? cJSON_GetObjectItem(action, "ms")->valueint : 650;
         snprintf(cmd_buf, sizeof(cmd_buf), "{\"cmd\":\"long_press\",\"x\":%d,\"y\":%d,\"ms\":%d}", x, y, ms);
-        wait_ms = ms + 120;
+        timeout_ms = (uint32_t)(ms + 2500);
     } else if (strcmp(type, "esp_swipe") == 0 || strcmp(type, "swipe_coord") == 0 || strcmp(type, "scroll_node") == 0) {
         int x1 = 500, y1 = 760, x2 = 500, y2 = 260, ms = 280;
         if (strcmp(type, "scroll_node") == 0) {
@@ -182,11 +234,29 @@ static bool execute_server_action(const cJSON *action)
         snprintf(cmd_buf, sizeof(cmd_buf),
                  "{\"cmd\":\"swipe\",\"x1\":%d,\"y1\":%d,\"x2\":%d,\"y2\":%d,\"ms\":%d}",
                  x1, y1, x2, y2, ms);
-        wait_ms = ms + 120;
+        timeout_ms = (uint32_t)(ms + 2500);
     } else if (strcmp(type, "esp_scroll") == 0) {
         int v = cJSON_IsNumber(cJSON_GetObjectItem(action, "v")) ? cJSON_GetObjectItem(action, "v")->valueint : -3;
         snprintf(cmd_buf, sizeof(cmd_buf), "{\"cmd\":\"scroll\",\"v\":%d}", v);
-        wait_ms = 200;
+    } else if (strcmp(type, "esp_pinch") == 0 || strcmp(type, "pinch") == 0) {
+        int cx = cJSON_IsNumber(cJSON_GetObjectItem(action, "cx")) ? cJSON_GetObjectItem(action, "cx")->valueint
+                 : (cJSON_IsNumber(cJSON_GetObjectItem(action, "x")) ? cJSON_GetObjectItem(action, "x")->valueint : 500);
+        int cy = cJSON_IsNumber(cJSON_GetObjectItem(action, "cy")) ? cJSON_GetObjectItem(action, "cy")->valueint
+                 : (cJSON_IsNumber(cJSON_GetObjectItem(action, "y")) ? cJSON_GetObjectItem(action, "y")->valueint : 500);
+        const cJSON *jdir = cJSON_GetObjectItemCaseSensitive(action, "direction");
+        if (!cJSON_IsString(jdir)) jdir = cJSON_GetObjectItemCaseSensitive(action, "dir");
+        const char *dir = (cJSON_IsString(jdir) && jdir->valuestring && strcmp(jdir->valuestring, "out") == 0) ? "out" : "in";
+        int ms = cJSON_IsNumber(cJSON_GetObjectItem(action, "ms")) ? cJSON_GetObjectItem(action, "ms")->valueint : 400;
+        snprintf(cmd_buf, sizeof(cmd_buf), "{\"cmd\":\"pinch\",\"cx\":%d,\"cy\":%d,\"dir\":\"%s\",\"ms\":%d}", cx, cy, dir, ms);
+        timeout_ms = (uint32_t)(ms + 2500);
+    } else if (strcmp(type, "esp_rotate") == 0 || strcmp(type, "rotate") == 0) {
+        int cx = cJSON_IsNumber(cJSON_GetObjectItem(action, "cx")) ? cJSON_GetObjectItem(action, "cx")->valueint : 500;
+        int cy = cJSON_IsNumber(cJSON_GetObjectItem(action, "cy")) ? cJSON_GetObjectItem(action, "cy")->valueint : 500;
+        int r = cJSON_IsNumber(cJSON_GetObjectItem(action, "r")) ? cJSON_GetObjectItem(action, "r")->valueint : 180;
+        int deg = cJSON_IsNumber(cJSON_GetObjectItem(action, "deg")) ? cJSON_GetObjectItem(action, "deg")->valueint : 90;
+        int ms = cJSON_IsNumber(cJSON_GetObjectItem(action, "ms")) ? cJSON_GetObjectItem(action, "ms")->valueint : 450;
+        snprintf(cmd_buf, sizeof(cmd_buf), "{\"cmd\":\"rotate\",\"cx\":%d,\"cy\":%d,\"r\":%d,\"deg\":%d,\"ms\":%d}", cx, cy, r, deg, ms);
+        timeout_ms = (uint32_t)(ms + 2500);
     } else if (strcmp(type, "esp_text") == 0) {
         const cJSON *jt = cJSON_GetObjectItemCaseSensitive(action, "text");
         if (!cJSON_IsString(jt)) jt = cJSON_GetObjectItemCaseSensitive(action, "s");
@@ -197,31 +267,30 @@ static bool execute_server_action(const cJSON *action)
         char *tmp = cJSON_PrintUnformatted(c);
         cJSON_Delete(c);
         if (!tmp) return false;
-        esp_err_t rc = cmd_engine_enqueue(tmp, strlen(tmp));
+        cmd_exec_result_t res = {0};
+        uint32_t txt_timeout = 3000 + (uint32_t)strlen(s) * 160U;
+        esp_err_t rc = cmd_engine_exec_sync(tmp, strlen(tmp), txt_timeout, &res);
         free(tmp);
-        vTaskDelay(pdMS_TO_TICKS(150 + (int)strlen(s) * 45));
-        return rc == ESP_OK;
+        if (!res.ok && err_buf) snprintf(err_buf, err_sz, "%s", res.err);
+        return rc == ESP_OK && res.ok;
     } else if (strcmp(type, "esp_key") == 0) {
         int mod = cJSON_IsNumber(cJSON_GetObjectItem(action, "mod")) ? cJSON_GetObjectItem(action, "mod")->valueint : 0;
         int code = cJSON_IsNumber(cJSON_GetObjectItem(action, "code")) ? cJSON_GetObjectItem(action, "code")->valueint : 0;
         snprintf(cmd_buf, sizeof(cmd_buf), "{\"cmd\":\"key\",\"mod\":%d,\"code\":%d}", mod, code);
-        wait_ms = 120;
     } else if (strcmp(type, "esp_media") == 0 || strcmp(type, "global_action") == 0) {
         const cJSON *ja = cJSON_GetObjectItemCaseSensitive(action, "act");
         const char *act = (cJSON_IsString(ja) && ja->valuestring) ? ja->valuestring : "back";
         snprintf(cmd_buf, sizeof(cmd_buf), "{\"cmd\":\"media\",\"act\":\"%.16s\"}", act);
-        wait_ms = 120;
     } else {
         ESP_LOGW(TAG, "Standalone ESP32 cannot execute software-only action: %s", type);
+        if (err_buf) snprintf(err_buf, err_sz, "unsupported_action");
         return false;
     }
 
-    esp_err_t rc = cmd_engine_enqueue(cmd_buf, strlen(cmd_buf));
-    if (rc == ESP_OK) {
-        vTaskDelay(pdMS_TO_TICKS(wait_ms));
-        return true;
-    }
-    return false;
+    cmd_exec_result_t res = {0};
+    esp_err_t rc = cmd_engine_exec_sync(cmd_buf, strlen(cmd_buf), timeout_ms, &res);
+    if (!res.ok && err_buf) snprintf(err_buf, err_sz, "%s", res.err);
+    return rc == ESP_OK && res.ok;
 }
 
 static cJSON *build_minimal_obs(void)
@@ -271,6 +340,7 @@ static void handle_rpc_frame(const char *json_str)
     const char *method = jmethod->valuestring;
     const cJSON *params = cJSON_GetObjectItemCaseSensitive(root, "params");
     int64_t t0_ms = esp_timer_get_time() / 1000LL;
+    uint32_t gen = cmd_engine_get_abort_gen();
 
     cJSON *reply = cJSON_CreateObject();
     cJSON_AddStringToObject(reply, "jsonrpc", "2.0");
@@ -281,14 +351,21 @@ static void handle_rpc_frame(const char *json_str)
         cmd_engine_emergency_stop();
         cJSON_AddBoolToObject(result, "ok", true);
         ui_app_post_cmd_log("Server STOP received");
+    } else if (strcmp(method, "server.draining") == 0) {
+        ESP_LOGI(TAG, "Server draining notification received");
+        cJSON_Delete(reply);
+        cJSON_Delete(root);
+        return;
     } else if (strcmp(method, "env.reset") == 0) {
         cmd_engine_emergency_stop();
         const cJSON *jhome = params ? cJSON_GetObjectItemCaseSensitive(params, "go_home") : NULL;
+        bool ok = true;
         if (!jhome || cJSON_IsTrue(jhome)) {
-            cmd_engine_enqueue("home", 4);
-            vTaskDelay(pdMS_TO_TICKS(150));
+            cmd_exec_result_t res = {0};
+            cmd_engine_exec_sync("home", 4, 2000, &res);
+            ok = res.ok;
         }
-        cJSON_AddBoolToObject(result, "ok", true);
+        cJSON_AddBoolToObject(result, "ok", ok);
     } else if (strcmp(method, "observe.snapshot") == 0) {
         cJSON_AddBoolToObject(result, "ok", true);
         cJSON_AddItemToObject(result, "observation", build_minimal_obs());
@@ -302,35 +379,53 @@ static void handle_rpc_frame(const char *json_str)
     } else if (strcmp(method, "action.exec") == 0) {
         const cJSON *act = params ? cJSON_GetObjectItemCaseSensitive(params, "action") : NULL;
         if (!act) act = params;
-        bool ok = execute_server_action(act);
+        char err_buf[32] = "";
+        bool ok = execute_server_action(act, gen, err_buf, sizeof(err_buf));
         cJSON_AddBoolToObject(result, "ok", ok);
         cJSON_AddStringToObject(result, "executor_actual", "esp32");
+        if (err_buf[0]) cJSON_AddStringToObject(result, "detail", err_buf);
         cJSON_AddNumberToObject(result, "latency_ms", (double)((esp_timer_get_time() / 1000LL) - t0_ms));
         cJSON_AddItemToObject(result, "observation", build_minimal_obs());
     } else if (strcmp(method, "action.batch") == 0) {
         const cJSON *steps = params ? cJSON_GetObjectItemCaseSensitive(params, "steps") : NULL;
+        bool stop_on_error = true;
+        const cJSON *jstop = params ? cJSON_GetObjectItemCaseSensitive(params, "stop_on_error") : NULL;
+        if (cJSON_IsBool(jstop)) stop_on_error = cJSON_IsTrue(jstop);
+
         bool all_ok = true;
         int executed = 0;
+        char last_err[32] = "";
         if (cJSON_IsArray(steps)) {
             const cJSON *step = NULL;
             cJSON_ArrayForEach(step, steps) {
+                if (cmd_engine_get_abort_gen() != gen) {
+                    all_ok = false;
+                    snprintf(last_err, sizeof(last_err), "aborted");
+                    break;
+                }
                 const cJSON *act = cJSON_GetObjectItemCaseSensitive(step, "action");
                 if (!act) act = step;
-                bool ok = execute_server_action(act);
+                bool ok = execute_server_action(act, gen, last_err, sizeof(last_err));
                 executed++;
                 if (!ok) {
                     all_ok = false;
+                    if (stop_on_error) break;
                 }
                 const cJSON *jw = cJSON_GetObjectItemCaseSensitive(step, "wait_after_ms");
                 if (cJSON_IsNumber(jw) && jw->valueint > 0) {
                     int w = jw->valueint > 5000 ? 5000 : jw->valueint;
-                    vTaskDelay(pdMS_TO_TICKS(w));
+                    if (!sleep_abortable_gen(w, gen)) {
+                        all_ok = false;
+                        snprintf(last_err, sizeof(last_err), "aborted");
+                        break;
+                    }
                 }
             }
         }
         cJSON_AddBoolToObject(result, "ok", all_ok);
         cJSON_AddNumberToObject(result, "executed_steps", executed);
         cJSON_AddStringToObject(result, "executor_actual", "esp32");
+        if (last_err[0]) cJSON_AddStringToObject(result, "detail", last_err);
         cJSON_AddNumberToObject(result, "latency_ms", (double)((esp_timer_get_time() / 1000LL) - t0_ms));
         cJSON_AddItemToObject(result, "observation", build_minimal_obs());
     } else {
@@ -382,6 +477,8 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
         s_ws_connected = false;
         s_registered = false;
         s_rx_len = 0;
+        /* Dead-man safety: abort any in-flight HID action when direct WS drops */
+        cmd_engine_emergency_stop();
         if (s_mode != WS_DIRECT_YIELDED_APP) {
             s_mode = wifi_mgr_is_connected() ? WS_DIRECT_CONNECTING : WS_DIRECT_OFFLINE;
         }
@@ -398,11 +495,16 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
             s_rx_buf[s_rx_len] = '\0';
         }
         if (data->payload_offset + data->data_len >= data->payload_len && s_rx_len > 0) {
+            /* Fast-path emergency stop (<5ms): never wait behind a running action.batch! */
+            if (strstr(s_rx_buf, "\"task.cancel\"") != NULL || strstr(s_rx_buf, "\"emergency.stop\"") != NULL) {
+                cmd_engine_emergency_stop();
+            }
             char *copy = strdup(s_rx_buf);
             s_rx_len = 0;
             if (copy) {
                 ws_rpc_msg_t msg = {.json_text = copy};
                 if (xQueueSend(s_rpc_queue, &msg, 0) != pdTRUE) {
+                    ESP_LOGW(TAG, "WS RPC queue full, dropping frame");
                     free(copy);
                 }
             }
@@ -416,10 +518,17 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
 
 static void stop_ws_client(void)
 {
-    if (s_client) {
-        esp_websocket_client_stop(s_client);
-        esp_websocket_client_destroy(s_client);
+    if (!s_ws_mux) return;
+    esp_websocket_client_handle_t old = NULL;
+    if (xSemaphoreTake(s_ws_mux, pdMS_TO_TICKS(2000)) == pdTRUE) {
+        old = s_client;
         s_client = NULL;
+        xSemaphoreGive(s_ws_mux);
+    }
+    if (old) {
+        cmd_engine_emergency_stop();
+        esp_websocket_client_stop(old);
+        esp_websocket_client_destroy(old);
     }
     s_ws_connected = false;
     s_registered = false;
@@ -437,7 +546,7 @@ static void start_ws_client(void)
     snprintf(full_uri, sizeof(full_uri), "%s%sdevice_id=%s", cfg.ws_url, sep, cfg.device_id);
 
     char headers[160];
-    snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\nX-Protocol-Version: 1.0\r\n", cfg.token);
+    snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\nX-Protocol-Version: 1.1\r\n", cfg.token);
 
     esp_websocket_client_config_t ws_cfg = {
         .uri = full_uri,
@@ -446,22 +555,27 @@ static void start_ws_client(void)
         .network_timeout_ms = 8000,
         .ping_interval_sec = 20,
         .buffer_size = 2048,
+        .crt_bundle_attach = esp_crt_bundle_attach, /* Enables wss:// TLS out of the box */
     };
 
-    s_client = esp_websocket_client_init(&ws_cfg);
-    if (!s_client) {
+    esp_websocket_client_handle_t cli = esp_websocket_client_init(&ws_cfg);
+    if (!cli) {
         ESP_LOGE(TAG, "esp_websocket_client_init failed");
         return;
     }
-    esp_websocket_register_events(s_client, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
-    esp_websocket_client_start(s_client);
+    if (xSemaphoreTake(s_ws_mux, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        s_client = cli;
+        xSemaphoreGive(s_ws_mux);
+    }
+    esp_websocket_register_events(cli, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
+    esp_websocket_client_start(cli);
     ESP_LOGI(TAG, "Starting direct WS -> %s", full_uri);
 }
 
 /**
  * Dual-mode supervisor ("有 App 用 App，没 App 连 Server"):
- *  - Whenever TouchLink Android App is subscribed over BLE NUS -> stop direct WS (yield to App).
- *  - Whenever NO App is connected and Wi-Fi is up -> connect directly to TouchLink Server!
+ *  - Whenever TouchLink Android App is actively connected over BLE NUS -> stop direct WS (yield to App).
+ *  - Whenever NO App is active and Wi-Fi is up -> connect directly to TouchLink Server!
  */
 static void ws_supervisor_task(void *arg)
 {
@@ -512,8 +626,9 @@ static void ws_supervisor_task(void *arg)
 
 esp_err_t ws_direct_init(void)
 {
+    s_ws_mux = xSemaphoreCreateMutex();
     s_rpc_queue = xQueueCreate(WS_RPC_QUEUE_DEPTH, sizeof(ws_rpc_msg_t));
-    if (!s_rpc_queue) return ESP_ERR_NO_MEM;
+    if (!s_ws_mux || !s_rpc_queue) return ESP_ERR_NO_MEM;
 
     xTaskCreate(ws_rpc_worker_task, "ws_rpc_work", 6144, NULL, 4, NULL);
     xTaskCreate(ws_supervisor_task, "ws_super", 4096, NULL, 3, NULL);

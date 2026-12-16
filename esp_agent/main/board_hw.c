@@ -26,6 +26,24 @@ static const char *TAG = "board_hw";
 #define AXP_REG_VBAT_H       0x34
 #define AXP_REG_VBAT_L       0x35
 #define AXP_REG_BAT_PERCENT  0xA4
+#define AXP_REG_COMMON_CFG   0x10  // bit0: software power-off
+#define AXP_REG_PWROFF_EN    0x22  // bit1: PWRON > OFFLEVEL powers off, bit0: restart instead of off
+#define AXP_REG_PWRKEY_LEVEL 0x27  // [5:4] IRQ (long press) time, [3:2] OFF time, [1:0] ON time
+#define AXP_REG_INTEN2       0x41
+#define AXP_REG_INTSTS2      0x49  // write-1-to-clear
+
+#define AXP_PKEY_POS_EDGE    (1 << 0)  // key released
+#define AXP_PKEY_NEG_EDGE    (1 << 1)  // key pressed
+#define AXP_PKEY_LONG        (1 << 2)  // held >= IRQ level time
+#define AXP_PKEY_SHORT       (1 << 3)  // released before IRQ level time
+#define AXP_PKEY_ALL         (AXP_PKEY_POS_EDGE | AXP_PKEY_NEG_EDGE | AXP_PKEY_LONG | AXP_PKEY_SHORT)
+
+#define AXP_IRQ_TIME_2S      0x2   // long-press threshold -> software shutdown
+#define AXP_OFF_TIME_6S      0x1   // hardware forced power-off fallback
+
+#define PWR_KEY_POLL_MS          40
+#define PWR_OFF_MIN_NOTICE_MS    900   // keep the "Powering off" screen visible at least this long
+#define PWR_OFF_RELEASE_WAIT_MS  3000  // wait for key release (hardware cuts at 6s anyway)
 
 #define PCF_REG_SECONDS      0x04
 
@@ -40,6 +58,7 @@ static bool s_rtc_valid = false;
 static struct tm s_cached_tm = {0};
 static int s_last_triggered_min = -1;
 static volatile bool s_test_chime_req = false;
+static volatile board_pwr_key_cb_t s_pwr_key_cb = NULL;
 
 static uint8_t bcd2dec(uint8_t v) { return (uint8_t)(((v >> 4) * 10) + (v & 0x0F)); }
 static uint8_t dec2bcd(uint8_t v) { return (uint8_t)(((v / 10) << 4) | (v % 10)); }
@@ -293,6 +312,85 @@ static void board_hw_task(void *arg)
     }
 }
 
+/* ---------- AXP2101 PWR key ---------- */
+
+static void pwr_key_emit(board_pwr_key_event_t evt)
+{
+    board_pwr_key_cb_t cb = s_pwr_key_cb;
+    if (cb) cb(evt);
+}
+
+/* Read and clear (W1C) only the power-key bits of INTSTS2. Returns 0 on I2C error. */
+static uint8_t pwr_key_fetch(void)
+{
+    uint8_t st = 0;
+    if (i2c_read_regs(s_axp_dev, AXP_REG_INTSTS2, &st, 1) != ESP_OK) return 0;
+    uint8_t pk = st & AXP_PKEY_ALL;
+    if (pk) i2c_write_reg(s_axp_dev, AXP_REG_INTSTS2, pk);
+    return pk;
+}
+
+static void pwr_key_setup(void)
+{
+    uint8_t v = 0;
+    /* Long-press IRQ at 2s (software shutdown), hardware forced off at 6s, keep ON time */
+    if (i2c_read_regs(s_axp_dev, AXP_REG_PWRKEY_LEVEL, &v, 1) == ESP_OK) {
+        v = (uint8_t)((v & 0xC3) | (AXP_IRQ_TIME_2S << 4) | (AXP_OFF_TIME_6S << 2));
+        i2c_write_reg(s_axp_dev, AXP_REG_PWRKEY_LEVEL, v);
+    }
+    /* Hardware long-press = power off (not restart) as a failsafe if firmware hangs */
+    if (i2c_read_regs(s_axp_dev, AXP_REG_PWROFF_EN, &v, 1) == ESP_OK) {
+        v = (uint8_t)((v | 0x02) & ~0x01);
+        i2c_write_reg(s_axp_dev, AXP_REG_PWROFF_EN, v);
+    }
+    /* Enable key IRQs so the status bits latch */
+    if (i2c_read_regs(s_axp_dev, AXP_REG_INTEN2, &v, 1) == ESP_OK) {
+        i2c_write_reg(s_axp_dev, AXP_REG_INTEN2, v | AXP_PKEY_ALL);
+    }
+    /* Drop stale events (e.g. the press that powered the board on) */
+    i2c_write_reg(s_axp_dev, AXP_REG_INTSTS2, AXP_PKEY_ALL);
+}
+
+static void pwr_key_shutdown_sequence(bool already_released)
+{
+    ESP_LOGW(TAG, "PWR key long press -> shutting down");
+    pwr_key_emit(BOARD_PWR_KEY_LONG);
+
+    /* Wait until the key is released so the PMIC won't immediately power back on */
+    int waited = 0;
+    while (!already_released && waited < PWR_OFF_RELEASE_WAIT_MS) {
+        vTaskDelay(pdMS_TO_TICKS(PWR_KEY_POLL_MS));
+        waited += PWR_KEY_POLL_MS;
+        if (pwr_key_fetch() & AXP_PKEY_POS_EDGE) already_released = true;
+    }
+    if (waited < PWR_OFF_MIN_NOTICE_MS) {
+        vTaskDelay(pdMS_TO_TICKS(PWR_OFF_MIN_NOTICE_MS - waited));
+    }
+
+    board_power_off();
+
+    /* Still alive: PMIC refused the command */
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    ESP_LOGE(TAG, "AXP2101 power-off did not take effect");
+    pwr_key_fetch();
+    pwr_key_emit(BOARD_PWR_KEY_POWEROFF_FAILED);
+}
+
+static void pwr_key_task(void *arg)
+{
+    (void)arg;
+    while (1) {
+        uint8_t pk = pwr_key_fetch();
+        if (pk & AXP_PKEY_LONG) {
+            pwr_key_shutdown_sequence((pk & AXP_PKEY_POS_EDGE) != 0);
+        } else if (pk & AXP_PKEY_SHORT) {
+            ESP_LOGI(TAG, "PWR key short press");
+            pwr_key_emit(BOARD_PWR_KEY_SHORT);
+        }
+        vTaskDelay(pdMS_TO_TICKS(PWR_KEY_POLL_MS));
+    }
+}
+
 /* ---------- Public API ---------- */
 
 esp_err_t board_hw_init(void)
@@ -320,6 +418,9 @@ esp_err_t board_hw_init(void)
             board_battery_t b = board_get_battery();
             ESP_LOGI(TAG, "AXP2101 ready (id=0x%02x) | bat=%d%% %dmV chg=%d usb=%d",
                      chip_id, b.percent, b.voltage_mv, b.charging, b.vbus_good);
+
+            pwr_key_setup();
+            xTaskCreate(pwr_key_task, "pwr_key", 3072, NULL, 5, NULL);
         }
     }
 
@@ -389,4 +490,24 @@ void board_alarm_dismiss(void)
 void board_alarm_play_test_chime(void)
 {
     s_test_chime_req = true;
+}
+
+void board_set_power_key_cb(board_pwr_key_cb_t cb)
+{
+    s_pwr_key_cb = cb;
+}
+
+void board_power_off(void)
+{
+    if (!s_axp_dev) {
+        ESP_LOGE(TAG, "Power off requested but AXP2101 not available");
+        return;
+    }
+    ESP_LOGW(TAG, "AXP2101 software power off");
+    bsp_display_brightness_set(0);
+    vTaskDelay(pdMS_TO_TICKS(50)); // let the log flush
+
+    uint8_t v = 0;
+    i2c_read_regs(s_axp_dev, AXP_REG_COMMON_CFG, &v, 1);
+    i2c_write_reg(s_axp_dev, AXP_REG_COMMON_CFG, v | 0x01);
 }

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from fastapi import WebSocket
+
+from app.config import settings
 
 logger = logging.getLogger("agent_server.ws_hub")
 
@@ -26,17 +29,34 @@ class DeviceSession:
     connected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_seen: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     registered: bool = False
+    paused: bool = False
+    protocol_version: str = "1.0"
+    supported_methods: list[str] = field(default_factory=list)
+    firmware_version: str = ""
+    reset_reason: str = ""
+    min_free_heap: int = -1
+    uptime_s: int = -1
+    rssi: int = 0
+    last_db_flush_mono: float = 0.0
+    last_flushed_snapshot: tuple[Any, ...] = field(default_factory=tuple)
     pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 class DeviceWsHub:
-    """Manages outbound Reverse WebSocket connections from Android device nodes."""
+    """Manages outbound Reverse WebSocket connections from Android & ESP32 device nodes."""
 
     def __init__(self) -> None:
         self._sessions: dict[str, DeviceSession] = {}
         self._lock = asyncio.Lock()
+        self._reconnect_events: dict[str, asyncio.Event] = {}
         self.on_event: Callable[[str, str, dict[str, Any]], Awaitable[None]] | None = None
+
+        # Runtime observability counters
+        self.rpc_total: int = 0
+        self.rpc_errors: int = 0
+        self.rpc_timeouts: int = 0
+        self.frames_rejected: int = 0
 
     async def attach(self, device_id: str, websocket: WebSocket) -> DeviceSession:
         async with self._lock:
@@ -44,44 +64,110 @@ class DeviceWsHub:
             if old is not None:
                 self._fail_pending(old, "Replaced by new WebSocket connection")
                 try:
-                    await old.websocket.close(code=1000, reason="Replaced by newer connection")
+                    await asyncio.wait_for(
+                        old.websocket.close(code=1000, reason="Replaced by newer connection"),
+                        timeout=3.0,
+                    )
                 except Exception:
                     pass
             sess = DeviceSession(device_id=device_id, websocket=websocket)
             self._sessions[device_id] = sess
             return sess
 
-    async def detach(self, device_id: str, session: DeviceSession) -> None:
+    async def detach(self, device_id: str, session: DeviceSession) -> bool:
+        """Detaches session only if it is still the active one. Returns True if detached as current."""
         async with self._lock:
             current = self._sessions.get(device_id)
-            if current is session:
+            was_current = current is session
+            if was_current:
                 self._sessions.pop(device_id, None)
+                ev = self._reconnect_events.get(device_id)
+                if ev is not None:
+                    ev.clear()
             self._fail_pending(session, "Device disconnected")
+            return was_current
+
+    def get_session(self, device_id: str) -> DeviceSession | None:
+        return self._sessions.get(device_id)
 
     def is_connected(self, device_id: str) -> bool:
         sess = self._sessions.get(device_id)
         return sess is not None and sess.registered
 
+    def is_paused(self, device_id: str) -> bool:
+        sess = self._sessions.get(device_id)
+        return sess is not None and sess.paused
+
+    def set_paused(self, device_id: str, paused: bool) -> None:
+        sess = self._sessions.get(device_id)
+        if sess is not None:
+            sess.paused = paused
+
     def connected_device_ids(self) -> list[str]:
         return [did for did, s in self._sessions.items() if s.registered]
 
-    def mark_registered(self, device_id: str) -> None:
+    def mark_registered(
+        self,
+        device_id: str,
+        *,
+        protocol_version: str = "1.0",
+        supported_methods: list[str] | None = None,
+        firmware_version: str = "",
+        reset_reason: str = "",
+        min_free_heap: int = -1,
+    ) -> None:
         sess = self._sessions.get(device_id)
         if sess is not None:
             sess.registered = True
+            sess.protocol_version = protocol_version or "1.0"
+            if supported_methods is not None:
+                sess.supported_methods = list(supported_methods)
+            sess.firmware_version = firmware_version
+            sess.reset_reason = reset_reason
+            sess.min_free_heap = min_free_heap
             sess.last_seen = datetime.now(timezone.utc)
+            sess.last_db_flush_mono = time.monotonic()
+            ev = self._reconnect_events.get(device_id)
+            if ev is not None:
+                ev.set()
+
+    async def wait_for_reconnect(self, device_id: str, timeout_sec: float) -> bool:
+        """Waits up to timeout_sec for device_id to reconnect and finish registration."""
+        if self.is_connected(device_id):
+            return True
+        if timeout_sec <= 0:
+            return False
+        ev = self._reconnect_events.setdefault(device_id, asyncio.Event())
+        ev.clear()
+        if self.is_connected(device_id):
+            return True
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=timeout_sec)
+            return self.is_connected(device_id)
+        except asyncio.TimeoutError:
+            return False
 
     def touch(self, device_id: str) -> None:
         sess = self._sessions.get(device_id)
         if sess is not None:
             sess.last_seen = datetime.now(timezone.utc)
 
-    async def send_raw(self, device_id: str, payload: dict[str, Any]) -> None:
+    async def send_raw(self, device_id: str, payload: dict[str, Any], timeout: float | None = None) -> None:
         sess = self._sessions.get(device_id)
         if sess is None:
             raise RpcCallError(f"Device {device_id} not connected", code=-32010)
-        async with sess.send_lock:
-            await sess.websocket.send_json(payload)
+        send_timeout = timeout if timeout is not None else settings.ws_send_timeout_sec
+        try:
+            async with sess.send_lock:
+                await asyncio.wait_for(sess.websocket.send_json(payload), timeout=send_timeout)
+        except asyncio.TimeoutError as exc:
+            self.rpc_timeouts += 1
+            logger.warning("WS send timed out for device %s after %.1fs; closing socket", device_id, send_timeout)
+            try:
+                await sess.websocket.close(code=4408, reason="Send timeout")
+            except Exception:
+                pass
+            raise RpcCallError(f"Device {device_id} send timed out", code=-32010) from exc
 
     async def call_rpc(
         self,
@@ -92,8 +178,10 @@ class DeviceWsHub:
     ) -> dict[str, Any]:
         sess = self._sessions.get(device_id)
         if sess is None or not sess.registered:
+            self.rpc_errors += 1
             raise RpcCallError(f"Device {device_id} is offline", code=-32010)
 
+        self.rpc_total += 1
         req_id = f"rpc_{uuid.uuid4().hex[:12]}"
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -107,10 +195,21 @@ class DeviceWsHub:
         }
         try:
             async with sess.send_lock:
-                await sess.websocket.send_json(frame)
+                await asyncio.wait_for(
+                    sess.websocket.send_json(frame),
+                    timeout=min(timeout, settings.ws_send_timeout_sec),
+                )
             return await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError as exc:
+            self.rpc_timeouts += 1
+            self.rpc_errors += 1
             raise RpcCallError(f"RPC {method} timed out after {timeout}s", code=-32008) from exc
+        except RpcCallError:
+            self.rpc_errors += 1
+            raise
+        except Exception as exc:
+            self.rpc_errors += 1
+            raise RpcCallError(f"RPC {method} transport error: {exc}", code=-32010) from exc
         finally:
             sess.pending_rpcs.pop(req_id, None)
 
@@ -140,6 +239,52 @@ class DeviceWsHub:
     def find_stale_devices(self, timeout_sec: int) -> list[str]:
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=timeout_sec)
         return [did for did, s in self._sessions.items() if s.last_seen < cutoff]
+
+    async def close_stale_devices(self, timeout_sec: int) -> list[str]:
+        """Actively closes and detaches zombie WebSocket connections past heartbeat timeout."""
+        stale_ids = self.find_stale_devices(timeout_sec)
+        closed: list[str] = []
+        for did in stale_ids:
+            sess = self._sessions.get(did)
+            if sess is None:
+                continue
+            await self.detach(did, sess)
+            try:
+                await asyncio.wait_for(
+                    sess.websocket.close(code=4408, reason="Heartbeat timeout"),
+                    timeout=3.0,
+                )
+            except Exception:
+                pass
+            closed.append(did)
+            logger.warning("Closed stale WebSocket for device %s (heartbeat timeout %ds)", did, timeout_sec)
+        return closed
+
+    async def broadcast_draining(self, reason: str = "Server shutting down") -> None:
+        """Notifies connected devices so they can cleanly reconnect to another gateway instance."""
+        for did, sess in list(self._sessions.items()):
+            try:
+                async with sess.send_lock:
+                    await asyncio.wait_for(
+                        sess.websocket.send_json(
+                            {"jsonrpc": "2.0", "method": "server.draining", "params": {"reason": reason}}
+                        ),
+                        timeout=2.0,
+                    )
+                await asyncio.wait_for(sess.websocket.close(code=1012, reason=reason), timeout=2.0)
+            except Exception:
+                pass
+
+    def metrics_snapshot(self) -> dict[str, Any]:
+        return {
+            "connected_total": len(self._sessions),
+            "registered_total": len(self.connected_device_ids()),
+            "paused_total": sum(1 for s in self._sessions.values() if s.paused),
+            "rpc_total": self.rpc_total,
+            "rpc_errors": self.rpc_errors,
+            "rpc_timeouts": self.rpc_timeouts,
+            "frames_rejected": self.frames_rejected,
+        }
 
     @staticmethod
     def _fail_pending(sess: DeviceSession, reason: str) -> None:
