@@ -55,10 +55,16 @@
 
 ## 核心特性
 
-- **三层混合执行（L1 → L2 → L3）**：
-  - **L1（Intent / 系统 API）**：直接拉起目标 App、跳转 Deep Link、点亮屏幕，跳过翻桌面找图标。
-  - **L2（无障碍语义树）**：端侧自动裁剪无意义容器与悬浮球、脱敏密码框、归一化坐标至 `0..1000`（单帧仅 2~5KB），支持直点与直接注入中文。
+- **三层混合执行（L1 → L2 → L3）与端侧 SoM 视觉接地**：
+  - **L1（Intent / 系统 API）**：全量可启动应用发现、直接拉起目标 App、跳转 Deep Link、点亮屏幕，跳过翻桌面找图标。
+  - **L2（多窗口无障碍语义树 + 端侧 SoM）**：多窗口融合（自动置顶弹窗 `win=dialog` 与输入法状态 `ime_visible`）、交互节点优先保留与遮挡裁剪、页面稳定防抖（UI Settling）、端侧原生 `Canvas` 绘制 Set-of-Mark（SoM）编号框，完整支持点击/双击/长按/拖拽/双指缩放/清空直填中文。
   - **L3（ESP32 BLE HID 硬件兜底）**：当无障碍点击后界面 Hash 无变化、命中密码框/自绘控件或处于纯净风控池时，自动通过蓝牙发送硬件级绝对坐标触控/按键。
+- **云端驱动的通用自主认知大脑（Plan → Act → Reflect → 自愈）**：
+  - 全部通过轻量 HTTP 云端 API 推理（兼容 GLM / Qwen-VL / 豆包 / Gemini，**零本地大模型内存开销**）；
+  - Server 端 `AgenticMobileHandler` 与 Android 本机自主模式均具备动态子目标规划、跨 App 工作记忆（Working Memory）、完整动作轨迹与步后验证反思、三阶卡死自愈（SoM 视觉升级 → ESP32 物理点击 → 回退恢复）以及可沉淀的 **App 经验技巧库（`/api/v1/skills`）**；
+  - Android 本机自主模式在开启无障碍（Android 11+）后支持**免 ESP32 硬件、免录屏弹窗**直接运行任意跨 App 任务，连上 ESP32 自动无缝开启 L3 兜底。
+- **标准 MCP Server 接口（`POST /mcp`）**：
+  - 内置标准 **MCP Streamable HTTP（JSON-RPC 2.0）** 端点（使用 `X-API-Key` 租户鉴权），直接向 Claude / Antigravity / Cursor 等外部 Agent 暴露 `mobile_list_devices`、`mobile_list_apps`、`mobile_observe`（含 SoM 标注图）、`mobile_act`、`mobile_batch`、`mobile_run_task` 工具。
 - **多租户与双设备池风控隔离**：
   - 支持租户专属机与公共共享池隔离、设备级独占 Lease 锁、任务结束自动 `env.reset` 清理剪贴板与现场。
   - 标准池（`intent + a11y + esp32`）负责高效率日常应用；纯净硬件池（`clean_os + esp32_touch`，不开无障碍）专门承接强风控 App。

@@ -1,8 +1,10 @@
 package com.touchlink.android.model
 
+import org.json.JSONObject
+
 enum class RunMode(val label: String) {
     REMOTE_SERVER("Server 托管"),
-    LOCAL_STANDALONE("本地调试"),
+    LOCAL_STANDALONE("本机自主 Agent"),
 }
 
 enum class WsConnState(val label: String) {
@@ -13,7 +15,7 @@ enum class WsConnState(val label: String) {
 }
 
 enum class LlmProvider(val displayName: String) {
-    OPENAI_COMPAT("OpenAI 兼容 (Qwen-VL/豆包/GPT)"),
+    OPENAI_COMPAT("OpenAI 兼容 (GLM/Qwen-VL/豆包/GPT)"),
     GEMINI("Google Gemini API"),
 }
 
@@ -27,9 +29,10 @@ data class AgentSettings(
     val baseUrl: String = "https://open.bigmodel.cn/api/coding/paas/v4",
     val apiKey: String = "",
     val model: String = "glm-5.3-flash",
-    val maxSteps: Int = 15,
-    val stepDelayMs: Long = 1600L,
-    val lastGoal: String = "回到桌面，打开设置并查看电池信息",
+    val maxSteps: Int = 20,
+    val stepDelayMs: Long = 900L,
+    val humanizeMode: String = "stealth", // stealth | natural | off
+    val lastGoal: String = "打开设置查看当前电池电量",
 )
 
 enum class BleConnState(val label: String) {
@@ -39,20 +42,16 @@ enum class BleConnState(val label: String) {
     READY("已就绪 (GATT)"),
 }
 
-data class AgentAction(
+data class HybridAgentDecision(
+    val decision: String, // act | observe_vision | done | human_intervention | fail
     val thought: String,
-    val cmd: String,
-    val x: Int = 500,
-    val y: Int = 500,
-    val x1: Int = 500,
-    val y1: Int = 750,
-    val x2: Int = 500,
-    val y2: Int = 250,
-    val ms: Int = 260,
-    val text: String = "",
-    val submit: Boolean = false,
-    val act: String = "",
-    val waitMs: Long = 1000L,
+    val reflection: String = "",
+    val plan: List<String> = emptyList(),
+    val memoryNote: String = "",
+    val expectedOutcome: String = "",
+    val executor: String = "auto", // auto | intent | a11y | esp32
+    val action: JSONObject? = null,
+    val finalAnswer: String = "",
 )
 
 data class LogLine(

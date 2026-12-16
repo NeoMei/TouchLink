@@ -13,6 +13,7 @@ class UiNode(BaseModel):
     desc: str = ""
     bounds: list[int] = Field(default_factory=lambda: [0, 0, 0, 0])
     flags: list[str] = Field(default_factory=list)
+    win: str = ""
 
     @property
     def center(self) -> tuple[int, int]:
@@ -29,10 +30,15 @@ class ObservationEnvelope(BaseModel):
     screen_h: int = 2400
     tree_hash: str = ""
     node_count: int = 0
+    ime_visible: bool = False
+    ime_bounds: list[int] | None = None
+    window_count: int = 1
     nodes: list[UiNode] = Field(default_factory=list)
     screenshot_b64: str | None = None
     screenshot_source: str = "none"
     screenshot_blocked: bool = False
+    som_overlay: bool = False
+    visual_hash: str = ""
 
 
 class DeviceRegisterParams(BaseModel):

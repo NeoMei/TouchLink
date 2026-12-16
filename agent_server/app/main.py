@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api.v1 import app_groups, devices, schedules, tasks, tenants, ws_device
+from app.api.v1 import app_groups, devices, mcp, schedules, skills, tasks, tenants, ws_device
 from app.bootstrap import bootstrap_demo_if_empty
 from app.callbacks.webhook import WebhookDispatcher
 from app.config import settings
@@ -65,7 +65,7 @@ def create_app(
 
     app = FastAPI(
         title="TouchLink Server · 灵指中枢",
-        version="0.2.0",
+        version="0.3.0",
         description="TouchLink（灵指）多租户混合执行手机 Agent 控制面（L1 Intent + L2 Accessibility + L3 ESP32 BLE HID）",
         lifespan=lifespan,
     )
@@ -84,6 +84,8 @@ def create_app(
     app.include_router(devices.router)
     app.include_router(tasks.router)
     app.include_router(schedules.router)
+    app.include_router(skills.router)
+    app.include_router(mcp.router)
     app.include_router(ws_device.router)
 
     @app.get("/health")

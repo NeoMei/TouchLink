@@ -6,6 +6,8 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.a11y.ScreenshotCaptureResult
+import com.touchlink.android.a11y.SomAnnotator
+import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.capture.ScreenCaptureManager
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,8 +16,10 @@ import kotlin.math.max
 data class ExecPolicy(
     val executor: String = "auto", // auto | intent | a11y | esp32
     val fallback: String = "esp32", // esp32 | none
+    val humanize: HumanizeMode = HumanizeMode.STEALTH,
     val verifyChange: Boolean = true,
     val verifyWaitMs: Long = 380L,
+    val settleWaitMs: Long = 900L,
     val esp32OnlyPackages: Set<String> = emptySet(),
     val jitterMinMs: Long = 0L,
     val jitterMaxMs: Long = 0L,
@@ -34,11 +38,14 @@ data class ExecPolicy(
             val jitter = obj.optJSONArray("human_jitter_ms")
             val jMin = if (jitter != null && jitter.length() >= 1) jitter.optLong(0, 0L) else 0L
             val jMax = if (jitter != null && jitter.length() >= 2) jitter.optLong(1, jMin) else jMin
+            val humanizeRaw = if (obj.has("humanize")) obj.optString("humanize", "stealth") else "stealth"
             return ExecPolicy(
                 executor = obj.optString("executor", "auto").lowercase(),
                 fallback = obj.optString("fallback", "esp32").lowercase(),
+                humanize = HumanizeMode.fromString(humanizeRaw),
                 verifyChange = obj.optBoolean("verify_change", true),
                 verifyWaitMs = obj.optLong("verify_wait_ms", 380L).coerceIn(100L, 2500L),
+                settleWaitMs = obj.optLong("settle_wait_ms", 900L).coerceIn(200L, 3000L),
                 esp32OnlyPackages = pkgSet,
                 jitterMinMs = jMin.coerceIn(0L, 1500L),
                 jitterMaxMs = jMax.coerceIn(jMin.coerceIn(0L, 1500L), 2500L),
@@ -66,6 +73,14 @@ data class ExecResult(
     }
 }
 
+data class CollectedObservation(
+    val snapshot: UiTreeSnapshot?,
+    val envelope: JSONObject,
+    val screenshotB64: String?,
+    val screenshotBlocked: Boolean,
+    val somApplied: Boolean,
+)
+
 class ObservationCollector(
     private val context: Context,
     private val screenCapture: ScreenCaptureManager?,
@@ -77,10 +92,37 @@ class ObservationCollector(
         maxNodes: Int = 140,
         maskPasswords: Boolean = true,
         screenshotMaxDim: Int = 1440,
+        somOverlay: Boolean = false,
     ): JSONObject {
+        return collectDetailed(
+            includeTree = includeTree,
+            includeScreenshot = includeScreenshot,
+            screenshotQuality = screenshotQuality,
+            maxNodes = maxNodes,
+            maskPasswords = maskPasswords,
+            screenshotMaxDim = screenshotMaxDim,
+            somOverlay = somOverlay,
+        ).envelope
+    }
+
+    suspend fun collectDetailed(
+        includeTree: Boolean = true,
+        includeScreenshot: Boolean = false,
+        screenshotQuality: Int = 84,
+        maxNodes: Int = 140,
+        maskPasswords: Boolean = true,
+        screenshotMaxDim: Int = 1440,
+        somOverlay: Boolean = false,
+    ): CollectedObservation {
         val a11y = AgentAccessibilityService.instance
-        val envelope = if (includeTree && a11y != null) {
-            a11y.captureUiTree(maxNodes = maxNodes, maskPasswords = maskPasswords).toJson()
+        val snap: UiTreeSnapshot? = if (includeTree && a11y != null) {
+            a11y.captureUiTree(maxNodes = maxNodes, maskPasswords = maskPasswords)
+        } else {
+            null
+        }
+
+        val envelope = if (snap != null) {
+            snap.toJson()
         } else {
             val (w, h) = getDisplaySize()
             JSONObject().apply {
@@ -91,28 +133,41 @@ class ObservationCollector(
                 put("screen_h", h)
                 put("tree_hash", "")
                 put("node_count", 0)
+                put("ime_visible", false)
+                put("window_count", 0)
                 put("nodes", JSONArray())
             }
         }
 
+        var finalB64: String? = null
+        var blocked = false
+        var somApplied = false
+
         if (includeScreenshot) {
+            val somNodes = if (somOverlay && snap != null && snap.nodes.isNotEmpty()) snap.nodes else null
             val cap: ScreenshotCaptureResult = when {
                 a11y != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
                     val res = a11y.takeScreenshotJpegBase64(
                         quality = screenshotQuality,
                         maxDim = screenshotMaxDim,
+                        somNodes = somNodes,
                     )
                     if (res.jpegBase64 != null || res.blocked) {
                         res
                     } else if (screenCapture?.isActive() == true) {
-                        screenCapture.captureWithStatus()
+                        captureMediaProjectionMaybeSom(screenCapture, somNodes, screenshotQuality)
                     } else {
                         res
                     }
                 }
-                screenCapture?.isActive() == true -> screenCapture.captureWithStatus()
+                screenCapture?.isActive() == true -> {
+                    captureMediaProjectionMaybeSom(screenCapture, somNodes, screenshotQuality)
+                }
                 else -> ScreenshotCaptureResult(null, "unavailable", false)
             }
+            finalB64 = cap.jpegBase64
+            blocked = cap.blocked
+            somApplied = cap.somApplied
             if (cap.jpegBase64 != null) {
                 envelope.put("screenshot_b64", cap.jpegBase64)
             } else {
@@ -120,13 +175,36 @@ class ObservationCollector(
             }
             envelope.put("screenshot_source", cap.source)
             envelope.put("screenshot_blocked", cap.blocked)
+            envelope.put("som_overlay", cap.somApplied)
+            envelope.put("visual_hash", cap.visualHash)
         } else {
             envelope.put("screenshot_b64", JSONObject.NULL)
             envelope.put("screenshot_source", "none")
             envelope.put("screenshot_blocked", false)
+            envelope.put("som_overlay", false)
+            envelope.put("visual_hash", "")
         }
 
-        return envelope
+        return CollectedObservation(
+            snapshot = snap,
+            envelope = envelope,
+            screenshotB64 = finalB64,
+            screenshotBlocked = blocked,
+            somApplied = somApplied,
+        )
+    }
+
+    private suspend fun captureMediaProjectionMaybeSom(
+        capture: ScreenCaptureManager,
+        somNodes: List<com.touchlink.android.a11y.UiNodeSummary>?,
+        quality: Int,
+    ): ScreenshotCaptureResult {
+        val raw = capture.captureWithStatus()
+        if (raw.jpegBase64 != null && !somNodes.isNullOrEmpty()) {
+            val annotated = SomAnnotator.annotateJpegBase64(raw.jpegBase64, somNodes, quality)
+            return raw.copy(jpegBase64 = annotated, somApplied = true)
+        }
+        return raw
     }
 
     private fun getDisplaySize(): Pair<Int, Int> {

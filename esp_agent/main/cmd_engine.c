@@ -6,6 +6,7 @@
 
 #include <ctype.h>
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include "cJSON.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -114,6 +116,20 @@ static void do_click(uint8_t btn, bool dbl)
     }
 }
 
+static int rand_range_int(int min_v, int max_v)
+{
+    if (max_v <= min_v) return min_v;
+    uint32_t span = (uint32_t)(max_v - min_v + 1);
+    return min_v + (int)(esp_random() % span);
+}
+
+static uint16_t clamp_abs(int32_t v)
+{
+    if (v < 0) return 0;
+    if (v > 32767) return 32767;
+    return (uint16_t)v;
+}
+
 static uint16_t norm_to_abs(int n)
 {
     if (n < 0) n = 0;
@@ -123,42 +139,71 @@ static uint16_t norm_to_abs(int n)
 
 static void do_touch_tap(int nx, int ny)
 {
-    uint16_t ax = norm_to_abs(nx);
-    uint16_t ay = norm_to_abs(ny);
-    ble_agent_send_touch(true, ax, ay);
-    sleep_abortable_ms(25);
-    ble_agent_send_touch(false, ax, ay);
+    int32_t ax = (int32_t)norm_to_abs(nx);
+    int32_t ay = (int32_t)norm_to_abs(ny);
+    int hold_ms = rand_range_int(68, 132);
+    int slip_x = rand_range_int(-42, 42);
+    int slip_y = rand_range_int(-42, 42);
+
+    ble_agent_send_touch(true, clamp_abs(ax), clamp_abs(ay));
+    sleep_abortable_ms(hold_ms / 2);
+    if (!s_abort) {
+        ble_agent_send_touch(true, clamp_abs(ax + slip_x), clamp_abs(ay + slip_y));
+        sleep_abortable_ms(hold_ms - (hold_ms / 2));
+    }
+    ble_agent_send_touch(false, clamp_abs(ax + slip_x), clamp_abs(ay + slip_y));
 }
 
 static void do_touch_long_press(int nx, int ny, int hold_ms)
 {
     if (hold_ms < 250) hold_ms = 250;
     if (hold_ms > 2500) hold_ms = 2500;
-    uint16_t ax = norm_to_abs(nx);
-    uint16_t ay = norm_to_abs(ny);
-    ble_agent_send_touch(true, ax, ay);
+    int32_t ax = (int32_t)norm_to_abs(nx);
+    int32_t ay = (int32_t)norm_to_abs(ny);
+    ble_agent_send_touch(true, clamp_abs(ax), clamp_abs(ay));
     sleep_abortable_ms(hold_ms);
-    ble_agent_send_touch(false, ax, ay);
+    ble_agent_send_touch(false, clamp_abs(ax + rand_range_int(-25, 25)), clamp_abs(ay + rand_range_int(-25, 25)));
 }
 
+/* Humanized Bezier thumb-arc swipe with smoothstep S-curve ease-in-out velocity */
 static void do_touch_swipe(int x1, int y1, int x2, int y2, int duration_ms)
 {
-    if (duration_ms < 80) duration_ms = 80;
+    if (duration_ms < 120) duration_ms = 120;
     if (duration_ms > 2000) duration_ms = 2000;
-    uint16_t ax1 = norm_to_abs(x1), ay1 = norm_to_abs(y1);
-    uint16_t ax2 = norm_to_abs(x2), ay2 = norm_to_abs(y2);
-    int steps = duration_ms / 16;
-    if (steps < 5) steps = 5;
+    float ax1 = (float)norm_to_abs(x1), ay1 = (float)norm_to_abs(y1);
+    float ax2 = (float)norm_to_abs(x2), ay2 = (float)norm_to_abs(y2);
 
-    ble_agent_send_touch(true, ax1, ay1);
-    sleep_abortable_ms(16);
+    /* Perpendicular control point for natural thumb arc */
+    float dx = ax2 - ax1;
+    float dy = ay2 - ay1;
+    float dist = sqrtf(dx * dx + dy * dy);
+    if (dist < 1.0f) dist = 1.0f;
+    float perp_x = -dy / dist;
+    float perp_y = dx / dist;
+    float arc_sign = (esp_random() & 1U) ? 1.0f : -1.0f;
+    float arc_mag = (float)rand_range_int(600, 1750) * arc_sign;
+    float ctrl_x = (ax1 + ax2) * 0.5f + perp_x * arc_mag;
+    float ctrl_y = (ay1 + ay2) * 0.5f + perp_y * arc_mag;
+
+    int steps = duration_ms / 15;
+    if (steps < 8) steps = 8;
+    if (steps > 80) steps = 80;
+
+    ble_agent_send_touch(true, clamp_abs((int32_t)ax1), clamp_abs((int32_t)ay1));
+    sleep_abortable_ms(rand_range_int(14, 22));
     for (int i = 1; i <= steps && !s_abort; i++) {
-        uint16_t cx = (uint16_t)(ax1 + ((int32_t)(ax2 - ax1) * i) / steps);
-        uint16_t cy = (uint16_t)(ay1 + ((int32_t)(ay2 - ay1) * i) / steps);
-        ble_agent_send_touch(true, cx, cy);
-        sleep_abortable_ms(16);
+        float t = (float)i / (float)steps;
+        /* Smoothstep S-curve: slow acceleration -> brisk mid-flick -> gentle deceleration */
+        float u = t * t * (3.0f - 2.0f * t);
+        float inv = 1.0f - u;
+        float bx = inv * inv * ax1 + 2.0f * inv * u * ctrl_x + u * u * ax2;
+        float by = inv * inv * ay1 + 2.0f * inv * u * ctrl_y + u * u * ay2;
+        int32_t jitter_x = (i < steps) ? rand_range_int(-20, 20) : 0;
+        int32_t jitter_y = (i < steps) ? rand_range_int(-20, 20) : 0;
+        ble_agent_send_touch(true, clamp_abs((int32_t)bx + jitter_x), clamp_abs((int32_t)by + jitter_y));
+        sleep_abortable_ms(rand_range_int(12, 18));
     }
-    ble_agent_send_touch(false, ax2, ay2);
+    ble_agent_send_touch(false, clamp_abs((int32_t)ax2), clamp_abs((int32_t)ay2));
 }
 
 static void do_swipe(int x1, int y1, int x2, int y2, int duration_ms)
@@ -237,9 +282,9 @@ static void do_key(uint8_t mod, uint8_t code)
     uint8_t keys[6] = { code, 0, 0, 0, 0, 0 };
     uint8_t zero[6] = { 0 };
     ble_agent_send_keyboard(mod, keys);
-    sleep_abortable_ms(25);
+    sleep_abortable_ms(rand_range_int(26, 56));
     ble_agent_send_keyboard(0, zero);
-    sleep_abortable_ms(20);
+    sleep_abortable_ms(rand_range_int(28, 74));
 }
 
 static void do_text(const char *s)
@@ -248,6 +293,9 @@ static void do_text(const char *s)
         uint8_t mod = 0, code = 0;
         if (ascii_to_hid(s[i], &mod, &code)) {
             do_key(mod, code);
+            if (s[i] == ' ' || s[i] == '.' || s[i] == ',' || s[i] == '\n') {
+                sleep_abortable_ms(rand_range_int(45, 115));
+            }
         }
     }
 }

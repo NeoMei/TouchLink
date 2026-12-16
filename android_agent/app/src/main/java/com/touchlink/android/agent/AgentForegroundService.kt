@@ -5,8 +5,6 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -21,11 +19,12 @@ import com.touchlink.android.exec.A11yExecutor
 import com.touchlink.android.exec.BatchRunner
 import com.touchlink.android.exec.Esp32Executor
 import com.touchlink.android.exec.ExecPolicy
+import com.touchlink.android.exec.HumanizeMode
+import com.touchlink.android.exec.Humanizer
 import com.touchlink.android.exec.HybridActionRouter
 import com.touchlink.android.exec.IntentExecutor
 import com.touchlink.android.exec.ObservationCollector
 import com.touchlink.android.llm.VisionLlmClient
-import com.touchlink.android.model.AgentAction
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.net.RpcDispatcher
 import com.touchlink.android.net.ServerWsClient
@@ -48,7 +47,8 @@ class AgentForegroundService : Service() {
         const val ACTION_ATTACH_PROJECTION = "com.touchlink.android.ACTION_ATTACH_PROJECTION"
         const val ACTION_SELF_TEST = "com.touchlink.android.ACTION_SELF_TEST"
 
-        // Local standalone VLM debug mode (preserved)
+        // Local standalone hybrid agent mode (supports zero-prompt A11y + optional ESP32 or MediaProjection fallback)
+        const val ACTION_START_LOCAL_HYBRID = "com.touchlink.android.ACTION_START_LOCAL_HYBRID"
         const val ACTION_INIT_SESSION = "com.touchlink.android.ACTION_INIT_SESSION"
         const val ACTION_RUN_TASK = "com.touchlink.android.ACTION_RUN_TASK"
         const val ACTION_STOP_TASK = "com.touchlink.android.ACTION_STOP_TASK"
@@ -125,14 +125,18 @@ class AgentForegroundService : Service() {
             ACTION_STOP_TASK -> handleEmergencyStop("用户停止当前任务")
             ACTION_CLOSE_SESSION -> closeFullSession("已关闭全部待命会话")
             ACTION_INIT_SESSION -> initLocalSession(intent)
+            ACTION_START_LOCAL_HYBRID -> {
+                val goal = intent.getStringExtra(EXTRA_GOAL).orEmpty().trim()
+                if (goal.isNotBlank()) {
+                    startInForeground("本机混合 Agent 运行中", withMediaProjection = capture.isActive())
+                    startLocalHybridLoop(goal)
+                }
+            }
             ACTION_RUN_TASK -> {
                 val goal = intent.getStringExtra(EXTRA_GOAL).orEmpty().trim()
-                if (!AgentRuntime.sessionActive.value) {
-                    AgentRuntime.log("AGT", "请先开启本地截屏待命会话")
-                    return START_NOT_STICKY
-                }
                 if (goal.isNotBlank()) {
-                    startLocalLoop(goal)
+                    startInForeground("本机混合 Agent 运行中", withMediaProjection = capture.isActive())
+                    startLocalHybridLoop(goal)
                 }
             }
         }
@@ -181,19 +185,22 @@ class AgentForegroundService : Service() {
     private fun runHybridSelfTest() {
         startInForeground("本机混合执行自检中...", withMediaProjection = capture.isActive())
         scope.launch {
-            AgentRuntime.log("TST", "开始本机三层混合自检 (L1 Intent -> L2 A11y UI树)...")
+            AgentRuntime.log("TST", "开始本机三层混合自检 (L1 Intent -> L2 多窗口 UI 树 -> SoM)...")
+            val apps = router.intentExecutor.getLaunchableApps(forceRefresh = true)
+            AgentRuntime.log("TST", "L1 应用发现: 已扫描 ${apps.size} 个可启动 App")
             val openRes = router.execute(
                 JSONObject().put("type", "open_app").put("package", "com.android.settings"),
                 ExecPolicy(executor = "intent", fallback = "none"),
             )
             AgentRuntime.log("TST", "L1 open_app(设置): ok=${openRes.ok} (${openRes.latencyMs}ms)")
-            delay(900)
-            val obs = observer.collect(includeTree = true, includeScreenshot = false, maxNodes = 80)
+            delay(700)
+            val obs = observer.collect(includeTree = true, includeScreenshot = true, maxNodes = 80, somOverlay = true, screenshotMaxDim = 1080)
             val count = obs.optInt("node_count", 0)
             val pkg = obs.optString("pkg", "")
             val hash = obs.optString("tree_hash", "")
-            AgentRuntime.log("TST", "L2 UI 树采样: pkg=$pkg nodes=$count hash=$hash")
-            delay(500)
+            val som = obs.optBoolean("som_overlay", false)
+            AgentRuntime.log("TST", "L2 多窗口采样: pkg=$pkg nodes=$count hash=$hash som=$som")
+            delay(400)
             val backRes = router.execute(
                 JSONObject().put("type", "global_action").put("act", "home"),
                 ExecPolicy(executor = "auto", fallback = "esp32", verifyChange = false),
@@ -216,6 +223,10 @@ class AgentForegroundService : Service() {
         if (AgentRuntime.remoteActive.value || AgentRuntime.sessionActive.value) {
             floatingBall.update("TouchLink · 灵指", reason, running = false)
             updateNotif("待命 • $reason")
+        } else {
+            floatingBall.hide()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
         }
     }
 
@@ -231,7 +242,7 @@ class AgentForegroundService : Service() {
             return
         }
 
-        startInForeground("本地截屏待命中（后续任务免授权）", withMediaProjection = true)
+        startInForeground("本机截屏待命中（纯净硬件兜底已就绪）", withMediaProjection = true)
         try {
             capture.start(resultCode, projData) {
                 closeFullSession("系统结束了录屏授权")
@@ -243,79 +254,199 @@ class AgentForegroundService : Service() {
         }
 
         AgentRuntime.setSessionActive(true)
-        AgentRuntime.setStatus("本地待命就绪")
-        floatingBall.show("TouchLink · 灵指", "本地待命 • 轻点打开", running = false)
+        AgentRuntime.setStatus("本地截屏待命就绪")
+        floatingBall.show("TouchLink · 灵指", "本机待命 • 轻点打开", running = false)
         AgentRuntime.log("CAP", "本地常驻截屏会话已开启")
 
         if (goal.isNotBlank()) {
-            startLocalLoop(goal)
+            startLocalHybridLoop(goal)
         }
     }
 
-    private fun startLocalLoop(goal: String) {
+    /**
+     * Full L1 + L2 + L3 hybrid autonomous local agent loop powered by cloud LLM/VLM API.
+     * Works with zero MediaProjection popup & zero ESP32 when AccessibilityService (API 30+) is enabled,
+     * and seamlessly falls back to ESP32 HID whenever connected or in Clean-OS hardware mode.
+     */
+    private fun startLocalHybridLoop(goal: String) {
         loopJob?.cancel()
         val settings = SettingsStore(this).load()
         val ble = AgentRuntime.ble(this)
 
-        AgentRuntime.setRunning(true, "本地执行中: $goal")
-        floatingBall.show("TouchLink · 灵指 · 本地", goal, running = true)
-        AgentRuntime.log("AGT", "开始本地调试任务 [$goal]，模型=${settings.model}")
+        AgentRuntime.clearPlanState()
+        AgentRuntime.setRunning(true, "本机自主执行: $goal")
+        floatingBall.show("TouchLink · 自主执行", goal, running = true)
 
         loopJob = scope.launch {
+            val hasA11y = AgentAccessibilityService.instance != null
+            val hasEsp32 = ble.state.value == BleConnState.READY
+            if (!hasA11y && !hasEsp32) {
+                handleEmergencyStop("请先开启 L2 无障碍服务，或连接 L3 ESP32 硬件")
+                return@launch
+            }
+            if (!hasA11y && !capture.isActive()) {
+                handleEmergencyStop("纯净硬件模式需先授权屏幕录制")
+                return@launch
+            }
+
+            // Build concise installed apps hint so L1 open_app can jump straight to any target app
+            val allApps = router.intentExecutor.getLaunchableApps()
+            val appsHint = selectRelevantAppsHint(goal, allApps)
+
+            AgentRuntime.log(
+                "AGT",
+                "启动本机混合 Agent [$goal] | 模型=${settings.model} | L2=${if (hasA11y) "ON" else "OFF"} L3=${if (hasEsp32) "ON" else "OFF"} | 已扫App=${allApps.size}"
+            )
+
             val history = mutableListOf<String>()
-            delay(650)
+            val workingMemory = mutableListOf<String>()
+            var currentPlan = emptyList<String>()
+            var prevHash = ""
+            var stuckCount = 0
+            var forceVisionNext = true // Start with SoM visual grounding on step 1 for accuracy
+            delay(450)
 
             for (step in 1..settings.maxSteps) {
                 if (!isActive) break
 
-                if (ble.state.value != BleConnState.READY) {
-                    AgentRuntime.log("AGT", "TouchLink BLE 未就绪，尝试重连...")
-                    ble.connectOrScan()
-                    delay(1800)
-                    if (ble.state.value != BleConnState.READY) {
-                        handleEmergencyStop("TouchLink 蓝牙未连接")
-                        return@launch
-                    }
+                val a11yNow = AgentAccessibilityService.instance != null
+                val espNow = ble.state.value == BleConnState.READY
+
+                updateNotif("第 $step/${settings.maxSteps} 步：感知与规划...")
+                floatingBall.update("第 $step/${settings.maxSteps} 步", "多模态感知中...", running = true)
+
+                // Adaptive perception: capture UI tree first; attach lightweight SoM screenshot on step 1, stuck, sparse tree, or explicit request
+                val preSnap = if (a11yNow) observer.collectDetailed(includeTree = true, includeScreenshot = false, maxNodes = 120) else null
+                val nodeCount = preSnap?.snapshot?.nodes?.size ?: 0
+                val unlabeledClickables = preSnap?.snapshot?.nodes?.count {
+                    it.isInteractive() && it.text.isBlank() && it.desc.isBlank()
+                } ?: 0
+                val needVision = forceVisionNext || !a11yNow || stuckCount >= 1 || nodeCount < 5 || unlabeledClickables >= 5
+
+                val obsResult = if (needVision) {
+                    observer.collectDetailed(
+                        includeTree = a11yNow,
+                        includeScreenshot = true,
+                        screenshotQuality = 78,
+                        maxNodes = 120,
+                        screenshotMaxDim = 1080, // Memory-friendly HD cap
+                        somOverlay = a11yNow,
+                    )
+                } else {
+                    preSnap!!
                 }
+                forceVisionNext = false
 
-                updateNotif("第 $step/${settings.maxSteps} 步：思考中...")
-                floatingBall.update("第 $step/${settings.maxSteps} 步", "观察屏幕...", running = true)
-
-                val jpegB64 = capture.captureJpegBase64()
-                if (jpegB64 == null) {
-                    AgentRuntime.log("CAP", "暂未捕获有效画面，重试...")
-                    delay(400)
-                    continue
-                }
-
-                val decision = llm.decideNextAction(settings, goal, jpegB64, history)
-                val action = decision.getOrElse { err ->
-                    AgentRuntime.log("LLM", "调用失败: ${err.message}")
-                    handleEmergencyStop("模型调用失败：${err.message?.take(30)}")
+                if (obsResult.screenshotBlocked) {
+                    handleEmergencyStop("检测到受保护页面(FLAG_SECURE)，已交还人工接管")
                     return@launch
                 }
 
-                AgentRuntime.log("LLM", "Step $step [${action.cmd}] ${action.thought}")
-                updateNotif("第 $step 步：${action.thought.take(28)}")
-                floatingBall.update("第 $step/${settings.maxSteps} 步", action.thought, running = true)
+                val curHash = obsResult.envelope.optString("tree_hash", "")
+                if (step > 1 && curHash.isNotEmpty() && curHash == prevHash) {
+                    stuckCount++
+                } else {
+                    stuckCount = 0
+                }
+                prevHash = curHash
 
-                when (action.cmd) {
+                val decisionRes = llm.decideHybridAction(
+                    settings = settings,
+                    goal = goal,
+                    obsEnvelope = obsResult.envelope,
+                    screenshotBase64 = obsResult.screenshotB64,
+                    somApplied = obsResult.somApplied,
+                    installedAppsHint = appsHint,
+                    history = history,
+                    workingMemory = workingMemory,
+                    currentPlan = currentPlan,
+                    stuckCount = stuckCount,
+                    hasA11y = a11yNow,
+                    hasEsp32 = espNow,
+                    stepNo = step,
+                )
+
+                val dec = decisionRes.getOrElse { err ->
+                    AgentRuntime.log("LLM", "云端模型调用失败: ${err.message}")
+                    handleEmergencyStop("模型调用失败：${err.message?.take(40)}")
+                    return@launch
+                }
+
+                if (dec.plan.isNotEmpty()) currentPlan = dec.plan
+                if (dec.memoryNote.isNotBlank() && dec.memoryNote !in workingMemory) {
+                    workingMemory.add(dec.memoryNote)
+                    AgentRuntime.log("MEM", dec.memoryNote)
+                }
+                if (dec.reflection.isNotBlank()) {
+                    AgentRuntime.log("RFL", dec.reflection)
+                }
+                AgentRuntime.setPlanAndThought(currentPlan, dec.thought)
+                AgentRuntime.log("LLM", "Step $step [${dec.decision}/${dec.executor}] ${dec.thought}")
+                updateNotif("第 $step 步：${dec.thought.take(28)}")
+                floatingBall.update("第 $step/${settings.maxSteps} 步", dec.thought, running = true)
+
+                when (dec.decision) {
                     "done" -> {
-                        handleEmergencyStop("已完成：${action.thought}")
+                        val msg = dec.finalAnswer.ifBlank { dec.thought }.ifBlank { "目标已达成" }
+                        handleEmergencyStop("已完成：$msg")
+                        return@launch
+                    }
+                    "human_intervention" -> {
+                        handleEmergencyStop("需人工接管：${dec.thought}")
                         return@launch
                     }
                     "fail" -> {
-                        handleEmergencyStop("已交还人工：${action.thought}")
+                        handleEmergencyStop("任务中止：${dec.thought}")
                         return@launch
                     }
-                    "wait" -> {
-                        history.add("wait(${action.waitMs}ms): ${action.thought}")
-                        delay(action.waitMs.coerceIn(300L, 4000L))
+                    "observe_vision" -> {
+                        forceVisionNext = true
+                        history.add("Step $step: 申请 SoM 视觉截屏 (${dec.thought})")
+                        delay(200)
+                        continue
                     }
                     else -> {
-                        val summary = dispatchToEsp32(action)
-                        history.add("$summary (${action.thought})")
-                        delay(settings.stepDelayMs)
+                        val actionObj = dec.action
+                        if (actionObj == null) {
+                            forceVisionNext = true
+                            history.add("Step $step: 未返回可执行动作，转为视觉重试")
+                            continue
+                        }
+                        // Escalate to ESP32 automatically if stuck >= 2 and hardware is connected
+                        val chosenExec = if (stuckCount >= 2 && espNow && dec.executor == "auto") {
+                            "esp32"
+                        } else if (!a11yNow && espNow) {
+                            "esp32"
+                        } else {
+                            dec.executor
+                        }
+                        val localHumanize = HumanizeMode.fromString(settings.humanizeMode)
+                        val policy = ExecPolicy(
+                            executor = chosenExec,
+                            fallback = if (espNow) "esp32" else "none",
+                            humanize = localHumanize,
+                            verifyChange = true,
+                            verifyWaitMs = 320L,
+                            settleWaitMs = 950L,
+                        )
+                        val execRes = router.execute(actionObj, policy)
+                        val actType = actionObj.optString("type", "unknown")
+                        val fbTag = if (!execRes.fallbackReason.isNullOrBlank()) " fb=${execRes.fallbackReason}" else ""
+                        AgentRuntime.log("ACT", "${execRes.executorActual.uppercase()} $actType ok=${execRes.ok}$fbTag (${execRes.latencyMs}ms)")
+                        history.add(
+                            "Step $step: [$actType via ${execRes.executorActual} ok=${execRes.ok}$fbTag] ${dec.thought}" +
+                                if (dec.expectedOutcome.isNotBlank()) " -> 预期:${dec.expectedOutcome}" else ""
+                        )
+                        if (!execRes.ok) {
+                            forceVisionNext = true
+                        }
+                        val paceBase = settings.stepDelayMs.coerceIn(250L, 3000L)
+                        val paceDelay = if (localHumanize == HumanizeMode.OFF) {
+                            paceBase
+                        } else {
+                            Humanizer.gaussianLong(paceBase.toDouble(), paceBase * 0.25, 350L, 3600L)
+                        }
+                        delay(paceDelay)
                     }
                 }
             }
@@ -323,54 +454,30 @@ class AgentForegroundService : Service() {
         }
     }
 
-    private suspend fun dispatchToEsp32(action: AgentAction): String {
-        val ble = AgentRuntime.ble(this)
-        return when (action.cmd) {
-            "tap_abs" -> {
-                ble.sendCommandAndWait(
-                    JSONObject().put("cmd", "tap_abs").put("x", action.x.coerceIn(0, 1000)).put("y", action.y.coerceIn(0, 1000)).toString()
-                )
-                "tap(${action.x},${action.y})"
-            }
-            "double_tap" -> {
-                ble.sendCommandAndWait(
-                    JSONObject().put("cmd", "double_tap").put("x", action.x.coerceIn(0, 1000)).put("y", action.y.coerceIn(0, 1000)).toString()
-                )
-                "dbltap(${action.x},${action.y})"
-            }
-            "long_press" -> {
-                ble.sendCommandAndWait(
-                    JSONObject().put("cmd", "long_press").put("x", action.x.coerceIn(0, 1000)).put("y", action.y.coerceIn(0, 1000)).put("ms", action.ms.coerceIn(300, 2000)).toString()
-                )
-                "hold(${action.x},${action.y})"
-            }
-            "swipe" -> {
-                ble.sendCommandAndWait(
-                    JSONObject().put("cmd", "swipe").put("x1", action.x1.coerceIn(0, 1000)).put("y1", action.y1.coerceIn(0, 1000)).put("x2", action.x2.coerceIn(0, 1000)).put("y2", action.y2.coerceIn(0, 1000)).put("ms", action.ms.coerceIn(100, 1500)).toString()
-                )
-                "swipe(${action.x1},${action.y1}->${action.x2},${action.y2})"
-            }
-            "paste_text" -> {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("touchlink", action.text))
-                delay(120)
-                ble.sendCommandAndWait(JSONObject().put("cmd", "key").put("mod", 1).put("code", 25).toString())
-                if (action.submit) {
-                    delay(140)
-                    ble.sendCommandAndWait(JSONObject().put("cmd", "key").put("mod", 0).put("code", 40).toString())
-                }
-                "paste(${action.text.take(12)})"
-            }
-            "text" -> {
-                ble.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", action.text).toString())
-                "text(${action.text.take(12)})"
-            }
-            "media" -> {
-                ble.sendCommandAndWait(JSONObject().put("cmd", "media").put("act", action.act).toString())
-                "media(${action.act})"
-            }
-            else -> "noop"
+    private fun selectRelevantAppsHint(goal: String, allApps: List<com.touchlink.android.exec.InstalledAppInfo>): String {
+        if (allApps.isEmpty()) return ""
+        val priorityPkgs = setOf(
+            "com.tencent.mm",
+            "com.ss.android.ugc.aweme",
+            "com.android.settings",
+            "com.taobao.taobao",
+            "com.eg.android.AlipayGphone",
+            "com.autonavi.minimap",
+            "com.sankuai.meituan",
+            "com.xingin.xhs",
+            "com.jingdong.app.mall",
+            "com.sina.weibo",
+            "tv.danmaku.bili",
+            "com.alibaba.android.rimet",
+            "com.ss.android.lark",
+        )
+        val matched = allApps.filter { app ->
+            goal.contains(app.label, ignoreCase = true) ||
+                app.label.length >= 2 && goal.contains(app.label.take(2), ignoreCase = true)
         }
+        val common = allApps.filter { it.packageName in priorityPkgs }
+        val combined = (matched + common + allApps).distinctBy { it.packageName }.take(28)
+        return combined.joinToString(", ") { "${it.label}=${it.packageName}" }
     }
 
     private fun closeFullSession(reason: String) {

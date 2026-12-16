@@ -70,6 +70,7 @@ class RpcDispatcher(
                 }
                 val result = when (method) {
                     "device.capabilities" -> handleCapabilities(params)
+                    "device.list_apps" -> handleListApps(params)
                     "observe.snapshot" -> handleObserve(params)
                     "action.exec" -> handleExec(params)
                     "action.batch" -> handleBatch(params)
@@ -125,14 +126,31 @@ class RpcDispatcher(
         }
     }
 
+    private fun handleListApps(params: JSONObject): JSONObject {
+        val query = params.optString("query", "").trim()
+        val limit = params.optInt("limit", 150).coerceIn(10, 400)
+        val apps = router.intentExecutor.getLaunchableApps(forceRefresh = params.optBoolean("refresh", false))
+        val filtered = if (query.isNotEmpty()) {
+            apps.filter { it.label.contains(query, ignoreCase = true) || it.packageName.contains(query, ignoreCase = true) }
+        } else {
+            apps
+        }
+        val arr = JSONArray()
+        for (app in filtered.take(limit)) {
+            arr.put(JSONObject().put("package", app.packageName).put("label", app.label))
+        }
+        return JSONObject().put("ok", true).put("count", arr.length()).put("apps", arr)
+    }
+
     private suspend fun handleObserve(params: JSONObject): JSONObject {
         val includeTree = params.optBoolean("include_tree", true)
         val includeScreenshot = params.optBoolean("include_screenshot", false)
+        val somOverlay = params.optBoolean("som_overlay", false)
         val quality = params.optInt("screenshot_quality", 84)
         val maxDim = params.optInt("screenshot_max_dim", 1440).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
         val maskPwd = params.optBoolean("mask_passwords", true)
-        val obs = observer.collect(includeTree, includeScreenshot, quality, maxNodes, maskPwd, maxDim)
+        val obs = observer.collect(includeTree, includeScreenshot, quality, maxNodes, maskPwd, maxDim, somOverlay)
         return JSONObject().put("ok", true).put("observation", obs)
     }
 
@@ -141,6 +159,9 @@ class RpcDispatcher(
         val policy = ExecPolicy.fromJson(params.optJSONObject("policy") ?: params)
         val returnObserve = params.optBoolean("return_observe", true)
         val includeScreenshot = params.optBoolean("include_screenshot", false)
+        val somOverlay = params.optBoolean("som_overlay", false)
+        val quality = params.optInt("screenshot_quality", 78)
+        val maxDim = params.optInt("screenshot_max_dim", 1080).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
 
         val actType = actionObj.optString("type", "unknown")
@@ -153,7 +174,10 @@ class RpcDispatcher(
             val obs = observer.collect(
                 includeTree = true,
                 includeScreenshot = includeScreenshot,
+                screenshotQuality = quality,
                 maxNodes = maxNodes,
+                screenshotMaxDim = maxDim,
+                somOverlay = somOverlay,
             )
             out.put("observation", obs)
         }

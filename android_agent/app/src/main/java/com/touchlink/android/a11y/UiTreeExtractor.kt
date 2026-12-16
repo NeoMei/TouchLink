@@ -5,6 +5,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import kotlin.math.abs
 import kotlin.math.max
 
 data class UiNodeSummary(
@@ -15,11 +16,16 @@ data class UiNodeSummary(
     val desc: String,
     val bounds: IntArray, // [x1, y1, x2, y2] normalized 0..1000
     val flags: List<String>,
+    val win: String = "app", // "top" | "dialog" | "app"
 ) {
     fun centerNorm(): Pair<Int, Int> {
         val cx = ((bounds[0] + bounds[2]) / 2).coerceIn(0, 1000)
         val cy = ((bounds[1] + bounds[3]) / 2).coerceIn(0, 1000)
         return cx to cy
+    }
+
+    fun isInteractive(): Boolean = flags.any {
+        it == "clickable" || it == "editable" || it == "checkable" || it == "long_clickable"
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -36,6 +42,9 @@ data class UiNodeSummary(
                 flags.forEach { put(it) }
             })
         }
+        if (win.isNotEmpty() && win != "app") {
+            put("win", win)
+        }
     }
 }
 
@@ -47,6 +56,9 @@ data class UiTreeSnapshot(
     val screenH: Int,
     val treeHash: String,
     val nodes: List<UiNodeSummary>,
+    val imeVisible: Boolean = false,
+    val imeBounds: IntArray? = null,
+    val windowCount: Int = 1,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("ts_ms", tsMs)
@@ -56,14 +68,39 @@ data class UiTreeSnapshot(
         put("screen_h", screenH)
         put("tree_hash", treeHash)
         put("node_count", nodes.size)
+        put("ime_visible", imeVisible)
+        if (imeBounds != null && imeBounds.size == 4) {
+            put("ime_bounds", JSONArray().apply { imeBounds.forEach { put(it) } })
+        }
+        put("window_count", windowCount)
         put("nodes", JSONArray().apply {
             nodes.forEach { put(it.toJson()) }
         })
     }
 }
 
+data class WindowRootEntry(
+    val root: AccessibilityNodeInfo,
+    val bounds: Rect,
+    val label: String, // "dialog" | "top" | "app"
+    val zOrder: Int,   // 0 = topmost
+)
+
 object UiTreeExtractor {
     private const val OWN_PACKAGE = "com.touchlink.android"
+    private const val MAX_RAW_CANDIDATES = 1400
+
+    private data class CandidateNode(
+        val cls: String,
+        val res: String,
+        val text: String,
+        val desc: String,
+        val bounds: IntArray,
+        val flags: List<String>,
+        val win: String,
+        val zOrder: Int,
+        val score: Int,
+    )
 
     fun extract(
         root: AccessibilityNodeInfo?,
@@ -74,110 +111,236 @@ object UiTreeExtractor {
         maxNodes: Int = 140,
         maskPasswords: Boolean = true,
     ): UiTreeSnapshot {
+        val list = if (root != null) {
+            val r = Rect()
+            root.getBoundsInScreen(r)
+            listOf(WindowRootEntry(root, r, "app", 0))
+        } else {
+            emptyList()
+        }
+        return extractMultiWindow(
+            windows = list,
+            screenW = screenW,
+            screenH = screenH,
+            fallbackPkg = fallbackPkg,
+            activity = activity,
+            maxNodes = maxNodes,
+            maskPasswords = maskPasswords,
+            imeVisible = false,
+            imeBounds = null,
+        )
+    }
+
+    fun extractMultiWindow(
+        windows: List<WindowRootEntry>,
+        screenW: Int,
+        screenH: Int,
+        fallbackPkg: String,
+        activity: String,
+        maxNodes: Int = 140,
+        maskPasswords: Boolean = true,
+        imeVisible: Boolean = false,
+        imeBounds: IntArray? = null,
+    ): UiTreeSnapshot {
         val safeW = max(1, screenW)
         val safeH = max(1, screenH)
         val now = System.currentTimeMillis()
-        if (root == null) {
+        if (windows.isEmpty()) {
             return UiTreeSnapshot(
                 tsMs = now,
                 pkg = fallbackPkg,
                 activity = activity,
                 screenW = safeW,
                 screenH = safeH,
-                treeHash = sha1Prefix("empty|$fallbackPkg|$activity"),
+                treeHash = sha1Prefix("empty|$fallbackPkg|$activity|$imeVisible"),
                 nodes = emptyList(),
+                imeVisible = imeVisible,
+                imeBounds = imeBounds,
+                windowCount = 0,
             )
         }
 
-        val pkg = root.packageName?.toString().orEmpty().ifBlank { fallbackPkg }
-        val nodes = ArrayList<UiNodeSummary>(64)
+        val primaryPkg = windows.firstNotNullOfOrNull { w ->
+            w.root.packageName?.toString()?.takeIf { it.isNotBlank() && it != OWN_PACKAGE }
+        } ?: fallbackPkg
+
+        val candidates = ArrayList<CandidateNode>(192)
         val rect = Rect()
 
-        fun visit(node: AccessibilityNodeInfo, depth: Int) {
-            if (nodes.size >= maxNodes || depth > 42) return
+        // Track normalized coverage rects of higher-Z modal/dialog windows for occlusion filtering
+        val upperModalNormRects = ArrayList<IntArray>()
 
-            val nodePkg = node.packageName?.toString().orEmpty()
-            if (nodePkg == OWN_PACKAGE) return
+        for (entry in windows) {
+            val winBoundsNorm = rectToNorm(entry.bounds, safeW, safeH)
+            val isUpperModal = entry.zOrder == 0 && entry.label == "dialog"
 
-            node.getBoundsInScreen(rect)
-            val validBounds = rect.width() > 0 && rect.height() > 0 &&
-                rect.right > 0 && rect.bottom > 0 &&
-                rect.left < safeW && rect.top < safeH
+            fun visit(node: AccessibilityNodeInfo, depth: Int) {
+                if (candidates.size >= MAX_RAW_CANDIDATES || depth > 42) return
 
-            val rawCls = node.className?.toString().orEmpty()
-            val cls = rawCls.substringAfterLast('.')
-            val rawRes = node.viewIdResourceName.orEmpty()
-            val res = rawRes.substringAfter(":id/", rawRes)
+                val nodePkg = node.packageName?.toString().orEmpty()
+                if (nodePkg == OWN_PACKAGE) return
 
-            val isPassword = node.isPassword
-            val rawText = node.text?.toString()?.trim().orEmpty()
-            val text = when {
-                isPassword && maskPasswords && rawText.isNotEmpty() -> "***"
-                rawText.length > 240 -> rawText.take(240)
-                else -> rawText
-            }
-            val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
-            val desc = if (rawDesc.length > 200) rawDesc.take(200) else rawDesc
+                node.getBoundsInScreen(rect)
+                val validBounds = rect.width() > 0 && rect.height() > 0 &&
+                    rect.right > 0 && rect.bottom > 0 &&
+                    rect.left < safeW && rect.top < safeH
 
-            val flags = ArrayList<String>(6)
-            if (node.isClickable) flags.add("clickable")
-            if (node.isLongClickable) flags.add("long_clickable")
-            if (node.isEditable) flags.add("editable")
-            if (node.isScrollable) flags.add("scrollable")
-            if (node.isCheckable) flags.add("checkable")
-            if (node.isChecked) flags.add("checked")
-            if (node.isSelected) flags.add("selected")
-            if (node.isFocused) flags.add("focused")
-            if (isPassword) flags.add("password")
-            if (!node.isEnabled) flags.add("disabled")
+                val rawCls = node.className?.toString().orEmpty()
+                val cls = rawCls.substringAfterLast('.')
+                val rawRes = node.viewIdResourceName.orEmpty()
+                val res = rawRes.substringAfter(":id/", rawRes)
 
-            // Note: Do NOT early-return on !isVisibleToUser for container nodes (WeChat/ColorOS often mark
-            // wrapper ViewGroups invisible while child TextViews are visible on screen).
-            val meaningful = validBounds && (node.isVisibleToUser || text.isNotEmpty() || desc.isNotEmpty()) && (
-                text.isNotEmpty() ||
-                    desc.isNotEmpty() ||
-                    node.isClickable ||
-                    node.isEditable ||
-                    node.isScrollable ||
-                    node.isCheckable
-                )
-
-            if (meaningful) {
-                val nx1 = ((rect.left.coerceIn(0, safeW) * 1000) / safeW).coerceIn(0, 1000)
-                val ny1 = ((rect.top.coerceIn(0, safeH) * 1000) / safeH).coerceIn(0, 1000)
-                val nx2 = ((rect.right.coerceIn(0, safeW) * 1000) / safeW).coerceIn(0, 1000)
-                val ny2 = ((rect.bottom.coerceIn(0, safeH) * 1000) / safeH).coerceIn(0, 1000)
-                nodes.add(
-                    UiNodeSummary(
-                        id = nodes.size + 1,
-                        cls = cls,
-                        res = res,
-                        text = text,
-                        desc = desc,
-                        bounds = intArrayOf(nx1, ny1, nx2, ny2),
-                        flags = flags,
-                    )
-                )
-            }
-
-            val childCount = node.childCount
-            for (i in 0 until childCount) {
-                if (nodes.size >= maxNodes) break
-                val child = node.getChild(i) ?: continue
-                try {
-                    visit(child, depth + 1)
-                } finally {
-                    @Suppress("DEPRECATION")
-                    runCatching { child.recycle() }
+                val isPassword = node.isPassword
+                val rawText = node.text?.toString()?.trim().orEmpty()
+                val text = when {
+                    isPassword && maskPasswords && rawText.isNotEmpty() -> "***"
+                    rawText.length > 240 -> rawText.take(240)
+                    else -> rawText
                 }
+                val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+                val desc = if (rawDesc.length > 200) rawDesc.take(200) else rawDesc
+
+                val flags = ArrayList<String>(6)
+                if (node.isClickable) flags.add("clickable")
+                if (node.isLongClickable) flags.add("long_clickable")
+                if (node.isEditable) flags.add("editable")
+                if (node.isScrollable) flags.add("scrollable")
+                if (node.isCheckable) flags.add("checkable")
+                if (node.isChecked) flags.add("checked")
+                if (node.isSelected) flags.add("selected")
+                if (node.isFocused) flags.add("focused")
+                if (isPassword) flags.add("password")
+                if (!node.isEnabled) flags.add("disabled")
+
+                // Do NOT early-return on !isVisibleToUser for containers (WeChat/ColorOS quirk)
+                val meaningful = validBounds && (node.isVisibleToUser || text.isNotEmpty() || desc.isNotEmpty()) && (
+                    text.isNotEmpty() ||
+                        desc.isNotEmpty() ||
+                        node.isClickable ||
+                        node.isEditable ||
+                        node.isScrollable ||
+                        node.isCheckable
+                    )
+
+                if (meaningful) {
+                    val nb = rectToNorm(rect, safeW, safeH)
+                    val cx = (nb[0] + nb[2]) / 2
+                    val cy = (nb[1] + nb[3]) / 2
+                    val occludedByModal = entry.zOrder > 0 && upperModalNormRects.any { m ->
+                        cx in m[0]..m[2] && cy in m[1]..m[3]
+                    }
+                    val occludedByIme = imeVisible && imeBounds != null &&
+                        cy >= imeBounds[1] + 10 && !node.isFocused
+
+                    if (!occludedByModal && !occludedByIme) {
+                        var score = 0
+                        if (entry.zOrder == 0) score += 25
+                        if (entry.label == "dialog") score += 35
+                        if (node.isEditable) score += 45
+                        if (node.isClickable || node.isCheckable) score += 34
+                        if (node.isLongClickable) score += 12
+                        if (node.isScrollable) score += 16
+                        if (text.isNotEmpty()) score += 18
+                        if (desc.isNotEmpty()) score += 14
+                        if (res.isNotEmpty()) score += 6
+                        if (node.isFocused || node.isSelected) score += 8
+                        // Slight boost for bottom nav bar & top action bar so they are never truncated
+                        if (cy >= 880 || cy <= 130) score += 12
+                        // Penalize huge full-screen wrapper layouts with no text
+                        val area = (nb[2] - nb[0]) * (nb[3] - nb[1])
+                        if (area > 600_000 && text.isEmpty() && desc.isEmpty()) score -= 25
+
+                        candidates.add(
+                            CandidateNode(
+                                cls = cls,
+                                res = res,
+                                text = text,
+                                desc = desc,
+                                bounds = nb,
+                                flags = flags,
+                                win = entry.label,
+                                zOrder = entry.zOrder,
+                                score = score,
+                            )
+                        )
+                    }
+                }
+
+                val childCount = node.childCount
+                for (i in 0 until childCount) {
+                    if (candidates.size >= MAX_RAW_CANDIDATES) break
+                    val child = node.getChild(i) ?: continue
+                    try {
+                        visit(child, depth + 1)
+                    } finally {
+                        @Suppress("DEPRECATION")
+                        runCatching { child.recycle() }
+                    }
+                }
+            }
+
+            visit(entry.root, 0)
+            if (isUpperModal) {
+                upperModalNormRects.add(winBoundsNorm)
             }
         }
 
-        visit(root, 0)
+        // Deduplicate near-identical overlapping nodes (e.g. clickable FrameLayout wrapping same-bounds TextView)
+        val deduped = ArrayList<CandidateNode>(candidates.size)
+        for (cand in candidates) {
+            val dupIdx = deduped.indexOfFirst { existing ->
+                existing.zOrder == cand.zOrder &&
+                    abs(existing.bounds[0] - cand.bounds[0]) <= 5 &&
+                    abs(existing.bounds[1] - cand.bounds[1]) <= 5 &&
+                    abs(existing.bounds[2] - cand.bounds[2]) <= 5 &&
+                    abs(existing.bounds[3] - cand.bounds[3]) <= 5 &&
+                    existing.text == cand.text &&
+                    existing.desc == cand.desc
+            }
+            if (dupIdx < 0) {
+                deduped.add(cand)
+            } else {
+                // Merge flags and keep higher-scoring representative
+                val existing = deduped[dupIdx]
+                val mergedFlags = (existing.flags + cand.flags).distinct()
+                val better = if (cand.score > existing.score) cand else existing
+                deduped[dupIdx] = better.copy(
+                    flags = mergedFlags,
+                    res = better.res.ifEmpty { if (better === cand) existing.res else cand.res },
+                )
+            }
+        }
+
+        // Priority select top maxNodes, then re-sort into natural visual reading order (top-most window first, then Y bands, then X)
+        val selected = if (deduped.size > maxNodes) {
+            deduped.sortedByDescending { it.score }.take(maxNodes)
+        } else {
+            deduped
+        }.sortedWith(
+            compareBy<CandidateNode>(
+                { it.zOrder },
+                { it.bounds[1] / 24 },
+                { it.bounds[0] },
+            )
+        )
+
+        val nodes = selected.mapIndexed { idx, c ->
+            UiNodeSummary(
+                id = idx + 1,
+                cls = c.cls,
+                res = c.res,
+                text = c.text,
+                desc = c.desc,
+                bounds = c.bounds,
+                flags = c.flags,
+                win = c.win,
+            )
+        }
 
         val hashInput = buildString {
-            append(pkg).append('|').append(activity).append('|')
+            append(primaryPkg).append('|').append(activity).append('|').append(imeVisible).append('|')
             for (n in nodes) {
+                append(n.win).append(':')
                 append(n.cls).append(':')
                 append(n.res).append(':')
                 append(n.text).append(':')
@@ -189,13 +352,24 @@ object UiTreeExtractor {
 
         return UiTreeSnapshot(
             tsMs = now,
-            pkg = pkg,
+            pkg = primaryPkg,
             activity = activity,
             screenW = safeW,
             screenH = safeH,
             treeHash = sha1Prefix(hashInput),
             nodes = nodes,
+            imeVisible = imeVisible,
+            imeBounds = imeBounds,
+            windowCount = windows.size,
         )
+    }
+
+    private fun rectToNorm(rect: Rect, safeW: Int, safeH: Int): IntArray {
+        val nx1 = ((rect.left.coerceIn(0, safeW) * 1000) / safeW).coerceIn(0, 1000)
+        val ny1 = ((rect.top.coerceIn(0, safeH) * 1000) / safeH).coerceIn(0, 1000)
+        val nx2 = ((rect.right.coerceIn(0, safeW) * 1000) / safeW).coerceIn(0, 1000)
+        val ny2 = ((rect.bottom.coerceIn(0, safeH) * 1000) / safeH).coerceIn(0, 1000)
+        return intArrayOf(nx1, ny1, nx2, ny2)
     }
 
     private fun sha1Prefix(input: String): String {

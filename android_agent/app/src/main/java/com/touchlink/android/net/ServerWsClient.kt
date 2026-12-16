@@ -196,9 +196,21 @@ class ServerWsClient(
         val ble = AgentRuntime.ble(context)
         val (w, h) = getDisplaySize()
         val caps = AgentRuntime.currentCapabilities(context, screenCapture.isActive())
-        val probe = listOf("com.tencent.mm", "com.ss.android.ugc.aweme", "com.android.settings")
-        val installed = probe.filter { pkg ->
-            runCatching { context.packageManager.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false)
+        val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val pm = context.packageManager
+        val launchablePkgs = runCatching {
+            pm.queryIntentActivities(mainIntent, 0)
+                .mapNotNull { it.activityInfo?.packageName?.trim() }
+                .filter { it.isNotEmpty() && it != context.packageName }
+                .distinct()
+                .take(160)
+        }.getOrDefault(emptyList())
+        val installed = if (launchablePkgs.isNotEmpty()) {
+            launchablePkgs
+        } else {
+            listOf("com.tencent.mm", "com.ss.android.ugc.aweme", "com.android.settings").filter { pkg ->
+                runCatching { pm.getLaunchIntentForPackage(pkg) != null }.getOrDefault(false)
+            }
         }
 
         val reqId = "reg_" + UUID.randomUUID().toString().take(8)
@@ -217,7 +229,7 @@ class ServerWsClient(
             put("esp32_touch_ready", ble.espTouchReady.value)
             put("esp32_battery", ble.espBatteryPercent.value)
             put("phone_battery", getPhoneBatteryPercent())
-            put("app_version", "0.2.0")
+            put("app_version", "0.3.0")
         }
 
         val frame = JSONObject().apply {

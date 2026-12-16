@@ -36,6 +36,12 @@ object AgentRuntime {
     private val _statusText = MutableStateFlow("空闲")
     val statusText: StateFlow<String> = _statusText.asStateFlow()
 
+    private val _currentPlan = MutableStateFlow<List<String>>(emptyList())
+    val currentPlan: StateFlow<List<String>> = _currentPlan.asStateFlow()
+
+    private val _lastThought = MutableStateFlow("")
+    val lastThought: StateFlow<String> = _lastThought.asStateFlow()
+
     private val _logs = MutableStateFlow<List<LogLine>>(emptyList())
     val logs: StateFlow<List<LogLine>> = _logs.asStateFlow()
 
@@ -79,6 +85,16 @@ object AgentRuntime {
 
     fun setStatus(status: String) {
         _statusText.value = status
+    }
+
+    fun setPlanAndThought(plan: List<String>, thought: String) {
+        if (plan.isNotEmpty()) _currentPlan.value = plan
+        if (thought.isNotBlank()) _lastThought.value = thought
+    }
+
+    fun clearPlanState() {
+        _currentPlan.value = emptyList()
+        _lastThought.value = ""
     }
 
     fun currentCapabilities(context: Context, mediaProjectionActive: Boolean): List<String> {

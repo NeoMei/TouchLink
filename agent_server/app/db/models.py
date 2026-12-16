@@ -188,3 +188,18 @@ class ObservedMessage(Base):
     fingerprint: Mapped[str] = mapped_column(String(64), index=True)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     reported_in_digest_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+
+
+class AppSkill(Base):
+    """Reusable per-App or global operational tips & pitfalls injected into AgenticMobileHandler."""
+
+    __tablename__ = "app_skills"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("skl"))
+    tenant_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=True, index=True)
+    app_package: Mapped[str] = mapped_column(String(128), default="*", index=True)  # "*" = global tip
+    title: Mapped[str] = mapped_column(String(128))
+    tip_content: Mapped[str] = mapped_column(Text)
+    priority: Mapped[int] = mapped_column(Integer, default=5)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -4,13 +4,13 @@ import asyncio
 import logging
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.callbacks.webhook import WebhookDispatcher
 from app.config import settings
 from app.core.protocol import ObservationEnvelope, RpcExecutionResult
-from app.db.models import AppGroup, Device, Task, TaskStep, Tenant, utcnow
+from app.db.models import AppGroup, AppSkill, Device, Task, TaskStep, Tenant, utcnow
 from app.db.session import DatabaseManager
 from app.gateway.ws_hub import DeviceWsHub, RpcCallError
 from app.handlers.base import AppGroupConfig, HandlerDecision, TaskRuntimeContext
@@ -282,6 +282,26 @@ class TaskDispatcher:
                     handler_type=group.handler_type,
                     handler_config=dict(group.handler_config_json or {}),
                 )
+                device_row = await session.get(Device, device_id)
+                dev_caps = list(device_row.capabilities or []) if device_row else []
+                dev_pkgs = list(device_row.installed_packages or []) if device_row else []
+
+                # Load matching AppSkill operational tips (for general cross-app groups, load all enabled tips)
+                pkg_filter = {"*"} | set(group.target_packages or [])
+                inp_pkg = str((task.input_payload or {}).get("package") or "").strip()
+                if inp_pkg:
+                    pkg_filter.add(inp_pkg)
+                skill_stmt = select(AppSkill).where(
+                    AppSkill.enabled.is_(True),
+                    or_(AppSkill.tenant_id.is_(None), AppSkill.tenant_id == task.tenant_id),
+                )
+                if group.target_packages:
+                    skill_stmt = skill_stmt.where(AppSkill.app_package.in_(list(pkg_filter)))
+                skills_res = await session.execute(
+                    skill_stmt.order_by(AppSkill.priority.desc(), AppSkill.created_at.desc()).limit(12)
+                )
+                skill_tips = [f"[{s.app_package}] {s.title}: {s.tip_content}" for s in skills_res.scalars().all()]
+
                 ctx = TaskRuntimeContext(
                     task_id=task.id,
                     tenant_id=task.tenant_id,
@@ -290,6 +310,10 @@ class TaskDispatcher:
                     context_state=dict(task.context_state or {}),
                     step_count=task.step_count,
                     max_steps=task.max_steps,
+                    device_id=device_id,
+                    device_capabilities=dev_caps,
+                    installed_packages=dev_pkgs,
+                    skill_tips=skill_tips,
                 )
 
                 decision: HandlerDecision = await handler.on_start(ctx, grp_cfg)
@@ -333,9 +357,12 @@ class TaskDispatcher:
                             "pkg": obs.pkg,
                             "activity": obs.activity,
                             "node_count": obs.node_count,
+                            "ime_visible": obs.ime_visible,
+                            "window_count": obs.window_count,
                             "tree_hash": obs.tree_hash,
                             "screenshot_source": obs.screenshot_source,
                             "screenshot_blocked": obs.screenshot_blocked,
+                            "som_overlay": obs.som_overlay,
                         },
                         analysis_decision=next_decision.model_dump(exclude={"directive"}),
                     )

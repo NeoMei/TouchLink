@@ -18,6 +18,10 @@ class TaskRuntimeContext:
     context_state: dict[str, Any] = field(default_factory=dict)
     step_count: int = 0
     max_steps: int = 12
+    device_id: str = ""
+    device_capabilities: list[str] = field(default_factory=list)
+    installed_packages: list[str] = field(default_factory=list)
+    skill_tips: list[str] = field(default_factory=list)
 
 
 @dataclass

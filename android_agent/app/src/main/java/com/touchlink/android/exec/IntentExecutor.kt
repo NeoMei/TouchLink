@@ -13,7 +13,18 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+)
+
 class IntentExecutor(private val context: Context) {
+
+    @Volatile
+    private var cachedLaunchableApps: List<InstalledAppInfo>? = null
+
+    @Volatile
+    private var cachedAtMs: Long = 0L
 
     fun canHandle(type: String): Boolean = type in setOf(
         "open_app",
@@ -44,34 +55,39 @@ class IntentExecutor(private val context: Context) {
     }
 
     private fun openApp(action: JSONObject, t0: Long): ExecResult {
-        val pkg = action.optString("package", "").trim()
+        val rawPkg = action.optString("package", action.optString("app_name", action.optString("app", ""))).trim()
         val activity = action.optString("activity", "").trim()
-        if (pkg.isEmpty()) {
+        if (rawPkg.isEmpty()) {
             return ExecResult(false, "intent", detail = "missing package", latencyMs = System.currentTimeMillis() - t0)
         }
         return runCatching {
+            val pm = context.packageManager
+            val resolvedPkg = if (rawPkg.contains('.') && isPackageInstalled(rawPkg)) {
+                rawPkg
+            } else {
+                findPackageByLabel(rawPkg) ?: rawPkg
+            }
             val intent = if (activity.isNotEmpty()) {
                 Intent(Intent.ACTION_MAIN).apply {
-                    component = ComponentName(pkg, activity)
+                    component = ComponentName(resolvedPkg, activity)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                 }
             } else {
-                val pm = context.packageManager
-                val resolvedPkg = if (pkg.contains('.')) pkg else findPackageByLabel(pkg) ?: pkg
                 pm.getLaunchIntentForPackage(resolvedPkg)?.apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                 } ?: error("App not installed or no launch intent: $resolvedPkg")
             }
             context.startActivity(intent)
-            AgentRuntime.log("L1", "open_app($pkg)")
+            AgentRuntime.log("L1", "open_app($resolvedPkg)")
             ExecResult(
                 ok = true,
                 executorActual = "intent",
-                detail = "launched $pkg",
+                detail = "launched $resolvedPkg",
                 latencyMs = System.currentTimeMillis() - t0,
+                data = JSONObject().put("package", resolvedPkg),
             )
         }.getOrElse { err ->
-            AgentRuntime.log("L1", "open_app($pkg) 失败: ${err.message}")
+            AgentRuntime.log("L1", "open_app($rawPkg) 失败: ${err.message}")
             ExecResult(
                 ok = false,
                 executorActual = "intent",
@@ -81,16 +97,38 @@ class IntentExecutor(private val context: Context) {
         }
     }
 
-    private fun findPackageByLabel(label: String): String? {
+    fun getLaunchableApps(forceRefresh: Boolean = false): List<InstalledAppInfo> {
+        val now = System.currentTimeMillis()
+        val existing = cachedLaunchableApps
+        if (!forceRefresh && existing != null && (now - cachedAtMs) < 120_000L) {
+            return existing
+        }
         val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val apps = runCatching { pm.queryIntentActivities(mainIntent, 0) }.getOrNull().orEmpty()
-        for (ri in apps) {
-            val appLabel = ri.loadLabel(pm)?.toString().orEmpty()
-            if (appLabel.equals(label, ignoreCase = true) || appLabel.contains(label, ignoreCase = true)) {
-                return ri.activityInfo.packageName
+        val resolved = runCatching { pm.queryIntentActivities(mainIntent, 0) }.getOrNull().orEmpty()
+        val seen = LinkedHashMap<String, InstalledAppInfo>()
+        for (ri in resolved) {
+            val pkg = ri.activityInfo?.packageName?.trim().orEmpty()
+            if (pkg.isEmpty() || pkg == context.packageName) continue
+            if (!seen.containsKey(pkg)) {
+                val label = runCatching { ri.loadLabel(pm)?.toString()?.trim().orEmpty() }.getOrDefault("")
+                seen[pkg] = InstalledAppInfo(pkg, label.ifEmpty { pkg })
             }
         }
+        val list = seen.values.sortedBy { it.label.lowercase() }
+        cachedLaunchableApps = list
+        cachedAtMs = now
+        return list
+    }
+
+    private fun findPackageByLabel(query: String): String? {
+        val q = query.trim()
+        if (q.isEmpty()) return null
+        val apps = getLaunchableApps()
+        // Exact label match first, then case-insensitive contains, then package suffix match
+        apps.firstOrNull { it.label.equals(q, ignoreCase = true) }?.let { return it.packageName }
+        apps.firstOrNull { it.label.contains(q, ignoreCase = true) }?.let { return it.packageName }
+        apps.firstOrNull { it.packageName.contains(q, ignoreCase = true) }?.let { return it.packageName }
         return null
     }
 
@@ -169,22 +207,47 @@ class IntentExecutor(private val context: Context) {
 
     private fun listInstalledPackages(action: JSONObject, t0: Long): ExecResult {
         val filterArr = action.optJSONArray("packages")
-        val pm = context.packageManager
+        val query = action.optString("query", "").trim()
+        val limit = action.optInt("limit", 150).coerceIn(10, 400)
         val installed = JSONArray()
+        val appsArr = JSONArray()
+
         if (filterArr != null && filterArr.length() > 0) {
+            val pm = context.packageManager
             for (i in 0 until filterArr.length()) {
                 val p = filterArr.optString(i, "").trim()
                 if (p.isNotEmpty() && runCatching { pm.getLaunchIntentForPackage(p) != null }.getOrDefault(false)) {
                     installed.put(p)
                 }
             }
+        } else {
+            val all = getLaunchableApps(forceRefresh = action.optBoolean("refresh", false))
+            val filtered = if (query.isNotEmpty()) {
+                all.filter {
+                    it.label.contains(query, ignoreCase = true) ||
+                        it.packageName.contains(query, ignoreCase = true)
+                }
+            } else {
+                all
+            }
+            for (app in filtered.take(limit)) {
+                installed.put(app.packageName)
+                appsArr.put(
+                    JSONObject()
+                        .put("package", app.packageName)
+                        .put("label", app.label)
+                )
+            }
         }
+
         return ExecResult(
             ok = true,
             executorActual = "intent",
             detail = "found ${installed.length()} packages",
             latencyMs = System.currentTimeMillis() - t0,
-            data = JSONObject().put("installed", installed),
+            data = JSONObject()
+                .put("installed", installed)
+                .put("apps", appsArr),
         )
     }
 

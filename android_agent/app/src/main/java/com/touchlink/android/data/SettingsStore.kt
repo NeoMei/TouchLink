@@ -36,10 +36,11 @@ class SettingsStore(context: Context) {
                 ?: "https://open.bigmodel.cn/api/coding/paas/v4",
             apiKey = prefs.getString("api_key", "") ?: "",
             model = prefs.getString("model", "glm-5.3-flash") ?: "glm-5.3-flash",
-            maxSteps = prefs.getInt("max_steps", 15).coerceIn(1, 50),
-            stepDelayMs = prefs.getLong("step_delay_ms", 1600L).coerceIn(400L, 6000L),
-            lastGoal = prefs.getString("last_goal", "回到桌面，打开设置并查看电池信息")
-                ?: "回到桌面，打开设置并查看电池信息",
+            maxSteps = prefs.getInt("max_steps", 20).coerceIn(1, 50),
+            stepDelayMs = prefs.getLong("step_delay_ms", 900L).coerceIn(250L, 6000L),
+            humanizeMode = prefs.getString("humanize_mode", "stealth") ?: "stealth",
+            lastGoal = prefs.getString("last_goal", "打开设置查看当前电池电量")
+                ?: "打开设置查看当前电池电量",
         )
     }
 
@@ -56,6 +57,7 @@ class SettingsStore(context: Context) {
             .putString("model", settings.model.trim())
             .putInt("max_steps", settings.maxSteps)
             .putLong("step_delay_ms", settings.stepDelayMs)
+            .putString("humanize_mode", settings.humanizeMode)
             .putString("last_goal", settings.lastGoal)
             .apply()
     }

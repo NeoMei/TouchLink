@@ -108,6 +108,12 @@ class MainActivity : ComponentActivity() {
         if (AgentRuntime.ble(this).state.value == BleConnState.DISCONNECTED) {
             requestBlePermissionsAndConnect()
         }
+        if (intent?.getBooleanExtra("auto_start_remote", false) == true && !AgentRuntime.remoteActive.value) {
+            val svc = Intent(this, AgentForegroundService::class.java).apply {
+                action = AgentForegroundService.ACTION_START_REMOTE
+            }
+            ContextCompat.startForegroundService(this, svc)
+        }
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
@@ -176,10 +182,21 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (settingsStore.load().apiKey.isBlank()) {
-            AgentRuntime.log("LLM", "请先点击右上角「配置」填入模型 API Key")
+            AgentRuntime.log("LLM", "请先点击右上角「配置」填入云端模型 API Key")
             return
         }
         settingsStore.saveLastGoal(goal)
+
+        val a11yReady = AgentAccessibilityService.connected.value
+        // Zero-prompt fast path: Android 11+ AccessibilityService supports on-demand SoM screenshot + L1/L2 execution without MediaProjection or ESP32!
+        if (a11yReady && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val svc = Intent(this, AgentForegroundService::class.java).apply {
+                action = AgentForegroundService.ACTION_START_LOCAL_HYBRID
+                putExtra(AgentForegroundService.EXTRA_GOAL, goal)
+            }
+            ContextCompat.startForegroundService(this, svc)
+            return
+        }
 
         if (AgentRuntime.sessionActive.value) {
             startService(
@@ -236,6 +253,8 @@ private fun MainScreen(
     val sessionActive by AgentRuntime.sessionActive.collectAsState()
     val isRunning by AgentRuntime.isRunning.collectAsState()
     val statusText by AgentRuntime.statusText.collectAsState()
+    val currentPlan by AgentRuntime.currentPlan.collectAsState()
+    val lastThought by AgentRuntime.lastThought.collectAsState()
     val logs by AgentRuntime.logs.collectAsState()
 
     var currentSettings by remember { mutableStateOf(settingsStore.load()) }
@@ -410,7 +429,7 @@ private fun MainScreen(
                     }
                 }
             } else {
-                // Preserved Local Standalone VLM Debug Card
+                // Upgraded Local Standalone Hybrid Agent Card (Cloud API + L1/L2/L3 + SoM)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = Color(0xFF162033))
@@ -421,7 +440,19 @@ private fun MainScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text("本地视觉调试 (${currentSettings.model})", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                            Column(Modifier.weight(1f)) {
+                                Text("本机混合自主 Agent (${currentSettings.model})", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text(
+                                    text = when {
+                                        a11yConnected && bleState == BleConnState.READY -> "L1 Intent + L2 无障碍 SoM + L3 ESP32 全通道就绪"
+                                        a11yConnected -> "L1 Intent + L2 无障碍 SoM 就绪（免录屏弹窗 / 无需硬件）"
+                                        bleState == BleConnState.READY -> "纯净硬件模式（录屏 + L3 ESP32）"
+                                        else -> "请先开启 L2 无障碍服务或连接 ESP32 硬件"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = if (a11yConnected || bleState == BleConnState.READY) Color(0xFF34D399) else Color(0xFFFBBF24)
+                                )
+                            }
                             if (sessionActive) {
                                 TextButton(onClick = onCloseSession) {
                                     Text("退出待命", color = Color(0xFF94A3B8), fontSize = 12.sp)
@@ -448,19 +479,26 @@ private fun MainScreen(
                             value = goalText,
                             onValueChange = { goalText = it },
                             modifier = Modifier.fillMaxWidth(),
-                            label = { Text("本地调试目标") },
+                            label = { Text("输入任意跨 App 任务目标") },
                             maxLines = 2
                         )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
+                            val canLaunch = !isRunning && (a11yConnected || bleState == BleConnState.READY)
+                            val btnLabel = when {
+                                isRunning -> "执行中..."
+                                a11yConnected && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> "直接自主执行"
+                                sessionActive -> "直接执行"
+                                else -> "授权截屏并启动"
+                            }
                             Button(
                                 onClick = { onRunOrAuthorize(goalText) },
-                                enabled = !isRunning && bleState == BleConnState.READY,
+                                enabled = canLaunch,
                                 modifier = Modifier.weight(1f)
                             ) {
-                                Text(if (sessionActive) "直接执行" else "授权截屏并启动")
+                                Text(btnLabel)
                             }
                             Button(
                                 onClick = onStopTask,
@@ -468,6 +506,16 @@ private fun MainScreen(
                             ) {
                                 Text("急停")
                             }
+                        }
+                        if (currentPlan.isNotEmpty() || lastThought.isNotBlank()) {
+                            Text(
+                                text = buildString {
+                                    if (currentPlan.isNotEmpty()) append("计划: ${currentPlan.take(3).joinToString(" → ")}\n")
+                                    if (lastThought.isNotBlank()) append("思考: $lastThought")
+                                }.trim(),
+                                fontSize = 11.sp,
+                                color = Color(0xFF38BDF8)
+                            )
                         }
                     }
                 }
@@ -500,6 +548,7 @@ private fun MainScreen(
                             "WS", "RPC" -> Color(0xFFA78BFA)
                             "L1", "L2", "A11Y" -> Color(0xFF34D399)
                             "L3", "RTR" -> Color(0xFFFBBF24)
+                            "MEM", "RFL", "ACT" -> Color(0xFF38BDF8)
                             "TX" -> Color(0xFF38BDF8)
                             else -> Color(0xFFCBD5E1)
                         }
@@ -539,6 +588,7 @@ private fun SettingsDialog(
     var apiKey by remember { mutableStateOf(initial.apiKey) }
     var model by remember { mutableStateOf(initial.model) }
     var maxSteps by remember { mutableStateOf(initial.maxSteps.toString()) }
+    var humanizeMode by remember { mutableStateOf(initial.humanizeMode) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -617,6 +667,16 @@ private fun SettingsDialog(
                     label = { Text("本地最大步数") },
                     singleLine = true
                 )
+                Text("防风控拟人化等级", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFF34D399))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("natural" to "自然拟人", "stealth" to "深度防风控", "off" to "极速").forEach { (key, label) ->
+                        FilterChip(
+                            selected = humanizeMode == key,
+                            onClick = { humanizeMode = key },
+                            label = { Text(label, fontSize = 12.sp) }
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
@@ -631,7 +691,8 @@ private fun SettingsDialog(
                         baseUrl = baseUrl,
                         apiKey = apiKey,
                         model = model,
-                        maxSteps = maxSteps.toIntOrNull()?.coerceIn(1, 50) ?: 15,
+                        maxSteps = maxSteps.toIntOrNull()?.coerceIn(1, 50) ?: 20,
+                        humanizeMode = humanizeMode,
                     )
                 )
             }) { Text("保存") }

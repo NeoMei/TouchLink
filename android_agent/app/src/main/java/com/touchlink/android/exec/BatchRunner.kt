@@ -18,6 +18,7 @@ class BatchRunner(
         val stopOnError = params.optBoolean("stop_on_error", true)
         val returnFinalObserve = params.optBoolean("return_final_observe", true)
         val includeScreenshot = params.optBoolean("include_screenshot", false)
+        val somOverlay = params.optBoolean("som_overlay", false)
         val maxNodes = params.optInt("max_nodes", 140)
         val defaultPolicy = ExecPolicy.fromJson(params.optJSONObject("policy"))
 
@@ -71,6 +72,7 @@ class BatchRunner(
                 includeTree = true,
                 includeScreenshot = includeScreenshot,
                 maxNodes = maxNodes,
+                somOverlay = somOverlay,
             )
         } else {
             null
