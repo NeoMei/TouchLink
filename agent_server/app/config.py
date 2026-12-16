@@ -29,10 +29,11 @@ class Settings(BaseSettings):
     allow_private_webhooks: bool | None = None  # defaults: True in dev, False in prod
 
     llm_provider: str = "openai_compat"  # openai_compat | gemini
-    llm_base_url: str = "https://open.bigmodel.cn/api/coding/paas/v4"
+    llm_base_url: str = "https://api.deepseek.com"
     llm_api_key: str = ""
-    llm_model: str = "glm-5.3-flash"
-    vlm_model: str = ""
+    llm_model: str = "deepseek-flash"  # DeepSeek-V4.1-Flash (1214), multimodal text+vision
+    vlm_model: str = "deepseek-flash"
+    llm_reasoning_effort: str = "low"  # low | high | max | "" (empty = provider default)
     llm_timeout_sec: float = 40.0
     llm_max_retries: int = 3
     llm_max_concurrency: int = 8

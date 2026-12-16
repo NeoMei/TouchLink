@@ -635,8 +635,8 @@ private fun SettingsDialog(
                                     baseUrl = "https://generativelanguage.googleapis.com"
                                     model = "gemini-4-hydrogen"
                                 } else if (p == LlmProvider.OPENAI_COMPAT && baseUrl.contains("googleapis")) {
-                                    baseUrl = "https://open.bigmodel.cn/api/coding/paas/v4"
-                                    model = "glm-5.3-flash"
+                                    baseUrl = "https://api.deepseek.com"
+                                    model = "deepseek-flash"
                                 }
                             },
                             label = { Text(if (p == LlmProvider.GEMINI) "Gemini" else "OpenAI 兼容", fontSize = 12.sp) }

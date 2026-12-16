@@ -15,7 +15,7 @@ enum class WsConnState(val label: String) {
 }
 
 enum class LlmProvider(val displayName: String) {
-    OPENAI_COMPAT("OpenAI 兼容 (GLM/Qwen-VL/豆包/GPT)"),
+    OPENAI_COMPAT("OpenAI 兼容 (DeepSeek 1214/GLM/Qwen-VL)"),
     GEMINI("Google Gemini API"),
 }
 
@@ -26,9 +26,9 @@ data class AgentSettings(
     val deviceToken: String = "",
     val poolName: String = "standard",
     val provider: LlmProvider = LlmProvider.OPENAI_COMPAT,
-    val baseUrl: String = "https://open.bigmodel.cn/api/coding/paas/v4",
+    val baseUrl: String = "https://api.deepseek.com",
     val apiKey: String = "",
-    val model: String = "glm-5.3-flash",
+    val model: String = "deepseek-flash",
     val maxSteps: Int = 20,
     val stepDelayMs: Long = 900L,
     val humanizeMode: String = "stealth", // stealth | natural | off

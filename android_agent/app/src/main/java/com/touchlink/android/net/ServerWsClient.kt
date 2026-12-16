@@ -293,7 +293,7 @@ class ServerWsClient(
             put("esp32_touch_ready", ble.espTouchReady.value)
             put("esp32_battery", ble.espBatteryPercent.value)
             put("phone_battery", getPhoneBatteryPercent())
-            put("app_version", "0.4.0")
+            put("app_version", "0.4.1")
             put("protocol_version", "1.1")
             put(
                 "supported_methods",

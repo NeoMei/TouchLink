@@ -31,6 +31,7 @@ class ModelClient:
         api_key: str | None = None,
         model: str | None = None,
         vlm_model: str | None = None,
+        reasoning_effort: str | None = None,
         max_retries: int | None = None,
         max_concurrency: int | None = None,
         timeout_sec: float | None = None,
@@ -40,11 +41,15 @@ class ModelClient:
         self.api_key = api_key if api_key is not None else settings.llm_api_key
         self.model = model or settings.llm_model
         self.vlm_model = vlm_model or settings.vlm_model or self.model
+        self.reasoning_effort = (
+            reasoning_effort if reasoning_effort is not None else settings.llm_reasoning_effort
+        ).strip().lower()
         self.max_retries = max_retries if max_retries is not None else settings.llm_max_retries
         self.timeout_sec = timeout_sec if timeout_sec is not None else settings.llm_timeout_sec
         self._sem = asyncio.Semaphore(max(1, max_concurrency or settings.llm_max_concurrency))
         self._client: httpx.AsyncClient | None = None
         self._supports_response_format: bool = True
+        self._supports_reasoning_effort: bool = True
 
         self.calls_total: int = 0
         self.retries_total: int = 0
@@ -208,6 +213,15 @@ class ModelClient:
         }
         if expect_json and self._supports_response_format and image_b64 is None:
             body["response_format"] = {"type": "json_object"}
+        if self.reasoning_effort and self._supports_reasoning_effort:
+            is_effort_model = (
+                model.lower().startswith("deepseek-")
+                or model.lower().startswith("glm-")
+                or "deepseek.com" in self.base_url.lower()
+                or "bigmodel.cn" in self.base_url.lower()
+            )
+            if is_effort_model:
+                body["reasoning_effort"] = self.reasoning_effort
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -216,10 +230,14 @@ class ModelClient:
         try:
             resp = await self._post_with_retry(url, json_body=body, headers=headers)
         except httpx.HTTPStatusError as exc:
-            if "response_format" in body and exc.response.status_code in (400, 422):
-                # Provider does not support response_format -> remember and retry cleanly without it
-                self._supports_response_format = False
-                body.pop("response_format", None)
+            if ("response_format" in body or "reasoning_effort" in body) and exc.response.status_code in (400, 422):
+                # Provider rejected optional parameter -> remember and retry cleanly without them
+                if "response_format" in body:
+                    self._supports_response_format = False
+                    body.pop("response_format", None)
+                if "reasoning_effort" in body:
+                    self._supports_reasoning_effort = False
+                    body.pop("reasoning_effort", None)
                 resp = await self._post_with_retry(url, json_body=body, headers=headers)
             else:
                 raise

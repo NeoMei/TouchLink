@@ -32,10 +32,10 @@ class SettingsStore(context: Context) {
             deviceToken = prefs.getString("device_token", "") ?: "",
             poolName = prefs.getString("pool_name", "standard") ?: "standard",
             provider = provider,
-            baseUrl = prefs.getString("base_url", "https://open.bigmodel.cn/api/coding/paas/v4")
-                ?: "https://open.bigmodel.cn/api/coding/paas/v4",
+            baseUrl = prefs.getString("base_url", "https://api.deepseek.com")
+                ?: "https://api.deepseek.com",
             apiKey = prefs.getString("api_key", "") ?: "",
-            model = prefs.getString("model", "glm-5.3-flash") ?: "glm-5.3-flash",
+            model = prefs.getString("model", "deepseek-flash") ?: "deepseek-flash",
             maxSteps = prefs.getInt("max_steps", 20).coerceIn(1, 50),
             stepDelayMs = prefs.getLong("step_delay_ms", 900L).coerceIn(250L, 6000L),
             humanizeMode = prefs.getString("humanize_mode", "stealth") ?: "stealth",

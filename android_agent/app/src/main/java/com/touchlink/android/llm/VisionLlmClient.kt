@@ -203,10 +203,18 @@ class VisionLlmClient {
                     .put(JSONObject().put("role", "system").put("content", hybridSystemPrompt))
                     .put(JSONObject().put("role", "user").put("content", userContent))
             )
-        if (settings.model.startsWith("glm-", ignoreCase = true) ||
+        if (settings.model.startsWith("deepseek-", ignoreCase = true) ||
+            settings.baseUrl.contains("deepseek.com", ignoreCase = true) ||
+            settings.model.startsWith("glm-", ignoreCase = true) ||
             settings.baseUrl.contains("bigmodel.cn", ignoreCase = true)
         ) {
             bodyObj.put("reasoning_effort", "low")
+        }
+        if (screenshotBase64 == null &&
+            (settings.model.startsWith("deepseek-", ignoreCase = true) ||
+                settings.baseUrl.contains("deepseek.com", ignoreCase = true))
+        ) {
+            bodyObj.put("response_format", JSONObject().put("type", "json_object"))
         }
 
         val req = Request.Builder()
