@@ -1,0 +1,89 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    background-color: #f5f7fa;
+    color: #0f172a;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+.tl-canvas {
+  background-color: #f5f7fa;
+  background-image:
+    radial-gradient(ellipse 60% 35% at 85% -5%, rgba(16, 185, 129, 0.08), transparent 65%),
+    radial-gradient(ellipse 50% 35% at 15% 0%, rgba(6, 182, 212, 0.07), transparent 60%);
+}
+
+.tl-login-mesh {
+  background:
+    radial-gradient(circle at 20% 20%, rgba(44, 230, 160, 0.20), transparent 48%),
+    radial-gradient(circle at 82% 78%, rgba(36, 200, 232, 0.22), transparent 50%),
+    linear-gradient(145deg, #f2fbf8 0%, #eef9fc 52%, #f8fafc 100%);
+}
+
+.tl-card {
+  background: #ffffff;
+  border: 1px solid #e6ecf2;
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.03),
+    0 8px 24px -10px rgba(15, 23, 42, 0.06);
+}
+
+.tl-card-hover {
+  transition: border-color 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+}
+
+.tl-card-hover:hover {
+  border-color: rgba(16, 185, 129, 0.38);
+  transform: translateY(-1px);
+  box-shadow:
+    0 2px 6px rgba(15, 23, 42, 0.04),
+    0 16px 32px -12px rgba(16, 185, 129, 0.14);
+}
+
+.tl-btn-brand {
+  background: linear-gradient(135deg, #10b981 0%, #06b6d4 100%);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 6px 16px -6px rgba(16, 185, 129, 0.55);
+  transition: filter 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+}
+
+.tl-btn-brand:hover:not(:disabled) {
+  filter: brightness(1.04);
+  box-shadow: 0 10px 22px -6px rgba(6, 182, 212, 0.5);
+}
+
+.tl-btn-brand:active:not(:disabled) {
+  transform: translateY(0.5px);
+}
+
+.tl-hero-strip {
+  background: linear-gradient(135deg, #ffffff 0%, #f0fdf8 55%, #ecfeff 100%);
+  border: 1px solid rgba(16, 185, 129, 0.22);
+  box-shadow:
+    0 1px 2px rgba(15, 23, 42, 0.03),
+    0 12px 30px -12px rgba(16, 185, 129, 0.14);
+}
+
+.tl-wallet-hero {
+  background: linear-gradient(135deg, #0d1628 0%, #10253a 58%, #0d363e 100%);
+  box-shadow: 0 16px 36px -14px rgba(13, 22, 40, 0.45);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #cbd5e1;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94a3b8;
+}

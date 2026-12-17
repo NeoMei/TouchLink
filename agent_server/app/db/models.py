@@ -84,6 +84,9 @@ class Device(Base):
     esp32_battery: Mapped[int] = mapped_column(Integer, default=-1)
     esp32_ready: Mapped[bool] = mapped_column(Boolean, default=False)
     esp32_touch_ready: Mapped[bool] = mapped_column(Boolean, default=False)
+    owner_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    trust_tier: Mapped[str] = mapped_column(String(32), default="standard")  # standard | hardware_verified
+    auto_accept_bounties: Mapped[bool] = mapped_column(Boolean, default=False)
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -128,6 +131,11 @@ class Task(Base):
     max_steps: Mapped[int] = mapped_column(Integer, default=12)
     error_code: Mapped[str] = mapped_column(String(64), default="")
     error_message: Mapped[str] = mapped_column(Text, default="")
+    bounty_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    blueprint_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    worker_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    claim_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    attestation_hash: Mapped[str] = mapped_column(String(128), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -203,3 +211,185 @@ class AppSkill(Base):
     priority: Mapped[int] = mapped_column(Integer, default=5)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class User(Base):
+    """Unified TouchLink user mapped to UniHub identity (or local dev demo account)."""
+
+    __tablename__ = "users"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("usr"))
+    unihub_user_id: Mapped[str | None] = mapped_column(String(128), unique=True, nullable=True, index=True)
+    unihub_account_id: Mapped[str] = mapped_column(String(128), default="")
+    unihub_access_tier: Mapped[str] = mapped_column(String(32), default="paid")  # paid | free
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    display_name: Mapped[str] = mapped_column(String(128), default="")
+    email: Mapped[str] = mapped_column(String(256), default="")
+    phone: Mapped[str] = mapped_column(String(64), default="")
+    role: Mapped[str] = mapped_column(String(24), default="user")  # user | tenant_ops | admin
+    tenant_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=True, index=True)
+    reputation_score: Mapped[int] = mapped_column(Integer, default=100)
+    status: Mapped[str] = mapped_column(String(24), default="active")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class Wallet(Base):
+    """Per-user escrow & reward wallet backed by UniHub recharge sync and double-entry ledger."""
+
+    __tablename__ = "wallets"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("wlt"))
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), unique=True, index=True)
+    currency: Mapped[str] = mapped_column(String(8), default="CNY")
+    available_cents: Mapped[int] = mapped_column(Integer, default=0)
+    frozen_escrow_cents: Mapped[int] = mapped_column(Integer, default=0)
+    pending_claim_cents: Mapped[int] = mapped_column(Integer, default=0)
+    total_earned_cents: Mapped[int] = mapped_column(Integer, default=0)
+    total_spent_cents: Mapped[int] = mapped_column(Integer, default=0)
+    token_credits: Mapped[int] = mapped_column(Integer, default=0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class LedgerEntry(Base):
+    """Immutable idempotent ledger record for all wallet balance transitions."""
+
+    __tablename__ = "ledger_entries"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("ldg"))
+    idempotency_key: Mapped[str] = mapped_column(String(160), unique=True, index=True)
+    wallet_id: Mapped[str] = mapped_column(String(36), ForeignKey("wallets.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    entry_type: Mapped[str] = mapped_column(String(32), index=True)
+    # unihub_sync | dev_topup | escrow_freeze | escrow_refund | reward_grant | reward_claim | royalty_earn | platform_fee | withdraw
+    amount_cents: Mapped[int] = mapped_column(Integer)
+    balance_bucket: Mapped[str] = mapped_column(String(32), default="available")
+    # available | frozen_escrow | pending_claim
+    ref_type: Mapped[str] = mapped_column(String(32), default="")
+    ref_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    memo: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class TaskBlueprint(Base):
+    """Reusable task recipe: built-in handler, App-recorded DSL, uploaded JSON DSL, or agentic prompt."""
+
+    __tablename__ = "task_blueprints"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("bp"))
+    tenant_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=True, index=True)
+    creator_user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True, index=True)
+    code: Mapped[str] = mapped_column(String(96), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(160))
+    description: Mapped[str] = mapped_column(Text, default="")
+    category: Mapped[str] = mapped_column(String(48), default="general", index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    source_type: Mapped[str] = mapped_column(String(32), default="uploaded_dsl", index=True)
+    # builtin_handler | recorded_dsl | uploaded_dsl | agentic_prompt
+    app_group_code: Mapped[str] = mapped_column(String(64), default="")
+    target_packages: Mapped[list[str]] = mapped_column(JSON, default=list)
+    required_capabilities: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["intent", "a11y"])
+    policy_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    dsl_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    input_schema_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    output_schema_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    verification_policy_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    visibility: Mapped[str] = mapped_column(String(24), default="private", index=True)  # private | tenant | public
+    royalty_bps: Mapped[int] = mapped_column(Integer, default=0)  # Creator share in bps (500 = 5%)
+    review_status: Mapped[str] = mapped_column(String(24), default="approved", index=True)
+    run_count: Mapped[int] = mapped_column(Integer, default=0)
+    success_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class StoreOrder(Base):
+    """TouchLink-native storefront order (bounty fund, AI token pack, or ESP32-S3 hardware) backed by UniHub payment."""
+
+    __tablename__ = "store_orders"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("ord"))
+    order_no: Mapped[str] = mapped_column(String(48), unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    category: Mapped[str] = mapped_column(String(24), index=True)  # bounty_fund | ai_token | hardware
+    sku_id: Mapped[str] = mapped_column(String(64), index=True)
+    title: Mapped[str] = mapped_column(String(160))
+    quantity: Mapped[int] = mapped_column(Integer, default=1)
+    unit_price_cents: Mapped[int] = mapped_column(Integer)
+    total_cents: Mapped[int] = mapped_column(Integer)
+    provider: Mapped[str] = mapped_column(String(24), default="wechat")  # wechat | alipay
+    unihub_topup_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    code_url: Mapped[str] = mapped_column(Text, default="")
+    status: Mapped[str] = mapped_column(String(24), default="pending_pay", index=True)
+    # pending_pay | paid | cancelled | expired
+    fulfillment_status: Mapped[str] = mapped_column(String(32), default="pending")
+    # pending | credited | preparing_shipment | shipped
+    grant_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    grant_bounty_cents: Mapped[int] = mapped_column(Integer, default=0)
+    shipping_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    meta_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class TaskBounty(Base):
+    """Published task order / crowdsourced bounty listing bound to a TaskBlueprint."""
+
+    __tablename__ = "task_bounties"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("bnt"))
+    blueprint_id: Mapped[str] = mapped_column(String(36), ForeignKey("task_blueprints.id"), index=True)
+    blueprint_version: Mapped[int] = mapped_column(Integer, default=1)
+    tenant_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=True, index=True)
+    publisher_user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True, index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default="")
+    category: Mapped[str] = mapped_column(String(48), default="general", index=True)
+    visibility: Mapped[str] = mapped_column(String(24), default="private", index=True)  # private | tenant | public
+    dispatch_mode: Mapped[str] = mapped_column(String(32), default="pull_marketplace")  # push_managed | pull_marketplace
+    input_payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    required_capabilities: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["intent", "a11y"])
+    required_packages: Mapped[list[str]] = mapped_column(JSON, default=list)
+    min_reputation: Mapped[int] = mapped_column(Integer, default=0)
+    quota_total: Mapped[int] = mapped_column(Integer, default=1)
+    quota_claimed: Mapped[int] = mapped_column(Integer, default=0)
+    quota_completed: Mapped[int] = mapped_column(Integer, default=0)
+    reward_cents: Mapped[int] = mapped_column(Integer, default=0)
+    hw_bonus_cents: Mapped[int] = mapped_column(Integer, default=0)
+    fee_cents_per_unit: Mapped[int] = mapped_column(Integer, default=0)
+    royalty_cents_per_unit: Mapped[int] = mapped_column(Integer, default=0)
+    escrow_total_cents: Mapped[int] = mapped_column(Integer, default=0)
+    escrow_remaining_cents: Mapped[int] = mapped_column(Integer, default=0)
+    claim_ttl_seconds: Mapped[int] = mapped_column(Integer, default=900)
+    verify_mode: Mapped[str] = mapped_column(String(24), default="auto")  # auto | vlm_assisted | manual
+    auto_approve_hours: Mapped[int] = mapped_column(Integer, default=24)
+    status: Mapped[str] = mapped_column(String(24), default="published", index=True)
+    # draft | pending_review | published | paused | completed | expired | cancelled
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class TaskSubmission(Base):
+    """Structured task feedback, attestation evidence, review decision & reward status."""
+
+    __tablename__ = "task_submissions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("sub"))
+    task_id: Mapped[str] = mapped_column(String(36), ForeignKey("tasks.id"), unique=True, index=True)
+    bounty_id: Mapped[str] = mapped_column(String(36), ForeignKey("task_bounties.id"), index=True)
+    worker_user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    result_payload: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    worker_note: Mapped[str] = mapped_column(Text, default="")
+    evidence_summary_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    auto_verify_score: Mapped[int] = mapped_column(Integer, default=0)
+    auto_verify_detail: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    review_status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    # pending | approved | rejected | disputed
+    reviewer_user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True)
+    review_comment: Mapped[str] = mapped_column(Text, default="")
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reward_status: Mapped[str] = mapped_column(String(24), default="unearned", index=True)
+    # unearned | claimable | claimed
+    reward_amount_cents: Mapped[int] = mapped_column(Integer, default=0)
+    reward_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

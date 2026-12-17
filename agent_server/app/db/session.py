@@ -28,8 +28,41 @@ class DatabaseManager:
         )
 
     async def init_db(self) -> None:
+        from sqlalchemy import inspect, text
+
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            # Lightweight idempotent column upgrades for existing local SQLite / Postgres DBs
+            additive_columns: dict[str, list[tuple[str, str]]] = {
+                "devices": [
+                    ("owner_user_id", "VARCHAR(36)"),
+                    ("trust_tier", "VARCHAR(32) DEFAULT 'standard'"),
+                    ("auto_accept_bounties", "BOOLEAN DEFAULT 0"),
+                ],
+                "tasks": [
+                    ("bounty_id", "VARCHAR(36)"),
+                    ("blueprint_id", "VARCHAR(36)"),
+                    ("worker_user_id", "VARCHAR(36)"),
+                    ("claim_expires_at", "TIMESTAMP"),
+                    ("attestation_hash", "VARCHAR(128) DEFAULT ''"),
+                ],
+                "wallets": [
+                    ("token_credits", "INTEGER DEFAULT 0"),
+                ],
+            }
+
+            def _migrate_columns(sync_conn) -> None:
+                insp = inspect(sync_conn)
+                existing_tables = set(insp.get_table_names())
+                for tbl, cols in additive_columns.items():
+                    if tbl not in existing_tables:
+                        continue
+                    existing_cols = {c["name"] for c in insp.get_columns(tbl)}
+                    for col_name, col_ddl in cols:
+                        if col_name not in existing_cols:
+                            sync_conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_name} {col_ddl}"))
+
+            await conn.run_sync(_migrate_columns)
 
     async def close(self) -> None:
         await self.engine.dispose()

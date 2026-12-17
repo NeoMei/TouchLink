@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import json
 import logging
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
@@ -10,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.callbacks.webhook import WebhookDispatcher
 from app.config import settings
 from app.core.protocol import ObservationEnvelope, RpcExecutionResult
-from app.db.models import AppGroup, AppSkill, Device, Task, TaskStep, Tenant, utcnow
+from app.db.models import AppGroup, AppSkill, Device, Task, TaskBlueprint, TaskBounty, TaskStep, Tenant, utcnow
 from app.db.session import DatabaseManager
 from app.gateway.ws_hub import DeviceWsHub, RpcCallError
 from app.handlers.base import AppGroupConfig, HandlerDecision, TaskRuntimeContext
@@ -458,15 +462,35 @@ class TaskDispatcher:
                 cleanup_cfg = (group.policy_json or {}).get("cleanup_on_finish", cleanup_cfg)
                 step_timeout_ms = group.step_timeout_ms
                 digest_batch_id = task.digest_batch_id
+                bounty_dispatch_mode = ""
+                if task.bounty_id:
+                    bnt_row = await session.get(TaskBounty, task.bounty_id)
+                    if bnt_row is not None:
+                        bounty_dispatch_mode = bnt_row.dispatch_mode
 
-                handler = self.handlers.get(group.handler_type)
+                eff_handler_type = group.handler_type
+                eff_handler_cfg = dict(group.handler_config_json or {})
+                eff_policy = dict(group.policy_json or {})
+                eff_pkgs = list(group.target_packages or [])
+                if task.blueprint_id:
+                    bp_row = await session.get(TaskBlueprint, task.blueprint_id)
+                    if bp_row is not None:
+                        if bp_row.source_type in ("recorded_dsl", "uploaded_dsl") and bp_row.dsl_json:
+                            eff_handler_type = "workflow_dsl"
+                            eff_handler_cfg["dsl_json"] = bp_row.dsl_json
+                        if bp_row.policy_json:
+                            eff_policy.update(bp_row.policy_json)
+                        if bp_row.target_packages:
+                            eff_pkgs = list(bp_row.target_packages)
+
+                handler = self.handlers.get(eff_handler_type)
                 grp_cfg = AppGroupConfig(
                     code=group.code,
                     name=group.name,
-                    target_packages=list(group.target_packages or []),
-                    policy=dict(group.policy_json or {}),
-                    handler_type=group.handler_type,
-                    handler_config=dict(group.handler_config_json or {}),
+                    target_packages=eff_pkgs,
+                    policy=eff_policy,
+                    handler_type=eff_handler_type,
+                    handler_config=eff_handler_cfg,
                 )
                 device_row = await session.get(Device, device_id)
                 dev_caps = list(device_row.capabilities or []) if device_row else []
@@ -537,6 +561,18 @@ class TaskDispatcher:
                 if next_decision.context_patch:
                     ctx.context_state.update(next_decision.context_patch)
 
+                screenshot_ref = ""
+                if obs.screenshot_b64:
+                    try:
+                        ev_dir = Path(settings.evidence_dir)
+                        ev_dir.mkdir(parents=True, exist_ok=True)
+                        fname = f"{ctx.task_id}_step_{ctx.step_count:02d}.jpg"
+                        raw_b64 = obs.screenshot_b64.split(",", 1)[-1]
+                        (ev_dir / fname).write_bytes(base64.b64decode(raw_b64))
+                        screenshot_ref = f"/api/v1/executions/evidence/{fname}"
+                    except Exception:
+                        screenshot_ref = ""
+
                 # Short DB write per step + cancellation check
                 async with self.db.session_factory() as session:
                     current_task = await session.get(Task, ctx.task_id)
@@ -568,6 +604,7 @@ class TaskDispatcher:
                             "recent_toasts": obs.recent_toasts[:3],
                             "expect_met": parsed_res.expect_met,
                         },
+                        screenshot_ref=screenshot_ref,
                         analysis_decision=next_decision.model_dump(exclude={"directive"}),
                     )
                     session.add(step_row)
@@ -617,7 +654,7 @@ class TaskDispatcher:
                         ]
                         output["new_message_count"] = len(new_rows)
 
-                    new_status = "succeeded"
+                    new_status = "await_submit" if bounty_dispatch_mode == "pull_marketplace" else "succeeded"
                     new_output = output
                     final_event = "task.succeeded"
                 elif decision.kind == "human_intervention":
@@ -641,6 +678,20 @@ class TaskDispatcher:
                     new_err_msg = f"Exceeded max_steps={ctx.max_steps}"
                     final_event = "task.failed"
 
+                attest_raw = json.dumps(
+                    {
+                        "task_id": ctx.task_id,
+                        "device_id": device_id,
+                        "step_count": ctx.step_count,
+                        "status": new_status,
+                        "output": new_output,
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                    default=str,
+                )
+                attest_hash = hashlib.sha256(attest_raw.encode("utf-8")).hexdigest()[:40]
+
                 cas = await session.execute(
                     update(Task)
                     .where(Task.id == ctx.task_id, Task.status == "running")
@@ -651,9 +702,16 @@ class TaskDispatcher:
                         output_result=new_output,
                         error_code=new_err_code,
                         error_message=new_err_msg,
+                        attestation_hash=attest_hash,
                         finished_at=new_finished_at,
                     )
                 )
+                if task.blueprint_id:
+                    bp = await session.get(TaskBlueprint, task.blueprint_id)
+                    if bp is not None:
+                        bp.run_count = int(bp.run_count or 0) + 1
+                        if new_status in ("succeeded", "await_submit"):
+                            bp.success_count = int(bp.success_count or 0) + 1
                 await session.commit()
                 if (cas.rowcount or 0) != 1:
                     return

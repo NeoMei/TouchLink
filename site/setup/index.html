@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ESP32 蓝牙一键配网｜灵指 TouchLink</title>
+  <meta name="description" content="扫描 ESP32-S3 屏幕二维码，通过灵指 Android App 或 Chrome/Edge 浏览器蓝牙（Web Bluetooth）一键配置 Wi-Fi 与云端 Server 地址。">
+  <meta name="robots" content="noindex, follow">
+  <meta name="theme-color" content="#F5F7FA">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/site.css">
+  <style>
+    .setup-wrap { max-width: 680px; margin: 28px auto 48px; }
+    .setup-card { background: #fff; border: 1px solid var(--line); border-radius: 22px; padding: 26px; box-shadow: var(--shadow-md); }
+    .setup-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 18px; }
+    .dev-pill { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; background: var(--mint-soft); border: 1px solid var(--mint-border); color: var(--teal-dark); font-size: 12.5px; font-weight: 700; }
+    .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+    .field label { font-size: 13px; font-weight: 600; color: var(--ink-soft); }
+    .field input { width: 100%; padding: 11px 13px; border-radius: 12px; border: 1px solid var(--line); background: #FAFCFE; font-size: 14px; color: var(--ink); outline: none; }
+    .field input:focus { border-color: var(--teal); background: #fff; }
+    .ap-grid { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 16px; }
+    .ap-btn { border: 1px solid var(--line); background: var(--bg); color: var(--ink); padding: 7px 12px; border-radius: 10px; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; }
+    .ap-btn:hover { border-color: var(--teal); background: var(--mint-soft); color: var(--teal-dark); }
+    .ap-rssi { font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; }
+    .status-box { padding: 12px 14px; border-radius: 12px; background: var(--bg); border: 1px solid var(--line); font-size: 13px; color: var(--ink-soft); margin: 14px 0; }
+    .status-box.ok { background: var(--mint-soft); border-color: var(--mint-border); color: var(--teal-dark); font-weight: 600; }
+    .status-box.err { background: #FFF1F2; border-color: #FECDD3; color: #BE123C; }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+    .btn-row > * { flex: 1 1 180px; }
+    details.adv { margin: 12px 0 16px; border: 1px solid var(--line-soft); border-radius: 12px; padding: 10px 14px; background: #FAFBFD; }
+    details.adv summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--teal); }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand-link" href="/">
+        <img src="/brand/touchlink-logo.svg" alt="灵指 TouchLink" width="32" height="32">
+        <div class="brand-wordmark">
+          <strong>灵指 TouchLink</strong>
+          <span>ESP32 蓝牙快速配网</span>
+        </div>
+      </a>
+      <div class="header-right">
+        <a class="btn-outline" href="/">返回官网</a>
+        <a class="btn-cta" href="/console">进入控制台 →</a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="setup-wrap">
+      <div class="setup-card">
+        <div class="setup-head">
+          <div>
+            <h1 style="margin:0;font-size:22px;">ESP32-S3 蓝牙一键配网</h1>
+            <p style="margin:4px 0 0;font-size:13.5px;color:var(--muted);">免在小屏幕上戳键盘：直接通过手机 App 或浏览器蓝牙给 ESP32 写入 2.4GHz Wi-Fi。</p>
+          </div>
+          <span class="dev-pill" id="target-pill">BLE: TouchLink</span>
+        </div>
+
+        <div class="btn-row" style="margin-bottom:14px;">
+          <a class="btn-cta btn-cta-lg" id="open-app-btn" href="touchlink://setup?ble=TouchLink">在灵指 Android App 中打开配网</a>
+          <button type="button" class="btn-outline btn-outline-lg" id="ble-connect-btn">浏览器蓝牙直连配网 (Chrome/Edge)</button>
+        </div>
+
+        <div class="status-box" id="status-box">
+          准备就绪：点击上方「在灵指 App 中打开」或使用 Chrome / Edge 点击「浏览器蓝牙直连配网」。
+        </div>
+
+        <div id="provision-panel" style="display:none;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;">
+            <strong style="font-size:14px;">ESP32 附近 2.4GHz Wi-Fi</strong>
+            <button type="button" class="btn-outline" id="scan-wifi-btn" style="padding:5px 11px;font-size:12px;">刷新扫描</button>
+          </div>
+          <div class="ap-grid" id="ap-grid">
+            <span style="font-size:12.5px;color:var(--muted);">点击「刷新扫描」读取 ESP32 周围可用的 2.4GHz 热点…</span>
+          </div>
+
+          <div class="field">
+            <label for="ssid-input">Wi-Fi 名称 (SSID · 仅支持 2.4GHz)</label>
+            <input id="ssid-input" type="text" placeholder="选择上方热点或输入 Wi-Fi 名称" autocomplete="off">
+          </div>
+          <div class="field">
+            <label for="pass-input">Wi-Fi 密码（开放网络可留空）</label>
+            <input id="pass-input" type="password" placeholder="输入 Wi-Fi 密码" autocomplete="off">
+          </div>
+
+          <details class="adv">
+            <summary>可选：同步配置云端直连 Server 地址 / 粘贴 Wi-Fi 二维码文本</summary>
+            <div style="margin-top:12px;">
+              <div class="field">
+                <label for="wifi-qr-input">粘贴标准 Wi-Fi 二维码内容（如 WIFI:T:WPA;S:名称;P:密码;;）</label>
+                <input id="wifi-qr-input" type="text" placeholder="粘贴后自动拆分填入上方 SSID 与密码">
+              </div>
+              <div class="field" style="margin-bottom:0;">
+                <label for="srv-url-input">ESP32 直连 Server WebSocket URL（留空则保持不变）</label>
+                <input id="srv-url-input" type="text" placeholder="wss://touchlink.quukk.com/ws/v1/device">
+              </div>
+            </div>
+          </details>
+
+          <div class="btn-row">
+            <button type="button" class="btn-cta btn-cta-lg" id="send-wifi-btn">写入 Wi-Fi 并立即连接</button>
+            <button type="button" class="btn-outline btn-outline-lg" id="refresh-status-btn">查询 ESP32 当前状态</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+  (function () {
+    const NUS_SVC = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const NUS_RX  = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+    const NUS_TX  = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+    const qs = new URLSearchParams(window.location.search);
+    const bleName = (qs.get('ble') || 'TouchLink').trim();
+    const bleMac = (qs.get('mac') || '').trim();
+
+    const pill = document.getElementById('target-pill');
+    const appBtn = document.getElementById('open-app-btn');
+    const bleBtn = document.getElementById('ble-connect-btn');
+    const statusBox = document.getElementById('status-box');
+    const panel = document.getElementById('provision-panel');
+    const apGrid = document.getElementById('ap-grid');
+    const ssidEl = document.getElementById('ssid-input');
+    const passEl = document.getElementById('pass-input');
+    const qrEl = document.getElementById('wifi-qr-input');
+    const srvEl = document.getElementById('srv-url-input');
+
+    pill.textContent = bleMac ? (bleName + ' · ' + bleMac) : ('BLE: ' + bleName);
+    appBtn.href = 'touchlink://setup?ble=' + encodeURIComponent(bleName) + (bleMac ? '&mac=' + encodeURIComponent(bleMac) : '');
+
+    let device = null;
+    let rxChar = null;
+    let txChar = null;
+    let seq = 1;
+    const pending = new Map();
+
+    function setStatus(msg, cls) {
+      statusBox.textContent = msg;
+      statusBox.className = 'status-box' + (cls ? ' ' + cls : '');
+    }
+
+    function parseWifiQr(text) {
+      if (!text || !text.toUpperCase().startsWith('WIFI:')) return false;
+      const body = text.slice(5);
+      const getField = (key) => {
+        const m = new RegExp('(?:^|;)' + key + ':((?:\\\\.|[^;])*)').exec(body);
+        return m ? m[1].replace(/\\([\\;,:])/g, '$1') : '';
+      };
+      const s = getField('S');
+      const p = getField('P');
+      if (s) {
+        ssidEl.value = s;
+        passEl.value = p;
+        setStatus('已从 Wi-Fi 二维码解析出：' + s, 'ok');
+        return true;
+      }
+      return false;
+    }
+
+    qrEl.addEventListener('input', () => parseWifiQr(qrEl.value.trim()));
+
+    async function sendCmd(obj, timeoutMs = 3500) {
+      if (!rxChar) throw new Error('蓝牙尚未连接');
+      const id = seq++;
+      const payload = JSON.stringify(Object.assign({ id }, obj));
+      const enc = new TextEncoder().encode(payload);
+      const p = new Promise((resolve, reject) => {
+        const t = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error('等待 ESP32 响应超时'));
+        }, timeoutMs);
+        pending.set(id, { resolve, timer: t });
+      });
+      if (rxChar.properties.writeWithoutResponse) {
+        await rxChar.writeValueWithoutResponse(enc);
+      } else {
+        await rxChar.writeValue(enc);
+      }
+      return p;
+    }
+
+    function onNotify(ev) {
+      const txt = new TextDecoder().decode(ev.target.value);
+      try {
+        const data = JSON.parse(txt);
+        if (typeof data.id === 'number' && pending.has(data.id)) {
+          const item = pending.get(data.id);
+          clearTimeout(item.timer);
+          pending.delete(data.id);
+          item.resolve(data);
+        }
+      } catch (e) {}
+    }
+
+    async function refreshStatus() {
+      const st = await sendCmd({ cmd: 'wifi_status' });
+      if (st.state === 2) {
+        setStatus('ESP32 Wi-Fi 已连接：' + st.ssid + ' · IP: ' + st.ip + ' (' + st.rssi + ' dBm)', 'ok');
+      } else if (st.state === 1) {
+        setStatus('ESP32 正在连接 Wi-Fi：' + (st.ssid || '...') + '，请稍候…');
+      } else if (st.auth_failed) {
+        setStatus('Wi-Fi 密码验证失败，请检查密码后重新写入。', 'err');
+      } else {
+        setStatus('蓝牙已连上 ESP32（当前 Wi-Fi 未连接，共保存 ' + (st.saved_count || 0) + ' 个网络）。');
+      }
+      return st;
+    }
+
+    async function scanWifi() {
+      apGrid.innerHTML = '<span style="font-size:12.5px;color:var(--muted);">ESP32 正在扫描 2.4GHz 热点（约 2 秒）…</span>';
+      await sendCmd({ cmd: 'wifi_scan' });
+      await new Promise(r => setTimeout(r, 2200));
+      const res = await sendCmd({ cmd: 'wifi_scan_results' });
+      const aps = Array.isArray(res.aps) ? res.aps : [];
+      if (!aps.length) {
+        apGrid.innerHTML = '<span style="font-size:12.5px;color:var(--muted);">暂未扫到热点，可再点「刷新扫描」或直接输入 SSID。</span>';
+        return;
+      }
+      apGrid.innerHTML = '';
+      aps.forEach(ap => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'ap-btn';
+        b.innerHTML = '<span>' + (ap.sv ? '★ ' : '') + ap.s + '</span><span class="ap-rssi">' + ap.r + 'dB</span>';
+        b.addEventListener('click', () => {
+          ssidEl.value = ap.s;
+          passEl.focus();
+        });
+        apGrid.appendChild(b);
+      });
+    }
+
+    bleBtn.addEventListener('click', async () => {
+      if (!navigator.bluetooth) {
+        setStatus('当前浏览器不支持 Web Bluetooth，请使用 Android/桌面端 Chrome/Edge，或点击左侧「在灵指 App 中打开」。', 'err');
+        return;
+      }
+      try {
+        setStatus('正在弹出系统蓝牙设备列表，请选择 ' + bleName + ' …');
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'TouchLink' }],
+          optionalServices: [NUS_SVC],
+        });
+        const server = await device.gatt.connect();
+        const svc = await server.getPrimaryService(NUS_SVC);
+        rxChar = await svc.getCharacteristic(NUS_RX);
+        txChar = await svc.getCharacteristic(NUS_TX);
+        await txChar.startNotifications();
+        txChar.addEventListener('characteristicvaluechanged', onNotify);
+        panel.style.display = '';
+        bleBtn.textContent = '已连蓝牙：' + (device.name || bleName);
+        await refreshStatus();
+        scanWifi().catch(() => {});
+      } catch (err) {
+        setStatus('蓝牙连接未完成：' + (err && err.message ? err.message : String(err)), 'err');
+      }
+    });
+
+    document.getElementById('scan-wifi-btn').addEventListener('click', () => {
+      scanWifi().catch(e => setStatus('扫描失败：' + e.message, 'err'));
+    });
+
+    document.getElementById('refresh-status-btn').addEventListener('click', () => {
+      refreshStatus().catch(e => setStatus('查询失败：' + e.message, 'err'));
+    });
+
+    document.getElementById('send-wifi-btn').addEventListener('click', async () => {
+      const ssid = ssidEl.value.trim();
+      const pass = passEl.value;
+      const srvUrl = srvEl.value.trim();
+      if (!ssid) {
+        setStatus('请先选择或输入 2.4GHz Wi-Fi 名称 (SSID)。', 'err');
+        return;
+      }
+      try {
+        setStatus('正在通过蓝牙将 Wi-Fi 凭据写入 ESP32…');
+        const payload = { cmd: 'wifi_set', ssid, pass };
+        if (srvUrl) payload.server_url = srvUrl;
+        await sendCmd(payload);
+        setStatus('已写入「' + ssid + '」，正在等待 ESP32 获取局域网 IP…');
+        for (let i = 0; i < 8; i++) {
+          await new Promise(r => setTimeout(r, 1500));
+          const st = await refreshStatus();
+          if (st.state === 2 || st.auth_failed) break;
+        }
+      } catch (e) {
+        setStatus('写入失败：' + e.message, 'err');
+      }
+    });
+  })();
+  </script>
+</body>
+</html>

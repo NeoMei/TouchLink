@@ -51,6 +51,39 @@ class Settings(BaseSettings):
     bootstrap_demo_data: bool = True
     default_email_to: str = "you@example.com"
 
+    # AgentWiki cloud knowledge capture sink (decoupled from local Obsidian filesystem)
+    agentwiki_api_url: str = "https://agentwiki.quukk.com/api"
+    agentwiki_api_key: str = ""
+    agentwiki_default_space_id: str = ""
+
+    # UniHub unified user identity & recharge integration
+    unihub_origin: str = ""  # e.g. https://unihub.example.com or http://127.0.0.1:14000
+    unihub_app_id: str = ""  # Registered TouchLink App UUID in UniHub
+    unihub_client_secret: str = ""  # Server-side only secret for /api/apps/login/exchange
+    unihub_web_callback_url: str = "http://127.0.0.1:8000/api/v1/auth/unihub/callback"
+    unihub_billing_return_url: str = "http://127.0.0.1:8000/console/wallet"
+    unihub_bounty_sku_prefix: str = "touchlink_bounty"
+
+    # Session JWT & platform storage (when jwt_secret is empty, derives cleanly from admin_api_key)
+    jwt_secret: str = ""
+    jwt_expire_hours: int = 72
+    platform_fee_bps: int = 500  # 5% platform fee on paid public bounties
+    evidence_dir: str = "./data/evidence"
+    console_dist_dir: str = "../web_console/dist"
+    site_dist_dir: str = "../site"
+
+    @property
+    def unihub_enabled(self) -> bool:
+        return bool(self.unihub_origin.strip() and self.unihub_app_id.strip())
+
+    @property
+    def effective_jwt_secret(self) -> str:
+        if self.jwt_secret.strip():
+            return self.jwt_secret.strip()
+        import hashlib
+
+        return hashlib.sha256(f"touchlink-jwt:{self.admin_api_key}".encode("utf-8")).hexdigest()
+
     @property
     def is_prod(self) -> bool:
         return self.app_env.strip().lower() == "prod"
@@ -69,6 +102,8 @@ class Settings(BaseSettings):
             raise RuntimeError("APP_ENV=prod requires a strong ADMIN_API_KEY (>= 16 chars, not dev-admin-key)")
         if self.bootstrap_demo_data:
             raise RuntimeError("APP_ENV=prod must set BOOTSTRAP_DEMO_DATA=false")
+        if self.jwt_secret.strip() and len(self.jwt_secret.strip()) < 16:
+            raise RuntimeError("APP_ENV=prod custom JWT_SECRET must be >= 16 chars")
 
 
 settings = Settings()

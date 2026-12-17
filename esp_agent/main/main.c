@@ -7,9 +7,15 @@
 
 #include "bsp/display.h"
 #include "bsp/esp-bsp.h"
+#include "cJSON.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs_flash.h"
+
+#include <stdio.h>
+#include <string.h>
 
 static const char *TAG = "touchlink";
 static bool s_was_ble_connected = false;
@@ -59,6 +65,132 @@ static void on_power_key(board_pwr_key_event_t evt)
     }
 }
 
+static void handle_serial_json_line(const char *line)
+{
+    cJSON *root = cJSON_Parse(line);
+    if (!root) return;
+    const cJSON *jcmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
+    if (!cJSON_IsString(jcmd) || !jcmd->valuestring) {
+        cJSON_Delete(root);
+        return;
+    }
+    const char *cmd = jcmd->valuestring;
+    cJSON *resp = cJSON_CreateObject();
+    cJSON_AddStringToObject(resp, "cmd", cmd);
+
+    if (strcmp(cmd, "wifi_save") == 0) {
+        const cJSON *jssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+        const cJSON *jpass = cJSON_GetObjectItemCaseSensitive(root, "pass");
+        const cJSON *jconn = cJSON_GetObjectItemCaseSensitive(root, "connect");
+        if (cJSON_IsString(jssid) && jssid->valuestring && jssid->valuestring[0]) {
+            const char *pw = cJSON_IsString(jpass) ? jpass->valuestring : "";
+            esp_err_t rc = wifi_mgr_save_credential(jssid->valuestring, pw);
+            if (rc == ESP_OK && cJSON_IsTrue(jconn)) {
+                wifi_mgr_connect_saved(jssid->valuestring);
+            }
+            cJSON_AddBoolToObject(resp, "ok", rc == ESP_OK);
+            cJSON_AddNumberToObject(resp, "saved_count", (int)wifi_mgr_get_status().saved_count);
+        } else {
+            cJSON_AddBoolToObject(resp, "ok", false);
+            cJSON_AddStringToObject(resp, "err", "missing_ssid");
+        }
+    } else if (strcmp(cmd, "wifi_set") == 0) {
+        const cJSON *jssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+        const cJSON *jpass = cJSON_GetObjectItemCaseSensitive(root, "pass");
+        if (cJSON_IsString(jssid) && jssid->valuestring && jssid->valuestring[0]) {
+            esp_err_t rc = (!cJSON_IsString(jpass) && wifi_mgr_is_saved(jssid->valuestring))
+                               ? wifi_mgr_connect_saved(jssid->valuestring)
+                               : wifi_mgr_connect(jssid->valuestring, cJSON_IsString(jpass) ? jpass->valuestring : "");
+            cJSON_AddBoolToObject(resp, "ok", rc == ESP_OK);
+        } else {
+            cJSON_AddBoolToObject(resp, "ok", false);
+            cJSON_AddStringToObject(resp, "err", "missing_ssid");
+        }
+    } else if (strcmp(cmd, "wifi_saved_list") == 0) {
+        wifi_mgr_saved_ap_t saved[WIFI_MGR_MAX_SAVED_APS];
+        size_t cnt = wifi_mgr_get_saved_aps(saved, WIFI_MGR_MAX_SAVED_APS, NULL);
+        cJSON_AddBoolToObject(resp, "ok", true);
+        cJSON_AddBoolToObject(resp, "auto_connect", wifi_mgr_get_auto_connect());
+        cJSON *arr = cJSON_AddArrayToObject(resp, "ssids");
+        for (size_t i = 0; i < cnt; i++) {
+            cJSON_AddItemToArray(arr, cJSON_CreateString(saved[i].ssid));
+        }
+    } else if (strcmp(cmd, "wifi_scan_list") == 0) {
+        const cJSON *jrescan = cJSON_GetObjectItemCaseSensitive(root, "rescan");
+        if (cJSON_IsTrue(jrescan)) {
+            wifi_mgr_start_scan();
+        }
+        wifi_mgr_ap_t aps[WIFI_MGR_MAX_SCAN_APS];
+        size_t cnt = wifi_mgr_get_scan_results(aps, WIFI_MGR_MAX_SCAN_APS, NULL);
+        cJSON_AddBoolToObject(resp, "ok", true);
+        cJSON *arr = cJSON_AddArrayToObject(resp, "aps");
+        for (size_t i = 0; i < cnt; i++) {
+            cJSON *item = cJSON_CreateObject();
+            cJSON_AddStringToObject(item, "ssid", aps[i].ssid);
+            cJSON_AddNumberToObject(item, "rssi", (int)aps[i].rssi);
+            cJSON_AddBoolToObject(item, "saved", aps[i].saved);
+            cJSON_AddBoolToObject(item, "enc", aps[i].encrypted);
+            cJSON_AddItemToArray(arr, item);
+        }
+    } else if (strcmp(cmd, "wifi_status") == 0) {
+        wifi_mgr_status_t ws = wifi_mgr_get_status();
+        cJSON_AddBoolToObject(resp, "ok", true);
+        cJSON_AddNumberToObject(resp, "state", (int)ws.state);
+        cJSON_AddStringToObject(resp, "ssid", ws.ssid);
+        cJSON_AddStringToObject(resp, "ip", ws.ip);
+        cJSON_AddNumberToObject(resp, "rssi", (int)ws.rssi);
+        cJSON_AddNumberToObject(resp, "saved_count", (int)ws.saved_count);
+        cJSON_AddBoolToObject(resp, "auto_connect", ws.auto_connect);
+    } else if (strcmp(cmd, "wifi_forget") == 0) {
+        const cJSON *jssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+        if (cJSON_IsString(jssid) && jssid->valuestring && jssid->valuestring[0]) {
+            esp_err_t rc = wifi_mgr_forget_ssid(jssid->valuestring);
+            cJSON_AddBoolToObject(resp, "ok", rc == ESP_OK);
+        } else {
+            wifi_mgr_forget();
+            cJSON_AddBoolToObject(resp, "ok", true);
+        }
+    } else {
+        cJSON_AddBoolToObject(resp, "ok", false);
+        cJSON_AddStringToObject(resp, "err", "unknown_cmd");
+    }
+
+    char *out = cJSON_PrintUnformatted(resp);
+    if (out) {
+        printf("SERIAL_JSON:%s\n", out);
+        fflush(stdout);
+        cJSON_free(out);
+    }
+    cJSON_Delete(resp);
+    cJSON_Delete(root);
+}
+
+static void serial_cli_task(void *arg)
+{
+    (void)arg;
+    char buf[256];
+    size_t pos = 0;
+    while (1) {
+        int ch = fgetc(stdin);
+        if (ch == EOF) {
+            clearerr(stdin);
+            vTaskDelay(pdMS_TO_TICKS(30));
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (pos > 0) {
+                buf[pos] = '\0';
+                if (buf[0] == '{') {
+                    handle_serial_json_line(buf);
+                }
+                pos = 0;
+            }
+        } else if (pos + 1 < sizeof(buf)) {
+            buf[pos++] = (char)ch;
+        }
+    }
+}
+
 void app_main(void)
 {
     esp_err_t ret = nvs_flash_init();
@@ -97,6 +229,7 @@ void app_main(void)
     ESP_ERROR_CHECK(ble_agent_init(on_ble_rx, on_ble_state));
     ESP_ERROR_CHECK(wifi_mgr_init());
     ESP_ERROR_CHECK(ws_direct_init());
+    xTaskCreate(serial_cli_task, "serial_cli", 4096, NULL, 2, NULL);
 
     /* Confirm firmware health for OTA rollback safety */
     esp_ota_mark_app_valid_cancel_rollback();

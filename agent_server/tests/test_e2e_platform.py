@@ -613,7 +613,13 @@ async def test_bootstrap_and_cron_scheduler_tick(tmp_path: Path):
             from app.db.models import AppGroup, Device, DigestBatch, ScheduledJob, Task, utcnow
 
             groups = list((await session.execute(select(AppGroup))).scalars().all())
-            assert {g.code for g in groups} == {"wechat_msg_check", "douyin_msg_check", "strict_hw_only", "general_agent"}
+            assert {g.code for g in groups} == {
+                "wechat_msg_check",
+                "wechat_video_archive",
+                "douyin_msg_check",
+                "strict_hw_only",
+                "general_agent",
+            }
 
             dev = await session.get(Device, "touchlink-demo-01")
             assert dev is not None

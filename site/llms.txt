@@ -1,0 +1,22 @@
+# 灵指 TouchLink (https://touchlink.quukk.com/)
+
+> 灵指（TouchLink）是 quukk 智能组织生态旗下的软硬协同手机智能体与任务悬赏平台。通过云端中枢调度（Server）、Android 端无障碍感知与操作录制（App）、以及 ESP32-S3 蓝牙物理级 HID 执行器（Hardware），将任意标准 Android 手机升级为免 Root、免数据线、可编排、可验证的物理级移动智能体节点。
+
+## 核心架构（三层混合执行）
+- **L1 Intent / DeepLink**：系统级秒开应用与页面路由，零额外交互开销。
+- **L2 Android Accessibility（无障碍感知与录制）**：实时读取界面语义树与结构化文本，支持在手机端直接录制用户操作流并导出为标准声明式 Workflow DSL。
+- **L3 ESP32-S3 BLE HID 硬件触控与键盘**：通过标准蓝牙人机接口协议执行真实物理触控、拟人贝塞尔弧线滑动与键盘输入，无需 Root、无需 USB ADB 调试线，有效规避软件注入拦截与风控。
+
+## 平台核心能力
+- **任务蓝图（Task Blueprint）**：支持内置模板（如微信视频号自动归档至 AgentWiki、跨 App 巡检）、手机端录制上传与 JSON Workflow DSL。
+- **任务悬赏与众包（Task Bounty）**：支持官方运营发单与用户 C2C 悬赏发单，集成归一（UniHub）统一身份与充值体系，双式托管账本按单冻结、验真后秒结奖励金。
+- **执行过程存证（Execution Attestation）**：关键步骤留存现场截图与动作序列哈希（attestation_hash），支持可视化步骤回放、自动验真与人工复核。
+- **三端统一体验**：Web 中枢控制台（/console）、Android 任务与录制 App、ESP32-S3 1.83 英寸瓷白硬件状态仪。
+
+## 关键入口
+- 中文官网：https://touchlink.quukk.com/
+- English Homepage: https://touchlink.quukk.com/en/
+- 中枢控制台：https://touchlink.quukk.com/console
+- 健康检查：https://touchlink.quukk.com/healthz
+- 设备 WebSocket 网关：wss://touchlink.quukk.com/ws/v1/device
+- 所属生态：quukk（https://www.quukk.com/）· 归一 UniHub（https://unihub.quukk.com/）

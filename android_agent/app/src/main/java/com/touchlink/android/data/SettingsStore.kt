@@ -41,6 +41,12 @@ class SettingsStore(context: Context) {
             humanizeMode = prefs.getString("humanize_mode", "stealth") ?: "stealth",
             lastGoal = prefs.getString("last_goal", "打开设置查看当前电池电量")
                 ?: "打开设置查看当前电池电量",
+            sessionJwt = prefs.getString("session_jwt", "") ?: "",
+            unihubAccessToken = prefs.getString("unihub_access_token", "") ?: "",
+            unihubOrigin = prefs.getString("unihub_origin", "") ?: "",
+            unihubAppId = prefs.getString("unihub_app_id", "") ?: "",
+            userDisplayName = prefs.getString("user_display_name", "") ?: "",
+            userRole = prefs.getString("user_role", "") ?: "",
         )
     }
 
@@ -59,6 +65,21 @@ class SettingsStore(context: Context) {
             .putLong("step_delay_ms", settings.stepDelayMs)
             .putString("humanize_mode", settings.humanizeMode)
             .putString("last_goal", settings.lastGoal)
+            .putString("session_jwt", settings.sessionJwt.trim())
+            .putString("unihub_access_token", settings.unihubAccessToken.trim())
+            .putString("unihub_origin", settings.unihubOrigin.trim())
+            .putString("unihub_app_id", settings.unihubAppId.trim())
+            .putString("user_display_name", settings.userDisplayName.trim())
+            .putString("user_role", settings.userRole.trim())
+            .apply()
+    }
+
+    fun clearSession() {
+        prefs.edit()
+            .remove("session_jwt")
+            .remove("unihub_access_token")
+            .remove("user_display_name")
+            .remove("user_role")
             .apply()
     }
 

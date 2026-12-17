@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 224 224" role="img" aria-label="TouchLink 灵指">
+  <title>TouchLink · 灵指</title>
+  <defs>
+    <linearGradient id="tlFingerGrad" x1="98.0" y1="126.0" x2="170.1" y2="53.9" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1FD49B"/>
+      <stop offset="55%" stop-color="#19C6C2"/>
+      <stop offset="100%" stop-color="#14A8F0"/>
+    </linearGradient>
+    <linearGradient id="tlRingGrad" x1="20" y1="206" x2="184" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#096777"/>
+      <stop offset="100%" stop-color="#0D8794"/>
+    </linearGradient>
+  </defs>
+  <path d="M 173.7990 89.7990 A 84.0 84.0 0 1 1 134.2010 50.2010 L 110.8507 73.5514 A 54.0 54.0 0 1 0 150.4486 113.1493 Z" fill="url(#tlRingGrad)"/>
+  <line x1="98.00" y1="126.00" x2="170.12" y2="53.88" stroke="url(#tlFingerGrad)" stroke-width="35.0" stroke-linecap="round"/>
+</svg>

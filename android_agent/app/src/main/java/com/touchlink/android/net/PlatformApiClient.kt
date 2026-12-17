@@ -1,0 +1,590 @@
+package com.touchlink.android.net
+
+import android.os.Build
+import com.touchlink.android.model.AgentSettings
+import com.touchlink.android.model.BlueprintItem
+import com.touchlink.android.model.BountyItem
+import com.touchlink.android.model.ExecutionItem
+import com.touchlink.android.model.RecordedActionItem
+import com.touchlink.android.model.StoreCheckoutResult
+import com.touchlink.android.model.StoreSkuItem
+import com.touchlink.android.model.WalletSummary
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+data class PlatformAuthConfig(
+    val unihubEnabled: Boolean,
+    val unihubOrigin: String,
+    val unihubAppId: String,
+    val devLoginEnabled: Boolean,
+)
+
+data class AuthLoginResult(
+    val sessionJwt: String,
+    val unihubAccessToken: String,
+    val displayName: String,
+    val role: String,
+    val deviceId: String,
+    val deviceToken: String,
+    val wallet: WalletSummary,
+)
+
+data class UniHubTopupResult(
+    val topupId: String,
+    val provider: String,
+    val codeUrl: String,
+    val status: String,
+)
+
+/**
+ * Unified HTTP client for TouchLink Server platform APIs + UniHub Native Device Auth & Top-Up APIs.
+ */
+class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .build()
+
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private fun baseUrl(): String = settingsProvider().serverHttpBase()
+
+    private suspend fun callJson(
+        url: String,
+        method: String = "GET",
+        body: JSONObject? = null,
+        bearer: String? = null,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val builder = Request.Builder().url(url)
+        if (!bearer.isNullOrBlank()) {
+            builder.header("Authorization", "Bearer $bearer")
+        }
+        when (method.uppercase()) {
+            "POST" -> builder.post((body?.toString() ?: "{}").toRequestBody(jsonMedia))
+            "PUT" -> builder.put((body?.toString() ?: "{}").toRequestBody(jsonMedia))
+            else -> builder.get()
+        }
+        http.newCall(builder.build()).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty().trim()
+            val obj = runCatching {
+                when {
+                    raw.startsWith("[") -> JSONObject().put("items", JSONArray(raw))
+                    raw.startsWith("{") -> JSONObject(raw)
+                    else -> JSONObject()
+                }
+            }.getOrDefault(JSONObject())
+            if (!resp.isSuccessful) {
+                val msg = obj.optString("detail").ifBlank {
+                    obj.optString("message").ifBlank { obj.optString("error", "HTTP ${resp.code}") }
+                }
+                throw IllegalStateException(msg)
+            }
+            obj
+        }
+    }
+
+    suspend fun fetchAuthConfig(): PlatformAuthConfig {
+        val res = callJson("${baseUrl()}/api/v1/auth/unihub/config")
+        return PlatformAuthConfig(
+            unihubEnabled = res.optBoolean("unihub_enabled", false),
+            unihubOrigin = res.optString("unihub_origin", ""),
+            unihubAppId = res.optString("unihub_app_id", ""),
+            devLoginEnabled = res.optBoolean("dev_login_enabled", true),
+        )
+    }
+
+    /**
+     * Step 1+2 for UniHub Native Password Login (strictly follows UniHub /api/device/native/login).
+     */
+    suspend fun loginWithUniHubPassword(
+        unihubOrigin: String,
+        unihubAppId: String,
+        identifierType: String,
+        identifier: String,
+        password: String,
+    ): AuthLoginResult {
+        val origin = unihubOrigin.trimEnd('/')
+        val loginRes = callJson(
+            url = "$origin/api/device/native/login",
+            method = "POST",
+            body = JSONObject()
+                .put("appId", unihubAppId)
+                .put("identifierType", identifierType)
+                .put("identifier", identifier.trim())
+                .put("password", password),
+        )
+        val status = loginRes.optString("status")
+        val uhToken = when (status) {
+            "issued" -> loginRes.optString("accessToken")
+            "account_required" -> {
+                // Auto-select personal account for seamless mobile sign-in
+                val authId = loginRes.optString("authorizationId")
+                val accounts = loginRes.optJSONArray("accounts")
+                var pickedAccountId = ""
+                if (accounts != null && accounts.length() > 0) {
+                    pickedAccountId = accounts.getJSONObject(0).optString("id")
+                    for (i in 0 until accounts.length()) {
+                        val acc = accounts.getJSONObject(i)
+                        if (acc.optString("kind") == "personal") {
+                            pickedAccountId = acc.optString("id")
+                            break
+                        }
+                    }
+                }
+                val authRes = callJson(
+                    url = "$origin/api/device/native/authorize",
+                    method = "POST",
+                    body = JSONObject()
+                        .put("appId", unihubAppId)
+                        .put("authorizationId", authId)
+                        .put("accountId", pickedAccountId)
+                        .put("shareProfile", true),
+                )
+                authRes.optString("accessToken")
+            }
+            "mfa_required" -> throw IllegalStateException("该账号开启了两步验证(MFA)，请使用网页端或验证码完成验证")
+            else -> throw IllegalStateException("UniHub 返回未知登录状态: $status")
+        }
+        return exchangeUniHubTokenWithServer(uhToken)
+    }
+
+    suspend fun sendUniHubVerifyCode(
+        unihubOrigin: String,
+        unihubAppId: String,
+        identifierType: String,
+        identifier: String,
+    ): String {
+        val origin = unihubOrigin.trimEnd('/')
+        val res = callJson(
+            url = "$origin/api/device/native/code/send",
+            method = "POST",
+            body = JSONObject()
+                .put("appId", unihubAppId)
+                .put("intent", "login")
+                .put("identifierType", identifierType)
+                .put("identifier", identifier.trim()),
+        )
+        return res.optString("verificationId")
+    }
+
+    suspend fun verifyUniHubCodeAndLogin(
+        unihubOrigin: String,
+        unihubAppId: String,
+        verificationId: String,
+        code: String,
+    ): AuthLoginResult {
+        val origin = unihubOrigin.trimEnd('/')
+        val res = callJson(
+            url = "$origin/api/device/native/code/verify",
+            method = "POST",
+            body = JSONObject()
+                .put("appId", unihubAppId)
+                .put("verificationId", verificationId)
+                .put("code", code.trim()),
+        )
+        val uhToken = res.optString("accessToken")
+        if (uhToken.isBlank()) {
+            throw IllegalStateException("验证码登录需要额外确认: ${res.optString("status")}")
+        }
+        return exchangeUniHubTokenWithServer(uhToken)
+    }
+
+    suspend fun exchangeUniHubTokenWithServer(unihubAccessToken: String): AuthLoginResult {
+        val cur = settingsProvider()
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/auth/unihub/device-exchange",
+            method = "POST",
+            body = JSONObject()
+                .put("unihub_access_token", unihubAccessToken)
+                .put("device_id", cur.deviceId)
+                .put("model_name", "${Build.MANUFACTURER} ${Build.MODEL}")
+                .put("auto_provision_device", true),
+        )
+        return parseAuthResult(res, unihubAccessToken)
+    }
+
+    suspend fun devLogin(username: String = "demo_admin"): AuthLoginResult {
+        val cur = settingsProvider()
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/auth/dev-login",
+            method = "POST",
+            body = JSONObject()
+                .put("username", username)
+                .put("role", if (username == "demo_admin") "admin" else "user")
+                .put("device_id", cur.deviceId)
+                .put("model_name", "${Build.MANUFACTURER} ${Build.MODEL}")
+                .put("auto_provision_device", true),
+        )
+        return parseAuthResult(res, "")
+    }
+
+    private fun parseAuthResult(res: JSONObject, unihubTok: String): AuthLoginResult {
+        val user = res.optJSONObject("user") ?: JSONObject()
+        val dev = res.optJSONObject("device") ?: JSONObject()
+        val w = res.optJSONObject("wallet") ?: JSONObject()
+        return AuthLoginResult(
+            sessionJwt = res.optString("access_token"),
+            unihubAccessToken = unihubTok,
+            displayName = user.optString("display_name", user.optString("username", "TouchLink 用户")),
+            role = user.optString("role", "user"),
+            deviceId = dev.optString("device_id", settingsProvider().deviceId),
+            deviceToken = dev.optString("device_token", settingsProvider().deviceToken),
+            wallet = WalletSummary(
+                availableCents = w.optInt("available_cents", 0),
+                frozenEscrowCents = w.optInt("frozen_escrow_cents", 0),
+                pendingClaimCents = w.optInt("pending_claim_cents", 0),
+            ),
+        )
+    }
+
+    suspend fun listBlueprints(): List<BlueprintItem> {
+        val res = callJson("${baseUrl()}/api/v1/blueprints", bearer = settingsProvider().sessionJwt)
+        val arr = res.optJSONArray("items") ?: return emptyList()
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            val pkgsArr = o.optJSONArray("target_packages")
+            val pkgs = if (pkgsArr != null) (0 until pkgsArr.length()).map { pkgsArr.getString(it) } else emptyList()
+            BlueprintItem(
+                id = o.optString("id"),
+                code = o.optString("code"),
+                name = o.optString("name"),
+                description = o.optString("description"),
+                sourceType = o.optString("source_type"),
+                visibility = o.optString("visibility"),
+                targetPackages = pkgs,
+            )
+        }
+    }
+
+    suspend fun uploadRecording(
+        name: String,
+        description: String,
+        visibility: String,
+        events: List<RecordedActionItem>,
+    ): BlueprintItem {
+        val evArr = JSONArray()
+        events.forEach { ev ->
+            evArr.put(
+                JSONObject()
+                    .put("op", ev.op)
+                    .put("name", ev.name)
+                    .put("pkg", ev.pkg)
+                    .put("text", ev.text)
+                    .put("res_id", ev.resId)
+                    .put("desc", ev.desc)
+                    .put("cls", ev.cls)
+                    .put("x", ev.x)
+                    .put("y", ev.y)
+                    .put("wait_after_ms", ev.waitAfterMs)
+                    .put("is_variable", ev.isVariable)
+                    .put("var_name", ev.varName)
+                    .put("is_extract", ev.isExtract)
+                    .put("extract_key", ev.extractKey)
+            )
+        }
+        val o = callJson(
+            url = "${baseUrl()}/api/v1/blueprints/recordings",
+            method = "POST",
+            bearer = settingsProvider().sessionJwt,
+            body = JSONObject()
+                .put("name", name)
+                .put("description", description)
+                .put("visibility", visibility)
+                .put("events", evArr),
+        )
+        return BlueprintItem(
+            id = o.optString("id"),
+            code = o.optString("code"),
+            name = o.optString("name"),
+            description = o.optString("description"),
+            sourceType = o.optString("source_type"),
+            visibility = o.optString("visibility"),
+            targetPackages = emptyList(),
+        )
+    }
+
+    suspend fun listBounties(scope: String = "all"): List<BountyItem> {
+        val cur = settingsProvider()
+        val res = callJson(
+            "${baseUrl()}/api/v1/bounties?scope=$scope&device_id=${cur.deviceId}",
+            bearer = cur.sessionJwt,
+        )
+        val arr = res.optJSONArray("items") ?: return emptyList()
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            BountyItem(
+                id = o.optString("id"),
+                blueprintId = o.optString("blueprint_id"),
+                blueprintName = o.optString("blueprint_name"),
+                publisherName = o.optString("publisher_name"),
+                title = o.optString("title"),
+                description = o.optString("description"),
+                visibility = o.optString("visibility"),
+                dispatchMode = o.optString("dispatch_mode"),
+                quotaTotal = o.optInt("quota_total", 1),
+                quotaClaimed = o.optInt("quota_claimed", 0),
+                quotaCompleted = o.optInt("quota_completed", 0),
+                remainingQuota = o.optInt("remaining_quota", 0),
+                rewardCents = o.optInt("reward_cents", 0),
+                hwBonusCents = o.optInt("hw_bonus_cents", 0),
+                verifyMode = o.optString("verify_mode", "auto"),
+                status = o.optString("status"),
+                deviceEligible = o.optBoolean("device_eligible", true),
+                ineligibleReason = o.optString("ineligible_reason", ""),
+            )
+        }
+    }
+
+    suspend fun createBounty(
+        blueprintId: String,
+        title: String,
+        description: String,
+        visibility: String,
+        quotaTotal: Int,
+        rewardCents: Int,
+        hwBonusCents: Int,
+        inputPayload: JSONObject = JSONObject(),
+    ): String {
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/bounties",
+            method = "POST",
+            bearer = settingsProvider().sessionJwt,
+            body = JSONObject()
+                .put("blueprint_id", blueprintId)
+                .put("title", title)
+                .put("description", description)
+                .put("visibility", visibility)
+                .put("dispatch_mode", "pull_marketplace")
+                .put("quota_total", quotaTotal)
+                .put("reward_cents", rewardCents)
+                .put("hw_bonus_cents", hwBonusCents)
+                .put("verify_mode", "auto")
+                .put("input_payload", inputPayload)
+                .put("publish_immediately", true),
+        )
+        return res.optString("id")
+    }
+
+    suspend fun claimBounty(bountyId: String, startImmediately: Boolean = true): String {
+        val cur = settingsProvider()
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/bounties/$bountyId/claim",
+            method = "POST",
+            bearer = cur.sessionJwt,
+            body = JSONObject()
+                .put("device_id", cur.deviceId)
+                .put("start_immediately", startImmediately),
+        )
+        return res.optString("task_id")
+    }
+
+    suspend fun listMyExecutions(): List<ExecutionItem> {
+        val res = callJson("${baseUrl()}/api/v1/executions?mine_only=true&limit=40", bearer = settingsProvider().sessionJwt)
+        val arr = res.optJSONArray("items") ?: return emptyList()
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            val sub = o.optJSONObject("submission")
+            ExecutionItem(
+                id = o.optString("id"),
+                bountyId = o.optString("bounty_id"),
+                bountyTitle = o.optString("bounty_title"),
+                status = o.optString("status"),
+                stepCount = o.optInt("step_count", 0),
+                maxSteps = o.optInt("max_steps", 0),
+                rewardCents = o.optInt("reward_cents", 0),
+                outputResultJson = o.optJSONObject("output_result")?.toString(2) ?: "{}",
+                errorMessage = o.optString("error_message", ""),
+                reviewStatus = sub?.optString("review_status").orEmpty(),
+                rewardStatus = sub?.optString("reward_status").orEmpty(),
+                rewardAmountCents = sub?.optInt("reward_amount_cents", 0) ?: 0,
+            )
+        }
+    }
+
+    suspend fun startExecution(taskId: String) {
+        val cur = settingsProvider()
+        callJson(
+            url = "${baseUrl()}/api/v1/executions/$taskId/start",
+            method = "POST",
+            bearer = cur.sessionJwt,
+            body = JSONObject().put("device_id", cur.deviceId),
+        )
+    }
+
+    suspend fun submitExecution(taskId: String, note: String, extraResult: JSONObject = JSONObject()): JSONObject {
+        return callJson(
+            url = "${baseUrl()}/api/v1/executions/$taskId/submit",
+            method = "POST",
+            bearer = settingsProvider().sessionJwt,
+            body = JSONObject()
+                .put("worker_note", note)
+                .put("result_payload", extraResult),
+        )
+    }
+
+    suspend fun abandonExecution(taskId: String) {
+        callJson(
+            url = "${baseUrl()}/api/v1/executions/$taskId/abandon",
+            method = "POST",
+            bearer = settingsProvider().sessionJwt,
+        )
+    }
+
+    suspend fun getWallet(): WalletSummary {
+        val res = callJson("${baseUrl()}/api/v1/wallet", bearer = settingsProvider().sessionJwt)
+        val w = res.optJSONObject("wallet") ?: JSONObject()
+        val claimables = res.optJSONArray("claimable_submissions")
+        return WalletSummary(
+            availableCents = w.optInt("available_cents", 0),
+            frozenEscrowCents = w.optInt("frozen_escrow_cents", 0),
+            pendingClaimCents = w.optInt("pending_claim_cents", 0),
+            totalEarnedCents = w.optInt("total_earned_cents", 0),
+            claimableCount = claimables?.length() ?: 0,
+            tokenCredits = w.optInt("token_credits", 0),
+        )
+    }
+
+    suspend fun fetchStoreCatalog(): List<StoreSkuItem> {
+        val res = callJson("${baseUrl()}/api/v1/store/catalog")
+        val arr = res.optJSONArray("items") ?: return emptyList()
+        return (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            StoreSkuItem(
+                skuId = o.optString("sku_id"),
+                category = o.optString("category"),
+                name = o.optString("name"),
+                badge = o.optString("badge"),
+                priceCents = o.optInt("price_cents", 0),
+                originalPriceCents = o.optInt("original_price_cents", 0),
+                highlight = o.optString("highlight"),
+                description = o.optString("description"),
+                requiresShipping = o.optBoolean("requires_shipping", false),
+            )
+        }
+    }
+
+    suspend fun createStoreOrder(
+        skuId: String,
+        provider: String,
+        quantity: Int = 1,
+        shipName: String = "",
+        shipPhone: String = "",
+        shipAddress: String = "",
+    ): StoreCheckoutResult {
+        val cur = settingsProvider()
+        val body = JSONObject()
+            .put("sku_id", skuId)
+            .put("quantity", quantity)
+            .put("provider", provider)
+            .put("unihub_access_token", cur.unihubAccessToken)
+        if (shipName.isNotBlank() || shipPhone.isNotBlank() || shipAddress.isNotBlank()) {
+            body.put(
+                "shipping",
+                JSONObject()
+                    .put("name", shipName.trim())
+                    .put("phone", shipPhone.trim())
+                    .put("address", shipAddress.trim())
+            )
+        }
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/store/orders",
+            method = "POST",
+            bearer = cur.sessionJwt,
+            body = body,
+        )
+        val ord = res.optJSONObject("order") ?: JSONObject()
+        val pay = res.optJSONObject("payment") ?: JSONObject()
+        return StoreCheckoutResult(
+            orderId = ord.optString("id"),
+            orderNo = ord.optString("order_no"),
+            title = ord.optString("title"),
+            totalCents = ord.optInt("total_cents", 0),
+            provider = pay.optString("provider", provider),
+            codeUrl = pay.optString("code_url"),
+            canDevComplete = pay.optBoolean("can_dev_complete", false),
+        )
+    }
+
+    suspend fun pollStoreOrder(orderId: String): Boolean {
+        val cur = settingsProvider()
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/store/orders/$orderId/poll",
+            method = "POST",
+            bearer = cur.sessionJwt,
+            body = JSONObject().put("unihub_access_token", cur.unihubAccessToken),
+        )
+        return res.optBoolean("paid", false)
+    }
+
+    suspend fun devCompleteStoreOrder(orderId: String): Boolean {
+        val cur = settingsProvider()
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/store/orders/$orderId/dev-complete",
+            method = "POST",
+            bearer = cur.sessionJwt,
+            body = JSONObject(),
+        )
+        return res.optBoolean("paid", false)
+    }
+
+    suspend fun claimRewards(): Pair<Int, Int> {
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/wallet/claim-rewards",
+            method = "POST",
+            bearer = settingsProvider().sessionJwt,
+            body = JSONObject(),
+        )
+        return res.optInt("claimed_count", 0) to res.optInt("claimed_total_cents", 0)
+    }
+
+    suspend fun createUniHubTopup(provider: String, amountCents: Int): UniHubTopupResult {
+        val cur = settingsProvider()
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/wallet/unihub/device-topup",
+            method = "POST",
+            bearer = cur.sessionJwt,
+            body = JSONObject()
+                .put("unihub_access_token", cur.unihubAccessToken)
+                .put("provider", provider)
+                .put("amount_cents", amountCents)
+                .put("idempotency_key", UUID.randomUUID().toString()),
+        )
+        val session = res.optJSONObject("checkoutSession") ?: JSONObject()
+        val topup = res.optJSONObject("topup") ?: res
+        return UniHubTopupResult(
+            topupId = topup.optString("id"),
+            provider = session.optString("provider", provider),
+            codeUrl = session.optString("codeUrl", ""),
+            status = topup.optString("status", "pending"),
+        )
+    }
+
+    suspend fun syncUniHubWallet(): Int {
+        val cur = settingsProvider()
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/wallet/unihub/sync",
+            method = "POST",
+            bearer = cur.sessionJwt,
+            body = JSONObject().put("unihub_access_token", cur.unihubAccessToken),
+        )
+        return res.optInt("synced_total_cents", 0)
+    }
+
+    suspend fun devTopup(amountCents: Int) {
+        callJson(
+            url = "${baseUrl()}/api/v1/wallet/dev-topup",
+            method = "POST",
+            bearer = settingsProvider().sessionJwt,
+            body = JSONObject().put("amount_cents", amountCents),
+        )
+    }
+}

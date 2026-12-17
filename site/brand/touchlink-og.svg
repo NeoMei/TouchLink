@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="630" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5F7FA"/>
+      <stop offset="60%" stop-color="#EFF6F8"/>
+      <stop offset="100%" stop-color="#E4F4F2"/>
+    </linearGradient>
+    <linearGradient id="tlFingerGrad" x1="98.0" y1="126.0" x2="170.1" y2="53.9" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1FD49B"/>
+      <stop offset="55%" stop-color="#19C6C2"/>
+      <stop offset="100%" stop-color="#14A8F0"/>
+    </linearGradient>
+    <linearGradient id="tlRingGrad" x1="20" y1="206" x2="184" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#096777"/>
+      <stop offset="100%" stop-color="#0D8794"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bgGrad)"/>
+  <rect x="44" y="44" width="1112" height="542" rx="34" fill="#FFFFFF" stroke="#DCE7EE" stroke-width="2"/>
+  <g transform="translate(106, 178) scale(1.18)">
+    <path d="M 173.7990 89.7990 A 84.0 84.0 0 1 1 134.2010 50.2010 L 110.8507 73.5514 A 54.0 54.0 0 1 0 150.4486 113.1493 Z" fill="url(#tlRingGrad)"/>
+    <line x1="98.00" y1="126.00" x2="170.12" y2="53.88" stroke="url(#tlFingerGrad)" stroke-width="35.0" stroke-linecap="round"/>
+  </g>
+  <g font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, Segoe UI, sans-serif">
+    <rect x="420" y="138" width="328" height="38" rx="19" fill="#E6F8F5" stroke="#BCECE4" stroke-width="1.5"/>
+    <text x="442" y="163" font-size="18" font-weight="700" fill="#0A4654">quukk 智能组织移动端执行层</text>
+    <text x="420" y="256" font-size="64" font-weight="800" fill="#0F172A">灵指 TouchLink</text>
+    <text x="420" y="318" font-size="30" font-weight="600" fill="#0E5E6F">软硬协同手机智能体与任务悬赏平台</text>
+    <text x="420" y="372" font-size="22" fill="#475569">L1 Intent · L2 Android 无障碍录制 · L3 ESP32-S3 蓝牙物理 HID</text>
+    <g transform="translate(420, 422)">
+      <rect x="0" y="0" width="204" height="44" rx="12" fill="#0E5E6F"/>
+      <text x="102" y="29" text-anchor="middle" font-size="19" font-weight="700" fill="#FFFFFF">免 Root 物理触控</text>
+      <rect x="220" y="0" width="184" height="44" rx="12" fill="#F1F5F9" stroke="#CBD5E1"/>
+      <text x="312" y="29" text-anchor="middle" font-size="19" font-weight="600" fill="#0F172A">任务录制与悬赏</text>
+      <rect x="420" y="0" width="200" height="44" rx="12" fill="#F1F5F9" stroke="#CBD5E1"/>
+      <text x="520" y="29" text-anchor="middle" font-size="19" font-weight="600" fill="#0F172A">UniHub 托管结算</text>
+    </g>
+    <text x="420" y="524" font-size="22" font-weight="700" fill="#0E5E6F">https://touchlink.quukk.com</text>
+  </g>
+</svg>

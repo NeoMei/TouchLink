@@ -90,6 +90,9 @@ class AgentAccessibilityService : AccessibilityService() {
 
         @Volatile
         var eventListener: ((eventType: String, payload: JSONObject) -> Unit)? = null
+
+        @Volatile
+        var recorderCallback: ((event: AccessibilityEvent, screenW: Int, screenH: Int) -> Unit)? = null
     }
 
     @Volatile
@@ -129,6 +132,11 @@ class AgentAccessibilityService : AccessibilityService() {
         if (pkg.isBlank() || pkg == OWN_PACKAGE) return
         val now = System.currentTimeMillis()
         lastContentEventTimeMs = now
+
+        recorderCallback?.let { cb ->
+            val dm = resources.displayMetrics
+            runCatching { cb.invoke(event, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1)) }
+        }
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {

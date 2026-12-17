@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -249,7 +250,7 @@ static uint8_t s_last_mouse_rpt[4] = {0};
 static uint8_t s_last_cons_rpt[2] = {0};
 static uint8_t s_last_touch_rpt[15] = {0};
 static const uint8_t s_touch_max_contacts = 2;
-static char s_last_tx_msg[256] = "{\"ready\":true}";
+static char s_last_tx_msg[512] = "{\"ready\":true}";
 static SemaphoreHandle_t s_hid_mux = NULL;
 
 /* GATT value handles */
@@ -1102,4 +1103,16 @@ esp_err_t ble_agent_clear_bonds(void)
         start_advertising();
     }
     return ESP_OK;
+}
+
+void ble_agent_get_mac_str(char *out, size_t len)
+{
+    if (!out || len == 0) return;
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_BT) == ESP_OK) {
+        snprintf(out, len, "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    } else {
+        snprintf(out, len, "00:00:00:00:00:00");
+    }
 }

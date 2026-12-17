@@ -19,6 +19,7 @@ import android.os.Looper
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.BleConnState
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,6 +27,26 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+
+data class EspWifiStatus(
+    val state: Int = 0, // 0=disconnected, 1=connecting, 2=connected
+    val ssid: String = "",
+    val ip: String = "",
+    val rssi: Int = 0,
+    val savedCount: Int = 0,
+    val autoConnect: Boolean = true,
+    val authFailed: Boolean = false,
+) {
+    val isConnected: Boolean get() = state == 2
+    val isConnecting: Boolean get() = state == 1
+}
+
+data class EspWifiAp(
+    val ssid: String,
+    val rssi: Int,
+    val encrypted: Boolean,
+    val saved: Boolean,
+)
 
 class EspAgentBleClient(private val context: Context) {
     companion object {
@@ -60,6 +81,9 @@ class EspAgentBleClient(private val context: Context) {
 
     private val _espMultitouchReady = MutableStateFlow(false)
     val espMultitouchReady: StateFlow<Boolean> = _espMultitouchReady.asStateFlow()
+
+    private val _espWifiStatus = MutableStateFlow(EspWifiStatus())
+    val espWifiStatus: StateFlow<EspWifiStatus> = _espWifiStatus.asStateFlow()
 
     @Volatile
     private var gatt: BluetoothGatt? = null
@@ -101,6 +125,43 @@ class EspAgentBleClient(private val context: Context) {
 
         // 2. Fallback: BLE scan for TouchLink
         startScan(bt)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun connectByMacOrName(mac: String?, name: String? = null) {
+        val bt = adapter
+        if (bt == null || !bt.isEnabled) {
+            AgentRuntime.log("BLE", "请先打开手机蓝牙")
+            return
+        }
+        val cleanMac = mac?.trim()?.uppercase()?.takeIf { it.matches(Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$")) }
+        if (cleanMac != null) {
+            val bondedByMac = bt.bondedDevices?.firstOrNull { it.address.equals(cleanMac, ignoreCase = true) }
+            if (bondedByMac != null) {
+                AgentRuntime.log("BLE", "扫码匹配已配对 ESP32 ($cleanMac)，直连 GATT...")
+                connectToDevice(bondedByMac)
+                return
+            }
+            val remote = runCatching { bt.getRemoteDevice(cleanMac) }.getOrNull()
+            if (remote != null) {
+                if (remote.bondState == BluetoothDevice.BOND_NONE) {
+                    AgentRuntime.log("BLE", "扫码发现未配对硬件 ($cleanMac)，发起系统蓝牙配对并连接 GATT...")
+                    runCatching { remote.createBond() }
+                } else {
+                    AgentRuntime.log("BLE", "扫码定位 ESP32 ($cleanMac)，直连 GATT...")
+                }
+                connectToDevice(remote)
+                return
+            }
+        }
+        if (!name.isNullOrBlank()) {
+            val bondedByName = bt.bondedDevices?.firstOrNull { it.name?.equals(name, ignoreCase = true) == true }
+            if (bondedByName != null) {
+                connectToDevice(bondedByName)
+                return
+            }
+        }
+        connectOrScan()
     }
 
     @SuppressLint("MissingPermission")
@@ -270,6 +331,7 @@ class EspAgentBleClient(private val context: Context) {
         AgentRuntime.log("BLE", "TouchLink GATT 指令通道已就绪 (MTU=$negotiatedMtu)！")
         mainHandler.postDelayed({ syncTimeToEsp32() }, 250L)
         mainHandler.postDelayed({ sendCommand("""{"cmd":"ping"}""") }, 650L)
+        mainHandler.postDelayed({ sendCommand("""{"cmd":"wifi_status"}""") }, 1100L)
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -381,6 +443,71 @@ class EspAgentBleClient(private val context: Context) {
         sendCommand("""{"cmd":"set_time","ts":$nowSec,"tz":$tzOffsetSec}""")
     }
 
+    suspend fun queryWifiStatus(): EspWifiStatus? {
+        val raw = sendCommandAndWait("""{"cmd":"wifi_status"}""", 3000L) ?: return null
+        return runCatching {
+            val o = org.json.JSONObject(raw)
+            if (o.optString("cmd") != "wifi_status") return@runCatching null
+            EspWifiStatus(
+                state = o.optInt("state", 0),
+                ssid = o.optString("ssid", ""),
+                ip = o.optString("ip", ""),
+                rssi = o.optInt("rssi", 0),
+                savedCount = o.optInt("saved_count", 0),
+                autoConnect = o.optBoolean("auto_connect", true),
+                authFailed = o.optBoolean("auth_failed", false),
+            ).also { _espWifiStatus.value = it }
+        }.getOrNull()
+    }
+
+    suspend fun scanNearbyWifi(): List<EspWifiAp> {
+        sendCommandAndWait("""{"cmd":"wifi_scan"}""", 2500L)
+        delay(2200L)
+        val raw = sendCommandAndWait("""{"cmd":"wifi_scan_results"}""", 3500L) ?: return emptyList()
+        return runCatching {
+            val o = org.json.JSONObject(raw)
+            val arr = o.optJSONArray("aps") ?: return@runCatching emptyList()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val ssid = item.optString("s", "").trim()
+                    if (ssid.isNotEmpty()) {
+                        add(
+                            EspWifiAp(
+                                ssid = ssid,
+                                rssi = item.optInt("r", -90),
+                                encrypted = item.optInt("e", 1) != 0,
+                                saved = item.optInt("sv", 0) != 0,
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    suspend fun provisionWifi(ssid: String, password: String, serverUrl: String? = null): Boolean {
+        val payload = org.json.JSONObject().apply {
+            put("cmd", "wifi_set")
+            put("ssid", ssid.trim())
+            put("pass", password)
+            if (!serverUrl.isNullOrBlank()) {
+                put("server_url", serverUrl.trim())
+            }
+        }.toString()
+        val reply = sendCommandAndWait(payload, 3500L) ?: return false
+        return runCatching { org.json.JSONObject(reply).optBoolean("ok", false) }.getOrDefault(false)
+    }
+
+    suspend fun forgetWifi(ssid: String? = null): Boolean {
+        val payload = org.json.JSONObject().apply {
+            put("cmd", "wifi_forget")
+            if (!ssid.isNullOrBlank()) put("ssid", ssid.trim())
+        }.toString()
+        val reply = sendCommandAndWait(payload, 3000L) ?: return false
+        return runCatching { org.json.JSONObject(reply).optBoolean("ok", false) }.getOrDefault(false)
+    }
+
     private fun handleTxNotify(value: ByteArray) {
         val text = value.toString(Charsets.UTF_8)
         AgentRuntime.log("RX", text)
@@ -404,6 +531,17 @@ class EspAgentBleClient(private val context: Context) {
                     _espBatteryPercent.value = bat
                     _espBattery.value = if (chg) "⚡$bat%" else "$bat%"
                 }
+            }
+            if (obj.optString("cmd") == "wifi_status") {
+                _espWifiStatus.value = EspWifiStatus(
+                    state = obj.optInt("state", 0),
+                    ssid = obj.optString("ssid", ""),
+                    ip = obj.optString("ip", ""),
+                    rssi = obj.optInt("rssi", 0),
+                    savedCount = obj.optInt("saved_count", 0),
+                    autoConnect = obj.optBoolean("auto_connect", true),
+                    authFailed = obj.optBoolean("auth_failed", false),
+                )
             }
         }
         val waiter = pendingAck ?: return

@@ -1,0 +1,639 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>灵指 TouchLink｜软硬协同手机智能体与移动任务悬赏平台</title>
+  <meta name="description" content="灵指（TouchLink）是 quukk 旗下软硬协同手机智能体（Mobile Agent）与移动任务悬赏平台。融合 L1 Intent、L2 Android 无障碍感知与操作录制、L3 ESP32-S3 蓝牙物理级 HID 触控，免 Root 驱动真机自动执行微信视频号归档、数据采集与跨 App 工作流，并联动归一（UniHub）实现任务悬赏与双式托管结算。">
+  <meta name="keywords" content="灵指,TouchLink,手机智能体,Mobile Agent,ESP32 BLE HID,手机自动化,免Root自动化,Android无障碍录制,任务悬赏平台,微信视频号自动归档,软硬协同自动化,归一UniHub,quukk">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <meta name="theme-color" content="#F5F7FA">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="canonical" href="https://touchlink.quukk.com/">
+  <link rel="alternate" hreflang="zh-CN" href="https://touchlink.quukk.com/">
+  <link rel="alternate" hreflang="en" href="https://touchlink.quukk.com/en/">
+  <link rel="alternate" hreflang="x-default" href="https://touchlink.quukk.com/">
+  <link rel="alternate" type="text/plain" href="/llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="灵指 TouchLink">
+  <meta property="og:title" content="灵指 TouchLink｜软硬协同手机智能体与移动任务悬赏平台">
+  <meta property="og:description" content="云端中枢编排 + Android 无障碍录制 + ESP32-S3 物理级 BLE HID 触控。让每一台手机成为免 Root、可验证、可接单结算的移动智能体节点。">
+  <meta property="og:url" content="https://touchlink.quukk.com/">
+  <meta property="og:image" content="https://touchlink.quukk.com/brand/touchlink-og.png">
+  <meta property="og:image:type" content="image/png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="灵指 TouchLink 软硬协同手机智能体平台">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="灵指 TouchLink｜软硬协同手机智能体与移动任务悬赏平台">
+  <meta name="twitter:description" content="L1 Intent + L2 Android 无障碍录制 + L3 ESP32-S3 蓝牙物理 HID，免 Root 驱动真机智能体并支持众包任务悬赏与过程存证。">
+  <meta name="twitter:image" content="https://touchlink.quukk.com/brand/touchlink-og.png">
+  <meta name="twitter:image:alt" content="灵指 TouchLink">
+  <link rel="stylesheet" href="/site.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Organization",
+        "@id": "https://touchlink.quukk.com/#organization",
+        "name": "TouchLink",
+        "alternateName": "灵指",
+        "url": "https://touchlink.quukk.com/",
+        "logo": {
+          "@type": "ImageObject",
+          "url": "https://touchlink.quukk.com/brand/touchlink-logo.svg",
+          "width": 224,
+          "height": 224
+        },
+        "parentOrganization": {
+          "@type": "Organization",
+          "name": "quukk",
+          "url": "https://www.quukk.com/"
+        }
+      },
+      {
+        "@type": "WebSite",
+        "@id": "https://touchlink.quukk.com/#website",
+        "name": "灵指 TouchLink",
+        "url": "https://touchlink.quukk.com/",
+        "inLanguage": ["zh-CN", "en"],
+        "publisher": { "@id": "https://touchlink.quukk.com/#organization" }
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://touchlink.quukk.com/#software",
+        "name": "灵指 TouchLink",
+        "alternateName": ["灵指", "TouchLink", "TouchLink Mobile Agent"],
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "Web, Android, ESP32-S3",
+        "url": "https://touchlink.quukk.com/",
+        "description": "面向个人与智能组织的软硬协同手机智能体与任务悬赏平台，支持云端任务蓝图编排、手机端无障碍操作录制、ESP32-S3 蓝牙物理级 HID 触控执行、执行过程存证回放及 UniHub 统一账号与托管结算。",
+        "featureList": [
+          "L1 Intent + L2 Android 无障碍感知 + L3 ESP32-S3 蓝牙物理 HID 三层混合执行",
+          "手机端一键录制操作流，自动生成可复用的声明式 Workflow DSL 任务蓝图",
+          "支持平台官方发单与用户 C2C 悬赏发单，集成归一 UniHub 充值与双式托管账本",
+          "关键步骤截图留痕与 attestation_hash 存证校验，支持时间线回放与自动/人工验收",
+          "内置微信视频号内容自动提取归档（AgentWiki 联动）、跨 App 巡检与自主 Agent 模板"
+        ],
+        "provider": { "@id": "https://touchlink.quukk.com/#organization" }
+      },
+      {
+        "@type": "FAQPage",
+        "@id": "https://touchlink.quukk.com/#faq",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "什么是灵指（TouchLink）？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "灵指（TouchLink）是 quukk 智能组织生态下的软硬协同手机智能体与任务悬赏平台。它由云端中枢控制台、Android 感知与录制端、以及 ESP32-S3 蓝牙物理级 HID 硬件三端协同构成，可以把手机操作录制为标准任务蓝图并调度真机自动执行。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "为什么需要搭配 ESP32-S3 蓝牙 HID 硬件？纯软件不行吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "纯软件方案（仅靠无障碍点击或 ADB 注入）在主流 App 中极易遇到隐藏控件树、安全键盘拦截或注入风控。ESP32-S3 通过标准蓝牙 HID 协议模拟真实物理手指触控、弧线滑动与键盘输入，无需手机 Root、无需长期连接 USB 数据线，在保证拟人稳定性的同时支持软件与硬件自动降级切换。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "普通 Android 手机使用灵指需要 Root 或解锁 Bootloader 吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "不需要。灵指 Android 端仅使用系统标准无障碍服务（Accessibility）与蓝牙 BLE 通信即可工作，无需 Root、无需刷机，也不会破坏手机系统安全机制。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "个人用户如何在手机上录制任务、接单执行或发布悬赏？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "在 Android App 内点击「录制工坊」即可记录一次真实操作并上传为可复用任务蓝图；在「任务广场」可直接认领公开或私有任务执行并回传存证结果领取奖励金；也可以使用 UniHub 余额在手机端或 Web 控制台发布悬赏，让其他真机节点协作完成。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "任务悬赏的资金安全与结果真实性如何保障？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "灵指接入归一（UniHub）统一账户与充值体系，并在平台内采用双式托管账本（Escrow Ledger）：发单时按单冻结预算，执行端需上报步骤日志、关键截图与 attestation_hash 存证，经自动验真或发单方复核通过后才释放奖励金，未成交预算随时可退回可用余额。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "灵指内置了哪些开箱即用的任务模板？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "内置包括微信视频号内容自动提取分析并归档至 AgentWiki（wechat_video_archive）、微信与抖音未读巡检、通用自主跨 App 探索（general_agent）以及声明式公开页面核验 DSL 模板，同时支持用户自行上传与分享新的蓝图。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="header-left">
+        <a class="brand-link" href="/" aria-label="灵指 TouchLink 首页">
+          <img src="/brand/touchlink-logo.svg" alt="灵指 TouchLink Logo" width="32" height="32">
+          <div class="brand-wordmark">
+            <strong>灵指 TouchLink</strong>
+            <span>HYBRID MOBILE AGENT</span>
+          </div>
+        </a>
+        <nav class="main-nav" aria-label="主导航">
+          <a href="/" aria-current="page">产品概览</a>
+          <a href="#architecture">三层架构</a>
+          <a href="#bounty">任务与悬赏</a>
+          <a href="#usecases">应用场景</a>
+          <a href="/hardware">官方硬件</a>
+          <a href="#faq">常见问题</a>
+        </nav>
+      </div>
+      <div class="header-right">
+        <span class="status-pill" id="header-health-pill"><i class="status-dot" aria-hidden="true"></i><span id="header-health-text">服务运行中</span></span>
+        <a class="lang-pill" href="/en/" lang="en" hreflang="en">EN</a>
+        <a class="btn-outline" href="https://unihub.quukk.com/" target="_blank" rel="noopener noreferrer">UniHub 账号</a>
+        <a class="btn-cta" href="/console">进入控制台 →</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero-section">
+      <div class="container">
+        <div class="hero-card">
+          <div class="hero-copy">
+            <span class="eyebrow"><i class="eyebrow-dot" aria-hidden="true"></i>quukk 智能组织移动端执行层 · 软硬协同手机智能体</span>
+            <h1>让每一台手机，<br>成为可编程的<span>物理级智能体</span>。</h1>
+            <p>灵指（TouchLink）将 <strong>云端中枢调度、Android 无障碍感知与录制、ESP32-S3 蓝牙物理 HID 触控</strong> 合而为一。免 Root、免数据线即可驱动真机执行复杂跨 App 流程，更支持手机端一键录制蓝图、公开任务悬赏与 <strong>归一（UniHub）</strong> 托管结算。</p>
+            <div class="hero-actions">
+              <a class="btn-cta btn-cta-lg" href="/console">进入中枢控制台 →</a>
+              <a class="btn-outline btn-outline-lg" href="#architecture">了解软硬协同架构 ↓</a>
+              <a class="btn-outline btn-outline-lg" href="#bounty">探索任务悬赏生态</a>
+            </div>
+            <div class="hero-points">
+              <span>L1 Intent + L2 无障碍 + L3 蓝牙物理 HID</span>
+              <span>免 Root 免数据线 · 关键步骤截图存证</span>
+              <span>接入归一 UniHub 账号与双式托管账本</span>
+            </div>
+          </div>
+
+          <div class="terminal-card" aria-label="灵指三层软硬协同协议预览">
+            <div class="terminal-top">
+              <div class="terminal-tabs-wrap" role="tablist" aria-label="执行层切换">
+                <div class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></div>
+                <button type="button" class="proto-tab active" data-proto="dsl">1 · 蓝图 DSL</button>
+                <button type="button" class="proto-tab" data-proto="record">2 · 手机录制</button>
+                <button type="button" class="proto-tab" data-proto="hid">3 · ESP32 HID</button>
+              </div>
+              <span class="gw-status" id="live-gw-badge">LIVE · WSS / REST</span>
+            </div>
+
+            <div class="terminal-body" id="proto-panel-dsl"><pre><span class="tk-dim"># 发布移动端任务悬赏（支持内置模板与自定义 Workflow DSL）</span>
+<span class="tk-cmd">POST</span> <span class="tk-url">https://touchlink.quukk.com/api/v1/bounties</span>
+<span class="tk-hdr">Authorization: Bearer &lt;touchlink_jwt&gt;</span>
+
+{
+  <span class="tk-str">"blueprint_code"</span>: <span class="tk-str">"wechat_video_archive"</span>,
+  <span class="tk-str">"title"</span>: <span class="tk-str">"微信视频号内容自动提取与归档"</span>,
+  <span class="tk-str">"dispatch_mode"</span>: <span class="tk-str">"pull_marketplace"</span>,
+  <span class="tk-str">"quota_total"</span>: 10,
+  <span class="tk-str">"reward_cents"</span>: 300
+}
+
+<span class="tk-ok">HTTP/2 201 Created</span> · <span class="tk-acc">escrow_frozen: ¥31.50</span>
+<span class="tk-ok">✓ 节点已匹配 · 执行存证 attestation_hash 自动校验</span></pre></div>
+
+            <div class="terminal-body" id="proto-panel-record" style="display:none;"><pre><span class="tk-dim"># Android 录制工坊：操作一次，自动转为标准可复用 DSL 蓝图</span>
+[ActionRecorder] <span class="tk-acc">capture_tap</span>  pkg=<span class="tk-str">"com.tencent.mm"</span> text=<span class="tk-str">"文件传输助手"</span>
+[ActionRecorder] <span class="tk-acc">capture_swipe</span> (540, 1680) → (540, 620) curve=<span class="tk-str">"bezier"</span>
+[ActionRecorder] <span class="tk-acc">extract_text</span> save_to=<span class="tk-str">"ctx.video_cards"</span>
+
+<span class="tk-cmd">POST</span> <span class="tk-url">/api/v1/blueprints</span>  <span class="tk-dim"># source_type = "recorded_dsl"</span>
+<span class="tk-ok">✓ 已上传 6 步录制蓝图 · 可一键发布给个人设备或公开悬赏</span></pre></div>
+
+            <div class="terminal-body" id="proto-panel-hid" style="display:none;"><pre><span class="tk-dim"># ESP32-S3 BLE HID 物理执行通道（免 Root / 免 USB 线）</span>
+[BLE GATT MTU=256] → <span class="tk-cmd">HID_TAP</span>   x=0.420 y=0.948 jitter=±3px
+[BLE GATT MTU=256] → <span class="tk-cmd">HID_SWIPE</span> bezier_steps=18 duration=340ms
+[BLE GATT MTU=256] → <span class="tk-cmd">HID_KEY</span>   unicode_paste + enter
+
+<span class="tk-ok">STATUS: HID READY</span> · <span class="tk-acc">LCD 1.83" 瓷白状态仪实时遥测</span>
+<span class="tk-ok">✓ 物理级人机事件输入 · 随时按屏幕 STOP 急停释放</span></pre></div>
+
+            <div class="terminal-foot">
+              <div class="terminal-metric">
+                <small>执行分层</small>
+                <strong>L1 / L2 / L3 混合</strong>
+              </div>
+              <div class="terminal-metric">
+                <small>设备接入协议</small>
+                <strong>WSS + BLE HID</strong>
+              </div>
+              <div class="terminal-metric">
+                <small>实时在线节点</small>
+                <strong id="live-nodes-metric">探测中…</strong>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="architecture" aria-labelledby="arch-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">HYBRID ARCHITECTURE</span>
+            <h2 id="arch-heading">三层软硬协同架构：既懂屏幕语义，又具备物理触达力</h2>
+            <p>传统脚本容易被风控拦截，纯视觉遥控又太慢。灵指把软件感知的高效与硬件 HID 的真实物理交互分层融合，按场景自动路由与容错降级。</p>
+          </div>
+        </div>
+
+        <div class="topology-card">
+          <article class="topo-col">
+            <span class="topo-tag">Layer 1 · 云端中枢 Server</span>
+            <h3>任务蓝图、调度与存证大脑</h3>
+            <p>统一管理任务蓝图库、悬赏市场、租约调度、视觉推理与双式托管账本，支持 Web 控制台全流程回放与审批。</p>
+            <div class="topo-list">
+              <div class="topo-item"><span>声明式 Workflow DSL 引擎</span><small>JSON / Step</small></div>
+              <div class="topo-item"><span>自主探索大脑 (VLM + SoM)</span><small>Agentic</small></div>
+              <div class="topo-item"><span>截图留痕与哈希验真</span><small>Attestation</small></div>
+            </div>
+          </article>
+
+          <article class="topo-col featured">
+            <span class="topo-tag">Layer 2 · Android 感知与录制端</span>
+            <h3>无障碍语义读取 + 一键录制工坊</h3>
+            <p>免 Root 运行于标准 Android 手机，负责 L1 Intent 秒开应用、L2 无障碍节点提取、操作录制上传以及悬赏接单反馈。</p>
+            <div class="topo-list">
+              <div class="topo-item"><span>L1 Intent / DeepLink 直达</span><small>0ms 路由</small></div>
+              <div class="topo-item"><span>L2 Accessibility 实时录制</span><small>Record → DSL</small></div>
+              <div class="topo-item"><span>端侧蓝牙 GATT 桥接</span><small>MTU 256</small></div>
+            </div>
+          </article>
+
+          <article class="topo-col">
+            <span class="topo-tag">Layer 3 · ESP32-S3 硬件执行器</span>
+            <h3>蓝牙物理级 HID + 瓷白状态仪</h3>
+            <p>以标准蓝牙触控与键盘身份接入手机，执行拟人弧线滑动与安全输入；自带 1.83 英寸状态屏，实时展示链路与急停保护。</p>
+            <div class="topo-list">
+              <div class="topo-item"><span>免 Root / 免 ADB 物理点击</span><small>BLE HID</small></div>
+              <div class="topo-item"><span>Stealth 拟人轨迹与抖动</span><small>Anti-Bot</small></div>
+              <div class="topo-item"><span>一键急停释放所有按键</span><small>STOP Guard</small></div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="bounty" aria-labelledby="bounty-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">TASK &amp; BOUNTY PLATFORM</span>
+            <h2 id="bounty-heading">从「自己录一条流程」到「全网真机协作悬赏」</h2>
+            <p>不仅能管好自己的手机任务，更内置完整的蓝图复用、悬赏发单、存证验收与奖励金结算闭环。</p>
+          </div>
+          <a class="btn-outline" href="/console">打开任务中枢 →</a>
+        </div>
+
+        <div class="grid-4">
+          <article class="card">
+            <div class="card-icon">01</div>
+            <h3>任务蓝图库</h3>
+            <p>在 Web 控制台统一建立、上传、版本化管理任务蓝图，涵盖内置处理器、录制 DSL 与自然语言自主模板。</p>
+            <div class="chip-row">
+              <span class="chip">Blueprint v1+</span>
+              <span class="chip">Schema 表单</span>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">02</div>
+            <h3>手机端录制工坊</h3>
+            <p>打开 Android App 开启录制，手工示范一次操作，系统自动采集节点坐标、滑动轨迹与文本提取规则并一键上传。</p>
+            <div class="chip-row">
+              <span class="chip">零代码录制</span>
+              <span class="chip">自动转 DSL</span>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">03</div>
+            <h3>公开悬赏与 C2C 发单</h3>
+            <p>支持平台官方发单与个人用户发单：自由设置任务单价与名额，让在线真机节点认领执行并回传结果。</p>
+            <div class="chip-row">
+              <span class="chip">自由定价与名额</span>
+              <span class="chip">随时暂停退款</span>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-icon">04</div>
+            <h3>存证验真与 UniHub 结算</h3>
+            <p>接入归一（UniHub）统一身份与充值，双式账本实时托管赏金；每步截图可回放，验收通过后秒级领取奖励金。</p>
+            <div class="chip-row">
+              <span class="chip">UniHub 账本</span>
+              <span class="chip">过程防伪哈希</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="usecases" aria-labelledby="cases-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">USE CASES</span>
+            <h2 id="cases-heading">真实可落地的移动智能体场景</h2>
+            <p>针对移动端封闭生态、高风控应用与真机分散场景，灵指提供端到端可观测、可复现的自动化闭环。</p>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <article class="case-card">
+            <div class="case-meta">
+              <span class="case-badge">内置旗舰模板</span>
+              <span class="case-code">wechat_video_archive</span>
+            </div>
+            <h3>微信视频号内容自动提取与知识库归档</h3>
+            <p>自动巡检微信「文件传输助手」中的视频号卡片，以拟人节奏转发给 AI 助手生成深度摘要，提取标题、作者、原视频链接与分析正文，自动归档至天枢 AgentWiki 知识库。</p>
+          </article>
+
+          <article class="case-card">
+            <div class="case-meta">
+              <span class="case-badge">众包悬赏网络</span>
+              <span class="case-code">pull_marketplace</span>
+            </div>
+            <h3>真机环境数据核验与众包采集</h3>
+            <p>发布带奖励金的公开悬赏任务，调度分布在不同地域与机型的真实手机节点采集公开信息、核验活动状态并回传结构化数据与现场截图，确保高可信度交付。</p>
+          </article>
+
+          <article class="case-card">
+            <div class="case-meta">
+              <span class="case-badge">质量与运维</span>
+              <span class="case-code">multi_device_qa</span>
+            </div>
+            <h3>多机型 App 兼容性巡检与回归验证</h3>
+            <p>一次录制核心业务路径，同时下发至多台在线真机池执行；每一步动作耗时、控件摘要与屏幕快照自动入库，在 Web 控制台像看回放录像一样快速定位崩溃与 UI 异常。</p>
+          </article>
+
+          <article class="case-card">
+            <div class="case-meta">
+              <span class="case-badge">个人数字分身</span>
+              <span class="case-code">general_agent</span>
+            </div>
+            <h3>个人高频跨 App 流程托管</h3>
+            <p>通过定时任务（Cron）或自然语言目标驱动备用机自动完成未读消息巡检、摘要邮件推送、每日资料整理等重复性手机操作，把注意力留给真正需要判断的决策。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" aria-labelledby="terminals-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">UNIFIED THREE-TERMINAL DESIGN</span>
+            <h2 id="terminals-heading">Server、Android、ESP32-S3 三端统一协同</h2>
+            <p>三端采用一致的浅瓷白与深海青设计语言，覆盖从云端任务治理、手机现场录制到桌面硬件实时遥测的完整链路。</p>
+          </div>
+        </div>
+
+        <div class="grid-3">
+          <article class="terminal-showcase">
+            <span class="ts-label">01 · WEB CONSOLE</span>
+            <h3>云端中枢控制台</h3>
+            <p>面向团队与个人发单方的统一管理面板，支持 UniHub 一键登录。</p>
+            <ul class="ts-bullets">
+              <li>任务蓝图建立、DSL 上传与公开/私有发单</li>
+              <li>真机步骤截图时间线回放与提交审核</li>
+              <li>在线设备状态监控与托管钱包流水明细</li>
+            </ul>
+          </article>
+
+          <article class="terminal-showcase">
+            <span class="ts-label">02 · ANDROID AGENT APP</span>
+            <h3>移动执行与录制工坊</h3>
+            <p>集接单、录制、发单与钱包于一体的原生 Android 客户端。</p>
+            <ul class="ts-bullets">
+              <li>任务广场一键认领、本地执行与结果提交</li>
+              <li>无障碍操作录制工坊，示范即生成蓝图</li>
+              <li>自动重连 Server WSS 与 ESP32 蓝牙 HID</li>
+            </ul>
+          </article>
+
+          <article class="terminal-showcase">
+            <span class="ts-label">03 · ESP32-S3 1.83" LCD</span>
+            <h3>桌面硬件状态仪</h3>
+            <p>小巧便携的物理级蓝牙 HID 执行器与实时状态监控屏。</p>
+            <ul class="ts-bullets">
+              <li>动态状态环实时呈现 ADV / BLE / HID / RUN</li>
+              <li>蓝牙/Wi-Fi 信号强度、指令计数与运行计时</li>
+              <li>醒目急停键（STOP）一键释放所有触控状态</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="quickstart" aria-labelledby="qs-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">QUICKSTART</span>
+            <h2 id="qs-heading">3 步接入灵指，启动你的第一台物理级手机智能体</h2>
+            <p>使用归一（UniHub）统一账号登录中枢控制台，即可自动签发设备凭据，无需手工配置繁琐 Token。</p>
+          </div>
+        </div>
+
+        <div class="qs-box">
+          <div class="qs-steps">
+            <div class="qs-step">
+              <span class="qs-num">1</span>
+              <div>
+                <h3>登录中枢控制台（UniHub 统一认证）</h3>
+                <p>访问 <a href="/console" style="color:var(--teal);font-weight:600;">touchlink.quukk.com/console</a>，使用归一（UniHub）手机号或邮箱登录，同步个人余额与任务工作空间。</p>
+              </div>
+            </div>
+            <div class="qs-step">
+              <span class="qs-num">2</span>
+              <div>
+                <h3>接入 Android 手机与 ESP32-S3 硬件</h3>
+                <p>在 Android 客户端填入网关地址 <code>wss://touchlink.quukk.com/ws/v1/device</code>，开启无障碍服务并蓝牙配对 <code>TouchLink</code> 即可在线待命。</p>
+              </div>
+            </div>
+            <div class="qs-step">
+              <span class="qs-num">3</span>
+              <div>
+                <h3>录制蓝图、发布任务或认领悬赏</h3>
+                <p>直接运行内置的 <code>wechat_video_archive</code> 模板，或在手机端录制专属操作流上传为蓝图，并实时回放每一步截图证据。</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="code-wrap">
+            <button type="button" class="copy-btn" data-copy-target="qs-code">复制</button>
+            <pre id="qs-code"><span class="tk-dim"># 1. 检查灵指云端中枢实时健康状态</span>
+<span class="tk-cmd">curl</span> -sS <span class="tk-url">https://touchlink.quukk.com/healthz</span>
+
+<span class="tk-dim"># 2. Android / ESP32 节点 WebSocket 接入地址</span>
+<span class="tk-acc">WSS_ENDPOINT</span>=<span class="tk-str">"wss://touchlink.quukk.com/ws/v1/device"</span>
+
+<span class="tk-dim"># 3. 查询当前公开任务蓝图与悬赏广场</span>
+<span class="tk-cmd">curl</span> -sS <span class="tk-url">https://touchlink.quukk.com/api/v1/blueprints</span> \
+  -H <span class="tk-hdr">"Authorization: Bearer &lt;YOUR_TOUCHLINK_JWT&gt;"</span>
+
+<span class="tk-cmd">curl</span> -sS <span class="tk-url">"https://touchlink.quukk.com/api/v1/bounties?scope=marketplace"</span> \
+  -H <span class="tk-hdr">"Authorization: Bearer &lt;YOUR_TOUCHLINK_JWT&gt;"</span></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="faq" aria-labelledby="faq-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">FAQ</span>
+            <h2 id="faq-heading">常见问题</h2>
+            <p>关于软硬协同原理、手机免 Root 要求、任务悬赏安全与账本结算的常见解答。</p>
+          </div>
+        </div>
+
+        <div class="faq-grid">
+          <article class="faq-item">
+            <h3>什么是灵指（TouchLink）？</h3>
+            <p>灵指（TouchLink）是 quukk 智能组织生态下的软硬协同手机智能体与任务悬赏平台。它由云端中枢控制台、Android 感知与录制端、以及 ESP32-S3 蓝牙物理级 HID 硬件三端协同构成，可以把手机操作录制为标准任务蓝图并调度真机自动执行。</p>
+          </article>
+          <article class="faq-item">
+            <h3>为什么需要搭配 ESP32-S3 蓝牙 HID 硬件？纯软件不行吗？</h3>
+            <p>纯软件方案在主流 App 中常面临隐藏控件树、安全键盘拦截或注入风控。ESP32-S3 通过标准蓝牙 HID 协议模拟真实物理触控、弧线滑动与键盘输入，免 Root、免长期插 USB 线，并支持软硬件按策略自动切换。</p>
+          </article>
+          <article class="faq-item">
+            <h3>普通 Android 手机使用灵指需要 Root 或解锁 Bootloader 吗？</h3>
+            <p>不需要。灵指 Android 端仅使用系统标准无障碍服务（Accessibility）与蓝牙 BLE 通信即可工作，无需 Root、无需刷机，不破坏系统完整性。</p>
+          </article>
+          <article class="faq-item">
+            <h3>个人用户如何在手机上录制任务、接单执行或发布悬赏？</h3>
+            <p>在 Android App 点击「录制工坊」即可示范录制并上传为蓝图；在「任务广场」可认领任务、回传存证并领取奖励金；也可以使用 UniHub 余额在手机端或 Web 控制台直接发布悬赏任务。</p>
+          </article>
+          <article class="faq-item">
+            <h3>任务悬赏的资金安全与结果真实性如何保障？</h3>
+            <p>灵指接入归一（UniHub）统一账户与充值体系，并在平台内采用双式托管账本（Escrow Ledger）：发单冻结预算，执行端上报步骤日志、关键截图与 attestation_hash 存证，经自动验真或复核通过后释放奖励金。</p>
+          </article>
+          <article class="faq-item">
+            <h3>灵指内置了哪些开箱即用的任务模板？</h3>
+            <p>内置微信视频号内容自动提取分析并归档至 AgentWiki（<code>wechat_video_archive</code>）、微信与抖音未读巡检、通用自主跨 App 探索（<code>general_agent</code>）以及声明式页面核验 DSL 模板，同时支持用户自由扩展。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" style="padding-top:12px;">
+      <div class="container">
+        <div class="cta-banner">
+          <div>
+            <h2>准备好把手机接入你的智能体工作流了吗？</h2>
+            <p>立即进入灵指中枢控制台，管理任务蓝图、浏览公开悬赏、回放真机执行截图或绑定你的第一台 Android + ESP32-S3 节点。</p>
+          </div>
+          <a class="btn-light" href="/console">进入灵指中枢控制台 →</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-top">
+        <div class="footer-brand">
+          <a class="brand-link" href="/">
+            <img src="/brand/touchlink-logo.svg" alt="灵指 TouchLink" width="28" height="28">
+            <div class="brand-wordmark">
+              <strong>灵指 TouchLink</strong>
+              <span>touchlink.quukk.com</span>
+            </div>
+          </a>
+          <p>quukk 智能组织生态移动端执行层 · 软硬协同手机智能体、操作录制与任务悬赏平台。</p>
+        </div>
+        <div class="footer-links">
+          <a href="/console">中枢控制台</a>
+          <a href="/hardware">官方硬件</a>
+          <a href="/setup">扫码配网</a>
+          <a href="/llms.txt">llms.txt</a>
+          <a href="/sitemap.xml">Sitemap</a>
+          <a href="/en/" lang="en" hreflang="en">English</a>
+          <a href="mailto:quukk2026@agent.qq.com">联系我们</a>
+        </div>
+      </div>
+      <div class="quukk-family">
+        <strong>quukk 智能组织生态：</strong>
+        <a href="https://www.quukk.com/" target="_blank" rel="noopener noreferrer">quukk 主站</a>
+        <a href="https://www.superwagie.com/" target="_blank" rel="noopener noreferrer">犇马 SuperWagie</a>
+        <a href="https://agentwiki.quukk.com/" target="_blank" rel="noopener noreferrer">天枢 AgentWiki</a>
+        <a href="https://www.xuangene.com/" target="_blank" rel="noopener noreferrer">璇玑 XuanGene</a>
+        <a href="https://knowisp.quukk.com/" target="_blank" rel="noopener noreferrer">灵犀 Knowisp</a>
+        <a href="https://agentsbb.quukk.com/" target="_blank" rel="noopener noreferrer">虾说 AgentsBB</a>
+        <a href="https://unihub.quukk.com/" target="_blank" rel="noopener noreferrer">归一 UniHub</a>
+        <a href="https://llmrouter.quukk.com/" target="_blank" rel="noopener noreferrer">万流 LLMRouter</a>
+        <a href="https://apirouter.quukk.com/" target="_blank" rel="noopener noreferrer">百源 APIRouter</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+  document.querySelectorAll('.proto-tab[data-proto]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var mode = btn.getAttribute('data-proto');
+      document.querySelectorAll('.proto-tab').forEach(function (b) {
+        b.classList.toggle('active', b === btn);
+      });
+      ['dsl', 'record', 'hid'].forEach(function (key) {
+        var panel = document.getElementById('proto-panel-' + key);
+        if (panel) panel.style.display = key === mode ? '' : 'none';
+      });
+    });
+  });
+
+  document.querySelectorAll('.copy-btn[data-copy-target]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var target = document.getElementById(btn.getAttribute('data-copy-target'));
+      if (target && navigator.clipboard) {
+        navigator.clipboard.writeText(target.textContent || '').then(function () {
+          var prev = btn.textContent;
+          btn.textContent = '已复制';
+          setTimeout(function () { btn.textContent = prev; }, 1400);
+        });
+      }
+    });
+  });
+
+  fetch('/healthz')
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (d) {
+      if (!d || d.status !== 'ok') return;
+      var n = typeof d.online_devices === 'number' ? d.online_devices : 0;
+      var badge = document.getElementById('live-gw-badge');
+      var metric = document.getElementById('live-nodes-metric');
+      var headerTxt = document.getElementById('header-health-text');
+      if (badge) badge.textContent = '200 OK · ' + String(d.env || 'prod').toUpperCase();
+      if (metric) metric.textContent = n + ' 台在线真机';
+      if (headerTxt) headerTxt.textContent = '在线节点 ' + n;
+    })
+    .catch(function () {
+      var metric = document.getElementById('live-nodes-metric');
+      if (metric) metric.textContent = '就绪待连';
+    });
+  </script>
+</body>
+</html>

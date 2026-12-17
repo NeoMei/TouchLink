@@ -1,0 +1,415 @@
+export interface AuthConfig {
+  unihub_enabled: boolean
+  web_sso_enabled: boolean
+  unihub_origin: string
+  unihub_app_id: string
+  dev_login_enabled: boolean
+}
+
+export interface UserInfo {
+  id: string
+  unihub_user_id: string | null
+  unihub_account_id: string
+  unihub_access_tier: string
+  username: string
+  display_name: string
+  email: string
+  phone: string
+  role: string
+  reputation_score: number
+}
+
+export interface WalletInfo {
+  currency?: string
+  available_cents: number
+  frozen_escrow_cents: number
+  pending_claim_cents: number
+  total_earned_cents?: number
+  total_spent_cents?: number
+  token_credits?: number
+}
+
+export interface StoreCategory {
+  id: 'bounty_fund' | 'ai_token' | 'hardware'
+  name: string
+  subtitle: string
+}
+
+export interface StoreSku {
+  sku_id: string
+  category: 'bounty_fund' | 'ai_token' | 'hardware'
+  name: string
+  badge: string
+  price_cents: number
+  original_price_cents: number
+  grant_bounty_cents: number
+  grant_tokens: number
+  highlight: string
+  description: string
+  features: string[]
+  requires_shipping: boolean
+}
+
+export interface StoreOrder {
+  id: string
+  order_no: string
+  category: 'bounty_fund' | 'ai_token' | 'hardware'
+  sku_id: string
+  title: string
+  quantity: number
+  unit_price_cents: number
+  total_cents: number
+  provider: string
+  unihub_topup_id: string
+  code_url: string
+  status: string
+  fulfillment_status: string
+  grant_tokens: number
+  grant_bounty_cents: number
+  shipping: { name?: string; phone?: string; address?: string; note?: string }
+  paid_at: string | null
+  created_at: string | null
+}
+
+export interface Blueprint {
+  id: string
+  code: string
+  name: string
+  description: string
+  category: string
+  version: number
+  source_type: string
+  app_group_code: string
+  target_packages: string[]
+  required_capabilities: string[]
+  dsl_json: Record<string, any>
+  input_schema_json: Record<string, any>
+  output_schema_json: Record<string, any>
+  visibility: string
+  royalty_bps: number
+  review_status: string
+  run_count: number
+  success_count: number
+  success_rate: number
+  created_at: string
+}
+
+export interface Bounty {
+  id: string
+  blueprint_id: string
+  blueprint_code: string
+  blueprint_name: string
+  blueprint_source_type: string
+  publisher_name: string
+  title: string
+  description: string
+  category: string
+  visibility: string
+  dispatch_mode: string
+  input_payload: Record<string, any>
+  required_capabilities: string[]
+  required_packages: string[]
+  quota_total: number
+  quota_claimed: number
+  quota_completed: number
+  remaining_quota: number
+  reward_cents: number
+  hw_bonus_cents: number
+  escrow_total_cents: number
+  escrow_remaining_cents: number
+  verify_mode: string
+  status: string
+  created_at: string
+}
+
+export interface ExecutionSummary {
+  id: string
+  bounty_id: string | null
+  bounty_title: string
+  blueprint_id: string | null
+  blueprint_code: string
+  assigned_device_id: string | null
+  status: string
+  step_count: number
+  max_steps: number
+  reward_cents: number
+  output_result: Record<string, any>
+  error_code: string
+  error_message: string
+  submission: Submission | null
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface ExecutionStep {
+  id: string
+  step_no: number
+  rpc_method: string
+  executor_requested: string
+  executor_actual: string
+  fallback_reason: string
+  status: string
+  latency_ms: number
+  observation_summary: Record<string, any>
+  screenshot_ref: string
+  analysis_decision: Record<string, any>
+  created_at: string
+}
+
+export interface ExecutionDetail extends ExecutionSummary {
+  input_payload: Record<string, any>
+  attestation_hash: string
+  steps: ExecutionStep[]
+}
+
+export interface Submission {
+  id: string
+  task_id: string
+  bounty_id: string
+  worker_user_id: string
+  result_payload: Record<string, any>
+  worker_note: string
+  evidence_summary_json: Record<string, any>
+  auto_verify_score: number
+  auto_verify_detail: Record<string, any>
+  review_status: string
+  review_comment: string
+  reward_status: string
+  reward_amount_cents: number
+  submitted_at: string
+}
+
+export interface DeviceItem {
+  id: string
+  pool_name: string
+  trust_tier: string
+  model_name: string
+  android_api: number
+  capabilities: string[]
+  status: string
+  ws_connected: boolean
+  foreground_pkg: string
+  phone_battery: number
+  esp32_battery: number
+  esp32_ready: boolean
+  esp32_touch_ready: boolean
+  last_heartbeat_at: string | null
+}
+
+const TOKEN_KEY = 'touchlink_console_jwt'
+const UNIHUB_TOKEN_KEY = 'touchlink_console_unihub_token'
+
+export function getToken(): string {
+  return localStorage.getItem(TOKEN_KEY) || ''
+}
+
+export function setToken(token: string) {
+  if (token) {
+    localStorage.setItem(TOKEN_KEY, token)
+  } else {
+    localStorage.removeItem(TOKEN_KEY)
+    localStorage.removeItem(UNIHUB_TOKEN_KEY)
+  }
+}
+
+export function getUniHubToken(): string {
+  return localStorage.getItem(UNIHUB_TOKEN_KEY) || ''
+}
+
+export function setUniHubToken(token: string) {
+  if (token) localStorage.setItem(UNIHUB_TOKEN_KEY, token)
+  else localStorage.removeItem(UNIHUB_TOKEN_KEY)
+}
+
+export function fmtYuan(cents: number | undefined | null): string {
+  const v = Number(cents || 0) / 100
+  return `¥${v.toFixed(2)}`
+}
+
+export function fmtTokens(tokens: number | undefined | null): string {
+  const n = Number(tokens || 0)
+  if (n >= 1000000) return `${(n / 1000000).toFixed(2)}M`
+  if (n >= 10000) return `${(n / 10000).toFixed(1)} 万`
+  return n.toLocaleString()
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const token = getToken()
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(init.headers as Record<string, string> | undefined),
+  }
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`
+  }
+  const resp = await fetch(path, { ...init, headers })
+  const text = await resp.text()
+  let data: any = {}
+  try {
+    data = text ? JSON.parse(text) : {}
+  } catch {
+    data = { detail: text }
+  }
+  if (!resp.ok) {
+    if (resp.status === 401) {
+      setToken('')
+    }
+    throw new Error(data.detail || data.message || `HTTP ${resp.status}`)
+  }
+  return data as T
+}
+
+export const api = {
+  authConfig: () => request<AuthConfig>('/api/v1/auth/unihub/config'),
+  unihubLoginUrl: (intent = 'login') =>
+    request<{ login_url: string; state: string }>(`/api/v1/auth/unihub/login-url?intent=${intent}&return_to=/console`),
+  unihubNativeLogin: (identifier_type: string, identifier: string, password: string) =>
+    request<{ access_token: string; unihub_access_token: string; user: UserInfo; wallet: WalletInfo }>(
+      '/api/v1/auth/unihub/native-login',
+      { method: 'POST', body: JSON.stringify({ identifier_type, identifier, password }) },
+    ),
+  unihubSendCode: (identifier_type: string, identifier: string) =>
+    request<{ verificationId: string }>('/api/v1/auth/unihub/native-code/send', {
+      method: 'POST',
+      body: JSON.stringify({ intent: 'login', identifier_type, identifier }),
+    }),
+  unihubVerifyCode: (verification_id: string, code: string) =>
+    request<{ access_token: string; unihub_access_token: string; user: UserInfo; wallet: WalletInfo }>(
+      '/api/v1/auth/unihub/native-code/verify',
+      { method: 'POST', body: JSON.stringify({ verification_id, code }) },
+    ),
+  devLogin: (username = 'demo_admin', role = 'admin') =>
+    request<{ access_token: string; user: UserInfo; wallet: WalletInfo }>('/api/v1/auth/dev-login', {
+      method: 'POST',
+      body: JSON.stringify({ username, role }),
+    }),
+  me: () => request<{ user: UserInfo; wallet: WalletInfo; devices: DeviceItem[] }>('/api/v1/auth/me'),
+
+  overview: () =>
+    request<{
+      metrics: Record<string, number>
+      recent_executions: Array<{
+        id: string
+        title: string
+        status: string
+        assigned_device_id: string | null
+        step_count: number
+        bounty_id: string | null
+        created_at: string
+      }>
+    }>('/api/v1/dashboard/overview'),
+
+  listBlueprints: () => request<Blueprint[]>('/api/v1/blueprints'),
+  uploadBlueprint: (payload: Record<string, any>) =>
+    request<Blueprint>('/api/v1/blueprints/upload', { method: 'POST', body: JSON.stringify(payload) }),
+  dryRunBlueprint: (id: string, input_payload: Record<string, any>, device_id = '') =>
+    request<{ task_id: string; message: string }>(`/api/v1/blueprints/${id}/dry-run`, {
+      method: 'POST',
+      body: JSON.stringify({ input_payload, device_id }),
+    }),
+
+  listBounties: (scope = 'all') => request<Bounty[]>(`/api/v1/bounties?scope=${scope}`),
+  createBounty: (payload: Record<string, any>) =>
+    request<Bounty>('/api/v1/bounties', { method: 'POST', body: JSON.stringify(payload) }),
+  pauseBounty: (id: string) => request<Bounty>(`/api/v1/bounties/${id}/pause`, { method: 'POST' }),
+  publishBounty: (id: string) => request<Bounty>(`/api/v1/bounties/${id}/publish`, { method: 'POST' }),
+  cancelBounty: (id: string) => request<Bounty>(`/api/v1/bounties/${id}/cancel`, { method: 'POST' }),
+  claimBounty: (id: string, start_immediately = true) =>
+    request<{ task_id: string; status: string }>(`/api/v1/bounties/${id}/claim`, {
+      method: 'POST',
+      body: JSON.stringify({ start_immediately }),
+    }),
+
+  listExecutions: () => request<ExecutionSummary[]>('/api/v1/executions?limit=80'),
+  getExecution: (id: string) => request<ExecutionDetail>(`/api/v1/executions/${id}`),
+  cancelExecution: (id: string) => request<{ ok: boolean }>(`/api/v1/executions/${id}/cancel`, { method: 'POST' }),
+  resumeExecution: (id: string) => request<{ ok: boolean }>(`/api/v1/executions/${id}/resume`, { method: 'POST' }),
+
+  listSubmissions: () => request<Submission[]>('/api/v1/submissions'),
+  reviewSubmission: (id: string, decision: 'approve' | 'reject', comment: string) =>
+    request<Submission>(`/api/v1/submissions/${id}/review`, {
+      method: 'POST',
+      body: JSON.stringify({ decision, comment }),
+    }),
+
+  listDevices: () => request<DeviceItem[]>('/api/v1/console/devices'),
+
+  wallet: () =>
+    request<{
+      wallet: WalletInfo
+      claimable_submissions: Array<{ submission_id: string; bounty_id: string; reward_amount_cents: number }>
+      ledger: Array<{
+        id: string
+        entry_type: string
+        amount_cents: number
+        balance_bucket: string
+        ref_id: string
+        memo: string
+        created_at: string
+      }>
+    }>('/api/v1/wallet'),
+  unihubHandoffUrl: (action: 'recharge' | 'checkout' | 'issue_key') =>
+    request<{ handoff_url: string }>('/api/v1/wallet/unihub/handoff-url', {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
+  unihubDeviceTopup: (unihub_access_token: string, provider: 'wechat' | 'alipay', amount_cents: number) =>
+    request<any>('/api/v1/wallet/unihub/device-topup', {
+      method: 'POST',
+      body: JSON.stringify({ unihub_access_token, provider, amount_cents }),
+    }),
+  unihubSyncWallet: (unihub_access_token: string) =>
+    request<{ synced_count: number; synced_total_cents: number; wallet: WalletInfo }>('/api/v1/wallet/unihub/sync', {
+      method: 'POST',
+      body: JSON.stringify({ unihub_access_token }),
+    }),
+  claimRewards: () =>
+    request<{ claimed_count: number; claimed_total_cents: number; wallet: WalletInfo }>('/api/v1/wallet/claim-rewards', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+  devTopup: (amount_cents: number) =>
+    request<{ ok: boolean; wallet: WalletInfo }>('/api/v1/wallet/dev-topup', {
+      method: 'POST',
+      body: JSON.stringify({ amount_cents }),
+    }),
+
+  storeCatalog: () =>
+    request<{
+      currency: string
+      categories: StoreCategory[]
+      items: StoreSku[]
+      providers: string[]
+    }>('/api/v1/store/catalog'),
+  listStoreOrders: () => request<{ items: StoreOrder[] }>('/api/v1/store/orders'),
+  createStoreOrder: (payload: {
+    sku_id: string
+    quantity?: number
+    provider: 'wechat' | 'alipay'
+    custom_amount_cents?: number
+    shipping?: { name: string; phone: string; address: string; note?: string }
+    unihub_access_token?: string
+  }) =>
+    request<{
+      order: StoreOrder
+      payment: {
+        mode: string
+        provider: string
+        code_url: string
+        topup_id: string
+        expires_at: string
+        can_dev_complete: boolean
+      }
+    }>('/api/v1/store/orders', { method: 'POST', body: JSON.stringify(payload) }),
+  pollStoreOrder: (order_id: string, unihub_access_token = '') =>
+    request<{ order: StoreOrder; paid: boolean; wallet: WalletInfo }>(`/api/v1/store/orders/${order_id}/poll`, {
+      method: 'POST',
+      body: JSON.stringify({ unihub_access_token }),
+    }),
+  devCompleteStoreOrder: (order_id: string) =>
+    request<{ order: StoreOrder; paid: boolean; wallet: WalletInfo }>(`/api/v1/store/orders/${order_id}/dev-complete`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+}

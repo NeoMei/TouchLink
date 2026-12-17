@@ -61,6 +61,9 @@ void ble_agent_set_battery_level(uint8_t level);
 /** Disconnect active peer (if any), clear all stored bonds, and restart advertising */
 esp_err_t ble_agent_clear_bonds(void);
 
+/** Format this device's Bluetooth MAC address as "XX:XX:XX:XX:XX:XX" */
+void ble_agent_get_mac_str(char *out, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

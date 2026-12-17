@@ -2,10 +2,28 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
-from app.api.v1 import app_groups, devices, mcp, schedules, skills, tasks, tenants, ws_device
+from app.api.v1 import (
+    app_groups,
+    auth_unihub,
+    blueprints,
+    bounties,
+    devices,
+    mcp,
+    schedules,
+    skills,
+    store,
+    tasks,
+    tenants,
+    wallet,
+    ws_device,
+)
 from app.bootstrap import bootstrap_demo_if_empty
 from app.callbacks.webhook import WebhookDispatcher
 from app.config import settings
@@ -16,6 +34,7 @@ from app.scheduler.backend import create_lease_backend
 from app.scheduler.cron import CronScheduler
 from app.scheduler.dispatcher import TaskDispatcher
 from app.services.digest_email import DigestEmailService
+from app.services.unihub_client import UniHubClient
 
 logging.basicConfig(
     level=logging.INFO,
@@ -76,7 +95,7 @@ def create_app(
 
     app = FastAPI(
         title="TouchLink Server · 灵指中枢",
-        version="0.4.1",
+        version="0.5.0",
         description="TouchLink（灵指）多租户混合执行手机 Agent 控制面（L1 Intent + L2 Accessibility + L3 ESP32 BLE HID）",
         docs_url=None if settings.is_prod else "/docs",
         redoc_url=None if settings.is_prod else "/redoc",
@@ -92,7 +111,22 @@ def create_app(
     app.state.digest = digest_service
     app.state.dispatcher = dispatcher
     app.state.cron = cron
+    app.state.unihub = UniHubClient()
 
+    if not settings.is_prod:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    app.include_router(auth_unihub.router)
+    app.include_router(wallet.router)
+    app.include_router(store.router)
+    app.include_router(blueprints.router)
+    app.include_router(bounties.router)
     app.include_router(tenants.router)
     app.include_router(app_groups.router)
     app.include_router(devices.router)
@@ -130,6 +164,80 @@ def create_app(
             "dispatcher": dispatcher.metrics_snapshot(),
             "llm": llm_stats,
         }
+
+    # Mount built TouchLink Web Console SPA at /console if present
+    console_dir = Path(settings.console_dist_dir)
+    if not console_dir.is_absolute():
+        console_dir = (Path(__file__).resolve().parent.parent / settings.console_dist_dir).resolve()
+    assets_dir = console_dir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/console/assets", StaticFiles(directory=str(assets_dir)), name="console-assets")
+
+    # Serve SEO Product Homepage at / if site/ exists (Nginx serves it statically in prod)
+    site_dir = Path(settings.site_dist_dir)
+    if not site_dir.is_absolute():
+        site_dir = (Path(__file__).resolve().parent.parent / settings.site_dist_dir).resolve()
+    brand_dir = site_dir / "brand"
+    if brand_dir.is_dir():
+        app.mount("/brand", StaticFiles(directory=str(brand_dir)), name="site-brand")
+
+    @app.get("/", include_in_schema=False)
+    async def root_homepage():
+        site_index = site_dir / "index.html"
+        if site_index.is_file():
+            return FileResponse(site_index)
+        if (console_dir / "index.html").is_file():
+            return RedirectResponse(url="/console", status_code=302)
+        return {"service": "TouchLink Server", "docs": "/docs", "console": "/console"}
+
+    @app.get("/en", include_in_schema=False)
+    async def en_redirect():
+        return RedirectResponse(url="/en/", status_code=301)
+
+    @app.get("/en/", include_in_schema=False)
+    async def en_homepage():
+        en_index = site_dir / "en" / "index.html"
+        if en_index.is_file():
+            return FileResponse(en_index)
+        return RedirectResponse(url="/", status_code=302)
+
+    @app.get("/setup", include_in_schema=False)
+    @app.get("/setup/", include_in_schema=False)
+    async def setup_page():
+        setup_index = site_dir / "setup" / "index.html"
+        if setup_index.is_file():
+            return FileResponse(setup_index)
+        return RedirectResponse(url="/", status_code=302)
+
+    @app.get("/hardware", include_in_schema=False)
+    @app.get("/hardware/", include_in_schema=False)
+    async def hardware_page():
+        hw_index = site_dir / "hardware" / "index.html"
+        if hw_index.is_file():
+            return FileResponse(hw_index)
+        return RedirectResponse(url="/", status_code=302)
+
+    for _static_name in ("site.css", "robots.txt", "sitemap.xml", "llms.txt", "favicon.svg"):
+        def _make_site_file_handler(filename: str):
+            async def _serve_site_file():
+                target = site_dir / filename
+                if target.is_file():
+                    return FileResponse(target)
+                return RedirectResponse(url="/", status_code=404)
+            return _serve_site_file
+        app.add_api_route(f"/{_static_name}", _make_site_file_handler(_static_name), methods=["GET"], include_in_schema=False)
+
+    @app.get("/console", include_in_schema=False)
+    @app.get("/console/{subpath:path}", include_in_schema=False)
+    async def serve_console_spa(subpath: str = ""):
+        index_html = console_dir / "index.html"
+        if not index_html.is_file():
+            return {"detail": "Web console not built yet. Run `cd web_console && npm install && npm run build`."}
+        if subpath:
+            candidate = (console_dir / subpath).resolve()
+            if str(candidate).startswith(str(console_dir)) and candidate.is_file():
+                return FileResponse(candidate)
+        return FileResponse(index_html)
 
     return app
 

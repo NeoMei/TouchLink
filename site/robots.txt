@@ -1,0 +1,14 @@
+# touchlink.quukk.com
+User-agent: *
+Allow: /
+Allow: /en/
+Allow: /brand/
+Allow: /site.css
+Allow: /favicon.svg
+Allow: /llms.txt
+Disallow: /api/
+Disallow: /ws/
+Disallow: /console
+Disallow: /metrics
+
+Sitemap: https://touchlink.quukk.com/sitemap.xml

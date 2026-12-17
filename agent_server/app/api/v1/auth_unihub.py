@@ -1,0 +1,513 @@
+from __future__ import annotations
+
+import secrets
+import time
+from typing import Any
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import settings
+from app.core.auth import get_current_user, get_db_session
+from app.core.security import create_session_token, generate_token, hash_secret
+from app.db.models import Device, Tenant, User
+from app.services.unihub_client import UniHubClient, UniHubError
+from app.services.wallet_ledger import ensure_wallet
+
+router = APIRouter(prefix="/api/v1/auth", tags=["auth-unihub"])
+
+# Short-lived in-memory state store for UniHub Web SSO CSRF protection (10 min TTL)
+_OAUTH_STATES: dict[str, tuple[float, str]] = {}
+
+
+def _prune_states() -> None:
+    now = time.time()
+    expired = [k for k, (exp, _) in _OAUTH_STATES.items() if exp < now]
+    for k in expired:
+        _OAUTH_STATES.pop(k, None)
+
+
+def _get_unihub_client(request: Request) -> UniHubClient:
+    client = getattr(request.app.state, "unihub", None)
+    return client if isinstance(client, UniHubClient) else UniHubClient()
+
+
+async def _default_tenant_id(session: AsyncSession) -> str | None:
+    res = await session.execute(select(Tenant).order_by(Tenant.created_at.asc()).limit(1))
+    t = res.scalar_one_or_none()
+    return t.id if t else None
+
+
+async def _upsert_unihub_user(
+    session: AsyncSession,
+    *,
+    unihub_user_id: str,
+    account_id: str = "",
+    access_tier: str = "paid",
+    name: str = "",
+    email: str = "",
+    phone: str = "",
+    default_role: str = "user",
+) -> User:
+    res = await session.execute(select(User).where(User.unihub_user_id == unihub_user_id))
+    user = res.scalar_one_or_none()
+    if user is None:
+        short = unihub_user_id.replace("-", "")[:10]
+        base_username = (email.split("@")[0] if email else f"uh_{short}")[:48]
+        # Guarantee unique username
+        existing_u = (await session.execute(select(User).where(User.username == base_username))).scalar_one_or_none()
+        username = base_username if existing_u is None else f"{base_username}_{short[:4]}"
+        tenant_id = await _default_tenant_id(session)
+        user = User(
+            unihub_user_id=unihub_user_id,
+            unihub_account_id=account_id,
+            unihub_access_tier=access_tier or "paid",
+            username=username,
+            display_name=name or username,
+            email=email,
+            phone=phone,
+            role=default_role,
+            tenant_id=tenant_id,
+        )
+        session.add(user)
+        await session.flush()
+        await ensure_wallet(session, user.id)
+    else:
+        if account_id:
+            user.unihub_account_id = account_id
+        if access_tier:
+            user.unihub_access_tier = access_tier
+        if name:
+            user.display_name = name
+        if email:
+            user.email = email
+        if phone:
+            user.phone = phone
+    return user
+
+
+async def _ensure_user_device(
+    session: AsyncSession,
+    *,
+    user: User,
+    preferred_device_id: str = "",
+    model_name: str = "",
+    pool_name: str = "standard",
+) -> dict[str, Any]:
+    """Auto-provisions or rebinds an Android device for the signed-in user (no manual token copying)."""
+    dev: Device | None = None
+    if preferred_device_id.strip():
+        candidate = await session.get(Device, preferred_device_id.strip())
+        if candidate is not None and (candidate.owner_user_id in (None, user.id)):
+            dev = candidate
+    if dev is None:
+        res = await session.execute(
+            select(Device).where(Device.owner_user_id == user.id).order_by(Device.created_at.asc()).limit(1)
+        )
+        dev = res.scalar_one_or_none()
+
+    fresh_token = generate_token("devtok")
+    if dev is None:
+        dev_id = preferred_device_id.strip() or f"tl-{user.id[-8:]}-{secrets.token_hex(3)}"
+        dev = Device(
+            id=dev_id,
+            tenant_id=None,
+            owner_user_id=user.id,
+            pool_name=pool_name or "standard",
+            token_hash=hash_secret(fresh_token),
+            model_name=model_name,
+            status="offline",
+        )
+        session.add(dev)
+    else:
+        dev.owner_user_id = user.id
+        dev.token_hash = hash_secret(fresh_token)
+        if model_name:
+            dev.model_name = model_name
+    await session.flush()
+    return {
+        "device_id": dev.id,
+        "device_token": fresh_token,
+        "pool_name": dev.pool_name,
+        "trust_tier": dev.trust_tier,
+    }
+
+
+def _issue_user_jwt(user: User) -> str:
+    return create_session_token(
+        {
+            "sub": user.id,
+            "role": user.role,
+            "tenant_id": user.tenant_id or "",
+            "unihub_user_id": user.unihub_user_id or "",
+        },
+        secret=settings.effective_jwt_secret,
+        expire_hours=settings.jwt_expire_hours,
+    )
+
+
+def _serialize_user(user: User) -> dict[str, Any]:
+    return {
+        "id": user.id,
+        "unihub_user_id": user.unihub_user_id,
+        "unihub_account_id": user.unihub_account_id,
+        "unihub_access_tier": user.unihub_access_tier,
+        "username": user.username,
+        "display_name": user.display_name or user.username,
+        "email": user.email,
+        "phone": user.phone,
+        "role": user.role,
+        "tenant_id": user.tenant_id,
+        "reputation_score": user.reputation_score,
+        "created_at": user.created_at.isoformat() if user.created_at else None,
+    }
+
+
+@router.get("/unihub/config")
+async def get_unihub_public_config(request: Request):
+    client = _get_unihub_client(request)
+    return {
+        "unihub_enabled": client.is_configured,
+        "web_sso_enabled": client.is_web_sso_configured,
+        "unihub_origin": client.origin,
+        "unihub_app_id": client.app_id,
+        "dev_login_enabled": not settings.is_prod,
+    }
+
+
+@router.get("/unihub/login-url")
+async def get_unihub_web_login_url(
+    request: Request,
+    intent: str = Query(default="login"),
+    return_to: str = Query(default="/console"),
+    ref: str = Query(default=""),
+):
+    client = _get_unihub_client(request)
+    if not client.is_web_sso_configured:
+        raise HTTPException(
+            status_code=503,
+            detail="UniHub Web SSO is not configured (set UNIHUB_ORIGIN, UNIHUB_APP_ID, UNIHUB_CLIENT_SECRET)",
+        )
+    _prune_states()
+    state = secrets.token_urlsafe(24)
+    safe_return = return_to if return_to.startswith("/") else "/console"
+    _OAUTH_STATES[state] = (time.time() + 600, safe_return)
+    login_url = client.build_web_login_url(state=state, intent=intent, ref=ref)
+    return {"login_url": login_url, "state": state}
+
+
+@router.get("/unihub/callback")
+async def unihub_web_callback(
+    request: Request,
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    session: AsyncSession = Depends(get_db_session),
+):
+    _prune_states()
+    entry = _OAUTH_STATES.pop(state, None)
+    if not code or entry is None:
+        raise HTTPException(status_code=400, detail="Invalid or expired UniHub login state")
+    _, return_to = entry
+    client = _get_unihub_client(request)
+    try:
+        exchanged = await client.exchange_web_code(code=code)
+    except UniHubError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    uh_uid = str(exchanged.get("userId") or "").strip()
+    if not uh_uid:
+        raise HTTPException(status_code=400, detail="UniHub exchange response missing userId")
+    reg_email = str(exchanged.get("registrationEmail") or "").strip()
+
+    user = await _upsert_unihub_user(
+        session,
+        unihub_user_id=uh_uid,
+        email=reg_email,
+        default_role="tenant_ops",
+    )
+    await session.commit()
+    token = _issue_user_jwt(user)
+    sep = "&" if "?" in return_to else "?"
+    return RedirectResponse(url=f"{return_to}{sep}{urlencode({'token': token})}", status_code=302)
+
+
+class UniHubDeviceExchangeRequest(BaseModel):
+    unihub_access_token: str = Field(..., min_length=8)
+    device_id: str = ""
+    model_name: str = ""
+    pool_name: str = "standard"
+    auto_provision_device: bool = True
+
+
+@router.post("/unihub/device-exchange")
+async def exchange_unihub_device_token(
+    req: UniHubDeviceExchangeRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """
+    Android App native UniHub login exchange:
+      1. App completes /api/device/native/* directly with UniHub and receives 8h Device Bearer.
+      2. App posts that Device Bearer here; TouchLink Server verifies it via UniHub GET /api/device/session.
+      3. TouchLink upserts the local User + Wallet, issues a TouchLink JWT, and auto-binds a Device Token.
+    """
+    client = _get_unihub_client(request)
+    try:
+        uh_sess = await client.get_device_session(req.unihub_access_token)
+    except UniHubError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    user = await _upsert_unihub_user(
+        session,
+        unihub_user_id=uh_sess.user_id,
+        account_id=uh_sess.account_id,
+        access_tier=uh_sess.access_tier,
+        name=uh_sess.name,
+        email=uh_sess.email,
+        phone=uh_sess.phone,
+        default_role="user",
+    )
+    device_creds = None
+    if req.auto_provision_device:
+        device_creds = await _ensure_user_device(
+            session,
+            user=user,
+            preferred_device_id=req.device_id,
+            model_name=req.model_name,
+            pool_name=req.pool_name,
+        )
+    wallet = await ensure_wallet(session, user.id)
+    await session.commit()
+
+    return {
+        "access_token": _issue_user_jwt(user),
+        "token_type": "bearer",
+        "user": _serialize_user(user),
+        "device": device_creds,
+        "wallet": {
+            "available_cents": wallet.available_cents,
+            "frozen_escrow_cents": wallet.frozen_escrow_cents,
+            "pending_claim_cents": wallet.pending_claim_cents,
+            "token_credits": getattr(wallet, "token_credits", 0),
+        },
+    }
+
+
+class UniHubNativePasswordRequest(BaseModel):
+    identifier_type: str = "email"  # email | phone | username
+    identifier: str = Field(..., min_length=2)
+    password: str = Field(..., min_length=1)
+
+
+@router.post("/unihub/native-login")
+async def unihub_native_password_login(
+    req: UniHubNativePasswordRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Web Console & App proxy for UniHub native password login (zero clientSecret needed)."""
+    client = _get_unihub_client(request)
+    try:
+        res = await client.native_password_login(
+            identifier_type=req.identifier_type,
+            identifier=req.identifier,
+            password=req.password,
+        )
+        uh_token = str(res.get("accessToken") or "").strip()
+        if not uh_token:
+            raise HTTPException(status_code=400, detail=f"UniHub 登录状态: {res.get('status', 'unknown')}")
+        uh_sess = await client.get_device_session(uh_token)
+    except UniHubError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    user = await _upsert_unihub_user(
+        session,
+        unihub_user_id=uh_sess.user_id,
+        account_id=uh_sess.account_id,
+        access_tier=uh_sess.access_tier,
+        name=uh_sess.name,
+        email=uh_sess.email,
+        phone=uh_sess.phone,
+        default_role="admin",
+    )
+    wallet = await ensure_wallet(session, user.id)
+    await session.commit()
+    return {
+        "access_token": _issue_user_jwt(user),
+        "unihub_access_token": uh_token,
+        "token_type": "bearer",
+        "user": _serialize_user(user),
+        "wallet": {
+            "available_cents": wallet.available_cents,
+            "frozen_escrow_cents": wallet.frozen_escrow_cents,
+            "pending_claim_cents": wallet.pending_claim_cents,
+            "token_credits": getattr(wallet, "token_credits", 0),
+        },
+    }
+
+
+class UniHubCodeSendRequest(BaseModel):
+    intent: str = "login"  # login | register
+    identifier_type: str = "phone"  # phone | email
+    identifier: str = Field(..., min_length=3)
+
+
+@router.post("/unihub/native-code/send")
+async def unihub_native_code_send(req: UniHubCodeSendRequest, request: Request):
+    client = _get_unihub_client(request)
+    try:
+        return await client.native_send_code(
+            intent=req.intent,
+            identifier_type=req.identifier_type,
+            identifier=req.identifier,
+        )
+    except UniHubError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+class UniHubCodeVerifyRequest(BaseModel):
+    verification_id: str = Field(..., min_length=6)
+    code: str = Field(..., min_length=4)
+    password: str = ""
+
+
+@router.post("/unihub/native-code/verify")
+async def unihub_native_code_verify(
+    req: UniHubCodeVerifyRequest,
+    request: Request,
+    session: AsyncSession = Depends(get_db_session),
+):
+    client = _get_unihub_client(request)
+    try:
+        res = await client.native_verify_code(
+            verification_id=req.verification_id,
+            code=req.code,
+            password=req.password,
+        )
+        uh_token = str(res.get("accessToken") or "").strip()
+        if not uh_token:
+            raise HTTPException(status_code=400, detail=f"UniHub 验证码状态: {res.get('status', 'unknown')}")
+        uh_sess = await client.get_device_session(uh_token)
+    except UniHubError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    user = await _upsert_unihub_user(
+        session,
+        unihub_user_id=uh_sess.user_id,
+        account_id=uh_sess.account_id,
+        access_tier=uh_sess.access_tier,
+        name=uh_sess.name,
+        email=uh_sess.email,
+        phone=uh_sess.phone,
+        default_role="admin",
+    )
+    wallet = await ensure_wallet(session, user.id)
+    await session.commit()
+    return {
+        "access_token": _issue_user_jwt(user),
+        "unihub_access_token": uh_token,
+        "token_type": "bearer",
+        "user": _serialize_user(user),
+        "wallet": {
+            "available_cents": wallet.available_cents,
+            "frozen_escrow_cents": wallet.frozen_escrow_cents,
+            "pending_claim_cents": wallet.pending_claim_cents,
+            "token_credits": getattr(wallet, "token_credits", 0),
+        },
+    }
+
+
+class DevLoginRequest(BaseModel):
+    username: str = "demo_admin"
+    display_name: str = ""
+    role: str = "admin"  # admin | tenant_ops | user
+    device_id: str = ""
+    model_name: str = ""
+    auto_provision_device: bool = False
+
+
+@router.post("/dev-login")
+async def dev_quick_login(
+    req: DevLoginRequest,
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Dev-only quick login for local offline development when UniHub is not configured."""
+    if settings.is_prod:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="dev-login is disabled in prod")
+
+    uname = req.username.strip() or "demo_admin"
+    res = await session.execute(select(User).where(User.username == uname))
+    user = res.scalar_one_or_none()
+    if user is None:
+        tenant_id = await _default_tenant_id(session)
+        safe_role = req.role if req.role in ("admin", "tenant_ops", "user") else "user"
+        user = User(
+            username=uname,
+            display_name=req.display_name.strip() or uname,
+            role=safe_role,
+            tenant_id=tenant_id,
+        )
+        session.add(user)
+        await session.flush()
+
+    wallet = await ensure_wallet(session, user.id)
+    device_creds = None
+    if req.auto_provision_device:
+        device_creds = await _ensure_user_device(
+            session,
+            user=user,
+            preferred_device_id=req.device_id,
+            model_name=req.model_name,
+        )
+    await session.commit()
+    return {
+        "access_token": _issue_user_jwt(user),
+        "token_type": "bearer",
+        "user": _serialize_user(user),
+        "device": device_creds,
+        "wallet": {
+            "available_cents": wallet.available_cents,
+            "frozen_escrow_cents": wallet.frozen_escrow_cents,
+            "pending_claim_cents": wallet.pending_claim_cents,
+            "token_credits": getattr(wallet, "token_credits", 0),
+        },
+    }
+
+
+@router.get("/me")
+async def get_me(
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    wallet = await ensure_wallet(session, user.id)
+    devs_res = await session.execute(select(Device).where(Device.owner_user_id == user.id))
+    devices = [
+        {
+            "id": d.id,
+            "model_name": d.model_name,
+            "status": d.status,
+            "pool_name": d.pool_name,
+            "trust_tier": d.trust_tier,
+            "esp32_touch_ready": d.esp32_touch_ready,
+            "capabilities": d.capabilities,
+        }
+        for d in devs_res.scalars().all()
+    ]
+    await session.commit()
+    return {
+        "user": _serialize_user(user),
+        "wallet": {
+            "currency": wallet.currency,
+            "available_cents": wallet.available_cents,
+            "frozen_escrow_cents": wallet.frozen_escrow_cents,
+            "pending_claim_cents": wallet.pending_claim_cents,
+            "total_earned_cents": wallet.total_earned_cents,
+            "total_spent_cents": wallet.total_spent_cents,
+            "token_credits": getattr(wallet, "token_credits", 0),
+        },
+        "devices": devices,
+    }

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import ipaddress
+import json
 import secrets
 import socket
+import time
+from typing import Any
 from urllib.parse import urlparse
 
 
@@ -92,3 +96,50 @@ def validate_webhook_url(url: str, *, allow_private: bool = False) -> None:
 def message_fingerprint(platform: str, conversation: str, content: str, time_label: str = "") -> str:
     normalized = f"{platform.strip().lower()}|{conversation.strip()}|{content.strip()}|{time_label.strip()}"
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:32]
+
+
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(encoded: str) -> bytes:
+    pad = "=" * (-len(encoded) % 4)
+    return base64.urlsafe_b64decode(encoded + pad)
+
+
+def create_session_token(payload: dict[str, Any], secret: str, expire_hours: int = 72) -> str:
+    """Creates a compact HMAC-SHA256 signed JWT without external dependencies."""
+    header = {"alg": "HS256", "typ": "JWT"}
+    now = int(time.time())
+    body = {
+        **payload,
+        "iat": now,
+        "exp": now + max(1, expire_hours) * 3600,
+    }
+    head_b64 = _b64url_encode(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    body_b64 = _b64url_encode(json.dumps(body, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{head_b64}.{body_b64}".encode("ascii")
+    sig = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    return f"{head_b64}.{body_b64}.{_b64url_encode(sig)}"
+
+
+def verify_session_token(token: str, secret: str) -> dict[str, Any] | None:
+    """Verifies an HMAC-SHA256 JWT and returns its claims if valid and unexpired."""
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        return None
+    head_b64, body_b64, sig_b64 = parts
+    signing_input = f"{head_b64}.{body_b64}".encode("ascii")
+    expected = _b64url_encode(hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest())
+    if not hmac.compare_digest(expected, sig_b64):
+        return None
+    try:
+        claims = json.loads(_b64url_decode(body_b64).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(claims, dict):
+        return None
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)) or int(exp) < int(time.time()):
+        return None
+    return claims

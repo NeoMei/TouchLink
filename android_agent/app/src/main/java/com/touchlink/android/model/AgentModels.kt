@@ -33,7 +33,26 @@ data class AgentSettings(
     val stepDelayMs: Long = 900L,
     val humanizeMode: String = "stealth", // stealth | natural | off
     val lastGoal: String = "打开设置查看当前电池电量",
-)
+    // Platform & UniHub unified session
+    val sessionJwt: String = "",
+    val unihubAccessToken: String = "",
+    val unihubOrigin: String = "",
+    val unihubAppId: String = "",
+    val userDisplayName: String = "",
+    val userRole: String = "",
+) {
+    fun serverHttpBase(): String {
+        val raw = serverWsUrl.trim()
+        val http = when {
+            raw.startsWith("wss://") -> "https://" + raw.removePrefix("wss://")
+            raw.startsWith("ws://") -> "http://" + raw.removePrefix("ws://")
+            raw.startsWith("http://") || raw.startsWith("https://") -> raw
+            else -> "http://$raw"
+        }
+        val idx = http.indexOf("/ws/")
+        return (if (idx > 0) http.substring(0, idx) else http).trimEnd('/')
+    }
+}
 
 enum class BleConnState(val label: String) {
     DISCONNECTED("未连接"),
@@ -58,4 +77,99 @@ data class LogLine(
     val time: String,
     val tag: String,
     val message: String,
+)
+
+data class BlueprintItem(
+    val id: String,
+    val code: String,
+    val name: String,
+    val description: String,
+    val sourceType: String,
+    val visibility: String,
+    val targetPackages: List<String>,
+)
+
+data class BountyItem(
+    val id: String,
+    val blueprintId: String,
+    val blueprintName: String,
+    val publisherName: String,
+    val title: String,
+    val description: String,
+    val visibility: String,
+    val dispatchMode: String,
+    val quotaTotal: Int,
+    val quotaClaimed: Int,
+    val quotaCompleted: Int,
+    val remainingQuota: Int,
+    val rewardCents: Int,
+    val hwBonusCents: Int,
+    val verifyMode: String,
+    val status: String,
+    val deviceEligible: Boolean = true,
+    val ineligibleReason: String = "",
+)
+
+data class ExecutionItem(
+    val id: String,
+    val bountyId: String,
+    val bountyTitle: String,
+    val status: String,
+    val stepCount: Int,
+    val maxSteps: Int,
+    val rewardCents: Int,
+    val outputResultJson: String,
+    val errorMessage: String,
+    val reviewStatus: String = "",
+    val rewardStatus: String = "",
+    val rewardAmountCents: Int = 0,
+)
+
+data class WalletSummary(
+    val availableCents: Int = 0,
+    val frozenEscrowCents: Int = 0,
+    val pendingClaimCents: Int = 0,
+    val totalEarnedCents: Int = 0,
+    val claimableCount: Int = 0,
+    val tokenCredits: Int = 0,
+)
+
+data class StoreSkuItem(
+    val skuId: String,
+    val category: String, // bounty_fund | ai_token | hardware
+    val name: String,
+    val badge: String,
+    val priceCents: Int,
+    val originalPriceCents: Int,
+    val highlight: String,
+    val description: String,
+    val requiresShipping: Boolean,
+)
+
+data class StoreCheckoutResult(
+    val orderId: String,
+    val orderNo: String,
+    val title: String,
+    val totalCents: Int,
+    val provider: String,
+    val codeUrl: String,
+    val canDevComplete: Boolean,
+)
+
+data class RecordedActionItem(
+    val id: String,
+    val op: String, // open_app | tap | long_click | set_text | swipe | extract_text | clipboard_get
+    val name: String,
+    val pkg: String = "",
+    val text: String = "",
+    val resId: String = "",
+    val desc: String = "",
+    val cls: String = "",
+    val x: Int = 500,
+    val y: Int = 500,
+    val waitAfterMs: Int = 900,
+    val isVariable: Boolean = false,
+    val varName: String = "",
+    val isExtract: Boolean = false,
+    val extractKey: String = "",
 )

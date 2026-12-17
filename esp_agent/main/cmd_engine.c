@@ -623,8 +623,17 @@ static void execute_json(cJSON *root, uint32_t gen, bool send_ble_ack, cmd_exec_
     if (strcmp(cmd, "wifi_set") == 0) {
         const cJSON *jssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
         const cJSON *jpass = cJSON_GetObjectItemCaseSensitive(root, "pass");
+        const cJSON *jurl = cJSON_GetObjectItemCaseSensitive(root, "server_url");
+        if (cJSON_IsString(jurl) && jurl->valuestring && jurl->valuestring[0]) {
+            wifi_mgr_set_server_cfg(jurl->valuestring, NULL, NULL);
+            ws_direct_notify_config_changed();
+        }
         if (cJSON_IsString(jssid) && jssid->valuestring && jssid->valuestring[0]) {
-            wifi_mgr_connect(jssid->valuestring, cJSON_IsString(jpass) ? jpass->valuestring : "");
+            if (!cJSON_IsString(jpass) && wifi_mgr_is_saved(jssid->valuestring)) {
+                wifi_mgr_connect_saved(jssid->valuestring);
+            } else {
+                wifi_mgr_connect(jssid->valuestring, cJSON_IsString(jpass) ? jpass->valuestring : "");
+            }
             emit_log("WiFi: %.18s", jssid->valuestring);
             if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
             send_simple_ack(jid, cmd, true, NULL, send_ble_ack);
@@ -632,6 +641,106 @@ static void execute_json(cJSON *root, uint32_t gen, bool send_ble_ack, cmd_exec_
             if (out_res) { out_res->ok = false; snprintf(out_res->err, sizeof(out_res->err), "missing_ssid"); }
             send_simple_ack(jid, cmd, false, "missing_ssid", send_ble_ack);
         }
+        return;
+    }
+    if (strcmp(cmd, "wifi_scan") == 0) {
+        esp_err_t src = wifi_mgr_start_scan();
+        bool ok = (src == ESP_OK || src == ESP_ERR_INVALID_STATE);
+        emit_log("BLE WiFi scan");
+        if (out_res) { out_res->ok = ok; snprintf(out_res->err, sizeof(out_res->err), "%s", ok ? "" : "scan_failed"); }
+        send_simple_ack(jid, cmd, ok, ok ? NULL : "scan_failed", send_ble_ack);
+        return;
+    }
+    if (strcmp(cmd, "wifi_scan_results") == 0) {
+        wifi_mgr_ap_t aps[WIFI_MGR_MAX_SCAN_APS];
+        wifi_mgr_status_t ws = wifi_mgr_get_status();
+        size_t cnt = wifi_mgr_get_scan_results(aps, WIFI_MGR_MAX_SCAN_APS, NULL);
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddBoolToObject(r, "ok", true);
+        attach_id_if_present(r, jid);
+        cJSON_AddStringToObject(r, "cmd", "wifi_scan_results");
+        cJSON_AddBoolToObject(r, "scanning", ws.scanning);
+        cJSON *arr = cJSON_AddArrayToObject(r, "aps");
+        size_t max_emit = cnt > 6 ? 6 : cnt;
+        for (size_t i = 0; i < max_emit; i++) {
+            cJSON *item = cJSON_CreateObject();
+            cJSON_AddStringToObject(item, "s", aps[i].ssid);
+            cJSON_AddNumberToObject(item, "r", (int)aps[i].rssi);
+            cJSON_AddNumberToObject(item, "e", aps[i].encrypted ? 1 : 0);
+            cJSON_AddNumberToObject(item, "sv", aps[i].saved ? 1 : 0);
+            cJSON_AddItemToArray(arr, item);
+        }
+        if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
+        send_json_reply(r, send_ble_ack);
+        return;
+    }
+    if (strcmp(cmd, "wifi_save") == 0) {
+        const cJSON *jssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+        const cJSON *jpass = cJSON_GetObjectItemCaseSensitive(root, "pass");
+        const cJSON *jconn = cJSON_GetObjectItemCaseSensitive(root, "connect");
+        if (cJSON_IsString(jssid) && jssid->valuestring && jssid->valuestring[0]) {
+            const char *pw = cJSON_IsString(jpass) ? jpass->valuestring : "";
+            wifi_mgr_save_credential(jssid->valuestring, pw);
+            if (cJSON_IsTrue(jconn)) {
+                wifi_mgr_connect_saved(jssid->valuestring);
+            }
+            emit_log("Saved: %.18s", jssid->valuestring);
+            if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
+            send_simple_ack(jid, cmd, true, NULL, send_ble_ack);
+        } else {
+            if (out_res) { out_res->ok = false; snprintf(out_res->err, sizeof(out_res->err), "missing_ssid"); }
+            send_simple_ack(jid, cmd, false, "missing_ssid", send_ble_ack);
+        }
+        return;
+    }
+    if (strcmp(cmd, "wifi_saved_list") == 0) {
+        wifi_mgr_saved_ap_t saved[WIFI_MGR_MAX_SAVED_APS];
+        size_t cnt = wifi_mgr_get_saved_aps(saved, WIFI_MGR_MAX_SAVED_APS, NULL);
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddBoolToObject(r, "ok", true);
+        attach_id_if_present(r, jid);
+        cJSON_AddStringToObject(r, "cmd", "wifi_saved_list");
+        cJSON_AddBoolToObject(r, "auto_connect", wifi_mgr_get_auto_connect());
+        cJSON *arr = cJSON_AddArrayToObject(r, "ssids");
+        for (size_t i = 0; i < cnt; i++) {
+            cJSON_AddItemToArray(arr, cJSON_CreateString(saved[i].ssid));
+        }
+        if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
+        send_json_reply(r, send_ble_ack);
+        return;
+    }
+    if (strcmp(cmd, "wifi_forget") == 0) {
+        const cJSON *jssid = cJSON_GetObjectItemCaseSensitive(root, "ssid");
+        if (cJSON_IsString(jssid) && jssid->valuestring && jssid->valuestring[0]) {
+            esp_err_t frc = wifi_mgr_forget_ssid(jssid->valuestring);
+            bool ok = (frc == ESP_OK);
+            emit_log("Forget %.18s", jssid->valuestring);
+            if (out_res) {
+                out_res->ok = ok;
+                snprintf(out_res->err, sizeof(out_res->err), "%s", ok ? "" : "not_found");
+            }
+            send_simple_ack(jid, cmd, ok, ok ? NULL : "not_found", send_ble_ack);
+        } else {
+            wifi_mgr_forget();
+            emit_log("WiFi all cleared");
+            if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
+            send_simple_ack(jid, cmd, true, NULL, send_ble_ack);
+        }
+        return;
+    }
+    if (strcmp(cmd, "wifi_auto_connect") == 0) {
+        const cJSON *jen = cJSON_GetObjectItemCaseSensitive(root, "enabled");
+        if (cJSON_IsBool(jen)) {
+            wifi_mgr_set_auto_connect(cJSON_IsTrue(jen));
+            emit_log("AutoWiFi: %s", cJSON_IsTrue(jen) ? "ON" : "OFF");
+        }
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddBoolToObject(r, "ok", true);
+        attach_id_if_present(r, jid);
+        cJSON_AddStringToObject(r, "cmd", "wifi_auto_connect");
+        cJSON_AddBoolToObject(r, "enabled", wifi_mgr_get_auto_connect());
+        if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
+        send_json_reply(r, send_ble_ack);
         return;
     }
     if (strcmp(cmd, "wifi_status") == 0) {
@@ -644,6 +753,9 @@ static void execute_json(cJSON *root, uint32_t gen, bool send_ble_ack, cmd_exec_
         cJSON_AddStringToObject(r, "ssid", ws.ssid);
         cJSON_AddStringToObject(r, "ip", ws.ip);
         cJSON_AddNumberToObject(r, "rssi", (int)ws.rssi);
+        cJSON_AddNumberToObject(r, "saved_count", (int)ws.saved_count);
+        cJSON_AddBoolToObject(r, "auto_connect", ws.auto_connect);
+        cJSON_AddBoolToObject(r, "auth_failed", ws.auth_failed);
         if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
         send_json_reply(r, send_ble_ack);
         return;

@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>灵指官方硬件 ESP32-S3 蓝牙物理 HID 执行器｜TouchLink</title>
+  <meta name="description" content="灵指（TouchLink）官方 ESP32-S3 物理级蓝牙 HID 执行器：免 Root、免数据线驱动任意 Android 手机，配备 1.83 英寸瓷白状态屏与急停键，机身背面专属二维码用灵指 App 一扫即可同步配对蓝牙与配置 Wi-Fi。">
+  <meta name="keywords" content="灵指硬件,TouchLink ESP32-S3,蓝牙物理HID执行器,免Root手机自动化硬件,扫码配对蓝牙WiFi,quukk">
+  <meta name="robots" content="index, follow, max-image-preview:large">
+  <meta name="theme-color" content="#F5F7FA">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="canonical" href="https://touchlink.quukk.com/hardware">
+  <meta property="og:type" content="product">
+  <meta property="og:site_name" content="灵指 TouchLink">
+  <meta property="og:title" content="灵指官方硬件 ESP32-S3 蓝牙物理 HID 执行器｜TouchLink">
+  <meta property="og:description" content="免 Root、免数据线物理级触控，机身背面二维码用 App 一扫即连蓝牙与 Wi-Fi。">
+  <meta property="og:url" content="https://touchlink.quukk.com/hardware">
+  <meta property="og:image" content="https://touchlink.quukk.com/brand/touchlink-og.png">
+  <link rel="stylesheet" href="/site.css">
+  <style>
+    .hw-hero { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: 30px; align-items: center; background: radial-gradient(circle at 90% 10%, rgba(22,184,168,0.12), transparent 48%), #fff; border: 1px solid var(--line); border-radius: 26px; padding: 38px 40px; box-shadow: var(--shadow-md); }
+    .hw-mockup { background: linear-gradient(160deg, #0D1B24 0%, #102B38 100%); border-radius: 26px; padding: 26px; color: #fff; border: 1px solid #1E3A4A; box-shadow: 0 20px 44px rgba(13,27,36,0.22); }
+    .hw-screen { background: #F5F7FA; color: #0F172A; border-radius: 20px; padding: 16px; border: 4px solid #1E293B; max-width: 260px; margin: 0 auto; }
+    .hw-screen-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; font-size: 11px; font-weight: 700; }
+    .hw-ring-card { background: #fff; border: 1px solid #E2E8F0; border-radius: 14px; padding: 14px; display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+    .hw-ring { width: 52px; height: 52px; border-radius: 50%; border: 5px solid #16B8A8; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 12px; color: #0E5E6F; flex-shrink: 0; }
+    .hw-stop { background: #E11D48; color: #fff; text-align: center; padding: 8px; border-radius: 10px; font-size: 11px; font-weight: 800; margin-top: 8px; }
+    .hw-back-badge { margin-top: 16px; padding: 12px 14px; border-radius: 14px; background: rgba(255,255,255,0.08); border: 1px solid rgba(125,211,252,0.22); font-size: 12.5px; color: #CBD5E1; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .spec-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 18px; }
+    .price-box { display: flex; align-items: baseline; gap: 10px; margin: 18px 0 22px; }
+    .price-tag { font-size: 14px; font-weight: 700; padding: 4px 10px; border-radius: 999px; background: var(--mint-soft); border: 1px solid var(--mint-border); color: var(--teal-dark); }
+    @media (max-width: 900px) { .hw-hero, .spec-grid { grid-template-columns: 1fr; } .hw-hero { padding: 26px 22px; } }
+  </style>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "Product",
+    "name": "灵指 TouchLink ESP32-S3 蓝牙物理 HID 执行器",
+    "brand": { "@type": "Brand", "name": "TouchLink" },
+    "description": "免 Root、免数据线物理级蓝牙 HID 手机智能体硬件执行器，配备 1.83 英寸瓷白状态屏、硬件急停保护及机身背面一扫即连蓝牙与 Wi-Fi 二维码。",
+    "image": "https://touchlink.quukk.com/brand/touchlink-og.png",
+    "url": "https://touchlink.quukk.com/hardware"
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="header-left">
+        <a class="brand-link" href="/">
+          <img src="/brand/touchlink-logo.svg" alt="灵指 TouchLink" width="32" height="32">
+          <div class="brand-wordmark">
+            <strong>灵指 TouchLink</strong>
+            <span>OFFICIAL HARDWARE</span>
+          </div>
+        </a>
+        <nav class="main-nav" aria-label="主导航">
+          <a href="/">产品概览</a>
+          <a href="/hardware" aria-current="page">官方硬件</a>
+          <a href="/setup">扫码配网</a>
+          <a href="/console">中枢控制台</a>
+        </nav>
+      </div>
+      <div class="header-right">
+        <a class="btn-outline" href="/setup">已有硬件去配网</a>
+        <a class="btn-cta" href="/console">进入控制台 →</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero-section">
+      <div class="container">
+        <div class="hw-hero">
+          <div>
+            <span class="eyebrow"><i class="eyebrow-dot" aria-hidden="true"></i>灵指官方硬件 · 预刷出厂固件 · 开箱即用</span>
+            <h1 style="margin:0 0 14px;font-size:clamp(28px,3.3vw,40px);line-height:1.18;">灵指 ESP32-S3<br><span>物理级蓝牙 HID 执行器</span></h1>
+            <p style="margin:0;font-size:15px;color:var(--ink-soft);">专为高风控 App 与无障碍受限场景打造。通电后用灵指 Android App <strong>扫描硬件背面专属二维码</strong>，一次扫码即可自动完成 <strong>蓝牙 HID 配对 + 2.4GHz Wi-Fi 配网</strong>，无需 Root、无需数据线，也不用在小屏上戳键盘。</p>
+            <div class="price-box">
+              <span class="price-tag">首批预售 · 预烧最新瓷白状态仪固件</span>
+              <span style="font-size:13px;color:var(--muted);">含背面激光/贴纸专属配对码 + Type-C 供电线</span>
+            </div>
+            <div class="hero-actions">
+              <a class="btn-cta btn-cta-lg" href="/console?section=wallet&amp;tab=hardware">站内直购官方 ESP32-S3 硬件 →</a>
+              <a class="btn-outline btn-outline-lg" href="/setup">已有硬件去扫码配网</a>
+            </div>
+            <div class="hero-points">
+              <span>背面二维码一扫即配蓝牙与 Wi-Fi</span>
+              <span>1.83" 瓷白硬件状态屏 + 一键急停</span>
+              <span>免 Root 物理触控、弧线滑动与键盘输入</span>
+            </div>
+          </div>
+
+          <div class="hw-mockup" aria-label="灵指 ESP32-S3 硬件状态仪外观示意">
+            <div class="hw-screen">
+              <div class="hw-screen-top">
+                <span style="display:inline-flex;align-items:center;gap:5px;"><img src="/brand/touchlink-logo.svg" width="16" height="16" alt="">TouchLink</span>
+                <span style="color:#0E5E6F;">98% · 12:30</span>
+              </div>
+              <div class="hw-ring-card">
+                <div class="hw-ring">HID</div>
+                <div>
+                  <div style="font-size:13px;font-weight:800;">HID Ready</div>
+                  <div style="font-size:11px;color:#0E5E6F;font-weight:600;">App Bridge</div>
+                  <div style="font-size:10px;color:#64748B;">BLE + Wi-Fi Online</div>
+                </div>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:10px;">
+                <div style="background:#fff;border:1px solid #E2E8F0;border-radius:10px;padding:8px;">
+                  <div style="color:#64748B;">LINK</div>
+                  <div style="font-weight:800;color:#0E5E6F;">BLE OK</div>
+                </div>
+                <div style="background:#fff;border:1px solid #E2E8F0;border-radius:10px;padding:8px;">
+                  <div style="color:#64748B;">TELEMETRY</div>
+                  <div style="font-weight:800;color:#0F172A;">CMD 142</div>
+                </div>
+              </div>
+              <div class="hw-stop">STOP | Release HID</div>
+            </div>
+            <div class="hw-back-badge">
+              <span>背面专属配对二维码<br><small style="color:#7DD3FC;">touchlink.quukk.com/setup?mac=...</small></span>
+              <strong style="color:#5EEAD4;white-space:nowrap;">一扫双连</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">UNBOXING IN 15 SECONDS</span>
+            <h2>开箱 3 步：背面一扫，同时搞定蓝牙配对与 Wi-Fi 联网</h2>
+          </div>
+        </div>
+        <div class="spec-grid">
+          <article class="card">
+            <div class="card-icon">01</div>
+            <h3>插电开机</h3>
+            <p>接入任意 USB-C 电源或使用内置锂电池开机，1.83 英寸瓷白屏幕立即亮起并进入蓝牙待命状态。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">02</div>
+            <h3>App 扫硬件背面二维码</h3>
+            <p>打开灵指 Android App 点「扫背面码配对+配网」，自动识别设备 MAC 发起系统蓝牙配对，同时连上 HID 与 GATT 通道。</p>
+          </article>
+          <article class="card">
+            <div class="card-icon">03</div>
+            <h3>点选 Wi-Fi 即刻上线</h3>
+            <p>蓝牙就绪后自动列出硬件周边 2.4GHz 热点，点选填密码（或直接扫路由器 Wi-Fi 二维码）即可写入并上线运行。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" style="padding-top:0;">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <span class="section-kicker">HARDWARE SPECS</span>
+            <h2>核心硬件规格</h2>
+          </div>
+        </div>
+        <div class="spec-grid">
+          <article class="card">
+            <h3>主控与存储</h3>
+            <p>ESP32-S3 双核 240MHz · 16MB Flash + 8MB Octal PSRAM，BLE 5.0 + 2.4GHz Wi-Fi 共存调度。</p>
+          </article>
+          <article class="card">
+            <h3>屏幕与交互</h3>
+            <p>1.83 英寸 240×284 高清电容触摸屏，运行 LVGL 9 瓷白状态仪界面，支持屏幕二维码配网与一键急停。</p>
+          </article>
+          <article class="card">
+            <h3>协议与安全</h3>
+            <p>标准 BLE HID（绝对坐标触控 + 拟人弧线滑动 + 硬件键盘）+ Nordic UART 加密配网通道，免 Root 不伤系统。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-top">
+        <div class="footer-brand">
+          <a class="brand-link" href="/">
+            <img src="/brand/touchlink-logo.svg" alt="灵指 TouchLink" width="28" height="28">
+            <div class="brand-wordmark">
+              <strong>灵指 TouchLink</strong>
+              <span>touchlink.quukk.com/hardware</span>
+            </div>
+          </a>
+          <p>软硬协同手机智能体与任务悬赏平台 · quukk 智能组织移动端执行层。</p>
+        </div>
+        <div class="footer-links">
+          <a href="/">产品官网</a>
+          <a href="/setup">蓝牙配网</a>
+          <a href="/console">中枢控制台</a>
+          <a href="mailto:quukk2026@agent.qq.com">联系客服</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

@@ -11,19 +11,30 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.AddCircle
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -32,42 +43,145 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import com.touchlink.android.a11y.ActionRecorder
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.agent.AgentForegroundService
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.data.SettingsStore
 import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.model.BleConnState
+import com.touchlink.android.model.BlueprintItem
+import com.touchlink.android.model.BountyItem
+import com.touchlink.android.model.ExecutionItem
 import com.touchlink.android.model.LlmProvider
 import com.touchlink.android.model.RunMode
+import com.touchlink.android.model.WalletSummary
 import com.touchlink.android.model.WsConnState
+import com.touchlink.android.net.PlatformApiClient
+import com.touchlink.android.net.PlatformAuthConfig
+import com.touchlink.android.ui.EspWifiProvisionDialog
+import com.touchlink.android.ui.MyTasksAndPublishTab
+import com.touchlink.android.ui.QrProvisionPayload
+import com.touchlink.android.ui.RecordStudioTab
+import com.touchlink.android.ui.TaskMarketTab
+import com.touchlink.android.ui.TouchLinkColors
+import com.touchlink.android.ui.TouchLinkLightColorScheme
+import com.touchlink.android.ui.TouchLinkStoreDialog
+import com.touchlink.android.ui.UniHubLoginDialog
+import com.touchlink.android.ui.WalletAndAccountCard
+import com.touchlink.android.ui.fmtYuan
+import com.touchlink.android.ui.parseProvisionQr
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+
+data class EspProvisionUiRequest(
+    val open: Boolean = false,
+    val ssid: String = "",
+    val password: String = "",
+    val autoScan: Boolean = false,
+    val nonce: Int = 0,
+)
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val OFFICIAL_HARDWARE_BUY_URL = "https://touchlink.quukk.com/hardware"
+    }
+
     private lateinit var settingsStore: SettingsStore
     private var pendingGoal: String = ""
     private var captureForRemoteAttach: Boolean = false
+    private val provisionReq = MutableStateFlow(EspProvisionUiRequest())
+
+    private val qrLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents?.trim().orEmpty()
+        if (raw.isEmpty()) return@registerForActivityResult
+        handleScannedQrText(raw)
+    }
+
+    private fun openBuyHardwarePage() {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(OFFICIAL_HARDWARE_BUY_URL)))
+        }.onFailure {
+            AgentRuntime.log("SYS", "无法打开硬件购买页: ${it.message}")
+        }
+    }
+
+    private fun launchQrScanner() {
+        val opts = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("扫描硬件背面二维码（自动配对蓝牙并配 Wi-Fi）或扫 Wi-Fi 码")
+            setBeepEnabled(false)
+            setOrientationLocked(false)
+        }
+        qrLauncher.launch(opts)
+    }
+
+    private fun handleScannedQrText(raw: String) {
+        when (val parsed = parseProvisionQr(raw)) {
+            is QrProvisionPayload.WifiCredentials -> {
+                AgentRuntime.log("QR", "已扫码识别 Wi-Fi: ${parsed.ssid}")
+                val cur = provisionReq.value
+                provisionReq.value = cur.copy(
+                    open = true,
+                    ssid = parsed.ssid,
+                    password = parsed.password,
+                    autoScan = false,
+                    nonce = cur.nonce + 1,
+                )
+            }
+            is QrProvisionPayload.EspPairTarget -> {
+                AgentRuntime.log("QR", "已扫码识别硬件背面码: ${parsed.bleName} (${parsed.mac})，自动配对蓝牙并准备配网...")
+                AgentRuntime.ble(this).connectByMacOrName(parsed.mac, parsed.bleName)
+                val cur = provisionReq.value
+                provisionReq.value = cur.copy(open = true, autoScan = true, nonce = cur.nonce + 1)
+            }
+            null -> {
+                AgentRuntime.log("QR", "未识别的二维码内容，支持灵指硬件背面二维码或标准 WIFI: 二维码")
+            }
+        }
+    }
+
+    private fun handleDeepLinkIntent(inIntent: Intent?) {
+        val data = inIntent?.data ?: return
+        if (data.scheme.equals("touchlink", ignoreCase = true) && data.host.equals("setup", ignoreCase = true)) {
+            handleScannedQrText(data.toString())
+        }
+    }
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -108,6 +222,7 @@ class MainActivity : ComponentActivity() {
         if (AgentRuntime.ble(this).state.value == BleConnState.DISCONNECTED) {
             requestBlePermissionsAndConnect()
         }
+        handleDeepLinkIntent(intent)
         if (intent?.getBooleanExtra("auto_start_remote", false) == true && !AgentRuntime.remoteActive.value) {
             val svc = Intent(this, AgentForegroundService::class.java).apply {
                 action = AgentForegroundService.ACTION_START_REMOTE
@@ -115,10 +230,29 @@ class MainActivity : ComponentActivity() {
             ContextCompat.startForegroundService(this, svc)
         }
 
+        @Suppress("DEPRECATION")
+        window.statusBarColor = android.graphics.Color.WHITE
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = android.graphics.Color.WHITE
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
+
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(colorScheme = TouchLinkLightColorScheme) {
                 MainScreen(
                     settingsStore = settingsStore,
+                    provisionReqFlow = provisionReq,
+                    onOpenProvision = {
+                        val cur = provisionReq.value
+                        provisionReq.value = cur.copy(open = true, nonce = cur.nonce + 1)
+                    },
+                    onDismissProvision = {
+                        provisionReq.value = provisionReq.value.copy(open = false)
+                    },
+                    onRequestScanQr = { launchQrScanner() },
+                    onOpenBuyHardware = { openBuyHardwarePage() },
                     onRequestConnect = { requestBlePermissionsAndConnect() },
                     onRequestOverlay = { openOverlaySettings() },
                     onOpenA11ySettings = { openAccessibilitySettings() },
@@ -149,6 +283,12 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleDeepLinkIntent(intent)
     }
 
     private fun requestBlePermissionsAndConnect() {
@@ -233,6 +373,11 @@ private val QUICK_TASKS = listOf(
 @Composable
 private fun MainScreen(
     settingsStore: SettingsStore,
+    provisionReqFlow: MutableStateFlow<EspProvisionUiRequest>,
+    onOpenProvision: () -> Unit,
+    onDismissProvision: () -> Unit,
+    onRequestScanQr: () -> Unit,
+    onOpenBuyHardware: () -> Unit,
     onRequestConnect: () -> Unit,
     onRequestOverlay: () -> Unit,
     onOpenA11ySettings: () -> Unit,
@@ -247,6 +392,8 @@ private fun MainScreen(
     val ble = remember { AgentRuntime.ble(context) }
     val bleState by ble.state.collectAsState()
     val espBat by ble.espBattery.collectAsState()
+    val espWifi by ble.espWifiStatus.collectAsState()
+    val provReq by provisionReqFlow.collectAsState()
     val a11yConnected by AgentAccessibilityService.connected.collectAsState()
     val wsState by AgentRuntime.wsState.collectAsState()
     val remoteActive by AgentRuntime.remoteActive.collectAsState()
@@ -262,28 +409,317 @@ private fun MainScreen(
     var showSettings by remember { mutableStateOf(false) }
     val canOverlay = Settings.canDrawOverlays(context)
 
+    // 4-Tab Platform state
+    var selectedTab by remember { mutableStateOf(0) } // 0:广场 1:录制 2:发单/我的 3:设备/钱包
+    val scope = rememberCoroutineScope()
+    val apiClient = remember { PlatformApiClient { settingsStore.load() } }
+
+    var authConfig by remember { mutableStateOf<PlatformAuthConfig?>(null) }
+    var showLoginDialog by remember { mutableStateOf(false) }
+    var storeDialogCategory by remember { mutableStateOf<String?>(null) }
+    var loginBusy by remember { mutableStateOf(false) }
+    var loginErr by remember { mutableStateOf("") }
+
+    var bountyScope by remember { mutableStateOf("all") }
+    var bounties by remember { mutableStateOf<List<BountyItem>>(emptyList()) }
+    var blueprints by remember { mutableStateOf<List<BlueprintItem>>(emptyList()) }
+    var executions by remember { mutableStateOf<List<ExecutionItem>>(emptyList()) }
+    var wallet by remember { mutableStateOf(WalletSummary()) }
+    var loadingPlatform by remember { mutableStateOf(false) }
+    var uploadingRec by remember { mutableStateOf(false) }
+    var bannerMsg by remember { mutableStateOf("") }
+
+    fun refreshPlatform(targetScope: String = bountyScope) {
+        val st = settingsStore.load()
+        currentSettings = st
+        if (st.sessionJwt.isBlank()) return
+        scope.launch {
+            loadingPlatform = true
+            runCatching {
+                bounties = apiClient.listBounties(targetScope)
+                blueprints = apiClient.listBlueprints()
+                executions = apiClient.listMyExecutions()
+                wallet = apiClient.getWallet()
+            }.onFailure { err ->
+                bannerMsg = "同步平台数据失败: ${err.message}"
+                AgentRuntime.log("API", bannerMsg)
+            }
+            loadingPlatform = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        runCatching { authConfig = apiClient.fetchAuthConfig() }
+        if (currentSettings.sessionJwt.isNotBlank()) {
+            refreshPlatform()
+        }
+    }
+
     Scaffold(
+        containerColor = TouchLinkColors.CanvasBg,
         topBar = {
-            TopAppBar(
-                title = { Text("TouchLink · 灵指", fontWeight = FontWeight.Bold) },
-                actions = {
-                    if (!canOverlay) {
-                        TextButton(onClick = onRequestOverlay) { Text("悬浮球") }
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = TouchLinkColors.CardBg,
+                        titleContentColor = TouchLinkColors.InkPrimary,
+                    ),
+                    title = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Image(
+                                painter = painterResource(R.drawable.touchlink_logo),
+                                contentDescription = "TouchLink",
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(9.dp)),
+                            )
+                            Column {
+                                Text("灵指 · TouchLink", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TouchLinkColors.InkPrimary)
+                                if (currentSettings.userDisplayName.isNotBlank()) {
+                                    Text(
+                                        text = "${currentSettings.userDisplayName} · ${fmtYuan(wallet.availableCents)}",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = TouchLinkColors.BrandDark,
+                                    )
+                                } else {
+                                    Text(
+                                        text = if (wsState == WsConnState.REGISTERED) "节点在线就绪" else "软硬双驱任务节点",
+                                        fontSize = 11.sp,
+                                        color = TouchLinkColors.InkMuted,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    actions = {
+                        if (!canOverlay) {
+                            TextButton(onClick = onRequestOverlay) { Text("悬浮球", fontSize = 12.sp) }
+                        }
+                        if (currentSettings.sessionJwt.isBlank()) {
+                            TextButton(onClick = { showLoginDialog = true }) {
+                                Text("登录", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TouchLinkColors.BrandDark)
+                            }
+                        }
+                        TextButton(onClick = { showSettings = true }) {
+                            Text("配置", fontSize = 12.sp, color = TouchLinkColors.InkSecondary)
+                        }
                     }
-                    TextButton(onClick = { showSettings = true }) { Text("配置") }
+                )
+                HorizontalDivider(color = TouchLinkColors.CardBorder, thickness = 1.dp)
+            }
+        },
+        bottomBar = {
+            Column {
+                HorizontalDivider(color = TouchLinkColors.CardBorder, thickness = 1.dp)
+                NavigationBar(containerColor = TouchLinkColors.CardBg, tonalElevation = 0.dp) {
+                    val navIcons = listOf(
+                        Icons.Rounded.Home,
+                        Icons.Rounded.PlayArrow,
+                        Icons.Rounded.AddCircle,
+                        Icons.Rounded.AccountCircle,
+                    )
+                    listOf("任务广场", "录制工坊", "发单/我的", "设备/钱包").forEachIndexed { idx, label ->
+                        NavigationBarItem(
+                            selected = selectedTab == idx,
+                            onClick = {
+                                selectedTab = idx
+                                if (idx != 1 && currentSettings.sessionJwt.isNotBlank()) refreshPlatform()
+                            },
+                            icon = { Icon(navIcons[idx], contentDescription = label) },
+                            label = { Text(label, fontSize = 11.sp, fontWeight = if (selectedTab == idx) FontWeight.SemiBold else FontWeight.Normal) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = TouchLinkColors.BrandDark,
+                                selectedTextColor = TouchLinkColors.BrandDark,
+                                indicatorColor = TouchLinkColors.MintSoftBg,
+                                unselectedIconColor = TouchLinkColors.InkMuted,
+                                unselectedTextColor = TouchLinkColors.InkMuted,
+                            ),
+                        )
+                    }
                 }
-            )
+            }
         }
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .padding(horizontal = 14.dp, vertical = 6.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Mode Switcher
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (bannerMsg.isNotBlank()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = TouchLinkColors.MintSoftBg),
+                    border = BorderStroke(1.dp, TouchLinkColors.MintSoftBorder),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(bannerMsg, fontSize = 12.sp, color = TouchLinkColors.BrandDark, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { bannerMsg = "" }) { Text("×", fontSize = 14.sp, color = TouchLinkColors.BrandDark) }
+                    }
+                }
+            }
+
+            when (selectedTab) {
+                0 -> TaskMarketTab(
+                    isSignedIn = currentSettings.sessionJwt.isNotBlank(),
+                    bounties = bounties,
+                    scope = bountyScope,
+                    loading = loadingPlatform,
+                    onScopeChange = { sc ->
+                        bountyScope = sc
+                        refreshPlatform(sc)
+                    },
+                    onRefresh = { refreshPlatform() },
+                    onOpenLogin = { showLoginDialog = true },
+                    onClaimAndRun = { b ->
+                        scope.launch {
+                            runCatching {
+                                if (!remoteActive) onToggleRemote(true)
+                                val tid = apiClient.claimBounty(b.id, startImmediately = true)
+                                bannerMsg = "已领取《${b.title}》并启动执行 ($tid)"
+                                AgentRuntime.log("TASK", bannerMsg)
+                                refreshPlatform()
+                                selectedTab = 2
+                            }.onFailure { err ->
+                                bannerMsg = "领取失败: ${err.message}"
+                            }
+                        }
+                    },
+                )
+
+                1 -> RecordStudioTab(
+                    isSignedIn = currentSettings.sessionJwt.isNotBlank(),
+                    a11yConnected = a11yConnected,
+                    uploading = uploadingRec,
+                    onOpenLogin = { showLoginDialog = true },
+                    onOpenA11ySettings = onOpenA11ySettings,
+                    onUploadRecording = { name, desc, vis ->
+                        scope.launch {
+                            uploadingRec = true
+                            runCatching {
+                                val bp = apiClient.uploadRecording(name, desc, vis, ActionRecorder.events.value)
+                                ActionRecorder.clear()
+                                bannerMsg = "录制已上传编译为蓝图《${bp.name}》，可直接发布悬赏！"
+                                AgentRuntime.log("REC", bannerMsg)
+                                refreshPlatform()
+                                selectedTab = 2
+                            }.onFailure { err ->
+                                bannerMsg = "上传失败: ${err.message}"
+                            }
+                            uploadingRec = false
+                        }
+                    },
+                )
+
+                2 -> MyTasksAndPublishTab(
+                    isSignedIn = currentSettings.sessionJwt.isNotBlank(),
+                    executions = executions,
+                    blueprints = blueprints,
+                    onOpenLogin = { showLoginDialog = true },
+                    onRefresh = { refreshPlatform() },
+                    onStartExecution = { ex ->
+                        scope.launch {
+                            runCatching {
+                                if (!remoteActive) onToggleRemote(true)
+                                apiClient.startExecution(ex.id)
+                                bannerMsg = "已触发本机执行任务 ${ex.id}"
+                                refreshPlatform()
+                            }.onFailure { err -> bannerMsg = "启动失败: ${err.message}" }
+                        }
+                    },
+                    onSubmitFeedback = { ex, note ->
+                        scope.launch {
+                            runCatching {
+                                val sub = apiClient.submitExecution(ex.id, note)
+                                val rev = sub.optString("review_status")
+                                val rw = sub.optInt("reward_amount_cents", 0)
+                                bannerMsg = if (rev == "approved" && rw > 0) {
+                                    "提交并自动验真通过！获得待领奖励金 ${fmtYuan(rw)}，前往「设备/钱包」领取"
+                                } else {
+                                    "反馈已提交，当前审核状态: $rev"
+                                }
+                                refreshPlatform()
+                            }.onFailure { err -> bannerMsg = "提交反馈失败: ${err.message}" }
+                        }
+                    },
+                    onAbandonExecution = { ex ->
+                        scope.launch {
+                            runCatching {
+                                apiClient.abandonExecution(ex.id)
+                                bannerMsg = "已放弃任务并释放名额"
+                                refreshPlatform()
+                            }.onFailure { err -> bannerMsg = "操作失败: ${err.message}" }
+                        }
+                    },
+                    onCreateBounty = { bpId, title, vis, quota, rewardCents, hwBonusCents ->
+                        scope.launch {
+                            runCatching {
+                                val bid = apiClient.createBounty(
+                                    blueprintId = bpId,
+                                    title = title,
+                                    description = "由 TouchLink App 端发布的悬赏任务",
+                                    visibility = vis,
+                                    quotaTotal = quota,
+                                    rewardCents = rewardCents,
+                                    hwBonusCents = hwBonusCents,
+                                )
+                                bannerMsg = "悬赏发布成功 ($bid)！已上架任务广场"
+                                refreshPlatform()
+                                selectedTab = 0
+                            }.onFailure { err -> bannerMsg = "发布悬赏失败: ${err.message}" }
+                        }
+                    },
+                )
+
+                else -> {
+                    // Tab 4: Scrollable Porcelain Light Wallet + Device & Local Agent Panel
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                    WalletAndAccountCard(
+                        isSignedIn = currentSettings.sessionJwt.isNotBlank(),
+                        userDisplayName = currentSettings.userDisplayName,
+                        userRole = currentSettings.userRole,
+                        wallet = wallet,
+                        hasUniHubToken = currentSettings.unihubAccessToken.isNotBlank(),
+                        onOpenLogin = { showLoginDialog = true },
+                        onLogout = {
+                            settingsStore.clearSession()
+                            currentSettings = settingsStore.load()
+                            bounties = emptyList()
+                            executions = emptyList()
+                            wallet = WalletSummary()
+                            bannerMsg = "已退出当前账号"
+                        },
+                        onClaimRewards = {
+                            scope.launch {
+                                runCatching {
+                                    val (cnt, total) = apiClient.claimRewards()
+                                    bannerMsg = "已领取 $cnt 笔奖励金，共 ${fmtYuan(total)} 入账可用余额！"
+                                    refreshPlatform()
+                                }.onFailure { err -> bannerMsg = "领取失败: ${err.message}" }
+                            }
+                        },
+                        onOpenStore = { cat -> storeDialogCategory = cat },
+                    )
+
+                    // Mode Switcher
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 RunMode.entries.forEach { mode ->
                     FilterChip(
                         selected = currentSettings.runMode == mode,
@@ -299,26 +735,30 @@ private fun MainScreen(
             // 1. Hardware & Permission Layer Status Card (A11y + ESP32)
             Card(
                 modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF162033))
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = TouchLinkColors.CardBg),
+                border = BorderStroke(1.dp, TouchLinkColors.CardBorder),
             ) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("L2 无障碍执行层", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text("L2 无障碍执行层", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = TouchLinkColors.InkPrimary)
                             Text(
                                 text = if (a11yConnected) "已启用 • 支持精简 UI 树与高效节点操控" else "未启用 • 纯净硬件模式（仅 ESP32）",
                                 fontSize = 12.sp,
-                                color = if (a11yConnected) Color(0xFF34D399) else Color(0xFFFBBF24)
+                                color = if (a11yConnected) TouchLinkColors.BrandDark else TouchLinkColors.GoldText
                             )
                         }
-                        OutlinedButton(onClick = onOpenA11ySettings) {
+                        OutlinedButton(onClick = onOpenA11ySettings, shape = RoundedCornerShape(10.dp)) {
                             Text(if (a11yConnected) "设置" else "去开启", fontSize = 12.sp)
                         }
                     }
+
+                    HorizontalDivider(color = TouchLinkColors.SubtleBg)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -326,23 +766,94 @@ private fun MainScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("L3 ESP32 硬件兜底 • 电量 $espBat", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text("L3 ESP32 硬件兜底 • 电量 $espBat", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = TouchLinkColors.InkPrimary)
                             Text(
-                                text = bleState.label,
+                                text = bleState.label + when {
+                                    espWifi.isConnected -> " · Wi-Fi: ${espWifi.ssid} (${espWifi.ip})"
+                                    espWifi.isConnecting -> " · Wi-Fi 连接中..."
+                                    bleState == BleConnState.READY -> " · Wi-Fi 未配网"
+                                    else -> ""
+                                },
                                 fontSize = 12.sp,
-                                color = if (bleState == BleConnState.READY) Color(0xFF34D399) else Color(0xFF94A3B8)
+                                color = if (bleState == BleConnState.READY) TouchLinkColors.BrandDark else TouchLinkColors.InkMuted
                             )
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             if (bleState == BleConnState.READY) {
-                                OutlinedButton(onClick = { ble.sendCommand("ping") }) {
+                                OutlinedButton(onClick = { ble.sendCommand("ping") }, shape = RoundedCornerShape(10.dp)) {
                                     Text("Ping", fontSize = 12.sp)
                                 }
                             }
-                            Button(onClick = {
-                                if (bleState == BleConnState.READY) ble.disconnect() else onRequestConnect()
-                            }) {
+                            Button(
+                                onClick = { if (bleState == BleConnState.READY) ble.disconnect() else onRequestConnect() },
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
                                 Text(if (bleState == BleConnState.READY) "断开" else "连接", fontSize = 12.sp)
+                            }
+                        }
+                    }
+
+                    // One-tap BLE / QR Wi-Fi Provisioning row for ESP32
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = onRequestScanQr,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                        ) {
+                            Text("扫背面码配对+配网", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onOpenProvision,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("蓝牙设置 Wi-Fi", fontSize = 12.sp, color = TouchLinkColors.BrandDark)
+                        }
+                    }
+
+                    // Official ESP32-S3 Hardware Purchase Banner (opens native in-app store!)
+                    Surface(
+                        onClick = { storeDialogCategory = "hardware" },
+                        shape = RoundedCornerShape(14.dp),
+                        color = TouchLinkColors.MintSoftBg,
+                        border = BorderStroke(1.dp, TouchLinkColors.MintSoftBorder),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = if (bleState == BleConnState.READY) "增购灵指官方 ESP32-S3 执行器" else "还没有灵指硬件？获取官方 ESP32-S3",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = TouchLinkColors.BrandDark,
+                                )
+                                Text(
+                                    text = "免 Root 物理级蓝牙触控 · 扫背面二维码秒连蓝牙与 Wi-Fi",
+                                    fontSize = 11.sp,
+                                    color = TouchLinkColors.InkSecondary,
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = TouchLinkColors.BrandMint,
+                            ) {
+                                Text(
+                                    text = "去购买 →",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                )
                             }
                         }
                     }
@@ -353,29 +864,31 @@ private fun MainScreen(
             if (currentSettings.runMode == RunMode.REMOTE_SERVER) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF162033))
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = TouchLinkColors.CardBg),
+                    border = BorderStroke(1.dp, TouchLinkColors.CardBorder),
                 ) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text("多租户 Server 反向长连接", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text("多租户 Server 反向长连接", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = TouchLinkColors.InkPrimary)
                                 Text(
                                     text = "${wsState.label} • ID: ${currentSettings.deviceId}",
                                     fontSize = 12.sp,
                                     color = when (wsState) {
-                                        WsConnState.REGISTERED -> Color(0xFF34D399)
-                                        WsConnState.CONNECTING, WsConnState.CONNECTED -> Color(0xFFFBBF24)
-                                        WsConnState.DISCONNECTED -> Color(0xFF94A3B8)
+                                        WsConnState.REGISTERED -> TouchLinkColors.BrandDark
+                                        WsConnState.CONNECTING, WsConnState.CONNECTED -> TouchLinkColors.GoldText
+                                        WsConnState.DISCONNECTED -> TouchLinkColors.InkMuted
                                     }
                                 )
                                 Text(
                                     text = currentSettings.serverWsUrl,
                                     fontSize = 11.sp,
-                                    color = Color(0xFF64748B)
+                                    color = TouchLinkColors.InkMuted
                                 )
                             }
                         }
@@ -387,17 +900,19 @@ private fun MainScreen(
                             Button(
                                 onClick = { onToggleRemote(!remoteActive) },
                                 modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
                                 colors = if (remoteActive) {
-                                    ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
+                                    ButtonDefaults.buttonColors(containerColor = TouchLinkColors.InkSecondary)
                                 } else {
-                                    ButtonDefaults.buttonColors()
+                                    ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint)
                                 }
                             ) {
                                 Text(if (remoteActive) "停止远程托管" else "接入 Server 托管")
                             }
                             Button(
                                 onClick = onStopTask,
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.RoseSolid)
                             ) {
                                 Text("急停")
                             }
@@ -409,13 +924,15 @@ private fun MainScreen(
                         ) {
                             OutlinedButton(
                                 onClick = onSelfTest,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
                             ) {
                                 Text("本机混合自检", fontSize = 12.sp)
                             }
                             OutlinedButton(
                                 onClick = onAttachProjection,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(10.dp),
                             ) {
                                 Text(if (sessionActive) "录屏兜底已挂载" else "挂载录屏(纯净机)", fontSize = 12.sp)
                             }
@@ -424,7 +941,7 @@ private fun MainScreen(
                         Text(
                             text = statusText,
                             fontSize = 12.sp,
-                            color = Color(0xFF38BDF8)
+                            color = TouchLinkColors.CyanText
                         )
                     }
                 }
@@ -432,16 +949,18 @@ private fun MainScreen(
                 // Upgraded Local Standalone Hybrid Agent Card (Cloud API + L1/L2/L3 + SoM)
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF162033))
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = TouchLinkColors.CardBg),
+                    border = BorderStroke(1.dp, TouchLinkColors.CardBorder),
                 ) {
-                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text("本机混合自主 Agent (${currentSettings.model})", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                                Text("本机混合自主 Agent (${currentSettings.model})", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = TouchLinkColors.InkPrimary)
                                 Text(
                                     text = when {
                                         a11yConnected && bleState == BleConnState.READY -> "L1 Intent + L2 无障碍 SoM + L3 ESP32 全通道就绪"
@@ -450,12 +969,12 @@ private fun MainScreen(
                                         else -> "请先开启 L2 无障碍服务或连接 ESP32 硬件"
                                     },
                                     fontSize = 11.sp,
-                                    color = if (a11yConnected || bleState == BleConnState.READY) Color(0xFF34D399) else Color(0xFFFBBF24)
+                                    color = if (a11yConnected || bleState == BleConnState.READY) TouchLinkColors.BrandDark else TouchLinkColors.GoldText
                                 )
                             }
                             if (sessionActive) {
                                 TextButton(onClick = onCloseSession) {
-                                    Text("退出待命", color = Color(0xFF94A3B8), fontSize = 12.sp)
+                                    Text("退出待命", color = TouchLinkColors.InkMuted, fontSize = 12.sp)
                                 }
                             }
                         }
@@ -480,6 +999,7 @@ private fun MainScreen(
                             onValueChange = { goalText = it },
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text("输入任意跨 App 任务目标") },
+                            shape = RoundedCornerShape(12.dp),
                             maxLines = 2
                         )
                         Row(
@@ -496,13 +1016,15 @@ private fun MainScreen(
                             Button(
                                 onClick = { onRunOrAuthorize(goalText) },
                                 enabled = canLaunch,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
                             ) {
                                 Text(btnLabel)
                             }
                             Button(
                                 onClick = onStopTask,
-                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.RoseSolid)
                             ) {
                                 Text("急停")
                             }
@@ -514,29 +1036,29 @@ private fun MainScreen(
                                     if (lastThought.isNotBlank()) append("思考: $lastThought")
                                 }.trim(),
                                 fontSize = 11.sp,
-                                color = Color(0xFF38BDF8)
+                                color = TouchLinkColors.CyanText
                             )
                         }
                     }
                 }
             }
 
-            // 3. Live Log
+            // 3. Compact Live Log Card (Clean Light Terminal)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("实时运行日志", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                TextButton(onClick = { AgentRuntime.clearLogs() }) { Text("清空") }
+                Text("实时运行日志", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = TouchLinkColors.InkPrimary)
+                TextButton(onClick = { AgentRuntime.clearLogs() }) { Text("清空", fontSize = 12.sp) }
             }
 
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .background(Color(0xFF0B1120), RoundedCornerShape(10.dp))
-                    .padding(10.dp),
+                    .height(190.dp)
+                    .background(TouchLinkColors.CardBg, RoundedCornerShape(16.dp))
+                    .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 items(logs.asReversed()) { line ->
@@ -545,17 +1067,117 @@ private fun MainScreen(
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
                         color = when (line.tag) {
-                            "WS", "RPC" -> Color(0xFFA78BFA)
-                            "L1", "L2", "A11Y" -> Color(0xFF34D399)
-                            "L3", "RTR" -> Color(0xFFFBBF24)
-                            "MEM", "RFL", "ACT" -> Color(0xFF38BDF8)
-                            "TX" -> Color(0xFF38BDF8)
-                            else -> Color(0xFFCBD5E1)
+                            "WS", "RPC" -> TouchLinkColors.CyanText
+                            "L1", "L2", "A11Y" -> TouchLinkColors.BrandDark
+                            "L3", "RTR" -> TouchLinkColors.GoldText
+                            else -> TouchLinkColors.InkSecondary
                         }
                     )
                 }
             }
+                    }
+                }
+            }
         }
+    }
+
+    if (provReq.open) {
+        EspWifiProvisionDialog(
+            ble = ble,
+            initialSsid = provReq.ssid,
+            initialPassword = provReq.password,
+            autoScanOnReady = provReq.autoScan,
+            defaultServerUrl = "wss://touchlink.quukk.com/ws/v1/device",
+            onRequestBleConnect = onRequestConnect,
+            onRequestScanQr = onRequestScanQr,
+            onOpenBuyHardware = {
+                onDismissProvision()
+                storeDialogCategory = "hardware"
+            },
+            onDismiss = onDismissProvision,
+        )
+    }
+
+    storeDialogCategory?.let { initCat ->
+        TouchLinkStoreDialog(
+            apiClient = apiClient,
+            isSignedIn = currentSettings.sessionJwt.isNotBlank(),
+            initialCategory = initCat,
+            onRequireLogin = {
+                storeDialogCategory = null
+                showLoginDialog = true
+            },
+            onPaidSuccess = { msg ->
+                storeDialogCategory = null
+                bannerMsg = msg
+                refreshPlatform()
+            },
+            onDismiss = { storeDialogCategory = null },
+        )
+    }
+
+    if (showLoginDialog) {
+        UniHubLoginDialog(
+            authConfig = authConfig,
+            defaultOrigin = currentSettings.unihubOrigin,
+            defaultAppId = currentSettings.unihubAppId,
+            busy = loginBusy,
+            errorText = loginErr,
+            onDismiss = { showLoginDialog = false },
+            onUniHubPasswordLogin = { origin, appId, idType, identifier, password ->
+                scope.launch {
+                    loginBusy = true
+                    loginErr = ""
+                    runCatching {
+                        val res = apiClient.loginWithUniHubPassword(origin, appId, idType, identifier, password)
+                        val updated = settingsStore.load().copy(
+                            sessionJwt = res.sessionJwt,
+                            unihubAccessToken = res.unihubAccessToken,
+                            unihubOrigin = origin,
+                            unihubAppId = appId,
+                            userDisplayName = res.displayName,
+                            userRole = res.role,
+                            deviceId = res.deviceId,
+                            deviceToken = res.deviceToken,
+                        )
+                        settingsStore.save(updated)
+                        currentSettings = updated
+                        wallet = res.wallet
+                        showLoginDialog = false
+                        bannerMsg = "UniHub 登录成功！已自动绑定本机 (${res.deviceId})"
+                        refreshPlatform()
+                    }.onFailure { err ->
+                        loginErr = err.message ?: "UniHub 登录失败"
+                    }
+                    loginBusy = false
+                }
+            },
+            onDevLogin = { username ->
+                scope.launch {
+                    loginBusy = true
+                    loginErr = ""
+                    runCatching {
+                        val res = apiClient.devLogin(username)
+                        val updated = settingsStore.load().copy(
+                            sessionJwt = res.sessionJwt,
+                            userDisplayName = res.displayName,
+                            userRole = res.role,
+                            deviceId = res.deviceId,
+                            deviceToken = res.deviceToken,
+                        )
+                        settingsStore.save(updated)
+                        currentSettings = updated
+                        wallet = res.wallet
+                        showLoginDialog = false
+                        bannerMsg = "已登录 ${res.displayName}，自动绑定设备 ${res.deviceId}"
+                        refreshPlatform()
+                    }.onFailure { err ->
+                        loginErr = err.message ?: "演示登录失败"
+                    }
+                    loginBusy = false
+                }
+            },
+        )
     }
 
     if (showSettings) {

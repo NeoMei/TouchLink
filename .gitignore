@@ -17,10 +17,19 @@ android_agent/local.properties
 agent_server/.venv/
 agent_server/.pytest_cache/
 agent_server/*.db
+agent_server/*.db-shm
+agent_server/*.db-wal
 agent_server/.env
 agent_server/outbox/
+agent_server/data/
+agent_server/server.log
 __pycache__/
 *.pyc
+
+# Web Console build artifacts
+web_console/node_modules/
+web_console/dist/
+web_console/*.tsbuildinfo
 
 # Local ESP32 starter experiments (excluded from TouchLink repo)
 hello_esp32s3/
