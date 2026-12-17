@@ -21,7 +21,7 @@ enum class LlmProvider(val displayName: String) {
 
 data class AgentSettings(
     val runMode: RunMode = RunMode.REMOTE_SERVER,
-    val serverWsUrl: String = "ws://192.168.1.100:8000/ws/v1/device",
+    val serverWsUrl: String = "wss://touchlink.quukk.com/ws/v1/device",
     val deviceId: String = "",
     val deviceToken: String = "",
     val poolName: String = "standard",
@@ -36,8 +36,8 @@ data class AgentSettings(
     // Platform & UniHub unified session
     val sessionJwt: String = "",
     val unihubAccessToken: String = "",
-    val unihubOrigin: String = "",
-    val unihubAppId: String = "",
+    val unihubOrigin: String = "https://unihub.quukk.com",
+    val unihubAppId: String = "909e1319-20f9-492c-a659-5d3d24bdcf9a",
     val userDisplayName: String = "",
     val userRole: String = "",
 ) {

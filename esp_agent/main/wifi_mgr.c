@@ -30,7 +30,7 @@ static const char *TAG = "wifi_mgr";
 #define CONNECT_TIMEOUT_US      (12LL * 1000000LL)
 #define MANUAL_AUTH_PAUSE_US    (20LL * 1000000LL)
 
-#define DEFAULT_SRV_URL         "ws://192.168.1.100:8000/ws/v1/device"
+#define DEFAULT_SRV_URL         "wss://touchlink.quukk.com/ws/v1/device"
 #define DEFAULT_SRV_DEVID       "touchlink-esp-01"
 #define DEFAULT_SRV_TOKEN       "devtok_esp_local_dev_token"
 
@@ -322,7 +322,9 @@ static void load_nvs_config(void)
 
     /* 3. Server config */
     size_t len = sizeof(s_srv_cfg.ws_url);
-    if (nvs_get_str(h, "srv_url", s_srv_cfg.ws_url, &len) != ESP_OK || s_srv_cfg.ws_url[0] == '\0') {
+    if (nvs_get_str(h, "srv_url", s_srv_cfg.ws_url, &len) != ESP_OK ||
+        s_srv_cfg.ws_url[0] == '\0' ||
+        strcmp(s_srv_cfg.ws_url, "ws://192.168.1.100:8000/ws/v1/device") == 0) {
         snprintf(s_srv_cfg.ws_url, sizeof(s_srv_cfg.ws_url), "%s", DEFAULT_SRV_URL);
     }
     len = sizeof(s_srv_cfg.device_id);

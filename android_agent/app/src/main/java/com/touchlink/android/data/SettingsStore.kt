@@ -24,10 +24,18 @@ class SettingsStore(context: Context) {
         val provider = runCatching { LlmProvider.valueOf(providerName ?: "") }
             .getOrDefault(LlmProvider.OPENAI_COMPAT)
 
+        val rawWsUrl = prefs.getString("server_ws_url", "wss://touchlink.quukk.com/ws/v1/device")
+            ?.trim()
+            .orEmpty()
+        val effectiveWsUrl = if (rawWsUrl.isEmpty() || rawWsUrl == "ws://192.168.1.100:8000/ws/v1/device") {
+            "wss://touchlink.quukk.com/ws/v1/device"
+        } else {
+            rawWsUrl
+        }
+
         return AgentSettings(
             runMode = runMode,
-            serverWsUrl = prefs.getString("server_ws_url", "ws://192.168.1.100:8000/ws/v1/device")
-                ?: "ws://192.168.1.100:8000/ws/v1/device",
+            serverWsUrl = effectiveWsUrl,
             deviceId = deviceId,
             deviceToken = prefs.getString("device_token", "") ?: "",
             poolName = prefs.getString("pool_name", "standard") ?: "standard",
@@ -43,8 +51,10 @@ class SettingsStore(context: Context) {
                 ?: "打开设置查看当前电池电量",
             sessionJwt = prefs.getString("session_jwt", "") ?: "",
             unihubAccessToken = prefs.getString("unihub_access_token", "") ?: "",
-            unihubOrigin = prefs.getString("unihub_origin", "") ?: "",
-            unihubAppId = prefs.getString("unihub_app_id", "") ?: "",
+            unihubOrigin = prefs.getString("unihub_origin", "https://unihub.quukk.com")
+                ?.ifBlank { "https://unihub.quukk.com" } ?: "https://unihub.quukk.com",
+            unihubAppId = prefs.getString("unihub_app_id", "909e1319-20f9-492c-a659-5d3d24bdcf9a")
+                ?.ifBlank { "909e1319-20f9-492c-a659-5d3d24bdcf9a" } ?: "909e1319-20f9-492c-a659-5d3d24bdcf9a",
             userDisplayName = prefs.getString("user_display_name", "") ?: "",
             userRole = prefs.getString("user_role", "") ?: "",
         )
