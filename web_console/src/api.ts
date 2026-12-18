@@ -130,7 +130,7 @@ export interface WeChatCsWorkspace {
   new_mcp_token: string | null
   rules: WeChatCsRule[]
   logs: WeChatCsLog[]
-  devices: Array<{ id: string; model_name: string; status: string; ws_connected: boolean; esp32_ready: boolean }>
+  devices: Array<{ id: string; device_type?: string; model_name: string; status: string; ws_connected: boolean; esp32_ready: boolean }>
   mcp_tools: Array<{ name: string; description: string }>
 }
 
@@ -245,6 +245,7 @@ export interface Submission {
 
 export interface DeviceItem {
   id: string
+  device_type?: 'phone' | 'esp32' | string
   pool_name: string
   trust_tier: string
   model_name: string

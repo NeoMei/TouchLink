@@ -11,7 +11,7 @@ from sqlalchemy import or_, select
 
 from app.core.auth import get_current_tenant
 from app.core.protocol import ObservationEnvelope
-from app.db.models import AppGroup, Device, Task, Tenant
+from app.db.models import AppGroup, Device, Task, Tenant, resolve_device_type
 from app.gateway.ws_hub import RpcCallError
 from app.handlers.agentic_brain import format_compact_ui_tree
 
@@ -249,6 +249,7 @@ async def _dispatch_mcp_tool(
             devs = [
                 {
                     "device_id": d.id,
+                    "device_type": resolve_device_type(d),
                     "pool_name": d.pool_name,
                     "online": d.id in online_set,
                     "status": d.status,

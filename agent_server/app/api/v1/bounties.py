@@ -26,6 +26,7 @@ from app.db.models import (
     Tenant,
     User,
     Wallet,
+    resolve_device_type,
     utcnow,
 )
 from app.services.wallet_ledger import (
@@ -192,10 +193,19 @@ async def get_dashboard_overview(
         for g in (await session.execute(select(AppGroup))).scalars().all()
     }
 
+    online_phones = sum(1 for d in devices if d.id in online_ids and resolve_device_type(d) == "phone")
+    online_esp32 = sum(1 for d in devices if d.id in online_ids and resolve_device_type(d) == "esp32")
+    total_phones = sum(1 for d in devices if resolve_device_type(d) == "phone")
+    total_esp32 = sum(1 for d in devices if resolve_device_type(d) == "esp32")
+
     return {
         "metrics": {
             "total_devices": len(devices),
             "online_devices": len(online_ids),
+            "total_phones": total_phones,
+            "online_phones": online_phones,
+            "total_esp32": total_esp32,
+            "online_esp32": online_esp32,
             "esp32_ready_devices": sum(1 for d in devices if d.esp32_touch_ready or d.esp32_ready),
             "total_blueprints": bp_count,
             "published_bounties": bounty_published,
@@ -1048,6 +1058,7 @@ async def list_console_devices(
     return [
         {
             "id": d.id,
+            "device_type": resolve_device_type(d),
             "owner_user_id": d.owner_user_id,
             "pool_name": d.pool_name,
             "trust_tier": d.trust_tier,

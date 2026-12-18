@@ -435,11 +435,14 @@ export function WeChatCsPanel({
                   className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-900"
                 >
                   <option value="">自动选择在线节点</option>
-                  {ws.devices.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.id} ({d.model_name || 'Android'} · {d.ws_connected ? '在线' : '离线'})
-                    </option>
-                  ))}
+                  {ws.devices.map((d) => {
+                    const isEsp = d.device_type === 'esp32' || (d.model_name || '').toLowerCase().includes('esp32')
+                    return (
+                      <option key={d.id} value={d.id}>
+                        {isEsp ? '[ESP32]' : '[手机]'} {d.id} ({d.model_name || (isEsp ? 'ESP32-S3' : 'Android')} · {d.ws_connected ? '在线' : '离线'})
+                      </option>
+                    )
+                  })}
                 </select>
               </div>
               <div>

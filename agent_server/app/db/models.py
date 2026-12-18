@@ -70,6 +70,7 @@ class Device(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     tenant_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("tenants.id"), nullable=True, index=True)
     pool_name: Mapped[str] = mapped_column(String(64), default="standard", index=True)
+    device_type: Mapped[str] = mapped_column(String(24), default="", index=True)  # phone | esp32
     token_hash: Mapped[str] = mapped_column(String(128), index=True)
     model_name: Mapped[str] = mapped_column(String(128), default="")
     android_api: Mapped[int] = mapped_column(Integer, default=0)
@@ -89,6 +90,46 @@ class Device(Base):
     auto_accept_bounties: Mapped[bool] = mapped_column(Boolean, default=False)
     last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+def infer_device_type(
+    device_type: str = "",
+    *,
+    model_name: str = "",
+    android_api: int = 0,
+    capabilities: list[str] | None = None,
+    pool_name: str = "",
+    device_id: str = "",
+) -> str:
+    raw = (device_type or "").strip().lower()
+    if raw in ("esp32", "esp", "hardware", "standalone_hw"):
+        return "esp32"
+    if raw in ("phone", "android", "mobile"):
+        return "phone"
+
+    caps = set(capabilities or [])
+    if "standalone_hw" in caps:
+        return "esp32"
+    if android_api > 0 or "a11y" in caps or "screencap" in caps:
+        return "phone"
+    model_l = (model_name or "").lower()
+    id_l = (device_id or "").lower()
+    if "esp32" in model_l or "esp32" in id_l or "esp-" in id_l or "esp_" in id_l:
+        return "esp32"
+    if pool_name == "clean_hw" and android_api == 0:
+        return "esp32"
+    return "phone"
+
+
+def resolve_device_type(device: Device) -> str:
+    return infer_device_type(
+        getattr(device, "device_type", "") or "",
+        model_name=device.model_name or "",
+        android_api=int(device.android_api or 0),
+        capabilities=device.capabilities or [],
+        pool_name=device.pool_name or "",
+        device_id=device.id or "",
+    )
 
 
 class DigestBatch(Base):

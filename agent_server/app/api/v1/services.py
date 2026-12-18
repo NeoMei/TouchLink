@@ -17,6 +17,7 @@ from app.db.models import (
     Task,
     User,
     WeChatCsEventLog,
+    resolve_device_type,
     utcnow,
 )
 from app.services.wechat_cs_engine import (
@@ -248,6 +249,7 @@ async def get_wechat_cs_workspace(
     all_devs = [
         {
             "id": d.id,
+            "device_type": resolve_device_type(d),
             "model_name": d.model_name,
             "status": d.status,
             "ws_connected": ws_hub.is_connected(d.id),

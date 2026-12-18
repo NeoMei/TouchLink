@@ -93,6 +93,7 @@ export default function App() {
   const [executions, setExecutions] = useState<ExecutionSummary[]>([])
   const [submissions, setSubmissions] = useState<Submission[]>([])
   const [devices, setDevices] = useState<DeviceItem[]>([])
+  const [deviceFilter, setDeviceFilter] = useState<'all' | 'phone' | 'esp32'>('all')
   const [walletDetail, setWalletDetail] = useState<{
     wallet: WalletInfo
     claimable_submissions: any[]
@@ -459,8 +460,36 @@ export default function App() {
     },
   ]
 
+  const isEsp32Device = (d: Pick<DeviceItem, 'id' | 'device_type' | 'model_name' | 'android_api' | 'capabilities' | 'pool_name'>) => {
+    if (d.device_type === 'esp32') return true
+    if (d.device_type === 'phone') return false
+    const caps = d.capabilities || []
+    if (caps.includes('standalone_hw')) return true
+    if ((d.android_api || 0) > 0 || caps.includes('a11y') || caps.includes('screencap')) return false
+    const m = (d.model_name || '').toLowerCase()
+    const id = (d.id || '').toLowerCase()
+    return m.includes('esp32') || id.includes('esp32') || id.includes('esp-') || id.includes('esp_') || d.pool_name === 'clean_hw'
+  }
+
   const activeNav = navGroups.flatMap((g) => g.items).find((i) => i.id === section)
   const onlineDevices = devices.filter((d) => d.ws_connected)
+  const onlinePhones = onlineDevices.filter((d) => !isEsp32Device(d))
+  const onlineEsp32 = onlineDevices.filter((d) => isEsp32Device(d))
+  const totalPhones = devices.filter((d) => !isEsp32Device(d)).length
+  const totalEsp32 = devices.filter((d) => isEsp32Device(d)).length
+  const onlineSummaryText =
+    onlineDevices.length === 0
+      ? '暂无在线设备'
+      : onlinePhones.length > 0 && onlineEsp32.length > 0
+        ? `${onlinePhones.length} 手机 · ${onlineEsp32.length} ESP32 在线`
+        : onlinePhones.length > 0
+          ? `${onlinePhones.length} 台手机在线就绪`
+          : `${onlineEsp32.length} 台 ESP32 在线就绪`
+  const filteredDevices = devices.filter((d) => {
+    if (deviceFilter === 'esp32') return isEsp32Device(d)
+    if (deviceFilter === 'phone') return !isEsp32Device(d)
+    return true
+  })
   const videoBounty = bounties.find((b) => b.blueprint_code === 'wechat_video_archive')
 
   return (
@@ -495,7 +524,7 @@ export default function App() {
                   onlineDevices.length > 0 ? 'bg-emerald-500 shadow-[0_0_0_3px_rgba(16,185,129,0.2)]' : 'bg-slate-300'
                 }`}
               />
-              {onlineDevices.length > 0 ? `${onlineDevices.length} 台手机在线就绪` : '暂无在线手机'}
+              <span className="truncate">{onlineSummaryText}</span>
             </span>
             <ArrowUpRight className="h-3.5 w-3.5 opacity-60" />
           </button>
@@ -622,8 +651,21 @@ export default function App() {
                     </div>
                     <p className="mt-1 text-xs leading-relaxed text-slate-600">
                       {onlineDevices.length > 0
-                        ? `当前在线节点：${onlineDevices.map((d) => `${d.model_name || d.id}${d.esp32_ready ? ' (ESP32 物理触控已连)' : ''}`).join(' · ')}`
-                        : '打开手机 TouchLink App 并接入托管，即可立即承接任务并查看每一步截屏回放。'}
+                        ? `当前在线节点：${onlineDevices
+                            .map((d) => {
+                              const esp = isEsp32Device(d)
+                              const tag = esp ? '[ESP32]' : '[手机]'
+                              const sub = esp
+                                ? d.esp32_touch_ready || d.esp32_ready
+                                  ? ' (BLE HID 已连)'
+                                  : ' (BLE 待配对)'
+                                : d.esp32_ready
+                                  ? ' (已配 ESP32 触控)'
+                                  : ''
+                              return `${tag} ${d.model_name || d.id}${sub}`
+                            })
+                            .join(' · ')}`
+                        : '打开手机 TouchLink App 或接入 ESP32-S3 硬件节点，即可承接任务并查看执行状态。'}
                     </p>
                   </div>
                 </div>
@@ -655,9 +697,9 @@ export default function App() {
                 <StatCard
                   icon={Smartphone}
                   iconTone="bg-emerald-50 text-emerald-600"
-                  label="在线真机 / 设备总数"
+                  label="在线设备 / 设备总数"
                   value={`${overview.metrics.online_devices} / ${overview.metrics.total_devices}`}
-                  sub={`ESP32-S3 硬件就绪 ${overview.metrics.esp32_ready_devices} 台`}
+                  sub={`手机 ${overview.metrics.online_phones ?? onlinePhones.length}/${overview.metrics.total_phones ?? totalPhones} · ESP32 ${overview.metrics.online_esp32 ?? onlineEsp32.length}/${overview.metrics.total_esp32 ?? totalEsp32}`}
                 />
                 <StatCard
                   icon={Layers}
@@ -1077,58 +1119,128 @@ export default function App() {
 
           {/* ==================== 6. DEVICES ==================== */}
           {section === 'devices' && (
-            <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
-              {devices.map((d) => (
-                <div key={d.id} className="tl-card tl-card-hover space-y-4 rounded-3xl p-6 text-xs">
-                  <div className="flex items-start justify-between">
-                    <div className="flex items-center gap-3">
-                      <div className={`flex h-10 w-10 items-center justify-center rounded-2xl ${d.ws_connected ? 'bg-emerald-50 text-emerald-600' : 'bg-slate-100 text-slate-400'}`}>
-                        <Smartphone className="h-5 w-5" />
-                      </div>
-                      <div>
-                        <div className="font-bold text-slate-900">{d.model_name || d.id}</div>
-                        <div className="font-mono text-[11px] text-slate-400">{d.id}</div>
-                      </div>
-                    </div>
-                    <StatusBadge status={d.ws_connected ? d.status : 'offline'} />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2 rounded-2xl bg-slate-50 p-3">
-                    <div>
-                      <div className="text-[10px] text-slate-400">归属设备池</div>
-                      <div className="mt-0.5 font-semibold text-slate-700">
-                        {d.pool_name === 'clean_hw' ? '纯净硬件池' : '标准混合池'}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[10px] text-slate-400">ESP32-S3 HID</div>
-                      <div className="mt-0.5 flex items-center gap-1 font-semibold text-emerald-700">
-                        <Cpu className="h-3.5 w-3.5" />
-                        {d.esp32_touch_ready || d.esp32_ready ? `就绪 (${d.esp32_battery >= 0 ? `${d.esp32_battery}%` : '已连'})` : '未连接'}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between text-[11px] text-slate-500">
-                    <span className="flex items-center gap-1">
-                      <Wifi className="h-3.5 w-3.5 text-cyan-600" /> {d.ws_connected ? 'WS 长连接正常' : '已离线'}
-                    </span>
-                    {d.phone_battery >= 0 && (
-                      <span className="flex items-center gap-1 tabular-nums">
-                        <BatteryCharging className="h-3.5 w-3.5 text-emerald-600" /> 手机 {d.phone_battery}%
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap gap-1.5">
-                    {d.capabilities.map((c) => (
-                      <span key={c} className="rounded-lg bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-600">
-                        {c}
-                      </span>
-                    ))}
-                  </div>
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(
+                    [
+                      { id: 'all', label: `全部设备 (${devices.length})` },
+                      { id: 'phone', label: `手机节点 (${totalPhones})` },
+                      { id: 'esp32', label: `ESP32 硬件 (${totalEsp32})` },
+                    ] as const
+                  ).map((tab) => (
+                    <button
+                      key={tab.id}
+                      onClick={() => setDeviceFilter(tab.id)}
+                      className={`rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
+                        deviceFilter === tab.id
+                          ? 'bg-emerald-600 text-white shadow-xs'
+                          : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
                 </div>
-              ))}
+                <div className="text-xs text-slate-500">
+                  在线统计：<span className="font-semibold text-emerald-700">{onlinePhones.length} 台手机</span> ·{' '}
+                  <span className="font-semibold text-cyan-700">{onlineEsp32.length} 台 ESP32</span>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-5 md:grid-cols-3">
+                {filteredDevices.map((d) => {
+                  const esp = isEsp32Device(d)
+                  return (
+                    <div key={d.id} className="tl-card tl-card-hover space-y-4 rounded-3xl p-6 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-3">
+                          <div
+                            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl ${
+                              d.ws_connected
+                                ? esp
+                                  ? 'bg-cyan-50 text-cyan-600'
+                                  : 'bg-emerald-50 text-emerald-600'
+                                : 'bg-slate-100 text-slate-400'
+                            }`}
+                          >
+                            {esp ? <Cpu className="h-5 w-5" /> : <Smartphone className="h-5 w-5" />}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate font-bold text-slate-900">{d.model_name || d.id}</span>
+                              <span
+                                className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                                  esp
+                                    ? 'bg-cyan-50 text-cyan-700 ring-1 ring-cyan-200/80'
+                                    : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/80'
+                                }`}
+                              >
+                                {esp ? 'ESP32 硬件' : 'Android 手机'}
+                              </span>
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-400">{d.id}</div>
+                          </div>
+                        </div>
+                        <StatusBadge status={d.ws_connected ? d.status : 'offline'} />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 rounded-2xl bg-slate-50 p-3">
+                        <div>
+                          <div className="text-[10px] text-slate-400">归属设备池</div>
+                          <div className="mt-0.5 font-semibold text-slate-700">
+                            {d.pool_name === 'clean_hw' ? '纯净硬件池' : '标准混合池'}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-[10px] text-slate-400">{esp ? 'BLE HID 通道' : '外接 ESP32 HID'}</div>
+                          <div
+                            className={`mt-0.5 flex items-center gap-1 font-semibold ${
+                              d.esp32_touch_ready || d.esp32_ready ? 'text-emerald-700' : 'text-slate-500'
+                            }`}
+                          >
+                            <Cpu className="h-3.5 w-3.5" />
+                            {esp
+                              ? d.esp32_touch_ready || d.esp32_ready
+                                ? '已配对手机'
+                                : '待机广播'
+                              : d.esp32_touch_ready || d.esp32_ready
+                                ? `就绪 (${d.esp32_battery >= 0 ? `${d.esp32_battery}%` : '已连'})`
+                                : '未连接'}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between text-[11px] text-slate-500">
+                        <span className="flex items-center gap-1">
+                          <Wifi className="h-3.5 w-3.5 text-cyan-600" /> {d.ws_connected ? 'WS 长连接正常' : '已离线'}
+                        </span>
+                        {esp ? (
+                          d.esp32_battery >= 0 && (
+                            <span className="flex items-center gap-1 tabular-nums">
+                              <BatteryCharging className="h-3.5 w-3.5 text-cyan-600" /> ESP32 {d.esp32_battery}%
+                            </span>
+                          )
+                        ) : (
+                          d.phone_battery >= 0 && (
+                            <span className="flex items-center gap-1 tabular-nums">
+                              <BatteryCharging className="h-3.5 w-3.5 text-emerald-600" /> 手机 {d.phone_battery}%
+                            </span>
+                          )
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5">
+                        {d.capabilities.map((c) => (
+                          <span key={c} className="rounded-lg bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-600">
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
             </div>
           )}
 

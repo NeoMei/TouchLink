@@ -105,6 +105,7 @@ static void send_device_register(void)
     cJSON *params = cJSON_AddObjectToObject(root, "params");
     cJSON_AddStringToObject(params, "device_id", cfg.device_id);
     cJSON_AddStringToObject(params, "pool_name", "clean_hw");
+    cJSON_AddStringToObject(params, "device_type", "esp32");
     cJSON_AddStringToObject(params, "model", "TouchLink-ESP32S3");
     cJSON_AddNumberToObject(params, "android_api", 0);
     cJSON_AddNumberToObject(params, "screen_w", 1000);

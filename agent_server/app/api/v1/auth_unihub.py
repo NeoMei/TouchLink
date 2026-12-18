@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.auth import get_current_user, get_db_session
 from app.core.security import create_session_token, generate_token, hash_secret
-from app.db.models import Device, Tenant, User
+from app.db.models import Device, Tenant, User, resolve_device_type
 from app.services.unihub_client import UniHubClient, UniHubError
 from app.services.wallet_ledger import ensure_wallet
 
@@ -488,6 +488,7 @@ async def get_me(
     devices = [
         {
             "id": d.id,
+            "device_type": resolve_device_type(d),
             "model_name": d.model_name,
             "status": d.status,
             "pool_name": d.pool_name,

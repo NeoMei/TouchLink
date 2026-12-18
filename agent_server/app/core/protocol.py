@@ -57,6 +57,7 @@ class ObservationEnvelope(BaseModel):
 class DeviceRegisterParams(BaseModel):
     device_id: str
     pool_name: str = "standard"
+    device_type: str = ""  # phone | esp32
     model: str = ""
     android_api: int = 0
     screen_w: int = 1080

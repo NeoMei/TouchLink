@@ -35,6 +35,7 @@ class DatabaseManager:
             # Lightweight idempotent column upgrades for existing local SQLite / Postgres DBs
             additive_columns: dict[str, list[tuple[str, str]]] = {
                 "devices": [
+                    ("device_type", "VARCHAR(24) DEFAULT ''"),
                     ("owner_user_id", "VARCHAR(36)"),
                     ("trust_tier", "VARCHAR(32) DEFAULT 'standard'"),
                     ("auto_accept_bounties", "BOOLEAN DEFAULT 0"),

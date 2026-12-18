@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.auth import get_current_tenant, get_db_session, require_admin
 from app.core.security import generate_token, hash_secret
-from app.db.models import Device, Tenant
+from app.db.models import Device, Tenant, resolve_device_type
 
 router = APIRouter(prefix="/api/v1/devices", tags=["devices"])
 
@@ -72,6 +72,7 @@ async def list_devices(
         results.append(
             {
                 "device_id": d.id,
+                "device_type": resolve_device_type(d),
                 "tenant_id": d.tenant_id,
                 "scope": "dedicated" if is_dedicated else "shared",
                 "pool_name": d.pool_name,

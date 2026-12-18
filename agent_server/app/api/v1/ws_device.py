@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from app.config import settings
 from app.core.protocol import DeviceEventPush, DeviceHeartbeatParams, DeviceRegisterParams
 from app.core.security import constant_time_equals, hash_secret
-from app.db.models import Device, utcnow
+from app.db.models import Device, infer_device_type, utcnow
 
 logger = logging.getLogger("agent_server.ws_device")
 
@@ -96,6 +96,14 @@ async def device_ws_endpoint(
                         dev_row = await db_sess.get(Device, device_id)
                         if dev_row is not None:
                             dev_row.pool_name = reg.pool_name or dev_row.pool_name
+                            dev_row.device_type = infer_device_type(
+                                reg.device_type,
+                                model_name=reg.model,
+                                android_api=reg.android_api,
+                                capabilities=reg.capabilities,
+                                pool_name=dev_row.pool_name,
+                                device_id=device_id,
+                            )
                             dev_row.model_name = reg.model
                             dev_row.android_api = reg.android_api
                             dev_row.screen_w = reg.screen_w

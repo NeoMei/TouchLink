@@ -283,6 +283,7 @@ class ServerWsClient(
         val params = JSONObject().apply {
             put("device_id", s.deviceId)
             put("pool_name", s.poolName)
+            put("device_type", "phone")
             put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
             put("android_api", Build.VERSION.SDK_INT)
             put("screen_w", w)
