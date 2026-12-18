@@ -98,6 +98,9 @@ class Settings(BaseSettings):
         """Fail fast on insecure defaults when APP_ENV=prod."""
         if not self.is_prod:
             return
+        if (self.unihub_origin.strip().rstrip("/").lower() == "https://unihub.quukk.com"
+                and self.unihub_app_id.strip() != "d68c0fb2-2465-4d8d-bb69-8db65d921602"):
+            raise RuntimeError("TouchLink requires its own registered UNIHUB_APP_ID")
         if not self.admin_api_key or self.admin_api_key == "dev-admin-key" or len(self.admin_api_key) < 16:
             raise RuntimeError("APP_ENV=prod requires a strong ADMIN_API_KEY (>= 16 chars, not dev-admin-key)")
         if self.bootstrap_demo_data:

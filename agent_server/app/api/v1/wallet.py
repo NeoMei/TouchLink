@@ -133,6 +133,7 @@ async def proxy_unihub_device_topup(
     client = _get_unihub_client(request)
     idem = req.idempotency_key.strip() or secrets.token_hex(16)
     try:
+        await client.require_device_owner(req.unihub_access_token, user.unihub_user_id)
         data = await client.create_device_topup(
             device_bearer=req.unihub_access_token,
             provider=req.provider,
@@ -163,7 +164,7 @@ async def sync_unihub_recharge_to_wallet(
     client = _get_unihub_client(request)
     try:
         uh_sess = await client.get_device_session(req.unihub_access_token)
-        if user.unihub_user_id and uh_sess.user_id != user.unihub_user_id:
+        if not user.unihub_user_id or uh_sess.user_id != user.unihub_user_id:
             raise HTTPException(status_code=403, detail="UniHub token does not match current TouchLink user")
         store = await client.get_device_store(req.unihub_access_token)
     except UniHubError as exc:

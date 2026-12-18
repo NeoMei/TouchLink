@@ -128,8 +128,12 @@ class UniHubClient:
             raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
         headers = {"Authorization": f"Bearer {device_bearer.strip()}"}
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            resp = await client.get(f"{self.origin}/api/device/session", headers=headers)
+            resp = await client.get(
+                f"{self.origin}/api/device/session", headers=headers, params={"appId": self.app_id},
+            )
         data = self._parse_json_response(resp)
+        if data.get("appId") != self.app_id:
+            raise UniHubError(403, "invalid_app", "请使用 TouchLink 重新登录 UniHub")
         user = data.get("user") if isinstance(data.get("user"), dict) else {}
         uid = str(user.get("id") or "").strip()
         if not uid:
@@ -144,6 +148,11 @@ class UniHubClient:
             usage_mode=str(data.get("usageMode") or "paid").strip(),
             expires_at=str(data.get("expiresAt") or "").strip(),
         )
+
+    async def require_device_owner(self, device_bearer: str, user_id: str | None) -> None:
+        session = await self.get_device_session(device_bearer)
+        if not user_id or user_id != session.user_id:
+            raise UniHubError(403, "invalid_user", "UniHub token does not match current TouchLink user")
 
     async def get_device_store(self, device_bearer: str) -> dict[str, Any]:
         if not self.is_configured:

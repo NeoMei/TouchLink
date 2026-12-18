@@ -2,6 +2,8 @@ package com.touchlink.android.data
 
 import android.content.Context
 import com.touchlink.android.model.AgentSettings
+import com.touchlink.android.model.UNIHUB_ORIGIN
+import com.touchlink.android.model.appForAuthority
 import com.touchlink.android.model.LlmProvider
 import com.touchlink.android.model.RunMode
 import java.util.UUID
@@ -33,6 +35,13 @@ class SettingsStore(context: Context) {
             rawWsUrl
         }
 
+        val origin = prefs.getString("unihub_origin", null).orEmpty().trim().ifBlank { UNIHUB_ORIGIN }
+        val previous = prefs.getString("unihub_app_id", null).orEmpty().trim()
+        val appId = appForAuthority(origin, previous)
+        if (previous != appId) {
+            // Only the old UniHub bearer belongs to another application.
+            prefs.edit().remove("unihub_access_token").putString("unihub_app_id", appId).apply()
+        }
         return AgentSettings(
             runMode = runMode,
             serverWsUrl = effectiveWsUrl,
@@ -51,10 +60,8 @@ class SettingsStore(context: Context) {
                 ?: "打开设置查看当前电池电量",
             sessionJwt = prefs.getString("session_jwt", "") ?: "",
             unihubAccessToken = prefs.getString("unihub_access_token", "") ?: "",
-            unihubOrigin = prefs.getString("unihub_origin", "https://unihub.quukk.com")
-                ?.ifBlank { "https://unihub.quukk.com" } ?: "https://unihub.quukk.com",
-            unihubAppId = prefs.getString("unihub_app_id", "909e1319-20f9-492c-a659-5d3d24bdcf9a")
-                ?.ifBlank { "909e1319-20f9-492c-a659-5d3d24bdcf9a" } ?: "909e1319-20f9-492c-a659-5d3d24bdcf9a",
+            unihubOrigin = origin,
+            unihubAppId = appId,
             userDisplayName = prefs.getString("user_display_name", "") ?: "",
             userRole = prefs.getString("user_role", "") ?: "",
         )
