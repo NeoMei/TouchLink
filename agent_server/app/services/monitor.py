@@ -76,7 +76,9 @@ class DeviceMonitor:
                 return
             if response.status_code != 204:
                 raise ValueError("Device report rejected")
-            session.monitor_due = time.monotonic() + random.uniform(270, 330)
+            # A battery or firmware change may have arrived during the POST.
+            session.monitor_due = (time.monotonic() + random.uniform(270, 330)
+                                   if self.snapshot(session) == payload else 0)
 
     async def run(self):
         async with httpx.AsyncClient(base_url=ORIGIN, timeout=5, trust_env=False) as client:

@@ -51,3 +51,27 @@ async def test_monitor_is_scoped_and_only_reports_current_sessions():
         s.last_seen -= timedelta(seconds=100)
         await client.tick(api)
         assert len(log) == 4
+
+
+@pytest.mark.asyncio
+async def test_recovery_during_report_is_sent_on_next_tick():
+    hub = DeviceWsHub()
+    session = await hub.attach("test", None)
+    session.monitor_platform = "esp32"
+    session.monitor_battery = 7
+    hub.mark_registered("test")
+    monitor = DeviceMonitor(hub, "secret", "salt", 45)
+    sent = []
+
+    def handle(req):
+        if req.url.path.endswith("/token"):
+            return httpx.Response(200, json={"appId": APP_ID, "token": "grant"})
+        sent.append(json.loads(req.content)["fault"])
+        session.monitor_battery = 60
+        session.monitor_due = 0
+        return httpx.Response(204)
+
+    async with httpx.AsyncClient(base_url=ORIGIN, transport=httpx.MockTransport(handle)) as api:
+        for _ in range(3):
+            await monitor.tick(api)
+        assert sent == ["BATTERY_LOW", None]
