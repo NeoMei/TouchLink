@@ -19,6 +19,13 @@ enum class LlmProvider(val displayName: String) {
     GEMINI("Google Gemini API"),
 }
 
+const val TOUCHLINK_APP_ID = "d68c0fb2-2465-4d8d-bb69-8db65d921602"
+const val UNIHUB_ORIGIN = "https://unihub.quukk.com"
+
+fun appForAuthority(origin: String, configured: String): String =
+    if (origin.trim().trimEnd('/').equals(UNIHUB_ORIGIN, ignoreCase = true)) TOUCHLINK_APP_ID
+    else configured.trim()
+
 data class AgentSettings(
     val runMode: RunMode = RunMode.REMOTE_SERVER,
     val serverWsUrl: String = "wss://touchlink.quukk.com/ws/v1/device",
@@ -37,7 +44,7 @@ data class AgentSettings(
     val sessionJwt: String = "",
     val unihubAccessToken: String = "",
     val unihubOrigin: String = "https://unihub.quukk.com",
-    val unihubAppId: String = "909e1319-20f9-492c-a659-5d3d24bdcf9a",
+    val unihubAppId: String = TOUCHLINK_APP_ID,
     val userDisplayName: String = "",
     val userRole: String = "",
 ) {

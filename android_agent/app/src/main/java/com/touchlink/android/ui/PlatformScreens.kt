@@ -886,8 +886,10 @@ fun UniHubLoginDialog(
     onUniHubPasswordLogin: (origin: String, appId: String, idType: String, identifier: String, password: String) -> Unit,
     onDevLogin: (username: String) -> Unit,
 ) {
-    var origin by remember { mutableStateOf(authConfig?.unihubOrigin?.ifBlank { defaultOrigin } ?: defaultOrigin) }
-    var appId by remember { mutableStateOf(authConfig?.unihubAppId?.ifBlank { defaultAppId } ?: defaultAppId) }
+    val origin = authConfig?.unihubOrigin?.ifBlank { defaultOrigin } ?: defaultOrigin
+    val appId = com.touchlink.android.model.appForAuthority(
+        origin, authConfig?.unihubAppId?.ifBlank { defaultAppId } ?: defaultAppId,
+    )
     var idType by remember { mutableStateOf("email") }
     var identifier by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }

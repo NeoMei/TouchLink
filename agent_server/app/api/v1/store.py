@@ -467,6 +467,7 @@ async def create_store_order(
 
     if uh_token and client.is_configured:
         try:
+            await client.require_device_owner(uh_token, user.unihub_user_id)
             topup_resp = await client.create_device_topup(
                 device_bearer=uh_token,
                 provider=provider,
@@ -567,6 +568,7 @@ async def poll_store_order(
     uh_token = req.unihub_access_token.strip()
     if uh_token and order.unihub_topup_id and not order.unihub_topup_id.startswith("dev_tp_") and client.is_configured:
         try:
+            await client.require_device_owner(uh_token, user.unihub_user_id)
             tp = await client.get_device_topup(device_bearer=uh_token, topup_id=order.unihub_topup_id)
             tp_obj = tp.get("topup") if isinstance(tp.get("topup"), dict) else tp
             st = str(tp_obj.get("status") or "").lower()
