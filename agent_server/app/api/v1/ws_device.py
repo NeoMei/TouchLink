@@ -151,6 +151,12 @@ async def device_ws_endpoint(
 
                 elif method == "device.heartbeat":
                     hb = DeviceHeartbeatParams.model_validate(params)
+                    if (ws_hub.on_usage and session_obj.registered and "app_usage" in params
+                            and ws_hub.get_session(device_id) is session_obj):
+                        try:
+                            ws_hub.on_usage(session_obj, params["app_usage"])
+                        except Exception:
+                            logger.warning("Skipped optional device usage batch")
                     esp = session_obj.monitor_platform == "esp32"
                     battery = hb.esp32_battery if esp else hb.phone_battery
                     if (0 <= session_obj.monitor_battery <= 10) != (0 <= battery <= 10):

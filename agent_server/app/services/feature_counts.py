@@ -1,4 +1,4 @@
-"""Low-rate TouchLink feature counts. Only the five fixed names cross the gateway."""
+"""Bounded counts and completed foreground intervals from registered devices."""
 import asyncio
 import hmac
 import random
@@ -36,8 +36,35 @@ class FeatureCounts:
         self.next_send = 0.0
 
     def add(self, session: DeviceSession, name: str) -> None:
-        if (not session.registered or session.monitor_platform not in ("android", "esp32")
-                or name not in FEATURES or self.size >= 2000):
+        if name in FEATURES:
+            self._append(session, {"name": name, "at": int(time.time() * 1000)})
+
+    def lifecycle(self, session: DeviceSession, events: object) -> None:
+        if (not session.registered or session.monitor_platform != "android"
+                or not isinstance(events, list) or len(events) > 20):
+            return
+        now = int(time.time() * 1000)
+        for item in events:
+            if not isinstance(item, dict):
+                continue
+            at = item.get("at")
+            if type(at) is not int or abs(now - at) > 300000:
+                continue
+            name = item.get("name")
+            if name not in ("app_started", "app_foreground") or at <= session.usage_last_at.get(name, 0):
+                continue
+            event = {"name": name, "at": at}
+            if name == "app_foreground":
+                seconds = item.get("seconds")
+                if type(seconds) is not int or not 1 <= seconds <= 86400:
+                    continue
+                event["seconds"] = seconds
+            if event == item:
+                session.usage_last_at[name] = at
+                self._append(session, event)
+
+    def _append(self, session: DeviceSession, event: dict) -> None:
+        if not session.registered or session.monitor_platform not in ("android", "esp32") or self.size >= 2000:
             return
         # Separate the usage pseudonym from authenticated status and device IDs.
         digest = hmac.digest(self.salt, b"feature:v1:" + session.device_id.encode(), "sha256")
@@ -49,7 +76,7 @@ class FeatureCounts:
             batch = self.batches[key] = Pending(time.monotonic() + random.uniform(30, 45))
         if len(batch.events) >= 100:
             return
-        batch.events.append({"name": name, "id": str(uuid.uuid4()), "at": int(time.time() * 1000)})
+        batch.events.append({**event, "id": str(uuid.uuid4())})
         self.size += 1
         self.wake.set()
 
@@ -114,4 +141,6 @@ def start_feature_counts(hub: DeviceWsHub, settings) -> asyncio.Task | None:
         return None
     counts = FeatureCounts(settings.monitor_feature_write_key, settings.monitor_installation_salt)
     hub.on_feature = counts.add
+    if settings.monitor_app_usage:
+        hub.on_usage = counts.lifecycle
     return asyncio.create_task(counts.run(), name="touchlink-feature-counts")

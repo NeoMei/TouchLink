@@ -123,6 +123,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private lateinit var settingsStore: SettingsStore
+    private var firstStart = false
+
+    override fun onStart() {
+        super.onStart()
+        appUsage.show(settingsStore.load(), firstStart, android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        firstStart = false
+    }
+
+    override fun onStop() {
+        appUsage.hide(android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        super.onStop()
+    }
     private var pendingGoal: String = ""
     private var captureForRemoteAttach: Boolean = false
     private val provisionReq = MutableStateFlow(EspProvisionUiRequest())
@@ -219,6 +231,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(this)
+        firstStart = savedInstanceState == null
         if (AgentRuntime.ble(this).state.value == BleConnState.DISCONNECTED) {
             requestBlePermissionsAndConnect()
         }
@@ -405,6 +418,19 @@ private fun MainScreen(
     val logs by AgentRuntime.logs.collectAsState()
 
     var currentSettings by remember { mutableStateOf(settingsStore.load()) }
+    fun syncUsage() {
+        val visible = (context as? MainActivity)?.lifecycle?.currentState
+            ?.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) == true
+        appUsage.show(currentSettings, false, android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis(), visible)
+    }
+
+    fun savePairedDevice(updated: AgentSettings) {
+        if (updated.deviceToken != currentSettings.deviceToken) appUsage.reset()
+        settingsStore.save(updated)
+        currentSettings = settingsStore.load()
+        syncUsage()
+    }
+
     var goalText by remember { mutableStateOf(currentSettings.lastGoal) }
     var showSettings by remember { mutableStateOf(false) }
     val canOverlay = Settings.canDrawOverlays(context)
@@ -709,6 +735,7 @@ private fun MainScreen(
                         hasUniHubToken = currentSettings.unihubAccessToken.isNotBlank(),
                         onOpenLogin = { showLoginDialog = true },
                         onLogout = {
+                            appUsage.reset()
                             settingsStore.clearSession()
                             currentSettings = settingsStore.load()
                             bounties = emptyList()
@@ -736,6 +763,7 @@ private fun MainScreen(
                         onClick = {
                             currentSettings = currentSettings.copy(runMode = mode)
                             settingsStore.saveRunMode(mode)
+                            syncUsage()
                         },
                         label = { Text(mode.label, fontSize = 13.sp) }
                     )
@@ -1238,8 +1266,7 @@ private fun MainScreen(
                             deviceId = res.deviceId,
                             deviceToken = res.deviceToken,
                         )
-                        settingsStore.save(updated)
-                        currentSettings = updated
+                        savePairedDevice(updated)
                         wallet = res.wallet
                         showLoginDialog = false
                         bannerMsg = "UniHub 登录成功！已自动绑定本机 (${res.deviceId})"
@@ -1263,8 +1290,7 @@ private fun MainScreen(
                             deviceId = res.deviceId,
                             deviceToken = res.deviceToken,
                         )
-                        settingsStore.save(updated)
-                        currentSettings = updated
+                        savePairedDevice(updated)
                         wallet = res.wallet
                         showLoginDialog = false
                         bannerMsg = "已登录 ${res.displayName}，自动绑定设备 ${res.deviceId}"
@@ -1283,8 +1309,7 @@ private fun MainScreen(
             initial = currentSettings,
             onDismiss = { showSettings = false },
             onSave = { updated ->
-                settingsStore.save(updated)
-                currentSettings = updated
+                savePairedDevice(updated)
                 showSettings = false
                 AgentRuntime.log("SYS", "已保存配置: Server=${updated.serverWsUrl} / Device=${updated.deviceId}")
             }
