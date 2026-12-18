@@ -249,17 +249,18 @@ fun TouchLinkStoreDialog(
                         Text(errText, fontSize = 12.sp, color = TouchLinkColors.RoseText)
                     }
                 } else {
-                    // 3-Category Product Cards
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    // 4-Category Product Cards
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp), modifier = Modifier.fillMaxWidth()) {
                         listOf(
+                            "service_sub" to "官方服务",
                             "bounty_fund" to "任务金",
-                            "ai_token" to "AI Token",
+                            "ai_token" to "Token",
                             "hardware" to "买硬件",
                         ).forEach { (id, label) ->
                             FilterChip(
                                 selected = activeTab == id,
                                 onClick = { activeTab = id },
-                                label = { Text(label, fontSize = 12.sp) },
+                                label = { Text(label, fontSize = 11.sp) },
                             )
                         }
                     }

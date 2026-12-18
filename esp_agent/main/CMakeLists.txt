@@ -23,4 +23,8 @@ idf_component_register(
         lwip
         esp_timer
         esp_driver_i2c
+        esp_driver_spi
+        esp_lcd
+        espressif__esp_lcd_touch
+        espressif__esp_lvgl_port
 )

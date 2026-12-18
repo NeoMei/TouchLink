@@ -6,6 +6,7 @@
 #include "ws_direct.h"
 
 #include <inttypes.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,10 +14,14 @@
 #include "bsp/display.h"
 #include "bsp/esp-bsp.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
 #include "lvgl.h"
+#include "nvs.h"
+
+static const char *TAG = "ui_app";
 
 /* ---------- Porcelain Light + TouchLink Brand Palette ---------- */
 #define TL_BG_CANVAS      0xF5F7FA
@@ -53,12 +58,17 @@ static bool s_ble_dirty = true;
 static bool s_log_dirty = true;
 
 /* Screen power state (owned by LVGL task; requests posted from other tasks) */
+static lv_indev_t *s_indev = NULL;
+static lv_obj_t *s_tile_bot = NULL;
 static volatile bool s_req_screen_toggle = false;
 static volatile bool s_req_power_off = false;
 static volatile bool s_req_power_off_failed = false;
 static volatile bool s_screen_on = true;
 static int s_brightness = 80;
+static uint16_t s_auto_off_sec = 60; /* 0 = disabled, default 60s inactivity auto screen-off */
 static lv_obj_t *s_off_modal = NULL;
+static lv_obj_t *s_sleep_btn = NULL;
+static lv_obj_t *s_sleep_btn_lbl = NULL;
 
 /* LVGL widget handles — Page 0 (Hardware Status Hub) */
 static lv_obj_t *s_tileview = NULL;
@@ -182,16 +192,18 @@ bool ui_app_is_screen_on(void)
 static void apply_screen_on(bool on)
 {
     if (on == s_screen_on) return;
-    lv_indev_t *indev = bsp_display_get_input_dev();
+    lv_indev_t *indev = s_indev;
 
     if (on) {
         if (indev) {
             lv_indev_reset(indev, NULL);
             lv_indev_enable(indev, true);
         }
+        lv_display_trigger_activity(NULL);
         lv_obj_invalidate(lv_screen_active());
         lv_refr_now(NULL);
         bsp_display_brightness_set(s_brightness);
+        ESP_LOGI(TAG, "Screen ON (brightness=%d%%)", s_brightness);
     } else {
         bsp_display_brightness_set(0);
         if (indev) {
@@ -199,8 +211,69 @@ static void apply_screen_on(bool on)
             lv_indev_enable(indev, false);
         }
         if (s_tileview) lv_obj_add_flag(s_tileview, LV_OBJ_FLAG_SCROLLABLE);
+        ESP_LOGI(TAG, "Screen OFF");
     }
     s_screen_on = on;
+}
+
+static void set_label_if_diff(lv_obj_t *lbl, const char *txt)
+{
+    if (!lbl || !txt) return;
+    const char *cur = lv_label_get_text(lbl);
+    if (!cur || strcmp(cur, txt) != 0) {
+        lv_label_set_text(lbl, txt);
+    }
+}
+
+static void set_label_fmt_if_diff(lv_obj_t *lbl, const char *fmt, ...)
+{
+    if (!lbl || !fmt) return;
+    char buf[96];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    set_label_if_diff(lbl, buf);
+}
+
+static void auto_off_load_nvs(void)
+{
+    nvs_handle_t h;
+    if (nvs_open("touchlink", NVS_READONLY, &h) == ESP_OK) {
+        uint16_t sec = 60;
+        if (nvs_get_u16(h, "scr_off_s", &sec) == ESP_OK) {
+            if (sec == 0 || sec == 30 || sec == 60 || sec == 180) {
+                s_auto_off_sec = sec;
+            }
+        }
+        nvs_close(h);
+    }
+}
+
+static void auto_off_save_nvs(uint16_t sec)
+{
+    nvs_handle_t h;
+    if (nvs_open("touchlink", NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u16(h, "scr_off_s", sec);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+}
+
+static void refresh_sleep_btn_ui(void)
+{
+    if (s_sleep_btn) {
+        lv_obj_set_style_bg_color(s_sleep_btn, lv_color_hex(s_auto_off_sec > 0 ? TL_BRAND_TEAL : 0x64748B), 0);
+    }
+    if (s_sleep_btn_lbl) {
+        if (s_auto_off_sec == 0) {
+            lv_label_set_text(s_sleep_btn_lbl, "Off:No");
+        } else if (s_auto_off_sec >= 60 && (s_auto_off_sec % 60 == 0)) {
+            lv_label_set_text_fmt(s_sleep_btn_lbl, "Off:%um", (unsigned)(s_auto_off_sec / 60));
+        } else {
+            lv_label_set_text_fmt(s_sleep_btn_lbl, "Off:%us", (unsigned)s_auto_off_sec);
+        }
+    }
 }
 
 /* ---------- Shared Visual Helpers ---------- */
@@ -289,16 +362,9 @@ static void build_page_status_hub(lv_obj_t *tile)
     lv_obj_set_style_pad_column(brand, 6, 0);
     lv_obj_set_flex_align(brand, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-    lv_obj_t *logo_wrap = lv_obj_create(brand);
-    lv_obj_remove_style_all(logo_wrap);
-    lv_obj_set_size(logo_wrap, 26, 26);
-    lv_obj_set_style_radius(logo_wrap, 7, 0);
-    lv_obj_set_style_bg_color(logo_wrap, lv_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_bg_opa(logo_wrap, LV_OPA_COVER, 0);
-    lv_obj_set_style_clip_corner(logo_wrap, true, 0);
-    lv_obj_t *logo_img = lv_image_create(logo_wrap);
+    /* Direct pre-rounded RGB565 logo blit (no clip_corner layer/mask overhead!) */
+    lv_obj_t *logo_img = lv_image_create(brand);
     lv_image_set_src(logo_img, &s_touchlink_logo_28);
-    lv_obj_center(logo_img);
 
     lv_obj_t *title = lv_label_create(brand);
     lv_label_set_text(title, "TouchLink");
@@ -784,6 +850,10 @@ static void build_forget_modal(lv_obj_t *scr)
 
 static void refresh_auto_btn_style(bool auto_on)
 {
+    static int s_last_auto = -1;
+    int cur = auto_on ? 1 : 0;
+    if (cur == s_last_auto) return;
+    s_last_auto = cur;
     if (s_auto_btn) {
         lv_obj_set_style_bg_color(s_auto_btn, lv_color_hex(auto_on ? TL_BRAND_MINT : 0x64748B), 0);
     }
@@ -1212,8 +1282,20 @@ static void slider_event_cb(lv_event_t *e)
         int32_t v = lv_slider_get_value(slider);
         s_brightness = (int)v;
         bsp_display_brightness_set((int)v);
-        lv_label_set_text_fmt(s_bright_lbl, "Light %" PRId32 "%%", v);
+        lv_label_set_text_fmt(s_bright_lbl, "%" PRId32 "%%", v);
     }
+}
+
+static void sleep_timeout_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_auto_off_sec == 30) s_auto_off_sec = 60;
+    else if (s_auto_off_sec == 60) s_auto_off_sec = 180;
+    else if (s_auto_off_sec == 180) s_auto_off_sec = 0;
+    else s_auto_off_sec = 30;
+    auto_off_save_nvs(s_auto_off_sec);
+    refresh_sleep_btn_ui();
+    lv_display_trigger_activity(NULL);
 }
 
 static void clear_bonds_btn_cb(lv_event_t *e)
@@ -1338,11 +1420,17 @@ static void build_page_clock(lv_obj_t *tile)
     lv_obj_set_flex_align(brow, LV_FLEX_ALIGN_SPACE_BETWEEN, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
     s_bright_lbl = lv_label_create(brow);
-    lv_label_set_text(s_bright_lbl, "Light 80%");
+    lv_label_set_text(s_bright_lbl, "80%");
     lv_obj_set_style_text_font(s_bright_lbl, &lv_font_montserrat_12, 0);
     lv_obj_set_style_text_color(s_bright_lbl, lv_color_hex(TL_INK_PRIMARY), 0);
 
-    make_mini_btn(brow, "Reset BLE", 78, 0x64748B, clear_bonds_btn_cb, NULL);
+    s_sleep_btn = make_mini_btn(brow, "Off:1m", 62, TL_BRAND_TEAL, sleep_timeout_btn_cb, NULL);
+    lv_obj_set_height(s_sleep_btn, 24);
+    s_sleep_btn_lbl = lv_obj_get_child(s_sleep_btn, 0);
+    refresh_sleep_btn_ui();
+
+    lv_obj_t *rst_btn = make_mini_btn(brow, "Reset BLE", 74, 0x64748B, clear_bonds_btn_cb, NULL);
+    lv_obj_set_height(rst_btn, 24);
 
     lv_obj_t *slider = lv_slider_create(card);
     lv_obj_set_width(slider, LV_PCT(92));
@@ -1447,14 +1535,12 @@ static void ui_refresh_timer_cb(lv_timer_t *timer)
         } else {
             apply_screen_on(true);
         }
-        lv_indev_t *indev = bsp_display_get_input_dev();
-        if (indev) lv_indev_enable(indev, false);
+        if (s_indev) lv_indev_enable(s_indev, false);
     }
     if (s_req_power_off_failed) {
         s_req_power_off_failed = false;
         if (s_off_modal) lv_obj_add_flag(s_off_modal, LV_OBJ_FLAG_HIDDEN);
-        lv_indev_t *indev = bsp_display_get_input_dev();
-        if (indev && s_screen_on) lv_indev_enable(indev, true);
+        if (s_indev && s_screen_on) lv_indev_enable(s_indev, true);
         log_dirty = true;
         snprintf(log_copy, sizeof(log_copy), "Power off failed");
     }
@@ -1463,23 +1549,58 @@ static void ui_refresh_timer_cb(lv_timer_t *timer)
         apply_screen_on(!s_screen_on);
     }
 
+    /* Auto screen-off after configured touch inactivity (never sleeps during ringing alarm or power-off) */
+    if (s_screen_on && s_auto_off_sec > 0 &&
+        (!s_off_modal || lv_obj_has_flag(s_off_modal, LV_OBJ_FLAG_HIDDEN))) {
+        uint32_t idle_ms = lv_display_get_inactive_time(NULL);
+        if (idle_ms >= (uint32_t)s_auto_off_sec * 1000U && !board_alarm_get().ringing) {
+            ESP_LOGI(TAG, "Auto screen-off after %us inactivity", (unsigned)s_auto_off_sec);
+            apply_screen_on(false);
+        }
+    }
+
+    /* While screen is off, only wake on ringing alarm; skip all UI redraws to save CPU & SPI */
+    if (!s_screen_on) {
+        if (tick_100ms % 5 == 0 && board_alarm_get().ringing) {
+            apply_screen_on(true);
+        } else {
+            return;
+        }
+    }
+
+    /* Never trigger periodic DOM/style dirty invalidations mid-swipe */
+    if (s_tileview && lv_obj_is_scrolling(s_tileview)) {
+        return;
+    }
+
     int64_t now_us = esp_timer_get_time();
     bool active_exec = (last_cmd_us > 0) && ((now_us - last_cmd_us) < 2500000LL);
 
     if (log_dirty && s_log_lbl) {
-        lv_label_set_text(s_log_lbl, log_copy);
+        set_label_if_diff(s_log_lbl, log_copy);
     }
+
+    static int s_prev_hero_state = -1;
+    static int s_prev_mode_state = -1;
+    static int s_prev_ble_state = -1;
+    static int s_prev_wifi_col = -1;
+    static int s_prev_wifi_st_col = -1;
+    static int s_prev_bat_col = -1;
+    static int s_prev_eye_state = -1;
 
     /* Animate status arc smoothly when executing commands */
     if (s_status_arc && active_exec) {
         lv_arc_set_rotation(s_status_arc, (uint16_t)((tick_100ms * 24) % 360));
-        lv_arc_set_value(s_status_arc, 65);
-        lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_BRAND_CYAN), LV_PART_INDICATOR);
-        if (s_arc_badge_lbl) {
-            lv_label_set_text(s_arc_badge_lbl, "RUN");
-            lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
+        if (s_prev_hero_state != 99) {
+            s_prev_hero_state = 99;
+            lv_arc_set_value(s_status_arc, 65);
+            lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_BRAND_CYAN), LV_PART_INDICATOR);
+            if (s_arc_badge_lbl) {
+                lv_label_set_text(s_arc_badge_lbl, "RUN");
+                lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
+            }
+            if (s_hero_title_lbl) lv_label_set_text(s_hero_title_lbl, "Executing");
         }
-        if (s_hero_title_lbl) lv_label_set_text(s_hero_title_lbl, "Executing");
     }
 
     /* Update Hero Telemetry, Wi-Fi, RTC, Battery every 500ms (or immediately on BLE state change) */
@@ -1487,138 +1608,152 @@ static void ui_refresh_timer_cb(lv_timer_t *timer)
         wifi_mgr_status_t ws = wifi_mgr_get_status();
         ws_direct_mode_t dm = ws_direct_get_mode();
 
-        /* Page 0 Hero Ring & Headline (when not actively spinning) */
+        /* Page 0 Hero Ring & Headline (only mutate style when state actually changes) */
         if (!active_exec && s_status_arc && s_arc_badge_lbl && s_hero_title_lbl) {
-            lv_arc_set_rotation(s_status_arc, 270);
-            if (st == BLE_AGENT_STATE_HID_READY) {
-                lv_arc_set_value(s_status_arc, 100);
-                lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_BRAND_MINT), LV_PART_INDICATOR);
-                lv_label_set_text(s_arc_badge_lbl, "HID");
-                lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_MINT_SOFT_TXT), 0);
-                lv_label_set_text(s_hero_title_lbl, "HID Ready");
-            } else if (st == BLE_AGENT_STATE_CONNECTED) {
-                lv_arc_set_value(s_status_arc, 80);
-                lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_BRAND_CYAN), LV_PART_INDICATOR);
-                lv_label_set_text(s_arc_badge_lbl, "BLE");
-                lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
-                lv_label_set_text(s_hero_title_lbl, "BLE Linked");
-            } else if (dm == WS_DIRECT_REGISTERED) {
-                lv_arc_set_value(s_status_arc, 100);
-                lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_BRAND_TEAL), LV_PART_INDICATOR);
-                lv_label_set_text(s_arc_badge_lbl, "SRV");
-                lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_BRAND_TEAL), 0);
-                lv_label_set_text(s_hero_title_lbl, "Direct SRV");
-            } else {
-                lv_arc_set_value(s_status_arc, 40);
-                lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_AMBER_SOLID), LV_PART_INDICATOR);
-                lv_label_set_text(s_arc_badge_lbl, "ADV");
-                lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
-                lv_label_set_text(s_hero_title_lbl, "Pairing BLE");
+            int hs = (st == BLE_AGENT_STATE_HID_READY) ? 1 :
+                     (st == BLE_AGENT_STATE_CONNECTED) ? 2 :
+                     (dm == WS_DIRECT_REGISTERED) ? 3 : 4;
+            if (hs != s_prev_hero_state) {
+                s_prev_hero_state = hs;
+                lv_arc_set_rotation(s_status_arc, 270);
+                if (hs == 1) {
+                    lv_arc_set_value(s_status_arc, 100);
+                    lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_BRAND_MINT), LV_PART_INDICATOR);
+                    lv_label_set_text(s_arc_badge_lbl, "HID");
+                    lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_MINT_SOFT_TXT), 0);
+                    lv_label_set_text(s_hero_title_lbl, "HID Ready");
+                } else if (hs == 2) {
+                    lv_arc_set_value(s_status_arc, 80);
+                    lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_BRAND_CYAN), LV_PART_INDICATOR);
+                    lv_label_set_text(s_arc_badge_lbl, "BLE");
+                    lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
+                    lv_label_set_text(s_hero_title_lbl, "BLE Linked");
+                } else if (hs == 3) {
+                    lv_arc_set_value(s_status_arc, 100);
+                    lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_BRAND_TEAL), LV_PART_INDICATOR);
+                    lv_label_set_text(s_arc_badge_lbl, "SRV");
+                    lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_BRAND_TEAL), 0);
+                    lv_label_set_text(s_hero_title_lbl, "Direct SRV");
+                } else {
+                    lv_arc_set_value(s_status_arc, 40);
+                    lv_obj_set_style_arc_color(s_status_arc, lv_color_hex(TL_AMBER_SOLID), LV_PART_INDICATOR);
+                    lv_label_set_text(s_arc_badge_lbl, "ADV");
+                    lv_obj_set_style_text_color(s_arc_badge_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
+                    lv_label_set_text(s_hero_title_lbl, "Pairing BLE");
+                }
             }
         }
 
         /* Hero Mode Pill & Peer readout */
         if (s_hero_mode_pill && s_hero_mode_lbl) {
-            if (dm == WS_DIRECT_YIELDED_APP) {
-                lv_obj_set_style_bg_color(s_hero_mode_pill, lv_color_hex(TL_MINT_SOFT_BG), 0);
-                lv_obj_set_style_text_color(s_hero_mode_lbl, lv_color_hex(TL_MINT_SOFT_TXT), 0);
-                lv_label_set_text(s_hero_mode_lbl, "App Bridge");
-            } else if (dm == WS_DIRECT_REGISTERED) {
-                lv_obj_set_style_bg_color(s_hero_mode_pill, lv_color_hex(TL_CYAN_SOFT_BG), 0);
-                lv_obj_set_style_text_color(s_hero_mode_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
-                lv_label_set_text(s_hero_mode_lbl, "Direct Server");
-            } else if (ws.state == WIFI_MGR_CONNECTED) {
-                lv_obj_set_style_bg_color(s_hero_mode_pill, lv_color_hex(TL_CYAN_SOFT_BG), 0);
-                lv_obj_set_style_text_color(s_hero_mode_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
-                lv_label_set_text(s_hero_mode_lbl, "Wi-Fi Ready");
-            } else {
-                lv_obj_set_style_bg_color(s_hero_mode_pill, lv_color_hex(TL_AMBER_SOFT_BG), 0);
-                lv_obj_set_style_text_color(s_hero_mode_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
-                lv_label_set_text(s_hero_mode_lbl, "BLE Standby");
+            int ms = (dm == WS_DIRECT_YIELDED_APP) ? 1 :
+                     (dm == WS_DIRECT_REGISTERED) ? 2 :
+                     (ws.state == WIFI_MGR_CONNECTED) ? 3 : 4;
+            if (ms != s_prev_mode_state) {
+                s_prev_mode_state = ms;
+                if (ms == 1) {
+                    lv_obj_set_style_bg_color(s_hero_mode_pill, lv_color_hex(TL_MINT_SOFT_BG), 0);
+                    lv_obj_set_style_text_color(s_hero_mode_lbl, lv_color_hex(TL_MINT_SOFT_TXT), 0);
+                    lv_label_set_text(s_hero_mode_lbl, "App Bridge");
+                } else if (ms == 2) {
+                    lv_obj_set_style_bg_color(s_hero_mode_pill, lv_color_hex(TL_CYAN_SOFT_BG), 0);
+                    lv_obj_set_style_text_color(s_hero_mode_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
+                    lv_label_set_text(s_hero_mode_lbl, "Direct Server");
+                } else if (ms == 3) {
+                    lv_obj_set_style_bg_color(s_hero_mode_pill, lv_color_hex(TL_CYAN_SOFT_BG), 0);
+                    lv_obj_set_style_text_color(s_hero_mode_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
+                    lv_label_set_text(s_hero_mode_lbl, "Wi-Fi Ready");
+                } else {
+                    lv_obj_set_style_bg_color(s_hero_mode_pill, lv_color_hex(TL_AMBER_SOFT_BG), 0);
+                    lv_obj_set_style_text_color(s_hero_mode_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
+                    lv_label_set_text(s_hero_mode_lbl, "BLE Standby");
+                }
             }
         }
         if (s_hero_peer_lbl) {
             if (peer_copy[0] != '\0') {
-                lv_label_set_text_fmt(s_hero_peer_lbl, "Host: %s", peer_copy);
+                set_label_fmt_if_diff(s_hero_peer_lbl, "Host: %s", peer_copy);
             } else if (ws.state == WIFI_MGR_CONNECTED && ws.ip[0]) {
-                lv_label_set_text_fmt(s_hero_peer_lbl, "IP: %s", ws.ip);
+                set_label_fmt_if_diff(s_hero_peer_lbl, "IP: %s", ws.ip);
             } else {
-                lv_label_set_text(s_hero_peer_lbl, "Pair: TouchLink");
+                set_label_if_diff(s_hero_peer_lbl, "Pair: TouchLink");
             }
         }
 
         /* Telemetry Strip */
         if (s_ble_val_lbl) {
-            if (st == BLE_AGENT_STATE_HID_READY) {
-                lv_label_set_text(s_ble_val_lbl, "BLE: HID OK");
-                lv_obj_set_style_text_color(s_ble_val_lbl, lv_color_hex(TL_MINT_SOFT_TXT), 0);
-            } else if (st == BLE_AGENT_STATE_CONNECTED) {
-                lv_label_set_text(s_ble_val_lbl, "BLE: LINK");
-                lv_obj_set_style_text_color(s_ble_val_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
-            } else {
-                lv_label_set_text(s_ble_val_lbl, "BLE: ADV");
-                lv_obj_set_style_text_color(s_ble_val_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
+            int bs = (st == BLE_AGENT_STATE_HID_READY) ? 1 : (st == BLE_AGENT_STATE_CONNECTED ? 2 : 3);
+            if (bs != s_prev_ble_state) {
+                s_prev_ble_state = bs;
+                if (bs == 1) {
+                    lv_label_set_text(s_ble_val_lbl, "BLE: HID OK");
+                    lv_obj_set_style_text_color(s_ble_val_lbl, lv_color_hex(TL_MINT_SOFT_TXT), 0);
+                } else if (bs == 2) {
+                    lv_label_set_text(s_ble_val_lbl, "BLE: LINK");
+                    lv_obj_set_style_text_color(s_ble_val_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
+                } else {
+                    lv_label_set_text(s_ble_val_lbl, "BLE: ADV");
+                    lv_obj_set_style_text_color(s_ble_val_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
+                }
             }
         }
         if (s_wifi_val_lbl) {
-            if (ws.state == WIFI_MGR_CONNECTED) {
-                lv_label_set_text_fmt(s_wifi_val_lbl, "WiFi: %ddB", (int)ws.rssi);
-                lv_obj_set_style_text_color(s_wifi_val_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
-            } else if (ws.state == WIFI_MGR_CONNECTING) {
-                lv_label_set_text(s_wifi_val_lbl, "WiFi: ...");
-                lv_obj_set_style_text_color(s_wifi_val_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
+            int wc = (ws.state == WIFI_MGR_CONNECTED) ? 1 : (ws.state == WIFI_MGR_CONNECTING ? 2 : 3);
+            if (wc != s_prev_wifi_col) {
+                s_prev_wifi_col = wc;
+                uint32_t col = (wc == 1) ? TL_CYAN_SOFT_TXT : (wc == 2 ? TL_AMBER_SOFT_TXT : TL_INK_MUTED);
+                lv_obj_set_style_text_color(s_wifi_val_lbl, lv_color_hex(col), 0);
+            }
+            if (wc == 1) {
+                set_label_fmt_if_diff(s_wifi_val_lbl, "WiFi: %ddB", (int)ws.rssi);
+            } else if (wc == 2) {
+                set_label_if_diff(s_wifi_val_lbl, "WiFi: ...");
             } else {
-                lv_label_set_text(s_wifi_val_lbl, "WiFi: OFF");
-                lv_obj_set_style_text_color(s_wifi_val_lbl, lv_color_hex(TL_INK_MUTED), 0);
+                set_label_if_diff(s_wifi_val_lbl, "WiFi: OFF");
             }
         }
         if (s_cmd_val_lbl) {
-            lv_label_set_text_fmt(s_cmd_val_lbl, "CMD: %" PRIu32, cmd_cnt);
+            set_label_fmt_if_diff(s_cmd_val_lbl, "CMD: %" PRIu32, cmd_cnt);
         }
         if (s_up_val_lbl) {
             uint32_t up_min = (uint32_t)(now_us / 60000000LL);
-            lv_label_set_text_fmt(s_up_val_lbl, "UP: %02" PRIu32 ":%02" PRIu32, (up_min / 60) % 100, up_min % 60);
+            set_label_fmt_if_diff(s_up_val_lbl, "UP: %02" PRIu32 ":%02" PRIu32, (up_min / 60) % 100, up_min % 60);
         }
 
         /* Wi-Fi page labels */
         if (s_wifi_status_lbl) {
-            if (ws.state == WIFI_MGR_CONNECTED) {
-                lv_label_set_text(s_wifi_status_lbl, ws.ntp_synced ? "Online+NTP" : "Online");
-                lv_obj_set_style_text_color(s_wifi_status_lbl, lv_color_hex(TL_MINT_SOFT_TXT), 0);
-            } else if (ws.state == WIFI_MGR_CONNECTING) {
-                lv_label_set_text(s_wifi_status_lbl, "Connecting");
-                lv_obj_set_style_text_color(s_wifi_status_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
-            } else if (ws.scanning) {
-                lv_label_set_text(s_wifi_status_lbl, "Scanning");
-                lv_obj_set_style_text_color(s_wifi_status_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
-            } else if (ws.auth_failed) {
-                lv_label_set_text(s_wifi_status_lbl, "Auth Fail");
-                lv_obj_set_style_text_color(s_wifi_status_lbl, lv_color_hex(TL_ROSE_SOFT_TXT), 0);
-            } else {
-                lv_label_set_text(s_wifi_status_lbl, "Offline");
-                lv_obj_set_style_text_color(s_wifi_status_lbl, lv_color_hex(TL_INK_MUTED), 0);
+            int wsc = (ws.state == WIFI_MGR_CONNECTED) ? 1 :
+                      (ws.state == WIFI_MGR_CONNECTING) ? 2 :
+                      (ws.scanning) ? 3 :
+                      (ws.auth_failed) ? 4 : 5;
+            if (wsc != s_prev_wifi_st_col) {
+                s_prev_wifi_st_col = wsc;
+                uint32_t col = (wsc == 1) ? TL_MINT_SOFT_TXT :
+                               (wsc == 2) ? TL_AMBER_SOFT_TXT :
+                               (wsc == 3) ? TL_CYAN_SOFT_TXT :
+                               (wsc == 4) ? TL_ROSE_SOFT_TXT : TL_INK_MUTED;
+                lv_obj_set_style_text_color(s_wifi_status_lbl, lv_color_hex(col), 0);
             }
+            if (wsc == 1) set_label_if_diff(s_wifi_status_lbl, ws.ntp_synced ? "Online+NTP" : "Online");
+            else if (wsc == 2) set_label_if_diff(s_wifi_status_lbl, "Connecting");
+            else if (wsc == 3) set_label_if_diff(s_wifi_status_lbl, "Scanning");
+            else if (wsc == 4) set_label_if_diff(s_wifi_status_lbl, "Auth Fail");
+            else set_label_if_diff(s_wifi_status_lbl, "Offline");
         }
         if (s_wifi_ip_lbl) {
             if (ws.state == WIFI_MGR_CONNECTED) {
-                lv_label_set_text_fmt(s_wifi_ip_lbl, "%s | %s (%d)", ws.ssid, ws.ip, (int)ws.rssi);
-                lv_obj_set_style_text_color(s_wifi_ip_lbl, lv_color_hex(TL_INK_PRIMARY), 0);
+                set_label_fmt_if_diff(s_wifi_ip_lbl, "%s | %s (%d)", ws.ssid, ws.ip, (int)ws.rssi);
             } else if (ws.state == WIFI_MGR_CONNECTING && ws.ssid[0]) {
-                lv_label_set_text_fmt(s_wifi_ip_lbl, "Joining: %s...", ws.ssid);
-                lv_obj_set_style_text_color(s_wifi_ip_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
+                set_label_fmt_if_diff(s_wifi_ip_lbl, "Joining: %s...", ws.ssid);
             } else if (ws.auth_failed && ws.last_fail_ssid[0]) {
-                lv_label_set_text_fmt(s_wifi_ip_lbl, "Wrong pass: %s", ws.last_fail_ssid);
-                lv_obj_set_style_text_color(s_wifi_ip_lbl, lv_color_hex(TL_ROSE_SOFT_TXT), 0);
+                set_label_fmt_if_diff(s_wifi_ip_lbl, "Wrong pass: %s", ws.last_fail_ssid);
             } else if (ws.scanning && ws.saved_count > 0) {
-                lv_label_set_text_fmt(s_wifi_ip_lbl, "Finding %u saved Wi-Fi...", (unsigned)ws.saved_count);
-                lv_obj_set_style_text_color(s_wifi_ip_lbl, lv_color_hex(TL_CYAN_SOFT_TXT), 0);
+                set_label_fmt_if_diff(s_wifi_ip_lbl, "Finding %u saved Wi-Fi...", (unsigned)ws.saved_count);
             } else if (ws.saved_count > 0) {
-                lv_label_set_text_fmt(s_wifi_ip_lbl, "Saved: %u Wi-Fi (%s)",
+                set_label_fmt_if_diff(s_wifi_ip_lbl, "Saved: %u Wi-Fi (%s)",
                                       (unsigned)ws.saved_count, ws.auto_connect ? "Auto" : "Manual");
-                lv_obj_set_style_text_color(s_wifi_ip_lbl, lv_color_hex(TL_INK_SECONDARY), 0);
             } else {
-                lv_label_set_text(s_wifi_ip_lbl, "No Wi-Fi configured");
-                lv_obj_set_style_text_color(s_wifi_ip_lbl, lv_color_hex(TL_INK_MUTED), 0);
+                set_label_if_diff(s_wifi_ip_lbl, "No Wi-Fi configured");
             }
         }
         if (s_srv_status_lbl) {
@@ -1626,99 +1761,95 @@ static void ui_refresh_timer_cb(lv_timer_t *timer)
             const char *host = strstr(scfg.ws_url, "://");
             host = host ? host + 3 : scfg.ws_url;
             if (dm == WS_DIRECT_YIELDED_APP) {
-                lv_label_set_text(s_srv_status_lbl, "Mode: App Bridge (Active)");
-                lv_obj_set_style_text_color(s_srv_status_lbl, lv_color_hex(TL_MINT_SOFT_TXT), 0);
+                set_label_if_diff(s_srv_status_lbl, "Mode: App Bridge (Active)");
             } else if (dm == WS_DIRECT_REGISTERED) {
-                lv_label_set_text_fmt(s_srv_status_lbl, "Direct SRV OK: %.22s", host);
-                lv_obj_set_style_text_color(s_srv_status_lbl, lv_color_hex(TL_BRAND_TEAL), 0);
+                set_label_fmt_if_diff(s_srv_status_lbl, "Direct SRV OK: %.22s", host);
             } else if (dm == WS_DIRECT_CONNECTING) {
-                lv_label_set_text_fmt(s_srv_status_lbl, "Connecting SRV: %.20s", host);
-                lv_obj_set_style_text_color(s_srv_status_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
+                set_label_fmt_if_diff(s_srv_status_lbl, "Connecting SRV: %.20s", host);
             } else {
-                lv_label_set_text_fmt(s_srv_status_lbl, "SRV: %.26s", host);
-                lv_obj_set_style_text_color(s_srv_status_lbl, lv_color_hex(TL_INK_MUTED), 0);
+                set_label_fmt_if_diff(s_srv_status_lbl, "SRV: %.26s", host);
             }
         }
         if (s_scan_btn_lbl) {
-            lv_label_set_text(s_scan_btn_lbl, ws.scanning ? "..." : "Scan");
+            set_label_if_diff(s_scan_btn_lbl, ws.scanning ? "..." : "Scan");
         }
         refresh_auto_btn_style(ws.auto_connect);
         rebuild_ap_list_ui(&ws);
 
         if (s_qr_status_lbl && s_qr_modal && !lv_obj_has_flag(s_qr_modal, LV_OBJ_FLAG_HIDDEN)) {
             if (ws.state == WIFI_MGR_CONNECTED) {
-                lv_label_set_text_fmt(s_qr_status_lbl, LV_SYMBOL_OK " Wi-Fi OK: %s (%s)", ws.ssid, ws.ip);
-                lv_obj_set_style_text_color(s_qr_status_lbl, lv_color_hex(TL_MINT_SOFT_TXT), 0);
+                set_label_fmt_if_diff(s_qr_status_lbl, LV_SYMBOL_OK " Wi-Fi OK: %s (%s)", ws.ssid, ws.ip);
             } else if (ws.state == WIFI_MGR_CONNECTING && ws.ssid[0]) {
-                lv_label_set_text_fmt(s_qr_status_lbl, "Joining %s...", ws.ssid);
-                lv_obj_set_style_text_color(s_qr_status_lbl, lv_color_hex(TL_AMBER_SOFT_TXT), 0);
+                set_label_fmt_if_diff(s_qr_status_lbl, "Joining %s...", ws.ssid);
             } else if (ws.auth_failed && ws.last_fail_ssid[0]) {
-                lv_label_set_text_fmt(s_qr_status_lbl, "Wrong password: %s", ws.last_fail_ssid);
-                lv_obj_set_style_text_color(s_qr_status_lbl, lv_color_hex(TL_ROSE_SOFT_TXT), 0);
+                set_label_fmt_if_diff(s_qr_status_lbl, "Wrong password: %s", ws.last_fail_ssid);
             } else if (st == BLE_AGENT_STATE_CONNECTED || st == BLE_AGENT_STATE_HID_READY) {
-                lv_label_set_text(s_qr_status_lbl, "BLE Connected · Send Wi-Fi on Phone");
-                lv_obj_set_style_text_color(s_qr_status_lbl, lv_color_hex(TL_BRAND_TEAL), 0);
+                set_label_if_diff(s_qr_status_lbl, "BLE Connected · Send Wi-Fi on Phone");
             } else {
-                lv_label_set_text(s_qr_status_lbl, "BLE Ready · Scan QR on Phone");
-                lv_obj_set_style_text_color(s_qr_status_lbl, lv_color_hex(TL_INK_MUTED), 0);
+                set_label_if_diff(s_qr_status_lbl, "BLE Ready · Scan QR on Phone");
             }
         }
 
         /* Bot Companion Eyes Color Reaction */
         if (s_eye_l && s_eye_r) {
-            uint32_t c_l = active_exec ? 0x14A8F0 : (st == BLE_AGENT_STATE_HID_READY ? 0x1FD49B : 0xF59E0B);
-            uint32_t c_r = active_exec ? 0x38BDF8 : (st == BLE_AGENT_STATE_HID_READY ? 0x14A8F0 : 0xFBBF24);
-            lv_obj_set_style_bg_color(s_eye_l, lv_color_hex(c_l), 0);
-            lv_obj_set_style_bg_color(s_eye_r, lv_color_hex(c_r), 0);
+            int es = active_exec ? 1 : (st == BLE_AGENT_STATE_HID_READY ? 2 : 3);
+            if (es != s_prev_eye_state) {
+                s_prev_eye_state = es;
+                uint32_t c_l = (es == 1) ? 0x14A8F0 : (es == 2 ? 0x1FD49B : 0xF59E0B);
+                uint32_t c_r = (es == 1) ? 0x38BDF8 : (es == 2 ? 0x14A8F0 : 0xFBBF24);
+                lv_obj_set_style_bg_color(s_eye_l, lv_color_hex(c_l), 0);
+                lv_obj_set_style_bg_color(s_eye_r, lv_color_hex(c_r), 0);
+            }
         }
         if (s_bot_sub) {
             if (active_exec) {
-                lv_label_set_text_fmt(s_bot_sub, "Executing (%" PRIu32 " cmds)", cmd_cnt);
+                set_label_fmt_if_diff(s_bot_sub, "Executing (%" PRIu32 " cmds)", cmd_cnt);
             } else if (st == BLE_AGENT_STATE_HID_READY) {
-                lv_label_set_text_fmt(s_bot_sub, "HID Ready · %" PRIu32 " cmds\n%s",
+                set_label_fmt_if_diff(s_bot_sub, "HID Ready · %" PRIu32 " cmds\n%s",
                                       cmd_cnt, ws.state == WIFI_MGR_CONNECTED ? ws.ip : "App Bridge");
             } else if (ws.state == WIFI_MGR_CONNECTED) {
-                lv_label_set_text_fmt(s_bot_sub, "%s\nIP: %s",
+                set_label_fmt_if_diff(s_bot_sub, "%s\nIP: %s",
                                       dm == WS_DIRECT_REGISTERED ? "Direct Server Online" : "Wi-Fi Ready", ws.ip);
             } else {
-                lv_label_set_text(s_bot_sub, "Waiting for Bluetooth\nPair: TouchLink");
+                set_label_if_diff(s_bot_sub, "Waiting for Bluetooth\nPair: TouchLink");
             }
         }
 
         /* Real RTC clock + header time + battery + alarm */
         struct tm now = {0};
         if (board_rtc_get_time(&now)) {
-            if (s_clock_lbl) lv_label_set_text_fmt(s_clock_lbl, "%02d:%02d", now.tm_hour, now.tm_min);
-            if (s_hdr_time_lbl) lv_label_set_text_fmt(s_hdr_time_lbl, "%02d:%02d", now.tm_hour, now.tm_min);
-            if (s_date_lbl) {
-                lv_label_set_text_fmt(s_date_lbl, "%04d-%02d-%02d :%02d",
-                                      now.tm_year + 1900, now.tm_mon + 1, now.tm_mday, now.tm_sec);
-            }
+            set_label_fmt_if_diff(s_clock_lbl, "%02d:%02d", now.tm_hour, now.tm_min);
+            set_label_fmt_if_diff(s_hdr_time_lbl, "%02d:%02d", now.tm_hour, now.tm_min);
+            set_label_fmt_if_diff(s_date_lbl, "%04d-%02d-%02d :%02d",
+                                  now.tm_year + 1900, now.tm_mon + 1, now.tm_mday, now.tm_sec);
         } else {
             int64_t sec = now_us / 1000000LL;
-            if (s_clock_lbl) lv_label_set_text_fmt(s_clock_lbl, "%02d:%02d", (int)((sec / 60) % 60), (int)(sec % 60));
-            if (s_hdr_time_lbl) lv_label_set_text_fmt(s_hdr_time_lbl, "%02d:%02d", (int)((sec / 60) % 60), (int)(sec % 60));
+            set_label_fmt_if_diff(s_clock_lbl, "%02d:%02d", (int)((sec / 60) % 60), (int)(sec % 60));
+            set_label_fmt_if_diff(s_hdr_time_lbl, "%02d:%02d", (int)((sec / 60) % 60), (int)(sec % 60));
         }
 
         board_battery_t bat = board_get_battery();
+        int bc = (bat.percent >= 0) ? (bat.charging ? 1 : (bat.percent <= 20 ? 2 : 3)) : 0;
+        if (bc != s_prev_bat_col) {
+            s_prev_bat_col = bc;
+            uint32_t bg = (bc == 1) ? TL_CYAN_SOFT_BG : (bc == 2 ? TL_ROSE_SOFT_BG : TL_MINT_SOFT_BG);
+            uint32_t fg = (bc == 1) ? TL_CYAN_SOFT_TXT : (bc == 2 ? TL_ROSE_SOFT_TXT : TL_MINT_SOFT_TXT);
+            if (s_bat_lbl) lv_obj_set_style_text_color(s_bat_lbl, lv_color_hex(fg), 0);
+            if (s_hdr_bat_pill) lv_obj_set_style_bg_color(s_hdr_bat_pill, lv_color_hex(bg), 0);
+            if (s_hdr_bat_lbl) lv_obj_set_style_text_color(s_hdr_bat_lbl, lv_color_hex(fg), 0);
+        }
         if (s_bat_lbl) {
             if (bat.percent >= 0) {
-                lv_label_set_text_fmt(s_bat_lbl, "%s%d%%", bat.charging ? "CHG " : "BAT ", bat.percent);
-                uint32_t col = bat.charging ? TL_CYAN_SOFT_TXT : (bat.percent <= 20 ? TL_ROSE_SOFT_TXT : TL_MINT_SOFT_TXT);
-                lv_obj_set_style_text_color(s_bat_lbl, lv_color_hex(col), 0);
+                set_label_fmt_if_diff(s_bat_lbl, "%s%d%%", bat.charging ? "CHG " : "BAT ", bat.percent);
             } else {
-                lv_label_set_text(s_bat_lbl, bat.vbus_good ? "USB" : "BAT --");
+                set_label_if_diff(s_bat_lbl, bat.vbus_good ? "USB" : "BAT --");
             }
         }
-        if (s_hdr_bat_lbl && s_hdr_bat_pill) {
+        if (s_hdr_bat_lbl) {
             if (bat.percent >= 0) {
-                lv_label_set_text_fmt(s_hdr_bat_lbl, "%s%d%%", bat.charging ? "+" : "", bat.percent);
-                uint32_t bg = bat.charging ? TL_CYAN_SOFT_BG : (bat.percent <= 20 ? TL_ROSE_SOFT_BG : TL_MINT_SOFT_BG);
-                uint32_t fg = bat.charging ? TL_CYAN_SOFT_TXT : (bat.percent <= 20 ? TL_ROSE_SOFT_TXT : TL_MINT_SOFT_TXT);
-                lv_obj_set_style_bg_color(s_hdr_bat_pill, lv_color_hex(bg), 0);
-                lv_obj_set_style_text_color(s_hdr_bat_lbl, lv_color_hex(fg), 0);
+                set_label_fmt_if_diff(s_hdr_bat_lbl, "%s%d%%", bat.charging ? "+" : "", bat.percent);
             } else {
-                lv_label_set_text(s_hdr_bat_lbl, bat.vbus_good ? "USB" : "--%");
+                set_label_if_diff(s_hdr_bat_lbl, bat.vbus_good ? "USB" : "--%");
             }
         }
 
@@ -1729,17 +1860,16 @@ static void ui_refresh_timer_cb(lv_timer_t *timer)
         if (s_alm_modal) {
             if (alm.ringing) {
                 lv_obj_remove_flag(s_alm_modal, LV_OBJ_FLAG_HIDDEN);
-                if (s_alm_modal_time) {
-                    lv_label_set_text_fmt(s_alm_modal_time, "%02u:%02u", alm.hour, alm.minute);
-                }
+                set_label_fmt_if_diff(s_alm_modal_time, "%02u:%02u", alm.hour, alm.minute);
             } else {
                 lv_obj_add_flag(s_alm_modal, LV_OBJ_FLAG_HIDDEN);
             }
         }
     }
 
-    /* Companion robot blink every 3.4s */
-    if (s_eye_l && s_eye_r) {
+    /* Companion robot blink every 3.4s (only animate when Bot tile is active!) */
+    if (s_eye_l && s_eye_r && s_tileview && s_tile_bot &&
+        lv_tileview_get_tile_active(s_tileview) == s_tile_bot) {
         uint32_t phase = tick_100ms % 34;
         if (phase == 31) {
             lv_obj_set_height(s_eye_l, 8);
@@ -1751,8 +1881,14 @@ static void ui_refresh_timer_cb(lv_timer_t *timer)
     }
 }
 
-void ui_app_create(void)
+void ui_app_create(lv_indev_t *indev)
 {
+    s_indev = indev;
+    if (s_indev) {
+        lv_indev_set_scroll_limit(s_indev, 6);
+        lv_indev_set_scroll_throw(s_indev, 18);
+    }
+    auto_off_load_nvs();
     lv_obj_t *scr = lv_screen_active();
     lv_obj_set_style_bg_color(scr, lv_color_hex(TL_BG_CANVAS), 0);
 
@@ -1764,6 +1900,7 @@ void ui_app_create(void)
     lv_obj_t *t1 = lv_tileview_add_tile(s_tileview, 1, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
     lv_obj_t *t2 = lv_tileview_add_tile(s_tileview, 2, 0, LV_DIR_LEFT | LV_DIR_RIGHT);
     lv_obj_t *t3 = lv_tileview_add_tile(s_tileview, 3, 0, LV_DIR_LEFT);
+    s_tile_bot = t3;
 
     build_page_status_hub(t0);
     build_page_wifi(t1);

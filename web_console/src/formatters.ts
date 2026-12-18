@@ -45,6 +45,7 @@ export const VERIFY_LABEL: Record<string, string> = {
 
 export const LEDGER_TYPE_LABEL: Record<string, string> = {
   unihub_sync: '余额充值同步',
+  store_service_sub: '官方服务订阅',
   store_bounty_topup: '任务悬赏金充值',
   store_token_pack: 'AI Token 算力包',
   store_hardware_order: '官方 ESP32 硬件购买',
@@ -64,6 +65,7 @@ export const BUCKET_LABEL: Record<string, string> = {
   pending_claim: '待领赏金',
   token_credits: 'AI Token 算力',
   hardware_order: '硬件订单',
+  service_sub: '官方服务订阅',
 }
 
 export const ROLE_LABEL: Record<string, string> = {

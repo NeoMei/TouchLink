@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Award,
   BatteryCharging,
+  Bot,
   CheckCircle2,
   Cpu,
   ExternalLink,
@@ -53,8 +54,9 @@ import {
 import { ReplayModal, StatusBadge } from './components/ReplayModal'
 import { PublishBountyModal, UploadBlueprintModal } from './components/CreateModals'
 import { StorePanel } from './components/StorePanel'
+import { WeChatCsPanel } from './components/WeChatCsPanel'
 
-type Section = 'dashboard' | 'blueprints' | 'bounties' | 'executions' | 'reviews' | 'devices' | 'wallet'
+type Section = 'dashboard' | 'wechat_cs' | 'blueprints' | 'bounties' | 'executions' | 'reviews' | 'devices' | 'wallet'
 
 const LOGO_URL = '/console/touchlink-logo.svg'
 
@@ -74,15 +76,15 @@ export default function App() {
 
   const [section, setSection] = useState<Section>(() => {
     const p = new URLSearchParams(window.location.search).get('section')
-    if (p && ['dashboard', 'blueprints', 'bounties', 'executions', 'reviews', 'devices', 'wallet'].includes(p)) {
+    if (p && ['dashboard', 'wechat_cs', 'blueprints', 'bounties', 'executions', 'reviews', 'devices', 'wallet'].includes(p)) {
       return p as Section
     }
     return 'dashboard'
   })
-  const [storeTab, setStoreTab] = useState<'bounty_fund' | 'ai_token' | 'hardware'>(() => {
+  const [storeTab, setStoreTab] = useState<'service_sub' | 'bounty_fund' | 'ai_token' | 'hardware'>(() => {
     const t = new URLSearchParams(window.location.search).get('tab')
-    if (t === 'ai_token' || t === 'hardware' || t === 'bounty_fund') return t
-    return 'bounty_fund'
+    if (t === 'service_sub' || t === 'ai_token' || t === 'hardware' || t === 'bounty_fund') return t
+    return 'service_sub'
   })
   const [overview, setOverview] = useState<{ metrics: Record<string, number>; recent_executions: any[] } | null>(null)
   const [blueprints, setBlueprints] = useState<Blueprint[]>([])
@@ -443,6 +445,12 @@ export default function App() {
       ],
     },
     {
+      title: '官方服务订阅',
+      items: [
+        { id: 'wechat_cs', label: '微信智能客服 (MCP/托管)', icon: Bot },
+      ],
+    },
+    {
       title: '节点与商城',
       items: [
         { id: 'devices', label: '设备与硬件池', icon: Smartphone, badge: devices.filter((d) => d.ws_connected).length || undefined },
@@ -746,6 +754,18 @@ export default function App() {
                 </div>
               </div>
             </>
+          )}
+
+          {/* ==================== OFFICIAL WECHAT CUSTOMER SERVICE ==================== */}
+          {section === 'wechat_cs' && (
+            <WeChatCsPanel
+              onGoSubscribe={() => {
+                setStoreTab('service_sub')
+                setSection('wallet')
+              }}
+              onOpenReplay={(tid) => setReplayTaskId(tid)}
+              notify={notify}
+            />
           )}
 
           {/* ==================== 2. BLUEPRINTS ==================== */}

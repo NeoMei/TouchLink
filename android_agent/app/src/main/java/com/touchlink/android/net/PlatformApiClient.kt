@@ -536,6 +536,32 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
         return res.optBoolean("paid", false)
     }
 
+    suspend fun getWeChatCsBinding(): Triple<String, String, String> {
+        val cur = settingsProvider()
+        val res = callJson("${baseUrl()}/api/v1/services/wechat-cs", bearer = cur.sessionJwt)
+        val sub = res.optJSONObject("subscription") ?: JSONObject()
+        return Triple(
+            sub.optString("wechat_account_name", ""),
+            sub.optString("wechat_id", ""),
+            sub.optString("wechat_clone_slot", "primary"),
+        )
+    }
+
+    suspend fun bindWeChatCsAccount(accountName: String, wechatId: String, cloneSlot: String): String {
+        val cur = settingsProvider()
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/services/wechat-cs/bind-account",
+            method = "POST",
+            bearer = cur.sessionJwt,
+            body = JSONObject()
+                .put("wechat_account_name", accountName.trim())
+                .put("wechat_id", wechatId.trim())
+                .put("wechat_clone_slot", cloneSlot)
+                .put("device_id", cur.deviceId),
+        )
+        return res.optString("message", "已绑定微信客服账号")
+    }
+
     suspend fun claimRewards(): Pair<Int, Int> {
         val res = callJson(
             url = "${baseUrl()}/api/v1/wallet/claim-rewards",

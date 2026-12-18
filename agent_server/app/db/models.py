@@ -393,3 +393,101 @@ class TaskSubmission(Base):
     reward_amount_cents: Mapped[int] = mapped_column(Integer, default=0)
     reward_claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ServiceSubscription(Base):
+    """Official TouchLink managed service subscription (e.g., WeChat Customer Service MCP + Managed Agent)."""
+
+    __tablename__ = "service_subscriptions"
+    __table_args__ = (UniqueConstraint("user_id", "service_code", name="uq_service_sub_user_code"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("svc"))
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    service_code: Mapped[str] = mapped_column(String(48), default="wechat_cs", index=True)
+    plan_id: Mapped[str] = mapped_column(String(64), default="trial")
+    # trial | tl_svc_wechat_cs_mcp | tl_svc_wechat_cs_managed | tl_svc_wechat_cs_pro_year
+    mode: Mapped[str] = mapped_column(String(24), default="hybrid")
+    # official_agent | external_mcp | hybrid
+    status: Mapped[str] = mapped_column(String(24), default="active", index=True)
+    # active | paused | expired
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Bound Android+ESP32 node & WeChat customer service account (reported by App or Console)
+    bound_device_id: Mapped[str] = mapped_column(String(64), default="")
+    wechat_account_name: Mapped[str] = mapped_column(String(128), default="")
+    wechat_id: Mapped[str] = mapped_column(String(128), default="")
+    wechat_clone_slot: Mapped[str] = mapped_column(String(24), default="primary")  # primary | clone
+
+    # Dedicated MCP server token for external Agent integration (/mcp/wechat-cs)
+    mcp_token_hash: Mapped[str] = mapped_column(String(128), default="", index=True)
+    mcp_token_prefix: Mapped[str] = mapped_column(String(32), default="")
+
+    # Official Managed Agent configuration
+    agent_persona: Mapped[str] = mapped_column(
+        Text,
+        default="你是专业、友善、简洁的微信官方客服助理。优先按话术规则准确回答客户关于产品功能、价格、发货与售后问题；遇到退款、投诉或超出权限的问题礼貌引导转人工，绝不编造承诺。",
+    )
+    greeting_text: Mapped[str] = mapped_column(
+        Text,
+        default="您好！我是微信智能客服助理，请问有什么可以帮您？",
+    )
+    escalation_keywords: Mapped[list[str]] = mapped_column(
+        JSON,
+        default=lambda: ["投诉", "退款", "人工", "律师", "假货", "开发票"],
+    )
+    poll_interval_sec: Mapped[int] = mapped_column(Integer, default=30)
+    auto_reply_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    working_hours_json: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        default=lambda: {"enabled": False, "start": "09:00", "end": "21:00", "off_hours_reply": "您好，当前为非工作时间，我们已记录您的问题，工作时间第一时间为您处理。"},
+    )
+    stats_json: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        default=lambda: {"replies_sent": 0, "rules_matched": 0, "escalations": 0, "mcp_calls": 0},
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ServiceScriptRule(Base):
+    """User-configured customer reply scripts and reusable action rules for an official service subscription."""
+
+    __tablename__ = "service_script_rules"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("rule"))
+    subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    rule_type: Mapped[str] = mapped_column(String(24), default="faq_script", index=True)
+    # faq_script | action_rule | quick_reply
+    name: Mapped[str] = mapped_column(String(160))
+    trigger_keywords: Mapped[list[str]] = mapped_column(JSON, default=list)
+    match_mode: Mapped[str] = mapped_column(String(24), default="any_keyword")
+    # any_keyword | all_keywords | intent_llm
+    reply_template: Mapped[str] = mapped_column(Text, default="")
+    action_type: Mapped[str] = mapped_column(String(32), default="reply_text")
+    # reply_text | forward_to_group | escalate_human | run_blueprint | tag_customer
+    action_params_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    priority: Mapped[int] = mapped_column(Integer, default=10)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
+    hit_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WeChatCsEventLog(Base):
+    """Audit log of customer service receptions, rule hits, escalations, and external MCP tool calls."""
+
+    __tablename__ = "wechat_cs_event_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("cslog"))
+    subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    device_id: Mapped[str] = mapped_column(String(64), default="")
+    actor: Mapped[str] = mapped_column(String(24), default="official_agent")  # official_agent | external_mcp | simulator
+    customer_name: Mapped[str] = mapped_column(String(128), default="")
+    incoming_text: Mapped[str] = mapped_column(Text, default="")
+    reply_text: Mapped[str] = mapped_column(Text, default="")
+    matched_rule_name: Mapped[str] = mapped_column(String(160), default="")
+    action_taken: Mapped[str] = mapped_column(String(64), default="reply_text")
+    status: Mapped[str] = mapped_column(String(24), default="replied")  # replied | escalated | mcp_executed | failed
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

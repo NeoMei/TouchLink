@@ -30,14 +30,14 @@ export interface WalletInfo {
 }
 
 export interface StoreCategory {
-  id: 'bounty_fund' | 'ai_token' | 'hardware'
+  id: 'service_sub' | 'bounty_fund' | 'ai_token' | 'hardware'
   name: string
   subtitle: string
 }
 
 export interface StoreSku {
   sku_id: string
-  category: 'bounty_fund' | 'ai_token' | 'hardware'
+  category: 'service_sub' | 'bounty_fund' | 'ai_token' | 'hardware'
   name: string
   badge: string
   price_cents: number
@@ -53,7 +53,7 @@ export interface StoreSku {
 export interface StoreOrder {
   id: string
   order_no: string
-  category: 'bounty_fund' | 'ai_token' | 'hardware'
+  category: 'service_sub' | 'bounty_fund' | 'ai_token' | 'hardware'
   sku_id: string
   title: string
   quantity: number
@@ -69,6 +69,69 @@ export interface StoreOrder {
   shipping: { name?: string; phone?: string; address?: string; note?: string }
   paid_at: string | null
   created_at: string | null
+}
+
+export interface WeChatCsSubscription {
+  id: string
+  service_code: string
+  plan_id: string
+  mode: 'official_agent' | 'external_mcp' | 'hybrid'
+  status: string
+  is_active: boolean
+  expires_at: string | null
+  bound_device_id: string
+  bound_device_online: boolean
+  bound_device_model: string
+  bound_device_esp32_ready: boolean
+  wechat_account_name: string
+  wechat_id: string
+  wechat_clone_slot: 'primary' | 'clone'
+  mcp_token_prefix: string
+  mcp_endpoint: string
+  agent_persona: string
+  greeting_text: string
+  escalation_keywords: string[]
+  poll_interval_sec: number
+  auto_reply_enabled: boolean
+  stats: { replies_sent?: number; rules_matched?: number; escalations?: number; mcp_calls?: number }
+  updated_at: string | null
+}
+
+export interface WeChatCsRule {
+  id: string
+  rule_type: 'faq_script' | 'action_rule' | 'quick_reply'
+  name: string
+  trigger_keywords: string[]
+  match_mode: 'any_keyword' | 'all_keywords' | 'intent_llm'
+  reply_template: string
+  action_type: 'reply_text' | 'forward_to_group' | 'escalate_human' | 'run_blueprint' | 'tag_customer'
+  action_params: Record<string, any>
+  priority: number
+  enabled: boolean
+  hit_count: number
+  updated_at: string | null
+}
+
+export interface WeChatCsLog {
+  id: string
+  device_id: string
+  actor: string
+  customer_name: string
+  incoming_text: string
+  reply_text: string
+  matched_rule_name: string
+  action_taken: string
+  status: string
+  created_at: string | null
+}
+
+export interface WeChatCsWorkspace {
+  subscription: WeChatCsSubscription
+  new_mcp_token: string | null
+  rules: WeChatCsRule[]
+  logs: WeChatCsLog[]
+  devices: Array<{ id: string; model_name: string; status: string; ws_connected: boolean; esp32_ready: boolean }>
+  mcp_tools: Array<{ name: string; description: string }>
 }
 
 export interface Blueprint {
@@ -411,5 +474,47 @@ export const api = {
     request<{ order: StoreOrder; paid: boolean; wallet: WalletInfo }>(`/api/v1/store/orders/${order_id}/dev-complete`, {
       method: 'POST',
       body: JSON.stringify({}),
+    }),
+
+  // Official Managed Services (WeChat Customer Service)
+  getWeChatCs: () => request<WeChatCsWorkspace>('/api/v1/services/wechat-cs'),
+  updateWeChatCsConfig: (payload: Record<string, any>) =>
+    request<{ subscription: WeChatCsSubscription }>('/api/v1/services/wechat-cs/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  rotateWeChatCsMcpToken: () =>
+    request<{ mcp_token: string; mcp_token_prefix: string; mcp_endpoint: string }>(
+      '/api/v1/services/wechat-cs/mcp-token/rotate',
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  createWeChatCsRule: (payload: Record<string, any>) =>
+    request<WeChatCsRule>('/api/v1/services/wechat-cs/rules', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateWeChatCsRule: (id: string, payload: Record<string, any>) =>
+    request<WeChatCsRule>(`/api/v1/services/wechat-cs/rules/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteWeChatCsRule: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/services/wechat-cs/rules/${id}`, { method: 'DELETE' }),
+  simulateWeChatCs: (customer_name: string, message: string) =>
+    request<{
+      reply_text: string
+      matched_rule_name: string
+      action_type: string
+      escalate: boolean
+      source: string
+      reason: string
+    }>('/api/v1/services/wechat-cs/simulate', {
+      method: 'POST',
+      body: JSON.stringify({ customer_name, message }),
+    }),
+  runWeChatCsNow: (dry_run = false, max_replies = 3) =>
+    request<{ task_id: string; device_id: string; message: string }>('/api/v1/services/wechat-cs/run-now', {
+      method: 'POST',
+      body: JSON.stringify({ dry_run, max_replies }),
     }),
 }

@@ -428,6 +428,10 @@ private fun MainScreen(
     var loadingPlatform by remember { mutableStateOf(false) }
     var uploadingRec by remember { mutableStateOf(false) }
     var bannerMsg by remember { mutableStateOf("") }
+    var csWechatName by remember { mutableStateOf("") }
+    var csWechatId by remember { mutableStateOf("") }
+    var csCloneSlot by remember { mutableStateOf("primary") }
+    var csBindingBusy by remember { mutableStateOf(false) }
 
     fun refreshPlatform(targetScope: String = bountyScope) {
         val st = settingsStore.load()
@@ -440,6 +444,12 @@ private fun MainScreen(
                 blueprints = apiClient.listBlueprints()
                 executions = apiClient.listMyExecutions()
                 wallet = apiClient.getWallet()
+                runCatching {
+                    val (wxName, wxId, wxSlot) = apiClient.getWeChatCsBinding()
+                    if (csWechatName.isBlank()) csWechatName = wxName
+                    if (csWechatId.isBlank()) csWechatId = wxId
+                    csCloneSlot = wxSlot
+                }
             }.onFailure { err ->
                 bannerMsg = "同步平台数据失败: ${err.message}"
                 AgentRuntime.log("API", bannerMsg)
@@ -855,6 +865,94 @@ private fun MainScreen(
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            // 1.5 Official WeChat Customer Service Account Binding Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = TouchLinkColors.CardBg),
+                border = BorderStroke(1.dp, TouchLinkColors.CardBorder),
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("微信智能客服 · 账号绑定", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TouchLinkColors.InkPrimary)
+                            Text(
+                                text = if (csWechatName.isNotBlank()) {
+                                    "当前客服号：$csWechatName (${if (csCloneSlot == "clone") "双开分身" else "主微信"})"
+                                } else {
+                                    "在本机登录客服微信后，告知 App 即可接入官方托管或自有 Agent MCP"
+                                },
+                                fontSize = 11.5.sp,
+                                color = if (csWechatName.isNotBlank()) TouchLinkColors.BrandDark else TouchLinkColors.InkMuted,
+                            )
+                        }
+                        TextButton(onClick = { storeDialogCategory = "service_sub" }) {
+                            Text("订阅服务", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TouchLinkColors.BrandDark)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedTextField(
+                            value = csWechatName,
+                            onValueChange = { csWechatName = it },
+                            label = { Text("微信客服昵称") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = csWechatId,
+                            onValueChange = { csWechatId = it },
+                            label = { Text("微信号(选填)") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = csCloneSlot == "primary",
+                                onClick = { csCloneSlot = "primary" },
+                                label = { Text("主微信", fontSize = 11.5.sp) },
+                            )
+                            FilterChip(
+                                selected = csCloneSlot == "clone",
+                                onClick = { csCloneSlot = "clone" },
+                                label = { Text("双开分身", fontSize = 11.5.sp) },
+                            )
+                        }
+                        Button(
+                            enabled = !csBindingBusy && csWechatName.isNotBlank() && currentSettings.sessionJwt.isNotBlank(),
+                            onClick = {
+                                scope.launch {
+                                    csBindingBusy = true
+                                    runCatching {
+                                        apiClient.bindWeChatCsAccount(csWechatName, csWechatId, csCloneSlot)
+                                    }.onSuccess { msg ->
+                                        bannerMsg = msg
+                                    }.onFailure { err ->
+                                        bannerMsg = "绑定客服微信号失败: ${err.message}"
+                                    }
+                                    csBindingBusy = false
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                        ) {
+                            Text(if (csBindingBusy) "绑定中..." else "告知中枢并绑定", fontSize = 12.sp)
                         }
                     }
                 }

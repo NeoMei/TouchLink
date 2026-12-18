@@ -17,6 +17,7 @@ from app.api.v1 import (
     devices,
     mcp,
     schedules,
+    services,
     skills,
     store,
     tasks,
@@ -125,6 +126,7 @@ def create_app(
     app.include_router(auth_unihub.router)
     app.include_router(wallet.router)
     app.include_router(store.router)
+    app.include_router(services.router)
     app.include_router(blueprints.router)
     app.include_router(bounties.router)
     app.include_router(tenants.router)

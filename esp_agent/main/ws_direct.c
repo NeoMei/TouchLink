@@ -473,16 +473,20 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
         break;
 
     case WEBSOCKET_EVENT_DISCONNECTED:
-    case WEBSOCKET_EVENT_CLOSED:
+    case WEBSOCKET_EVENT_CLOSED: {
+        bool was_connected = s_ws_connected;
         s_ws_connected = false;
         s_registered = false;
         s_rx_len = 0;
-        /* Dead-man safety: abort any in-flight HID action when direct WS drops */
-        cmd_engine_emergency_stop();
+        /* Dead-man safety: abort any in-flight HID action only if an active WS session dropped */
+        if (was_connected) {
+            cmd_engine_emergency_stop();
+        }
         if (s_mode != WS_DIRECT_YIELDED_APP) {
             s_mode = wifi_mgr_is_connected() ? WS_DIRECT_CONNECTING : WS_DIRECT_OFFLINE;
         }
         break;
+    }
 
     case WEBSOCKET_EVENT_DATA:
         if (!data || data->op_code != 0x01 || data->data_len <= 0) break;
@@ -551,7 +555,7 @@ static void start_ws_client(void)
     esp_websocket_client_config_t ws_cfg = {
         .uri = full_uri,
         .headers = headers,
-        .reconnect_timeout_ms = 5000,
+        .reconnect_timeout_ms = 30000,
         .network_timeout_ms = 8000,
         .ping_interval_sec = 20,
         .buffer_size = 2048,
@@ -630,8 +634,8 @@ esp_err_t ws_direct_init(void)
     s_rpc_queue = xQueueCreate(WS_RPC_QUEUE_DEPTH, sizeof(ws_rpc_msg_t));
     if (!s_ws_mux || !s_rpc_queue) return ESP_ERR_NO_MEM;
 
-    xTaskCreate(ws_rpc_worker_task, "ws_rpc_work", 6144, NULL, 4, NULL);
-    xTaskCreate(ws_supervisor_task, "ws_super", 4096, NULL, 3, NULL);
+    xTaskCreateWithCaps(ws_rpc_worker_task, "ws_rpc_work", 6144, NULL, 4, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    xTaskCreateWithCaps(ws_supervisor_task, "ws_super", 4096, NULL, 3, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     return ESP_OK;
 }
 

@@ -8,7 +8,15 @@
 #include "bsp/display.h"
 #include "bsp/esp-bsp.h"
 #include "cJSON.h"
+#include "driver/spi_master.h"
+#include "esp_heap_caps.h"
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_vendor.h"
+#include "esp_lcd_touch.h"
 #include "esp_log.h"
+#include "esp_lvgl_port.h"
+#include "bsp/touch.h"
 #include "esp_ota_ops.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -191,6 +199,101 @@ static void serial_cli_task(void *arg)
     }
 }
 
+/**
+ * High-FPS display + touch init:
+ *  - 40 MHz SPI (vs BSP's conservative 24 MHz -> 1.67x faster frame transfer)
+ *  - True double-buffered internal DMA (240x40x2 x2 = 38.4 KB once at startup -> zero runtime DMA bounce mallocs,
+ *    CPU renders next strip in parallel with SPI DMA sending previous strip)
+ *  - LVGL pinned to Core 1 (isolated from Wi-Fi / NimBLE on Core 0) with sw_rotate disabled
+ */
+static lv_display_t *start_fast_display(lv_indev_t **out_indev)
+{
+    lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_cfg.task_priority = 5;
+    lvgl_cfg.task_stack = 6144;
+    lvgl_cfg.task_affinity = 1;
+    lvgl_cfg.task_max_sleep_ms = 500;
+    lvgl_cfg.timer_period_ms = 2;
+    ESP_ERROR_CHECK(lvgl_port_init(&lvgl_cfg));
+
+    const size_t buf_lines = 30;
+    const size_t buf_pixels = BSP_LCD_H_RES * buf_lines;
+    const size_t max_tx_bytes = buf_pixels * sizeof(uint16_t);
+
+    const spi_bus_config_t buscfg = {
+        .sclk_io_num = BSP_LCD_PCLK,
+        .mosi_io_num = BSP_LCD_MOSI,
+        .miso_io_num = GPIO_NUM_NC,
+        .quadwp_io_num = GPIO_NUM_NC,
+        .quadhd_io_num = GPIO_NUM_NC,
+        .max_transfer_sz = (int)max_tx_bytes,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(BSP_LCD_SPI_NUM, &buscfg, SPI_DMA_CH_AUTO));
+
+    esp_lcd_panel_io_handle_t io_handle = NULL;
+    const esp_lcd_panel_io_spi_config_t io_config = {
+        .dc_gpio_num = BSP_LCD_DC,
+        .cs_gpio_num = BSP_LCD_CS,
+        .pclk_hz = 40 * 1000 * 1000,
+        .lcd_cmd_bits = 8,
+        .lcd_param_bits = 8,
+        .spi_mode = 0,
+        .trans_queue_depth = 10,
+    };
+    ESP_ERROR_CHECK(esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)BSP_LCD_SPI_NUM, &io_config, &io_handle));
+
+    esp_lcd_panel_handle_t panel_handle = NULL;
+    const esp_lcd_panel_dev_config_t panel_config = {
+        .reset_gpio_num = BSP_LCD_RST,
+        .rgb_ele_order = BSP_LCD_COLOR_SPACE,
+        .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
+        .flags = { .reset_active_high = 0 },
+    };
+    ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io_handle, &panel_config, &panel_handle));
+    ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_handle));
+    ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
+    ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
+    ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_handle, true));
+
+    const lvgl_port_display_cfg_t disp_cfg = {
+        .io_handle = io_handle,
+        .panel_handle = panel_handle,
+        .buffer_size = buf_pixels,
+        .double_buffer = true,
+        .monochrome = false,
+        .hres = BSP_LCD_H_RES,
+        .vres = BSP_LCD_V_RES,
+        .color_format = LV_COLOR_FORMAT_RGB565,
+        .rotation = {
+            .swap_xy = false,
+            .mirror_x = false,
+            .mirror_y = false,
+        },
+        .flags = {
+            .sw_rotate = false,
+            .buff_dma = true,
+            .buff_spiram = false,
+            .full_refresh = 0,
+            .direct_mode = 0,
+            .swap_bytes = true,
+        },
+    };
+    lv_display_t *disp = lvgl_port_add_disp(&disp_cfg);
+    assert(disp != NULL);
+
+    esp_lcd_touch_handle_t tp = NULL;
+    ESP_ERROR_CHECK(bsp_touch_new(NULL, &tp));
+    const lvgl_port_touch_cfg_t touch_cfg = {
+        .disp = disp,
+        .handle = tp,
+    };
+    lv_indev_t *indev = lvgl_port_add_touch(&touch_cfg);
+    if (out_indev) *out_indev = indev;
+
+    ESP_ERROR_CHECK(bsp_display_brightness_init());
+    return disp;
+}
+
 void app_main(void)
 {
     esp_err_t ret = nvs_flash_init();
@@ -202,25 +305,13 @@ void app_main(void)
 
     ESP_LOGI(TAG, "Starting TouchLink HID (NimBLE HID + GATT + LVGL 9)...");
 
-    lv_display_t *disp = bsp_display_start();
+    lv_indev_t *indev = NULL;
+    lv_display_t *disp = start_fast_display(&indev);
+    (void)disp;
     bsp_display_brightness_set(80);
 
     bsp_display_lock(0);
-    /* Boost LVGL refresh to 100Hz (10ms) and touch polling to 125Hz (8ms) */
-    if (disp) {
-        lv_timer_t *refr_tmr = lv_display_get_refr_timer(disp);
-        if (refr_tmr) {
-            lv_timer_set_period(refr_tmr, 10);
-        }
-    }
-    lv_indev_t *indev = bsp_display_get_input_dev();
-    if (indev) {
-        lv_timer_t *rd_tmr = lv_indev_get_read_timer(indev);
-        if (rd_tmr) {
-            lv_timer_set_period(rd_tmr, 8);
-        }
-    }
-    ui_app_create();
+    ui_app_create(indev);
     bsp_display_unlock();
 
     board_set_power_key_cb(on_power_key);
@@ -229,9 +320,11 @@ void app_main(void)
     ESP_ERROR_CHECK(ble_agent_init(on_ble_rx, on_ble_state));
     ESP_ERROR_CHECK(wifi_mgr_init());
     ESP_ERROR_CHECK(ws_direct_init());
-    xTaskCreate(serial_cli_task, "serial_cli", 4096, NULL, 2, NULL);
+    xTaskCreate(serial_cli_task, "serial_cli", 3072, NULL, 2, NULL);
 
     /* Confirm firmware health for OTA rollback safety */
     esp_ota_mark_app_valid_cancel_rollback();
-    ESP_LOGI(TAG, "TouchLink initialized successfully.");
+    ESP_LOGI(TAG, "TouchLink initialized | Internal DMA free=%uB largest=%uB",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
 }

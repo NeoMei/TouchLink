@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
 import {
+  Bot,
   Check,
   CheckCircle2,
   Cpu,
@@ -14,15 +15,17 @@ import {
 import { api, fmtTokens, fmtYuan, getUniHubToken, StoreCategory, StoreOrder, StoreSku } from '../api'
 import { fmtTime } from '../formatters'
 
-type CategoryId = 'bounty_fund' | 'ai_token' | 'hardware'
+type CategoryId = 'service_sub' | 'bounty_fund' | 'ai_token' | 'hardware'
 
 const CATEGORY_ICON: Record<CategoryId, any> = {
+  service_sub: Bot,
   bounty_fund: Rocket,
   ai_token: Sparkles,
   hardware: Cpu,
 }
 
 const CATEGORY_LABEL: Record<CategoryId, string> = {
+  service_sub: '官方服务订阅',
   bounty_fund: '任务悬赏金',
   ai_token: 'AI Token 算力',
   hardware: '官方 ESP32 硬件',
@@ -83,7 +86,7 @@ export function StorePanel({
           </div>
 
           <div className="flex flex-wrap gap-1.5 rounded-2xl bg-slate-100 p-1">
-            {(['bounty_fund', 'ai_token', 'hardware'] as CategoryId[]).map((cid) => {
+            {(['service_sub', 'bounty_fund', 'ai_token', 'hardware'] as CategoryId[]).map((cid) => {
               const Icon = CATEGORY_ICON[cid]
               const active = activeTab === cid
               return (

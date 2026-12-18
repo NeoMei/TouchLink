@@ -14,11 +14,17 @@ from app.core.auth import get_current_user, get_db_session
 from app.db.models import LedgerEntry, StoreOrder, User, utcnow
 from app.services.unihub_client import UniHubClient, UniHubError
 from app.services.wallet_ledger import credit_available, ensure_wallet
+from app.services.wechat_cs_engine import ensure_wechat_cs_subscription
 
 router = APIRouter(prefix="/api/v1/store", tags=["touchlink-store"])
 
 
 STORE_CATEGORIES: list[dict[str, str]] = [
+    {
+        "id": "service_sub",
+        "name": "官方服务订阅",
+        "subtitle": "订阅微信智能客服等官方服务：含专属 MCP 接入与官方 24h 托管 Agent",
+    },
     {
         "id": "bounty_fund",
         "name": "任务悬赏金",
@@ -37,6 +43,55 @@ STORE_CATEGORIES: list[dict[str, str]] = [
 ]
 
 STORE_CATALOG: list[dict[str, Any]] = [
+    # 0. Official Managed Service Subscriptions (官方服务订阅)
+    {
+        "sku_id": "tl_svc_wechat_cs_mcp",
+        "category": "service_sub",
+        "name": "微信客服 · MCP 接入版 (月付)",
+        "badge": "开发者",
+        "price_cents": 9900,
+        "original_price_cents": 12900,
+        "grant_bounty_cents": 0,
+        "grant_tokens": 500000,
+        "service_code": "wechat_cs",
+        "service_days": 30,
+        "highlight": "专属 /mcp/wechat-cs 通道 + 30 天使用权",
+        "description": "提供专属微信客服 MCP 服务与云端话术/动作规则库，让你自己的智能体（SuperWagie / Claude / Dify / Coze）直接驱动真机操作微信接待客户。",
+        "features": ["专属 /mcp/wechat-cs 8 大微信客服工具", "Server 页面可视化配置话术与动作规则", "App 一键绑定客服微信号与 ESP32 硬件"],
+        "requires_shipping": False,
+    },
+    {
+        "sku_id": "tl_svc_wechat_cs_managed",
+        "category": "service_sub",
+        "name": "微信客服 · 官方全托管版 (月付)",
+        "badge": "推荐",
+        "price_cents": 19900,
+        "original_price_cents": 25900,
+        "grant_bounty_cents": 0,
+        "grant_tokens": 3000000,
+        "service_code": "wechat_cs",
+        "service_days": 30,
+        "highlight": "官方客服 Agent 24h 值守 + MCP 接入 + 赠 300 万 Token",
+        "description": "无需自建智能体！在手机登录客服微信后，由灵指官方 Agent 按你的话术库与动作规则自动巡检回复、敏感词转人工，同时完整开放 MCP 接入。",
+        "features": ["官方 Agent 24h 拟人值守与智能回复", "同时包含 /mcp/wechat-cs 自有 Agent 接入", "附赠 300 万 AI Token 算力包"],
+        "requires_shipping": False,
+    },
+    {
+        "sku_id": "tl_svc_wechat_cs_pro_year",
+        "category": "service_sub",
+        "name": "微信客服 · 企业年付尊享版",
+        "badge": "省 ¥589",
+        "price_cents": 179900,
+        "original_price_cents": 238800,
+        "grant_bounty_cents": 0,
+        "grant_tokens": 40000000,
+        "service_code": "wechat_cs",
+        "service_days": 365,
+        "highlight": "365 天官方全托管 + MCP 通道 + 赠 4,000 万 Token",
+        "description": "面向电商、私域与企业服务团队的年度订阅方案，折合 ¥149.9/月，高额 Token 算力畅享全年拟人客服接待。",
+        "features": ["365 天全功能官方 Agent + MCP 接入", "附赠 4,000 万 AI 推理 Token", "支持多规则优先级与转人工审计"],
+        "requires_shipping": False,
+    },
     # 1. Task Bounty Fund Packs (发任务的钱)
     {
         "sku_id": "tl_bounty_50",
@@ -256,7 +311,37 @@ async def _fulfill_paid_order(session: AsyncSession, order: StoreOrder) -> bool:
                 )
             )
 
-    if order.category == "hardware":
+    if order.category == "service_sub":
+        sku = SKU_MAP.get(order.sku_id, {})
+        days = int(sku.get("service_days") or 30) * max(1, order.quantity)
+        u = await session.get(User, order.user_id)
+        if u is not None:
+            await ensure_wechat_cs_subscription(
+                session,
+                user=u,
+                plan_id=order.sku_id,
+                extend_days=days,
+            )
+        order.fulfillment_status = "credited"
+        idem_sub = f"store_order:{order.id}:service_sub_paid"
+        exists_sub = (
+            await session.execute(select(LedgerEntry).where(LedgerEntry.idempotency_key == idem_sub))
+        ).scalar_one_or_none()
+        if exists_sub is None:
+            session.add(
+                LedgerEntry(
+                    idempotency_key=idem_sub,
+                    wallet_id=wallet.id,
+                    user_id=order.user_id,
+                    entry_type="store_service_sub",
+                    amount_cents=order.total_cents,
+                    balance_bucket="service_sub",
+                    ref_type="store_order",
+                    ref_id=order.id,
+                    memo=f"订阅官方服务「{order.title}」（+{days} 天）",
+                )
+            )
+    elif order.category == "hardware":
         order.fulfillment_status = "preparing_shipment"
         idem_hw = f"store_order:{order.id}:hardware_paid"
         exists_hw = (
