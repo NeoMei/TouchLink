@@ -309,6 +309,8 @@ async def _dispatch_mcp_tool(
         content: list[dict[str, Any]] = [{"type": "text", "text": summary_text}]
         if obs.screenshot_b64:
             content.append({"type": "image", "data": obs.screenshot_b64, "mimeType": "image/jpeg"})
+        if rpc_res.get("ok") is True:
+            ws_hub.record_feature(dev.id, "mobile_observed")
         return _tool_result(content)
 
     if name == "mobile_act":
@@ -342,6 +344,8 @@ async def _dispatch_mcp_tool(
         content = [{"type": "text", "text": json.dumps(rpc_res, ensure_ascii=False, indent=2)}]
         if shot_b64:
             content.append({"type": "image", "data": shot_b64, "mimeType": "image/jpeg"})
+        if rpc_res.get("ok") is True:
+            ws_hub.record_feature(dev.id, "mobile_action_succeeded")
         return _tool_result(content, is_error=not bool(rpc_res.get("ok", False)))
 
     if name == "mobile_batch":
@@ -373,6 +377,8 @@ async def _dispatch_mcp_tool(
         content = [{"type": "text", "text": json.dumps(rpc_res, ensure_ascii=False, indent=2)}]
         if shot_b64:
             content.append({"type": "image", "data": shot_b64, "mimeType": "image/jpeg"})
+        if rpc_res.get("ok") is True:
+            ws_hub.record_feature(dev.id, "mobile_batch_succeeded")
         return _tool_result(content, is_error=not bool(rpc_res.get("ok", False)))
 
     if name == "mobile_run_task":

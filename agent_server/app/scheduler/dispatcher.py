@@ -331,6 +331,7 @@ class TaskDispatcher:
                     )
                     self._running_jobs[task.id] = job
                     job.add_done_callback(lambda _, tid=task.id, did=device.id: self._cleanup_tracking(tid, did))
+                    self.ws_hub.record_feature(device.id, "task_started")
                     launched += 1
 
             return launched
@@ -715,6 +716,9 @@ class TaskDispatcher:
                 await session.commit()
                 if (cas.rowcount or 0) != 1:
                     return
+
+                if new_status in ("succeeded", "await_submit"):
+                    self.ws_hub.record_feature(device_id, "task_succeeded")
 
                 if digest_batch_id:
                     await self.digest.finalize_digest_batch_if_ready(session, digest_batch_id)

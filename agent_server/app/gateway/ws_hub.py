@@ -55,6 +55,7 @@ class DeviceWsHub:
         self._lock = asyncio.Lock()
         self._reconnect_events: dict[str, asyncio.Event] = {}
         self.on_event: Callable[[str, str, dict[str, Any]], Awaitable[None]] | None = None
+        self.on_feature: Callable[[DeviceSession, str], None] | None = None
 
         # Runtime observability counters
         self.rpc_total: int = 0
@@ -93,6 +94,15 @@ class DeviceWsHub:
 
     def get_session(self, device_id: str) -> DeviceSession | None:
         return self._sessions.get(device_id)
+
+    def record_feature(self, device_id: str, name: str) -> None:
+        session = self.get_session(device_id)
+        if self.on_feature and session and session.registered:
+            try:
+                self.on_feature(session, name)
+            except Exception:
+                # Diagnostics must never change the result of a task or device command.
+                logger.warning("Skipped device feature count")
 
     def is_connected(self, device_id: str) -> bool:
         sess = self._sessions.get(device_id)
