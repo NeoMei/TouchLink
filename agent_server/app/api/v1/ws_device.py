@@ -104,6 +104,10 @@ async def device_ws_endpoint(
                                 pool_name=dev_row.pool_name,
                                 device_id=device_id,
                             )
+                            esp = dev_row.device_type == "esp32"
+                            session_obj.monitor_platform = "esp32" if esp else "android"
+                            session_obj.monitor_version = (reg.firmware_version if esp else "") or reg.app_version
+                            session_obj.monitor_battery = reg.esp32_battery if esp else reg.phone_battery
                             dev_row.model_name = reg.model
                             dev_row.android_api = reg.android_api
                             dev_row.screen_w = reg.screen_w
@@ -147,6 +151,14 @@ async def device_ws_endpoint(
 
                 elif method == "device.heartbeat":
                     hb = DeviceHeartbeatParams.model_validate(params)
+                    esp = session_obj.monitor_platform == "esp32"
+                    battery = hb.esp32_battery if esp else hb.phone_battery
+                    if (0 <= session_obj.monitor_battery <= 10) != (0 <= battery <= 10):
+                        session_obj.monitor_due = 0
+                    session_obj.monitor_battery = battery
+                    if esp and hb.firmware_version and hb.firmware_version != session_obj.monitor_version:
+                        session_obj.monitor_version = hb.firmware_version
+                        session_obj.monitor_due = 0
                     session_obj.paused = hb.paused
                     session_obj.uptime_s = hb.uptime_s
                     session_obj.min_free_heap = hb.min_free_heap

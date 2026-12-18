@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     agentwiki_api_key: str = ""
     agentwiki_default_space_id: str = ""
 
+    monitor_app_secret: str = ""
+    monitor_installation_salt: str = ""
+
     # UniHub unified user identity & recharge integration
     unihub_origin: str = ""  # e.g. https://unihub.example.com or http://127.0.0.1:14000
     unihub_app_id: str = ""  # Registered TouchLink App UUID in UniHub

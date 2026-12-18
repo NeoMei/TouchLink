@@ -29,6 +29,10 @@ class DeviceSession:
     connected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_seen: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     registered: bool = False
+    monitor_platform: str = ""
+    monitor_version: str = ""
+    monitor_battery: int = -1
+    monitor_due: float = 0.0
     paused: bool = False
     protocol_version: str = "1.0"
     supported_methods: list[str] = field(default_factory=list)
