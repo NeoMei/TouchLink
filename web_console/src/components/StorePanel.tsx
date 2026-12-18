@@ -10,10 +10,10 @@ import {
   Rocket,
   ShieldCheck,
   Sparkles,
-  X,
 } from 'lucide-react'
 import { api, fmtTokens, fmtYuan, getUniHubToken, StoreCategory, StoreOrder, StoreSku } from '../api'
 import { fmtTime } from '../formatters'
+import { TlModal, TlSegmentedTabs } from './UiPrimitives'
 
 type CategoryId = 'service_sub' | 'bounty_fund' | 'ai_token' | 'hardware'
 
@@ -85,26 +85,15 @@ export function StorePanel({
             </p>
           </div>
 
-          <div className="flex flex-wrap gap-1.5 rounded-2xl bg-slate-100 p-1">
-            {(['service_sub', 'bounty_fund', 'ai_token', 'hardware'] as CategoryId[]).map((cid) => {
-              const Icon = CATEGORY_ICON[cid]
-              const active = activeTab === cid
-              return (
-                <button
-                  key={cid}
-                  onClick={() => setActiveTab(cid)}
-                  className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold whitespace-nowrap transition ${
-                    active
-                      ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
-                      : 'text-slate-500 hover:text-slate-800'
-                  }`}
-                >
-                  <Icon className={`h-3.5 w-3.5 ${active ? 'text-emerald-600' : 'text-slate-400'}`} />
-                  {CATEGORY_LABEL[cid]}
-                </button>
-              )
-            })}
-          </div>
+          <TlSegmentedTabs
+            value={activeTab}
+            onChange={setActiveTab}
+            items={(['service_sub', 'bounty_fund', 'ai_token', 'hardware'] as CategoryId[]).map((cid) => ({
+              id: cid,
+              label: CATEGORY_LABEL[cid],
+              icon: CATEGORY_ICON[cid],
+            }))}
+          />
         </div>
 
         {/* Product Cards Grid */}
@@ -194,7 +183,7 @@ export function StorePanel({
                   自由输入本次预算金额（¥10 起充），1:1 实时充入任务托管余额，随时可用于发单。
                 </p>
                 <div className="mt-4">
-                  <label className="mb-1.5 block text-xs font-medium text-slate-600">充值金额（人民币元）</label>
+                  <label className="tl-label">充值金额（人民币元）</label>
                   <input
                     type="number"
                     min={10}
@@ -202,7 +191,7 @@ export function StorePanel({
                     step={10}
                     value={customYuan}
                     onChange={(e) => setCustomYuan(e.target.value)}
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-base font-bold tabular-nums text-slate-900 outline-none focus:border-emerald-500"
+                    className="tl-input !h-11 !text-base font-bold tabular-nums"
                   />
                 </div>
               </div>
@@ -401,166 +390,159 @@ function StoreCheckoutModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/80 px-6 py-4">
+    <TlModal
+      title="灵指站内收银台"
+      subtitle="全程灵指站内结算 · 支付完成实时到账"
+      icon={<QrCode className="h-4 w-4" />}
+      maxWidth="max-w-lg"
+      onClose={onClose}
+    >
+      {/* Selected SKU summary */}
+      <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/50 p-4">
+        <div className="flex items-start justify-between gap-3">
           <div>
-            <h3 className="text-base font-bold text-slate-900">灵指站内收银台</h3>
-            <p className="text-xs text-slate-500">全程灵指站内结算 · 支付完成实时到账</p>
+            <div className="font-bold text-slate-900">{sku.name}</div>
+            <div className="mt-0.5 text-xs text-emerald-700">{sku.highlight}</div>
+            {sku.grant_tokens > 0 && (
+              <div className="mt-1 text-[11px] text-slate-600">
+                包含 AI 推理额度：{fmtTokens(sku.grant_tokens * (customAmountCents ? 1 : quantity))} Token
+              </div>
+            )}
           </div>
-          <button onClick={onClose} className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700">
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <div className="max-h-[78vh] space-y-4 overflow-y-auto px-6 py-5 text-sm">
-          {/* Selected SKU summary */}
-          <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/50 p-4">
-            <div className="flex items-start justify-between gap-3">
-              <div>
-                <div className="font-bold text-slate-900">{sku.name}</div>
-                <div className="mt-0.5 text-xs text-emerald-700">{sku.highlight}</div>
-                {sku.grant_tokens > 0 && (
-                  <div className="mt-1 text-[11px] text-slate-600">
-                    包含 AI 推理额度：{fmtTokens(sku.grant_tokens * (customAmountCents ? 1 : quantity))} Token
-                  </div>
-                )}
-              </div>
-              <div className="text-right">
-                <div className="text-xl font-extrabold tabular-nums text-slate-900">{fmtYuan(totalCents)}</div>
-                {!customAmountCents && (
-                  <div className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-white px-2 py-0.5 text-xs ring-1 ring-slate-200">
-                    <button
-                      disabled={Boolean(order) || quantity <= 1}
-                      onClick={() => setQuantity((q) => Math.max(1, q - 1))}
-                      className="px-1 font-bold text-slate-600 disabled:opacity-40"
-                    >
-                      −
-                    </button>
-                    <span className="tabular-nums font-semibold">{quantity}</span>
-                    <button
-                      disabled={Boolean(order) || quantity >= 20}
-                      onClick={() => setQuantity((q) => Math.min(20, q + 1))}
-                      className="px-1 font-bold text-slate-600 disabled:opacity-40"
-                    >
-                      +
-                    </button>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-
-          {!order ? (
-            <>
-              {/* Shipping address for hardware orders */}
-              {sku.requires_shipping && (
-                <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
-                  <div className="text-xs font-bold text-slate-700">硬件快递收货信息（顺丰包邮）</div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <input
-                      value={shipName}
-                      onChange={(e) => setShipName(e.target.value)}
-                      placeholder="收货人姓名 *"
-                      className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-emerald-500"
-                    />
-                    <input
-                      value={shipPhone}
-                      onChange={(e) => setShipPhone(e.target.value)}
-                      placeholder="联系手机号 *"
-                      className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-emerald-500"
-                    />
-                  </div>
-                  <input
-                    value={shipAddress}
-                    onChange={(e) => setShipAddress(e.target.value)}
-                    placeholder="省市区及详细收货地址 *"
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-emerald-500"
-                  />
-                  <input
-                    value={shipNote}
-                    onChange={(e) => setShipNote(e.target.value)}
-                    placeholder="备注（如需要开票抬头、多台分组等，选填）"
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-emerald-500"
-                  />
-                </div>
-              )}
-
-              {/* Payment Provider Picker */}
-              <div>
-                <div className="mb-2 text-xs font-semibold text-slate-600">选择支付方式</div>
-                <div className="grid grid-cols-2 gap-2.5">
-                  {[
-                    { id: 'wechat' as const, name: '微信支付', desc: '推荐 · 扫码秒到账' },
-                    { id: 'alipay' as const, name: '支付宝', desc: '扫码快速付款' },
-                  ].map((p) => (
-                    <button
-                      key={p.id}
-                      onClick={() => setProvider(p.id)}
-                      className={`rounded-2xl border px-3.5 py-3 text-left transition ${
-                        provider === p.id
-                          ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-200'
-                          : 'border-slate-200 bg-white hover:border-slate-300'
-                      }`}
-                    >
-                      <div className="text-xs font-bold text-slate-900">{p.name}</div>
-                      <div className="mt-0.5 text-[11px] text-slate-500">{p.desc}</div>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {err && <div className="rounded-xl bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 ring-1 ring-rose-200">{err}</div>}
-
-              <button
-                disabled={creating}
-                onClick={createOrder}
-                className="tl-btn-brand flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm font-semibold disabled:opacity-50"
-              >
-                <QrCode className="h-4 w-4" />
-                {creating ? '正在生成站内支付二维码...' : `立即支付 ${fmtYuan(totalCents)}`}
-              </button>
-            </>
-          ) : (
-            <div className="flex flex-col items-center space-y-3 py-2 text-center">
-              <div className="text-xs font-medium text-slate-500">订单号：{order.order_no}</div>
-              {qrDataUrl ? (
-                <div className="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
-                  <img src={qrDataUrl} alt="支付二维码" className="h-52 w-52" />
-                </div>
-              ) : (
-                <div className="rounded-xl bg-slate-50 p-4 text-xs text-slate-500">
-                  支付链接：<code className="break-all">{order.code_url}</code>
-                </div>
-              )}
-              <div className="max-w-xs text-xs text-slate-600">{pollHint}</div>
-              <div className="flex w-full gap-2 pt-2">
+          <div className="text-right">
+            <div className="text-xl font-extrabold tabular-nums text-slate-900">{fmtYuan(totalCents)}</div>
+            {!customAmountCents && (
+              <div className="mt-1 inline-flex items-center gap-1.5 rounded-lg bg-white px-2 py-0.5 text-xs ring-1 ring-slate-200">
                 <button
-                  onClick={async () => {
-                    const res = await api.pollStoreOrder(order.id, getUniHubToken())
-                    if (res.paid) onPaid()
-                    else setPollHint('暂未收到支付回调，请完成扫码后稍候或再次点击检测')
-                  }}
-                  className="flex-1 rounded-xl border border-slate-200 bg-white py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  disabled={Boolean(order) || quantity <= 1}
+                  onClick={() => setQuantity((q) => Math.max(1, q - 1))}
+                  className="px-1 font-bold text-slate-600 disabled:opacity-40"
                 >
-                  我已完成支付 · 立即刷新
+                  −
                 </button>
-                {canDevComplete && (
-                  <button
-                    onClick={async () => {
-                      await api.devCompleteStoreOrder(order.id)
-                      onPaid()
-                    }}
-                    className="tl-btn-brand flex-1 rounded-xl py-2.5 text-xs font-semibold"
-                  >
-                    模拟支付成功 (Dev)
-                  </button>
-                )}
+                <span className="tabular-nums font-semibold">{quantity}</span>
+                <button
+                  disabled={Boolean(order) || quantity >= 20}
+                  onClick={() => setQuantity((q) => Math.min(20, q + 1))}
+                  className="px-1 font-bold text-slate-600 disabled:opacity-40"
+                >
+                  +
+                </button>
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </div>
-    </div>
+
+      {!order ? (
+        <>
+          {/* Shipping address for hardware orders */}
+          {sku.requires_shipping && (
+            <div className="space-y-2.5 rounded-2xl border border-slate-200 bg-slate-50/60 p-4">
+              <div className="text-xs font-bold text-slate-700">硬件快递收货信息（顺丰包邮）</div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <input
+                  value={shipName}
+                  onChange={(e) => setShipName(e.target.value)}
+                  placeholder="收货人姓名 *"
+                  className="tl-input"
+                />
+                <input
+                  value={shipPhone}
+                  onChange={(e) => setShipPhone(e.target.value)}
+                  placeholder="联系手机号 *"
+                  className="tl-input"
+                />
+              </div>
+              <input
+                value={shipAddress}
+                onChange={(e) => setShipAddress(e.target.value)}
+                placeholder="省市区及详细收货地址 *"
+                className="tl-input"
+              />
+              <input
+                value={shipNote}
+                onChange={(e) => setShipNote(e.target.value)}
+                placeholder="备注（如需要开票抬头、多台分组等，选填）"
+                className="tl-input"
+              />
+            </div>
+          )}
+
+          {/* Payment Provider Picker */}
+          <div>
+            <label className="tl-label">选择支付方式</label>
+            <div className="grid grid-cols-2 gap-2.5">
+              {[
+                { id: 'wechat' as const, name: '微信支付', desc: '推荐 · 扫码秒到账' },
+                { id: 'alipay' as const, name: '支付宝', desc: '扫码快速付款' },
+              ].map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setProvider(p.id)}
+                  className={`rounded-2xl border px-3.5 py-3 text-left transition ${
+                    provider === p.id
+                      ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-200'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="text-xs font-bold text-slate-900">{p.name}</div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">{p.desc}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {err && <div className="rounded-xl bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700 ring-1 ring-rose-200">{err}</div>}
+
+          <button
+            disabled={creating}
+            onClick={createOrder}
+            className="tl-btn-brand flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm font-semibold disabled:opacity-50"
+          >
+            <QrCode className="h-4 w-4" />
+            {creating ? '正在生成站内支付二维码...' : `立即支付 ${fmtYuan(totalCents)}`}
+          </button>
+        </>
+      ) : (
+        <div className="flex flex-col items-center space-y-3 py-2 text-center">
+          <div className="text-xs font-medium text-slate-500">订单号：{order.order_no}</div>
+          {qrDataUrl ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm">
+              <img src={qrDataUrl} alt="支付二维码" className="h-52 w-52" />
+            </div>
+          ) : (
+            <div className="rounded-xl bg-slate-50 p-4 text-xs text-slate-500">
+              支付链接：<code className="break-all">{order.code_url}</code>
+            </div>
+          )}
+          <div className="max-w-xs text-xs text-slate-600">{pollHint}</div>
+          <div className="flex w-full gap-2 pt-2">
+            <button
+              onClick={async () => {
+                const res = await api.pollStoreOrder(order.id, getUniHubToken())
+                if (res.paid) onPaid()
+                else setPollHint('暂未收到支付回调，请完成扫码后稍候或再次点击检测')
+              }}
+              className="tl-btn-secondary flex-1 rounded-xl py-2.5 text-xs"
+            >
+              我已完成支付 · 立即刷新
+            </button>
+            {canDevComplete && (
+              <button
+                onClick={async () => {
+                  await api.devCompleteStoreOrder(order.id)
+                  onPaid()
+                }}
+                className="tl-btn-brand flex-1 rounded-xl py-2.5 text-xs font-semibold"
+              >
+                模拟支付成功 (Dev)
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+    </TlModal>
   )
 }

@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Send,
   ShieldAlert,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   Terminal,
@@ -18,6 +19,7 @@ import {
 } from 'lucide-react'
 import { api, WeChatCsRule, WeChatCsWorkspace } from '../api'
 import { fmtTime } from '../formatters'
+import { TlModal, TlSegmentedTabs, TlSelect, TlSelectOption, TlSwitch } from './UiPrimitives'
 
 const PLAN_LABELS: Record<string, string> = {
   trial: '免费体验版',
@@ -40,6 +42,25 @@ const RULE_TYPE_LABELS: Record<string, string> = {
   quick_reply: '快捷回复模板',
 }
 
+const CLONE_SLOT_OPTIONS: TlSelectOption<'primary' | 'clone'>[] = [
+  { value: 'primary', label: '主微信（默认）', description: '使用手机系统默认安装的微信客户端' },
+  { value: 'clone', label: '微信双开分身', description: '使用系统应用分身登录的独立客服微信号' },
+]
+
+const RULE_TYPE_OPTIONS: TlSelectOption<'faq_script' | 'action_rule' | 'quick_reply'>[] = [
+  { value: 'faq_script', label: '客户话术问答', description: '命中关键词后回复预设标准话术' },
+  { value: 'action_rule', label: '常用动作规则', description: '命中后触发转人工、转群或执行蓝图动作' },
+  { value: 'quick_reply', label: '快捷回复模板', description: '高频咨询一键复用回复内容' },
+]
+
+const ACTION_TYPE_OPTIONS: TlSelectOption<WeChatCsRule['action_type']>[] = [
+  { value: 'reply_text', label: '仅回复话术', description: '直接发送预设回复给当前微信客户' },
+  { value: 'escalate_human', label: '登记转人工提醒', description: '标记待人工介入，避免 AI 误答敏感问题' },
+  { value: 'forward_to_group', label: '回复并转发内部群', description: '回复客户并同步线索至内部协作群' },
+  { value: 'run_blueprint', label: '触发指定灵指蓝图', description: '自动启动关联的灵指任务蓝图' },
+  { value: 'tag_customer', label: '回复并标记客户', description: '发送话术并记录客户意向标签' },
+]
+
 export function WeChatCsPanel({
   onGoSubscribe,
   onOpenReplay,
@@ -51,6 +72,7 @@ export function WeChatCsPanel({
 }) {
   const [ws, setWs] = useState<WeChatCsWorkspace | null>(null)
   const [loading, setLoading] = useState(true)
+  const [loadErr, setLoadErr] = useState('')
   const [subTab, setSubTab] = useState<'rules' | 'config' | 'mcp' | 'logs'>('rules')
   const [freshMcpToken, setFreshMcpToken] = useState('')
 
@@ -86,6 +108,7 @@ export function WeChatCsPanel({
 
   const loadWorkspace = async () => {
     setLoading(true)
+    setLoadErr('')
     try {
       const data = await api.getWeChatCs()
       setWs(data)
@@ -102,7 +125,9 @@ export function WeChatCsPanel({
       setPollSec(s.poll_interval_sec || 30)
       setAutoReply(Boolean(s.auto_reply_enabled))
     } catch (e: any) {
-      notify(e.message || '加载微信客服工作台失败')
+      const msg = e.message || '加载微信客服工作台失败'
+      setLoadErr(msg)
+      notify(msg)
     } finally {
       setLoading(false)
     }
@@ -154,7 +179,17 @@ export function WeChatCsPanel({
   if (loading && !ws) {
     return <div className="tl-card rounded-3xl p-8 text-center text-sm text-slate-400">正在加载官方微信智能客服工作台...</div>
   }
-  if (!ws) return null
+  if (!ws) {
+    return (
+      <div className="tl-card flex flex-col items-center justify-center gap-3 rounded-3xl p-10 text-center">
+        <div className="text-sm font-semibold text-slate-800">微信客服工作台加载失败</div>
+        <div className="text-xs text-slate-500">{loadErr || '请检查后端服务状态后重试'}</div>
+        <button onClick={loadWorkspace} className="tl-btn-brand mt-1 rounded-xl px-4 py-2 text-xs">
+          重新加载
+        </button>
+      </div>
+    )
+  }
 
   const sub = ws.subscription
   const mcpTokenForSnippet = freshMcpToken || '<点击上方签发或重置获取专属 tl_mcp_... 密钥>'
@@ -173,10 +208,31 @@ export function WeChatCsPanel({
     2,
   )
 
+  const deviceOptions: TlSelectOption<string>[] = [
+    {
+      value: '',
+      label: '自动选择在线节点',
+      description: '优先调度当前在线且已配对 ESP32 的手机节点',
+      badge: '推荐',
+      badgeTone: 'emerald',
+    },
+    ...ws.devices.map((d) => {
+      const isEsp = d.device_type === 'esp32' || (d.model_name || '').toLowerCase().includes('esp32')
+      return {
+        value: d.id,
+        label: d.model_name || d.id,
+        description: `${d.id} · ${d.ws_connected ? '当前在线' : '当前离线'}`,
+        badge: isEsp ? 'ESP32' : '手机',
+        badgeTone: (isEsp ? 'cyan' : 'emerald') as 'cyan' | 'emerald',
+        dot: (d.ws_connected ? 'online' : 'offline') as 'online' | 'offline',
+      }
+    }),
+  ]
+
   return (
     <div className="space-y-6">
-      {/* Executive Hero Status Card */}
-      <div className="tl-wallet-card rounded-3xl p-6 text-white">
+      {/* Executive Hero Status Card (unified tl-wallet-hero) */}
+      <div className="tl-wallet-hero rounded-3xl p-6 text-white">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1.5">
             <div className="flex flex-wrap items-center gap-2">
@@ -190,7 +246,7 @@ export function WeChatCsPanel({
                 <span className="text-[11px] text-slate-300">有效期至 {sub.expires_at.slice(0, 10)}</span>
               )}
             </div>
-            <h2 className="text-xl font-bold tracking-tight">
+            <h2 className="text-xl font-bold tracking-tight text-white">
               {sub.wechat_account_name
                 ? `已绑定客服微信：${sub.wechat_account_name}${sub.wechat_id ? ` (${sub.wechat_id})` : ''}`
                 : '尚未绑定微信客服账号（请在下方配置或从手机 App 一键告知）'}
@@ -209,13 +265,13 @@ export function WeChatCsPanel({
             </button>
             <button
               onClick={() => runLivePatrol(true)}
-              className="rounded-xl border border-white/20 bg-white/10 px-3.5 py-2 text-xs font-medium text-white hover:bg-white/15 whitespace-nowrap"
+              className="tl-btn-hero-ghost rounded-xl px-3.5 py-2 text-xs whitespace-nowrap"
             >
               仅巡检演练
             </button>
             <button
               onClick={onGoSubscribe}
-              className="rounded-xl border border-emerald-400/40 bg-emerald-400/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-400/25 whitespace-nowrap"
+              className="rounded-xl border border-emerald-400/40 bg-emerald-400/15 px-3.5 py-2 text-xs font-semibold text-emerald-200 transition hover:bg-emerald-400/25 whitespace-nowrap"
             >
               订阅 / 续费套餐 →
             </button>
@@ -238,7 +294,7 @@ export function WeChatCsPanel({
             <div className="text-[11px] text-slate-300">绑定客服真机节点</div>
             <div className="mt-1 flex items-center gap-1.5 text-sm font-bold">
               <span className={`h-2 w-2 rounded-full ${sub.bound_device_online ? 'bg-emerald-400' : 'bg-slate-500'}`} />
-              <span>{sub.bound_device_id || '未绑定设备'}</span>
+              <span>{sub.bound_device_id || '自动调度在线节点'}</span>
               {sub.bound_device_esp32_ready && (
                 <span className="rounded bg-cyan-400/20 px-1.5 py-0.5 text-[10px] text-cyan-200">ESP32</span>
               )}
@@ -259,35 +315,22 @@ export function WeChatCsPanel({
         </div>
       </div>
 
-      {/* Sub-Navigation Pills */}
+      {/* Unified Sub-Navigation Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-1.5 rounded-2xl border border-slate-200 bg-white p-1 shadow-2xs">
-          {[
-            { id: 'rules' as const, label: `客户话术与动作规则 (${ws.rules.length})`, icon: MessageSquare },
-            { id: 'config' as const, label: '客服账号绑定 & 官方 Agent 演练', icon: Smartphone },
-            { id: 'mcp' as const, label: '接入自有 Agent (MCP)', icon: Terminal },
-            { id: 'logs' as const, label: `接待与 MCP 日志 (${ws.logs.length})`, icon: ShieldAlert },
-          ].map((t) => {
-            const Icon = t.icon
-            const active = subTab === t.id
-            return (
-              <button
-                key={t.id}
-                onClick={() => setSubTab(t.id)}
-                className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold whitespace-nowrap transition ${
-                  active ? 'bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200' : 'text-slate-500 hover:text-slate-900'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {t.label}
-              </button>
-            )
-          })}
-        </div>
+        <TlSegmentedTabs
+          value={subTab}
+          onChange={setSubTab}
+          items={[
+            { id: 'rules', label: '客户话术与动作规则', icon: MessageSquare, count: ws.rules.length },
+            { id: 'config', label: '客服账号绑定 & 官方 Agent 演练', icon: Smartphone },
+            { id: 'mcp', label: '接入自有 Agent (MCP)', icon: Terminal },
+            { id: 'logs', label: '接待与 MCP 日志', icon: ShieldAlert, count: ws.logs.length },
+          ]}
+        />
 
         <button
           onClick={loadWorkspace}
-          className="flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+          className="tl-btn-secondary flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs"
         >
           <RefreshCw className="h-3.5 w-3.5" /> 刷新
         </button>
@@ -296,11 +339,11 @@ export function WeChatCsPanel({
       {/* TAB 1: Customer Scripts & Action Rules */}
       {subTab === 'rules' && (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-bold text-slate-900">客户话术库与常用动作规则</h3>
-              <p className="text-xs text-slate-500">
-                官方 Agent 接待与外部 MCP Agent（`wechat_cs_list_rules` / `wechat_cs_match_rule`）共用此规则库，按优先级从高到低匹配
+              <p className="mt-0.5 text-xs text-slate-500">
+                官方 Agent 接待与外部 MCP Agent（wechat_cs_list_rules / wechat_cs_match_rule）共用此规则库，按优先级从高到低匹配
               </p>
             </div>
             <button
@@ -318,8 +361,8 @@ export function WeChatCsPanel({
             {ws.rules.map((r) => (
               <div
                 key={r.id}
-                className={`tl-card flex flex-col justify-between rounded-3xl p-5 ${
-                  r.enabled ? '' : 'opacity-60'
+                className={`tl-card tl-card-hover flex flex-col justify-between rounded-3xl p-5 ${
+                  r.enabled ? '' : 'opacity-65'
                 }`}
               >
                 <div>
@@ -334,14 +377,14 @@ export function WeChatCsPanel({
                       >
                         {RULE_TYPE_LABELS[r.rule_type] || r.rule_type}
                       </span>
-                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 tabular-nums">
                         优先级 {r.priority}
                       </span>
-                      <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700">
+                      <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-700">
                         {ACTION_LABELS[r.action_type] || r.action_type}
                       </span>
                     </div>
-                    <span className="text-[11px] text-slate-400">命中 {r.hit_count} 次</span>
+                    <span className="shrink-0 text-[11px] tabular-nums text-slate-400">命中 {r.hit_count} 次</span>
                   </div>
 
                   <h4 className="mt-3 text-sm font-bold text-slate-900">{r.name}</h4>
@@ -354,31 +397,31 @@ export function WeChatCsPanel({
                     ))}
                   </div>
 
-                  <div className="mt-3 rounded-2xl bg-slate-50 p-3 text-xs leading-relaxed text-slate-700">
+                  <div className="mt-3 rounded-2xl border border-slate-100 bg-slate-50/80 p-3.5 text-xs leading-relaxed text-slate-700">
                     {r.reply_template || '（无固定话术，仅执行动作）'}
                   </div>
                 </div>
 
-                <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
-                  <label className="flex items-center gap-2 text-xs text-slate-600">
-                    <input
-                      type="checkbox"
+                <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3.5">
+                  <div className="flex items-center gap-2.5">
+                    <TlSwitch
+                      size="sm"
                       checked={r.enabled}
-                      onChange={async (e) => {
-                        await api.updateWeChatCsRule(r.id, { ...r, enabled: e.target.checked })
+                      ariaLabel={`切换规则 ${r.name} 启用状态`}
+                      onChange={async (checked) => {
+                        await api.updateWeChatCsRule(r.id, { ...r, enabled: checked })
                         loadWorkspace()
                       }}
-                      className="accent-emerald-600"
                     />
-                    {r.enabled ? '已启用' : '已停用'}
-                  </label>
+                    <span className="text-xs font-medium text-slate-600">{r.enabled ? '已启用' : '已停用'}</span>
+                  </div>
                   <div className="flex gap-2">
                     <button
                       onClick={() => {
                         setEditingRule(r)
                         setShowRuleModal(true)
                       }}
-                      className="rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                      className="tl-btn-secondary rounded-xl px-3 py-1.5 text-xs"
                     >
                       编辑
                     </button>
@@ -388,7 +431,8 @@ export function WeChatCsPanel({
                         notify('已删除规则')
                         loadWorkspace()
                       }}
-                      className="rounded-lg border border-rose-200 px-2.5 py-1 text-xs text-rose-600 hover:bg-rose-50"
+                      className="tl-btn-danger rounded-xl px-2.5 py-1.5 text-xs"
+                      aria-label="删除规则"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -403,131 +447,129 @@ export function WeChatCsPanel({
       {/* TAB 2: Account Binding, Official Agent Persona & Live Simulator */}
       {subTab === 'config' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="tl-card space-y-4 rounded-3xl p-6 lg:col-span-7">
-            <h3 className="text-sm font-bold text-slate-900">客服微信号绑定与官方 Agent 配置</h3>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              {[
-                { id: 'official_agent' as const, label: '官方 Agent 全托管' },
-                { id: 'external_mcp' as const, label: '仅自有 Agent (MCP)' },
-                { id: 'hybrid' as const, label: '官方 + MCP 混合' },
-              ].map((m) => (
-                <button
-                  key={m.id}
-                  onClick={() => setMode(m.id)}
-                  className={`rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
-                    mode === m.id
-                      ? 'border-emerald-500 bg-emerald-50 text-emerald-800'
-                      : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
+          <div className="tl-card space-y-5 rounded-3xl p-6 lg:col-span-7">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">客服微信号绑定与官方 Agent 配置</h3>
+              <p className="mt-0.5 text-xs text-slate-500">选择运行模式、绑定执行节点，并配置官方客服人设与敏感词保护</p>
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="tl-label">运行模式</label>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                {[
+                  { id: 'official_agent' as const, label: '官方 Agent 全托管', desc: '按话术库与人设自动接待' },
+                  { id: 'external_mcp' as const, label: '仅自有 Agent (MCP)', desc: '由外部智能体全权接管' },
+                  { id: 'hybrid' as const, label: '官方 + MCP 混合', desc: '同时开放规则托管与 MCP' },
+                ].map((m) => {
+                  const active = mode === m.id
+                  return (
+                    <button
+                      key={m.id}
+                      type="button"
+                      onClick={() => setMode(m.id)}
+                      className={`rounded-2xl border px-3.5 py-3 text-left transition ${
+                        active
+                          ? 'border-emerald-500 bg-emerald-50/70 ring-1 ring-emerald-200'
+                          : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                      }`}
+                    >
+                      <div className={`text-xs font-bold ${active ? 'text-emerald-900' : 'text-slate-900'}`}>{m.label}</div>
+                      <div className="mt-0.5 text-[11px] text-slate-500">{m.desc}</div>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">绑定手机 + ESP32 节点</label>
-                <select
+                <label className="tl-label">绑定手机 + ESP32 节点</label>
+                <TlSelect
                   value={boundDevId}
-                  onChange={(e) => setBoundDevId(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-900"
-                >
-                  <option value="">自动选择在线节点</option>
-                  {ws.devices.map((d) => {
-                    const isEsp = d.device_type === 'esp32' || (d.model_name || '').toLowerCase().includes('esp32')
-                    return (
-                      <option key={d.id} value={d.id}>
-                        {isEsp ? '[ESP32]' : '[手机]'} {d.id} ({d.model_name || (isEsp ? 'ESP32-S3' : 'Android')} · {d.ws_connected ? '在线' : '离线'})
-                      </option>
-                    )
-                  })}
-                </select>
+                  onChange={setBoundDevId}
+                  options={deviceOptions}
+                  ariaLabel="绑定手机 + ESP32 节点"
+                />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">微信登录槽位</label>
-                <select
+                <label className="tl-label">微信登录槽位</label>
+                <TlSelect
                   value={cloneSlot}
-                  onChange={(e) => setCloneSlot(e.target.value as any)}
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs text-slate-900"
-                >
-                  <option value="primary">主微信（默认）</option>
-                  <option value="clone">微信双开分身</option>
-                </select>
+                  onChange={setCloneSlot}
+                  options={CLONE_SLOT_OPTIONS}
+                  ariaLabel="微信登录槽位"
+                />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">微信客服昵称（也可在 App 内填写）</label>
+                <label className="tl-label">微信客服昵称（也可在 App 内填写）</label>
                 <input
                   value={wechatName}
                   onChange={(e) => setWechatName(e.target.value)}
                   placeholder="例如：灵指官方客服-小灵"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs outline-none focus:border-emerald-500 focus:bg-white"
+                  className="tl-input"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">客服微信号 (WeChat ID)</label>
+                <label className="tl-label">客服微信号 (WeChat ID)</label>
                 <input
                   value={wechatId}
                   onChange={(e) => setWechatId(e.target.value)}
                   placeholder="例如：touchlink_cs_01"
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs outline-none focus:border-emerald-500 focus:bg-white"
+                  className="tl-input"
                 />
               </div>
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">官方客服 Agent 人设与回复原则</label>
+              <label className="tl-label">官方客服 Agent 人设与回复原则</label>
               <textarea
                 rows={3}
                 value={persona}
                 onChange={(e) => setPersona(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs leading-relaxed outline-none focus:border-emerald-500 focus:bg-white"
+                placeholder="描述客服的语气、边界与回答风格..."
+                className="tl-textarea"
               />
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-600">默认打招呼 / 兜底欢迎语</label>
+              <label className="tl-label">默认打招呼 / 兜底欢迎语</label>
               <input
                 value={greeting}
                 onChange={(e) => setGreeting(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs outline-none focus:border-emerald-500 focus:bg-white"
+                placeholder="例如：您好，欢迎咨询灵指官方客服，请问有什么可以帮您？"
+                className="tl-input"
               />
             </div>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="sm:col-span-2">
-                <label className="mb-1 block text-xs font-medium text-slate-600">转人工保护敏感词（逗号分隔）</label>
+                <label className="tl-label">转人工保护敏感词（逗号分隔）</label>
                 <input
                   value={escKeywords}
                   onChange={(e) => setEscKeywords(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs outline-none focus:border-emerald-500 focus:bg-white"
+                  placeholder="例如：退款，投诉，人工，发票"
+                  className="tl-input"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-600">自动巡检间隔(秒)</label>
+                <label className="tl-label">自动巡检间隔 (秒)</label>
                 <input
                   type="number"
                   min={10}
                   max={3600}
                   value={pollSec}
                   onChange={(e) => setPollSec(Number(e.target.value || 30))}
-                  className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs tabular-nums"
+                  className="tl-input tabular-nums"
                 />
               </div>
             </div>
 
-            <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+            <div className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200/90 bg-slate-50/75 px-4 py-3.5">
               <div>
                 <div className="text-xs font-bold text-slate-900">启用官方 Agent 自动值守</div>
-                <div className="text-[11px] text-slate-500">开启后按规则与人设自动接待未读客户（敏感词自动转人工）</div>
+                <div className="mt-0.5 text-[11px] text-slate-500">开启后按规则与人设自动接待未读客户（敏感词自动转人工）</div>
               </div>
-              <input
-                type="checkbox"
-                checked={autoReply}
-                onChange={(e) => setAutoReply(e.target.checked)}
-                className="h-4 w-4 accent-emerald-600"
-              />
+              <TlSwitch checked={autoReply} onChange={setAutoReply} ariaLabel="启用官方 Agent 自动值守" />
             </div>
 
             <button
@@ -541,27 +583,36 @@ export function WeChatCsPanel({
 
           {/* Live Simulator Card */}
           <div className="tl-card flex flex-col justify-between space-y-4 rounded-3xl p-6 lg:col-span-5">
-            <div className="space-y-3">
-              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-                <Sparkles className="h-4 w-4 text-emerald-600" /> 话术规则 &amp; 官方 Agent 在线演练台
+            <div className="space-y-4">
+              <div>
+                <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                  <Sparkles className="h-4 w-4 text-emerald-600" /> 话术规则 &amp; 官方 Agent 在线演练台
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-slate-500">
+                  正式开启真机值守前，可先模拟任意客户提问，实时验证关键词命中、转人工风控与官方 Agent 回复效果。
+                </p>
               </div>
-              <p className="text-xs text-slate-500">
-                正式开启真机值守前，可先模拟任意客户提问，实时验证关键词命中、转人工风控与官方 Agent 回复效果。
-              </p>
 
-              <input
-                value={simCustomer}
-                onChange={(e) => setSimCustomer(e.target.value)}
-                placeholder="模拟客户昵称"
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs outline-none focus:border-emerald-500 focus:bg-white"
-              />
-              <textarea
-                rows={3}
-                value={simMsg}
-                onChange={(e) => setSimMsg(e.target.value)}
-                placeholder="输入一句客户发来的微信消息..."
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs outline-none focus:border-emerald-500 focus:bg-white"
-              />
+              <div>
+                <label className="tl-label">模拟客户昵称</label>
+                <input
+                  value={simCustomer}
+                  onChange={(e) => setSimCustomer(e.target.value)}
+                  placeholder="例如：王先生"
+                  className="tl-input"
+                />
+              </div>
+
+              <div>
+                <label className="tl-label">客户发来的微信消息</label>
+                <textarea
+                  rows={3}
+                  value={simMsg}
+                  onChange={(e) => setSimMsg(e.target.value)}
+                  placeholder="输入一句客户发来的微信消息..."
+                  className="tl-textarea"
+                />
+              </div>
 
               <button
                 disabled={simBusy || !simMsg.trim()}
@@ -586,14 +637,16 @@ export function WeChatCsPanel({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-bold text-emerald-800">{simRes.matched_rule_name || '智能生成回复'}</span>
                     <span
-                      className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                      className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
                         simRes.escalate ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
                       }`}
                     >
                       {simRes.escalate ? '已触发转人工保护' : ACTION_LABELS[simRes.action_type] || simRes.action_type}
                     </span>
                   </div>
-                  <div className="rounded-xl bg-white p-3 text-slate-800 shadow-2xs">{simRes.reply_text}</div>
+                  <div className="rounded-xl border border-emerald-100 bg-white p-3 leading-relaxed text-slate-800 shadow-2xs">
+                    {simRes.reply_text}
+                  </div>
                   <div className="text-[11px] text-slate-500">判定说明：{simRes.reason}</div>
                 </div>
               )}
@@ -606,7 +659,7 @@ export function WeChatCsPanel({
       {subTab === 'mcp' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <div className="tl-card space-y-4 rounded-3xl p-6 lg:col-span-7">
-            <div className="flex items-start justify-between gap-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 className="text-sm font-bold text-slate-900">接入你自己的智能体（微信客服专属 MCP）</h3>
                 <p className="mt-0.5 text-xs text-slate-500">
@@ -634,14 +687,14 @@ export function WeChatCsPanel({
                     navigator.clipboard?.writeText(sub.mcp_endpoint)
                     notify('已复制 MCP 端点地址')
                   }}
-                  className="flex items-center gap-1 text-emerald-700 hover:underline"
+                  className="flex items-center gap-1 font-semibold text-emerald-700 hover:underline"
                 >
                   <Copy className="h-3 w-3" /> 复制地址
                 </button>
               </div>
               <div className="mt-1 font-mono text-slate-900">{sub.mcp_endpoint}</div>
               <div className="mt-3 text-slate-500">
-                当前密钥前缀：<code className="rounded bg-white px-2 py-0.5 text-slate-900">{sub.mcp_token_prefix || '未签发'}</code>
+                当前密钥前缀：<code className="rounded bg-white px-2 py-0.5 text-slate-900 ring-1 ring-slate-200">{sub.mcp_token_prefix || '未签发'}</code>
               </div>
               {freshMcpToken && (
                 <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-emerald-900">
@@ -652,7 +705,7 @@ export function WeChatCsPanel({
                         navigator.clipboard?.writeText(freshMcpToken)
                         notify('已复制完整 MCP 密钥')
                       }}
-                      className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] text-white"
+                      className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] text-white hover:bg-emerald-700"
                     >
                       复制密钥
                     </button>
@@ -712,11 +765,11 @@ export function WeChatCsPanel({
               <table className="w-full text-left text-xs">
                 <thead className="border-b border-slate-100 bg-slate-50/80 text-slate-500">
                   <tr>
-                    <th className="px-5 py-3">客户 / 来源</th>
-                    <th className="px-4 py-3">客户消息</th>
-                    <th className="px-4 py-3">回复 / 执行结果</th>
-                    <th className="px-4 py-3">状态</th>
-                    <th className="px-5 py-3 text-right">时间</th>
+                    <th className="px-5 py-3 font-semibold">客户 / 来源</th>
+                    <th className="px-4 py-3 font-semibold">客户消息</th>
+                    <th className="px-4 py-3 font-semibold">回复 / 执行结果</th>
+                    <th className="px-4 py-3 font-semibold">状态</th>
+                    <th className="px-5 py-3 text-right font-semibold">时间</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -807,7 +860,7 @@ function RuleEditorModal({
         action_type: actionType,
         action_params: {},
         priority,
-        enabled: true,
+        enabled: initial ? initial.enabled : true,
       }
       if (initial) await api.updateWeChatCsRule(initial.id, payload)
       else await api.createWeChatCsRule(payload)
@@ -818,92 +871,78 @@ function RuleEditorModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl">
-        <h3 className="text-base font-bold text-slate-900">{initial ? '编辑话术 / 动作规则' : '新增客户话术 / 动作规则'}</h3>
-        <div className="mt-4 space-y-3 text-xs">
-          <div>
-            <label className="mb-1 block font-medium text-slate-600">规则名称 *</label>
-            <input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="例如：物流发货说明 / 发产品画册"
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 outline-none focus:border-emerald-500 focus:bg-white"
-            />
-          </div>
-          <div className="grid grid-cols-3 gap-2.5">
-            <div>
-              <label className="mb-1 block font-medium text-slate-600">规则类型</label>
-              <select
-                value={ruleType}
-                onChange={(e) => setRuleType(e.target.value as any)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2"
-              >
-                <option value="faq_script">客户话术问答</option>
-                <option value="action_rule">常用动作规则</option>
-                <option value="quick_reply">快捷回复模板</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block font-medium text-slate-600">触发动作</label>
-              <select
-                value={actionType}
-                onChange={(e) => setActionType(e.target.value as any)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2"
-              >
-                <option value="reply_text">仅回复话术</option>
-                <option value="escalate_human">登记转人工提醒</option>
-                <option value="forward_to_group">回复并转发内部群</option>
-                <option value="run_blueprint">触发指定灵指蓝图</option>
-                <option value="tag_customer">回复并标记客户</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block font-medium text-slate-600">优先级</label>
-              <input
-                type="number"
-                value={priority}
-                onChange={(e) => setPriority(Number(e.target.value || 10))}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 tabular-nums"
-              />
-            </div>
-          </div>
-          <div>
-            <label className="mb-1 block font-medium text-slate-600">触发关键词（用逗号分隔）</label>
-            <input
-              value={keywordsText}
-              onChange={(e) => setKeywordsText(e.target.value)}
-              placeholder="例如：多少钱，报价，怎么买"
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 outline-none focus:border-emerald-500 focus:bg-white"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block font-medium text-slate-600">回复话术内容</label>
-            <textarea
-              rows={4}
-              value={replyTemplate}
-              onChange={(e) => setReplyTemplate(e.target.value)}
-              placeholder="输入命中后自动回复给微信客户的标准话术..."
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 outline-none focus:border-emerald-500 focus:bg-white"
-            />
-          </div>
-        </div>
-        <div className="mt-5 flex justify-end gap-2">
-          <button
-            onClick={onClose}
-            className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
-          >
+    <TlModal
+      title={initial ? '编辑话术 / 动作规则' : '新增客户话术 / 动作规则'}
+      subtitle="配置关键词触发条件、自动回复话术与常用跟进动作"
+      icon={<SlidersHorizontal className="h-4 w-4" />}
+      maxWidth="max-w-xl"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" onClick={onClose} className="tl-btn-secondary rounded-xl px-4 py-2 text-xs">
             取消
           </button>
           <button
+            type="button"
             disabled={saving || !name.trim()}
             onClick={submit}
-            className="tl-btn-brand rounded-xl px-5 py-2 text-xs font-semibold disabled:opacity-50"
+            className="tl-btn-brand rounded-xl px-5 py-2 text-xs disabled:opacity-50"
           >
             {saving ? '保存中...' : '保存规则'}
           </button>
+        </>
+      }
+    >
+      <div>
+        <label className="tl-label">规则名称 *</label>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="例如：物流发货说明 / 发产品画册"
+          className="tl-input"
+        />
+      </div>
+
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+        <div>
+          <label className="tl-label">规则类型</label>
+          <TlSelect value={ruleType} onChange={setRuleType} options={RULE_TYPE_OPTIONS} ariaLabel="规则类型" />
+        </div>
+        <div>
+          <label className="tl-label">触发动作</label>
+          <TlSelect value={actionType} onChange={setActionType} options={ACTION_TYPE_OPTIONS} ariaLabel="触发动作" />
+        </div>
+        <div>
+          <label className="tl-label">优先级 (越高越先匹配)</label>
+          <input
+            type="number"
+            value={priority}
+            onChange={(e) => setPriority(Number(e.target.value || 10))}
+            className="tl-input tabular-nums"
+          />
         </div>
       </div>
-    </div>
+
+      <div>
+        <label className="tl-label">触发关键词（用逗号分隔）</label>
+        <input
+          value={keywordsText}
+          onChange={(e) => setKeywordsText(e.target.value)}
+          placeholder="例如：多少钱，报价，怎么买"
+          className="tl-input"
+        />
+      </div>
+
+      <div>
+        <label className="tl-label">回复话术内容</label>
+        <textarea
+          rows={4}
+          value={replyTemplate}
+          onChange={(e) => setReplyTemplate(e.target.value)}
+          placeholder="输入命中后自动回复给微信客户的标准话术..."
+          className="tl-textarea"
+        />
+      </div>
+    </TlModal>
   )
 }

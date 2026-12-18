@@ -55,6 +55,7 @@ import { ReplayModal, StatusBadge } from './components/ReplayModal'
 import { PublishBountyModal, UploadBlueprintModal } from './components/CreateModals'
 import { StorePanel } from './components/StorePanel'
 import { WeChatCsPanel } from './components/WeChatCsPanel'
+import { TlSegmentedTabs } from './components/UiPrimitives'
 
 type Section = 'dashboard' | 'wechat_cs' | 'blueprints' | 'bounties' | 'executions' | 'reviews' | 'devices' | 'wallet'
 
@@ -310,31 +311,22 @@ export default function App() {
 
             {authCfg?.unihub_enabled && (
               <div className="space-y-3.5">
-                <div className="flex items-center justify-between rounded-xl bg-slate-100 p-1 text-xs font-medium">
-                  <button
-                    onClick={() => setUhMode('password')}
-                    className={`flex-1 rounded-lg py-1.5 transition ${
-                      uhMode === 'password' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-700'
-                    }`}
-                  >
-                    密码登录
-                  </button>
-                  <button
-                    onClick={() => setUhMode('code')}
-                    className={`flex-1 rounded-lg py-1.5 transition ${
-                      uhMode === 'code' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-500 hover:text-slate-700'
-                    }`}
-                  >
-                    验证码登录
-                  </button>
-                </div>
+                <TlSegmentedTabs
+                  fullWidth
+                  value={uhMode}
+                  onChange={setUhMode}
+                  items={[
+                    { id: 'password', label: '密码登录' },
+                    { id: 'code', label: '验证码登录' },
+                  ]}
+                />
 
                 <div className="flex gap-2 text-xs">
                   {(['email', 'phone'] as const).map((t) => (
                     <button
                       key={t}
                       onClick={() => setUhIdType(t)}
-                      className={`rounded-lg border px-3 py-1.5 font-medium transition ${
+                      className={`rounded-xl border px-3 py-1.5 font-semibold transition ${
                         uhIdType === t
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
                           : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
@@ -346,42 +338,42 @@ export default function App() {
                 </div>
 
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-600">
+                  <label className="tl-label">
                     {uhIdType === 'email' ? 'UniHub 邮箱' : 'UniHub 手机号'}
                   </label>
                   <input
                     value={uhIdentifier}
                     onChange={(e) => setUhIdentifier(e.target.value)}
                     placeholder={uhIdType === 'email' ? 'name@example.com' : '13800138000'}
-                    className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-emerald-500 focus:bg-white focus:ring-4 focus:ring-emerald-500/10"
+                    className="tl-input"
                   />
                 </div>
 
                 {uhMode === 'password' ? (
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-600">密码</label>
+                    <label className="tl-label">密码</label>
                     <input
                       type="password"
                       value={uhPassword}
                       onChange={(e) => setUhPassword(e.target.value)}
                       placeholder="请输入 UniHub 登录密码"
-                      className="w-full rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm text-slate-900 outline-none transition focus:border-emerald-500 focus:bg-white focus:ring-4 focus:ring-emerald-500/10"
+                      className="tl-input"
                     />
                   </div>
                 ) : (
                   <div>
-                    <label className="mb-1 block text-xs font-medium text-slate-600">动态验证码</label>
+                    <label className="tl-label">动态验证码</label>
                     <div className="flex gap-2">
                       <input
                         value={uhCode}
                         onChange={(e) => setUhCode(e.target.value)}
                         placeholder="6 位验证码"
-                        className="flex-1 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-sm text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
+                        className="tl-input flex-1"
                       />
                       <button
                         disabled={uhBusy || !uhIdentifier.trim()}
                         onClick={handleUniHubSendCode}
-                        className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-40"
+                        className="tl-btn-soft shrink-0 rounded-xl px-3.5 text-xs disabled:opacity-40"
                       >
                         获取验证码
                       </button>
@@ -887,19 +879,15 @@ export default function App() {
           {/* ==================== 3. BOUNTIES ==================== */}
           {section === 'bounties' && (
             <div className="space-y-5">
-              <div className="inline-flex rounded-2xl border border-slate-200 bg-white p-1 shadow-xs">
-                {(['all', 'private', 'marketplace'] as const).map((sc) => (
-                  <button
-                    key={sc}
-                    onClick={() => setBountyScope(sc)}
-                    className={`rounded-xl px-4 py-2 text-xs font-semibold transition ${
-                      bountyScope === sc ? 'bg-slate-900 text-white shadow-xs' : 'text-slate-500 hover:text-slate-900'
-                    }`}
-                  >
-                    {sc === 'all' ? '全部任务单' : sc === 'private' ? '私有任务（含视频号归档）' : '公开悬赏广场'}
-                  </button>
-                ))}
-              </div>
+              <TlSegmentedTabs
+                value={bountyScope}
+                onChange={setBountyScope}
+                items={[
+                  { id: 'all', label: '全部任务单' },
+                  { id: 'private', label: '私有任务（含视频号归档）' },
+                  { id: 'marketplace', label: '公开悬赏广场' },
+                ]}
+              />
 
               <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
                 {bounties.map((b) => {
@@ -1121,27 +1109,15 @@ export default function App() {
           {section === 'devices' && (
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-2">
-                  {(
-                    [
-                      { id: 'all', label: `全部设备 (${devices.length})` },
-                      { id: 'phone', label: `手机节点 (${totalPhones})` },
-                      { id: 'esp32', label: `ESP32 硬件 (${totalEsp32})` },
-                    ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      onClick={() => setDeviceFilter(tab.id)}
-                      className={`rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
-                        deviceFilter === tab.id
-                          ? 'bg-emerald-600 text-white shadow-xs'
-                          : 'border border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
+                <TlSegmentedTabs
+                  value={deviceFilter}
+                  onChange={setDeviceFilter}
+                  items={[
+                    { id: 'all', label: '全部设备', count: devices.length },
+                    { id: 'phone', label: '手机节点', count: totalPhones, icon: Smartphone },
+                    { id: 'esp32', label: 'ESP32 硬件', count: totalEsp32, icon: Cpu },
+                  ]}
+                />
                 <div className="text-xs text-slate-500">
                   在线统计：<span className="font-semibold text-emerald-700">{onlinePhones.length} 台手机</span> ·{' '}
                   <span className="font-semibold text-cyan-700">{onlineEsp32.length} 台 ESP32</span>

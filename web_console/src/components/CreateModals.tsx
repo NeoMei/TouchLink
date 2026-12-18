@@ -1,7 +1,8 @@
 import { useState } from 'react'
-import { X, Upload, Rocket, AlertCircle, FileJson } from 'lucide-react'
+import { Upload, Rocket, AlertCircle, FileJson } from 'lucide-react'
 import { api, Blueprint, fmtYuan } from '../api'
 import { SOURCE_TYPE_LABEL } from '../formatters'
+import { TlModal, TlSelect, TlSelectOption, TlSwitch } from './UiPrimitives'
 
 const SAMPLE_DSL = JSON.stringify(
   {
@@ -18,6 +19,41 @@ const SAMPLE_DSL = JSON.stringify(
   null,
   2,
 )
+
+const SOURCE_TYPE_OPTIONS: TlSelectOption<'uploaded_dsl' | 'agentic_prompt'>[] = [
+  { value: 'uploaded_dsl', label: '上传声明式流程包 (Workflow DSL)', description: '按标准 JSON 步骤精确回放' },
+  { value: 'agentic_prompt', label: '自然语言 AI 自主探索', description: '由云端视觉大模型动态规划动作' },
+]
+
+const CATEGORY_OPTIONS: TlSelectOption<string>[] = [
+  { value: 'research', label: '信息采集 / 核验' },
+  { value: 'wechat_knowledge', label: '视频号 / 知识归档' },
+  { value: 'social_patrol', label: '社媒巡检' },
+  { value: 'ecommerce', label: '电商比价' },
+  { value: 'general', label: '通用自动化' },
+]
+
+const BP_VISIBILITY_OPTIONS: TlSelectOption<'private' | 'tenant' | 'public'>[] = [
+  { value: 'private', label: '私有自用', description: '仅本人可见与调用' },
+  { value: 'tenant', label: '团队共享', description: '当前企业/团队成员可见' },
+  { value: 'public', label: '公开蓝图市场', description: '开放给所有灵指用户复用' },
+]
+
+const BOUNTY_VISIBILITY_OPTIONS: TlSelectOption<'private' | 'tenant' | 'public'>[] = [
+  { value: 'private', label: '私有自用（隐私隔离）', description: '仅派发给本人绑定的设备' },
+  { value: 'tenant', label: '团队内部可见', description: '仅限团队设备池领取执行' },
+  { value: 'public', label: '公开悬赏广场', description: '公开上架供全网用户接单赚赏金' },
+]
+
+const DISPATCH_MODE_OPTIONS: TlSelectOption<'pull_marketplace' | 'push_managed'>[] = [
+  { value: 'pull_marketplace', label: 'App 广场主动领取', description: '用户在 App 端主动抢单执行' },
+  { value: 'push_managed', label: 'Server 自动托管派单', description: '中枢自动下发至在线托管设备' },
+]
+
+const VERIFY_MODE_OPTIONS: TlSelectOption<'auto' | 'manual'>[] = [
+  { value: 'auto', label: '自动验真秒结', description: '提交结果通过规则校验后即时发放赏金' },
+  { value: 'manual', label: '人工复核放款', description: '在成果验收台人工审核通过后放款' },
+]
 
 export function UploadBlueprintModal({
   onClose,
@@ -89,144 +125,109 @@ export function UploadBlueprintModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-2xl overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/70 px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 ring-1 ring-emerald-200">
-              <Upload className="h-4 w-4" />
-            </div>
-            <div>
-              <h3 className="text-base font-semibold text-slate-900">建立 / 上传任务蓝图</h3>
-              <p className="text-xs text-slate-500">导入标准 Workflow DSL JSON 或新建 AI 自主任务模板</p>
-            </div>
-          </div>
-          <button onClick={onClose} className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700">
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <div className="max-h-[70vh] space-y-4 overflow-y-auto px-6 py-5 text-sm">
-          <div className="grid grid-cols-2 gap-3.5">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">蓝图名称 *</label>
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="例如：电商公开价格核验任务"
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">执行引擎类型</label>
-              <select
-                value={sourceType}
-                onChange={(e) => setSourceType(e.target.value as any)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
-              >
-                <option value="uploaded_dsl">上传声明式流程包 (Workflow DSL)</option>
-                <option value="agentic_prompt">自然语言 AI 自主探索</option>
-              </select>
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-600">任务说明</label>
-            <input
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              placeholder="简要描述执行目标与产出结构"
-              className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
-            />
-          </div>
-
-          <div className="grid grid-cols-3 gap-3">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">业务分类</label>
-              <select
-                value={category}
-                onChange={(e) => setCategory(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 text-slate-900"
-              >
-                <option value="research">信息采集 / 核验</option>
-                <option value="wechat_knowledge">视频号 / 知识归档</option>
-                <option value="social_patrol">社媒巡检</option>
-                <option value="ecommerce">电商比价</option>
-                <option value="general">通用自动化</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">可见范围</label>
-              <select
-                value={visibility}
-                onChange={(e) => setVisibility(e.target.value as any)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 text-slate-900"
-              >
-                <option value="private">私有自用</option>
-                <option value="tenant">团队共享</option>
-                <option value="public">公开蓝图市场</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">目标包名 (可选)</label>
-              <input
-                value={targetPackages}
-                onChange={(e) => setTargetPackages(e.target.value)}
-                placeholder="如 com.example.app"
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 text-slate-900"
-              />
-            </div>
-          </div>
-
-          {sourceType === 'uploaded_dsl' && (
-            <div>
-              <div className="mb-1.5 flex items-center justify-between">
-                <label className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
-                  <FileJson className="h-3.5 w-3.5 text-emerald-600" /> Workflow DSL JSON
-                </label>
-                <label className="cursor-pointer rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100">
-                  从本地导入 .json 文件
-                  <input
-                    type="file"
-                    accept=".json,application/json"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0]
-                      if (f) handleFile(f)
-                    }}
-                  />
-                </label>
-              </div>
-              <textarea
-                rows={9}
-                value={dslText}
-                onChange={(e) => setDslText(e.target.value)}
-                className="w-full rounded-2xl border border-slate-200 bg-slate-900 p-3.5 font-mono text-xs leading-relaxed text-emerald-300 outline-none focus:border-emerald-500"
-              />
-            </div>
-          )}
-
-          {err && (
-            <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
-              <AlertCircle className="h-4 w-4 shrink-0" /> {err}
-            </div>
-          )}
-        </div>
-
-        <div className="flex justify-end gap-2.5 border-t border-slate-100 bg-slate-50/70 px-6 py-4">
-          <button onClick={onClose} className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50">
+    <TlModal
+      title="建立 / 上传任务蓝图"
+      subtitle="导入标准 Workflow DSL JSON 或新建 AI 自主任务模板"
+      icon={<Upload className="h-4 w-4" />}
+      iconTone="bg-emerald-50 text-emerald-600 ring-1 ring-emerald-200/80"
+      maxWidth="max-w-2xl"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" onClick={onClose} className="tl-btn-secondary rounded-xl px-4 py-2 text-xs">
             取消
           </button>
           <button
+            type="button"
             disabled={saving}
             onClick={submit}
-            className="tl-btn-brand rounded-xl px-5 py-2 text-sm disabled:opacity-50"
+            className="tl-btn-brand rounded-xl px-5 py-2 text-xs disabled:opacity-50"
           >
             {saving ? '上传入库中...' : '保存并入库'}
           </button>
+        </>
+      }
+    >
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+        <div>
+          <label className="tl-label">蓝图名称 *</label>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="例如：电商公开价格核验任务"
+            className="tl-input"
+          />
+        </div>
+        <div>
+          <label className="tl-label">执行引擎类型</label>
+          <TlSelect value={sourceType} onChange={setSourceType} options={SOURCE_TYPE_OPTIONS} ariaLabel="执行引擎类型" />
         </div>
       </div>
-    </div>
+
+      <div>
+        <label className="tl-label">任务说明</label>
+        <input
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          placeholder="简要描述执行目标与产出结构"
+          className="tl-input"
+        />
+      </div>
+
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+        <div>
+          <label className="tl-label">业务分类</label>
+          <TlSelect value={category} onChange={setCategory} options={CATEGORY_OPTIONS} ariaLabel="业务分类" />
+        </div>
+        <div>
+          <label className="tl-label">可见范围</label>
+          <TlSelect value={visibility} onChange={setVisibility} options={BP_VISIBILITY_OPTIONS} ariaLabel="可见范围" />
+        </div>
+        <div>
+          <label className="tl-label">目标包名 (可选)</label>
+          <input
+            value={targetPackages}
+            onChange={(e) => setTargetPackages(e.target.value)}
+            placeholder="如 com.example.app"
+            className="tl-input"
+          />
+        </div>
+      </div>
+
+      {sourceType === 'uploaded_dsl' && (
+        <div>
+          <div className="mb-1.5 flex items-center justify-between">
+            <label className="flex items-center gap-1.5 text-xs font-semibold text-slate-600">
+              <FileJson className="h-3.5 w-3.5 text-emerald-600" /> Workflow DSL JSON
+            </label>
+            <label className="tl-btn-soft cursor-pointer rounded-lg px-2.5 py-1 text-xs">
+              从本地导入 .json 文件
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0]
+                  if (f) handleFile(f)
+                }}
+              />
+            </label>
+          </div>
+          <textarea
+            rows={9}
+            value={dslText}
+            onChange={(e) => setDslText(e.target.value)}
+            className="tl-code-textarea"
+          />
+        </div>
+      )}
+
+      {err && (
+        <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {err}
+        </div>
+      )}
+    </TlModal>
   )
 }
 
@@ -284,6 +285,14 @@ export function PublishBountyModal({
     }
   }
 
+  const blueprintOptions: TlSelectOption<string>[] = blueprints.map((bp) => ({
+    value: bp.id,
+    label: bp.name,
+    description: bp.description || bp.code,
+    badge: SOURCE_TYPE_LABEL[bp.source_type]?.label || bp.source_type,
+    badgeTone: bp.source_type === 'builtin_handler' ? 'emerald' : 'cyan',
+  }))
+
   const submit = async () => {
     setErr('')
     if (!blueprintId || !title.trim()) {
@@ -323,160 +332,120 @@ export function PublishBountyModal({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-2xl overflow-hidden rounded-3xl border border-slate-200 bg-white shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-100 bg-slate-50/70 px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-cyan-50 text-cyan-700 ring-1 ring-cyan-200">
-              <Rocket className="h-4 w-4" />
-            </div>
-            <div>
-              <h3 className="text-base font-semibold text-slate-900">建立并发布任务 / 悬赏单</h3>
-              <p className="text-xs text-slate-500">支持私有自用自动调度，或托管奖励金上架至公开任务广场</p>
-            </div>
-          </div>
-          <button onClick={onClose} className="rounded-xl p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700">
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <div className="max-h-[72vh] space-y-4 overflow-y-auto px-6 py-5 text-sm">
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-600">选择任务蓝图 *</label>
-            <select
-              value={blueprintId}
-              onChange={(e) => handleBpChange(e.target.value)}
-              className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-slate-900"
-            >
-              {blueprints.map((bp) => (
-                <option key={bp.id} value={bp.id}>
-                  [{SOURCE_TYPE_LABEL[bp.source_type]?.label || bp.source_type}] {bp.name}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-600">任务发布标题 *</label>
-            <input
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-slate-900 outline-none focus:border-emerald-500 focus:bg-white"
-            />
-          </div>
-
-          <div className="grid grid-cols-3 gap-3">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">可见范围</label>
-              <select
-                value={visibility}
-                onChange={(e) => setVisibility(e.target.value as any)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 text-slate-900"
-              >
-                <option value="private">私有自用（隐私隔离）</option>
-                <option value="tenant">团队内部可见</option>
-                <option value="public">公开悬赏广场</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">分发模式</label>
-              <select
-                value={dispatchMode}
-                onChange={(e) => setDispatchMode(e.target.value as any)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 text-slate-900"
-              >
-                <option value="pull_marketplace">App 广场主动领取</option>
-                <option value="push_managed">Server 自动托管派单</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">验收模式</label>
-              <select
-                value={verifyMode}
-                onChange={(e) => setVerifyMode(e.target.value as any)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 text-slate-900"
-              >
-                <option value="auto">自动验真秒结</option>
-                <option value="manual">人工复核放款</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">名额 / 份数</label>
-              <input
-                type="number"
-                min={1}
-                max={500}
-                value={quotaTotal}
-                onChange={(e) => setQuotaTotal(Number(e.target.value || 1))}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 text-slate-900 tabular-nums"
-              />
-            </div>
-            <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-600">单份奖励金 (元)</label>
-              <input
-                type="number"
-                step="0.5"
-                min={0}
-                value={rewardYuan}
-                onChange={(e) => setRewardYuan(e.target.value)}
-                className="w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2.5 text-slate-900 tabular-nums"
-              />
-            </div>
-          </div>
-
-          {dispatchMode === 'push_managed' && (
-            <label className="flex items-center gap-2 rounded-xl border border-cyan-200 bg-cyan-50/60 px-3.5 py-2.5 text-xs font-medium text-cyan-800">
-              <input
-                type="checkbox"
-                checked={autoTriggerPush}
-                onChange={(e) => setAutoTriggerPush(e.target.checked)}
-                className="accent-emerald-600"
-              />
-              发布后立即派发到当前在线托管设备执行
-            </label>
-          )}
-
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-slate-600">运行参数 (JSON)</label>
-            <textarea
-              rows={4}
-              value={payloadText}
-              onChange={(e) => setPayloadText(e.target.value)}
-              className="w-full rounded-2xl border border-slate-200 bg-slate-900 p-3.5 font-mono text-xs text-cyan-300"
-            />
-          </div>
-
-          {estimatedEscrow > 0 && (
-            <div className="rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
-              发布时将冻结托管预算：<strong className="text-base tabular-nums text-amber-700">{fmtYuan(estimatedEscrow)}</strong>
-              （含单份赏金 {fmtYuan(unitBase)} + 平台服务费 {fmtYuan(feeUnit)}
-              {royaltyUnit > 0 ? ` + 作者分成 ${fmtYuan(royaltyUnit)}` : ''} × {quotaTotal} 份；未完成部分下架秒退回可用余额）
-            </div>
-          )}
-
-          {err && (
-            <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
-              <AlertCircle className="h-4 w-4 shrink-0" /> {err}
-            </div>
-          )}
-        </div>
-
-        <div className="flex justify-end gap-2.5 border-t border-slate-100 bg-slate-50/70 px-6 py-4">
-          <button onClick={onClose} className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50">
+    <TlModal
+      title="建立并发布任务 / 悬赏单"
+      subtitle="支持私有自用自动调度，或托管奖励金上架至公开任务广场"
+      icon={<Rocket className="h-4 w-4" />}
+      iconTone="bg-cyan-50 text-cyan-700 ring-1 ring-cyan-200/80"
+      maxWidth="max-w-2xl"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" onClick={onClose} className="tl-btn-secondary rounded-xl px-4 py-2 text-xs">
             取消
           </button>
           <button
+            type="button"
             disabled={saving}
             onClick={submit}
-            className="tl-btn-brand rounded-xl px-5 py-2 text-sm disabled:opacity-50"
+            className="tl-btn-brand rounded-xl px-5 py-2 text-xs disabled:opacity-50"
           >
             {saving ? '发布中...' : '确认发布'}
           </button>
+        </>
+      }
+    >
+      <div>
+        <label className="tl-label">选择任务蓝图 *</label>
+        <TlSelect
+          value={blueprintId}
+          onChange={handleBpChange}
+          options={blueprintOptions}
+          placeholder="请选择一个任务蓝图"
+          ariaLabel="选择任务蓝图"
+        />
+      </div>
+
+      <div>
+        <label className="tl-label">任务发布标题 *</label>
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          placeholder="填写清晰的任务标题"
+          className="tl-input"
+        />
+      </div>
+
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+        <div>
+          <label className="tl-label">可见范围</label>
+          <TlSelect value={visibility} onChange={setVisibility} options={BOUNTY_VISIBILITY_OPTIONS} ariaLabel="可见范围" />
+        </div>
+        <div>
+          <label className="tl-label">分发模式</label>
+          <TlSelect value={dispatchMode} onChange={setDispatchMode} options={DISPATCH_MODE_OPTIONS} ariaLabel="分发模式" />
+        </div>
+        <div>
+          <label className="tl-label">验收模式</label>
+          <TlSelect value={verifyMode} onChange={setVerifyMode} options={VERIFY_MODE_OPTIONS} ariaLabel="验收模式" />
         </div>
       </div>
-    </div>
+
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+        <div>
+          <label className="tl-label">名额 / 份数</label>
+          <input
+            type="number"
+            min={1}
+            max={500}
+            value={quotaTotal}
+            onChange={(e) => setQuotaTotal(Number(e.target.value || 1))}
+            className="tl-input tabular-nums"
+          />
+        </div>
+        <div>
+          <label className="tl-label">单份奖励金 (元)</label>
+          <input
+            type="number"
+            step="0.5"
+            min={0}
+            value={rewardYuan}
+            onChange={(e) => setRewardYuan(e.target.value)}
+            className="tl-input tabular-nums"
+          />
+        </div>
+      </div>
+
+      {dispatchMode === 'push_managed' && (
+        <div className="flex items-center justify-between gap-3 rounded-2xl border border-cyan-200 bg-cyan-50/60 px-4 py-3 text-xs font-medium text-cyan-900">
+          <span>发布后立即派发到当前在线托管设备执行</span>
+          <TlSwitch size="sm" checked={autoTriggerPush} onChange={setAutoTriggerPush} ariaLabel="发布后立即派发" />
+        </div>
+      )}
+
+      <div>
+        <label className="tl-label">运行参数 (JSON)</label>
+        <textarea
+          rows={4}
+          value={payloadText}
+          onChange={(e) => setPayloadText(e.target.value)}
+          className="tl-code-textarea !text-cyan-300"
+        />
+      </div>
+
+      {estimatedEscrow > 0 && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
+          发布时将冻结托管预算：<strong className="text-base tabular-nums text-amber-700">{fmtYuan(estimatedEscrow)}</strong>
+          （含单份赏金 {fmtYuan(unitBase)} + 平台服务费 {fmtYuan(feeUnit)}
+          {royaltyUnit > 0 ? ` + 作者分成 ${fmtYuan(royaltyUnit)}` : ''} × {quotaTotal} 份；未完成部分下架秒退回可用余额）
+        </div>
+      )}
+
+      {err && (
+        <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-700">
+          <AlertCircle className="h-4 w-4 shrink-0" /> {err}
+        </div>
+      )}
+    </TlModal>
   )
 }
