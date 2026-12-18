@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -35,6 +36,7 @@ from app.scheduler.backend import create_lease_backend
 from app.scheduler.cron import CronScheduler
 from app.scheduler.dispatcher import TaskDispatcher
 from app.services.digest_email import DigestEmailService
+from app.services.monitor import start_monitor
 from app.services.unihub_client import UniHubClient
 
 logging.basicConfig(
@@ -77,9 +79,13 @@ def create_app(
         if start_background_loops:
             dispatcher.start()
             cron.start()
+        monitor = start_monitor(ws_hub, settings) if start_background_loops else None
         try:
             yield
         finally:
+            if monitor:
+                monitor.cancel()
+                await asyncio.gather(monitor, return_exceptions=True)
             await cron.stop()
             await dispatcher.stop()
             await webhooks.close()
