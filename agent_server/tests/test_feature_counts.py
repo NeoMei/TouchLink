@@ -103,3 +103,30 @@ def test_disabled_or_misconfigured_monitor_never_installs_listener():
     settings.unihub_app_id = "other"
     assert start_feature_counts(hub, settings) is None
     assert hub.on_feature is None
+
+
+@pytest.mark.asyncio
+async def test_android_lifecycle_rejects_other_platforms_duplicates_and_unbounded_content():
+    hub = DeviceWsHub()
+    session = await hub.attach("test-phone", None)
+    counts = FeatureCounts("test", "a"*40)
+    now = int(time.time() * 1000)
+    events = [{"name": "app_started", "at": now-60000},
+              {"name": "app_foreground", "seconds": 60, "at": now}]
+    session.monitor_platform = "android"
+    counts.lifecycle(session, events)
+    hub.mark_registered("test-phone")
+    session.monitor_platform = "esp32"
+    counts.lifecycle(session, events)
+    session.monitor_platform = "android"
+    for invalid in [None, {}, events*11, [{**events[1], "seconds": True}],
+                    [{**events[1], "seconds": 86401}], [{**events[1], "seconds": 0}],
+                    [{**events[0], "at": now-400000}], [{**events[1], "content": "hidden"}],
+                    [{"name": "task_started", "at": now}]]:
+        counts.lifecycle(session, invalid)
+    assert counts.size == 0
+    counts.lifecycle(session, events)
+    counts.lifecycle(session, events)
+    assert counts.size == 2
+    batch = next(iter(counts.batches.values()))
+    assert [{k:v for k,v in e.items() if k != "id"} for e in batch.events] == events

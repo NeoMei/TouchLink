@@ -647,3 +647,36 @@ async def test_mcp_streamable_http_full_protocol_and_isolation(live_server):
         finally:
             await ws.close()
             await wt
+
+
+@pytest.mark.asyncio
+async def test_authenticated_phone_piggybacks_usage_without_new_rpc(live_server):
+    from app.services.feature_counts import FeatureCounts
+    import time
+
+    counts = FeatureCounts("mock", "x"*40)
+    hub = live_server["app"].state.ws_hub
+    hub.on_usage = counts.lifecycle
+    async with httpx.AsyncClient(base_url=live_server["base_url"]) as client:
+        dev = (await client.post("/api/v1/devices/provision",
+                                 headers={"X-Admin-Key": settings.admin_api_key},
+                                 json={"device_id": "test-lifecycle"})).json()
+        async def reply(method, params):
+            return {"ok": True}
+
+        ws, task = await _connect_mock_device(live_server["ws_url"], "test-lifecycle", dev["device_token"], [], [], reply)
+        try:
+            start = int(time.time() * 1000)
+            events = [{"name": "app_started", "at": start-5000},
+                      {"name": "app_foreground", "at": start, "seconds": 5}]
+            for params in [{}, {"app_usage": events}, {"app_usage": events}, {"app_usage": "invalid"}]:
+                await ws.send(json.dumps({"jsonrpc": "2.0", "method": "device.heartbeat", "params": params}))
+            for _ in range(50):
+                if counts.size >= 2:
+                    break
+                await asyncio.sleep(.02)
+            assert (await client.get("/readyz")).json()["online_devices"] == 1
+            assert counts.size == 2
+        finally:
+            await ws.close()
+            await task

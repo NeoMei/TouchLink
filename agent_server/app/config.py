@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     monitor_app_secret: str = ""
     monitor_installation_salt: str = ""
     monitor_feature_write_key: str = ""
+    monitor_app_usage: bool = False
 
     # UniHub unified user identity & recharge integration
     unihub_origin: str = ""  # e.g. https://unihub.example.com or http://127.0.0.1:14000

@@ -13,6 +13,7 @@ import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.appUsage
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.model.AgentSettings
@@ -341,6 +342,10 @@ class ServerWsClient(
                     put("screen_on", pm.isInteractive)
                     put("paused", AgentRuntime.devicePaused.value)
                     put("active_task_id", AgentRuntime.activeTaskId.value ?: JSONObject.NULL)
+                    if (AgentRuntime.wsState.value == WsConnState.REGISTERED && webSocket === ws) {
+                        currentSettings?.let { appUsage.drain(it, System.currentTimeMillis()) }
+                            ?.let { put("app_usage", it) }
+                    }
                 }
                 val frame = JSONObject().apply {
                     put("jsonrpc", "2.0")

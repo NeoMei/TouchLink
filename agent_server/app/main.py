@@ -87,6 +87,7 @@ def create_app(
         finally:
             if features:
                 ws_hub.on_feature = None
+                ws_hub.on_usage = None
                 features.cancel()
                 await asyncio.gather(features, return_exceptions=True)
             if monitor:

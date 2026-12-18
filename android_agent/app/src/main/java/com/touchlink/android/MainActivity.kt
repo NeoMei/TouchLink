@@ -123,6 +123,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private lateinit var settingsStore: SettingsStore
+    private var firstStart = false
+
+    override fun onStart() {
+        super.onStart()
+        appUsage.show(settingsStore.load(), firstStart, android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        firstStart = false
+    }
+
+    override fun onStop() {
+        appUsage.hide(android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        super.onStop()
+    }
     private var pendingGoal: String = ""
     private var captureForRemoteAttach: Boolean = false
     private val provisionReq = MutableStateFlow(EspProvisionUiRequest())
@@ -219,6 +231,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(this)
+        firstStart = savedInstanceState == null
         if (AgentRuntime.ble(this).state.value == BleConnState.DISCONNECTED) {
             requestBlePermissionsAndConnect()
         }
@@ -405,6 +418,15 @@ private fun MainScreen(
     val logs by AgentRuntime.logs.collectAsState()
 
     var currentSettings by remember { mutableStateOf(settingsStore.load()) }
+    fun savePairedDevice(updated: AgentSettings) {
+        settingsStore.save(updated)
+        currentSettings = updated
+        val activity = context as? MainActivity ?: return
+        if (activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+            appUsage.show(updated, true, android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        }
+    }
+
     var goalText by remember { mutableStateOf(currentSettings.lastGoal) }
     var showSettings by remember { mutableStateOf(false) }
     val canOverlay = Settings.canDrawOverlays(context)
@@ -709,6 +731,7 @@ private fun MainScreen(
                         hasUniHubToken = currentSettings.unihubAccessToken.isNotBlank(),
                         onOpenLogin = { showLoginDialog = true },
                         onLogout = {
+                            appUsage.reset()
                             settingsStore.clearSession()
                             currentSettings = settingsStore.load()
                             bounties = emptyList()
@@ -1238,8 +1261,7 @@ private fun MainScreen(
                             deviceId = res.deviceId,
                             deviceToken = res.deviceToken,
                         )
-                        settingsStore.save(updated)
-                        currentSettings = updated
+                        savePairedDevice(updated)
                         wallet = res.wallet
                         showLoginDialog = false
                         bannerMsg = "UniHub 登录成功！已自动绑定本机 (${res.deviceId})"
@@ -1263,8 +1285,7 @@ private fun MainScreen(
                             deviceId = res.deviceId,
                             deviceToken = res.deviceToken,
                         )
-                        settingsStore.save(updated)
-                        currentSettings = updated
+                        savePairedDevice(updated)
                         wallet = res.wallet
                         showLoginDialog = false
                         bannerMsg = "已登录 ${res.displayName}，自动绑定设备 ${res.deviceId}"
@@ -1283,6 +1304,11 @@ private fun MainScreen(
             initial = currentSettings,
             onDismiss = { showSettings = false },
             onSave = { updated ->
+                if (updated.deviceId != currentSettings.deviceId || updated.serverWsUrl != currentSettings.serverWsUrl ||
+                    updated.runMode != currentSettings.runMode || updated.deviceToken != currentSettings.deviceToken ||
+                    updated.unihubOrigin != currentSettings.unihubOrigin || updated.unihubAppId != currentSettings.unihubAppId) {
+                    appUsage.reset()
+                }
                 settingsStore.save(updated)
                 currentSettings = updated
                 showSettings = false

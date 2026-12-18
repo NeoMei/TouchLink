@@ -33,6 +33,7 @@ class DeviceSession:
     monitor_version: str = ""
     monitor_battery: int = -1
     monitor_due: float = 0.0
+    usage_last_at: dict[str, int] = field(default_factory=dict)
     paused: bool = False
     protocol_version: str = "1.0"
     supported_methods: list[str] = field(default_factory=list)
@@ -56,6 +57,7 @@ class DeviceWsHub:
         self._reconnect_events: dict[str, asyncio.Event] = {}
         self.on_event: Callable[[str, str, dict[str, Any]], Awaitable[None]] | None = None
         self.on_feature: Callable[[DeviceSession, str], None] | None = None
+        self.on_usage: Callable[[DeviceSession, object], None] | None = None
 
         # Runtime observability counters
         self.rpc_total: int = 0
