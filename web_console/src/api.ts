@@ -71,6 +71,40 @@ export interface StoreOrder {
   created_at: string | null
 }
 
+export interface WeChatCsAgentEvent {
+  at: string
+  event: 'connected' | 'reconnected' | 'tool_call' | 'rejected' | 'disconnected' | 'token_rotated' | string
+  tool: string
+  status: 'ok' | 'error' | string
+  duration_ms: number
+  detail: string
+}
+
+export interface WeChatCsAgentRuntime {
+  slot_limit: number
+  slot_used: number
+  bound: boolean
+  connection_state: 'unconnected' | 'online' | 'running' | 'idle'
+  session_id: string
+  agent_name: string
+  agent_version: string
+  client_ip: string
+  connected_at: string | null
+  last_seen_at: string | null
+  seconds_since_last_seen: number | null
+  in_flight: number
+  current_tool: string
+  current_started_at: string | null
+  last_method: string
+  last_tool: string
+  last_status: 'ok' | 'error' | 'running' | 'idle' | string
+  last_error: string
+  last_duration_ms: number
+  session_call_count: number
+  rejected_attempts: number
+  recent_events: WeChatCsAgentEvent[]
+}
+
 export interface WeChatCsSubscription {
   id: string
   service_code: string
@@ -93,7 +127,8 @@ export interface WeChatCsSubscription {
   escalation_keywords: string[]
   poll_interval_sec: number
   auto_reply_enabled: boolean
-  stats: { replies_sent?: number; rules_matched?: number; escalations?: number; mcp_calls?: number }
+  stats: { replies_sent?: number; rules_matched?: number; escalations?: number; mcp_calls?: number; rejected_agent_attempts?: number }
+  agent_runtime?: WeChatCsAgentRuntime
   updated_at: string | null
 }
 
@@ -487,6 +522,11 @@ export const api = {
   rotateWeChatCsMcpToken: () =>
     request<{ mcp_token: string; mcp_token_prefix: string; mcp_endpoint: string }>(
       '/api/v1/services/wechat-cs/mcp-token/rotate',
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  disconnectWeChatCsAgent: () =>
+    request<{ ok: boolean; message: string; subscription: WeChatCsSubscription }>(
+      '/api/v1/services/wechat-cs/agent/disconnect',
       { method: 'POST', body: JSON.stringify({}) },
     ),
   createWeChatCsRule: (payload: Record<string, any>) =>

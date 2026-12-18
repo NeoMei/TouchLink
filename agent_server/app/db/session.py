@@ -50,6 +50,20 @@ class DatabaseManager:
                 "wallets": [
                     ("token_credits", "INTEGER DEFAULT 0"),
                 ],
+                "service_subscriptions": [
+                    ("active_agent_session_id", "VARCHAR(64) DEFAULT ''"),
+                    ("active_agent_name", "VARCHAR(128) DEFAULT ''"),
+                    ("active_agent_version", "VARCHAR(64) DEFAULT ''"),
+                    ("active_agent_fingerprint", "VARCHAR(256) DEFAULT ''"),
+                    ("active_agent_ip", "VARCHAR(64) DEFAULT ''"),
+                    ("active_agent_connected_at", "TIMESTAMP"),
+                    ("active_agent_last_seen_at", "TIMESTAMP"),
+                    ("active_agent_last_method", "VARCHAR(64) DEFAULT ''"),
+                    ("active_agent_last_tool", "VARCHAR(64) DEFAULT ''"),
+                    ("active_agent_last_status", "VARCHAR(24) DEFAULT 'idle'"),
+                    ("active_agent_last_error", "TEXT DEFAULT ''"),
+                    ("active_agent_call_count", "INTEGER DEFAULT 0"),
+                ],
             }
 
             def _migrate_columns(sync_conn) -> None:

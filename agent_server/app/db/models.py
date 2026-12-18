@@ -463,6 +463,20 @@ class ServiceSubscription(Base):
     mcp_token_hash: Mapped[str] = mapped_column(String(128), default="", index=True)
     mcp_token_prefix: Mapped[str] = mapped_column(String(32), default="")
 
+    # Single-agent exclusive slot binding & runtime telemetry (1 subscription = max 1 active external Agent)
+    active_agent_session_id: Mapped[str] = mapped_column(String(64), default="")
+    active_agent_name: Mapped[str] = mapped_column(String(128), default="")
+    active_agent_version: Mapped[str] = mapped_column(String(64), default="")
+    active_agent_fingerprint: Mapped[str] = mapped_column(String(256), default="")
+    active_agent_ip: Mapped[str] = mapped_column(String(64), default="")
+    active_agent_connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    active_agent_last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    active_agent_last_method: Mapped[str] = mapped_column(String(64), default="")
+    active_agent_last_tool: Mapped[str] = mapped_column(String(64), default="")
+    active_agent_last_status: Mapped[str] = mapped_column(String(24), default="idle")
+    active_agent_last_error: Mapped[str] = mapped_column(Text, default="")
+    active_agent_call_count: Mapped[int] = mapped_column(Integer, default=0)
+
     # Official Managed Agent configuration
     agent_persona: Mapped[str] = mapped_column(
         Text,

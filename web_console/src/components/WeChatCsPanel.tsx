@@ -1,23 +1,28 @@
 import { useEffect, useState } from 'react'
 import {
+  Activity,
   Bot,
   CheckCircle2,
+  Clock,
   Copy,
   KeyRound,
   MessageSquare,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Send,
   ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
   Terminal,
   Trash2,
+  Unplug,
   Wrench,
 } from 'lucide-react'
-import { api, WeChatCsRule, WeChatCsWorkspace } from '../api'
+import { api, WeChatCsAgentRuntime, WeChatCsRule, WeChatCsWorkspace } from '../api'
 import { fmtTime } from '../formatters'
 import { TlModal, TlSegmentedTabs, TlSelect, TlSelectOption, TlSwitch } from './UiPrimitives'
 
@@ -105,37 +110,53 @@ export function WeChatCsPanel({
   // New / edit rule modal
   const [showRuleModal, setShowRuleModal] = useState(false)
   const [editingRule, setEditingRule] = useState<WeChatCsRule | null>(null)
+  const [disconnectingAgent, setDisconnectingAgent] = useState(false)
 
-  const loadWorkspace = async () => {
-    setLoading(true)
-    setLoadErr('')
+  const loadWorkspace = async (silent = false) => {
+    if (!silent) {
+      setLoading(true)
+      setLoadErr('')
+    }
     try {
       const data = await api.getWeChatCs()
       setWs(data)
       if (data.new_mcp_token) setFreshMcpToken(data.new_mcp_token)
-      const s = data.subscription
-      setMode(s.mode)
-      setBoundDevId(s.bound_device_id)
-      setWechatName(s.wechat_account_name)
-      setWechatId(s.wechat_id)
-      setCloneSlot(s.wechat_clone_slot)
-      setPersona(s.agent_persona)
-      setGreeting(s.greeting_text)
-      setEscKeywords((s.escalation_keywords || []).join('，'))
-      setPollSec(s.poll_interval_sec || 30)
-      setAutoReply(Boolean(s.auto_reply_enabled))
+      if (!silent) {
+        const s = data.subscription
+        setMode(s.mode)
+        setBoundDevId(s.bound_device_id)
+        setWechatName(s.wechat_account_name)
+        setWechatId(s.wechat_id)
+        setCloneSlot(s.wechat_clone_slot)
+        setPersona(s.agent_persona)
+        setGreeting(s.greeting_text)
+        setEscKeywords((s.escalation_keywords || []).join('，'))
+        setPollSec(s.poll_interval_sec || 30)
+        setAutoReply(Boolean(s.auto_reply_enabled))
+      }
     } catch (e: any) {
-      const msg = e.message || '加载微信客服工作台失败'
-      setLoadErr(msg)
-      notify(msg)
+      if (!silent) {
+        const msg = e.message || '加载微信客服工作台失败'
+        setLoadErr(msg)
+        notify(msg)
+      }
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }
 
   useEffect(() => {
     loadWorkspace()
   }, [])
+
+  // Auto-poll live Agent connection & runtime telemetry every 4s while viewing MCP tab
+  useEffect(() => {
+    if (subTab !== 'mcp') return
+    const timer = setInterval(() => {
+      loadWorkspace(true)
+    }, 4000)
+    return () => clearInterval(timer)
+  }, [subTab])
 
   const saveConfig = async (override?: Record<string, any>) => {
     setSavingCfg(true)
@@ -184,7 +205,7 @@ export function WeChatCsPanel({
       <div className="tl-card flex flex-col items-center justify-center gap-3 rounded-3xl p-10 text-center">
         <div className="text-sm font-semibold text-slate-800">微信客服工作台加载失败</div>
         <div className="text-xs text-slate-500">{loadErr || '请检查后端服务状态后重试'}</div>
-        <button onClick={loadWorkspace} className="tl-btn-brand mt-1 rounded-xl px-4 py-2 text-xs">
+        <button onClick={() => loadWorkspace()} className="tl-btn-brand mt-1 rounded-xl px-4 py-2 text-xs">
           重新加载
         </button>
       </div>
@@ -192,6 +213,51 @@ export function WeChatCsPanel({
   }
 
   const sub = ws.subscription
+  const agentRt: WeChatCsAgentRuntime = sub.agent_runtime || {
+    slot_limit: 1,
+    slot_used: 0,
+    bound: false,
+    connection_state: 'unconnected',
+    session_id: '',
+    agent_name: '',
+    agent_version: '',
+    client_ip: '',
+    connected_at: null,
+    last_seen_at: null,
+    seconds_since_last_seen: null,
+    in_flight: 0,
+    current_tool: '',
+    current_started_at: null,
+    last_method: '',
+    last_tool: '',
+    last_status: 'idle',
+    last_error: '',
+    last_duration_ms: 0,
+    session_call_count: 0,
+    rejected_attempts: 0,
+    recent_events: [],
+  }
+
+  const fmtAgo = (sec: number | null) => {
+    if (sec === null || sec === undefined) return '—'
+    if (sec < 5) return '刚刚'
+    if (sec < 60) return `${sec} 秒前`
+    if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`
+    return `${Math.floor(sec / 3600)} 小时前`
+  }
+
+  const handleDisconnectAgent = async () => {
+    setDisconnectingAgent(true)
+    try {
+      const res = await api.disconnectWeChatCsAgent()
+      notify(res.message)
+      loadWorkspace()
+    } catch (e: any) {
+      notify(e.message || '断开 Agent 失败')
+    } finally {
+      setDisconnectingAgent(false)
+    }
+  }
   const mcpTokenForSnippet = freshMcpToken || '<点击上方签发或重置获取专属 tl_mcp_... 密钥>'
   const mcpJsonSnippet = JSON.stringify(
     {
@@ -307,9 +373,26 @@ export function WeChatCsPanel({
             </div>
           </div>
           <div>
-            <div className="text-[11px] text-slate-300">MCP 工具调用 / 转人工</div>
-            <div className="mt-1 text-sm font-bold tabular-nums">
-              {sub.stats?.mcp_calls || 0} 次 MCP · {sub.stats?.escalations || 0} 次转人工
+            <div className="text-[11px] text-slate-300">外部 Agent 接入状态 (限 1 个)</div>
+            <div className="mt-1 flex items-center gap-1.5 text-sm font-bold">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  agentRt.connection_state === 'running'
+                    ? 'animate-pulse bg-cyan-300'
+                    : agentRt.connection_state === 'online'
+                    ? 'bg-emerald-400'
+                    : agentRt.connection_state === 'idle'
+                    ? 'bg-amber-300'
+                    : 'bg-slate-500'
+                }`}
+              />
+              <span className="truncate">
+                {agentRt.connection_state === 'running'
+                  ? `运行中 · ${agentRt.current_tool || agentRt.agent_name}`
+                  : agentRt.bound
+                  ? `${agentRt.agent_name || '已接入 Agent'} (${agentRt.slot_used}/${agentRt.slot_limit})`
+                  : '未接入 (0/1 空闲)'}
+              </span>
             </div>
           </div>
         </div>
@@ -329,7 +412,7 @@ export function WeChatCsPanel({
         />
 
         <button
-          onClick={loadWorkspace}
+          onClick={() => loadWorkspace()}
           className="tl-btn-secondary flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs"
         >
           <RefreshCw className="h-3.5 w-3.5" /> 刷新
@@ -657,94 +740,297 @@ export function WeChatCsPanel({
 
       {/* TAB 3: External Agent MCP Integration */}
       {subTab === 'mcp' && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <div className="tl-card space-y-4 rounded-3xl p-6 lg:col-span-7">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">接入你自己的智能体（微信客服专属 MCP）</h3>
-                <p className="mt-0.5 text-xs text-slate-500">
-                  支持 SuperWagie、Claude Desktop、Cursor、Dify、Coze、OpenClaw 或任意自研 Agent 通过标准 Streamable HTTP MCP 驱动你的手机+ESP32 操作微信客服。
-                </p>
-              </div>
-              <button
-                onClick={async () => {
-                  const res = await api.rotateWeChatCsMcpToken()
-                  setFreshMcpToken(res.mcp_token)
-                  notify('已签发全新微信客服 MCP 密钥，请立即复制保存！')
-                  loadWorkspace()
-                }}
-                className="tl-btn-brand flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs whitespace-nowrap"
-              >
-                <KeyRound className="h-3.5 w-3.5" /> 签发 / 重置 MCP 密钥
-              </button>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-xs">
-              <div className="flex items-center justify-between">
-                <span className="font-semibold text-slate-600">MCP Endpoint (Streamable HTTP)</span>
-                <button
-                  onClick={() => {
-                    navigator.clipboard?.writeText(sub.mcp_endpoint)
-                    notify('已复制 MCP 端点地址')
-                  }}
-                  className="flex items-center gap-1 font-semibold text-emerald-700 hover:underline"
+        <div className="space-y-6">
+          {/* Live Single-Agent Connection & Runtime Monitor Card */}
+          <div className="tl-card rounded-3xl p-6">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="flex items-start gap-3.5">
+                <div
+                  className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl ring-1 ${
+                    agentRt.connection_state === 'running'
+                      ? 'bg-cyan-50 text-cyan-700 ring-cyan-200'
+                      : agentRt.connection_state === 'online'
+                      ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                      : agentRt.connection_state === 'idle'
+                      ? 'bg-amber-50 text-amber-700 ring-amber-200'
+                      : 'bg-slate-100 text-slate-400 ring-slate-200'
+                  }`}
                 >
-                  <Copy className="h-3 w-3" /> 复制地址
-                </button>
-              </div>
-              <div className="mt-1 font-mono text-slate-900">{sub.mcp_endpoint}</div>
-              <div className="mt-3 text-slate-500">
-                当前密钥前缀：<code className="rounded bg-white px-2 py-0.5 text-slate-900 ring-1 ring-slate-200">{sub.mcp_token_prefix || '未签发'}</code>
-              </div>
-              {freshMcpToken && (
-                <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-emerald-900">
-                  <div className="flex items-center justify-between font-bold">
-                    <span>新签发完整密钥（仅本次明文展示，请妥善保存）</span>
-                    <button
-                      onClick={() => {
-                        navigator.clipboard?.writeText(freshMcpToken)
-                        notify('已复制完整 MCP 密钥')
-                      }}
-                      className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] text-white hover:bg-emerald-700"
-                    >
-                      复制密钥
-                    </button>
-                  </div>
-                  <code className="mt-1.5 block break-all font-mono text-[11px]">{freshMcpToken}</code>
+                  {agentRt.connection_state === 'running' ? (
+                    <Activity className="h-5 w-5 animate-pulse" />
+                  ) : (
+                    <Radio className="h-5 w-5" />
+                  )}
                 </div>
-              )}
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      {agentRt.bound
+                        ? `当前已接入 Agent：${agentRt.agent_name}${agentRt.agent_version ? ` v${agentRt.agent_version}` : ''}`
+                        : '当前暂无外部 Agent 接入'}
+                    </h3>
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                        agentRt.connection_state === 'running'
+                          ? 'bg-cyan-50 text-cyan-700 ring-cyan-200'
+                          : agentRt.connection_state === 'online'
+                          ? 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                          : agentRt.connection_state === 'idle'
+                          ? 'bg-amber-50 text-amber-700 ring-amber-200'
+                          : 'bg-slate-100 text-slate-600 ring-slate-200'
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          agentRt.connection_state === 'running'
+                            ? 'animate-ping bg-cyan-500'
+                            : agentRt.connection_state === 'online'
+                            ? 'bg-emerald-500'
+                            : agentRt.connection_state === 'idle'
+                            ? 'bg-amber-500'
+                            : 'bg-slate-400'
+                        }`}
+                      />
+                      {agentRt.connection_state === 'running'
+                        ? `运行中 · ${agentRt.current_tool || '执行 MCP 工具'}`
+                        : agentRt.connection_state === 'online'
+                        ? '已接入 · 在线待命'
+                        : agentRt.connection_state === 'idle'
+                        ? '已绑定 · 静默待机'
+                        : '等待接入'}
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700 ring-1 ring-slate-200/80 tabular-nums">
+                      <ShieldCheck className="h-3 w-3 text-emerald-600" />
+                      单订阅独占配额 {agentRt.slot_used} / {agentRt.slot_limit}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500">
+                    {agentRt.bound
+                      ? '本订阅已由上述 Agent 独占接入；其它 Agent 使用同一密钥尝试接入时将被服务端自动拦截（409），如需更换请先断开释放名额。'
+                      : '每个微信客服订阅仅允许同时接入 1 个外部 Agent。将下方 MCP JSON 填入你的 Agent 后，此处将实时显示连接与工具执行状态。'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="flex items-center gap-1 rounded-xl bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200/70">
+                  <Clock className="h-3 w-3 text-emerald-600" /> 每 4 秒自动同步
+                </span>
+                <button
+                  onClick={() => loadWorkspace()}
+                  className="tl-btn-secondary flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> 立即刷新
+                </button>
+                {agentRt.bound && (
+                  <button
+                    disabled={disconnectingAgent}
+                    onClick={handleDisconnectAgent}
+                    className="tl-btn-danger flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs disabled:opacity-50"
+                  >
+                    <Unplug className="h-3.5 w-3.5" /> {disconnectingAgent ? '断开中...' : '断开并释放名额'}
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div>
-              <div className="mb-1.5 flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-700">一键接入配置（MCP JSON）</span>
-                <button
-                  onClick={() => {
-                    navigator.clipboard?.writeText(mcpJsonSnippet)
-                    notify('已复制 MCP JSON 配置')
-                  }}
-                  className="flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
-                >
-                  <Copy className="h-3.5 w-3.5" /> 复制配置 JSON
-                </button>
+            {/* 4-Column Runtime Telemetry Strip */}
+            <div className="mt-5 grid grid-cols-2 gap-3.5 border-t border-slate-100 pt-5 lg:grid-cols-4">
+              <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                <div className="text-[11px] font-medium text-slate-500">会话 ID / 来源 IP</div>
+                <div className="mt-1 truncate font-mono text-xs font-bold text-slate-900">
+                  {agentRt.session_id || '未建立会话'}
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-400">IP: {agentRt.client_ip || '—'}</div>
               </div>
-              <pre className="overflow-x-auto rounded-2xl bg-slate-900 p-4 font-mono text-xs leading-relaxed text-emerald-200">
-                {mcpJsonSnippet}
-              </pre>
+
+              <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                <div className="text-[11px] font-medium text-slate-500">最近活跃 / 接入时间</div>
+                <div className="mt-1 text-xs font-bold text-slate-900">
+                  {agentRt.bound ? fmtAgo(agentRt.seconds_since_last_seen) : '等待首次握手'}
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-400">
+                  {agentRt.connected_at ? `接入于 ${fmtTime(agentRt.connected_at)}` : '—'}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                <div className="text-[11px] font-medium text-slate-500">当前 / 最近执行工具</div>
+                <div className="mt-1 truncate font-mono text-xs font-bold text-emerald-800">
+                  {agentRt.current_tool || agentRt.last_tool || agentRt.last_method || '暂无调用'}
+                </div>
+                <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-400 tabular-nums">
+                  <span>
+                    {agentRt.last_status === 'running'
+                      ? '正在执行...'
+                      : agentRt.last_status === 'error'
+                      ? '上次调用异常'
+                      : agentRt.last_tool
+                      ? '上次执行成功'
+                      : '待命'}
+                  </span>
+                  {agentRt.last_duration_ms > 0 && <span>· {agentRt.last_duration_ms}ms</span>}
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+                <div className="text-[11px] font-medium text-slate-500">本会话调用 / 多余接入拦截</div>
+                <div className="mt-1 text-xs font-bold tabular-nums text-slate-900">
+                  {agentRt.session_call_count} 次工具调用
+                  <span className="ml-1.5 font-normal text-slate-400">(累计 {sub.stats?.mcp_calls || 0})</span>
+                </div>
+                <div className={`mt-0.5 text-[11px] tabular-nums ${agentRt.rejected_attempts > 0 ? 'font-semibold text-amber-700' : 'text-slate-400'}`}>
+                  已拦截多余接入：{agentRt.rejected_attempts} 次
+                </div>
+              </div>
             </div>
+
+            {agentRt.last_error && (
+              <div className="mt-3.5 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
+                <strong>最近执行报错：</strong>
+                {agentRt.last_error}
+              </div>
+            )}
+
+            {agentRt.recent_events.length > 0 && (
+              <div className="mt-4 rounded-2xl border border-slate-200/80 bg-slate-50/60 p-3.5">
+                <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                  <span>最近 Agent 接入与运行事件</span>
+                  <span className="text-slate-400">实时追踪最近 {Math.min(5, agentRt.recent_events.length)} 条</span>
+                </div>
+                <div className="space-y-1.5">
+                  {agentRt.recent_events.slice(0, 5).map((ev, idx) => (
+                    <div
+                      key={`${ev.at}-${idx}`}
+                      className="flex items-center justify-between gap-3 rounded-xl bg-white px-3 py-2 text-xs ring-1 ring-slate-200/60"
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        <span
+                          className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
+                            ev.status === 'error'
+                              ? 'bg-rose-50 text-rose-700 ring-1 ring-rose-200'
+                              : ev.event === 'tool_call'
+                              ? 'bg-cyan-50 text-cyan-700 ring-1 ring-cyan-200'
+                              : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                          }`}
+                        >
+                          {ev.event === 'connected'
+                            ? '已接入'
+                            : ev.event === 'reconnected'
+                            ? '重连'
+                            : ev.event === 'tool_call'
+                            ? '工具调用'
+                            : ev.event === 'rejected'
+                            ? '拦截冲突'
+                            : ev.event === 'disconnected'
+                            ? '已断开'
+                            : ev.event === 'token_rotated'
+                            ? '重置密钥'
+                            : ev.event}
+                        </span>
+                        {ev.tool && <code className="font-mono text-[11px] font-semibold text-slate-800">{ev.tool}</code>}
+                        <span className="truncate text-slate-600">{ev.detail}</span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums text-slate-400">
+                        {ev.duration_ms > 0 && <span>{ev.duration_ms}ms</span>}
+                        <span>{fmtTime(ev.at)}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
-          <div className="tl-card space-y-3 rounded-3xl p-6 lg:col-span-5">
-            <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
-              <Wrench className="h-4 w-4 text-emerald-600" /> 已开放的微信客服专属 MCP 工具 ({ws.mcp_tools.length})
-            </div>
-            <div className="space-y-2.5">
-              {ws.mcp_tools.map((t) => (
-                <div key={t.name} className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3">
-                  <div className="font-mono text-xs font-bold text-emerald-800">{t.name}</div>
-                  <div className="mt-1 text-[11px] leading-relaxed text-slate-600">{t.description}</div>
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+            <div className="tl-card space-y-4 rounded-3xl p-6 lg:col-span-7">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">接入你自己的智能体（微信客服专属 MCP）</h3>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    支持 SuperWagie、Claude Desktop、Cursor、Dify、Coze、OpenClaw 或任意自研 Agent 通过标准 Streamable HTTP MCP 驱动你的手机+ESP32 操作微信客服。每个订阅仅限同时接入 1 个 Agent。
+                  </p>
                 </div>
-              ))}
+                <button
+                  onClick={async () => {
+                    const res = await api.rotateWeChatCsMcpToken()
+                    setFreshMcpToken(res.mcp_token)
+                    notify('已签发全新微信客服 MCP 密钥（原 Agent 会话已自动解绑），请立即复制保存！')
+                    loadWorkspace()
+                  }}
+                  className="tl-btn-brand flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs whitespace-nowrap"
+                >
+                  <KeyRound className="h-3.5 w-3.5" /> 签发 / 重置 MCP 密钥
+                </button>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-slate-600">MCP Endpoint (Streamable HTTP)</span>
+                  <button
+                    onClick={() => {
+                      navigator.clipboard?.writeText(sub.mcp_endpoint)
+                      notify('已复制 MCP 端点地址')
+                    }}
+                    className="flex items-center gap-1 font-semibold text-emerald-700 hover:underline"
+                  >
+                    <Copy className="h-3 w-3" /> 复制地址
+                  </button>
+                </div>
+                <div className="mt-1 font-mono text-slate-900">{sub.mcp_endpoint}</div>
+                <div className="mt-3 text-slate-500">
+                  当前密钥前缀：<code className="rounded bg-white px-2 py-0.5 text-slate-900 ring-1 ring-slate-200">{sub.mcp_token_prefix || '未签发'}</code>
+                </div>
+                {freshMcpToken && (
+                  <div className="mt-3 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-emerald-900">
+                    <div className="flex items-center justify-between font-bold">
+                      <span>新签发完整密钥（仅本次明文展示，请妥善保存）</span>
+                      <button
+                        onClick={() => {
+                          navigator.clipboard?.writeText(freshMcpToken)
+                          notify('已复制完整 MCP 密钥')
+                        }}
+                        className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] text-white hover:bg-emerald-700"
+                      >
+                        复制密钥
+                      </button>
+                    </div>
+                    <code className="mt-1.5 block break-all font-mono text-[11px]">{freshMcpToken}</code>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-700">一键接入配置（MCP JSON）</span>
+                  <button
+                    onClick={() => {
+                      navigator.clipboard?.writeText(mcpJsonSnippet)
+                      notify('已复制 MCP JSON 配置')
+                    }}
+                    className="flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
+                  >
+                    <Copy className="h-3.5 w-3.5" /> 复制配置 JSON
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded-2xl bg-slate-900 p-4 font-mono text-xs leading-relaxed text-emerald-200">
+                  {mcpJsonSnippet}
+                </pre>
+              </div>
+            </div>
+
+            <div className="tl-card space-y-3 rounded-3xl p-6 lg:col-span-5">
+              <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
+                <Wrench className="h-4 w-4 text-emerald-600" /> 已开放的微信客服专属 MCP 工具 ({ws.mcp_tools.length})
+              </div>
+              <div className="space-y-2.5">
+                {ws.mcp_tools.map((t) => (
+                  <div key={t.name} className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3">
+                    <div className="font-mono text-xs font-bold text-emerald-800">{t.name}</div>
+                    <div className="mt-1 text-[11px] leading-relaxed text-slate-600">{t.description}</div>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         </div>

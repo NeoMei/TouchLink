@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+import time
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +20,7 @@ from app.db.models import (
     Task,
     User,
     WeChatCsEventLog,
+    new_id,
     resolve_device_type,
     utcnow,
 )
@@ -29,6 +33,105 @@ from app.services.wechat_cs_engine import (
 router = APIRouter(tags=["official-services-wechat-cs"])
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+AGENT_ONLINE_WINDOW_SEC = 300  # 5 minutes -> "online", beyond -> "idle" (still occupying the exclusive 1/1 slot)
+
+# In-memory live telemetry per subscription (in-flight tool execution + recent MCP lifecycle events)
+_AGENT_LIVE_STATE: dict[str, dict[str, Any]] = {}
+
+
+def _get_live_state(sub_id: str) -> dict[str, Any]:
+    st = _AGENT_LIVE_STATE.get(sub_id)
+    if st is None:
+        st = {
+            "in_flight": 0,
+            "current_tool": "",
+            "started_at": None,
+            "last_duration_ms": 0,
+            "recent_events": deque(maxlen=12),
+        }
+        _AGENT_LIVE_STATE[sub_id] = st
+    return st
+
+
+def _push_agent_event(
+    sub_id: str,
+    *,
+    event: str,
+    status: str = "ok",
+    tool: str = "",
+    duration_ms: int = 0,
+    detail: str = "",
+) -> None:
+    live = _get_live_state(sub_id)
+    live["recent_events"].appendleft(
+        {
+            "at": utcnow().isoformat(),
+            "event": event,
+            "tool": tool,
+            "status": status,
+            "duration_ms": duration_ms,
+            "detail": detail,
+        }
+    )
+
+
+def _clear_agent_binding(sub: ServiceSubscription) -> None:
+    sub.active_agent_session_id = ""
+    sub.active_agent_name = ""
+    sub.active_agent_version = ""
+    sub.active_agent_fingerprint = ""
+    sub.active_agent_ip = ""
+    sub.active_agent_connected_at = None
+    sub.active_agent_last_seen_at = None
+    sub.active_agent_last_method = ""
+    sub.active_agent_last_tool = ""
+    sub.active_agent_last_status = "idle"
+    sub.active_agent_last_error = ""
+    sub.active_agent_call_count = 0
+
+
+def _build_agent_runtime(sub: ServiceSubscription) -> dict[str, Any]:
+    live = _get_live_state(sub.id)
+    now = utcnow()
+    bound = bool(sub.active_agent_session_id)
+    last_seen = _as_utc(sub.active_agent_last_seen_at)
+    secs_since = int(max(0, (now - last_seen).total_seconds())) if last_seen else None
+    in_flight = int(live.get("in_flight") or 0)
+
+    if not bound:
+        conn_state = "unconnected"
+    elif in_flight > 0:
+        conn_state = "running"
+    elif secs_since is not None and secs_since <= AGENT_ONLINE_WINDOW_SEC:
+        conn_state = "online"
+    else:
+        conn_state = "idle"
+
+    stats = sub.stats_json or {}
+    return {
+        "slot_limit": 1,
+        "slot_used": 1 if bound else 0,
+        "bound": bound,
+        "connection_state": conn_state,  # unconnected | online | running | idle
+        "session_id": sub.active_agent_session_id,
+        "agent_name": sub.active_agent_name,
+        "agent_version": sub.active_agent_version,
+        "client_ip": sub.active_agent_ip,
+        "connected_at": _as_utc(sub.active_agent_connected_at).isoformat() if sub.active_agent_connected_at else None,
+        "last_seen_at": _as_utc(sub.active_agent_last_seen_at).isoformat() if sub.active_agent_last_seen_at else None,
+        "seconds_since_last_seen": secs_since,
+        "in_flight": in_flight,
+        "current_tool": live.get("current_tool") or "",
+        "current_started_at": live.get("started_at"),
+        "last_method": sub.active_agent_last_method,
+        "last_tool": sub.active_agent_last_tool,
+        "last_status": "running" if in_flight > 0 else (sub.active_agent_last_status or "idle"),
+        "last_error": sub.active_agent_last_error,
+        "last_duration_ms": int(live.get("last_duration_ms") or 0),
+        "session_call_count": int(sub.active_agent_call_count or 0),
+        "rejected_attempts": int(stats.get("rejected_agent_attempts", 0)),
+        "recent_events": list(live["recent_events"]),
+    }
 
 OFFICIAL_SERVICES_CATALOG: list[dict[str, Any]] = [
     {
@@ -180,6 +283,7 @@ def _serialize_sub(sub: ServiceSubscription, device: Device | None, ws_online: b
         "auto_reply_enabled": sub.auto_reply_enabled,
         "working_hours": sub.working_hours_json or {},
         "stats": sub.stats_json or {},
+        "agent_runtime": _build_agent_runtime(sub),
         "updated_at": sub.updated_at.isoformat() if sub.updated_at else None,
     }
 
@@ -357,15 +461,48 @@ async def rotate_wechat_cs_mcp_token(
     session: AsyncSession = Depends(get_db_session),
 ):
     sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    prev_agent = sub.active_agent_name
     plaintext = generate_token("tl_mcp")
     sub.mcp_token_hash = hash_secret(plaintext)
     sub.mcp_token_prefix = f"{plaintext[:14]}..."
+    _clear_agent_binding(sub)
     sub.updated_at = utcnow()
     await session.commit()
+    if prev_agent:
+        _push_agent_event(sub.id, event="token_rotated", status="ok", detail=f"重置密钥并自动解绑原 Agent「{prev_agent}」")
     return {
         "mcp_token": plaintext,
         "mcp_token_prefix": sub.mcp_token_prefix,
         "mcp_endpoint": "https://touchlink.quukk.com/mcp/wechat-cs",
+    }
+
+
+@router.post("/api/v1/services/wechat-cs/agent/disconnect")
+async def disconnect_wechat_cs_agent(
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    """Force-disconnect the currently bound external MCP Agent and free the exclusive 1/1 slot."""
+    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    prev_name = sub.active_agent_name or sub.active_agent_session_id
+    _clear_agent_binding(sub)
+    sub.updated_at = utcnow()
+    await session.commit()
+
+    live = _get_live_state(sub.id)
+    live["in_flight"] = 0
+    live["current_tool"] = ""
+    live["started_at"] = None
+    if prev_name:
+        _push_agent_event(sub.id, event="disconnected", status="ok", detail=f"控制台已手动断开并释放「{prev_name}」占用的名额")
+
+    ws_hub = request.app.state.ws_hub
+    dev = await session.get(Device, sub.bound_device_id) if sub.bound_device_id else None
+    return {
+        "ok": True,
+        "message": f"已断开 Agent「{prev_name}」并释放接入名额" if prev_name else "当前无已接入 Agent",
+        "subscription": _serialize_sub(sub, dev, bool(sub.bound_device_id and ws_hub.is_connected(sub.bound_device_id))),
     }
 
 
@@ -578,6 +715,164 @@ async def _authenticate_wechat_cs_mcp(
         return sub
 
 
+def _extract_agent_identity(request: Request, params: dict[str, Any]) -> tuple[str, str, str, str]:
+    """Returns (agent_name, agent_version, client_ip, fingerprint)."""
+    xff = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    client_ip = xff or (request.headers.get("x-real-ip") or "").strip() or (request.client.host if request.client else "unknown")
+    explicit_id = (
+        request.headers.get("x-touchlink-agent-id")
+        or request.headers.get("x-agent-id")
+        or ""
+    ).strip()
+    user_agent = (request.headers.get("user-agent") or "").strip()
+    client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+    ci_name = str(client_info.get("name") or "").strip()
+    ci_ver = str(client_info.get("version") or "").strip()
+
+    agent_name = ci_name or explicit_id or (user_agent.split(" ")[0][:48] if user_agent else "MCP Agent")
+    if explicit_id:
+        fingerprint = f"explicit:{explicit_id}"
+    elif ci_name:
+        fingerprint = f"mcp:{ci_name}|{client_ip}"
+    else:
+        fingerprint = f"http:{user_agent[:80]}|{client_ip}"
+    return agent_name, ci_ver, client_ip, fingerprint
+
+
+async def _acquire_or_verify_agent_slot(
+    request: Request,
+    sub: ServiceSubscription,
+    method: str,
+    params: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """
+    Enforce strict 1-subscription = max-1-Agent binding.
+    Returns (active_session_id, conflict_error_payload_or_None).
+    """
+    db = request.app.state.db
+    incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
+    agent_name, agent_ver, client_ip, fingerprint = _extract_agent_identity(request, params)
+    now = utcnow()
+
+    async with db.session_factory() as session:
+        db_sub = await session.get(ServiceSubscription, sub.id)
+        if db_sub is None:
+            raise HTTPException(status_code=404, detail="Subscription not found")
+
+        # 1. Slot is completely free -> bind this Agent exclusively
+        if not db_sub.active_agent_session_id:
+            sid = new_id("ags")
+            db_sub.active_agent_session_id = sid
+            db_sub.active_agent_name = agent_name
+            db_sub.active_agent_version = agent_ver
+            db_sub.active_agent_fingerprint = fingerprint
+            db_sub.active_agent_ip = client_ip
+            db_sub.active_agent_connected_at = now
+            db_sub.active_agent_last_seen_at = now
+            db_sub.active_agent_last_method = method
+            db_sub.active_agent_last_status = "ok"
+            db_sub.active_agent_last_error = ""
+            db_sub.active_agent_call_count = 0
+            await session.commit()
+            _push_agent_event(
+                sub.id,
+                event="connected",
+                status="ok",
+                detail=f"Agent「{agent_name}」已独占接入 ({client_ip})",
+            )
+            return sid, None
+
+        # 2. Slot is occupied -> verify whether caller is the SAME Agent or a 2nd conflicting Agent
+        is_same_session = bool(incoming_sid and incoming_sid == db_sub.active_agent_session_id)
+        is_same_fingerprint = bool(fingerprint and db_sub.active_agent_fingerprint == fingerprint)
+        # Allow stateless follow-up calls from same IP+UA only if caller did not supply a conflicting session id or conflicting explicit/clientInfo identity
+        same_client_no_sid = (not incoming_sid) and is_same_fingerprint
+
+        if is_same_session:
+            db_sub.active_agent_last_seen_at = now
+            db_sub.active_agent_last_method = method
+            db_sub.active_agent_ip = client_ip
+            if method == "initialize" and agent_name:
+                db_sub.active_agent_name = agent_name
+                if agent_ver:
+                    db_sub.active_agent_version = agent_ver
+            await session.commit()
+            return db_sub.active_agent_session_id, None
+
+        if method == "initialize" and same_client_no_sid:
+            # Same Agent reconnecting cleanly (e.g. SuperWagie/Cursor process restart)
+            new_sid = new_id("ags")
+            db_sub.active_agent_session_id = new_sid
+            db_sub.active_agent_name = agent_name
+            if agent_ver:
+                db_sub.active_agent_version = agent_ver
+            db_sub.active_agent_ip = client_ip
+            db_sub.active_agent_last_seen_at = now
+            db_sub.active_agent_last_method = method
+            db_sub.active_agent_last_status = "ok"
+            db_sub.active_agent_last_error = ""
+            await session.commit()
+            _push_agent_event(
+                sub.id,
+                event="reconnected",
+                status="ok",
+                detail=f"Agent「{agent_name}」已重新建立会话",
+            )
+            return new_sid, None
+
+        if same_client_no_sid:
+            db_sub.active_agent_last_seen_at = now
+            db_sub.active_agent_last_method = method
+            await session.commit()
+            return db_sub.active_agent_session_id, None
+
+        # 3. Conflict! A second Agent (or stale/mismatched session) tried to use an occupied 1/1 subscription slot
+        st = dict(db_sub.stats_json or {})
+        st["rejected_agent_attempts"] = int(st.get("rejected_agent_attempts", 0)) + 1
+        db_sub.stats_json = st
+        await session.commit()
+        _push_agent_event(
+            sub.id,
+            event="rejected",
+            status="error",
+            detail=f"已拦截第 2 个 Agent「{agent_name}」({client_ip})：当前名额由「{db_sub.active_agent_name}」独占",
+        )
+        return "", {
+            "code": -32009,
+            "message": (
+                f"该订阅已接入 Agent「{db_sub.active_agent_name}」(会话 {db_sub.active_agent_session_id[:12]}...)，"
+                "每个订阅仅允许同时接入 1 个 Agent。请先在 TouchLink 控制台断开当前 Agent 或重置 MCP 密钥后再接入新 Agent。"
+            ),
+            "data": {
+                "error_code": "AGENT_SLOT_OCCUPIED",
+                "slot_limit": 1,
+                "active_agent_name": db_sub.active_agent_name,
+                "active_agent_session_id": db_sub.active_agent_session_id,
+                "active_agent_connected_at": db_sub.active_agent_connected_at.isoformat() if db_sub.active_agent_connected_at else None,
+            },
+        }
+
+
+@router.delete("/mcp/wechat-cs")
+async def wechat_cs_mcp_disconnect(
+    request: Request,
+    sub: ServiceSubscription = Depends(_authenticate_wechat_cs_mcp),
+):
+    """MCP Streamable HTTP (2025-03-26) session teardown: releases the exclusive Agent slot."""
+    incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
+    db = request.app.state.db
+    async with db.session_factory() as session:
+        db_sub = await session.get(ServiceSubscription, sub.id)
+        if db_sub and db_sub.active_agent_session_id:
+            if incoming_sid and incoming_sid != db_sub.active_agent_session_id:
+                raise HTTPException(status_code=409, detail="Mcp-Session-Id does not match the active bound Agent")
+            prev = db_sub.active_agent_name or db_sub.active_agent_session_id
+            _clear_agent_binding(db_sub)
+            await session.commit()
+            _push_agent_event(sub.id, event="disconnected", status="ok", detail=f"Agent「{prev}」主动断开会话，名额已释放")
+    return Response(status_code=204)
+
+
 @router.post("/mcp/wechat-cs")
 async def wechat_cs_mcp_endpoint(
     request: Request,
@@ -587,46 +882,105 @@ async def wechat_cs_mcp_endpoint(
     Dedicated Streamable HTTP MCP (2025-03-26) endpoint for external Agents
     (SuperWagie / Claude / Cursor / Dify / Coze / Custom Agents) to operate WeChat Customer Service
     through the user's bound Android + ESP32-S3 device.
+    Enforces strict 1-subscription = max-1-Agent exclusivity and reports live connection/runtime status.
     """
     try:
         body = await request.json()
     except Exception:
-        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
 
     if not isinstance(body, dict):
-        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+        return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
 
     req_id = body.get("id")
     method = str(body.get("method") or "")
     params = body.get("params") if isinstance(body.get("params"), dict) else {}
 
+    session_id, conflict_err = await _acquire_or_verify_agent_slot(request, sub, method, params)
+    if conflict_err is not None:
+        return JSONResponse(
+            status_code=409,
+            content={"jsonrpc": "2.0", "id": req_id, "error": conflict_err},
+        )
+
+    resp_headers = {"Mcp-Session-Id": session_id}
+
     if method.startswith("notifications/"):
-        return Response(status_code=202)
+        return Response(status_code=202, headers=resp_headers)
 
     if method == "initialize":
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "touchlink-wechat-cs-mcp", "version": "0.5.0"},
+        return JSONResponse(
+            content={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "touchlink-wechat-cs-mcp", "version": "0.5.0"},
+                },
             },
-        }
+            headers=resp_headers,
+        )
 
     if method == "ping":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": {}}, headers=resp_headers)
 
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": WECHAT_CS_MCP_TOOLS}}
+        return JSONResponse(
+            content={"jsonrpc": "2.0", "id": req_id, "result": {"tools": WECHAT_CS_MCP_TOOLS}},
+            headers=resp_headers,
+        )
 
     if method == "tools/call":
         tool_name = str(params.get("name") or "")
         args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-        result = await _dispatch_wechat_cs_mcp_tool(request, sub, tool_name, args)
-        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+        live = _get_live_state(sub.id)
+        t0 = time.monotonic()
+        live["in_flight"] = int(live.get("in_flight") or 0) + 1
+        live["current_tool"] = tool_name
+        live["started_at"] = utcnow().isoformat()
+        is_err = False
+        err_msg = ""
+        try:
+            result = await _dispatch_wechat_cs_mcp_tool(request, sub, tool_name, args)
+            is_err = bool(result.get("isError"))
+            if is_err and result.get("content"):
+                err_msg = str(result["content"][0].get("text") or "")[:240]
+            return JSONResponse(content={"jsonrpc": "2.0", "id": req_id, "result": result}, headers=resp_headers)
+        except Exception as exc:
+            is_err = True
+            err_msg = str(exc)[:240]
+            raise
+        finally:
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            live["in_flight"] = max(0, int(live.get("in_flight") or 1) - 1)
+            if live["in_flight"] == 0:
+                live["current_tool"] = ""
+                live["started_at"] = None
+            live["last_duration_ms"] = dur_ms
+            _push_agent_event(
+                sub.id,
+                event="tool_call",
+                tool=tool_name,
+                status="error" if is_err else "ok",
+                duration_ms=dur_ms,
+                detail=err_msg if is_err else f"执行 {tool_name} 完成",
+            )
+            async with request.app.state.db.session_factory() as session:
+                db_sub = await session.get(ServiceSubscription, sub.id)
+                if db_sub is not None and db_sub.active_agent_session_id == session_id:
+                    db_sub.active_agent_last_seen_at = utcnow()
+                    db_sub.active_agent_last_method = "tools/call"
+                    db_sub.active_agent_last_tool = tool_name
+                    db_sub.active_agent_last_status = "error" if is_err else "ok"
+                    db_sub.active_agent_last_error = err_msg
+                    db_sub.active_agent_call_count = int(db_sub.active_agent_call_count or 0) + 1
+                    await session.commit()
 
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+    return JSONResponse(
+        content={"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}},
+        headers=resp_headers,
+    )
 
 
 async def _dispatch_wechat_cs_mcp_tool(
