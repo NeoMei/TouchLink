@@ -1,28 +1,43 @@
 import { useEffect, useState } from 'react'
 import {
   Activity,
+  Bell,
   Bot,
   CheckCircle2,
   Clock,
   Copy,
+  Download,
   KeyRound,
   MessageSquare,
+  PauseCircle,
   Play,
+  PlayCircle,
   Plus,
   Radio,
   RefreshCw,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
+  Tag,
   Terminal,
   Trash2,
   Unplug,
+  Upload,
+  Users,
   Wrench,
 } from 'lucide-react'
-import { api, WeChatCsAgentRuntime, WeChatCsRule, WeChatCsWorkspace } from '../api'
+import {
+  api,
+  WeChatCsAgentRuntime,
+  WeChatCsCustomer,
+  WeChatCsLog,
+  WeChatCsRule,
+  WeChatCsWorkspace,
+} from '../api'
 import { fmtTime } from '../formatters'
 import { TlModal, TlSegmentedTabs, TlSelect, TlSelectOption, TlSwitch } from './UiPrimitives'
 
@@ -36,15 +51,41 @@ const PLAN_LABELS: Record<string, string> = {
 const ACTION_LABELS: Record<string, string> = {
   reply_text: '仅回复话术',
   forward_to_group: '回复并转发内部群',
-  escalate_human: '登记转人工提醒',
+  escalate_human: '登记转人工并静默',
   run_blueprint: '触发指定灵指蓝图',
   tag_customer: '回复并标记客户',
+  skip: '策略跳过',
 }
 
 const RULE_TYPE_LABELS: Record<string, string> = {
   faq_script: '客户话术问答',
   action_rule: '常用动作规则',
   quick_reply: '快捷回复模板',
+}
+
+const MATCH_MODE_LABELS: Record<string, string> = {
+  any_keyword: '任意关键词',
+  all_keywords: '全部关键词',
+  intent_llm: 'AI 语义意图',
+}
+
+const MSG_TYPE_LABELS: Record<string, string> = {
+  text: '文本',
+  image: '图片',
+  voice: '语音',
+  file: '文件',
+  miniprogram: '小程序',
+  card: '卡片/链接',
+  quote: '引用回复',
+}
+
+const LOG_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
+  replied: { label: '已回复', cls: 'bg-emerald-50 text-emerald-700' },
+  escalated: { label: '已转人工', cls: 'bg-rose-50 text-rose-700' },
+  skipped_takeover: { label: '人工静默跳过', cls: 'bg-amber-50 text-amber-700' },
+  skipped_duplicate: { label: '防重跳过', cls: 'bg-slate-100 text-slate-600' },
+  mcp_executed: { label: 'MCP 执行', cls: 'bg-cyan-50 text-cyan-700' },
+  failed: { label: '失败', cls: 'bg-rose-50 text-rose-700' },
 }
 
 const CLONE_SLOT_OPTIONS: TlSelectOption<'primary' | 'clone'>[] = [
@@ -58,13 +99,34 @@ const RULE_TYPE_OPTIONS: TlSelectOption<'faq_script' | 'action_rule' | 'quick_re
   { value: 'quick_reply', label: '快捷回复模板', description: '高频咨询一键复用回复内容' },
 ]
 
+const MATCH_MODE_OPTIONS: TlSelectOption<'any_keyword' | 'all_keywords' | 'intent_llm'>[] = [
+  { value: 'any_keyword', label: '命中任一关键词', description: '客户消息包含任意一个关键词即触发' },
+  { value: 'all_keywords', label: '同时命中全部关键词', description: '消息需同时包含所有列出的关键词才触发' },
+  { value: 'intent_llm', label: 'AI 语义意图匹配', description: '由云端大模型理解客户意图并路由至本规则' },
+]
+
 const ACTION_TYPE_OPTIONS: TlSelectOption<WeChatCsRule['action_type']>[] = [
   { value: 'reply_text', label: '仅回复话术', description: '直接发送预设回复给当前微信客户' },
-  { value: 'escalate_human', label: '登记转人工提醒', description: '标记待人工介入，避免 AI 误答敏感问题' },
-  { value: 'forward_to_group', label: '回复并转发内部群', description: '回复客户并同步线索至内部协作群' },
-  { value: 'run_blueprint', label: '触发指定灵指蓝图', description: '自动启动关联的灵指任务蓝图' },
-  { value: 'tag_customer', label: '回复并标记客户', description: '发送话术并记录客户意向标签' },
+  { value: 'escalate_human', label: '登记转人工并静默', description: '加入人工接管静默列表并推送 Webhook/邮件告警' },
+  { value: 'forward_to_group', label: '回复并转发内部群', description: '回复客户后自动将线索转发至指定微信内部群' },
+  { value: 'run_blueprint', label: '触发指定灵指蓝图', description: '自动派发关联的灵指任务蓝图到真机执行' },
+  { value: 'tag_customer', label: '回复并标记客户', description: '发送话术并为该客户持久打上业务标签' },
 ]
+
+const SIM_MSG_TYPE_OPTIONS: TlSelectOption<string>[] = [
+  { value: 'text', label: '文本消息' },
+  { value: 'image', label: '图片 / 截图' },
+  { value: 'voice', label: '语音消息' },
+  { value: 'file', label: '文件' },
+  { value: 'miniprogram', label: '小程序 / 卡片' },
+]
+
+function splitTokens(raw: string): string[] {
+  return raw
+    .split(/[,，\n]/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+}
 
 export function WeChatCsPanel({
   onGoSubscribe,
@@ -78,7 +140,7 @@ export function WeChatCsPanel({
   const [ws, setWs] = useState<WeChatCsWorkspace | null>(null)
   const [loading, setLoading] = useState(true)
   const [loadErr, setLoadErr] = useState('')
-  const [subTab, setSubTab] = useState<'rules' | 'config' | 'mcp' | 'logs'>('rules')
+  const [subTab, setSubTab] = useState<'rules' | 'config' | 'customers' | 'mcp' | 'logs'>('rules')
   const [freshMcpToken, setFreshMcpToken] = useState('')
 
   // Config draft state
@@ -90,13 +152,27 @@ export function WeChatCsPanel({
   const [persona, setPersona] = useState('')
   const [greeting, setGreeting] = useState('')
   const [escKeywords, setEscKeywords] = useState('')
+  const [escWebhook, setEscWebhook] = useState('')
+  const [escEmail, setEscEmail] = useState('')
   const [pollSec, setPollSec] = useState(30)
   const [autoReply, setAutoReply] = useState(false)
+  // Working hours draft
+  const [whEnabled, setWhEnabled] = useState(false)
+  const [whStart, setWhStart] = useState('09:00')
+  const [whEnd, setWhEnd] = useState('21:00')
+  const [whOffReply, setWhOffReply] = useState('')
+  // Group CS draft
+  const [grpEnabled, setGrpEnabled] = useState(false)
+  const [grpWhitelist, setGrpWhitelist] = useState('')
+  const [grpMentionOnly, setGrpMentionOnly] = useState(true)
+  const [grpMentionNames, setGrpMentionNames] = useState('')
   const [savingCfg, setSavingCfg] = useState(false)
 
   // Simulator state
   const [simCustomer, setSimCustomer] = useState('王先生')
   const [simMsg, setSimMsg] = useState('你们这套硬件多少钱？需要 root 吗？')
+  const [simIsGroup, setSimIsGroup] = useState(false)
+  const [simMsgType, setSimMsgType] = useState('text')
   const [simBusy, setSimBusy] = useState(false)
   const [simRes, setSimRes] = useState<{
     reply_text: string
@@ -107,10 +183,27 @@ export function WeChatCsPanel({
     reason: string
   } | null>(null)
 
-  // New / edit rule modal
+  // Rule modals
   const [showRuleModal, setShowRuleModal] = useState(false)
   const [editingRule, setEditingRule] = useState<WeChatCsRule | null>(null)
+  const [showImportModal, setShowImportModal] = useState(false)
   const [disconnectingAgent, setDisconnectingAgent] = useState(false)
+
+  // Customers / Takeover queue state
+  const [custOnlyTakeover, setCustOnlyTakeover] = useState(false)
+  const [custQuery, setCustQuery] = useState('')
+  const [showAddCustModal, setShowAddCustModal] = useState(false)
+  const [editingCust, setEditingCust] = useState<WeChatCsCustomer | null>(null)
+
+  // Paginated Logs state
+  const [logItems, setLogItems] = useState<WeChatCsLog[]>([])
+  const [logTotal, setLogTotal] = useState(0)
+  const [logPage, setLogPage] = useState(1)
+  const [logStatusFilter, setLogStatusFilter] = useState('')
+  const [logActorFilter, setLogActorFilter] = useState('')
+  const [logQuery, setLogQuery] = useState('')
+  const [logsLoading, setLogsLoading] = useState(false)
+  const LOG_PAGE_SIZE = 20
 
   const loadWorkspace = async (silent = false) => {
     if (!silent) {
@@ -131,8 +224,20 @@ export function WeChatCsPanel({
         setPersona(s.agent_persona)
         setGreeting(s.greeting_text)
         setEscKeywords((s.escalation_keywords || []).join('，'))
+        setEscWebhook(s.escalation_notify_webhook || '')
+        setEscEmail(s.escalation_notify_email || '')
         setPollSec(s.poll_interval_sec || 30)
         setAutoReply(Boolean(s.auto_reply_enabled))
+        const wh = s.working_hours
+        setWhEnabled(Boolean(wh?.enabled))
+        setWhStart(wh?.start || '09:00')
+        setWhEnd(wh?.end || '21:00')
+        setWhOffReply(wh?.off_hours_reply || '您好，当前为非工作时间，我们已记录您的问题，工作时间第一时间为您处理。')
+        const gc = s.group_cs
+        setGrpEnabled(Boolean(gc?.enabled))
+        setGrpWhitelist((gc?.whitelist_groups || []).join('，'))
+        setGrpMentionOnly(gc?.reply_on_mention_only ?? true)
+        setGrpMentionNames((gc?.bot_mention_names || []).join('，'))
       }
     } catch (e: any) {
       if (!silent) {
@@ -145,9 +250,35 @@ export function WeChatCsPanel({
     }
   }
 
+  const loadLogs = async (page = logPage) => {
+    setLogsLoading(true)
+    try {
+      const res = await api.listWeChatCsLogs({
+        page,
+        page_size: LOG_PAGE_SIZE,
+        status: logStatusFilter,
+        actor: logActorFilter,
+        q: logQuery,
+      })
+      setLogItems(res.items)
+      setLogTotal(res.total)
+      setLogPage(res.page)
+    } catch (e: any) {
+      notify(e.message || '加载日志失败')
+    } finally {
+      setLogsLoading(false)
+    }
+  }
+
   useEffect(() => {
     loadWorkspace()
   }, [])
+
+  useEffect(() => {
+    if (subTab === 'logs') {
+      loadLogs(1)
+    }
+  }, [subTab, logStatusFilter, logActorFilter])
 
   // Auto-poll live Agent connection & runtime telemetry every 4s while viewing MCP tab
   useEffect(() => {
@@ -161,10 +292,6 @@ export function WeChatCsPanel({
   const saveConfig = async (override?: Record<string, any>) => {
     setSavingCfg(true)
     try {
-      const kwList = escKeywords
-        .split(/[,，\n]/)
-        .map((x) => x.trim())
-        .filter(Boolean)
       await api.updateWeChatCsConfig({
         mode,
         bound_device_id: boundDevId,
@@ -173,9 +300,24 @@ export function WeChatCsPanel({
         wechat_clone_slot: cloneSlot,
         agent_persona: persona,
         greeting_text: greeting,
-        escalation_keywords: kwList,
+        escalation_keywords: splitTokens(escKeywords),
+        escalation_notify_webhook: escWebhook,
+        escalation_notify_email: escEmail,
         poll_interval_sec: pollSec,
         auto_reply_enabled: autoReply,
+        working_hours: {
+          enabled: whEnabled,
+          start: whStart,
+          end: whEnd,
+          timezone: 'Asia/Shanghai',
+          off_hours_reply: whOffReply,
+        },
+        group_cs: {
+          enabled: grpEnabled,
+          whitelist_groups: splitTokens(grpWhitelist),
+          reply_on_mention_only: grpMentionOnly,
+          bot_mention_names: splitTokens(grpMentionNames),
+        },
         ...override,
       })
       notify('微信客服配置已保存')
@@ -197,6 +339,41 @@ export function WeChatCsPanel({
     }
   }
 
+  const handleExportRules = async () => {
+    try {
+      const data = await api.exportWeChatCsRules()
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `wechat-cs-rules-${new Date().toISOString().slice(0, 10)}.json`
+      a.click()
+      URL.revokeObjectURL(url)
+      notify(`已导出 ${data.rules.length} 条规则`)
+    } catch (e: any) {
+      notify(e.message || '导出规则失败')
+    }
+  }
+
+  const handleExportLogsCsv = async () => {
+    try {
+      const blob = await api.downloadWeChatCsLogsCsv({
+        status: logStatusFilter,
+        actor: logActorFilter,
+        q: logQuery,
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `wechat-cs-logs-${new Date().toISOString().slice(0, 10)}.csv`
+      a.click()
+      URL.revokeObjectURL(url)
+      notify('已导出客服接待日志 CSV')
+    } catch (e: any) {
+      notify(e.message || '导出 CSV 失败')
+    }
+  }
+
   if (loading && !ws) {
     return <div className="tl-card rounded-3xl p-8 text-center text-sm text-slate-400">正在加载官方微信智能客服工作台...</div>
   }
@@ -213,6 +390,20 @@ export function WeChatCsPanel({
   }
 
   const sub = ws.subscription
+  const customers = ws.customers || []
+  const takeoverCount = customers.filter((c) => c.human_takeover).length
+  const filteredCustomers = customers.filter((c) => {
+    if (custOnlyTakeover && !c.human_takeover) return false
+    if (custQuery.trim()) {
+      const q = custQuery.trim().toLowerCase()
+      const hitName = c.customer_name.toLowerCase().includes(q)
+      const hitReason = (c.takeover_reason || '').toLowerCase().includes(q)
+      const hitTag = (c.tags || []).some((t) => t.toLowerCase().includes(q))
+      return hitName || hitReason || hitTag
+    }
+    return true
+  })
+
   const agentRt: WeChatCsAgentRuntime = sub.agent_runtime || {
     slot_limit: 1,
     slot_used: 0,
@@ -258,6 +449,7 @@ export function WeChatCsPanel({
       setDisconnectingAgent(false)
     }
   }
+
   const mcpTokenForSnippet = freshMcpToken || '<点击上方签发或重置获取专属 tl_mcp_... 密钥>'
   const mcpJsonSnippet = JSON.stringify(
     {
@@ -295,9 +487,11 @@ export function WeChatCsPanel({
     }),
   ]
 
+  const totalLogPages = Math.max(1, Math.ceil(logTotal / LOG_PAGE_SIZE))
+
   return (
     <div className="space-y-6">
-      {/* Executive Hero Status Card (unified tl-wallet-hero) */}
+      {/* Executive Hero Status Card */}
       <div className="tl-wallet-hero rounded-3xl p-6 text-white">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1.5">
@@ -308,6 +502,12 @@ export function WeChatCsPanel({
               <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200">
                 {PLAN_LABELS[sub.plan_id] || sub.plan_id}
               </span>
+              {sub.auto_reply_enabled && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" />
+                  自动值守中（每 {sub.poll_interval_sec}s）
+                </span>
+              )}
               {sub.expires_at && (
                 <span className="text-[11px] text-slate-300">有效期至 {sub.expires_at.slice(0, 10)}</span>
               )}
@@ -318,20 +518,23 @@ export function WeChatCsPanel({
                 : '尚未绑定微信客服账号（请在下方配置或从手机 App 一键告知）'}
             </h2>
             <p className="text-xs text-slate-300">
-              支持「官方 Agent 全托管接待」与「专属 /mcp/wechat-cs 接入自有智能体」双模式，复用同一套话术库与 ESP32 物理防风控通道
+              支持 24h 自动值守巡检、多客户循环接待、工作时间段、群聊客服、人工接管静默与专属 /mcp/wechat-cs 接入
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => runLivePatrol(false)}
-              className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs whitespace-nowrap"
+              disabled={sub.mode === 'external_mcp'}
+              title={sub.mode === 'external_mcp' ? '仅 MCP 模式下已禁用官方托管巡检' : undefined}
+              className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs whitespace-nowrap disabled:opacity-45"
             >
               <Play className="h-3.5 w-3.5" /> 立即执行一轮真机客服
             </button>
             <button
               onClick={() => runLivePatrol(true)}
-              className="tl-btn-hero-ghost rounded-xl px-3.5 py-2 text-xs whitespace-nowrap"
+              disabled={sub.mode === 'external_mcp'}
+              className="tl-btn-hero-ghost rounded-xl px-3.5 py-2 text-xs whitespace-nowrap disabled:opacity-45"
             >
               仅巡检演练
             </button>
@@ -367,9 +570,9 @@ export function WeChatCsPanel({
             </div>
           </div>
           <div>
-            <div className="text-[11px] text-slate-300">累计自动接待 / 规则命中</div>
+            <div className="text-[11px] text-slate-300">累计自动接待 / 人工接管</div>
             <div className="mt-1 text-sm font-bold tabular-nums">
-              {sub.stats?.replies_sent || 0} 条 · 命中 {sub.stats?.rules_matched || 0} 次
+              {sub.stats?.replies_sent || 0} 条 · 静默中 {takeoverCount} 人
             </div>
           </div>
           <div>
@@ -404,15 +607,19 @@ export function WeChatCsPanel({
           value={subTab}
           onChange={setSubTab}
           items={[
-            { id: 'rules', label: '客户话术与动作规则', icon: MessageSquare, count: ws.rules.length },
-            { id: 'config', label: '客服账号绑定 & 官方 Agent 演练', icon: Smartphone },
-            { id: 'mcp', label: '接入自有 Agent (MCP)', icon: Terminal },
-            { id: 'logs', label: '接待与 MCP 日志', icon: ShieldAlert, count: ws.logs.length },
+            { id: 'rules', label: '话术与动作规则', icon: MessageSquare, count: ws.rules.length },
+            { id: 'config', label: '值守配置 & 演练', icon: Smartphone },
+            { id: 'customers', label: '人工接管与客户', icon: Users, count: takeoverCount || customers.length },
+            { id: 'mcp', label: '自有 Agent (MCP)', icon: Terminal },
+            { id: 'logs', label: '接待与审计日志', icon: ShieldAlert, count: logTotal || ws.logs.length },
           ]}
         />
 
         <button
-          onClick={() => loadWorkspace()}
+          onClick={() => {
+            loadWorkspace()
+            if (subTab === 'logs') loadLogs(logPage)
+          }}
           className="tl-btn-secondary flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs"
         >
           <RefreshCw className="h-3.5 w-3.5" /> 刷新
@@ -426,123 +633,161 @@ export function WeChatCsPanel({
             <div>
               <h3 className="text-sm font-bold text-slate-900">客户话术库与常用动作规则</h3>
               <p className="mt-0.5 text-xs text-slate-500">
-                官方 Agent 接待与外部 MCP Agent（wechat_cs_list_rules / wechat_cs_match_rule）共用此规则库，按优先级从高到低匹配
+                支持任意/全部关键词与 AI 语义意图匹配，动作规则真正驱动转人工告警静默、转发内部群、触发蓝图与客户打标签
               </p>
             </div>
-            <button
-              onClick={() => {
-                setEditingRule(null)
-                setShowRuleModal(true)
-              }}
-              className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs whitespace-nowrap"
-            >
-              <Plus className="h-3.5 w-3.5" /> 新增话术 / 动作规则
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={handleExportRules}
+                className="tl-btn-secondary flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5" /> 导出 JSON
+              </button>
+              <button
+                onClick={() => setShowImportModal(true)}
+                className="tl-btn-secondary flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs whitespace-nowrap"
+              >
+                <Upload className="h-3.5 w-3.5" /> 批量导入
+              </button>
+              <button
+                onClick={() => {
+                  setEditingRule(null)
+                  setShowRuleModal(true)
+                }}
+                className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs whitespace-nowrap"
+              >
+                <Plus className="h-3.5 w-3.5" /> 新增话术 / 动作规则
+              </button>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-            {ws.rules.map((r) => (
-              <div
-                key={r.id}
-                className={`tl-card tl-card-hover flex flex-col justify-between rounded-3xl p-5 ${
-                  r.enabled ? '' : 'opacity-65'
-                }`}
-              >
-                <div>
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span
-                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
-                          r.rule_type === 'action_rule'
-                            ? 'bg-cyan-50 text-cyan-700 ring-cyan-200'
-                            : 'bg-emerald-50 text-emerald-700 ring-emerald-200'
-                        }`}
-                      >
-                        {RULE_TYPE_LABELS[r.rule_type] || r.rule_type}
-                      </span>
-                      <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 tabular-nums">
-                        优先级 {r.priority}
-                      </span>
-                      <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-700">
-                        {ACTION_LABELS[r.action_type] || r.action_type}
-                      </span>
+            {ws.rules.map((r) => {
+              const ap = r.action_params || {}
+              const paramBadges: string[] = []
+              if (ap.target_group) paramBadges.push(`内部群：${ap.target_group}`)
+              if (ap.blueprint_id || ap.blueprint_code) paramBadges.push(`蓝图：${ap.blueprint_id || ap.blueprint_code}`)
+              if (ap.tag_name) paramBadges.push(`标签：${ap.tag_name}`)
+              if (Array.isArray(ap.tags) && ap.tags.length > 0) paramBadges.push(`标签：${ap.tags.join(' / ')}`)
+              if (ap.notify_email) paramBadges.push(`邮箱告警：${ap.notify_email}`)
+              if (ap.notify_webhook) paramBadges.push('自定义 Webhook')
+
+              return (
+                <div
+                  key={r.id}
+                  className={`tl-card tl-card-hover flex flex-col justify-between rounded-3xl p-5 ${
+                    r.enabled ? '' : 'opacity-65'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ring-1 ${
+                            r.rule_type === 'action_rule'
+                              ? 'bg-cyan-50 text-cyan-700 ring-cyan-200'
+                              : 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                          }`}
+                        >
+                          {RULE_TYPE_LABELS[r.rule_type] || r.rule_type}
+                        </span>
+                        <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-700">
+                          {MATCH_MODE_LABELS[r.match_mode] || r.match_mode}
+                        </span>
+                        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 tabular-nums">
+                          优先级 {r.priority}
+                        </span>
+                        <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-700">
+                          {ACTION_LABELS[r.action_type] || r.action_type}
+                        </span>
+                      </div>
+                      <span className="shrink-0 text-[11px] tabular-nums text-slate-400">命中 {r.hit_count} 次</span>
                     </div>
-                    <span className="shrink-0 text-[11px] tabular-nums text-slate-400">命中 {r.hit_count} 次</span>
+
+                    <h4 className="mt-3 text-sm font-bold text-slate-900">{r.name}</h4>
+
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {r.trigger_keywords.map((kw) => (
+                        <span key={kw} className="rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                          {kw}
+                        </span>
+                      ))}
+                      {paramBadges.map((pb) => (
+                        <span
+                          key={pb}
+                          className="rounded-lg bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800 ring-1 ring-emerald-200/70"
+                        >
+                          {pb}
+                        </span>
+                      ))}
+                    </div>
+
+                    <div className="mt-3 rounded-2xl border border-slate-100 bg-slate-50/80 p-3.5 text-xs leading-relaxed text-slate-700">
+                      {r.reply_template || '（无固定话术，仅执行动作）'}
+                    </div>
                   </div>
 
-                  <h4 className="mt-3 text-sm font-bold text-slate-900">{r.name}</h4>
-
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {r.trigger_keywords.map((kw) => (
-                      <span key={kw} className="rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700">
-                        {kw}
-                      </span>
-                    ))}
-                  </div>
-
-                  <div className="mt-3 rounded-2xl border border-slate-100 bg-slate-50/80 p-3.5 text-xs leading-relaxed text-slate-700">
-                    {r.reply_template || '（无固定话术，仅执行动作）'}
+                  <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3.5">
+                    <div className="flex items-center gap-2.5">
+                      <TlSwitch
+                        size="sm"
+                        checked={r.enabled}
+                        ariaLabel={`切换规则 ${r.name} 启用状态`}
+                        onChange={async (checked) => {
+                          await api.updateWeChatCsRule(r.id, { ...r, enabled: checked })
+                          loadWorkspace()
+                        }}
+                      />
+                      <span className="text-xs font-medium text-slate-600">{r.enabled ? '已启用' : '已停用'}</span>
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => {
+                          setEditingRule(r)
+                          setShowRuleModal(true)
+                        }}
+                        className="tl-btn-secondary rounded-xl px-3 py-1.5 text-xs"
+                      >
+                        编辑
+                      </button>
+                      <button
+                        onClick={async () => {
+                          await api.deleteWeChatCsRule(r.id)
+                          notify('已删除规则')
+                          loadWorkspace()
+                        }}
+                        className="tl-btn-danger rounded-xl px-2.5 py-1.5 text-xs"
+                        aria-label="删除规则"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   </div>
                 </div>
-
-                <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3.5">
-                  <div className="flex items-center gap-2.5">
-                    <TlSwitch
-                      size="sm"
-                      checked={r.enabled}
-                      ariaLabel={`切换规则 ${r.name} 启用状态`}
-                      onChange={async (checked) => {
-                        await api.updateWeChatCsRule(r.id, { ...r, enabled: checked })
-                        loadWorkspace()
-                      }}
-                    />
-                    <span className="text-xs font-medium text-slate-600">{r.enabled ? '已启用' : '已停用'}</span>
-                  </div>
-                  <div className="flex gap-2">
-                    <button
-                      onClick={() => {
-                        setEditingRule(r)
-                        setShowRuleModal(true)
-                      }}
-                      className="tl-btn-secondary rounded-xl px-3 py-1.5 text-xs"
-                    >
-                      编辑
-                    </button>
-                    <button
-                      onClick={async () => {
-                        await api.deleteWeChatCsRule(r.id)
-                        notify('已删除规则')
-                        loadWorkspace()
-                      }}
-                      className="tl-btn-danger rounded-xl px-2.5 py-1.5 text-xs"
-                      aria-label="删除规则"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         </div>
       )}
 
-      {/* TAB 2: Account Binding, Official Agent Persona & Live Simulator */}
+      {/* TAB 2: Account Binding, 24h Patrol, Working Hours, Group CS, Alerts & Live Simulator */}
       {subTab === 'config' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <div className="tl-card space-y-5 rounded-3xl p-6 lg:col-span-7">
             <div>
-              <h3 className="text-sm font-bold text-slate-900">客服微信号绑定与官方 Agent 配置</h3>
-              <p className="mt-0.5 text-xs text-slate-500">选择运行模式、绑定执行节点，并配置官方客服人设与敏感词保护</p>
+              <h3 className="text-sm font-bold text-slate-900">客服微信号绑定、24h 值守与策略配置</h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                配置运行模式、工作时间段、群聊客服策略、转人工实时通知与自动巡检参数
+              </p>
             </div>
 
             <div>
-              <label className="tl-label">运行模式</label>
+              <label className="tl-label">运行模式（严格生效隔离）</label>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 {[
-                  { id: 'official_agent' as const, label: '官方 Agent 全托管', desc: '按话术库与人设自动接待' },
-                  { id: 'external_mcp' as const, label: '仅自有 Agent (MCP)', desc: '由外部智能体全权接管' },
-                  { id: 'hybrid' as const, label: '官方 + MCP 混合', desc: '同时开放规则托管与 MCP' },
+                  { id: 'official_agent' as const, label: '官方 Agent 全托管', desc: '开启官方巡检，关闭外部 MCP' },
+                  { id: 'external_mcp' as const, label: '仅自有 Agent (MCP)', desc: '由外部智能体接管，暂停官方巡检' },
+                  { id: 'hybrid' as const, label: '官方 + MCP 混合', desc: '同时开放官方值守与 MCP（设备互斥保护）' },
                 ].map((m) => {
                   const active = mode === m.id
                   return (
@@ -624,35 +869,139 @@ export function WeChatCsPanel({
               />
             </div>
 
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-              <div className="sm:col-span-2">
-                <label className="tl-label">转人工保护敏感词（逗号分隔）</label>
+            {/* Escalation Guardrail & Real-time Alerts */}
+            <div className="space-y-3 rounded-2xl border border-slate-200/90 bg-slate-50/70 p-4">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                <Bell className="h-3.5 w-3.5 text-rose-600" /> 转人工敏感词与实时告警通知
+              </div>
+              <div>
+                <label className="tl-label">转人工保护敏感词（逗号分隔，命中自动加入人工接管静默）</label>
                 <input
                   value={escKeywords}
                   onChange={(e) => setEscKeywords(e.target.value)}
                   placeholder="例如：退款，投诉，人工，发票"
-                  className="tl-input"
+                  className="tl-input bg-white"
                 />
               </div>
-              <div>
-                <label className="tl-label">自动巡检间隔 (秒)</label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="tl-label">转人工告警 Webhook URL（飞书/钉钉/企业微信/自有）</label>
+                  <input
+                    value={escWebhook}
+                    onChange={(e) => setEscWebhook(e.target.value)}
+                    placeholder="https://hooks.example.com/wechat-cs"
+                    className="tl-input bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="tl-label">转人工告警邮箱</label>
+                  <input
+                    value={escEmail}
+                    onChange={(e) => setEscEmail(e.target.value)}
+                    placeholder="ops@company.com"
+                    className="tl-input bg-white"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Working Hours */}
+            <div className="space-y-3 rounded-2xl border border-slate-200/90 bg-slate-50/70 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-bold text-slate-900">工作时间段（非工作时间自动值守留言）</div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    开启后，未命中关键词规则的消息在非工作时段将自动回复下方留言（北京时间 Asia/Shanghai）
+                  </div>
+                </div>
+                <TlSwitch checked={whEnabled} onChange={setWhEnabled} ariaLabel="启用工作时间段" />
+              </div>
+              {whEnabled && (
+                <div className="space-y-3 pt-1">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="tl-label">开始时间</label>
+                      <input type="time" value={whStart} onChange={(e) => setWhStart(e.target.value)} className="tl-input bg-white" />
+                    </div>
+                    <div>
+                      <label className="tl-label">结束时间</label>
+                      <input type="time" value={whEnd} onChange={(e) => setWhEnd(e.target.value)} className="tl-input bg-white" />
+                    </div>
+                  </div>
+                  <div>
+                    <label className="tl-label">非工作时间自动回复话术</label>
+                    <input
+                      value={whOffReply}
+                      onChange={(e) => setWhOffReply(e.target.value)}
+                      className="tl-input bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Group Chat CS */}
+            <div className="space-y-3 rounded-2xl border border-slate-200/90 bg-slate-50/70 p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-bold text-slate-900">微信群聊客服模式</div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    开启后允许自动接待白名单群聊或被 @提及 的客户群消息（默认关闭，仅接待私聊）
+                  </div>
+                </div>
+                <TlSwitch checked={grpEnabled} onChange={setGrpEnabled} ariaLabel="启用群聊客服模式" />
+              </div>
+              {grpEnabled && (
+                <div className="space-y-3 pt-1">
+                  <div>
+                    <label className="tl-label">允许接待的群聊白名单（逗号分隔，留空则匹配所有 @我 的群）</label>
+                    <input
+                      value={grpWhitelist}
+                      onChange={(e) => setGrpWhitelist(e.target.value)}
+                      placeholder="例如：灵指VIP交流群，企业客户售后群"
+                      className="tl-input bg-white"
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5">
+                    <span className="text-xs font-medium text-slate-700">仅在群内 @客服昵称 时触发回复（推荐）</span>
+                    <TlSwitch size="sm" checked={grpMentionOnly} onChange={setGrpMentionOnly} ariaLabel="仅被@时触发回复" />
+                  </div>
+                  <div>
+                    <label className="tl-label">额外 @触发别名（逗号分隔，默认自动包含客服昵称）</label>
+                    <input
+                      value={grpMentionNames}
+                      onChange={(e) => setGrpMentionNames(e.target.value)}
+                      placeholder="例如：小灵，客服助理"
+                      className="tl-input bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 24h Auto-Patrol Switch & Interval */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div className="flex items-center justify-between gap-4 rounded-2xl border border-emerald-200 bg-emerald-50/50 px-4 py-3.5 sm:col-span-2">
+                <div>
+                  <div className="text-xs font-bold text-slate-900">启用 24h 官方 Agent 自动巡检值守</div>
+                  <div className="mt-0.5 text-[11px] text-slate-600">
+                    后端后台调度器按间隔自动派发真机巡检任务
+                    {sub.last_patrol_at ? ` · 上次巡检：${fmtTime(sub.last_patrol_at)}` : ''}
+                  </div>
+                </div>
+                <TlSwitch checked={autoReply} onChange={setAutoReply} ariaLabel="启用官方 Agent 自动值守" />
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+                <label className="tl-label">巡检间隔 (秒)</label>
                 <input
                   type="number"
                   min={10}
                   max={3600}
                   value={pollSec}
                   onChange={(e) => setPollSec(Number(e.target.value || 30))}
-                  className="tl-input tabular-nums"
+                  className="tl-input bg-white tabular-nums"
                 />
               </div>
-            </div>
-
-            <div className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200/90 bg-slate-50/75 px-4 py-3.5">
-              <div>
-                <div className="text-xs font-bold text-slate-900">启用官方 Agent 自动值守</div>
-                <div className="mt-0.5 text-[11px] text-slate-500">开启后按规则与人设自动接待未读客户（敏感词自动转人工）</div>
-              </div>
-              <TlSwitch checked={autoReply} onChange={setAutoReply} ariaLabel="启用官方 Agent 自动值守" />
             </div>
 
             <button
@@ -660,7 +1009,7 @@ export function WeChatCsPanel({
               onClick={() => saveConfig()}
               className="tl-btn-brand w-full rounded-xl py-2.5 text-xs font-semibold disabled:opacity-50"
             >
-              {savingCfg ? '保存中...' : '保存客服账号与 Agent 配置'}
+              {savingCfg ? '保存中...' : '保存全部客服账号与值守配置'}
             </button>
           </div>
 
@@ -672,18 +1021,34 @@ export function WeChatCsPanel({
                   <Sparkles className="h-4 w-4 text-emerald-600" /> 话术规则 &amp; 官方 Agent 在线演练台
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-slate-500">
-                  正式开启真机值守前，可先模拟任意客户提问，实时验证关键词命中、转人工风控与官方 Agent 回复效果。
+                  实时验证关键词/语义匹配、工作时间段、群聊 @策略、人工接管静默、富媒体引导与官方 Agent 回复效果。
                 </p>
               </div>
 
-              <div>
-                <label className="tl-label">模拟客户昵称</label>
-                <input
-                  value={simCustomer}
-                  onChange={(e) => setSimCustomer(e.target.value)}
-                  placeholder="例如：王先生"
-                  className="tl-input"
-                />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="tl-label">模拟客户 / 群聊名称</label>
+                  <input
+                    value={simCustomer}
+                    onChange={(e) => setSimCustomer(e.target.value)}
+                    placeholder="例如：王先生"
+                    className="tl-input"
+                  />
+                </div>
+                <div>
+                  <label className="tl-label">消息类型</label>
+                  <TlSelect
+                    value={simMsgType}
+                    onChange={setSimMsgType}
+                    options={SIM_MSG_TYPE_OPTIONS}
+                    ariaLabel="模拟消息类型"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+                <span className="text-xs font-medium text-slate-700">模拟为微信群聊消息</span>
+                <TlSwitch size="sm" checked={simIsGroup} onChange={setSimIsGroup} ariaLabel="模拟群聊消息" />
               </div>
 
               <div>
@@ -702,7 +1067,10 @@ export function WeChatCsPanel({
                 onClick={async () => {
                   setSimBusy(true)
                   try {
-                    const res = await api.simulateWeChatCs(simCustomer, simMsg)
+                    const res = await api.simulateWeChatCs(simCustomer, simMsg, {
+                      is_group: simIsGroup,
+                      msg_type: simMsgType,
+                    })
                     setSimRes(res)
                   } catch (e: any) {
                     notify(e.message)
@@ -721,14 +1089,20 @@ export function WeChatCsPanel({
                     <span className="font-bold text-emerald-800">{simRes.matched_rule_name || '智能生成回复'}</span>
                     <span
                       className={`rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
-                        simRes.escalate ? 'bg-rose-100 text-rose-700' : 'bg-emerald-100 text-emerald-700'
+                        simRes.escalate
+                          ? 'bg-rose-100 text-rose-700'
+                          : simRes.action_type === 'skip'
+                          ? 'bg-amber-100 text-amber-700'
+                          : 'bg-emerald-100 text-emerald-700'
                       }`}
                     >
-                      {simRes.escalate ? '已触发转人工保护' : ACTION_LABELS[simRes.action_type] || simRes.action_type}
+                      {simRes.escalate
+                        ? '已触发转人工 / 静默'
+                        : ACTION_LABELS[simRes.action_type] || simRes.action_type}
                     </span>
                   </div>
                   <div className="rounded-xl border border-emerald-100 bg-white p-3 leading-relaxed text-slate-800 shadow-2xs">
-                    {simRes.reply_text}
+                    {simRes.reply_text || '（保持静默，不发送自动回复）'}
                   </div>
                   <div className="text-[11px] text-slate-500">判定说明：{simRes.reason}</div>
                 </div>
@@ -738,9 +1112,189 @@ export function WeChatCsPanel({
         </div>
       )}
 
-      {/* TAB 3: External Agent MCP Integration */}
+      {/* TAB 3: Human Takeover Queue & Customer Tags CRM */}
+      {subTab === 'customers' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">人工接管静默队列 &amp; 客户标签</h3>
+              <p className="mt-0.5 text-xs text-slate-500">
+                触发敏感词或人工接管的客户将自动暂停 AI 回复，防止打扰人工跟进；处理完毕后可一键恢复 AI 自动接待
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  value={custQuery}
+                  onChange={(e) => setCustQuery(e.target.value)}
+                  placeholder="搜索客户名 / 标签 / 原因..."
+                  className="tl-input py-1.5 pl-8 text-xs"
+                />
+              </div>
+              <button
+                onClick={() => setCustOnlyTakeover(!custOnlyTakeover)}
+                className={`rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                  custOnlyTakeover
+                    ? 'border-rose-300 bg-rose-50 text-rose-700'
+                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                {custOnlyTakeover ? `仅看静默中 (${takeoverCount})` : `筛选静默中 (${takeoverCount})`}
+              </button>
+              <button
+                onClick={() => {
+                  setEditingCust(null)
+                  setShowAddCustModal(true)
+                }}
+                className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs"
+              >
+                <Plus className="h-3.5 w-3.5" /> 登记 / 静默客户
+              </button>
+            </div>
+          </div>
+
+          {filteredCustomers.length === 0 ? (
+            <div className="tl-card rounded-3xl p-10 text-center text-xs text-slate-400">
+              {custOnlyTakeover
+                ? '当前没有处于人工接管静默中的客户，所有会话均由 AI 正常值守。'
+                : '暂无客户会话记录。客户触发接待、打标签或转人工后将自动汇总在此处。'}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {filteredCustomers.map((c) => (
+                <div
+                  key={c.id}
+                  className={`tl-card flex flex-col justify-between rounded-3xl p-5 ${
+                    c.human_takeover ? 'ring-1 ring-rose-200' : ''
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold text-slate-900">{c.customer_name}</span>
+                        {c.is_group && (
+                          <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                            群聊
+                          </span>
+                        )}
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                            c.human_takeover ? 'bg-rose-50 text-rose-700' : 'bg-emerald-50 text-emerald-700'
+                          }`}
+                        >
+                          {c.human_takeover ? (
+                            <>
+                              <PauseCircle className="h-3 w-3" /> 人工接管静默中
+                            </>
+                          ) : (
+                            <>
+                              <PlayCircle className="h-3 w-3" /> AI 自动接待中
+                            </>
+                          )}
+                        </span>
+                      </div>
+                      <span className="text-[11px] tabular-nums text-slate-400">累计 {c.message_count} 条</span>
+                    </div>
+
+                    {c.human_takeover && c.takeover_reason && (
+                      <div className="mt-2.5 rounded-xl border border-rose-100 bg-rose-50/70 px-3 py-2 text-xs text-rose-700">
+                        静默原因：{c.takeover_reason}
+                        {c.takeover_at ? ` · ${fmtTime(c.takeover_at)}` : ''}
+                      </div>
+                    )}
+
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      {(c.tags || []).length > 0 ? (
+                        c.tags.map((t) => (
+                          <span
+                            key={t}
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                          >
+                            <Tag className="h-2.5 w-2.5 text-emerald-600" />
+                            {t}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-[11px] text-slate-400">暂无标签</span>
+                      )}
+                    </div>
+
+                    {(c.last_incoming_text || c.last_reply_text) && (
+                      <div className="mt-3 space-y-1 rounded-2xl border border-slate-100 bg-slate-50/80 p-3 text-xs text-slate-600">
+                        {c.last_incoming_text && (
+                          <div className="truncate">
+                            <span className="font-semibold text-slate-500">最近来信：</span>
+                            {c.last_incoming_text}
+                          </div>
+                        )}
+                        {c.last_reply_text && (
+                          <div className="truncate">
+                            <span className="font-semibold text-emerald-700">最近回复：</span>
+                            {c.last_reply_text}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
+                    <span className="text-[11px] text-slate-400">
+                      {c.last_message_at ? `活跃于 ${fmtTime(c.last_message_at)}` : '手工登记'}
+                    </span>
+                    <div className="flex gap-2">
+                      <button
+                        onClick={() => {
+                          setEditingCust(c)
+                          setShowAddCustModal(true)
+                        }}
+                        className="tl-btn-secondary rounded-xl px-3 py-1.5 text-xs"
+                      >
+                        编辑标签
+                      </button>
+                      <button
+                        onClick={async () => {
+                          await api.updateWeChatCsCustomer(c.id, {
+                            human_takeover: !c.human_takeover,
+                            takeover_reason: !c.human_takeover ? '控制台手动切换为人工接管' : '',
+                          })
+                          notify(c.human_takeover ? `已恢复「${c.customer_name}」的 AI 自动接待` : `已将「${c.customer_name}」设为人工接管静默`)
+                          loadWorkspace()
+                        }}
+                        className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
+                          c.human_takeover
+                            ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                            : 'bg-rose-50 text-rose-700 ring-1 ring-rose-200 hover:bg-rose-100'
+                        }`}
+                      >
+                        {c.human_takeover ? '恢复 AI 接待' : '暂停 AI 接管'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* TAB 4: External Agent MCP Integration */}
       {subTab === 'mcp' && (
         <div className="space-y-6">
+          {sub.mode === 'official_agent' && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+              <span>
+                <strong>提示：</strong>当前运行模式为「官方 Agent 全托管」，服务端已自动拒绝外部 MCP 连接。如需接入自有智能体，请切换为「仅自有 Agent (MCP)」或「混合模式」。
+              </span>
+              <button
+                onClick={() => saveConfig({ mode: 'hybrid' })}
+                className="rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
+              >
+                一键切为混合模式
+              </button>
+            </div>
+          )}
+
           {/* Live Single-Agent Connection & Runtime Monitor Card */}
           <div className="tl-card rounded-3xl p-6">
             <div className="flex flex-wrap items-start justify-between gap-4">
@@ -806,7 +1360,7 @@ export function WeChatCsPanel({
                   </div>
                   <p className="mt-1 text-xs text-slate-500">
                     {agentRt.bound
-                      ? '本订阅已由上述 Agent 独占接入；其它 Agent 使用同一密钥尝试接入时将被服务端自动拦截（409），如需更换请先断开释放名额。'
+                      ? '本订阅已由上述 Agent 独占接入（事件流水已持久化至数据库，服务重启不丢失）；其它 Agent 尝试接入将被拦截（409）。'
                       : '每个微信客服订阅仅允许同时接入 1 个外部 Agent。将下方 MCP JSON 填入你的 Agent 后，此处将实时显示连接与工具执行状态。'}
                   </p>
                 </div>
@@ -895,11 +1449,11 @@ export function WeChatCsPanel({
             {agentRt.recent_events.length > 0 && (
               <div className="mt-4 rounded-2xl border border-slate-200/80 bg-slate-50/60 p-3.5">
                 <div className="mb-2 flex items-center justify-between text-[11px] font-semibold text-slate-600">
-                  <span>最近 Agent 接入与运行事件</span>
-                  <span className="text-slate-400">实时追踪最近 {Math.min(5, agentRt.recent_events.length)} 条</span>
+                  <span>最近 Agent 接入与运行事件（持久化）</span>
+                  <span className="text-slate-400">最近 {Math.min(6, agentRt.recent_events.length)} 条</span>
                 </div>
                 <div className="space-y-1.5">
-                  {agentRt.recent_events.slice(0, 5).map((ev, idx) => (
+                  {agentRt.recent_events.slice(0, 6).map((ev, idx) => (
                     <div
                       key={`${ev.at}-${idx}`}
                       className="flex items-center justify-between gap-3 rounded-xl bg-white px-3 py-2 text-xs ring-1 ring-slate-200/60"
@@ -948,7 +1502,7 @@ export function WeChatCsPanel({
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">接入你自己的智能体（微信客服专属 MCP）</h3>
                   <p className="mt-0.5 text-xs text-slate-500">
-                    支持 SuperWagie、Claude Desktop、Cursor、Dify、Coze、OpenClaw 或任意自研 Agent 通过标准 Streamable HTTP MCP 驱动你的手机+ESP32 操作微信客服。每个订阅仅限同时接入 1 个 Agent。
+                    支持 SuperWagie、Claude Desktop、Cursor、Dify、Coze 或任意自研 Agent 通过标准 Streamable HTTP MCP 驱动手机+ESP32 操作微信客服。
                   </p>
                 </div>
                 <button
@@ -1023,7 +1577,7 @@ export function WeChatCsPanel({
               <div className="flex items-center gap-2 text-sm font-bold text-slate-900">
                 <Wrench className="h-4 w-4 text-emerald-600" /> 已开放的微信客服专属 MCP 工具 ({ws.mcp_tools.length})
               </div>
-              <div className="space-y-2.5">
+              <div className="max-h-[540px] space-y-2.5 overflow-y-auto pr-1">
                 {ws.mcp_tools.map((t) => (
                   <div key={t.name} className="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-3">
                     <div className="font-mono text-xs font-bold text-emerald-800">{t.name}</div>
@@ -1036,62 +1590,150 @@ export function WeChatCsPanel({
         </div>
       )}
 
-      {/* TAB 4: Reception & MCP Logs */}
+      {/* TAB 5: Paginated, Searchable & Exportable Reception Logs */}
       {subTab === 'logs' && (
         <div className="tl-card overflow-hidden rounded-3xl">
-          <div className="border-b border-slate-100 px-6 py-4 text-sm font-bold text-slate-900">
-            微信客服接待与外部 MCP 调用审计日志
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
+            <div>
+              <div className="text-sm font-bold text-slate-900">微信客服接待与外部 MCP 审计日志</div>
+              <div className="text-[11px] text-slate-400">共 {logTotal} 条记录 · 支持条件筛选、分页翻阅与 CSV 导出</div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                <input
+                  value={logQuery}
+                  onChange={(e) => setLogQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') loadLogs(1)
+                  }}
+                  placeholder="搜客户/消息/规则..."
+                  className="tl-input py-1.5 pl-8 text-xs"
+                />
+              </div>
+              <select
+                value={logStatusFilter}
+                onChange={(e) => setLogStatusFilter(e.target.value)}
+                className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+              >
+                <option value="">全部状态</option>
+                <option value="replied">已回复</option>
+                <option value="escalated">已转人工</option>
+                <option value="skipped_takeover">人工静默跳过</option>
+                <option value="skipped_duplicate">防重跳过</option>
+              </select>
+              <select
+                value={logActorFilter}
+                onChange={(e) => setLogActorFilter(e.target.value)}
+                className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+              >
+                <option value="">全部来源</option>
+                <option value="official_agent">官方客服 Agent</option>
+                <option value="external_mcp">自有 Agent (MCP)</option>
+              </select>
+              <button onClick={() => loadLogs(1)} className="tl-btn-secondary rounded-xl px-3 py-1.5 text-xs">
+                筛选
+              </button>
+              <button
+                onClick={handleExportLogsCsv}
+                className="tl-btn-brand flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs"
+              >
+                <Download className="h-3.5 w-3.5" /> 导出 CSV
+              </button>
+            </div>
           </div>
-          {ws.logs.length === 0 ? (
+
+          {logsLoading && logItems.length === 0 ? (
+            <div className="p-10 text-center text-xs text-slate-400">正在加载日志...</div>
+          ) : logItems.length === 0 ? (
             <div className="p-10 text-center text-xs text-slate-400">
-              暂无接待日志。你可以在「客服账号绑定 &amp; 演练」测试话术，或点击顶部「立即执行一轮真机客服」。
+              暂无符合条件的接待日志。
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-slate-100 bg-slate-50/80 text-slate-500">
-                  <tr>
-                    <th className="px-5 py-3 font-semibold">客户 / 来源</th>
-                    <th className="px-4 py-3 font-semibold">客户消息</th>
-                    <th className="px-4 py-3 font-semibold">回复 / 执行结果</th>
-                    <th className="px-4 py-3 font-semibold">状态</th>
-                    <th className="px-5 py-3 text-right font-semibold">时间</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {ws.logs.map((l) => (
-                    <tr key={l.id} className="hover:bg-slate-50/70">
-                      <td className="px-5 py-3">
-                        <div className="font-semibold text-slate-900">{l.customer_name || '微信客户'}</div>
-                        <div className="text-[10px] text-slate-400">
-                          {l.actor === 'external_mcp' ? '自有 Agent (MCP)' : '官方客服 Agent'}
-                        </div>
-                      </td>
-                      <td className="max-w-xs px-4 py-3 text-slate-600">{l.incoming_text || '—'}</td>
-                      <td className="max-w-sm px-4 py-3">
-                        <div className="text-slate-800">{l.reply_text || '—'}</div>
-                        {l.matched_rule_name && (
-                          <div className="mt-0.5 text-[10px] text-emerald-700">规则：{l.matched_rule_name}</div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3">
-                        <span
-                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                            l.status === 'escalated'
-                              ? 'bg-rose-50 text-rose-700'
-                              : 'bg-emerald-50 text-emerald-700'
-                          }`}
-                        >
-                          <CheckCircle2 className="h-3 w-3" />
-                          {l.status === 'escalated' ? '已转人工' : '已回复'}
-                        </span>
-                      </td>
-                      <td className="px-5 py-3 text-right text-slate-400">{fmtTime(l.created_at)}</td>
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="border-b border-slate-100 bg-slate-50/80 text-slate-500">
+                    <tr>
+                      <th className="px-5 py-3 font-semibold">客户 / 来源</th>
+                      <th className="px-4 py-3 font-semibold">客户消息</th>
+                      <th className="px-4 py-3 font-semibold">回复 / 动作执行详情</th>
+                      <th className="px-4 py-3 font-semibold">状态</th>
+                      <th className="px-5 py-3 text-right font-semibold">时间</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {logItems.map((l) => {
+                      const stInfo = LOG_STATUS_LABELS[l.status] || {
+                        label: l.status,
+                        cls: 'bg-slate-100 text-slate-600',
+                      }
+                      return (
+                        <tr key={l.id} className="hover:bg-slate-50/70">
+                          <td className="px-5 py-3">
+                            <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                              <span>{l.customer_name || '微信客户'}</span>
+                              {l.is_group && (
+                                <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] text-indigo-700">群</span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-slate-400">
+                              <span>{l.actor === 'external_mcp' ? '自有 Agent (MCP)' : '官方客服 Agent'}</span>
+                              {l.msg_type && l.msg_type !== 'text' && (
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                                  {MSG_TYPE_LABELS[l.msg_type] || l.msg_type}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="max-w-xs px-4 py-3 text-slate-600">{l.incoming_text || '—'}</td>
+                          <td className="max-w-sm px-4 py-3">
+                            <div className="text-slate-800">{l.reply_text || '—'}</div>
+                            {l.matched_rule_name && (
+                              <div className="mt-0.5 text-[10px] text-emerald-700">规则：{l.matched_rule_name}</div>
+                            )}
+                            {l.action_detail && (
+                              <div className="mt-0.5 text-[10px] text-slate-500">执行：{l.action_detail}</div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${stInfo.cls}`}
+                            >
+                              <CheckCircle2 className="h-3 w-3" />
+                              {stInfo.label}
+                            </span>
+                          </td>
+                          <td className="px-5 py-3 text-right text-slate-400">{fmtTime(l.created_at)}</td>
+                        </tr>
+                      )
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex items-center justify-between border-t border-slate-100 px-6 py-3 text-xs text-slate-500">
+                <span>
+                  第 {logPage} / {totalLogPages} 页（共 {logTotal} 条）
+                </span>
+                <div className="flex gap-2">
+                  <button
+                    disabled={logPage <= 1 || logsLoading}
+                    onClick={() => loadLogs(logPage - 1)}
+                    className="tl-btn-secondary rounded-xl px-3 py-1 text-xs disabled:opacity-40"
+                  >
+                    上一页
+                  </button>
+                  <button
+                    disabled={logPage >= totalLogPages || logsLoading}
+                    onClick={() => loadLogs(logPage + 1)}
+                    className="tl-btn-secondary rounded-xl px-3 py-1 text-xs disabled:opacity-40"
+                  >
+                    下一页
+                  </button>
+                </div>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -1099,10 +1741,35 @@ export function WeChatCsPanel({
       {showRuleModal && (
         <RuleEditorModal
           initial={editingRule}
+          blueprints={ws.blueprints || []}
           onClose={() => setShowRuleModal(false)}
           onSaved={() => {
             setShowRuleModal(false)
             notify(editingRule ? '规则已更新' : '新话术/动作规则已创建')
+            loadWorkspace()
+          }}
+        />
+      )}
+
+      {showImportModal && (
+        <RuleImportModal
+          onClose={() => setShowImportModal(false)}
+          onImported={(count) => {
+            setShowImportModal(false)
+            notify(`已成功导入 ${count} 条话术/动作规则`)
+            loadWorkspace()
+          }}
+          notify={notify}
+        />
+      )}
+
+      {showAddCustModal && (
+        <CustomerEditorModal
+          initial={editingCust}
+          onClose={() => setShowAddCustModal(false)}
+          onSaved={() => {
+            setShowAddCustModal(false)
+            notify(editingCust ? '客户状态已更新' : '客户记录已保存')
             loadWorkspace()
           }}
         />
@@ -1113,38 +1780,65 @@ export function WeChatCsPanel({
 
 function RuleEditorModal({
   initial,
+  blueprints,
   onClose,
   onSaved,
 }: {
   initial: WeChatCsRule | null
+  blueprints: Array<{ id: string; code: string; name: string; description: string }>
   onClose: () => void
   onSaved: () => void
 }) {
+  const initParams = initial?.action_params || {}
   const [name, setName] = useState(initial?.name || '')
   const [ruleType, setRuleType] = useState<'faq_script' | 'action_rule' | 'quick_reply'>(
     initial?.rule_type || 'faq_script',
+  )
+  const [matchMode, setMatchMode] = useState<'any_keyword' | 'all_keywords' | 'intent_llm'>(
+    initial?.match_mode || 'any_keyword',
   )
   const [keywordsText, setKeywordsText] = useState((initial?.trigger_keywords || []).join('，'))
   const [replyTemplate, setReplyTemplate] = useState(initial?.reply_template || '')
   const [actionType, setActionType] = useState<WeChatCsRule['action_type']>(initial?.action_type || 'reply_text')
   const [priority, setPriority] = useState(initial?.priority ?? 30)
+
+  // Dynamic action_params
+  const [targetGroup, setTargetGroup] = useState(String(initParams.target_group || ''))
+  const [blueprintId, setBlueprintId] = useState(String(initParams.blueprint_id || initParams.blueprint_code || ''))
+  const [tagsText, setTagsText] = useState(
+    Array.isArray(initParams.tags)
+      ? initParams.tags.join('，')
+      : String(initParams.tag_name || ''),
+  )
+  const [notifyWebhook, setNotifyWebhook] = useState(String(initParams.notify_webhook || ''))
+  const [notifyEmail, setNotifyEmail] = useState(String(initParams.notify_email || ''))
   const [saving, setSaving] = useState(false)
 
   const submit = async () => {
     if (!name.trim()) return
     setSaving(true)
     try {
+      const actionParams: Record<string, any> = {}
+      if (actionType === 'forward_to_group' && targetGroup.trim()) {
+        actionParams.target_group = targetGroup.trim()
+      } else if (actionType === 'run_blueprint' && blueprintId.trim()) {
+        actionParams.blueprint_id = blueprintId.trim()
+      } else if (actionType === 'tag_customer') {
+        const tagList = splitTokens(tagsText)
+        if (tagList.length > 0) actionParams.tags = tagList
+      } else if (actionType === 'escalate_human') {
+        if (notifyWebhook.trim()) actionParams.notify_webhook = notifyWebhook.trim()
+        if (notifyEmail.trim()) actionParams.notify_email = notifyEmail.trim()
+      }
+
       const payload = {
         name: name.trim(),
         rule_type: ruleType,
-        trigger_keywords: keywordsText
-          .split(/[,，\n]/)
-          .map((x) => x.trim())
-          .filter(Boolean),
-        match_mode: 'any_keyword',
+        trigger_keywords: splitTokens(keywordsText),
+        match_mode: matchMode,
         reply_template: replyTemplate.trim(),
         action_type: actionType,
-        action_params: {},
+        action_params: actionParams,
         priority,
         enabled: initial ? initial.enabled : true,
       }
@@ -1159,7 +1853,7 @@ function RuleEditorModal({
   return (
     <TlModal
       title={initial ? '编辑话术 / 动作规则' : '新增客户话术 / 动作规则'}
-      subtitle="配置关键词触发条件、自动回复话术与常用跟进动作"
+      subtitle="配置触发模式、关键词/语义提示、自动回复话术与动作执行参数"
       icon={<SlidersHorizontal className="h-4 w-4" />}
       maxWidth="max-w-xl"
       onClose={onClose}
@@ -1184,15 +1878,19 @@ function RuleEditorModal({
         <input
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder="例如：物流发货说明 / 发产品画册"
+          placeholder="例如：物流发货说明 / 大客户线索转群"
           className="tl-input"
         />
       </div>
 
-      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-3">
+      <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
         <div>
           <label className="tl-label">规则类型</label>
           <TlSelect value={ruleType} onChange={setRuleType} options={RULE_TYPE_OPTIONS} ariaLabel="规则类型" />
+        </div>
+        <div>
+          <label className="tl-label">匹配模式</label>
+          <TlSelect value={matchMode} onChange={setMatchMode} options={MATCH_MODE_OPTIONS} ariaLabel="匹配模式" />
         </div>
         <div>
           <label className="tl-label">触发动作</label>
@@ -1210,14 +1908,90 @@ function RuleEditorModal({
       </div>
 
       <div>
-        <label className="tl-label">触发关键词（用逗号分隔）</label>
+        <label className="tl-label">
+          {matchMode === 'intent_llm' ? '语义意图示例/提示词（逗号分隔）' : '触发关键词（用逗号分隔）'}
+        </label>
         <input
           value={keywordsText}
           onChange={(e) => setKeywordsText(e.target.value)}
-          placeholder="例如：多少钱，报价，怎么买"
+          placeholder={matchMode === 'intent_llm' ? '例如：询问企业批量采购折扣，希望开发票走对公' : '例如：多少钱，报价，怎么买'}
           className="tl-input"
         />
       </div>
+
+      {/* Dynamic Action Params */}
+      {actionType === 'forward_to_group' && (
+        <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-3.5">
+          <label className="tl-label">目标内部微信群名称 *</label>
+          <input
+            value={targetGroup}
+            onChange={(e) => setTargetGroup(e.target.value)}
+            placeholder="例如：商务对接群"
+            className="tl-input bg-white"
+          />
+        </div>
+      )}
+
+      {actionType === 'run_blueprint' && (
+        <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-3.5">
+          <label className="tl-label">选择要自动派发的灵指蓝图（或输入蓝图 code/ID）</label>
+          {blueprints.length > 0 && (
+            <select
+              value={blueprintId}
+              onChange={(e) => setBlueprintId(e.target.value)}
+              className="tl-input mb-2 bg-white"
+            >
+              <option value="">-- 从已有蓝图选择 --</option>
+              {blueprints.map((bp) => (
+                <option key={bp.id} value={bp.id}>
+                  {bp.name} ({bp.code})
+                </option>
+              ))}
+            </select>
+          )}
+          <input
+            value={blueprintId}
+            onChange={(e) => setBlueprintId(e.target.value)}
+            placeholder="蓝图 ID 或 code"
+            className="tl-input bg-white"
+          />
+        </div>
+      )}
+
+      {actionType === 'tag_customer' && (
+        <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-3.5">
+          <label className="tl-label">命中后自动打上的客户标签（逗号分隔）</label>
+          <input
+            value={tagsText}
+            onChange={(e) => setTagsText(e.target.value)}
+            placeholder="例如：高意向大客户，咨询私有部署"
+            className="tl-input bg-white"
+          />
+        </div>
+      )}
+
+      {actionType === 'escalate_human' && (
+        <div className="grid grid-cols-1 gap-3 rounded-2xl border border-rose-200/80 bg-rose-50/40 p-3.5 sm:grid-cols-2">
+          <div>
+            <label className="tl-label">规则专属 Webhook（选填，留空用全局）</label>
+            <input
+              value={notifyWebhook}
+              onChange={(e) => setNotifyWebhook(e.target.value)}
+              placeholder="https://..."
+              className="tl-input bg-white"
+            />
+          </div>
+          <div>
+            <label className="tl-label">规则专属告警邮箱（选填）</label>
+            <input
+              value={notifyEmail}
+              onChange={(e) => setNotifyEmail(e.target.value)}
+              placeholder="manager@company.com"
+              className="tl-input bg-white"
+            />
+          </div>
+        </div>
+      )}
 
       <div>
         <label className="tl-label">回复话术内容</label>
@@ -1229,6 +2003,197 @@ function RuleEditorModal({
           className="tl-textarea"
         />
       </div>
+    </TlModal>
+  )
+}
+
+function RuleImportModal({
+  onClose,
+  onImported,
+  notify,
+}: {
+  onClose: () => void
+  onImported: (count: number) => void
+  notify: (msg: string) => void
+}) {
+  const [rawJson, setRawJson] = useState('')
+  const [replaceExisting, setReplaceExisting] = useState(false)
+  const [busy, setBusy] = useState(false)
+
+  const handleImport = async () => {
+    setBusy(true)
+    try {
+      const parsed = JSON.parse(rawJson)
+      const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.rules) ? parsed.rules : null
+      if (!list || list.length === 0) {
+        notify('JSON 格式无效：需要规则数组或包含 rules 数组的对象')
+        return
+      }
+      const res = await api.importWeChatCsRules(list, replaceExisting)
+      onImported(res.imported_count)
+    } catch (e: any) {
+      notify(e.message || '解析或导入 JSON 失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <TlModal
+      title="批量导入话术与动作规则"
+      subtitle="粘贴之前导出的 JSON 文件内容或规则数组，支持追加或覆盖导入"
+      icon={<Upload className="h-4 w-4" />}
+      maxWidth="max-w-xl"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" onClick={onClose} className="tl-btn-secondary rounded-xl px-4 py-2 text-xs">
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={busy || !rawJson.trim()}
+            onClick={handleImport}
+            className="tl-btn-brand rounded-xl px-5 py-2 text-xs disabled:opacity-50"
+          >
+            {busy ? '导入中...' : '确认导入'}
+          </button>
+        </>
+      }
+    >
+      <div>
+        <label className="tl-label">规则 JSON 内容</label>
+        <textarea
+          rows={8}
+          value={rawJson}
+          onChange={(e) => setRawJson(e.target.value)}
+          placeholder='{"rules":[{"name":"发货说明","trigger_keywords":["发货","快递"],"reply_template":"24小时内顺丰发出"}]}'
+          className="tl-textarea font-mono text-xs"
+        />
+      </div>
+      <div className="flex items-center justify-between rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3">
+        <div>
+          <div className="text-xs font-bold text-slate-900">覆盖现有全部规则</div>
+          <div className="text-[11px] text-slate-500">关闭时默认追加到现有规则库中</div>
+        </div>
+        <TlSwitch size="sm" checked={replaceExisting} onChange={setReplaceExisting} ariaLabel="覆盖现有规则" />
+      </div>
+    </TlModal>
+  )
+}
+
+function CustomerEditorModal({
+  initial,
+  onClose,
+  onSaved,
+}: {
+  initial: WeChatCsCustomer | null
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const [customerName, setCustomerName] = useState(initial?.customer_name || '')
+  const [isGroup, setIsGroup] = useState(Boolean(initial?.is_group))
+  const [humanTakeover, setHumanTakeover] = useState(initial ? initial.human_takeover : true)
+  const [reason, setReason] = useState(initial?.takeover_reason || '')
+  const [tagsText, setTagsText] = useState((initial?.tags || []).join('，'))
+  const [saving, setSaving] = useState(false)
+
+  const submit = async () => {
+    if (!customerName.trim()) return
+    setSaving(true)
+    try {
+      const tags = splitTokens(tagsText)
+      if (initial) {
+        await api.updateWeChatCsCustomer(initial.id, {
+          human_takeover: humanTakeover,
+          takeover_reason: reason,
+          tags,
+        })
+      } else {
+        await api.upsertWeChatCsCustomer({
+          customer_name: customerName.trim(),
+          is_group: isGroup,
+          human_takeover: humanTakeover,
+          takeover_reason: reason,
+          tags,
+        })
+      }
+      onSaved()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <TlModal
+      title={initial ? `编辑客户：${initial.customer_name}` : '手动登记 / 静默客户'}
+      subtitle="管理该客户的人工接管静默状态与业务标签"
+      icon={<Users className="h-4 w-4" />}
+      maxWidth="max-w-md"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" onClick={onClose} className="tl-btn-secondary rounded-xl px-4 py-2 text-xs">
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={saving || !customerName.trim()}
+            onClick={submit}
+            className="tl-btn-brand rounded-xl px-5 py-2 text-xs disabled:opacity-50"
+          >
+            {saving ? '保存中...' : '保存'}
+          </button>
+        </>
+      }
+    >
+      {!initial && (
+        <>
+          <div>
+            <label className="tl-label">客户微信备注 / 昵称或群名 *</label>
+            <input
+              value={customerName}
+              onChange={(e) => setCustomerName(e.target.value)}
+              placeholder="例如：张总 / 商务VIP群"
+              className="tl-input"
+            />
+          </div>
+          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+            <span className="text-xs font-medium text-slate-700">这是一个微信群聊</span>
+            <TlSwitch size="sm" checked={isGroup} onChange={setIsGroup} ariaLabel="是否为群聊" />
+          </div>
+        </>
+      )}
+
+      <div>
+        <label className="tl-label">客户标签（逗号分隔）</label>
+        <input
+          value={tagsText}
+          onChange={(e) => setTagsText(e.target.value)}
+          placeholder="例如：VIP客户，大额采购，售后优先"
+          className="tl-input"
+        />
+      </div>
+
+      <div className="flex items-center justify-between rounded-xl border border-rose-200/80 bg-rose-50/50 px-3.5 py-2.5">
+        <div>
+          <div className="text-xs font-bold text-slate-900">人工接管静默（暂停 AI 回复）</div>
+          <div className="text-[11px] text-slate-500">开启后自动巡检将跳过此客户</div>
+        </div>
+        <TlSwitch size="sm" checked={humanTakeover} onChange={setHumanTakeover} ariaLabel="人工接管静默" />
+      </div>
+
+      {humanTakeover && (
+        <div>
+          <label className="tl-label">接管原因 / 备注</label>
+          <input
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            placeholder="例如：大客户定制报价，由商务手动沟通"
+            className="tl-input"
+          />
+        </div>
+      )}
     </TlModal>
   )
 }

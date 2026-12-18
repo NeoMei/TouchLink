@@ -63,6 +63,16 @@ class DatabaseManager:
                     ("active_agent_last_status", "VARCHAR(24) DEFAULT 'idle'"),
                     ("active_agent_last_error", "TEXT DEFAULT ''"),
                     ("active_agent_call_count", "INTEGER DEFAULT 0"),
+                    ("group_cs_json", "JSON"),
+                    ("escalation_notify_webhook", "VARCHAR(512) DEFAULT ''"),
+                    ("escalation_notify_email", "VARCHAR(256) DEFAULT ''"),
+                    ("last_patrol_at", "TIMESTAMP"),
+                    ("recent_agent_events_json", "JSON"),
+                ],
+                "wechat_cs_event_logs": [
+                    ("action_detail", "TEXT DEFAULT ''"),
+                    ("msg_type", "VARCHAR(24) DEFAULT 'text'"),
+                    ("is_group", "BOOLEAN DEFAULT 0"),
                 ],
             }
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api.v1 import (
@@ -35,6 +35,7 @@ from app.handlers.registry import HandlerRegistry
 from app.scheduler.backend import create_lease_backend
 from app.scheduler.cron import CronScheduler
 from app.scheduler.dispatcher import TaskDispatcher
+from app.scheduler.wechat_cs_patrol import WeChatCsAutoPatrolScheduler
 from app.services.digest_email import DigestEmailService
 from app.services.monitor import start_monitor
 from app.services.feature_counts import start_feature_counts
@@ -67,6 +68,13 @@ def create_app(
         digest_service=digest_service,
     )
     cron = CronScheduler(db=db_mgr)
+    wechat_cs_patrol = WeChatCsAutoPatrolScheduler(db=db_mgr, ws_hub=ws_hub, dispatcher=dispatcher)
+
+    # Bind handler's DB & webhook dispatcher to the app instance (critical for isolated test DBs)
+    cs_handler = handlers._handlers.get("wechat_cs_agent")
+    if cs_handler is not None:
+        cs_handler._db_override = db_mgr
+        cs_handler._webhooks = webhooks
 
     do_bootstrap = settings.bootstrap_demo_data if bootstrap_demo is None else bootstrap_demo
 
@@ -80,6 +88,7 @@ def create_app(
         if start_background_loops:
             dispatcher.start()
             cron.start()
+            wechat_cs_patrol.start()
         monitor = start_monitor(ws_hub, settings) if start_background_loops else None
         features = start_feature_counts(ws_hub, settings) if monitor else None
         try:
@@ -92,6 +101,7 @@ def create_app(
             if monitor:
                 monitor.cancel()
                 await asyncio.gather(monitor, return_exceptions=True)
+            await wechat_cs_patrol.stop()
             await cron.stop()
             await dispatcher.stop()
             await webhooks.close()
@@ -124,6 +134,7 @@ def create_app(
     app.state.digest = digest_service
     app.state.dispatcher = dispatcher
     app.state.cron = cron
+    app.state.wechat_cs_patrol = wechat_cs_patrol
     app.state.unihub = UniHubClient()
 
     if not settings.is_prod:
@@ -230,6 +241,109 @@ def create_app(
         if hw_index.is_file():
             return FileResponse(hw_index)
         return RedirectResponse(url="/", status_code=302)
+
+    def _resolve_android_release_info() -> dict:
+        import json as _json
+
+        downloads_dir = site_dir / "downloads"
+        apk_name = Path(settings.android_apk_filename).name or "touchlink-latest.apk"
+        apk_path = downloads_dir / apk_name
+        meta_path = downloads_dir / "latest.json"
+        meta: dict = {}
+        if meta_path.is_file():
+            try:
+                parsed = _json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except Exception:
+                meta = {}
+
+        external_url = settings.android_apk_download_url.strip()
+        local_exists = apk_path.is_file()
+        size_bytes = apk_path.stat().st_size if local_exists else int(meta.get("size_bytes") or 0)
+        version = str(meta.get("version") or settings.android_app_version or "0.5.0")
+        version_code = int(meta.get("version_code") or 0)
+        min_version_code = int(meta.get("min_version_code") or 0)
+        release_notes = str(meta.get("release_notes") or "").strip()
+        return {
+            "platform": "android",
+            "package_id": "com.touchlink.android",
+            "version": version,
+            "version_code": version_code,
+            "min_version_code": min_version_code,
+            "release_notes": release_notes,
+            "filename": apk_name,
+            "download_url": external_url or f"/downloads/{apk_name}",
+            "direct_download_path": "/download/android",
+            "store_url": settings.android_apk_store_url.strip(),
+            "available": bool(external_url or local_exists),
+            "size_bytes": size_bytes,
+            "sha256": str(meta.get("sha256") or ""),
+            "updated_at": str(meta.get("updated_at") or ""),
+        }
+
+    @app.get("/api/v1/public/app-release", include_in_schema=False)
+    async def public_app_release():
+        return JSONResponse(
+            content=_resolve_android_release_info(),
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/downloads/latest.json", include_in_schema=False)
+    async def downloads_latest_json():
+        return JSONResponse(
+            content=_resolve_android_release_info(),
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/download/android", include_in_schema=False)
+    @app.get("/download/android/", include_in_schema=False)
+    @app.get("/downloads/{apk_file}", include_in_schema=False)
+    async def download_android_apk(apk_file: str = ""):
+        apk_name = Path(settings.android_apk_filename).name or "touchlink-latest.apk"
+        if apk_file and apk_file != apk_name:
+            return JSONResponse(status_code=404, content={"detail": "Requested file not found."})
+        external_url = settings.android_apk_download_url.strip()
+        if external_url:
+            return RedirectResponse(url=external_url, status_code=302)
+        apk_path = (site_dir / "downloads" / apk_name).resolve()
+        downloads_root = (site_dir / "downloads").resolve()
+        if str(apk_path).startswith(str(downloads_root)) and apk_path.is_file():
+            return FileResponse(
+                apk_path,
+                media_type="application/vnd.android.package-archive",
+                filename=apk_name,
+                headers={"Cache-Control": "no-cache"},
+            )
+        return JSONResponse(
+            status_code=404,
+            content={"detail": f"Android APK ({apk_name}) not published yet."},
+        )
+
+    @app.get("/.well-known/assetlinks.json", include_in_schema=False)
+    async def android_assetlinks():
+        static_file = site_dir / ".well-known" / "assetlinks.json"
+        if static_file.is_file():
+            return FileResponse(static_file, media_type="application/json")
+        fingerprints = [
+            fp.strip().upper()
+            for fp in settings.android_app_sha256_cert_fingerprints.split(",")
+            if fp.strip()
+        ]
+        if not fingerprints:
+            return JSONResponse(status_code=404, content={"detail": "App Links not configured."})
+        return JSONResponse(
+            content=[
+                {
+                    "relation": ["delegate_permission/common.handle_all_urls"],
+                    "target": {
+                        "namespace": "android_app",
+                        "package_name": "com.touchlink.android",
+                        "sha256_cert_fingerprints": fingerprints,
+                    },
+                }
+            ]
+        )
 
     for _static_name in ("site.css", "robots.txt", "sitemap.xml", "llms.txt", "favicon.svg"):
         def _make_site_file_handler(filename: str):

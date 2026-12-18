@@ -496,10 +496,42 @@ class ServiceSubscription(Base):
         JSON,
         default=lambda: {"enabled": False, "start": "09:00", "end": "21:00", "off_hours_reply": "您好，当前为非工作时间，我们已记录您的问题，工作时间第一时间为您处理。"},
     )
+    group_cs_json: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        default=lambda: {"enabled": False, "whitelist_groups": [], "reply_on_mention_only": True, "bot_mention_names": []},
+    )
+    escalation_notify_webhook: Mapped[str] = mapped_column(String(512), default="")
+    escalation_notify_email: Mapped[str] = mapped_column(String(256), default="")
+    last_patrol_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    recent_agent_events_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     stats_json: Mapped[dict[str, Any]] = mapped_column(
         JSON,
         default=lambda: {"replies_sent": 0, "rules_matched": 0, "escalations": 0, "mcp_calls": 0},
     )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WeChatCsCustomer(Base):
+    """Per-customer state for WeChat CS: human takeover muting, tags, and duplicate-reply protection."""
+
+    __tablename__ = "wechat_cs_customers"
+    __table_args__ = (UniqueConstraint("subscription_id", "customer_name", name="uq_wechat_cs_sub_customer"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("csc"))
+    subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    customer_name: Mapped[str] = mapped_column(String(128), index=True)
+    is_group: Mapped[bool] = mapped_column(Boolean, default=False)
+    tags_json: Mapped[list[str]] = mapped_column(JSON, default=list)
+    human_takeover: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    takeover_reason: Mapped[str] = mapped_column(Text, default="")
+    takeover_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_incoming_hash: Mapped[str] = mapped_column(String(64), default="")
+    last_incoming_text: Mapped[str] = mapped_column(Text, default="")
+    last_reply_text: Mapped[str] = mapped_column(Text, default="")
+    last_message_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    message_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
@@ -544,5 +576,8 @@ class WeChatCsEventLog(Base):
     reply_text: Mapped[str] = mapped_column(Text, default="")
     matched_rule_name: Mapped[str] = mapped_column(String(160), default="")
     action_taken: Mapped[str] = mapped_column(String(64), default="reply_text")
-    status: Mapped[str] = mapped_column(String(24), default="replied")  # replied | escalated | mcp_executed | failed
+    action_detail: Mapped[str] = mapped_column(Text, default="")
+    msg_type: Mapped[str] = mapped_column(String(24), default="text")
+    is_group: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(24), default="replied")  # replied | escalated | mcp_executed | failed | skipped_takeover | skipped_duplicate
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)

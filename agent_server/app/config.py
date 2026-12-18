@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     lease_ttl_sec: int = 60
     scheduler_poll_sec: float = 1.0
     cron_poll_sec: float = 5.0
+    wechat_cs_patrol_tick_sec: float = 5.0
+    public_base_url: str = ""  # Optional public origin override (e.g. https://touchlink.quukk.com)
 
     allow_private_webhooks: bool | None = None  # defaults: True in dev, False in prod
 
@@ -75,6 +77,13 @@ class Settings(BaseSettings):
     evidence_dir: str = "./data/evidence"
     console_dist_dir: str = "../web_console/dist"
     site_dist_dir: str = "../site"
+
+    # Official Android APK hosting (defaults to latest APK inside site/downloads/touchlink-latest.apk)
+    android_apk_filename: str = "touchlink-latest.apk"
+    android_apk_download_url: str = ""  # Optional external CDN/OSS URL override
+    android_apk_store_url: str = ""  # Optional WeChat-friendly store URL (e.g. 应用宝)
+    android_app_version: str = "0.5.0"
+    android_app_sha256_cert_fingerprints: str = ""  # Comma-separated SHA-256 fingerprints for Android App Links
 
     @property
     def unihub_enabled(self) -> bool:

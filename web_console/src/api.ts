@@ -105,6 +105,21 @@ export interface WeChatCsAgentRuntime {
   recent_events: WeChatCsAgentEvent[]
 }
 
+export interface WeChatCsWorkingHours {
+  enabled: boolean
+  start: string
+  end: string
+  timezone?: string
+  off_hours_reply: string
+}
+
+export interface WeChatCsGroupConfig {
+  enabled: boolean
+  whitelist_groups: string[]
+  reply_on_mention_only: boolean
+  bot_mention_names: string[]
+}
+
 export interface WeChatCsSubscription {
   id: string
   service_code: string
@@ -125,8 +140,13 @@ export interface WeChatCsSubscription {
   agent_persona: string
   greeting_text: string
   escalation_keywords: string[]
+  escalation_notify_webhook?: string
+  escalation_notify_email?: string
   poll_interval_sec: number
   auto_reply_enabled: boolean
+  last_patrol_at?: string | null
+  working_hours?: WeChatCsWorkingHours
+  group_cs?: WeChatCsGroupConfig
   stats: { replies_sent?: number; rules_matched?: number; escalations?: number; mcp_calls?: number; rejected_agent_attempts?: number }
   agent_runtime?: WeChatCsAgentRuntime
   updated_at: string | null
@@ -156,8 +176,26 @@ export interface WeChatCsLog {
   reply_text: string
   matched_rule_name: string
   action_taken: string
+  action_detail?: string
+  msg_type?: string
+  is_group?: boolean
   status: string
   created_at: string | null
+}
+
+export interface WeChatCsCustomer {
+  id: string
+  customer_name: string
+  is_group: boolean
+  tags: string[]
+  human_takeover: boolean
+  takeover_reason: string
+  takeover_at: string | null
+  last_incoming_text: string
+  last_reply_text: string
+  last_message_at: string | null
+  message_count: number
+  updated_at: string | null
 }
 
 export interface WeChatCsWorkspace {
@@ -165,6 +203,8 @@ export interface WeChatCsWorkspace {
   new_mcp_token: string | null
   rules: WeChatCsRule[]
   logs: WeChatCsLog[]
+  customers?: WeChatCsCustomer[]
+  blueprints?: Array<{ id: string; code: string; name: string; description: string }>
   devices: Array<{ id: string; device_type?: string; model_name: string; status: string; ws_connected: boolean; esp32_ready: boolean }>
   mcp_tools: Array<{ name: string; description: string }>
 }
@@ -541,7 +581,77 @@ export const api = {
     }),
   deleteWeChatCsRule: (id: string) =>
     request<{ ok: boolean }>(`/api/v1/services/wechat-cs/rules/${id}`, { method: 'DELETE' }),
-  simulateWeChatCs: (customer_name: string, message: string) =>
+  exportWeChatCsRules: () =>
+    request<{ version: number; exported_at: string; rules: Array<Record<string, any>> }>('/api/v1/services/wechat-cs/rules/export'),
+  importWeChatCsRules: (rules: Array<Record<string, any>>, replace_existing = false) =>
+    request<{ ok: boolean; imported_count: number; rules: WeChatCsRule[] }>('/api/v1/services/wechat-cs/rules/import', {
+      method: 'POST',
+      body: JSON.stringify({ rules, replace_existing }),
+    }),
+  listWeChatCsCustomers: (only_takeover = false, q = '') => {
+    const sp = new URLSearchParams()
+    if (only_takeover) sp.set('only_takeover', 'true')
+    if (q.trim()) sp.set('q', q.trim())
+    const qs = sp.toString()
+    return request<{ items: WeChatCsCustomer[] }>(`/api/v1/services/wechat-cs/customers${qs ? `?${qs}` : ''}`)
+  },
+  upsertWeChatCsCustomer: (payload: {
+    customer_name: string
+    is_group?: boolean
+    human_takeover?: boolean
+    takeover_reason?: string
+    tags?: string[]
+  }) =>
+    request<WeChatCsCustomer>('/api/v1/services/wechat-cs/customers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateWeChatCsCustomer: (
+    id: string,
+    payload: { human_takeover?: boolean; takeover_reason?: string; tags?: string[] },
+  ) =>
+    request<WeChatCsCustomer>(`/api/v1/services/wechat-cs/customers/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  listWeChatCsLogs: (params: {
+    page?: number
+    page_size?: number
+    status?: string
+    actor?: string
+    customer_name?: string
+    q?: string
+  }) => {
+    const sp = new URLSearchParams()
+    if (params.page) sp.set('page', String(params.page))
+    if (params.page_size) sp.set('page_size', String(params.page_size))
+    if (params.status) sp.set('status', params.status)
+    if (params.actor) sp.set('actor', params.actor)
+    if (params.customer_name) sp.set('customer_name', params.customer_name)
+    if (params.q) sp.set('q', params.q)
+    const qs = sp.toString()
+    return request<{ items: WeChatCsLog[]; total: number; page: number; page_size: number }>(
+      `/api/v1/services/wechat-cs/logs${qs ? `?${qs}` : ''}`,
+    )
+  },
+  downloadWeChatCsLogsCsv: async (params: { status?: string; actor?: string; q?: string }) => {
+    const sp = new URLSearchParams()
+    if (params.status) sp.set('status', params.status)
+    if (params.actor) sp.set('actor', params.actor)
+    if (params.q) sp.set('q', params.q)
+    const qs = sp.toString()
+    const headers: Record<string, string> = {}
+    const token = getToken()
+    if (token) headers.Authorization = `Bearer ${token}`
+    const resp = await fetch(`/api/v1/services/wechat-cs/logs/export${qs ? `?${qs}` : ''}`, { headers })
+    if (!resp.ok) throw new Error(`导出失败 (${resp.status})`)
+    return resp.blob()
+  },
+  simulateWeChatCs: (
+    customer_name: string,
+    message: string,
+    opts?: { is_group?: boolean; msg_type?: string },
+  ) =>
     request<{
       reply_text: string
       matched_rule_name: string
@@ -551,7 +661,12 @@ export const api = {
       reason: string
     }>('/api/v1/services/wechat-cs/simulate', {
       method: 'POST',
-      body: JSON.stringify({ customer_name, message }),
+      body: JSON.stringify({
+        customer_name,
+        message,
+        is_group: Boolean(opts?.is_group),
+        msg_type: opts?.msg_type || 'text',
+      }),
     }),
   runWeChatCsNow: (dry_run = false, max_replies = 3) =>
     request<{ task_id: string; device_id: string; message: string }>('/api/v1/services/wechat-cs/run-now', {
