@@ -418,13 +418,17 @@ private fun MainScreen(
     val logs by AgentRuntime.logs.collectAsState()
 
     var currentSettings by remember { mutableStateOf(settingsStore.load()) }
+    fun syncUsage() {
+        val visible = (context as? MainActivity)?.lifecycle?.currentState
+            ?.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) == true
+        appUsage.show(currentSettings, false, android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis(), visible)
+    }
+
     fun savePairedDevice(updated: AgentSettings) {
+        if (updated.deviceToken != currentSettings.deviceToken) appUsage.reset()
         settingsStore.save(updated)
-        currentSettings = updated
-        val activity = context as? MainActivity ?: return
-        if (activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
-            appUsage.show(updated, true, android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis())
-        }
+        currentSettings = settingsStore.load()
+        syncUsage()
     }
 
     var goalText by remember { mutableStateOf(currentSettings.lastGoal) }
@@ -759,6 +763,7 @@ private fun MainScreen(
                         onClick = {
                             currentSettings = currentSettings.copy(runMode = mode)
                             settingsStore.saveRunMode(mode)
+                            syncUsage()
                         },
                         label = { Text(mode.label, fontSize = 13.sp) }
                     )
@@ -1304,13 +1309,7 @@ private fun MainScreen(
             initial = currentSettings,
             onDismiss = { showSettings = false },
             onSave = { updated ->
-                if (updated.deviceId != currentSettings.deviceId || updated.serverWsUrl != currentSettings.serverWsUrl ||
-                    updated.runMode != currentSettings.runMode || updated.deviceToken != currentSettings.deviceToken ||
-                    updated.unihubOrigin != currentSettings.unihubOrigin || updated.unihubAppId != currentSettings.unihubAppId) {
-                    appUsage.reset()
-                }
-                settingsStore.save(updated)
-                currentSettings = updated
+                savePairedDevice(updated)
                 showSettings = false
                 AgentRuntime.log("SYS", "已保存配置: Server=${updated.serverWsUrl} / Device=${updated.deviceId}")
             }

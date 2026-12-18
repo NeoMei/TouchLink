@@ -10,23 +10,37 @@ import org.json.JSONObject
 // Transport is the paired Android client's existing connection. No new timer or disk queue.
 internal class AppUsage {
     private var owner: String? = null
+    private var remote = false
+    private var launchPending = false
     private var visibleSince: Long? = null
     private val pending = ArrayDeque<JSONObject>()
 
     private fun scope(settings: AgentSettings): String? = settings.deviceId.takeIf {
-        it.isNotBlank() && settings.deviceToken.isNotBlank() && settings.runMode == RunMode.REMOTE_SERVER &&
+        it.isNotBlank() && settings.deviceToken.isNotBlank() &&
             settings.serverWsUrl == "wss://touchlink.quukk.com/ws/v1/device" &&
             settings.unihubOrigin.trimEnd('/') == UNIHUB_ORIGIN && settings.unihubAppId == TOUCHLINK_APP_ID
     }
 
     @Synchronized
-    fun show(settings: AgentSettings, launch: Boolean, elapsed: Long, now: Long) {
+    fun show(settings: AgentSettings, launch: Boolean, elapsed: Long, now: Long, visible: Boolean = true) {
         val next = scope(settings)
-        if (next != owner) reset()
-        owner = next ?: return
+        if (next != owner) {
+            reset()
+            owner = next
+            launchPending = next != null
+        }
+        if (owner == null) return
+        // A still-connected service can hold settings from before the mode switch.
+        remote = settings.runMode == RunMode.REMOTE_SERVER
+        if (!remote || !visible) {
+            hide(elapsed, now)
+            if (launch) launchPending = true
+            return
+        }
         if (visibleSince != null) return
         visibleSince = elapsed
-        if (launch) add(JSONObject().put("name", "app_started").put("at", now))
+        if (launch || launchPending) add(JSONObject().put("name", "app_started").put("at", now))
+        launchPending = false
     }
 
     @Synchronized
@@ -45,7 +59,8 @@ internal class AppUsage {
 
     @Synchronized
     fun drain(settings: AgentSettings, now: Long): JSONArray? {
-        if (pending.isEmpty() || owner == null || scope(settings) != owner) return null
+        if (!remote || settings.runMode != RunMode.REMOTE_SERVER || pending.isEmpty() ||
+            owner == null || scope(settings) != owner) return null
         val batch = JSONArray()
         while (pending.isNotEmpty()) {
             val event = pending.removeFirst()
@@ -59,6 +74,8 @@ internal class AppUsage {
         pending.clear()
         visibleSince = null
         owner = null
+        remote = false
+        launchPending = false
     }
 }
 
