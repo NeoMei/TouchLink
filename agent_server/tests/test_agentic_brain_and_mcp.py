@@ -129,6 +129,8 @@ async def test_agentic_brain_cross_app_memory_and_skill_injection(live_server, m
     - Plan + History + Reflection verified across steps
     """
     base = live_server["base_url"]
+    features = []
+    live_server["app"].state.ws_hub.on_feature = lambda _, name: features.append(name)
     ws_url = live_server["ws_url"]
     admin_hdr = {"X-Admin-Key": settings.admin_api_key}
 
@@ -315,6 +317,7 @@ async def test_agentic_brain_cross_app_memory_and_skill_injection(live_server, m
             ).json()
             final_task = await _wait_task(client, hdr, created["id"])
             assert final_task["status"] == "succeeded"
+            assert features == ["task_started", "task_succeeded"]
             assert final_task["output_result"]["destination"] == "杭州西湖断桥残雪"
             assert final_task["output_result"]["distance"] == "4.2公里"
             assert final_task["output_result"]["working_memory"]["destination"] == "杭州西湖断桥残雪"
@@ -477,6 +480,8 @@ async def test_mcp_streamable_http_full_protocol_and_isolation(live_server):
     - strict multi-tenant device isolation
     """
     base = live_server["base_url"]
+    features = []
+    live_server["app"].state.ws_hub.on_feature = lambda _, name: features.append(name)
     ws_url = live_server["ws_url"]
     admin_hdr = {"X-Admin-Key": settings.admin_api_key}
 
@@ -529,6 +534,8 @@ async def test_mcp_streamable_http_full_protocol_and_isolation(live_server):
                     "latency_ms": 42,
                     "observation": {"pkg": "com.android.settings", "node_count": 1, "nodes": []},
                 }
+            if method == "action.batch":
+                return {"ok": len(params["steps"]) == 2}
             return {"ok": True}
 
         ws, wt = await _connect_mock_device(
@@ -630,6 +637,13 @@ async def test_mcp_streamable_http_full_protocol_and_isolation(live_server):
                 )
             ).json()
             assert act_r["result"]["isError"] is False
+            for n in (1, 2):
+                batch = (await client.post("/mcp", headers=hdr_a, json={
+                    "jsonrpc": "2.0", "id": 7 + n, "method": "tools/call",
+                    "params": {"name": "mobile_batch", "arguments": {"steps": [{"type": "home"}] * n}},
+                })).json()
+                assert batch["result"]["isError"] is (n == 1)
+            assert features == ["mobile_observed", "mobile_action_succeeded", "mobile_batch_succeeded"]
         finally:
             await ws.close()
             await wt

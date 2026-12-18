@@ -37,6 +37,7 @@ from app.scheduler.cron import CronScheduler
 from app.scheduler.dispatcher import TaskDispatcher
 from app.services.digest_email import DigestEmailService
 from app.services.monitor import start_monitor
+from app.services.feature_counts import start_feature_counts
 from app.services.unihub_client import UniHubClient
 
 logging.basicConfig(
@@ -80,9 +81,14 @@ def create_app(
             dispatcher.start()
             cron.start()
         monitor = start_monitor(ws_hub, settings) if start_background_loops else None
+        features = start_feature_counts(ws_hub, settings) if monitor else None
         try:
             yield
         finally:
+            if features:
+                ws_hub.on_feature = None
+                features.cancel()
+                await asyncio.gather(features, return_exceptions=True)
             if monitor:
                 monitor.cancel()
                 await asyncio.gather(monitor, return_exceptions=True)
