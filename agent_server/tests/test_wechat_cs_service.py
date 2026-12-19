@@ -679,3 +679,155 @@ async def test_wechat_cs_handler_multi_customer_loop_and_dedup(tmp_path):
         assert d_dup.kind == "exec"
         assert d_dup.context_patch["handled"][0]["skipped"] is True
         assert "防重复回复" in d_dup.context_patch["handled"][0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_wechat_cs_mcp_device_tools_use_android_supported_rpc_methods(tmp_path):
+    """
+    Regression guard: every RPC that /mcp/wechat-cs live-device tools send to the phone
+    must use a method name the Android RpcDispatcher actually implements
+    (see android_agent RpcDispatcher.kt: device.capabilities / device.list_apps /
+    observe.snapshot / action.exec / action.batch / env.reset).
+    A wrong name (e.g. action.execute / device.observe) makes the device answer
+    -32601 METHOD_NOT_FOUND and the tool call fails on real hardware.
+    """
+    db_path = tmp_path / "wechat_cs_dev_tools.db"
+    app = create_app(
+        database_url=f"sqlite+aiosqlite:///{db_path}",
+        redis_url="",
+        bootstrap_demo=True,
+        start_background_loops=False,
+    )
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            login = await client.post("/api/v1/auth/dev-login", json={"username": "demo_admin", "role": "admin"})
+            hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+            bind = await client.post(
+                "/api/v1/services/wechat-cs/bind-account",
+                headers=hdr,
+                json={
+                    "wechat_account_name": "灵指官方客服-小灵",
+                    "wechat_id": "touchlink_cs_01",
+                    "wechat_clone_slot": "primary",
+                    "device_id": "touchlink-demo-01",
+                },
+            )
+            assert bind.status_code == 200
+
+            rot = await client.post("/api/v1/services/wechat-cs/mcp-token/rotate", headers=hdr)
+            mcp_hdr = {"Authorization": f"Bearer {rot.json()['mcp_token']}"}
+            init = await client.post(
+                "/mcp/wechat-cs",
+                headers=mcp_hdr,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"clientInfo": {"name": "SuperWagie", "version": "1.6.0"}},
+                },
+            )
+            assert init.status_code == 200
+            mcp_s = {**mcp_hdr, "Mcp-Session-Id": init.headers["mcp-session-id"]}
+
+            DEVICE_RPC_METHODS = {
+                "observe.snapshot",
+                "action.exec",
+                "action.batch",
+                "device.capabilities",
+                "device.list_apps",
+                "env.reset",
+            }
+            calls: list[dict[str, str]] = []
+
+            class _FakeDeviceWsHub:
+                """Stands in for app.state.ws_hub: records every RPC method name sent to the phone."""
+
+                def __init__(self, dev_id: str) -> None:
+                    self._dev = dev_id
+
+                def is_connected(self, device_id: str) -> bool:
+                    return device_id == self._dev
+
+                def connected_device_ids(self) -> list[str]:
+                    return [self._dev]
+
+                async def rpc_call(self, device_id, method, params=None, timeout=35.0):
+                    assert device_id == self._dev
+                    assert method in DEVICE_RPC_METHODS, (
+                        f"RPC method '{method}' is not supported by android RpcDispatcher "
+                        f"(supported: {sorted(DEVICE_RPC_METHODS)})"
+                    )
+                    action = (params or {}).get("action") or {}
+                    calls.append({"device_id": device_id, "method": method, "action_type": str(action.get("type") or "")})
+                    # Empty-node observation: dual-app picker not shown, no title mismatch,
+                    # locators fall back to their safe defaults (wechat_ui_locator).
+                    return {
+                        "ok": True,
+                        "package": "com.tencent.mm",
+                        "screen_w": 1080,
+                        "screen_h": 2400,
+                        "nodes": [],
+                        "screenshot_b64": "",
+                    }
+
+            app.state.ws_hub = _FakeDeviceWsHub("touchlink-demo-01")
+
+            async def call_tool(name: str, arguments: dict) -> dict:
+                res = await client.post(
+                    "/mcp/wechat-cs",
+                    headers=mcp_s,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": name, "arguments": arguments},
+                    },
+                )
+                assert res.status_code == 200, res.text
+                result = res.json()["result"]
+                assert result.get("isError") is not True, result["content"][0]["text"]
+                return json.loads(result["content"][0]["text"])
+
+            # 1. wechat_cs_check_unread: open WeChat (action.exec) + observe (observe.snapshot)
+            prof = await call_tool("wechat_cs_check_unread", {"include_screenshot": False})
+            assert prof["device_id"] == "touchlink-demo-01"
+            assert prof["wechat_account"] == "灵指官方客服-小灵"
+
+            # 2. wechat_cs_open_and_read_chat: search chain + title verification, then observe chat
+            chat = await call_tool("wechat_cs_open_and_read_chat", {"customer_name": "张老板", "include_screenshot": False})
+            assert chat["customer_name"] == "张老板"
+
+            # 3. wechat_cs_send_reply: open chat, set_text + tap send, persist reply state
+            sent = await call_tool(
+                "wechat_cs_send_reply",
+                {
+                    "customer_name": "张老板",
+                    "reply_text": "现货 24 小时内顺丰发出！",
+                    "incoming_text": "什么时候发货？",
+                    "matched_rule_name": "发货时效说明",
+                },
+            )
+            assert sent["ok"] is True and sent["reply_text"] == "现货 24 小时内顺丰发出！"
+
+            # 4. wechat_cs_execute_action: single passthrough device action
+            act = await call_tool("wechat_cs_execute_action", {"action": {"type": "press_back"}, "humanize": "stealth"})
+            assert act["ok"] is True
+
+            # Every RPC the four tools issued is a method the device implements,
+            # observations went via observe.snapshot and actions via action.exec.
+            assert calls, "expected live-device tools to issue RPC calls to the phone"
+            methods = {c["method"] for c in calls}
+            assert methods <= DEVICE_RPC_METHODS
+            assert "action.execute" not in methods and "device.observe" not in methods
+            observe_calls = [c for c in calls if c["method"] == "observe.snapshot"]
+            action_calls = [c for c in calls if c["method"] == "action.exec"]
+            assert observe_calls and all(c["action_type"] == "" for c in observe_calls)
+            assert {c["action_type"] for c in action_calls} >= {"open_app", "set_text", "tap", "press_back"}
+
+            # Reply was audited with the MCP actor, so the device loop is wired end-to-end
+            logs = (await client.get("/api/v1/services/wechat-cs/logs?page=1&page_size=10", headers=hdr)).json()
+            assert any(
+                item["actor"] == "external_mcp" and item["action_taken"] == "reply_text" and item["customer_name"] == "张老板"
+                for item in logs["items"]
+            )

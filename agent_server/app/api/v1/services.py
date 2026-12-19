@@ -1546,26 +1546,26 @@ async def _open_wechat_and_handle_clone(ws_hub, dev_id: str, clone_slot: str) ->
     """Opens WeChat on the bound device and cleanly resolves dual-app picker if shown."""
     await ws_hub.rpc_call(
         dev_id,
-        "action.execute",
+        "action.exec",
         {"action": {"type": "open_app", "package": "com.tencent.mm"}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
     )
     await asyncio.sleep(0.9)
     obs = await ws_hub.rpc_call(
         dev_id,
-        "device.observe",
+        "observe.snapshot",
         {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 100},
     )
     dual_tap = find_dual_app_choice(obs, clone_slot=clone_slot)
     if dual_tap is not None:
         await ws_hub.rpc_call(
             dev_id,
-            "action.execute",
+            "action.exec",
             {"action": {"type": "tap", "x": dual_tap[0], "y": dual_tap[1]}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
         )
         await asyncio.sleep(1.0)
         obs = await ws_hub.rpc_call(
             dev_id,
-            "device.observe",
+            "observe.snapshot",
             {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 100},
         )
     return obs if isinstance(obs, dict) else {}
@@ -1580,19 +1580,19 @@ async def _smart_open_customer_chat(ws_hub, dev_id: str, clone_slot: str, custom
     sx, sy = find_search_button(home_obs)
     await ws_hub.rpc_call(
         dev_id,
-        "action.execute",
+        "action.exec",
         {"action": {"type": "tap", "x": sx, "y": sy}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
     )
     await asyncio.sleep(0.6)
     search_obs = await ws_hub.rpc_call(
         dev_id,
-        "device.observe",
+        "observe.snapshot",
         {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 80},
     )
     ix, iy = find_search_input(search_obs)
     await ws_hub.rpc_call(
         dev_id,
-        "action.execute",
+        "action.exec",
         {
             "action": {"type": "set_text", "x": ix, "y": iy, "text": customer_name, "clear_first": True, "submit": False},
             "executor": "auto",
@@ -1603,7 +1603,7 @@ async def _smart_open_customer_chat(ws_hub, dev_id: str, clone_slot: str, custom
     await asyncio.sleep(0.8)
     res_obs = await ws_hub.rpc_call(
         dev_id,
-        "device.observe",
+        "observe.snapshot",
         {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
     )
     row = find_search_result_row(res_obs, customer_name)
@@ -1616,13 +1616,13 @@ async def _smart_open_customer_chat(ws_hub, dev_id: str, clone_slot: str, custom
 
     await ws_hub.rpc_call(
         dev_id,
-        "action.execute",
+        "action.exec",
         {"action": {"type": "tap", "x": rx, "y": ry}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
     )
     await asyncio.sleep(0.8)
     chat_obs = await ws_hub.rpc_call(
         dev_id,
-        "device.observe",
+        "observe.snapshot",
         {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
     )
     verified, detected_title = verify_chat_title(chat_obs, customer_name)
@@ -1798,7 +1798,7 @@ async def _dispatch_wechat_cs_mcp_tool(
                 await _open_wechat_and_handle_clone(ws_hub, dev_id, sub.wechat_clone_slot)
                 obs = await ws_hub.rpc_call(
                     dev_id,
-                    "device.observe",
+                    "observe.snapshot",
                     {"include_tree": True, "include_screenshot": include_ss, "som_overlay": True, "max_nodes": 120},
                 )
                 content: list[dict[str, Any]] = [
@@ -1829,7 +1829,7 @@ async def _dispatch_wechat_cs_mcp_tool(
                     return err_text(err_reason)
                 obs = await ws_hub.rpc_call(
                     dev_id,
-                    "device.observe",
+                    "observe.snapshot",
                     {"include_tree": True, "include_screenshot": include_ss, "som_overlay": True, "max_nodes": 120},
                 )
                 content = [{"type": "text", "text": json.dumps({"device_id": dev_id, "customer_name": cname, "nodes": (obs.get("nodes") or [])[:50]}, ensure_ascii=False)}]
@@ -1851,7 +1851,7 @@ async def _dispatch_wechat_cs_mcp_tool(
                 input_pos, send_pos = find_chat_input_and_send(chat_obs)
                 await ws_hub.rpc_call(
                     dev_id,
-                    "action.execute",
+                    "action.exec",
                     {
                         "action": {"type": "set_text", "x": input_pos[0], "y": input_pos[1], "text": reply, "clear_first": False, "submit": False},
                         "executor": "auto",
@@ -1862,7 +1862,7 @@ async def _dispatch_wechat_cs_mcp_tool(
                 await asyncio.sleep(0.4)
                 await ws_hub.rpc_call(
                     dev_id,
-                    "action.execute",
+                    "action.exec",
                     {"action": {"type": "tap", "x": send_pos[0], "y": send_pos[1]}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
                 )
 
@@ -1903,7 +1903,7 @@ async def _dispatch_wechat_cs_mcp_tool(
                 humanize = str(args.get("humanize") or "stealth")
                 res = await ws_hub.rpc_call(
                     dev_id,
-                    "action.execute",
+                    "action.exec",
                     {"action": action, "executor": "auto", "fallback": "esp32", "humanize": humanize},
                 )
                 return ok_json({"ok": True, "device_id": dev_id, "result": res})
