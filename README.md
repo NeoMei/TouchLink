@@ -127,4 +127,4 @@ uv run pytest -v
 
 ## License
 
-[MIT License](LICENSE)
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
