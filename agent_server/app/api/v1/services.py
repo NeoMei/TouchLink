@@ -2529,8 +2529,16 @@ async def ingest_wechat_cs_channel_event(
     if (
         str(raw_meta.get("identity_confidence") or "").strip() == "verified_device"
         or bool(raw_meta.get("stable_contact_id_verified"))
-        or str(raw_meta.get("source_proof") or "").strip() == "a11y_verified_live_chat"
+        or str(raw_meta.get("source_proof") or "").strip()
+        in (
+            "a11y_verified_live_chat",
+            "media_projection_verified_live_chat",
+            "a11y_contact_profile",
+            "media_projection_contact_profile",
+        )
         or bool(raw_meta.get("contact_verification_id"))
+        or bool(raw_meta.get("live_chat"))
+        or bool(raw_meta.get("auto_reply_allowed"))
     ):
         raise HTTPException(
             status_code=403,

@@ -2654,7 +2654,12 @@ async def record_device_operator_command_event(
     dispatcher=None,
     webhooks=None,
 ) -> dict[str, Any]:
-    from app.services.wechat_cs_channel import is_simulated_device, is_valid_wechat_id
+    from app.services.wechat_cs_channel import (
+        CONTACT_PROFILE_PROOF_TO_LIVE_PROOF,
+        is_simulated_device,
+        is_valid_wechat_id,
+        validate_screen_consent_and_source_mode,
+    )
 
     clone_slot = str(payload.get("clone_slot") or payload.get("wechat_clone_slot") or "").strip().lower()
     raw_uid = payload.get("android_user_id")
@@ -2669,12 +2674,26 @@ async def record_device_operator_command_event(
         }
 
     source_proof = str(payload.get("source_proof") or "").strip()
-    if source_proof != "a11y_contact_profile":
+    if source_proof not in CONTACT_PROFILE_PROOF_TO_LIVE_PROOF:
         return {
             "ok": False,
             "status": "rejected",
             "error_code": "INVALID_SOURCE_PROOF",
-            "detail": "真机经理命令必须携带有效的联系人资料页实证 (a11y_contact_profile)",
+            "detail": "真机经理命令必须携带有效的联系人资料页实证 (a11y_contact_profile 或 media_projection_contact_profile)",
+        }
+    consent_ok, consent_code, consent_detail = validate_screen_consent_and_source_mode(
+        payload,
+        expected_ocr=(source_proof == "media_projection_contact_profile"),
+        expected_source_mode=(
+            "real_device_ocr" if source_proof == "media_projection_contact_profile" else "real_device_a11y"
+        ),
+    )
+    if not consent_ok:
+        return {
+            "ok": False,
+            "status": "rejected",
+            "error_code": consent_code,
+            "detail": consent_detail,
         }
 
     stable_id = str(payload.get("stable_contact_id") or "").strip()

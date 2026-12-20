@@ -48,6 +48,114 @@ logger = logging.getLogger("agent_server.wechat_cs_channel")
 
 WECHAT_PACKAGE = "com.tencent.mm"
 
+CONTACT_PROFILE_PROOF_TO_LIVE_PROOF: dict[str, str] = {
+    "a11y_contact_profile": "a11y_verified_live_chat",
+    "media_projection_contact_profile": "media_projection_verified_live_chat",
+}
+LIVE_PROOF_TO_CONTACT_PROFILE_PROOF: dict[str, str] = {
+    "a11y_verified_live_chat": "a11y_contact_profile",
+    "media_projection_verified_live_chat": "media_projection_contact_profile",
+}
+LIVE_PROOF_TO_SOURCE_MODE: dict[str, str] = {
+    "a11y_verified_live_chat": "real_device_a11y",
+    "media_projection_verified_live_chat": "real_device_ocr",
+}
+EXPLICIT_SCREEN_CONSENT_MODES: set[str] = {
+    "explicit_one_time_user_consent",
+    "user_consented_one_shot",
+}
+DENIED_SCREEN_CONSENT_VALUES: set[str] = {
+    "false",
+    "0",
+    "no",
+    "denied",
+    "cancel",
+    "cancelled",
+    "canceled",
+    "none",
+    "unknown",
+    "unverified",
+    "inactive",
+    "revoked",
+}
+GRANTED_SCREEN_CONSENT_VALUES: set[str] = {
+    "true",
+    "1",
+    "yes",
+    "granted",
+    "consented",
+    "explicit_one_time_user_consent",
+    "user_consented_one_shot",
+}
+
+
+def validate_screen_consent_and_source_mode(
+    payload: dict[str, Any],
+    *,
+    expected_ocr: bool,
+    expected_source_mode: str = "",
+) -> tuple[bool, str, str]:
+    if "capture_consent_mode" in payload:
+        raw_consent = payload.get("capture_consent_mode")
+        consent_str = str(raw_consent).strip() if raw_consent is not None else ""
+        if expected_ocr:
+            if consent_str not in EXPLICIT_SCREEN_CONSENT_MODES:
+                return (
+                    False,
+                    "SCREEN_CONSENT_REQUIRED",
+                    "本机屏幕识字必须经过用户单次明确授权，未获授权或授权模式不明已拒绝",
+                )
+        else:
+            if not consent_str or consent_str != "a11y_visible":
+                return (
+                    False,
+                    "INVALID_SOURCE_PROOF",
+                    "无障碍实证与授权模式字段冲突，已拒绝",
+                )
+
+    for flag_key in (
+        "screen_capture_consent",
+        "media_projection_consent",
+        "media_projection_consented",
+        "screen_consent",
+        "consent_granted",
+    ):
+        if flag_key in payload:
+            raw_val = payload.get(flag_key)
+            if isinstance(raw_val, bool):
+                if not raw_val:
+                    return (
+                        False,
+                        "SCREEN_CONSENT_REQUIRED",
+                        "用户未授予或已取消屏幕采集授权，已拒绝",
+                    )
+            else:
+                norm_val = str(raw_val).strip().lower() if raw_val is not None else ""
+                if expected_ocr:
+                    if norm_val not in GRANTED_SCREEN_CONSENT_VALUES:
+                        return (
+                            False,
+                            "SCREEN_CONSENT_REQUIRED",
+                            "本机屏幕识字缺少明确屏幕授权标志，已拒绝",
+                        )
+                elif norm_val in DENIED_SCREEN_CONSENT_VALUES or not norm_val:
+                    return (
+                        False,
+                        "SCREEN_CONSENT_REQUIRED",
+                        "屏幕采集授权状态异常或被拒绝，已拒绝",
+                    )
+
+    if "source_mode" in payload and payload.get("source_mode") is not None:
+        sm = str(payload.get("source_mode") or "").strip()
+        if not sm or (expected_source_mode and sm != expected_source_mode):
+            return (
+                False,
+                "INVALID_SOURCE_PROOF",
+                "采集模式与实证证据类型不匹配或来源不明，已拒绝",
+            )
+
+    return True, "", ""
+
 RESERVED_CHANNEL_CAPABILITIES: dict[str, dict[str, Any]] = {
     "device_wechat": {
         "enabled": True,
@@ -1939,7 +2047,26 @@ async def record_device_chat_backfill_event(
             "error_detail": "补收消息列表为空",
         }
 
-    source_proof = str(payload.get("source_proof") or ("media_projection_local_ocr" if source_mode == "real_device_ocr" else "a11y_chat_visible")).strip()
+    default_proof = "media_projection_local_ocr" if source_mode == "real_device_ocr" else "a11y_chat_visible"
+    raw_proof = str(payload.get("source_proof") or "").strip()
+    source_proof = raw_proof or default_proof
+    if source_proof != default_proof:
+        return {
+            "ok": False,
+            "error_code": "INVALID_SOURCE_PROOF",
+            "error_detail": "历史补收证据类型与采集模式不匹配，禁止与实时证据混用",
+        }
+    consent_ok, consent_code, consent_detail = validate_screen_consent_and_source_mode(
+        payload,
+        expected_ocr=(source_mode == "real_device_ocr"),
+        expected_source_mode=source_mode,
+    )
+    if not consent_ok:
+        return {
+            "ok": False,
+            "error_code": consent_code,
+            "error_detail": consent_detail,
+        }
     consent_mode = str(payload.get("capture_consent_mode") or ("explicit_one_time_user_consent" if source_mode == "real_device_ocr" else "a11y_visible")).strip()
     cust_hash = hashlib.sha256(cname.encode("utf-8")).hexdigest()[:12]
 
@@ -2155,11 +2282,24 @@ async def record_device_contact_verified_event(
     live_role = "operator" if role in ("manager", "operator") else "customer"
 
     source_proof = str(payload.get("source_proof") or "").strip()
-    if source_proof != "a11y_contact_profile":
+    if source_proof not in CONTACT_PROFILE_PROOF_TO_LIVE_PROOF:
         return {
             "ok": False,
             "error_code": "INVALID_SOURCE_PROOF",
-            "error_detail": "联系人核验必须来自主微信公开无障碍个人资料页实证 (a11y_contact_profile)",
+            "error_detail": "联系人核验必须来自主微信个人资料页实证 (a11y_contact_profile 或 media_projection_contact_profile)",
+        }
+    consent_ok, consent_code, consent_detail = validate_screen_consent_and_source_mode(
+        payload,
+        expected_ocr=(source_proof == "media_projection_contact_profile"),
+        expected_source_mode=(
+            "real_device_ocr" if source_proof == "media_projection_contact_profile" else "real_device_a11y"
+        ),
+    )
+    if not consent_ok:
+        return {
+            "ok": False,
+            "error_code": consent_code,
+            "error_detail": consent_detail,
         }
 
     if payload.get("stable_contact_id_verified") is not True:
@@ -2275,6 +2415,19 @@ async def record_device_contact_verified_event(
             )
         ).scalar_one_or_none()
         if existing_ev is not None:
+            existing_meta = existing_ev.meta_json or {}
+            if bool(existing_meta.get("is_history")) or bool(existing_meta.get("history_backfill")):
+                return {
+                    "ok": False,
+                    "error_code": "HISTORY_PROMOTION_FORBIDDEN",
+                    "error_detail": "历史补收记录禁止作为联系人核验凭证",
+                }
+            if str(existing_meta.get("source_proof") or "").strip() != source_proof:
+                return {
+                    "ok": False,
+                    "error_code": "SOURCE_PROOF_MISMATCH",
+                    "error_detail": "重复联系人核验请求的证据类型与原核验记录不一致，已拒绝",
+                }
             ctv_rec = ws_hub.record_wechat_contact_verification(
                 device_id,
                 subscription_id=sub.id,
@@ -2297,6 +2450,7 @@ async def record_device_contact_verified_event(
                 "stable_contact_id": stable_id,
                 "stable_contact_id_verified": True,
                 "identity_confidence": "verified_device",
+                "source_proof": source_proof,
                 "wechat_clone_slot": cur_slot,
                 "binding_version": cur_bv,
                 "contact_verification_id": ctv_rec["contact_verification_id"] if ctv_rec else "",
@@ -2494,6 +2648,7 @@ async def record_device_contact_verified_event(
             "stable_contact_id": stable_id,
             "stable_contact_id_verified": True,
             "identity_confidence": "verified_device",
+            "source_proof": source_proof,
             "wechat_clone_slot": cur_slot,
             "binding_version": cur_bv,
             "contact_verification_id": ctv_rec["contact_verification_id"] if ctv_rec else "",
@@ -2600,12 +2755,21 @@ async def record_device_chat_live_event(
             "请切换回系统主微信(u0)后重新核验并推送",
         )
 
-    if str(payload.get("source_proof") or "").strip() != "a11y_verified_live_chat":
+    live_source_proof = str(payload.get("source_proof") or "").strip()
+    if live_source_proof not in LIVE_PROOF_TO_SOURCE_MODE:
         return await _finish_reject(
             "INVALID_SOURCE_PROOF",
-            "实时消息缺少有效无障碍实时聊天实证 (a11y_verified_live_chat)",
+            "实时消息缺少有效聊天实证 (a11y_verified_live_chat 或 media_projection_verified_live_chat)",
             "请升级并使用已开启实时聊天核验能力的客户端通道",
         )
+    live_source_mode = LIVE_PROOF_TO_SOURCE_MODE[live_source_proof]
+    consent_ok, consent_code, consent_detail = validate_screen_consent_and_source_mode(
+        payload,
+        expected_ocr=(live_source_proof == "media_projection_verified_live_chat"),
+        expected_source_mode=live_source_mode,
+    )
+    if not consent_ok:
+        return await _finish_reject(consent_code, consent_detail)
 
     if str(payload.get("direction") or "").strip().lower() != "inbound":
         return await _finish_reject("INVALID_DIRECTION", "实时入口仅接受 direction=inbound 的入站消息")
@@ -2683,6 +2847,13 @@ async def record_device_chat_live_event(
         return await _finish_reject(
             "BINDING_VERSION_MISMATCH",
             f"消息中的 binding_version (v{raw_bv}) 与当前联系人核验版本 (v{int(cv.get('binding_version') or 0)}) 不匹配，请使用 WECHAT_CONTACT_VERIFIED 回执版本号",
+        )
+    cv_source_proof = str(cv.get("source_proof") or "").strip()
+    expected_live_proof = CONTACT_PROFILE_PROOF_TO_LIVE_PROOF.get(cv_source_proof, "")
+    if not expected_live_proof or live_source_proof != expected_live_proof:
+        return await _finish_reject(
+            "SOURCE_PROOF_MISMATCH",
+            "实时消息证据类型与当前联系人核验凭证不匹配，请使用同一证据类型重新核验",
         )
     if (
         cv.get("subscription_id") != sub_id
@@ -2786,6 +2957,22 @@ async def record_device_chat_live_event(
                 )
             ).scalar_one_or_none()
             if existing is not None:
+                existing_meta = existing.meta_json or {}
+                if (
+                    bool(existing_meta.get("is_history"))
+                    or bool(existing_meta.get("history_backfill"))
+                    or existing_meta.get("live_chat") is not True
+                    or existing_meta.get("identity_confidence") != "verified_device"
+                ):
+                    return await _finish_reject(
+                        "HISTORY_PROMOTION_FORBIDDEN",
+                        "历史补收或非实时消息严禁自动升格为已核实实时消息",
+                    )
+                if str(existing_meta.get("source_proof") or "").strip() != live_source_proof:
+                    return await _finish_reject(
+                        "SOURCE_PROOF_MISMATCH",
+                        "重复实时消息证据类型与原记录不匹配，已拒绝",
+                    )
                 ws_hub.refresh_wechat_login_verification(device_id, sub.id)
                 ack_res = {
                     "ok": True,
@@ -2824,8 +3011,17 @@ async def record_device_chat_live_event(
                     "live_chat": True,
                     "capture_kind": "verified_live_chat",
                     "real_device": True,
-                    "source_mode": "real_device_a11y",
-                    "source_proof": "a11y_verified_live_chat",
+                    "source_mode": live_source_mode,
+                    "source_proof": live_source_proof,
+                    **(
+                        {
+                            "capture_consent_mode": str(
+                                payload.get("capture_consent_mode") or "explicit_one_time_user_consent"
+                            ).strip()
+                        }
+                        if live_source_proof == "media_projection_verified_live_chat"
+                        else {}
+                    ),
                     "verified_wechat_id": verified_wxid,
                     "observed_header_title": header_title,
                     "android_user_id": 0,

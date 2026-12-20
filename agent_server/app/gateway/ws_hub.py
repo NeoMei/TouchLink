@@ -303,6 +303,7 @@ class DeviceWsHub:
                     and existing.get("stable_contact_id") == stable_contact_id
                     and existing.get("contact_display_name") == contact_display_name
                     and existing.get("live_role") == live_role
+                    and existing.get("source_proof") == source_proof
                     and existing.get("dedupe_key") == dedupe_key
                 ):
                     existing["verified_at"] = now
