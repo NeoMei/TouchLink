@@ -45,6 +45,10 @@ from app.services.wechat_ui_locator import (
     unwrap_observation,
     verify_message_displayed_in_chat,
 )
+from app.services.wechat_verified_chat_prepare import (
+    prepare_verified_private_chat,
+    should_prepare_operator_chat,
+)
 
 logger = logging.getLogger("agent_server.wechat_operator_relay")
 
@@ -1713,16 +1717,35 @@ async def send_operator_receipt(
                             clone_slot = pre_open_ctx["clone_slot"]
                             exp_wxid = pre_open_ctx["exp_wxid"]
                             exp_wxname = pre_open_ctx["exp_wxname"]
-                            ok_open, open_code, _, chat_obs = await smart_open_customer_chat(
+                            if not allow_device_verified_pairing and await should_prepare_operator_chat(
+                                db,
                                 ws_hub,
-                                dev_id,
-                                clone_slot,
-                                op_chat_name,
-                                expected_wechat_id=exp_wxid,
-                                expected_wechat_account_name=exp_wxname,
-                                expected_stable_contact_id=op_stable_id,
-                                require_verified_stable_contact=require_verified_op,
-                            )
+                                sub_id=sub.id,
+                                device_id=dev_id,
+                                allow_device_verified_pairing=allow_device_verified_pairing,
+                            ):
+                                ok_open, open_code, _, chat_obs = await prepare_verified_private_chat(
+                                    ws_hub,
+                                    device_id=dev_id,
+                                    subscription_id=sub.id,
+                                    binding_version=int(pre_open_ctx["binding_version"]),
+                                    verified_wechat_id=exp_wxid,
+                                    expected_wechat_account_name=exp_wxname,
+                                    stable_contact_id=op_stable_id,
+                                    display_name=op_chat_name,
+                                    role="operator",
+                                )
+                            else:
+                                ok_open, open_code, _, chat_obs = await smart_open_customer_chat(
+                                    ws_hub,
+                                    dev_id,
+                                    clone_slot,
+                                    op_chat_name,
+                                    expected_wechat_id=exp_wxid,
+                                    expected_wechat_account_name=exp_wxname,
+                                    expected_stable_contact_id=op_stable_id,
+                                    require_verified_stable_contact=require_verified_op,
+                                )
                             if not ok_open:
                                 delivery_status = "failed"
                                 error_code = open_code

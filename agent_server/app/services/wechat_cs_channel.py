@@ -45,6 +45,10 @@ from app.services.wechat_ui_locator import (
     verify_chat_title,
     verify_message_displayed_in_chat,
 )
+from app.services.wechat_verified_chat_prepare import (
+    prepare_verified_private_chat,
+    resolve_customer_prepare_plan,
+)
 
 logger = logging.getLogger("agent_server.wechat_cs_channel")
 
@@ -1940,16 +1944,36 @@ async def execute_idempotent_outbound_send(
                 err_detail = g_detail
                 outcome_verified = True
             else:
-                ok_open, open_code, open_reason, chat_obs = await smart_open_customer_chat(
+                use_prepare, prep_params = await resolve_customer_prepare_plan(
+                    db,
                     ws_hub,
-                    dev_id,
-                    clone_slot,
-                    cname,
-                    expected_wechat_id=db_sub.wechat_id or "",
-                    expected_wechat_account_name=db_sub.wechat_account_name or "",
-                    expected_stable_contact_id=expected_cust_stable_id,
-                    require_verified_stable_contact=require_verified_contact,
+                    sub_id=sub.id,
+                    cust_id=cust_id,
+                    device_id=dev_id,
+                    expected_binding_version=cur_binding_ver,
+                    require_verified_contact=require_verified_contact,
                 )
+                if use_prepare:
+                    prep_meta: dict[str, Any] = {}
+                    ok_open, open_code, open_reason, chat_obs = await prepare_verified_private_chat(
+                        ws_hub,
+                        **prep_params,
+                        meta_out=prep_meta,
+                    )
+                    verification["prepare_private_chat"] = True
+                    if prep_meta.get("contact_verification_id"):
+                        verification["contact_verification_id"] = prep_meta["contact_verification_id"]
+                else:
+                    ok_open, open_code, open_reason, chat_obs = await smart_open_customer_chat(
+                        ws_hub,
+                        dev_id,
+                        clone_slot,
+                        cname,
+                        expected_wechat_id=db_sub.wechat_id or "",
+                        expected_wechat_account_name=db_sub.wechat_account_name or "",
+                        expected_stable_contact_id=expected_cust_stable_id,
+                        require_verified_stable_contact=require_verified_contact,
+                    )
                 if not ok_open:
                     err_code = open_code
                     err_detail = open_reason
@@ -3352,7 +3376,7 @@ async def record_device_chat_live_event(
             "缺少 contact_verification_id，请先通过 WECHAT_CONTACT_VERIFIED 获取核验会话凭证",
         )
 
-    cv = ws_hub.get_wechat_contact_verification(device_id, ctv_id)
+    cv = ws_hub.get_wechat_contact_verification(device_id, ctv_id, allow_superseded=True)
     if cv is None or cv.get("ws_session_id") != sess.ws_session_id or cv.get("device_id") != device_id:
         return await _finish_reject(
             "CONTACT_VERIFICATION_INVALID",

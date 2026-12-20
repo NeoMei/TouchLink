@@ -54,8 +54,13 @@ class DeviceSession:
     ws_session_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     wechat_login_verifications: dict[str, dict[str, Any]] = field(default_factory=dict)
     wechat_contact_verifications: dict[str, dict[str, Any]] = field(default_factory=dict)
+    superseded_contact_verifications: dict[str, str] = field(default_factory=dict)
     event_queue: asyncio.Queue[Callable[[], Awaitable[None]]] | None = None
     event_worker_task: asyncio.Task[None] | None = None
+    verify_queue: asyncio.Queue[tuple[int, Callable[[], Awaitable[None]]]] | None = None
+    verify_worker_task: asyncio.Task[None] | None = None
+    verify_seq: int = 0
+    verify_done_events: dict[int, asyncio.Event] = field(default_factory=dict)
     closed: bool = False
 
 
@@ -227,6 +232,21 @@ class DeviceWsHub:
         sess.event_worker_task = None
         if task is not None and not task.done():
             task.cancel()
+        vq = sess.verify_queue
+        if vq is not None:
+            while not vq.empty():
+                try:
+                    vq.get_nowait()
+                    vq.task_done()
+                except asyncio.QueueEmpty:
+                    break
+        vtask = sess.verify_worker_task
+        sess.verify_worker_task = None
+        if vtask is not None and not vtask.done():
+            vtask.cancel()
+        for ev in sess.verify_done_events.values():
+            ev.set()
+        sess.verify_done_events.clear()
 
     def _resolve_active_session(
         self,
@@ -281,7 +301,65 @@ class DeviceWsHub:
                         q.task_done()
 
             session.event_worker_task = asyncio.create_task(_worker(), name=f"ws-ordered-{device_id}")
-        session.event_queue.put_nowait(job_factory)
+        wait_ev = session.verify_done_events.get(session.verify_seq) if session.verify_seq else None
+        if wait_ev is not None:
+            async def _barrier_job() -> None:
+                await wait_ev.wait()
+                if session.closed or self._sessions.get(device_id) is not session:
+                    return
+                await job_factory()
+
+            session.event_queue.put_nowait(_barrier_job)
+        else:
+            session.event_queue.put_nowait(job_factory)
+        return True
+
+    def enqueue_contact_verify_job(
+        self,
+        device_id: str,
+        session: DeviceSession,
+        job_factory: Callable[[], Awaitable[None]],
+    ) -> bool:
+        if session.closed or self._sessions.get(device_id) is not session:
+            return False
+        if session.verify_queue is None:
+            session.verify_queue = asyncio.Queue()
+        if session.verify_worker_task is None or session.verify_worker_task.done():
+            vq = session.verify_queue
+
+            async def _verify_worker() -> None:
+                while True:
+                    seq_no, fn = await vq.get()
+                    ev = session.verify_done_events.get(seq_no)
+                    if session.closed or self._sessions.get(device_id) is not session:
+                        if ev is not None:
+                            ev.set()
+                        session.verify_done_events.pop(seq_no, None)
+                        vq.task_done()
+                        break
+                    token = _ACTIVE_WS_WORKER_SESSION.set((device_id, session.ws_session_id))
+                    try:
+                        await fn()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Ordered verify job failed for device %s (error_code=ORDERED_VERIFY_JOB_ERROR, exc_type=%s)",
+                            device_id,
+                            type(exc).__name__,
+                        )
+                    finally:
+                        _ACTIVE_WS_WORKER_SESSION.reset(token)
+                        if ev is not None:
+                            ev.set()
+                        session.verify_done_events.pop(seq_no, None)
+                        vq.task_done()
+
+            session.verify_worker_task = asyncio.create_task(_verify_worker(), name=f"ws-verify-{device_id}")
+        session.verify_seq += 1
+        seq_no = session.verify_seq
+        session.verify_done_events[seq_no] = asyncio.Event()
+        session.verify_queue.put_nowait((seq_no, job_factory))
         return True
 
     @staticmethod
@@ -300,10 +378,18 @@ class DeviceWsHub:
             ]
             for cid in stale_ids:
                 sess.wechat_contact_verifications.pop(cid, None)
+            stale_sup = [
+                old_cid
+                for old_cid, target_cid in sess.superseded_contact_verifications.items()
+                if target_cid in stale_ids or target_cid not in sess.wechat_contact_verifications
+            ]
+            for old_cid in stale_sup:
+                sess.superseded_contact_verifications.pop(old_cid, None)
             return
         if subscription_id is None:
             sess.wechat_login_verifications.clear()
             sess.wechat_contact_verifications.clear()
+            sess.superseded_contact_verifications.clear()
             return
         sess.wechat_login_verifications.pop(subscription_id, None)
         stale_ids = [
@@ -313,6 +399,13 @@ class DeviceWsHub:
         ]
         for cid in stale_ids:
             sess.wechat_contact_verifications.pop(cid, None)
+        stale_sup = [
+            old_cid
+            for old_cid, target_cid in sess.superseded_contact_verifications.items()
+            if target_cid in stale_ids or target_cid not in sess.wechat_contact_verifications
+        ]
+        for old_cid in stale_sup:
+            sess.superseded_contact_verifications.pop(old_cid, None)
 
     @staticmethod
     def _prune_expired_verifications(sess: DeviceSession, now: datetime) -> None:
@@ -330,6 +423,13 @@ class DeviceWsHub:
         ]
         for cid in expired_cids:
             sess.wechat_contact_verifications.pop(cid, None)
+        stale_sup = [
+            old_cid
+            for old_cid, target_cid in sess.superseded_contact_verifications.items()
+            if target_cid not in sess.wechat_contact_verifications
+        ]
+        for old_cid in stale_sup:
+            sess.superseded_contact_verifications.pop(old_cid, None)
 
     def clear_wechat_verifications(
         self,
@@ -406,10 +506,27 @@ class DeviceWsHub:
             and item.get("live_role") == live_role
             and item.get("stable_contact_id") == stable_contact_id
         ]
+        ctv_id = f"ctv_{uuid.uuid4().hex[:20]}"
+        for old_cid in stale_same_contact:
+            old_item = sess.wechat_contact_verifications.get(old_cid) or {}
+            if (
+                int(old_item.get("binding_version") or 0) == int(binding_version)
+                and old_item.get("verified_wechat_id") == verified_wechat_id
+                and old_item.get("wechat_clone_slot") == wechat_clone_slot
+                and old_item.get("contact_display_name") == contact_display_name
+                and old_item.get("source_proof") == source_proof
+            ):
+                sess.superseded_contact_verifications[old_cid] = ctv_id
+                for prev_old, prev_target in list(sess.superseded_contact_verifications.items()):
+                    if prev_target == old_cid:
+                        sess.superseded_contact_verifications[prev_old] = ctv_id
+            else:
+                for prev_old, prev_target in list(sess.superseded_contact_verifications.items()):
+                    if prev_target == old_cid:
+                        sess.superseded_contact_verifications.pop(prev_old, None)
         for cid in stale_same_contact:
             sess.wechat_contact_verifications.pop(cid, None)
 
-        ctv_id = f"ctv_{uuid.uuid4().hex[:20]}"
         rec = {
             "contact_verification_id": ctv_id,
             "subscription_id": subscription_id,
@@ -429,13 +546,24 @@ class DeviceWsHub:
         sess.wechat_contact_verifications[ctv_id] = rec
         return dict(rec)
 
-    def get_wechat_contact_verification(self, device_id: str, contact_verification_id: str) -> dict[str, Any] | None:
+    def get_wechat_contact_verification(
+        self,
+        device_id: str,
+        contact_verification_id: str,
+        *,
+        allow_superseded: bool = False,
+    ) -> dict[str, Any] | None:
         sess = self._sessions.get(device_id)
         if sess is None or not sess.registered:
             return None
         now = datetime.now(timezone.utc)
         self._prune_expired_verifications(sess, now)
-        rec = sess.wechat_contact_verifications.get((contact_verification_id or "").strip())
+        clean_id = (contact_verification_id or "").strip()
+        rec = sess.wechat_contact_verifications.get(clean_id)
+        if rec is None and allow_superseded and clean_id:
+            mapped_id = sess.superseded_contact_verifications.get(clean_id, "")
+            if mapped_id:
+                rec = sess.wechat_contact_verifications.get(mapped_id)
         if rec is None or rec.get("ws_session_id") != sess.ws_session_id:
             return None
         return dict(rec)
@@ -443,7 +571,12 @@ class DeviceWsHub:
     def invalidate_wechat_contact_verification(self, device_id: str, contact_verification_id: str) -> None:
         sess = self._sessions.get(device_id)
         if sess is not None:
-            sess.wechat_contact_verifications.pop((contact_verification_id or "").strip(), None)
+            clean_id = (contact_verification_id or "").strip()
+            sess.wechat_contact_verifications.pop(clean_id, None)
+            sess.superseded_contact_verifications.pop(clean_id, None)
+            for old_cid, target_cid in list(sess.superseded_contact_verifications.items()):
+                if target_cid == clean_id:
+                    sess.superseded_contact_verifications.pop(old_cid, None)
 
     def get_wechat_login_verification(
         self,
