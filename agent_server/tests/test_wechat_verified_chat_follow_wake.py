@@ -265,10 +265,11 @@ class _FollowSimPhone:
                 else:
                     nodes = [_node(text="联系人", bounds=[60, 180, 300, 230])]
             else:
+                cur_input = self._chat_inputs.get((self.active_chat_title, self.active_verified_stable_id), "")
                 nodes = [
                     _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
                     _node(text=self.active_chat_title, bounds=[300, 40, 700, 110]),
-                    _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
+                    _node(text=cur_input, hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
                     _node(text="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960]),
                 ]
             await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "observation": self._obs(nodes)}}))
