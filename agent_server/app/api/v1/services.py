@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.auth import get_current_user, get_db_session, get_optional_user
 from app.core.security import generate_token, hash_secret
+from app.gateway.ws_hub import RpcCallError
 from app.db.models import (
     AppGroup,
     Device,
@@ -2623,29 +2624,70 @@ async def reconcile_wechat_cs_channel_unread(
     async with request.app.state.db.session_factory() as session:
         fresh = await session.get(ServiceSubscription, sub.id) or sub
         valid_dev, err_code, err_detail = await validate_bound_device_for_sub(
-            session, ws_hub, fresh, require_identity=False
+            session, ws_hub, fresh, require_identity=True
         )
+        dev_row = await session.get(Device, fresh.bound_device_id) if fresh.bound_device_id else None
     if not valid_dev:
         raise HTTPException(status_code=409, detail=f"{err_code}: {err_detail}")
 
-    dev_id = fresh.bound_device_id
-    async with device_exec_lock.serial_hold(dev_id, f"reconcile:{fresh.id}"):
-        await open_wechat_and_handle_clone(ws_hub, dev_id, fresh.wechat_clone_slot)
-        snap_raw = await ws_hub.call_rpc(
-            dev_id,
-            "observe.snapshot",
-            {"include_tree": True, "include_screenshot": req.include_screenshot, "som_overlay": False, "max_nodes": 120},
-        )
+    dev_id = (fresh.bound_device_id or "").strip()
+    expected_bv = int(fresh.binding_version or 1)
+    expected_slot = (fresh.wechat_clone_slot or "primary").strip() or "primary"
+    expected_wxid = (fresh.wechat_id or "").strip()
+    expected_wxname = (fresh.wechat_account_name or "").strip()
+    try:
+        async with device_exec_lock.serial_hold(dev_id, f"reconcile:{fresh.id}"):
+            await open_wechat_and_handle_clone(
+                ws_hub,
+                dev_id,
+                expected_slot,
+                expected_wechat_id=expected_wxid,
+                expected_wechat_account_name=expected_wxname,
+            )
+            snap_raw = await ws_hub.call_rpc(
+                dev_id,
+                "observe.snapshot",
+                {"include_tree": True, "include_screenshot": req.include_screenshot, "som_overlay": False, "max_nodes": 120},
+            )
+    except (RuntimeError, RpcCallError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     obs_dict = unwrap_observation(snap_raw)
     obs_dict = obs_dict if isinstance(obs_dict, dict) else {}
     async with request.app.state.db.session_factory() as session:
         db_sub = await session.get(ServiceSubscription, fresh.id)
-        items = await ingest_unread_candidates_from_obs(session, sub=db_sub, obs=obs_dict) if db_sub else []
+        if (
+            db_sub is None
+            or db_sub.status != "active"
+            or (db_sub.bound_device_id or "").strip() != dev_id
+            or ((db_sub.wechat_clone_slot or "primary").strip() or "primary") != expected_slot
+            or int(db_sub.binding_version or 1) != expected_bv
+            or (db_sub.wechat_id or "").strip() != expected_wxid
+            or (db_sub.wechat_account_name or "").strip() != expected_wxname
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="BINDING_VERSION_MISMATCH: 核对期间账号或绑定版本已变更，请重新核对",
+            )
+        try:
+            items = await ingest_unread_candidates_from_obs(
+                session,
+                sub=db_sub,
+                obs=obs_dict,
+                ws_hub=ws_hub,
+                dev=dev_row,
+                expected_binding_version=expected_bv,
+                require_account_proof=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         await session.commit()
     return {
         "ok": True,
         "subscription_id": fresh.id,
         "device_id": dev_id,
+        "binding_version": expected_bv,
+        "wechat_clone_slot": expected_slot,
+        "wechat_id": expected_wxid,
         "needs_unread_reconcile": False,
         "unread_candidates": items,
     }

@@ -1532,3 +1532,179 @@ async def test_backfill_same_name_identical_text_isolated_by_stable_contact_pg(p
             assert {e.meta_json.get("stable_contact_id") for e in evs} == {"wxid_bkf_zw_1", "wxid_bkf_zw_2"}
     finally:
         await phone.close()
+
+
+class _ReconcileSimPhone(_SimRelayPhone):
+    def __init__(self, ws_url: str, device_id: str, token: str, capabilities: list[str]) -> None:
+        super().__init__(ws_url, device_id, token, capabilities)
+        self.reconcile_mode = "valid_home"
+        self.on_snapshot_hook = None
+
+    async def _handle_rpc(self, frame: dict[str, Any]) -> None:
+        self.received_rpcs.append(frame)
+        rid = frame.get("id")
+        method = frame.get("method")
+        if method == "action.exec":
+            act = (frame.get("params") or {}).get("action") or {}
+            if act.get("type") == "open_app":
+                await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
+                return
+        if method == "observe.snapshot":
+            if self.on_snapshot_hook is not None:
+                hook_res = self.on_snapshot_hook(frame)
+                if asyncio.iscoroutine(hook_res):
+                    await hook_res
+            if self.reconcile_mode == "empty_tree":
+                obs = {
+                    "pkg": "com.tencent.mm",
+                    "screen_w": 1080,
+                    "screen_h": 2400,
+                    "active_clone_slot": "primary",
+                    "logged_in_wechat_id": "wxid_cs_pg",
+                    "nodes": [],
+                }
+            elif self.reconcile_mode == "wrong_app":
+                obs = {
+                    "pkg": "com.android.settings",
+                    "screen_w": 1080,
+                    "screen_h": 2400,
+                    "active_clone_slot": "primary",
+                    "logged_in_wechat_id": "wxid_cs_pg",
+                    "nodes": [
+                        {"cls": "android.widget.TextView", "text": "设置", "bounds": [100, 100, 300, 180]},
+                    ],
+                }
+            elif self.reconcile_mode == "wrong_screen":
+                obs = {
+                    "pkg": "com.tencent.mm",
+                    "screen_w": 1080,
+                    "screen_h": 2400,
+                    "active_clone_slot": "primary",
+                    "logged_in_wechat_id": "wxid_cs_pg",
+                    "nodes": [
+                        {"cls": "android.widget.TextView", "text": "返回", "bounds": [20, 40, 120, 110]},
+                        {"cls": "android.widget.TextView", "text": "林女士", "bounds": [300, 40, 700, 110]},
+                        {"cls": "android.widget.EditText", "text": "", "hint": "输入消息", "bounds": [120, 880, 760, 960]},
+                        {"cls": "android.widget.Button", "text": "发送", "bounds": [800, 880, 960, 960]},
+                    ],
+                }
+            elif self.reconcile_mode == "wrong_slot":
+                obs = {
+                    "pkg": "com.tencent.mm",
+                    "screen_w": 1080,
+                    "screen_h": 2400,
+                    "active_clone_slot": "clone",
+                    "logged_in_wechat_id": "wxid_cs_pg",
+                    "nodes": [
+                        {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                        {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                    ],
+                }
+            elif self.reconcile_mode == "wrong_account":
+                obs = {
+                    "pkg": "com.tencent.mm",
+                    "screen_w": 1080,
+                    "screen_h": 2400,
+                    "active_clone_slot": "primary",
+                    "logged_in_wechat_id": "wxid_other_acc",
+                    "nodes": [
+                        {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                        {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                    ],
+                }
+            elif self.reconcile_mode == "missing_account_proof":
+                obs = {
+                    "pkg": "com.tencent.mm",
+                    "screen_w": 1080,
+                    "screen_h": 2400,
+                    "active_clone_slot": "primary",
+                    "nodes": [
+                        {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                        {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                    ],
+                }
+            else:
+                obs = {
+                    "pkg": "com.tencent.mm",
+                    "screen_w": 1080,
+                    "screen_h": 2400,
+                    "active_clone_slot": "primary",
+                    "logged_in_wechat_id": "wxid_cs_pg",
+                    "nodes": [
+                        {"cls": "android.widget.TextView", "text": "搜索", "bounds": [780, 40, 860, 100]},
+                        {"cls": "android.widget.TextView", "text": "赵女士 未读 请问发货了吗", "bounds": [80, 220, 920, 300]},
+                        {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                        {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                    ],
+                }
+            await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "observation": obs}}))
+            return
+        await super()._handle_rpc(frame)
+
+
+@pytest.mark.asyncio
+async def test_channel_reconcile_rejects_empty_tree_wrong_screen_account_and_version_mismatch_pg(pg_reg_env):
+    c: httpx.AsyncClient = pg_reg_env["client"]
+    mcp_hdr = pg_reg_env["mcp_hdr"]
+    sub_id = pg_reg_env["sub_id"]
+    db = pg_reg_env["db"]
+
+    phone = _ReconcileSimPhone(pg_reg_env["ws_url"], "dev-pg-reg-01", pg_reg_env["real_tok"], _real_caps())
+    await phone.connect()
+    try:
+        async with db.session_factory() as session:
+            sub = await session.get(ServiceSubscription, sub_id)
+            assert sub is not None
+            assert sub.needs_unread_reconcile is True
+
+        for mode, expected_err in (
+            ("empty_tree", "RECONCILE_EMPTY_UI_TREE"),
+            ("wrong_app", "RECONCILE_WRONG_APP"),
+            ("wrong_screen", "RECONCILE_WRONG_SCREEN"),
+            ("wrong_slot", "CLONE_SLOT_MISMATCH"),
+            ("wrong_account", "IN_APP_ACCOUNT_SWITCHED"),
+            ("missing_account_proof", "WECHAT_PRIMARY_UNVERIFIED"),
+        ):
+            phone.reconcile_mode = mode
+            resp = await c.post("/api/v1/services/wechat-cs/channel/reconcile", headers=mcp_hdr, json={})
+            assert resp.status_code == 409, f"mode={mode} resp={resp.text}"
+            assert expected_err in resp.text
+            ev_state = (await c.get("/api/v1/services/wechat-cs/channel/events", headers=mcp_hdr)).json()
+            assert ev_state["needs_unread_reconcile"] is True
+
+        bumped = False
+
+        async def _bump_version_mid_reconcile(_frame):
+            nonlocal bumped
+            if bumped:
+                return
+            bumped = True
+            async with db.session_factory() as session:
+                s = await session.get(ServiceSubscription, sub_id)
+                assert s is not None
+                s.binding_version = int(s.binding_version or 1) + 1
+                await session.commit()
+
+        phone.reconcile_mode = "valid_home"
+        phone.on_snapshot_hook = _bump_version_mid_reconcile
+        ver_resp = await c.post("/api/v1/services/wechat-cs/channel/reconcile", headers=mcp_hdr, json={})
+        assert ver_resp.status_code == 409
+        assert "BINDING_VERSION_MISMATCH" in ver_resp.text
+        phone.on_snapshot_hook = None
+
+        ev_after_ver = (await c.get("/api/v1/services/wechat-cs/channel/events", headers=mcp_hdr)).json()
+        assert ev_after_ver["needs_unread_reconcile"] is True
+
+        ok_resp = await c.post("/api/v1/services/wechat-cs/channel/reconcile", headers=mcp_hdr, json={})
+        assert ok_resp.status_code == 200, ok_resp.text
+        body = ok_resp.json()
+        assert body["ok"] is True
+        assert body["needs_unread_reconcile"] is False
+        assert body["wechat_clone_slot"] == "primary"
+        assert body["wechat_id"] == "wxid_cs_pg"
+        assert any(item["customer_name"] == "赵女士" for item in body["unread_candidates"])
+
+        ev_after_ok = (await c.get("/api/v1/services/wechat-cs/channel/events", headers=mcp_hdr)).json()
+        assert ev_after_ok["needs_unread_reconcile"] is False
+    finally:
+        await phone.close()

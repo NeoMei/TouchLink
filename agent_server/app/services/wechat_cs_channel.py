@@ -39,6 +39,7 @@ from app.services.wechat_ui_locator import (
     find_search_result_by_wechat_id,
     find_search_result_matches,
     find_unread_candidates_from_a11y,
+    is_wechat_home_list,
     unwrap_observation,
     verify_chat_title,
     verify_message_displayed_in_chat,
@@ -1999,14 +2000,111 @@ async def execute_idempotent_outbound_send(
     }
 
 
+def validate_reconcile_home_observation(
+    obs: dict[str, Any] | None,
+    *,
+    sub: ServiceSubscription,
+    ws_hub=None,
+    dev: Device | None = None,
+    expected_binding_version: int | None = None,
+    require_account_proof: bool = False,
+) -> dict[str, Any]:
+    obs_dict = obs if isinstance(obs, dict) else {}
+    nodes = obs_dict.get("nodes")
+    if not isinstance(nodes, list) or len(nodes) == 0:
+        raise ValueError("RECONCILE_EMPTY_UI_TREE: 未采集到有效界面节点，无法确认微信主会话列表，保留待核对状态")
+
+    obs_pkg = str(obs_dict.get("pkg") or obs_dict.get("package") or "").strip()
+    if obs_pkg != WECHAT_PACKAGE:
+        raise ValueError(f"RECONCILE_WRONG_APP: 当前前台应用（{obs_pkg or 'unknown'}）不是微信主程序，无法确认未读状态")
+
+    if not is_wechat_home_list(obs_dict):
+        raise ValueError("RECONCILE_WRONG_SCREEN: 当前界面不是微信主会话列表页，无法确认未读状态")
+
+    expected_slot = (sub.wechat_clone_slot or "primary").strip() or "primary"
+    expected_wxid = (sub.wechat_id or "").strip()
+    expected_wxname = (sub.wechat_account_name or "").strip()
+    dev_id = (sub.bound_device_id or "").strip()
+
+    sess = ws_hub.get_session(dev_id) if (ws_hub is not None and dev_id) else None
+    raw_caps = list(sess.capabilities or []) if (sess is not None and sess.capabilities) else (
+        list(dev.capabilities or []) if (dev is not None and dev.capabilities) else []
+    )
+    cap_set = {str(c) for c in raw_caps}
+
+    raw_slot = str(obs_dict.get("active_clone_slot") or obs_dict.get("clone_slot") or "").strip()
+    if not raw_slot and "android_user_id" in obs_dict:
+        try:
+            raw_slot = "clone" if int(obs_dict["android_user_id"]) > 0 else "primary"
+        except Exception:
+            raw_slot = ""
+    if ("wechat_clone_isolation" in cap_set or "dual_wechat_present" in cap_set) and not raw_slot:
+        raise ValueError("ACCOUNT_SLOT_MISSING: 设备开启分身隔离但快照缺少微信槽位标识，禁止假报复核成功")
+
+    try:
+        _assert_obs_matches_bound_wechat(
+            obs_dict,
+            expected_clone_slot=expected_slot,
+            expected_wechat_id=expected_wxid,
+            expected_wechat_account_name=expected_wxname,
+        )
+    except RuntimeError as exc:
+        if ws_hub is not None and dev_id and (
+            str(exc).startswith("IN_APP_ACCOUNT_SWITCHED:") or str(exc).startswith("CLONE_SLOT_MISMATCH:")
+        ):
+            ws_hub.clear_wechat_verifications(dev_id)
+        raise ValueError(str(exc)) from exc
+
+    obs_v_wxid = str(obs_dict.get("verified_wechat_id") or "").strip()
+    if expected_wxid and obs_v_wxid and obs_v_wxid != expected_wxid:
+        if ws_hub is not None and dev_id:
+            ws_hub.clear_wechat_verifications(dev_id)
+        raise ValueError(
+            f"IN_APP_ACCOUNT_SWITCHED: 检测到设备核验微信号（{obs_v_wxid}）与绑定客服（{expected_wxid}）不符，已阻断复核"
+        )
+
+    obs_wxid = str(obs_dict.get("logged_in_wechat_id") or "").strip()
+    if require_account_proof and expected_wxid:
+        has_obs_wxid = (obs_wxid == expected_wxid) or (obs_v_wxid == expected_wxid)
+        bv = int(expected_binding_version if expected_binding_version is not None else (sub.binding_version or 1))
+        has_ws_login = bool(
+            ws_hub is not None
+            and dev_id
+            and ws_hub.get_wechat_login_verification(
+                dev_id,
+                sub.id,
+                binding_version=bv,
+                wechat_id=expected_wxid,
+                clone_slot=expected_slot,
+            )
+            is not None
+        )
+        if not has_obs_wxid and not has_ws_login:
+            raise ValueError("WECHAT_PRIMARY_UNVERIFIED: 缺少与当前绑定主号一致的微信账号实证，禁止假报复核成功")
+
+    return obs_dict
+
+
 async def ingest_unread_candidates_from_obs(
     session: AsyncSession,
     *,
     sub: ServiceSubscription,
     obs: dict[str, Any],
+    ws_hub=None,
+    dev: Device | None = None,
+    expected_binding_version: int | None = None,
+    require_account_proof: bool = False,
 ) -> list[dict[str, Any]]:
     """Extracts unread candidates from observation and persists deduplicated `unread_detected` events."""
-    cands = find_unread_candidates_from_a11y(obs)
+    obs_dict = validate_reconcile_home_observation(
+        obs,
+        sub=sub,
+        ws_hub=ws_hub,
+        dev=dev,
+        expected_binding_version=expected_binding_version,
+        require_account_proof=require_account_proof,
+    )
+    cands = find_unread_candidates_from_a11y(obs_dict)
     recorded: list[dict[str, Any]] = []
     for item in cands:
         cname = str(item.get("customer") or "").strip()
