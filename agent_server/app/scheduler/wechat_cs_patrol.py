@@ -77,6 +77,8 @@ class WeChatCsAutoPatrolScheduler:
                     ServiceSubscription.service_code == "wechat_cs",
                     ServiceSubscription.status == "active",
                     ServiceSubscription.auto_reply_enabled.is_(True),
+                    ServiceSubscription.external_reply_only.is_(False),
+                    ServiceSubscription.channel_type == "device_wechat",
                     ServiceSubscription.mode.in_(["official_agent", "hybrid"]),
                 )
             )
@@ -95,21 +97,18 @@ class WeChatCsAutoPatrolScheduler:
                 if user is None:
                     continue
 
-                # Resolve bound online device (or fall back to an online device owned by this user)
+                # Deterministic routing: MUST use the bound device only; NEVER fall back to another online phone
                 target_dev_id = (sub.bound_device_id or "").strip()
                 if not target_dev_id or not self.ws_hub.is_connected(target_dev_id):
-                    dev_res = await session.execute(
-                        select(Device).where(Device.owner_user_id == user.id)
-                    )
-                    owned_online = [d.id for d in dev_res.scalars().all() if self.ws_hub.is_connected(d.id)]
-                    if owned_online:
-                        target_dev_id = owned_online[0]
-                    elif user.role == "admin" and self.ws_hub.connected_device_ids():
-                        target_dev_id = self.ws_hub.connected_device_ids()[0]
-                    else:
+                    continue
+                bound_dev = await session.get(Device, target_dev_id)
+                if bound_dev is not None and user.role != "admin":
+                    owner_ok = bound_dev.owner_user_id in (None, user.id)
+                    tenant_ok = bool(user.tenant_id and bound_dev.tenant_id == user.tenant_id)
+                    if not (owner_ok or tenant_ok):
                         continue
 
-                # Skip if external MCP is actively operating this phone
+                # Skip if external MCP / outbound API is actively operating this phone
                 if device_exec_lock.is_locked(target_dev_id):
                     continue
 
@@ -160,6 +159,8 @@ class WeChatCsAutoPatrolScheduler:
                         "user_id": user.id,
                         "wechat_account_name": sub.wechat_account_name,
                         "wechat_clone_slot": sub.wechat_clone_slot,
+                        "binding_version": int(sub.binding_version or 1),
+                        "strict_device_id": target_dev_id,
                         "dry_run": False,
                         "max_replies": 3,
                         "trigger": "auto_patrol",

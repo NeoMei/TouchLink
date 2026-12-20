@@ -210,6 +210,23 @@ class TaskDispatcher:
                     dev.status = "idle"
                     await session.commit()
             self.request_dispatch()
+        elif event_type == "NOTIFICATION_RECEIVED":
+            try:
+                from app.services.wechat_cs_channel import record_device_notification_event
+
+                wake_subs = await record_device_notification_event(
+                    self.db,
+                    device_id=device_id,
+                    pkg=str(payload.get("pkg") or ""),
+                    title=str(payload.get("title") or ""),
+                    text=str(payload.get("text") or ""),
+                    ts_ms=int(payload.get("ts_ms") or 0),
+                    payload=payload,
+                )
+                if wake_subs:
+                    self.request_dispatch()
+            except Exception:
+                logger.warning("Failed to ingest NOTIFICATION_RECEIVED for device %s", device_id)
 
     async def _scheduler_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -294,8 +311,15 @@ class TaskDispatcher:
                         continue
 
                     preferred_dev_id = (task.context_state or {}).get("_preferred_device_id")
+                    strict_dev_id = (task.input_payload or {}).get("strict_device_id") or (
+                        task.assigned_device_id if group.handler_type == "wechat_cs_agent" else None
+                    )
                     device = await self._select_eligible_device(
-                        session, tenant, group, preferred_device_id=preferred_dev_id
+                        session,
+                        tenant,
+                        group,
+                        preferred_device_id=preferred_dev_id,
+                        strict_device_id=strict_dev_id,
                     )
                     if device is None:
                         continue
@@ -349,10 +373,15 @@ class TaskDispatcher:
         group: AppGroup,
         *,
         preferred_device_id: str | None = None,
+        strict_device_id: str | None = None,
     ) -> Device | None:
         online_ids = [did for did in self.ws_hub.connected_device_ids() if not self.ws_hub.is_paused(did)]
         if not online_ids:
             return None
+        if strict_device_id:
+            if strict_device_id not in online_ids:
+                return None
+            online_ids = [strict_device_id]
 
         res = await session.execute(
             select(Device).where(
@@ -366,8 +395,14 @@ class TaskDispatcher:
         preferred_caps = set(policy.get("preferred_capabilities") or [])
         target_pkgs = set(group.target_packages or [])
 
+        from app.services.wechat_ui_locator import device_exec_lock
+
         scored: list[tuple[tuple[int, int, int, int, int], Device]] = []
         for dev in candidates:
+            if strict_device_id and dev.id != strict_device_id:
+                continue
+            if group.handler_type == "wechat_cs_agent" and device_exec_lock.is_locked(dev.id):
+                continue
             # Multi-tenant isolation: dedicated devices belong strictly to their tenant
             if dev.tenant_id is not None and dev.tenant_id != tenant.id:
                 continue
@@ -446,6 +481,8 @@ class TaskDispatcher:
         callback_payload: dict[str, Any] = {}
         cleanup_cfg: dict[str, Any] = {"go_home": True, "clear_clipboard": True, "release_ble": True}
         should_env_reset = True
+        acquired_device_lock = False
+        device_lock_owner = f"task:{task_id}"
 
         try:
             # --- Phase 1: Short DB read to load initial task/tenant/group/device/skills ---
@@ -470,6 +507,13 @@ class TaskDispatcher:
                         bounty_dispatch_mode = bnt_row.dispatch_mode
 
                 eff_handler_type = group.handler_type
+                if eff_handler_type == "wechat_cs_agent":
+                    from app.services.wechat_ui_locator import device_exec_lock
+
+                    ok_lock, holder = await device_exec_lock.try_acquire(device_id, device_lock_owner)
+                    if not ok_lock:
+                        raise RuntimeError(f"DEVICE_BUSY:{holder}")
+                    acquired_device_lock = True
                 eff_handler_cfg = dict(group.handler_config_json or {})
                 eff_policy = dict(group.policy_json or {})
                 eff_pkgs = list(group.target_packages or [])
@@ -762,6 +806,10 @@ class TaskDispatcher:
                     pass
 
             await self.lease.release(device_id, task_id)
+            if acquired_device_lock:
+                from app.services.wechat_ui_locator import device_exec_lock
+
+                await device_exec_lock.release(device_id, device_lock_owner)
 
             async with self.db.session_factory() as session:
                 dev = await session.get(Device, device_id)
