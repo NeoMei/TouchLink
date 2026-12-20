@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
   Bell,
@@ -2594,6 +2594,10 @@ function CreateInstanceModal({
   )
 }
 
+function normalizeConsentCode(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8)
+}
+
 function SuperBotsConsentModal({
   initialCode,
   defaultSubscriptionId,
@@ -2607,27 +2611,65 @@ function SuperBotsConsentModal({
   onCompleted: (subscriptionId?: string) => void
   notify: (msg: string) => void
 }) {
-  const [userCode, setUserCode] = useState(initialCode)
+  const [userCode, setUserCode] = useState(() => normalizeConsentCode(initialCode))
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [ctx, setCtx] = useState<SuperBotsConsentContext | null>(null)
   const [chosenSubId, setChosenSubId] = useState(defaultSubscriptionId)
   const [errMsg, setErrMsg] = useState('')
+  const requestSeqRef = useRef(0)
+  const currentCodeRef = useRef(normalizeConsentCode(initialCode))
+
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1
+    }
+  }, [])
+
+  const handleUserCodeChange = (rawValue: string) => {
+    const next = normalizeConsentCode(rawValue)
+    if (next === userCode) return
+    requestSeqRef.current += 1
+    currentCodeRef.current = next
+    setUserCode(next)
+    setLoading(false)
+    setCtx(null)
+    setChosenSubId('')
+    setErrMsg('')
+  }
 
   const fetchConsent = async (rawCode: string) => {
-    const clean = rawCode.replace(/[^A-Za-z0-9]/g, '').toUpperCase()
+    const clean = normalizeConsentCode(rawCode)
+    const seq = ++requestSeqRef.current
+    currentCodeRef.current = clean
     setUserCode(clean)
     if (!clean) {
+      setLoading(false)
       setCtx(null)
+      setChosenSubId('')
+      setErrMsg('')
       return
     }
     setLoading(true)
     setErrMsg('')
+    setCtx(null)
+    setChosenSubId('')
     try {
       const res = await api.getSuperBotsConsent(clean)
+      if (seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
+        return
+      }
+      const responseCode = normalizeConsentCode(res.user_code || '')
+      if ((responseCode && responseCode !== clean) || (res.found && responseCode !== clean)) {
+        setCtx(null)
+        setChosenSubId('')
+        setErrMsg('返回的授权核对码与当前输入不一致，请重新核对')
+        return
+      }
       setCtx(res)
+      const preferredId = chosenSubId || defaultSubscriptionId
       const eligibleFirst = res.instances.find((x) => x.eligible)
-      const currentOk = res.instances.find((x) => x.id === chosenSubId && x.eligible)
+      const currentOk = res.instances.find((x) => x.id === preferredId && x.eligible)
       if (currentOk) {
         setChosenSubId(currentOk.id)
       } else if (eligibleFirst) {
@@ -2636,9 +2678,16 @@ function SuperBotsConsentModal({
         setChosenSubId('')
       }
     } catch (e: any) {
+      if (seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
+        return
+      }
+      setCtx(null)
+      setChosenSubId('')
       setErrMsg(e.message || '查询授权请求失败')
     } finally {
-      setLoading(false)
+      if (seq === requestSeqRef.current && currentCodeRef.current === clean) {
+        setLoading(false)
+      }
     }
   }
 
@@ -2648,23 +2697,35 @@ function SuperBotsConsentModal({
     }
   }, [initialCode])
 
-  const selectedInst = ctx?.instances.find((x) => x.id === chosenSubId) || null
-  const canApprove = Boolean(ctx?.found && ctx.status === 'pending' && selectedInst?.eligible && !busy)
-  const canDeny = Boolean(ctx?.found && ctx.status === 'pending' && !busy)
+  const normalizedInputCode = normalizeConsentCode(userCode)
+  const responseUserCode = normalizeConsentCode(ctx?.user_code || '')
+  const ctxMatchesInput = Boolean(
+    ctx &&
+    normalizedInputCode.length === 8 &&
+    (!ctx.found ? !responseUserCode || responseUserCode === normalizedInputCode : responseUserCode === normalizedInputCode)
+  )
+  const canActOnCtx = Boolean(ctxMatchesInput && ctx?.found && ctx.status === 'pending' && !loading && !busy)
+  const selectedInst = ctxMatchesInput ? ctx?.instances.find((x) => x.id === chosenSubId) || null : null
+  const canApprove = Boolean(canActOnCtx && selectedInst?.eligible)
+  const canDeny = canActOnCtx
 
   const handleApprove = async () => {
     if (!canApprove || !ctx) return
+    const targetCode = normalizeConsentCode(ctx.user_code || '')
+    if (!targetCode || targetCode !== normalizeConsentCode(userCode)) return
     setBusy(true)
     setErrMsg('')
     try {
-      const res = await api.approveSuperBotsConsent(ctx.user_code, chosenSubId)
+      const res = await api.approveSuperBotsConsent(targetCode, chosenSubId)
       notify(`已批准 SuperBots 接入「${res.account_label || res.wechat_account_name || '所选客服实例'}」`)
       onCompleted(res.subscription_id)
     } catch (e: any) {
       const msg = e.message || '批准授权失败'
       setErrMsg(msg)
       notify(msg)
-      await fetchConsent(ctx.user_code)
+      if (currentCodeRef.current === targetCode) {
+        await fetchConsent(targetCode)
+      }
     } finally {
       setBusy(false)
     }
@@ -2672,10 +2733,12 @@ function SuperBotsConsentModal({
 
   const handleDeny = async () => {
     if (!canDeny || !ctx) return
+    const targetCode = normalizeConsentCode(ctx.user_code || '')
+    if (!targetCode || targetCode !== normalizeConsentCode(userCode)) return
     setBusy(true)
     setErrMsg('')
     try {
-      await api.denySuperBotsConsent(ctx.user_code)
+      await api.denySuperBotsConsent(targetCode)
       notify('已拒绝并取消本次 SuperBots 授权')
       onCompleted()
     } catch (e: any) {
@@ -2687,7 +2750,7 @@ function SuperBotsConsentModal({
     }
   }
 
-  const statusText = !ctx
+  const statusText = !ctx || !ctxMatchesInput
     ? ''
     : !ctx.found
     ? '未找到对应授权核对码，请核对后重试或在 SuperBots 重新发起'
@@ -2714,7 +2777,7 @@ function SuperBotsConsentModal({
           {canDeny && (
             <button
               type="button"
-              disabled={busy}
+              disabled={!canDeny || busy}
               onClick={handleDeny}
               className="tl-btn-danger rounded-xl px-4 py-2 text-xs disabled:opacity-50"
             >
@@ -2738,20 +2801,21 @@ function SuperBotsConsentModal({
           <div className="flex gap-2">
             <input
               value={userCode}
-              onChange={(e) => setUserCode(e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8))}
+              disabled={busy}
+              onChange={(e) => handleUserCodeChange(e.target.value)}
               placeholder="例如：ABCDEFGH"
               className="tl-input bg-white font-mono text-base font-bold tracking-[0.2em]"
             />
             <button
               type="button"
-              disabled={loading || userCode.length < 8}
+              disabled={loading || busy || userCode.length < 8}
               onClick={() => fetchConsent(userCode)}
               className="tl-btn-secondary shrink-0 rounded-xl px-4 text-xs disabled:opacity-45"
             >
               {loading ? '核对中...' : '核对'}
             </button>
           </div>
-          {ctx && (
+          {ctx && ctxMatchesInput && (
             <div className={`mt-2 text-xs font-medium ${ctx.found && ctx.status === 'pending' ? 'text-emerald-700' : 'text-rose-600'}`}>
               {statusText}
             </div>
@@ -2764,7 +2828,7 @@ function SuperBotsConsentModal({
           </div>
         )}
 
-        {ctx && (
+        {ctx && ctxMatchesInput && (
           <>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/50 p-3.5">
