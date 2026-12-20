@@ -2150,4 +2150,281 @@ class WeChatOcrLiveVerificationTest {
             WeChatIsolationController.clearManagedProfile()
         }
     }
+
+    @Test
+    fun ocrConsentRestorePreservesInFlightDeliveriesAndHandlesPauseCancelTimeoutInvalidationAndSwitch() {
+        val live = WeChatLiveReceptionEngine()
+        val guardDecision = GuardDecision(
+            allowed = true,
+            source = WeChatWindowSource.PRIMARY_VERIFIED,
+            activeCloneSlot = WeChatSlot.PRIMARY.wire,
+            observedWechatId = "wxid_cs_primary",
+            inAppAccountVerified = true,
+        )
+        val okAck = JSONObject().put("ok", true).put("accepted", true)
+        val invalidAck = JSONObject().put("ok", false).put("accepted", false).put("error_code", "CONTACT_VERIFICATION_INVALID")
+        val consentInput = WindowObservationInput(
+            pkg = "com.android.systemui",
+            activity = ".MediaProjectionPermissionActivity",
+            windowTitle = "开始录制或投屏？",
+            windowId = 909,
+            nowMs = 300_350L,
+        )
+        val consentGuard = GuardDecision(allowed = false, source = WeChatWindowSource.NON_WECHAT)
+
+        fun sessionFor(id: String, title: String) = VerifiedContactSession(
+            verificationId = "v_$id",
+            role = ContactVerificationRole.CUSTOMER,
+            stableContactId = "wxid_$id",
+            displayTitle = title,
+            primaryWechatId = "wxid_cs_primary",
+            chatWindowTitle = title,
+            sourceProof = SOURCE_PROOF_OCR_CONTACT_PROFILE,
+            serverVerificationId = "ctv_$id",
+            subscriptionId = "sub_primary_1",
+            bindingVersion = 2,
+            verifiedAtMs = 300_000L,
+            expiresAtMs = 900_000L,
+        )
+
+        fun chatBlocks(title: String, vararg messages: Pair<String, Float>): List<OcrLineBlock> =
+            buildList {
+                add(OcrLineBlock(title, intArrayOf(380, 55, 620, 110)))
+                add(OcrLineBlock("初始基线", intArrayOf(150, 220, 420, 270)))
+                messages.forEachIndexed { idx, (text, conf) ->
+                    val top = 300 + idx * 80
+                    add(OcrLineBlock(text, intArrayOf(150, top, 520, top + 50), confidence = conf))
+                }
+                add(OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)))
+            }
+
+        val sessA = sessionFor("cust_a", "林女士")
+        val obs88 = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 300_100L)
+        val t1 = live.enableFromOcr(
+            ocrBlocks = chatBlocks("林女士"),
+            input = obs88,
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 300_100L,
+            explicitOneTimeUserConsent = true,
+        ).sessionToken
+        assertTrue(t1 > 0L)
+
+        val twoMsgBlocks = chatBlocks("林女士", "第一条" to 0.99f, "第二条" to 0.99f)
+        val queued = live.stepFromOcr(
+            ocrBlocks = twoMsgBlocks,
+            input = obs88.copy(nowMs = 300_200L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 300_200L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(2, queued.newlyQueuedCount)
+        val pendingPair = live.peekAllPending()
+        val m1 = pendingPair[0]
+        val m2 = pendingPair[1]
+
+        live.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 300_300L)
+        val suspended = live.step(
+            input = consentInput,
+            guardDecision = consentGuard,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 300_350L,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, suspended.status)
+        assertEquals("OCR_CONSENT_SUSPENDED", suspended.errorCode)
+
+        assertTrue(live.onLivePushOutcome(m1.dedupeKey, okAck, null, expectedSessionToken = t1).accepted)
+        assertEquals(1, live.getPendingCount())
+        assertEquals(1, live.getDeliveredCount())
+
+        assertTrue(
+            live.restoreOcrConsentIfMatching(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信",
+                windowId = 88,
+                nowMs = 300_500L,
+                expectedPrimaryWechatId = "wxid_cs_primary",
+                expectedStableContactId = sessA.stableContactId,
+                expectedServerVerificationId = sessA.serverVerificationId,
+                expectedSubscriptionId = "sub_primary_1",
+                expectedBindingVersion = 2,
+                enforceSubscriptionMatch = true,
+            )
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, live.getStatus())
+        assertEquals(1, live.getPendingCount())
+        assertEquals(1, live.getDeliveredCount())
+        assertEquals(m2.dedupeKey, live.peekNextPending()?.dedupeKey)
+        assertTrue(live.getStatusMessageZh().contains("1 条"))
+
+        assertTrue(live.onLivePushOutcome(m1.dedupeKey, okAck, null, expectedSessionToken = t1).accepted)
+        assertEquals(1, live.getDeliveredCount())
+        val rescanSame = live.stepFromOcr(
+            ocrBlocks = twoMsgBlocks,
+            input = obs88.copy(nowMs = 300_600L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 300_600L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(0, rescanSame.newlyQueuedCount)
+        assertEquals(1, live.getPendingCount())
+        assertEquals(1, live.getDeliveredCount())
+
+        assertTrue(live.onLivePushOutcome(m2.dedupeKey, okAck, null, expectedSessionToken = t1).accepted)
+        assertEquals(0, live.getPendingCount())
+        assertEquals(2, live.getDeliveredCount())
+
+        val m3Step = live.stepFromOcr(
+            ocrBlocks = chatBlocks("林女士", "第一条" to 0.99f, "第二条" to 0.99f, "第三条" to 0.99f),
+            input = obs88.copy(nowMs = 300_700L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 300_700L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(1, m3Step.newlyQueuedCount)
+        val m3 = live.peekNextPending()!!
+        val lowConfPause = live.stepFromOcr(
+            ocrBlocks = chatBlocks("林女士", "第一条" to 0.99f, "第二条" to 0.99f, "第三条" to 0.99f, "模糊" to 0.4f),
+            input = obs88.copy(nowMs = 300_800L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 300_800L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals("OCR_LOW_CONFIDENCE", lowConfPause.errorCode)
+        live.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 300_850L)
+        assertTrue(live.onLivePushOutcome(m3.dedupeKey, okAck, null, expectedSessionToken = t1).accepted)
+        assertTrue(live.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 300_900L))
+        assertEquals(LiveReceptionStatus.PAUSED, live.getStatus())
+        assertEquals("OCR_LOW_CONFIDENCE", live.snapshotState().errorCode)
+        assertEquals(0, live.getPendingCount())
+        assertEquals(3, live.getDeliveredCount())
+
+        val m4Step = live.stepFromOcr(
+            ocrBlocks = chatBlocks("林女士", "第一条" to 0.99f, "第二条" to 0.99f, "第三条" to 0.99f, "第四条" to 0.99f),
+            input = obs88.copy(nowMs = 301_000L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 301_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(1, m4Step.newlyQueuedCount)
+        val m4 = live.peekNextPending()!!
+        live.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 301_100L)
+        assertTrue(live.onLivePushOutcome(m4.dedupeKey, okAck, null, expectedSessionToken = t1).accepted)
+        assertTrue(live.expireOcrConsentSuspensionIfNeeded(nowMs = 330_000L))
+        assertEquals("OCR_CONSENT_TIMEOUT", live.snapshotState().errorCode)
+        assertEquals(0L, live.currentSessionToken())
+        assertEquals(4, live.getDeliveredCount())
+        assertTrue(live.onLivePushOutcome(m4.dedupeKey, okAck, null, expectedSessionToken = t1).staleSessionIgnored)
+        assertFalse(live.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 330_100L))
+
+        val t2 = live.enableFromOcr(
+            ocrBlocks = chatBlocks("林女士"),
+            input = obs88.copy(nowMs = 340_000L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 340_000L,
+            explicitOneTimeUserConsent = true,
+        ).sessionToken
+        assertTrue(t2 > t1)
+        val m5 = live.stepFromOcr(
+            ocrBlocks = chatBlocks("林女士", "取消前消息" to 0.99f),
+            input = obs88.copy(nowMs = 340_100L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 340_100L,
+            explicitOneTimeUserConsent = true,
+        ).let {
+            assertEquals(1, it.newlyQueuedCount)
+            live.peekNextPending()!!
+        }
+        live.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 340_200L)
+        assertTrue(live.cancelOcrConsentSuspension())
+        assertEquals("OCR_CONSENT_CANCELLED", live.snapshotState().errorCode)
+        assertTrue(live.onLivePushOutcome(m5.dedupeKey, okAck, null, expectedSessionToken = t2).staleSessionIgnored)
+        assertEquals(0, live.getDeliveredCount())
+
+        val t3 = live.enableFromOcr(
+            ocrBlocks = chatBlocks("林女士"),
+            input = obs88.copy(nowMs = 350_000L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 350_000L,
+            explicitOneTimeUserConsent = true,
+        ).sessionToken
+        val m6 = live.stepFromOcr(
+            ocrBlocks = chatBlocks("林女士", "失效前消息" to 0.99f),
+            input = obs88.copy(nowMs = 350_100L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 350_100L,
+            explicitOneTimeUserConsent = true,
+        ).let {
+            assertEquals(1, it.newlyQueuedCount)
+            live.peekNextPending()!!
+        }
+        live.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 350_200L)
+        live.step(consentInput.copy(nowMs = 350_250L), consentGuard, sessA, wsOnline = true, screenUnlocked = true, nowMs = 350_250L)
+        val invalidated = live.onLivePushOutcome(m6.dedupeKey, invalidAck, null, expectedSessionToken = t3)
+        assertTrue(invalidated.shouldInvalidateContactSession)
+        assertEquals(0L, live.currentSessionToken())
+        assertFalse(live.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 350_300L))
+        assertEquals("CONTACT_VERIFICATION_INVALID", live.snapshotState().errorCode)
+
+        val sessB = sessionFor("cust_b", "王先生")
+        val t4 = live.enableFromOcr(
+            ocrBlocks = chatBlocks("王先生"),
+            input = obs88.copy(nowMs = 360_000L),
+            guardDecision = guardDecision,
+            contactSession = sessB,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 360_000L,
+            explicitOneTimeUserConsent = true,
+        ).sessionToken
+        assertTrue(t4 > t3)
+        assertTrue(live.onLivePushOutcome(m6.dedupeKey, okAck, null, expectedSessionToken = t3).staleSessionIgnored)
+        assertEquals(t4, live.currentSessionToken())
+        assertEquals(0, live.getDeliveredCount())
+        live.stepFromOcr(
+            ocrBlocks = chatBlocks("王先生", "新会话消息" to 0.99f),
+            input = obs88.copy(nowMs = 360_100L),
+            guardDecision = guardDecision,
+            contactSession = sessB,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 360_100L,
+            explicitOneTimeUserConsent = true,
+        )
+        val m7 = live.peekNextPending()!!
+        assertTrue(live.onLivePushOutcome(m7.dedupeKey, okAck, null, expectedSessionToken = t4).accepted)
+        assertEquals(1, live.getDeliveredCount())
+        assertEquals(0, live.getPendingCount())
+    }
 }

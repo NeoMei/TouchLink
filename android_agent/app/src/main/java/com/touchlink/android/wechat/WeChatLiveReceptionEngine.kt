@@ -83,9 +83,6 @@ class WeChatLiveReceptionEngine {
         val anchorHistory: List<AnchorToken>,
         val lastObservedAnchors: List<ObservedAnchorItem>,
         val occurrenceCounts: Map<String, Int>,
-        val pendingQueue: List<LiveInboundMessage>,
-        val assignedDedupeKeys: Set<String>,
-        val deliveredDedupeKeys: Set<String>,
         val deliveredCount: Int,
         val recentScrollUpAtMs: Long,
         val pendingScrollUpWarning: Boolean,
@@ -182,9 +179,6 @@ class WeChatLiveReceptionEngine {
             anchorHistory = anchorHistory.toList(),
             lastObservedAnchors = lastObservedAnchors.map { it.copy(bounds = it.bounds.copyOf()) },
             occurrenceCounts = HashMap(occurrenceCounts),
-            pendingQueue = pendingQueue.toList(),
-            assignedDedupeKeys = LinkedHashSet(assignedDedupeKeys),
-            deliveredDedupeKeys = LinkedHashSet(deliveredDedupeKeys),
             deliveredCount = deliveredCount,
             recentScrollUpAtMs = recentScrollUpAtMs,
             pendingScrollUpWarning = pendingScrollUpWarning,
@@ -267,7 +261,8 @@ class WeChatLiveReceptionEngine {
             identityMismatch ||
             (snap.expectedWindowId > 0 && windowId > 0 && snap.expectedWindowId != windowId) ||
             snap.sessionToken <= 0L ||
-            (activeSessionToken != 0L && activeSessionToken != snap.sessionToken)
+            activeSessionToken != snap.sessionToken ||
+            activeReceptionSessionId != snap.receptionSessionId
         ) {
             if (status != LiveReceptionStatus.IDLE) {
                 pauseAndResetOnInvalidLocked(
@@ -281,8 +276,16 @@ class WeChatLiveReceptionEngine {
         activeSessionToken = snap.sessionToken
         activeReceptionSessionId = snap.receptionSessionId
         status = snap.status
-        statusMessageZh = snap.statusMessageZh
         lastErrorCode = snap.lastErrorCode
+        statusMessageZh = if (
+            snap.status == LiveReceptionStatus.ACTIVE &&
+            snap.lastErrorCode.isEmpty() &&
+            deliveredCount > snap.deliveredCount
+        ) {
+            "实时接待中 · 已确认接收 $deliveredCount 条"
+        } else {
+            snap.statusMessageZh
+        }
         activePrimaryWechatId = snap.activePrimaryWechatId
         activeStableContactId = snap.activeStableContactId
         activeServerVerificationId = snap.activeServerVerificationId
@@ -299,13 +302,6 @@ class WeChatLiveReceptionEngine {
         snap.lastObservedAnchors.forEach { lastObservedAnchors.add(it.copy(bounds = it.bounds.copyOf())) }
         occurrenceCounts.clear()
         occurrenceCounts.putAll(snap.occurrenceCounts)
-        pendingQueue.clear()
-        pendingQueue.addAll(snap.pendingQueue)
-        assignedDedupeKeys.clear()
-        assignedDedupeKeys.addAll(snap.assignedDedupeKeys)
-        deliveredDedupeKeys.clear()
-        deliveredDedupeKeys.addAll(snap.deliveredDedupeKeys)
-        deliveredCount = snap.deliveredCount
         recentScrollUpAtMs = snap.recentScrollUpAtMs
         pendingScrollUpWarning = snap.pendingScrollUpWarning
         true
