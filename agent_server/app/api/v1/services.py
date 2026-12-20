@@ -10,7 +10,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -2927,7 +2927,11 @@ async def put_wechat_cs_operator_relay_config(
     from app.services.wechat_operator_relay import update_operator_relay_config
 
     sub, actor = await _authenticate_channel_sub(
-        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+        request,
+        subscription_id=req.subscription_id,
+        authorization=authorization,
+        x_api_key=x_api_key,
+        allow_superbots_token=False,
     )
     if actor == "external_agent":
         raise HTTPException(status_code=403, detail="仅控制台会话 JWT 可修改操作员微信绑定配置")
@@ -2976,16 +2980,59 @@ async def list_wechat_cs_operator_relay_handles(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ):
-    from app.db.models import WeChatCsRelaySession
-    from app.services.wechat_operator_relay import serialize_relay_session
+    from app.db.models import WeChatCsCustomer, WeChatCsRelaySession, utcnow
+    from app.services.wechat_operator_relay import (
+        get_operator_relay_config,
+        is_relay_handle_active,
+        serialize_relay_session,
+    )
 
     sub, _ = await _authenticate_channel_sub(
         request, subscription_id=subscription_id, authorization=authorization, x_api_key=x_api_key
     )
     async with request.app.state.db.session_factory() as session:
-        stmt = select(WeChatCsRelaySession).where(WeChatCsRelaySession.subscription_id == sub.id)
-        if status.strip():
-            stmt = stmt.where(WeChatCsRelaySession.status == status.strip())
+        fresh_sub = await session.get(ServiceSubscription, sub.id) or sub
+        clean_status = status.strip()
+        stmt = select(WeChatCsRelaySession).where(WeChatCsRelaySession.subscription_id == fresh_sub.id)
+        if clean_status == "active_takeover":
+            cfg = get_operator_relay_config(fresh_sub)
+            if not cfg["enabled"] or cfg["binding_state"] != "bound" or not cfg["operator_id"]:
+                return {"items": []}
+            rows = list(
+                (
+                    await session.execute(
+                        stmt.where(WeChatCsRelaySession.status == "active_takeover").order_by(
+                            WeChatCsRelaySession.round_seq.desc()
+                        )
+                    )
+                ).scalars().all()
+            )
+            cust_ids = {r.customer_id for r in rows if r.customer_id}
+            cust_map: dict[str, WeChatCsCustomer] = {}
+            if cust_ids:
+                cust_rows = list(
+                    (
+                        await session.execute(
+                            select(WeChatCsCustomer).where(WeChatCsCustomer.id.in_(cust_ids))
+                        )
+                    ).scalars().all()
+                )
+                cust_map = {c.id: c for c in cust_rows}
+            now = utcnow()
+            active_rows = [
+                r
+                for r in rows
+                if is_relay_handle_active(
+                    r,
+                    sub=fresh_sub,
+                    cfg=cfg,
+                    cust=cust_map.get(r.customer_id),
+                    now=now,
+                )
+            ][:100]
+            return {"items": [serialize_relay_session(r) for r in active_rows]}
+        if clean_status:
+            stmt = stmt.where(WeChatCsRelaySession.status == clean_status)
         rows = list((await session.execute(stmt.order_by(WeChatCsRelaySession.round_seq.desc()).limit(100))).scalars().all())
         return {"items": [serialize_relay_session(r) for r in rows]}
 
@@ -3010,37 +3057,53 @@ async def issue_wechat_cs_operator_relay_handle(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ):
-    from app.services.wechat_operator_relay import get_operator_relay_config, issue_relay_handle, serialize_relay_session
+    from contextlib import nullcontext
+    from sqlalchemy import text
+    from app.services.wechat_operator_relay import (
+        get_operator_relay_config,
+        issue_relay_handle,
+        issue_relay_handle_serial_lock,
+        serialize_relay_session,
+    )
 
     sub, _ = await _authenticate_channel_sub(
         request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
     )
     if not (req.customer_name.strip() or req.customer_ref.strip() or req.stable_contact_id.strip()):
         raise HTTPException(status_code=422, detail="customer_name or customer_ref is required")
-    async with request.app.state.db.session_factory() as session:
-        fresh = await session.get(ServiceSubscription, sub.id)
-        if fresh is None:
-            raise HTTPException(status_code=404, detail="Subscription not found")
-        if not get_operator_relay_config(fresh)["enabled"]:
-            raise HTTPException(status_code=409, detail="OPERATOR_RELAY_DISABLED: 人工微信中继功能默认关闭")
-        try:
-            row = await issue_relay_handle(
-                session,
-                sub=fresh,
-                customer_name=req.customer_name,
-                customer_ref=req.customer_ref,
-                stable_contact_id=req.stable_contact_id,
-                is_group=req.is_group,
-                round_seq_hint=req.round_seq_hint,
-                ttl_sec=req.ttl_sec,
-                client_request_id=req.client_request_id,
-                pause_customer=req.pause_customer,
-                reason=req.reason,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc))
-        await session.commit()
-        return {"ok": True, "handle": serialize_relay_session(row)}
+    db = request.app.state.db
+    dialect = db.engine.dialect.name
+    lock_cm = issue_relay_handle_serial_lock(f"{id(db)}:{sub.id}") if dialect == "sqlite" else nullcontext()
+    async with lock_cm:
+        async with db.session_factory() as session:
+            if dialect == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            stmt = select(ServiceSubscription).where(ServiceSubscription.id == sub.id)
+            if dialect != "sqlite":
+                stmt = stmt.with_for_update()
+            fresh = (await session.execute(stmt)).scalar_one_or_none()
+            if fresh is None:
+                raise HTTPException(status_code=404, detail="Subscription not found")
+            if not get_operator_relay_config(fresh)["enabled"]:
+                raise HTTPException(status_code=409, detail="OPERATOR_RELAY_DISABLED: 人工微信中继功能默认关闭")
+            try:
+                row = await issue_relay_handle(
+                    session,
+                    sub=fresh,
+                    customer_name=req.customer_name,
+                    customer_ref=req.customer_ref,
+                    stable_contact_id=req.stable_contact_id,
+                    is_group=req.is_group,
+                    round_seq_hint=req.round_seq_hint,
+                    ttl_sec=req.ttl_sec,
+                    client_request_id=req.client_request_id,
+                    pause_customer=req.pause_customer,
+                    reason=req.reason,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+            await session.commit()
+            return {"ok": True, "handle": serialize_relay_session(row)}
 
 
 class IssueOperatorPairingRequest(BaseModel):
@@ -3115,7 +3178,7 @@ async def get_latest_wechat_cs_operator_relay_pairing(
 
 class ConfirmOperatorPairingRequest(BaseModel):
     subscription_id: str = ""
-    admin_confirmed_receipt: bool = False
+    admin_confirmed_receipt: StrictBool = False
     allow_simulated_identity: bool = False
 
 
@@ -3130,7 +3193,11 @@ async def confirm_wechat_cs_operator_relay_pairing(
     from app.services.wechat_operator_relay import confirm_operator_pairing, serialize_operator_pairing
 
     sub, _ = await _authenticate_channel_sub(
-        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+        request,
+        subscription_id=req.subscription_id,
+        authorization=authorization,
+        x_api_key=x_api_key,
+        allow_superbots_token=False,
     )
     async with request.app.state.db.session_factory() as session:
         fresh = await session.get(ServiceSubscription, sub.id)
@@ -3227,7 +3294,11 @@ async def ingest_wechat_cs_operator_relay_inbound(
     from app.services.wechat_operator_relay import handle_operator_message_event
 
     sub, _ = await _authenticate_channel_sub(
-        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+        request,
+        subscription_id=req.subscription_id,
+        authorization=authorization,
+        x_api_key=x_api_key,
+        allow_superbots_token=False,
     )
     return await handle_operator_message_event(
         request.app.state.db,
