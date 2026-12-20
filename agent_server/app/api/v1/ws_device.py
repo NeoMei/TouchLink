@@ -350,7 +350,7 @@ async def device_ws_endpoint(
                                     break
                         else:
                             await _safe_send_error(ws_hub, session_obj, req_id, -32010, "Session disconnected")
-                    elif evt.type in ("WECHAT_CHAT_BACKFILL", "WECHAT_CONTACT_VERIFIED"):
+                    elif evt.type == "WECHAT_CHAT_BACKFILL":
                         if not _enqueue_rpc_event(
                             ws_hub=ws_hub,
                             dispatcher=dispatcher,
@@ -359,6 +359,18 @@ async def device_ws_endpoint(
                             req_id=req_id,
                             event_type=evt.type,
                             payload=evt.payload,
+                        ):
+                            await _safe_send_error(ws_hub, session_obj, req_id, -32010, "Session disconnected")
+                    elif evt.type == "WECHAT_CONTACT_VERIFIED":
+                        if not _enqueue_rpc_event(
+                            ws_hub=ws_hub,
+                            dispatcher=dispatcher,
+                            device_id=device_id,
+                            session_obj=session_obj,
+                            req_id=req_id,
+                            event_type=evt.type,
+                            payload=evt.payload,
+                            enqueue_fn=ws_hub.enqueue_contact_verify_job,
                         ):
                             await _safe_send_error(ws_hub, session_obj, req_id, -32010, "Session disconnected")
                     else:
@@ -454,6 +466,7 @@ def _enqueue_rpc_event(
     req_id: Any,
     event_type: str,
     payload: dict[str, Any],
+    enqueue_fn=None,
 ) -> bool:
     async def _send_res(res_payload: dict[str, Any]) -> None:
         if req_id and not session_obj.closed and ws_hub.get_session(device_id) is session_obj:
@@ -481,7 +494,8 @@ def _enqueue_rpc_event(
             )
             await _send_res({"ok": False, "error_code": "DEVICE_EVENT_SERVER_ERROR"})
 
-    return ws_hub.enqueue_session_job(device_id, session_obj, _run_rpc_event)
+    target_enqueue = enqueue_fn or ws_hub.enqueue_session_job
+    return target_enqueue(device_id, session_obj, _run_rpc_event)
 
 
 def _enqueue_live_chat_event(

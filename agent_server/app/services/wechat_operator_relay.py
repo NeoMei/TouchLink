@@ -37,13 +37,15 @@ from app.services.wechat_cs_engine import (
     redact_sensitive_text,
 )
 from app.services.wechat_ui_locator import (
-    _iter_nodes,
-    _node_norm_center,
-    _uses_raw_pixel_bounds,
     device_exec_lock,
     find_chat_input_and_send,
+    has_unsent_chat_draft as _has_unsent_chat_draft,
     unwrap_observation,
     verify_message_displayed_in_chat,
+)
+from app.services.wechat_verified_chat_prepare import (
+    prepare_verified_private_chat,
+    should_prepare_operator_chat,
 )
 
 logger = logging.getLogger("agent_server.wechat_operator_relay")
@@ -1556,30 +1558,6 @@ async def _check_operator_receipt_guard(
     }
 
 
-def _has_unsent_chat_draft(obs: dict[str, Any] | None) -> bool:
-    inner = unwrap_observation(obs)
-    nodes, sw, sh = _iter_nodes(inner)
-    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
-    for n in nodes:
-        cls = str(n.get("cls") or "")
-        if "EditText" not in cls:
-            continue
-        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
-        if c is None or c[1] < 500:
-            continue
-        txt = str(n.get("text") or "").strip()
-        if not txt:
-            continue
-        hint = str(n.get("hint") or "").strip()
-        flags = {str(f).strip().lower() for f in (n.get("flags") or [])}
-        if hint and txt == hint:
-            continue
-        if "showing_hint" in flags or "hint" in flags:
-            continue
-        return True
-    return False
-
-
 async def send_operator_receipt(
     db,
     ws_hub,
@@ -1713,16 +1691,35 @@ async def send_operator_receipt(
                             clone_slot = pre_open_ctx["clone_slot"]
                             exp_wxid = pre_open_ctx["exp_wxid"]
                             exp_wxname = pre_open_ctx["exp_wxname"]
-                            ok_open, open_code, _, chat_obs = await smart_open_customer_chat(
+                            if not allow_device_verified_pairing and await should_prepare_operator_chat(
+                                db,
                                 ws_hub,
-                                dev_id,
-                                clone_slot,
-                                op_chat_name,
-                                expected_wechat_id=exp_wxid,
-                                expected_wechat_account_name=exp_wxname,
-                                expected_stable_contact_id=op_stable_id,
-                                require_verified_stable_contact=require_verified_op,
-                            )
+                                sub_id=sub.id,
+                                device_id=dev_id,
+                                allow_device_verified_pairing=allow_device_verified_pairing,
+                            ):
+                                ok_open, open_code, _, chat_obs = await prepare_verified_private_chat(
+                                    ws_hub,
+                                    device_id=dev_id,
+                                    subscription_id=sub.id,
+                                    binding_version=int(pre_open_ctx["binding_version"]),
+                                    verified_wechat_id=exp_wxid,
+                                    expected_wechat_account_name=exp_wxname,
+                                    stable_contact_id=op_stable_id,
+                                    display_name=op_chat_name,
+                                    role="operator",
+                                )
+                            else:
+                                ok_open, open_code, _, chat_obs = await smart_open_customer_chat(
+                                    ws_hub,
+                                    dev_id,
+                                    clone_slot,
+                                    op_chat_name,
+                                    expected_wechat_id=exp_wxid,
+                                    expected_wechat_account_name=exp_wxname,
+                                    expected_stable_contact_id=op_stable_id,
+                                    require_verified_stable_contact=require_verified_op,
+                                )
                             if not ok_open:
                                 delivery_status = "failed"
                                 error_code = open_code

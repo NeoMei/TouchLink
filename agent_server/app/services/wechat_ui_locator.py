@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import time
-from typing import Any, Iterable
+from typing import Any
+from typing import Iterable
+import uuid
 
 from app.core.protocol import ObservationEnvelope, UiNode
 
@@ -16,6 +19,12 @@ from app.core.protocol import ObservationEnvelope, UiNode
 class _DeviceOwner:
     owner: str
     acquired_at: float
+    hold_id: str = ""
+
+
+_HELD_DEVICE_LOCKS: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "held_device_locks", default=None
+)
 
 
 class DeviceExecutionLock:
@@ -45,7 +54,11 @@ class DeviceExecutionLock:
             existing = self._owners.get(device_id)
             if existing is not None:
                 return False, existing.owner
-            self._owners[device_id] = _DeviceOwner(owner=owner, acquired_at=time.monotonic())
+            self._owners[device_id] = _DeviceOwner(
+                owner=owner,
+                acquired_at=time.monotonic(),
+                hold_id=uuid.uuid4().hex,
+            )
             return True, ""
 
     async def release(self, device_id: str, owner: str) -> None:
@@ -61,9 +74,14 @@ class DeviceExecutionLock:
         ok, holder = await self.try_acquire(device_id, owner)
         if not ok:
             raise RuntimeError(f"DEVICE_BUSY:{holder}")
+        held_prev = _HELD_DEVICE_LOCKS.get() or {}
+        owner_rec = self._owners.get(device_id)
+        hold_id = owner_rec.hold_id if owner_rec is not None else ""
+        token = _HELD_DEVICE_LOCKS.set({**held_prev, device_id: hold_id})
         try:
             yield
         finally:
+            _HELD_DEVICE_LOCKS.reset(token)
             await self.release(device_id, owner)
 
     @asynccontextmanager
@@ -91,12 +109,31 @@ class DeviceExecutionLock:
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"DEVICE_BUSY:{holder}")
                 await asyncio.sleep(0.05)
+            held_prev = _HELD_DEVICE_LOCKS.get() or {}
+            owner_rec = self._owners.get(device_id)
+            hold_id = owner_rec.hold_id if owner_rec is not None else ""
+            token = _HELD_DEVICE_LOCKS.set({**held_prev, device_id: hold_id})
             try:
                 yield
             finally:
+                _HELD_DEVICE_LOCKS.reset(token)
                 await self.release(device_id, owner)
         finally:
             q_lock.release()
+
+    @asynccontextmanager
+    async def ensure_serial_hold(self, device_id: str, owner: str, wait_timeout_sec: float = 20.0):
+        if not device_id:
+            yield
+            return
+        held = _HELD_DEVICE_LOCKS.get() or {}
+        held_id = held.get(device_id, "")
+        owner_rec = self._owners.get(device_id)
+        if held_id and owner_rec is not None and owner_rec.hold_id == held_id:
+            yield
+            return
+        async with self.serial_hold(device_id, owner, wait_timeout_sec=wait_timeout_sec):
+            yield
 
 
 device_exec_lock = DeviceExecutionLock()
@@ -448,6 +485,10 @@ def verify_chat_title(
     return False, top_texts[0]
 
 
+def _is_send_button_cls(cls: str) -> bool:
+    return "button" in (cls or "").strip().lower()
+
+
 def find_chat_input_and_send(
     obs: ObservationEnvelope | dict[str, Any] | None,
 ) -> tuple[tuple[int, int], tuple[int, int]]:
@@ -466,10 +507,71 @@ def find_chat_input_and_send(
             continue
         if "EditText" in cls and c[1] >= 500:
             input_pos = c
-        if (txt in ("发送", "Send") or desc in ("发送", "Send")) and c[1] >= 480 and c[0] >= 750:
+        if _is_send_button_cls(cls) and (txt in ("发送", "Send") or desc in ("发送", "Send")) and c[1] >= 480 and c[0] >= 750:
             send_pos = c
 
     return (input_pos or (420, 948)), (send_pos or (935, 948))
+
+
+def inspect_chat_input_state(
+    obs: ObservationEnvelope | dict[str, Any] | None,
+) -> dict[str, Any]:
+    inner = unwrap_observation(obs)
+    nodes, sw, sh = _iter_nodes(inner)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
+    input_candidates: list[dict[str, Any]] = []
+    send_candidates: list[tuple[int, int]] = []
+
+    for n in nodes:
+        cls = str(n.get("cls") or "")
+        flags = {str(f).strip().lower() for f in (n.get("flags") or [])}
+        raw_txt = str(n.get("text") or "")
+        label_txt = raw_txt.strip()
+        desc = str(n.get("desc") or "").strip()
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
+        if c is None:
+            continue
+        if ("EditText" in cls or "editable" in flags) and c[1] >= 500:
+            is_hint = not raw_txt or "showing_hint" in flags
+            effective_text = "" if is_hint else raw_txt
+            b = n.get("bounds")
+            nt, nb = (
+                (int(round(int(b[1]) * 1000.0 / sh)), int(round(int(b[3]) * 1000.0 / sh)))
+                if raw_px
+                else (int(b[1]), int(b[3]))
+            )
+            input_candidates.append(
+                {
+                    "pos": c,
+                    "top": nt,
+                    "bot": nb,
+                    "effective_text": effective_text,
+                    "has_draft": bool(effective_text),
+                    "disabled": "disabled" in flags,
+                }
+            )
+        if _is_send_button_cls(cls) and (label_txt in ("发送", "Send") or desc in ("发送", "Send")) and c[1] >= 480 and c[0] >= 750 and "disabled" not in flags:
+            send_candidates.append(c)
+
+    single_input = input_candidates[0] if len(input_candidates) == 1 and not input_candidates[0]["disabled"] else None
+    if single_input is not None:
+        send_candidates = [
+            sc
+            for sc in send_candidates
+            if sc[0] > single_input["pos"][0] and (single_input["top"] - 40) <= sc[1] <= (single_input["bot"] + 40)
+        ]
+    return {
+        "input_count": len(input_candidates),
+        "input_pos": single_input["pos"] if single_input is not None else None,
+        "has_draft": any(item["has_draft"] for item in input_candidates),
+        "input_text": single_input["effective_text"] if single_input is not None else "",
+        "send_count": len(send_candidates),
+        "send_pos": send_candidates[0] if len(send_candidates) == 1 else None,
+    }
+
+
+def has_unsent_chat_draft(obs: ObservationEnvelope | dict[str, Any] | None) -> bool:
+    return bool(inspect_chat_input_state(obs)["has_draft"])
 
 
 def verify_message_displayed_in_chat(
@@ -506,7 +608,7 @@ def verify_message_displayed_in_chat(
             if target == txt or (len(snippet) >= 4 and snippet in txt):
                 still_in_input = True
             continue
-        if c is not None and 130 <= c[1] <= 900:
+        if not _is_send_button_cls(cls) and c is not None and 130 <= c[1] <= 900:
             if target in txt or (len(snippet) >= 4 and snippet in txt):
                 bubble_matched = True
 

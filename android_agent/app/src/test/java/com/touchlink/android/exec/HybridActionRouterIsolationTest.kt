@@ -27,10 +27,12 @@ class HybridActionRouterIsolationTest {
     private class FakeA11yNode(
         override val isPassword: Boolean = false,
         override val text: String = "",
+        override val isShowingHintText: Boolean = false,
     ) : A11yNodeHandle {
         var performActionCalls = 0
         var clickUpTreeCalls = 0
         var setTextCalls = 0
+        val setTexts = mutableListOf<String>()
         var imeEnterCalls = 0
         var lastActionId = -1
         var recycled = false
@@ -51,6 +53,7 @@ class HybridActionRouterIsolationTest {
 
         override fun setNodeText(text: String): Boolean {
             setTextCalls++
+            setTexts.add(text)
             return true
         }
 
@@ -1047,5 +1050,83 @@ class HybridActionRouterIsolationTest {
             ExecPolicy(executor = "auto", humanize = HumanizeMode.OFF, jitterMinMs = 0L, jitterMaxMs = 0L),
         )
         assertTrue(okNonWechat.ok)
+    }
+
+    @Test
+    fun setTextRespectsShowingHintAndRawWhitespaceDraftConsistency() = runBlocking {
+        val h = createHarness(verifyPrimary = true, verifyContact = true)
+        val policy = ExecPolicy(executor = "a11y", fallback = "none", humanize = HumanizeMode.OFF, jitterMinMs = 0L, jitterMaxMs = 0L)
+
+        val hintClearNode = FakeA11yNode(text = "输入消息", isShowingHintText = true)
+        h.a11yBridge.matchedNode = hintClearNode
+        val resHintClear = h.router.execute(
+            JSONObject()
+                .put("type", "set_text")
+                .put("text", "新回复")
+                .put("clear_first", true)
+                .put("expected_stable_contact_id", "wxid_lin_1")
+                .put("require_verified_stable_contact", true),
+            policy,
+        )
+        assertTrue(resHintClear.ok)
+        assertEquals(listOf("新回复"), hintClearNode.setTexts)
+
+        val hintAppendNode = FakeA11yNode(text = "输入消息", isShowingHintText = true)
+        h.a11yBridge.matchedNode = hintAppendNode
+        val resHintAppend = h.router.execute(
+            JSONObject()
+                .put("type", "set_text")
+                .put("text", "新回复")
+                .put("clear_first", false)
+                .put("append", true)
+                .put("expected_stable_contact_id", "wxid_lin_1")
+                .put("require_verified_stable_contact", true),
+            policy,
+        )
+        assertTrue(resHintAppend.ok)
+        assertEquals(listOf("新回复"), hintAppendNode.setTexts)
+
+        val sameTextDraftNode = FakeA11yNode(text = "输入消息", isShowingHintText = false)
+        h.a11yBridge.matchedNode = sameTextDraftNode
+        val resSameClear = h.router.execute(
+            JSONObject()
+                .put("type", "set_text")
+                .put("text", "新回复")
+                .put("clear_first", true)
+                .put("expected_stable_contact_id", "wxid_lin_1")
+                .put("require_verified_stable_contact", true),
+            policy,
+        )
+        assertTrue(resSameClear.ok)
+        assertEquals(listOf("", "新回复"), sameTextDraftNode.setTexts)
+
+        val wsDraftClearNode = FakeA11yNode(text = " \n ", isShowingHintText = false)
+        h.a11yBridge.matchedNode = wsDraftClearNode
+        val resWsClear = h.router.execute(
+            JSONObject()
+                .put("type", "set_text")
+                .put("text", "新回复")
+                .put("clear_first", true)
+                .put("expected_stable_contact_id", "wxid_lin_1")
+                .put("require_verified_stable_contact", true),
+            policy,
+        )
+        assertTrue(resWsClear.ok)
+        assertEquals(listOf("", "新回复"), wsDraftClearNode.setTexts)
+
+        val wsDraftAppendNode = FakeA11yNode(text = " \n ", isShowingHintText = false)
+        h.a11yBridge.matchedNode = wsDraftAppendNode
+        val resWsAppend = h.router.execute(
+            JSONObject()
+                .put("type", "set_text")
+                .put("text", "新回复")
+                .put("clear_first", false)
+                .put("append", true)
+                .put("expected_stable_contact_id", "wxid_lin_1")
+                .put("require_verified_stable_contact", true),
+            policy,
+        )
+        assertTrue(resWsAppend.ok)
+        assertEquals(listOf(" \n 新回复"), wsDraftAppendNode.setTexts)
     }
 }
