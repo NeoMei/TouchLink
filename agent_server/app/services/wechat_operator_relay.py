@@ -19,7 +19,6 @@ from app.db.models import (
     Device,
     ServiceSubscription,
     WeChatCsCustomer,
-    WeChatCsEventLog,
     WeChatCsInboundEvent,
     WeChatCsOperatorCommand,
     WeChatCsOperatorMessage,
@@ -810,7 +809,10 @@ async def build_customer_history_report(
     else:
         cust_filter = or_(
             WeChatCsInboundEvent.customer_id == cust.id,
-            WeChatCsInboundEvent.customer_name == cust.customer_name,
+            and_(
+                WeChatCsInboundEvent.customer_id == "",
+                WeChatCsInboundEvent.customer_name == cust.customer_name,
+            ),
         )
     events = list(
         (
@@ -870,45 +872,6 @@ async def build_customer_history_report(
                     "ts": ev.occurred_at.isoformat() if ev.occurred_at else None,
                 }
             )
-
-    if not messages:
-        logs = list(
-            (
-                await session.execute(
-                    select(WeChatCsEventLog)
-                    .where(
-                        WeChatCsEventLog.subscription_id == sub.id,
-                        WeChatCsEventLog.customer_name == cust.customer_name,
-                    )
-                    .order_by(WeChatCsEventLog.created_at.desc())
-                    .limit(limit)
-                )
-            ).scalars().all()
-        )
-        logs.reverse()
-        for lg in logs:
-            if lg.incoming_text:
-                messages.append(
-                    {
-                        "seq": 0,
-                        "direction": "inbound",
-                        "msg_type": lg.msg_type or "text",
-                        "text": redact_sensitive_text(lg.incoming_text),
-                        "source": "audit_log",
-                        "ts": lg.created_at.isoformat() if lg.created_at else None,
-                    }
-                )
-            if lg.reply_text and lg.status in ("replied", "ui_displayed", "escalated"):
-                messages.append(
-                    {
-                        "seq": 0,
-                        "direction": "outbound",
-                        "msg_type": "text",
-                        "text": redact_sensitive_text(lg.reply_text),
-                        "source": "audit_log",
-                        "ts": lg.created_at.isoformat() if lg.created_at else None,
-                    }
-                )
 
     if visible_messages:
         sources.append("visible_window")
