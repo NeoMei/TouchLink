@@ -193,6 +193,7 @@ export function WeChatCsPanel({
   const pendingForegroundSeqRef = useRef<number | null>(null)
   const silentReqSeqRef = useRef(0)
   const managerReqSeqRef = useRef(0)
+  const pendingManagerReqRef = useRef<{ seq: number; subId: string; epoch: number } | null>(null)
   const sbStatusReqSeqRef = useRef(0)
   const managedStatusReqSeqRef = useRef(0)
   const managerCardRef = useRef<HTMLDivElement | null>(null)
@@ -347,6 +348,7 @@ export function WeChatCsPanel({
     managedStatusReqSeqRef.current += 1
     sbStatusReqSeqRef.current += 1
     managerReqSeqRef.current += 1
+    pendingManagerReqRef.current = null
     logsReqSeqRef.current += 1
     saveSeqRef.current += 1
     rotateTokenSeqRef.current += 1
@@ -359,6 +361,7 @@ export function WeChatCsPanel({
     setSbStatus(null)
     setManagerRelayCfg(null)
     setManagerLatestPairing(null)
+    setManagerLoading(false)
     setManagerTargetError('')
     setManagerHighlighted(false)
     setFreshMcpToken('')
@@ -373,13 +376,32 @@ export function WeChatCsPanel({
     setLogPage(1)
   }
 
-  const loadManagerState = async (targetSubId: string, silent = false) => {
+  const loadManagerState = async (targetSubId: string, silent = false, skipIfInFlight = silent) => {
     if (!targetSubId) {
-      setManagerRelayCfg(null)
-      setManagerLatestPairing(null)
+      if (!activeSubIdRef.current) {
+        managerReqSeqRef.current += 1
+        pendingManagerReqRef.current = null
+        setManagerRelayCfg(null)
+        setManagerLatestPairing(null)
+        setManagerLoading(false)
+      }
+      return
+    }
+    if (activeSubIdRef.current !== targetSubId || selectedSubIdRef.current !== targetSubId) {
+      return
+    }
+    const reqEpoch = instanceEpochRef.current
+    const inFlight = pendingManagerReqRef.current
+    if (skipIfInFlight && inFlight && inFlight.subId === targetSubId && inFlight.epoch === reqEpoch) {
       return
     }
     const seq = ++managerReqSeqRef.current
+    pendingManagerReqRef.current = { seq, subId: targetSubId, epoch: reqEpoch }
+    const isCurrentRequest = () =>
+      seq === managerReqSeqRef.current &&
+      instanceEpochRef.current === reqEpoch &&
+      activeSubIdRef.current === targetSubId &&
+      selectedSubIdRef.current === targetSubId
     if (!silent) {
       setManagerLoading(true)
     }
@@ -388,7 +410,7 @@ export function WeChatCsPanel({
         api.getOperatorRelayConfig(targetSubId),
         api.getLatestOperatorPairing(targetSubId),
       ])
-      if (seq !== managerReqSeqRef.current || selectedSubIdRef.current !== targetSubId) {
+      if (!isCurrentRequest()) {
         return
       }
       if (cfgRes.subscription_id !== targetSubId || pairRes.subscription_id !== targetSubId) {
@@ -401,7 +423,7 @@ export function WeChatCsPanel({
       setManagerLatestPairing(pairRes)
       setManagerTargetError('')
     } catch {
-      if (seq !== managerReqSeqRef.current || selectedSubIdRef.current !== targetSubId) {
+      if (!isCurrentRequest()) {
         return
       }
       setManagerRelayCfg(null)
@@ -410,7 +432,8 @@ export function WeChatCsPanel({
         setManagerTargetError('无法读取该客服实例的客户经理配置，已暂停操作。')
       }
     } finally {
-      if (seq === managerReqSeqRef.current && selectedSubIdRef.current === targetSubId && !silent) {
+      if (isCurrentRequest()) {
+        pendingManagerReqRef.current = null
         setManagerLoading(false)
       }
     }
@@ -1205,7 +1228,7 @@ export function WeChatCsPanel({
         latestPairingData={managerLatestPairing}
         loading={managerLoading}
         highlighted={managerHighlighted}
-        onUpdated={() => loadManagerState(sub.id, true)}
+        onUpdated={() => loadManagerState(sub.id, true, false)}
         notify={notify}
       />
 
