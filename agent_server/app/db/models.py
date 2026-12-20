@@ -842,3 +842,6 @@ class WeChatCsChannelGrant(Base):
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+from app.db.wechat_cs_assignment_models import WeChatCsManagedDeviceAssignment

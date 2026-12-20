@@ -41,10 +41,12 @@ import {
   WeChatCsLog,
   WeChatCsRule,
   WeChatCsWorkspace,
+  WeChatManagedDeviceAssignmentStatus,
 } from '../api'
 import { fmtTime } from '../formatters'
 import { TlModal, TlSegmentedTabs, TlSelect, TlSelectOption, TlSwitch } from './UiPrimitives'
 import { WeChatManagerRelayCard } from './WeChatManagerRelayCard'
+import { WeChatDeviceAssignmentCard } from './WeChatDeviceAssignmentCard'
 
 const PLAN_LABELS: Record<string, string> = {
   trial: '免费体验版',
@@ -173,6 +175,7 @@ export function WeChatCsPanel({
   const [freshMcpToken, setFreshMcpToken] = useState('')
   const [showNewInstanceModal, setShowNewInstanceModal] = useState(false)
   const [sbStatus, setSbStatus] = useState<SuperBotsGrantStatus | null>(null)
+  const [managedDeviceStatus, setManagedDeviceStatus] = useState<WeChatManagedDeviceAssignmentStatus | null>(null)
   const [showSuperBotsModal, setShowSuperBotsModal] = useState(() => Boolean(superbotsCode))
   const [revokingSuperBots, setRevokingSuperBots] = useState(false)
   const [managerRelayCfg, setManagerRelayCfg] = useState<OperatorRelayConfigResponse | null>(null)
@@ -182,8 +185,11 @@ export function WeChatCsPanel({
   const [managerHighlighted, setManagerHighlighted] = useState(false)
   const selectedSubIdRef = useRef(selectedSubId)
   selectedSubIdRef.current = selectedSubId
+  const activeSubIdRef = useRef(selectedSubId)
   const workspaceReqSeqRef = useRef(0)
   const managerReqSeqRef = useRef(0)
+  const sbStatusReqSeqRef = useRef(0)
+  const managedStatusReqSeqRef = useRef(0)
   const managerCardRef = useRef<HTMLDivElement | null>(null)
   const scrolledMgrSubRef = useRef('')
 
@@ -251,6 +257,21 @@ export function WeChatCsPanel({
   const [logsLoading, setLogsLoading] = useState(false)
   const LOG_PAGE_SIZE = 20
 
+  const switchInstance = (nextSubId: string) => {
+    activeSubIdRef.current = nextSubId
+    selectedSubIdRef.current = nextSubId
+    managedStatusReqSeqRef.current += 1
+    sbStatusReqSeqRef.current += 1
+    managerReqSeqRef.current += 1
+    setSelectedSubId(nextSubId)
+    setManagedDeviceStatus(null)
+    setSbStatus(null)
+    setManagerRelayCfg(null)
+    setManagerLatestPairing(null)
+    setManagerTargetError('')
+    setManagerHighlighted(false)
+  }
+
   const loadManagerState = async (targetSubId: string, silent = false) => {
     if (!targetSubId) {
       setManagerRelayCfg(null)
@@ -296,6 +317,7 @@ export function WeChatCsPanel({
 
   const loadWorkspace = async (silent = false, targetSubId = selectedSubIdRef.current) => {
     const reqSeq = ++workspaceReqSeqRef.current
+    const requestedSubId = targetSubId
     if (!silent) {
       setLoading(true)
       setLoadErr('')
@@ -311,15 +333,55 @@ export function WeChatCsPanel({
         setManagerTargetError('未找到指定的客服实例，已禁止操作以防误改其他客服。')
         return
       }
-      setWs(data)
       const effectiveSubId = loadedId || targetSubId
+      if (
+        requestedSubId &&
+        activeSubIdRef.current &&
+        activeSubIdRef.current !== requestedSubId &&
+        effectiveSubId !== activeSubIdRef.current
+      ) {
+        return
+      }
+      if (effectiveSubId) {
+        activeSubIdRef.current = effectiveSubId
+      }
+      setWs(data)
       if (loadedId) {
         selectedSubIdRef.current = loadedId
         setSelectedSubId(loadedId)
         if (subStorageKey) sessionStorage.setItem(subStorageKey, loadedId)
       }
       if (effectiveSubId) {
-        api.getSuperBotsStatus(effectiveSubId).then(setSbStatus).catch(() => {})
+        const sbSeq = ++sbStatusReqSeqRef.current
+        const mdSeq = ++managedStatusReqSeqRef.current
+        api
+          .getSuperBotsStatus(effectiveSubId)
+          .then((res) => {
+            if (
+              sbStatusReqSeqRef.current === sbSeq &&
+              activeSubIdRef.current === effectiveSubId &&
+              res.subscription_id === effectiveSubId
+            ) {
+              setSbStatus(res)
+            }
+          })
+          .catch(() => {})
+        api
+          .getManagedDeviceAssignmentStatus(effectiveSubId)
+          .then((res) => {
+            if (
+              managedStatusReqSeqRef.current === mdSeq &&
+              activeSubIdRef.current === effectiveSubId &&
+              res.subscription_id === effectiveSubId
+            ) {
+              setManagedDeviceStatus(res)
+            }
+          })
+          .catch(() => {
+            if (managedStatusReqSeqRef.current === mdSeq && activeSubIdRef.current === effectiveSubId) {
+              setManagedDeviceStatus((prev) => (prev && prev.subscription_id === effectiveSubId ? prev : null))
+            }
+          })
         loadManagerState(effectiveSubId, silent)
       }
       if (
@@ -371,8 +433,7 @@ export function WeChatCsPanel({
           setManagerTargetError('未找到链接指定的客服实例，或当前登录账号无权查看该实例，已禁止操作以防误改其他客服。')
         } else if (targetSubId && subStorageKey && sessionStorage.getItem(subStorageKey) === targetSubId) {
           sessionStorage.removeItem(subStorageKey)
-          selectedSubIdRef.current = ''
-          setSelectedSubId('')
+          switchInstance('')
           loadWorkspace(false, '')
           return
         }
@@ -409,11 +470,7 @@ export function WeChatCsPanel({
     const storedSubId = subStorageKey ? sessionStorage.getItem(subStorageKey) || '' : ''
     const nextTarget = managerSubscriptionId || selectedSubIdRef.current || storedSubId
     if (managerSubscriptionId && selectedSubIdRef.current !== managerSubscriptionId) {
-      setManagerRelayCfg(null)
-      setManagerLatestPairing(null)
-      setManagerTargetError('')
-      selectedSubIdRef.current = managerSubscriptionId
-      setSelectedSubId(managerSubscriptionId)
+      switchInstance(managerSubscriptionId)
     }
     loadWorkspace(false, nextTarget)
   }, [userId, managerSubscriptionId])
@@ -440,6 +497,7 @@ export function WeChatCsPanel({
   }, [subTab, selectedSubId])
 
   const saveConfig = async (override?: Record<string, any>) => {
+    const targetSubId = selectedSubId
     setSavingCfg(true)
     try {
       await api.updateWeChatCsConfig(
@@ -473,10 +531,12 @@ export function WeChatCsPanel({
           },
           ...override,
         },
-        selectedSubId,
+        targetSubId,
       )
       notify('微信客服配置已保存')
-      loadWorkspace(false, selectedSubId)
+      if (!targetSubId || activeSubIdRef.current === targetSubId) {
+        loadWorkspace(false, targetSubId)
+      }
     } catch (e: any) {
       notify(e.message || '保存失败')
     } finally {
@@ -663,6 +723,36 @@ export function WeChatCsPanel({
 
   const instances = ws.instances && ws.instances.length > 0 ? ws.instances : [sub]
   const totalLogPages = Math.max(1, Math.ceil(logTotal / LOG_PAGE_SIZE))
+  const effectiveCardSubId = selectedSubId || sub.id
+  const scopedSbStatus =
+    sbStatus && sbStatus.subscription_id === effectiveCardSubId
+      ? sbStatus
+      : null
+  const scopedManagedStatus =
+    managedDeviceStatus && managedDeviceStatus.subscription_id === effectiveCardSubId
+      ? managedDeviceStatus
+      : null
+  const assignmentConfigKey = [
+    effectiveCardSubId,
+    sub.id,
+    sub.account_label || '',
+    sub.bound_device_id || '',
+    sub.wechat_id || '',
+    sub.wechat_account_name || '',
+    sub.wechat_clone_slot || 'primary',
+    String(sub.binding_version || 1),
+    sub.mode,
+    String(Boolean(sub.external_reply_only)),
+    sbStatus?.subscription_id === effectiveCardSubId ? String(Boolean(sbStatus.authorized)) : '',
+    sbStatus?.subscription_id === effectiveCardSubId ? sbStatus.grant?.id || '' : '',
+    accountLabel,
+    boundDevId,
+    wechatId,
+    wechatName,
+    cloneSlot,
+    mode,
+    String(externalReplyOnly),
+  ].join('|')
 
   const handleRevokeSuperBots = async () => {
     setRevokingSuperBots(true)
@@ -721,12 +811,7 @@ export function WeChatCsPanel({
                 type="button"
                 onClick={() => {
                   setFreshMcpToken('')
-                  setManagerRelayCfg(null)
-                  setManagerLatestPairing(null)
-                  setManagerTargetError('')
-                  setManagerHighlighted(false)
-                  selectedSubIdRef.current = inst.id
-                  setSelectedSubId(inst.id)
+                  switchInstance(inst.id)
                   if (subStorageKey) sessionStorage.setItem(subStorageKey, inst.id)
                   if (managerSubscriptionId) {
                     onSelectManagerSubscription?.(inst.id)
@@ -795,9 +880,14 @@ export function WeChatCsPanel({
               {sub.expires_at && (
                 <span className="text-[11px] text-slate-300">有效期至 {sub.expires_at.slice(0, 10)}</span>
               )}
-              {sbStatus?.authorized && (
+              {scopedSbStatus?.authorized && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-cyan-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
                   已授权 SuperBots
+                </span>
+              )}
+              {scopedManagedStatus?.enabled && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                  已允许同步
                 </span>
               )}
             </div>
@@ -1164,6 +1254,21 @@ export function WeChatCsPanel({
                 />
               </div>
             </div>
+
+            <WeChatDeviceAssignmentCard
+              key={effectiveCardSubId}
+              subscriptionId={effectiveCardSubId}
+              status={scopedManagedStatus}
+              configKey={assignmentConfigKey}
+              onUpdated={(next) => {
+                if (next.subscription_id !== activeSubIdRef.current) return
+                managedStatusReqSeqRef.current += 1
+                setManagedDeviceStatus(next)
+                loadWorkspace(true, next.subscription_id)
+              }}
+              notify={notify}
+              compact
+            />
 
             <div>
               <label className="tl-label">官方客服 Agent 人设与回复原则</label>
@@ -1630,28 +1735,28 @@ export function WeChatCsPanel({
                 <span className="text-sm font-bold text-slate-900">SuperBots 一键授权接入</span>
                 <span
                   className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
-                    sbStatus?.authorized
+                    scopedSbStatus?.authorized
                       ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
-                      : sbStatus?.pending_claim
+                      : scopedSbStatus?.pending_claim
                       ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
                       : 'bg-slate-100 text-slate-600'
                   }`}
                 >
-                  {sbStatus?.authorized ? '已授权接入' : sbStatus?.pending_claim ? '待领取授权' : '未授权'}
+                  {scopedSbStatus?.authorized ? '已授权接入' : scopedSbStatus?.pending_claim ? '待领取授权' : '未授权'}
                 </span>
               </div>
               <p className="text-xs text-slate-500">
-                {sbStatus?.authorized
+                {scopedSbStatus?.authorized
                   ? '当前实例已授权给 SuperBots 使用中；更换手机设备、更换客服微信号、关闭仅外部接待或订阅到期时授权将自动失效。'
-                  : sbStatus?.pending_claim
+                  : scopedSbStatus?.pending_claim
                   ? '您已批准当前实例接入 SuperBots，正等待 SuperBots 完成领取；如需取消可随时撤销授权。'
-                  : !sbStatus?.eligible && sbStatus?.missing_fields?.length
-                  ? `当前暂不可授权，请先补充：${sbStatus.missing_fields.join('；')}`
+                  : !scopedSbStatus?.eligible && scopedSbStatus?.missing_fields?.length
+                  ? `当前暂不可授权，请先补充：${scopedSbStatus.missing_fields.join('；')}`
                   : '仅限开启「仅外部接待」且已绑定完整微信号与可用手机设备的空闲实例；不会影响既有连接密钥。'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {sbStatus?.authorized || sbStatus?.pending_claim ? (
+              {scopedSbStatus?.authorized || scopedSbStatus?.pending_claim ? (
                 <button
                   type="button"
                   disabled={revokingSuperBots}
@@ -1672,6 +1777,20 @@ export function WeChatCsPanel({
               )}
             </div>
           </div>
+
+          <WeChatDeviceAssignmentCard
+            key={effectiveCardSubId}
+            subscriptionId={effectiveCardSubId}
+            status={scopedManagedStatus}
+            configKey={assignmentConfigKey}
+            onUpdated={(next) => {
+              if (next.subscription_id !== activeSubIdRef.current) return
+              managedStatusReqSeqRef.current += 1
+              setManagedDeviceStatus(next)
+              loadWorkspace(true, next.subscription_id)
+            }}
+            notify={notify}
+          />
 
           {/* Live Single-Agent Connection & Runtime Monitor Card */}
           <div className="tl-card rounded-3xl p-6">
@@ -2171,7 +2290,7 @@ export function WeChatCsPanel({
           onCreated={(newSubId, token) => {
             setShowNewInstanceModal(false)
             if (token) setFreshMcpToken(token)
-            setSelectedSubId(newSubId)
+            switchInstance(newSubId)
             notify('已创建独立微信客服账号实例')
             loadWorkspace(false, newSubId)
           }}
@@ -2187,8 +2306,11 @@ export function WeChatCsPanel({
           onCompleted={(nextSubId) => {
             setShowSuperBotsModal(false)
             onClearSuperBotsCode?.()
-            if (nextSubId) setSelectedSubId(nextSubId)
-            loadWorkspace(false, nextSubId || selectedSubId)
+            const targetId = nextSubId || selectedSubId
+            if (nextSubId && nextSubId !== activeSubIdRef.current) {
+              switchInstance(nextSubId)
+            }
+            loadWorkspace(false, targetId)
           }}
           notify={notify}
         />

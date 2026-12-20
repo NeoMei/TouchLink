@@ -342,6 +342,30 @@ export interface OperatorRelayLatestPairingResponse {
   pairing: OperatorRelayPairing | null
 }
 
+export interface WeChatManagedDeviceAssignmentStatus {
+  subscription_id: string
+  enabled: boolean
+  eligible: boolean
+  blockers: SuperBotsConsentBlocker[]
+  missing_fields?: string[]
+  sync_notice: string
+  assignment?: {
+    id: string
+    enabled: boolean
+    device_id: string
+    grant_id: string
+    binding_version: number
+    wechat_clone_slot: string
+    wechat_id: string
+    wechat_account_name: string
+    confirmed_primary_only: boolean
+    disabled_reason: string
+    enabled_at: string | null
+    disabled_at: string | null
+    updated_at: string | null
+  } | null
+}
+
 export interface Blueprint {
   id: string
   code: string
@@ -915,4 +939,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getManagedDeviceAssignmentStatus: (subscriptionId = '') =>
+    request<WeChatManagedDeviceAssignmentStatus>(
+      `/api/v1/services/wechat-cs/managed-device/status${subscriptionId ? `?subscription_id=${encodeURIComponent(subscriptionId)}` : ''}`,
+    ),
+  enableManagedDeviceAssignment: (subscriptionId: string, confirmPrimaryOnly: boolean) =>
+    request<WeChatManagedDeviceAssignmentStatus>(
+      '/api/v1/services/wechat-cs/managed-device/enable',
+      {
+        method: 'POST',
+        body: JSON.stringify({ subscription_id: subscriptionId, confirm_primary_only: confirmPrimaryOnly }),
+      },
+    ),
+  disableManagedDeviceAssignment: (subscriptionId: string) =>
+    request<WeChatManagedDeviceAssignmentStatus>(
+      '/api/v1/services/wechat-cs/managed-device/disable',
+      {
+        method: 'POST',
+        body: JSON.stringify({ subscription_id: subscriptionId }),
+      },
+    ),
 }
