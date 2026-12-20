@@ -1,0 +1,945 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import uvicorn
+from sqlalchemy import select
+
+from app.config import settings
+from app.core.protocol import ObservationEnvelope, RpcExecutionResult
+from app.db.models import (
+    Device,
+    ServiceSubscription,
+    WeChatCsCustomer,
+    WeChatCsEventLog,
+    WeChatCsInboundEvent,
+    WeChatCsOperatorCommand,
+    WeChatCsOperatorMessage,
+    WeChatCsOutboundMessage,
+    WeChatCsRelaySession,
+)
+from app.db.session import DatabaseManager
+from app.handlers.base import AppGroupConfig, TaskRuntimeContext
+from app.handlers.wechat_cs_agent import WeChatCustomerServiceHandler
+from app.main import create_app
+from app.services.wechat_cs_channel import record_device_notification_event
+from app.services.wechat_operator_relay import (
+    check_quote_routing_guard,
+    issue_relay_handle,
+    update_operator_relay_config,
+)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _make_obs(pkg: str, nodes: list[dict[str, Any]], w: int = 1080, h: int = 2400) -> dict[str, Any]:
+    return {
+        "pkg": pkg,
+        "activity": ".ui.LauncherUI",
+        "screen_w": w,
+        "screen_h": h,
+        "node_count": len(nodes),
+        "nodes": nodes,
+    }
+
+
+def _node(text: str = "", desc: str = "", cls: str = "android.widget.TextView", bounds: list[int] | None = None, hint: str = "", flags: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "cls": cls,
+        "res": "",
+        "text": text,
+        "desc": desc,
+        "hint": hint,
+        "bounds": bounds or [100, 100, 400, 180],
+        "flags": flags or [],
+    }
+
+
+class _SimulatedAndroidWs:
+    """Simulated Android JSON-RPC peer plugged into the REAL `DeviceWsHub`."""
+
+    def __init__(
+        self,
+        hub,
+        device_id: str,
+        *,
+        chat_title: str = "林女士",
+        ambiguous_search: bool = False,
+        drop_after_tap: bool = False,
+    ) -> None:
+        self.hub = hub
+        self.device_id = device_id
+        self.chat_title = chat_title
+        self.ambiguous_search = ambiguous_search
+        self.drop_after_tap = drop_after_tap
+        self.rpc_log: list[tuple[str, dict[str, Any]]] = []
+        self.typed_texts: list[str] = []
+        self.tap_count = 0
+        self.stage = "home"
+        self.last_typed = ""
+        self.session = None
+
+    async def attach(self):
+        self.session = await self.hub.attach(self.device_id, self)
+        self.hub.mark_registered(self.device_id, protocol_version="1.1", supported_methods=["action.exec", "observe.snapshot"])
+        return self.session
+
+    async def detach(self):
+        if self.session is not None:
+            await self.hub.detach(self.device_id, self.session)
+
+    async def send_json(self, payload: dict[str, Any]) -> None:
+        req_id = payload.get("id")
+        method = payload.get("method", "")
+        params = payload.get("params") or {}
+        self.rpc_log.append((method, params))
+
+        if method == "action.exec":
+            act = params.get("action") or {}
+            atype = act.get("type")
+            if atype == "open_app":
+                self.stage = "home"
+                self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "intent"}})
+                return
+            if atype == "set_text":
+                txt = str(act.get("text") or "")
+                self.last_typed = txt
+                if self.stage == "chat":
+                    self.typed_texts.append(txt)
+                elif self.stage == "search":
+                    self.stage = "search_results"
+                self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "a11y"}})
+                return
+            if atype == "tap":
+                x, y = int(act.get("x") or 0), int(act.get("y") or 0)
+                if self.stage == "home" and x >= 700 and y <= 200:
+                    self.stage = "search"
+                    self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "a11y"}})
+                    return
+                if self.stage == "search_results":
+                    self.stage = "chat"
+                    self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "a11y"}})
+                    return
+                if self.stage == "chat" and x >= 750 and y >= 850:
+                    self.tap_count += 1
+                    if self.drop_after_tap:
+                        await self.detach()
+                        return
+                    obs = _make_obs(
+                        "com.tencent.mm",
+                        [
+                            _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
+                            _node(text=self.chat_title, bounds=[300, 40, 700, 110]),
+                            _node(text=self.last_typed, bounds=[400, 600, 950, 700]),
+                            _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
+                            _node(text="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960]),
+                        ],
+                    )
+                    self.hub.resolve_response(
+                        self.device_id,
+                        {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "a11y", "observation": obs}},
+                    )
+                    return
+                self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "a11y"}})
+                return
+
+        if method == "observe.snapshot":
+            if self.stage == "home":
+                obs = _make_obs(
+                    "com.tencent.mm",
+                    [
+                        _node(text="微信", bounds=[60, 40, 260, 110]),
+                        _node(desc="搜索", bounds=[860, 40, 960, 110]),
+                        _node(text="微信", bounds=[60, 920, 200, 980]),
+                    ],
+                )
+            elif self.stage == "search":
+                obs = _make_obs("com.tencent.mm", [_node(hint="搜索", cls="android.widget.EditText", bounds=[120, 60, 850, 130])])
+            elif self.stage == "search_results":
+                if self.ambiguous_search:
+                    obs = _make_obs(
+                        "com.tencent.mm",
+                        [
+                            _node(text="联系人", bounds=[60, 180, 300, 230]),
+                            _node(text=self.chat_title, bounds=[140, 260, 760, 330]),
+                            _node(text=self.chat_title, bounds=[140, 420, 760, 490]),
+                        ],
+                    )
+                else:
+                    obs = _make_obs(
+                        "com.tencent.mm",
+                        [
+                            _node(text="联系人", bounds=[60, 180, 300, 230]),
+                            _node(text=self.chat_title, bounds=[140, 260, 760, 330]),
+                        ],
+                    )
+            else:
+                obs = _make_obs(
+                    "com.tencent.mm",
+                    [
+                        _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
+                        _node(text=self.chat_title, bounds=[300, 40, 700, 110]),
+                        _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
+                        _node(text="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960]),
+                    ],
+                )
+            self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "observation": obs}})
+            return
+
+        self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
+
+
+@pytest.fixture
+async def relay_env(tmp_path: Path):
+    db_path = tmp_path / "relay_pilot.db"
+    orig_db_url = settings.database_url
+    orig_boot = settings.bootstrap_demo_data
+    orig_llm = settings.llm_api_key
+    settings.database_url = f"sqlite+aiosqlite:///{db_path}"
+    settings.bootstrap_demo_data = True
+    settings.llm_api_key = ""
+
+    app = create_app()
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    srv_task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.05)
+
+    try:
+        async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=15.0) as client:
+            login = await client.post("/api/v1/auth/dev-login", json={"username": "pilot_boss", "role": "user"})
+            assert login.status_code == 200, login.text
+            token = login.json()["access_token"]
+            hdr = {"Authorization": f"Bearer {token}"}
+            user_id = login.json()["user"]["id"]
+
+            # Seed dedicated device and secondary online decoy device (must NEVER be used as fallback!)
+            async with app.state.db.session_factory() as session:
+                session.add(Device(id="dev-cs-01", tenant_id="ten_demo", pool_name="standard", owner_user_id=user_id, token_hash="h_dev1", device_type="phone", status="idle"))
+                session.add(Device(id="dev-decoy-02", tenant_id="ten_demo", pool_name="standard", owner_user_id=user_id, token_hash="h_dev2", device_type="phone", status="idle"))
+                await session.commit()
+
+            sub_resp = await client.get("/api/v1/services/wechat-cs", headers=hdr)
+            assert sub_resp.status_code == 200, sub_resp.text
+            sub_id = sub_resp.json()["subscription"]["id"]
+            mcp_token = sub_resp.json().get("new_mcp_token") or ""
+            if not mcp_token:
+                rot = await client.post(
+                    "/api/v1/services/wechat-cs/mcp-token/rotate",
+                    headers=hdr,
+                    json={"subscription_id": sub_id},
+                )
+                assert rot.status_code == 200, rot.text
+                mcp_token = rot.json()["new_mcp_token"]
+
+            cfg_r = await client.put(
+                "/api/v1/services/wechat-cs/config",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "bound_device_id": "dev-cs-01",
+                    "wechat_account_name": "北区客服小灵",
+                    "wechat_id": "wxid_cs_north",
+                    "wechat_clone_slot": "primary",
+                    "mode": "hybrid",
+                    "auto_reply_enabled": True,
+                },
+            )
+
+            yield {
+                "app": app,
+                "db": app.state.db,
+                "ws_hub": app.state.ws_hub,
+                "client": client,
+                "hdr": hdr,
+                "mcp_hdr": {"Authorization": f"Bearer {mcp_token}"},
+                "user_id": user_id,
+                "sub_id": sub_id,
+            }
+    finally:
+        server.should_exit = True
+        await srv_task
+        settings.database_url = orig_db_url
+        settings.bootstrap_demo_data = orig_boot
+        settings.llm_api_key = orig_llm
+
+
+async def _enable_simulated_operator(env: dict[str, Any], *, allow_sim: bool = True) -> dict[str, Any]:
+    resp = await env["client"].put(
+        "/api/v1/services/wechat-cs/operator-relay/config",
+        headers=env["hdr"],
+        json={
+            "subscription_id": env["sub_id"],
+            "enabled": True,
+            "operator_id": "op_wang",
+            "operator_display_name": "王经理",
+            "operator_wechat_id": "wxid_wang_mgr",
+            "binding_state": "bound",
+            "identity_confidence": "simulated",
+            "allow_simulated_identity": allow_sim,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+@pytest.mark.asyncio
+async def test_operator_relay_default_off_and_simulated_identity_rejected_by_default(relay_env):
+    c = relay_env["client"]
+    hdr = relay_env["hdr"]
+    sub_id = relay_env["sub_id"]
+
+    # 1. Default OFF
+    cfg_r = await c.get(f"/api/v1/services/wechat-cs/operator-relay/config?subscription_id={sub_id}", headers=hdr)
+    assert cfg_r.status_code == 200
+    assert cfg_r.json()["operator_relay"]["enabled"] is False
+    assert cfg_r.json()["operator_relay"]["allow_simulated_identity"] is False
+    assert cfg_r.json()["quote_routing_status"] == "blocked_pending_real_device_verification"
+
+    # Inbound command while OFF does nothing
+    off_r = await c.post(
+        "/api/v1/services/wechat-cs/operator-relay/inbound",
+        headers=hdr,
+        json={
+            "subscription_id": sub_id,
+            "text": "接管 037",
+            "sender_display_name": "王经理",
+            "sender_wechat_id": "wxid_wang_mgr",
+            "device_id": "dev-cs-01",
+            "clone_slot": "primary",
+            "identity_confidence": "simulated",
+        },
+    )
+    assert off_r.status_code == 200
+    assert off_r.json()["status"] == "disabled"
+    assert off_r.json()["error_code"] == "OPERATOR_RELAY_DISABLED"
+
+    # 2. Enabled, but `allow_simulated_identity=False` -> simulated evidence MUST be blocked!
+    await _enable_simulated_operator(relay_env, allow_sim=False)
+    sim_blk = await c.post(
+        "/api/v1/services/wechat-cs/operator-relay/inbound",
+        headers=hdr,
+        json={
+            "subscription_id": sub_id,
+            "text": "接管 037",
+            "sender_display_name": "王经理",
+            "sender_wechat_id": "wxid_wang_mgr",
+            "device_id": "dev-cs-01",
+            "clone_slot": "primary",
+            "source_msg_id": "m_sim_blocked_1",
+            "identity_confidence": "simulated",
+        },
+    )
+    assert sim_blk.json()["ok"] is False
+    assert sim_blk.json()["error_code"] == "SIMULATED_IDENTITY_FORBIDDEN"
+
+
+@pytest.mark.asyncio
+async def test_operator_relay_shortcode_lifecycle_body_only_and_dual_customer_interleave(relay_env):
+    c = relay_env["client"]
+    hdr = relay_env["hdr"]
+    mcp_hdr = relay_env["mcp_hdr"]
+    sub_id = relay_env["sub_id"]
+    db: DatabaseManager = relay_env["db"]
+    hub = relay_env["ws_hub"]
+
+    await _enable_simulated_operator(relay_env, allow_sim=True)
+    sim_dev = _SimulatedAndroidWs(hub, "dev-cs-01", chat_title="林女士")
+    await sim_dev.attach()
+    try:
+        # Issue handle 037 for Customer A (林女士)
+        h_resp = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/issue",
+            headers=hdr,
+            json={"subscription_id": sub_id, "customer_name": "林女士", "round_seq_hint": 37},
+        )
+        assert h_resp.status_code == 201
+        handle_037 = h_resp.json()["handle"]
+        assert handle_037["handle_code"] == "037"
+        assert handle_037["real_device_verified"] is False
+
+        # Pre-seed an inbound message with sensitive phone + queued AI outbound for 林女士
+        await c.post(
+            "/api/v1/services/wechat-cs/channel/events/ingest",
+            headers=mcp_hdr,
+            json={"customer_name": "林女士", "source_msg_id": "a_in_1", "content_text": "订单有问题，手机 13812345678"},
+        )
+        async with db.session_factory() as session:
+            session.add(
+                WeChatCsOutboundMessage(
+                    subscription_id=sub_id,
+                    user_id=relay_env["user_id"],
+                    client_request_id="ai_queued_before_takeover",
+                    customer_name="林女士",
+                    reply_text="AI旧草稿",
+                    status="queued",
+                    delivery_confidence="pending",
+                )
+            )
+            await session.commit()
+
+        # 1. `接管 037`
+        tk = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/inbound",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "text": "接管 037",
+                    "sender_display_name": "王经理",
+                    "sender_wechat_id": "wxid_wang_mgr",
+                    "device_id": "dev-cs-01",
+                    "clone_slot": "primary",
+                    "source_msg_id": "op_cmd_tk_1",
+                    "identity_confidence": "simulated",
+                },
+            )
+        ).json()
+        assert tk["ok"] is True
+        assert tk["cancelled_queued_count"] == 1
+        assert tk["handle"]["status"] == "active_takeover"
+
+        # 2. While 林女士 is taken over:
+        #    (a) Ordinary AI/external_agent send MUST be blocked by HUMAN_TAKEOVER
+        ai_blk = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={"client_request_id": "ext_blocked_1", "customer_name": "林女士", "reply_text": "AI不应发出"},
+            )
+        ).json()
+        assert ai_blk["ok"] is False
+        assert ai_blk["error_code"] == "HUMAN_TAKEOVER"
+
+        #    (b) Patrol opens 林女士 -> collects new message, forwards to operator, sends ZERO AI reply!
+        handler = WeChatCustomerServiceHandler(db_override=db)
+        task_ctx = TaskRuntimeContext(
+            task_id="tsk_interleave",
+            tenant_id="ten_demo",
+            app_group_code="wechat_cs_agent",
+            device_id="dev-cs-01",
+            step_count=1,
+            input_payload={"subscription_id": sub_id, "user_id": relay_env["user_id"], "dry_run": False, "max_replies": 3},
+            context_state={
+                "stage": "read_and_reply",
+                "active_customer": "林女士",
+                "visited_customers": ["林女士"],
+                "preview_text": "我急着换尺码，麻烦王经理看下",
+            },
+        )
+        group_cfg = AppGroupConfig(code="wechat_cs_agent", name="CS", target_packages=["com.tencent.mm"], policy={}, handler_type="wechat_cs_agent", handler_config={})
+        obs_a = ObservationEnvelope(
+            pkg="com.tencent.mm",
+            screen_w=1080,
+            screen_h=2400,
+            node_count=3,
+            nodes=[
+                {"text": "返回", "desc": "返回", "bounds": [20, 40, 120, 110]},
+                {"text": "林女士", "bounds": [300, 40, 700, 110]},
+                {"text": "我急着换尺码，麻烦王经理看下", "bounds": [80, 350, 700, 430]},
+            ],
+        )
+        dec_a = await handler.on_observation(task_ctx, group_cfg, obs_a, RpcExecutionResult(ok=True))
+        assert dec_a.directive["action"]["type"] == "press_back"
+
+        #    (c) Customer B (周先生) is NOT taken over -> agent continues serving 周先生 normally!
+        task_b = TaskRuntimeContext(
+            task_id="tsk_interleave_b",
+            tenant_id="ten_demo",
+            app_group_code="wechat_cs_agent",
+            device_id="dev-cs-01",
+            step_count=1,
+            input_payload={"subscription_id": sub_id, "user_id": relay_env["user_id"], "dry_run": True, "max_replies": 3},
+            context_state={
+                "stage": "read_and_reply",
+                "active_customer": "周先生",
+                "visited_customers": ["周先生"],
+                "preview_text": "请问多少钱",
+            },
+        )
+        obs_b = ObservationEnvelope(
+            pkg="com.tencent.mm",
+            screen_w=1080,
+            screen_h=2400,
+            node_count=3,
+            nodes=[
+                {"text": "返回", "desc": "返回", "bounds": [20, 40, 120, 110]},
+                {"text": "周先生", "bounds": [300, 40, 700, 110]},
+                {"text": "请问多少钱", "bounds": [80, 350, 700, 430]},
+            ],
+        )
+        dec_b = await handler.on_observation(task_b, group_cfg, obs_b, RpcExecutionResult(ok=True))
+        assert dec_b.context_patch["handled"][0]["reply"] != ""
+        assert dec_b.context_patch["handled"][0].get("skipped") is not True
+
+        #    (d) Verify 林女士's new message WAS collected and forwarded to Wang Manager!
+        async with db.session_factory() as session:
+            ev_a = list(
+                (await session.execute(select(WeChatCsInboundEvent).where(WeChatCsInboundEvent.subscription_id == sub_id, WeChatCsInboundEvent.customer_name == "林女士", WeChatCsInboundEvent.event_type == "inbound_message"))).scalars().all()
+            )
+            assert any("我急着换尺码" in e.content_text for e in ev_a)
+            op_msgs = list((await session.execute(select(WeChatCsOperatorMessage).where(WeChatCsOperatorMessage.subscription_id == sub_id, WeChatCsOperatorMessage.direction == "outbound"))).scalars().all())
+            assert any("[037]" in m.content_text and "我急着换尺码" in m.content_text for m in op_msgs)
+
+        # 3. `记录 037` -> explicitly reports source, partial coverage, gaps, redacted phone
+        hist = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/inbound",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "text": "记录 037",
+                    "sender_display_name": "王经理",
+                    "sender_wechat_id": "wxid_wang_mgr",
+                    "device_id": "dev-cs-01",
+                    "clone_slot": "primary",
+                    "source_msg_id": "op_cmd_hist_1",
+                    "identity_confidence": "simulated",
+                },
+            )
+        ).json()
+        assert hist["ok"] is True
+        assert hist["history"]["coverage"] == "partial"
+        assert hist["history"]["is_complete_wechat_history"] is False
+        assert "pre_binding_history_unavailable" in hist["history"]["gaps"]
+        assert "138****5678" in hist["response_text"]
+        assert "13812345678" not in hist["response_text"]
+
+        # 4. Bare text without handle MUST be blocked (never default to most recent customer!)
+        bare = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/inbound",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "text": "好的马上处理",
+                    "sender_display_name": "王经理",
+                    "sender_wechat_id": "wxid_wang_mgr",
+                    "device_id": "dev-cs-01",
+                    "clone_slot": "primary",
+                    "source_msg_id": "op_cmd_bare_1",
+                    "identity_confidence": "simulated",
+                },
+            )
+        ).json()
+        assert bare["ok"] is False
+        assert bare["error_code"] == "HANDLE_REQUIRED"
+        assert sim_dev.tap_count == 0
+
+        # 5. `回 037 正文` -> sends ONLY body text, NEVER releases takeover!
+        rep = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/inbound",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "text": "回 037 您好，我已帮您登记换码",
+                    "sender_display_name": "王经理",
+                    "sender_wechat_id": "wxid_wang_mgr",
+                    "device_id": "dev-cs-01",
+                    "clone_slot": "primary",
+                    "source_msg_id": "op_cmd_rep_1",
+                    "identity_confidence": "simulated",
+                },
+            )
+        ).json()
+        assert rep["ok"] is True
+        assert rep["status"] == "ui_displayed"
+        assert rep["outbound"]["delivery_confidence"] == "ui_verified"
+        assert rep["outbound"]["verification"]["operator_relay"]["real_device_verified"] is False
+        assert sim_dev.typed_texts == ["您好，我已帮您登记换码"]
+        assert "037" not in sim_dev.typed_texts[0]
+        assert "王经理" not in sim_dev.typed_texts[0]
+
+        async with db.session_factory() as session:
+            cust_a = (await session.execute(select(WeChatCsCustomer).where(WeChatCsCustomer.subscription_id == sub_id, WeChatCsCustomer.customer_name == "林女士"))).scalar_one()
+            assert cust_a.human_takeover is True
+            release_logs = list(
+                (await session.execute(select(WeChatCsEventLog).where(WeChatCsEventLog.subscription_id == sub_id, WeChatCsEventLog.action_taken == "takeover_release"))).scalars().all()
+            )
+            assert release_logs == []
+
+        # 6. Duplicate `回 037` command -> deduplicated, zero second tap!
+        dup = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/inbound",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "text": "回 037 您好，我已帮您登记换码",
+                    "sender_display_name": "王经理",
+                    "sender_wechat_id": "wxid_wang_mgr",
+                    "device_id": "dev-cs-01",
+                    "clone_slot": "primary",
+                    "source_msg_id": "op_cmd_rep_1",
+                    "identity_confidence": "simulated",
+                },
+            )
+        ).json()
+        assert dup["status"] == "deduplicated"
+        assert sim_dev.tap_count == 1
+
+        # 7. `交还 037` -> closes handle permanently; late `回 037` MUST fail STALE_HANDLE!
+        rel = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/inbound",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "text": "交还 037",
+                    "sender_display_name": "王经理",
+                    "sender_wechat_id": "wxid_wang_mgr",
+                    "device_id": "dev-cs-01",
+                    "clone_slot": "primary",
+                    "source_msg_id": "op_cmd_rel_1",
+                    "identity_confidence": "simulated",
+                },
+            )
+        ).json()
+        assert rel["ok"] is True
+        assert rel["handle"]["status"] == "released"
+
+        late = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/inbound",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "text": "回 037 迟到的消息",
+                    "sender_display_name": "王经理",
+                    "sender_wechat_id": "wxid_wang_mgr",
+                    "device_id": "dev-cs-01",
+                    "clone_slot": "primary",
+                    "source_msg_id": "op_cmd_late_1",
+                    "identity_confidence": "simulated",
+                },
+            )
+        ).json()
+        assert late["ok"] is False
+        assert late["error_code"] == "STALE_HANDLE"
+        assert sim_dev.tap_count == 1
+    finally:
+        await sim_dev.detach()
+
+
+@pytest.mark.asyncio
+async def test_operator_isolation_loop_suppression_impersonation_and_quote_block(relay_env):
+    c = relay_env["client"]
+    hdr = relay_env["hdr"]
+    mcp_hdr = relay_env["mcp_hdr"]
+    sub_id = relay_env["sub_id"]
+    db: DatabaseManager = relay_env["db"]
+
+    await _enable_simulated_operator(relay_env, allow_sim=True)
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        h = await issue_relay_handle(session, sub=sub, customer_name="林女士", round_seq_hint=37)
+        await session.commit()
+        assert h.handle_code == "037"
+
+    # 1. Operator notification diverted AWAY from customer table / inbound event queue / patrol wake-up!
+    woke = await record_device_notification_event(
+        db,
+        device_id="dev-cs-01",
+        pkg="com.tencent.mm",
+        title="王经理",
+        text="接管 037",
+        ts_ms=1766210000000,
+        payload={
+            "clone_slot": "primary",
+            "sender_wechat_id": "wxid_wang_mgr",
+            "source_msg_id": "notif_op_tk_1",
+            "identity_confidence": "simulated",
+        },
+    )
+    assert woke == []
+    async with db.session_factory() as session:
+        op_in_customers = (
+            await session.execute(select(WeChatCsCustomer).where(WeChatCsCustomer.subscription_id == sub_id, WeChatCsCustomer.customer_name == "王经理"))
+        ).scalar_one_or_none()
+        assert op_in_customers is None
+        op_in_events = list(
+            (await session.execute(select(WeChatCsInboundEvent).where(WeChatCsInboundEvent.subscription_id == sub_id, WeChatCsInboundEvent.customer_name == "王经理"))).scalars().all()
+        )
+        assert op_in_events == []
+
+    # 2. Loop suppression: re-delivering our own system receipt MUST be dropped!
+    async with db.session_factory() as session:
+        last_receipt = (
+            await session.execute(select(WeChatCsOperatorMessage).where(WeChatCsOperatorMessage.subscription_id == sub_id, WeChatCsOperatorMessage.direction == "outbound").order_by(WeChatCsOperatorMessage.created_at.desc()).limit(1))
+        ).scalar_one()
+        receipt_txt = last_receipt.content_text
+    loop_r = (
+        await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/inbound",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "text": receipt_txt,
+                "sender_display_name": "王经理",
+                "sender_wechat_id": "wxid_wang_mgr",
+                "device_id": "dev-cs-01",
+                "clone_slot": "primary",
+                "source_msg_id": "echo_msg_1",
+                "identity_confidence": "simulated",
+            },
+        )
+    ).json()
+    assert loop_r["status"] == "loop_suppressed"
+
+    # 3. Spoofed display name / wrong wxid / missing slot / unauthorized -> REJECTED!
+    spoof = (
+        await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/inbound",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "text": "回 037 攻击消息",
+                "sender_display_name": "王经理",
+                "sender_wechat_id": "wxid_evil_spoof",
+                "device_id": "dev-cs-01",
+                "clone_slot": "primary",
+                "source_msg_id": "op_spoof_1",
+                "identity_confidence": "simulated",
+            },
+        )
+    ).json()
+    assert spoof["ok"] is False
+    assert spoof["error_code"] == "OPERATOR_IDENTITY_MISMATCH"
+
+    no_slot = (
+        await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/inbound",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "text": "记录 037",
+                "sender_display_name": "王经理",
+                "sender_wechat_id": "wxid_wang_mgr",
+                "device_id": "dev-cs-01",
+                "clone_slot": "",
+                "source_msg_id": "op_noslot_1",
+                "identity_confidence": "simulated",
+            },
+        )
+    ).json()
+    assert no_slot["ok"] is False
+    assert no_slot["error_code"] == "ACCOUNT_SLOT_MISSING"
+
+    # 4. Customer trying to inject `交还 037` in customer chat MUST NOT trigger operator command!
+    await c.post(
+        "/api/v1/services/wechat-cs/channel/events/ingest",
+        headers=mcp_hdr,
+        json={"customer_name": "林女士", "source_msg_id": "cust_inject_1", "content_text": "交还 037"},
+    )
+    async with db.session_factory() as session:
+        cust_a = (await session.execute(select(WeChatCsCustomer).where(WeChatCsCustomer.subscription_id == sub_id, WeChatCsCustomer.customer_name == "林女士"))).scalar_one()
+        assert cust_a.human_takeover is True
+
+    # 5. Native WeChat quote routing guard ALWAYS blocks lacking verified_device evidence!
+    q_ok, q_code, _, q_missing = check_quote_routing_guard(
+        is_quote_reply=True,
+        quoted_msg_id="q_123",
+        quoted_sender_account="wxid_cust_a",
+        clone_slot="primary",
+        identity_confidence="simulated",
+    )
+    assert q_ok is False
+    assert q_code == "QUOTE_ROUTING_BLOCKED"
+    assert "verified_device_identity" in q_missing
+
+    quote_r = (
+        await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/inbound",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "text": "好的马上处理",
+                "sender_display_name": "王经理",
+                "sender_wechat_id": "wxid_wang_mgr",
+                "device_id": "dev-cs-01",
+                "clone_slot": "primary",
+                "source_msg_id": "op_quote_1",
+                "identity_confidence": "simulated",
+                "is_quote_reply": True,
+                "quoted_msg_id": "",
+                "quoted_sender_account": "",
+            },
+        )
+    ).json()
+    assert quote_r["ok"] is False
+    assert quote_r["command_kind"] == "quote_blocked"
+    assert quote_r["error_code"] == "QUOTE_ROUTING_BLOCKED"
+    assert quote_r["real_device_verification_required"] is True
+
+
+@pytest.mark.asyncio
+async def test_operator_relay_ambiguous_offline_unknown_and_rebind_invalidates(relay_env):
+    c = relay_env["client"]
+    hdr = relay_env["hdr"]
+    sub_id = relay_env["sub_id"]
+    db: DatabaseManager = relay_env["db"]
+    hub = relay_env["ws_hub"]
+
+    await _enable_simulated_operator(relay_env, allow_sim=True)
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        await issue_relay_handle(session, sub=sub, customer_name="张伟", round_seq_hint=37)
+        await session.commit()
+
+    # Takeover 037
+    tk = (
+        await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/inbound",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "text": "接管 037",
+                "sender_display_name": "王经理",
+                "sender_wechat_id": "wxid_wang_mgr",
+                "device_id": "dev-cs-01",
+                "clone_slot": "primary",
+                "source_msg_id": "amb_tk_1",
+                "identity_confidence": "simulated",
+            },
+        )
+    ).json()
+    assert tk["ok"] is True
+
+    # 1. Bound device offline while decoy phone `dev-decoy-02` IS online -> MUST fail DEVICE_OFFLINE!
+    decoy = _SimulatedAndroidWs(hub, "dev-decoy-02", chat_title="张伟")
+    await decoy.attach()
+    try:
+        off_rep = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/inbound",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "text": "回 037 测试离线",
+                    "sender_display_name": "王经理",
+                    "sender_wechat_id": "wxid_wang_mgr",
+                    "device_id": "dev-cs-01",
+                    "clone_slot": "primary",
+                    "source_msg_id": "amb_off_1",
+                    "identity_confidence": "simulated",
+                },
+            )
+        ).json()
+        assert off_rep["ok"] is False
+        assert off_rep["error_code"] == "DEVICE_OFFLINE"
+        assert decoy.rpc_log == []
+    finally:
+        await decoy.detach()
+
+    # 2. Ambiguous search results (same-name 张伟) -> blocked, zero send!
+    sim_amb = _SimulatedAndroidWs(hub, "dev-cs-01", chat_title="张伟", ambiguous_search=True)
+    await sim_amb.attach()
+    try:
+        amb_rep = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/inbound",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "text": "回 037 测试重名",
+                    "sender_display_name": "王经理",
+                    "sender_wechat_id": "wxid_wang_mgr",
+                    "device_id": "dev-cs-01",
+                    "clone_slot": "primary",
+                    "source_msg_id": "amb_dup_1",
+                    "identity_confidence": "simulated",
+                },
+            )
+        ).json()
+        assert amb_rep["ok"] is False
+        assert amb_rep["error_code"] == "AMBIGUOUS_CUSTOMER"
+        assert sim_amb.tap_count == 0
+    finally:
+        await sim_amb.detach()
+
+    # Re-takeover fresh handle after safety pause bumped takeover_version
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        h2 = await issue_relay_handle(session, sub=sub, customer_name="张伟", round_seq_hint=38)
+        await session.commit()
+        assert h2.handle_code == "038"
+    await c.post(
+        "/api/v1/services/wechat-cs/operator-relay/inbound",
+        headers=hdr,
+        json={
+            "subscription_id": sub_id,
+            "text": "接管 038",
+            "sender_display_name": "王经理",
+            "sender_wechat_id": "wxid_wang_mgr",
+            "device_id": "dev-cs-01",
+            "clone_slot": "primary",
+            "source_msg_id": "amb_tk_2",
+            "identity_confidence": "simulated",
+        },
+    )
+
+    # 3. Disconnect after tapping Send -> `send_unknown` (`unknown`, `retry_allowed=False`), no blind retry!
+    sim_drop = _SimulatedAndroidWs(hub, "dev-cs-01", chat_title="张伟", drop_after_tap=True)
+    await sim_drop.attach()
+    unk_rep = (
+        await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/inbound",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "text": "回 038 断线测试",
+                "sender_display_name": "王经理",
+                "sender_wechat_id": "wxid_wang_mgr",
+                "device_id": "dev-cs-01",
+                "clone_slot": "primary",
+                "source_msg_id": "amb_unk_1",
+                "identity_confidence": "simulated",
+            },
+        )
+    ).json()
+    assert unk_rep["ok"] is False, unk_rep
+    assert unk_rep["status"] == "send_unknown", f"FULL={unk_rep}"
+    assert unk_rep["outbound"]["status"] == "unknown"
+    assert unk_rep["outbound"]["retry_allowed"] is False
+    assert sim_drop.tap_count == 1
+
+    # 4. Rebinding operator invalidates active handle 038 immediately!
+    rebind_r = await c.put(
+        "/api/v1/services/wechat-cs/operator-relay/config",
+        headers=hdr,
+        json={"subscription_id": sub_id, "operator_wechat_id": "wxid_li_mgr"},
+    )
+    assert rebind_r.status_code == 200
+    assert rebind_r.json()["invalidated_handle_count"] >= 1
+
+    stale_after_rebind = (
+        await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/inbound",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "text": "回 038 换绑后迟到",
+                "sender_display_name": "王经理",
+                "sender_wechat_id": "wxid_li_mgr",
+                "device_id": "dev-cs-01",
+                "clone_slot": "primary",
+                "source_msg_id": "amb_rebind_1",
+                "identity_confidence": "simulated",
+            },
+        )
+    ).json()
+    assert stale_after_rebind["ok"] is False
+    assert stale_after_rebind["error_code"] == "STALE_HANDLE"
