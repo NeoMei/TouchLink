@@ -233,6 +233,62 @@ export interface WeChatCsWorkspace {
   mcp_tools: Array<{ name: string; description: string }>
 }
 
+export interface SuperBotsConsentBlocker {
+  code: string
+  field: string
+  message: string
+}
+
+export interface SuperBotsConsentInstance {
+  id: string
+  account_label: string
+  wechat_account_name: string
+  wechat_id: string
+  wechat_clone_slot: 'primary' | 'clone'
+  bound_device_id: string
+  bound_device_model: string
+  bound_device_online: boolean
+  mode: 'official_agent' | 'external_mcp' | 'hybrid'
+  external_reply_only: boolean
+  status: string
+  binding_version: number
+  eligible: boolean
+  blockers: SuperBotsConsentBlocker[]
+  missing_fields: string[]
+}
+
+export interface SuperBotsConsentContext {
+  found: boolean
+  user_code: string
+  status: string
+  expires_at: string | null
+  expires_in: number
+  permissions: string[]
+  excluded_permissions: string[]
+  instances: SuperBotsConsentInstance[]
+}
+
+export interface SuperBotsGrantStatus {
+  subscription_id: string
+  authorized: boolean
+  pending_claim?: boolean
+  grant?: {
+    id: string
+    provider: string
+    token_prefix: string
+    binding_version: number
+    bound_device_id: string
+    wechat_account_name: string
+    wechat_id: string
+    wechat_clone_slot: string
+    last_used_at: string | null
+    created_at: string | null
+  } | null
+  eligible: boolean
+  blockers: SuperBotsConsentBlocker[]
+  missing_fields?: string[]
+}
+
 export interface Blueprint {
   id: string
   code: string
@@ -425,8 +481,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   authConfig: () => request<AuthConfig>('/api/v1/auth/unihub/config'),
-  unihubLoginUrl: (intent = 'login') =>
-    request<{ login_url: string; state: string }>(`/api/v1/auth/unihub/login-url?intent=${intent}&return_to=/console`),
+  unihubLoginUrl: (intent = 'login', returnTo = '/console') =>
+    request<{ login_url: string; state: string }>(
+      `/api/v1/auth/unihub/login-url?intent=${encodeURIComponent(intent)}&return_to=${encodeURIComponent(returnTo)}`,
+    ),
   unihubNativeLogin: (identifier_type: string, identifier: string, password: string) =>
     request<{ access_token: string; unihub_access_token: string; user: UserInfo; wallet: WalletInfo }>(
       '/api/v1/auth/unihub/native-login',
@@ -731,4 +789,36 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ dry_run, max_replies, subscription_id: subscriptionId || undefined }),
     }),
+  getSuperBotsConsent: (userCode: string) =>
+    request<SuperBotsConsentContext>(
+      `/api/v1/services/wechat-cs/superbots/consent?user_code=${encodeURIComponent(userCode)}`,
+    ),
+  approveSuperBotsConsent: (userCode: string, subscriptionId: string) =>
+    request<{ ok: boolean; status: string; user_code: string; subscription_id: string; wechat_account_name: string }>(
+      '/api/v1/services/wechat-cs/superbots/consent/approve',
+      {
+        method: 'POST',
+        body: JSON.stringify({ user_code: userCode, subscription_id: subscriptionId }),
+      },
+    ),
+  denySuperBotsConsent: (userCode: string) =>
+    request<{ ok: boolean; status: string; user_code: string }>(
+      '/api/v1/services/wechat-cs/superbots/consent/deny',
+      {
+        method: 'POST',
+        body: JSON.stringify({ user_code: userCode }),
+      },
+    ),
+  getSuperBotsStatus: (subscriptionId = '') =>
+    request<SuperBotsGrantStatus>(
+      `/api/v1/services/wechat-cs/superbots/status${subscriptionId ? `?subscription_id=${encodeURIComponent(subscriptionId)}` : ''}`,
+    ),
+  revokeSuperBotsGrant: (subscriptionId: string) =>
+    request<{ ok: boolean; subscription_id: string; revoked_count: number }>(
+      '/api/v1/services/wechat-cs/superbots/revoke',
+      {
+        method: 'POST',
+        body: JSON.stringify({ subscription_id: subscriptionId }),
+      },
+    ),
 }
