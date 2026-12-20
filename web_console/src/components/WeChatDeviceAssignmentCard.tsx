@@ -6,6 +6,8 @@ export function WeChatDeviceAssignmentCard({
   subscriptionId,
   status,
   configKey = '',
+  hasUnsavedConfig = false,
+  savedTargetSummary = '',
   onUpdated,
   notify,
   compact = false,
@@ -13,6 +15,8 @@ export function WeChatDeviceAssignmentCard({
   subscriptionId: string
   status: WeChatManagedDeviceAssignmentStatus | null
   configKey?: string
+  hasUnsavedConfig?: boolean
+  savedTargetSummary?: string
   onUpdated: (next: WeChatManagedDeviceAssignmentStatus) => void
   notify: (msg: string) => void
   compact?: boolean
@@ -31,13 +35,17 @@ export function WeChatDeviceAssignmentCard({
 
   const latestSubIdRef = useRef(subscriptionId)
   const latestConfigKeyRef = useRef(configKey)
+  const latestHasUnsavedRef = useRef(hasUnsavedConfig)
   const actionSeqRef = useRef(0)
+  const mountedRef = useRef(true)
   latestSubIdRef.current = subscriptionId
   latestConfigKeyRef.current = configKey
+  latestHasUnsavedRef.current = hasUnsavedConfig
 
   const confirmationResetKey = [
     subscriptionId,
     configKey,
+    hasUnsavedConfig ? '1' : '0',
     scopedStatus ? '1' : '0',
     enabled ? '1' : '0',
     eligible ? '1' : '0',
@@ -46,6 +54,14 @@ export function WeChatDeviceAssignmentCard({
     assignment?.wechat_account_name || '',
     String(assignment?.binding_version || 0),
   ].join('|')
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      actionSeqRef.current += 1
+    }
+  }, [])
 
   useEffect(() => {
     actionSeqRef.current += 1
@@ -58,14 +74,14 @@ export function WeChatDeviceAssignmentCard({
   }, [confirmationResetKey])
 
   const handleEnable = async () => {
-    if (!subscriptionId || !scopedStatus || !confirmPrimaryOnly || !eligible) return
+    if (!subscriptionId || !scopedStatus || !confirmPrimaryOnly || !eligible || hasUnsavedConfig) return
     const reqSeq = ++actionSeqRef.current
     const reqSubId = subscriptionId
     const reqConfigKey = configKey
     setBusy(true)
     try {
       const next = await api.enableManagedDeviceAssignment(reqSubId, true)
-      if (actionSeqRef.current !== reqSeq || latestSubIdRef.current !== reqSubId) {
+      if (!mountedRef.current || actionSeqRef.current !== reqSeq || latestSubIdRef.current !== reqSubId) {
         return
       }
       if (next.subscription_id !== reqSubId) {
@@ -73,19 +89,19 @@ export function WeChatDeviceAssignmentCard({
       }
       setConfirmPrimaryOnly(false)
       onUpdated(next)
-      if (latestConfigKeyRef.current !== reqConfigKey) {
+      if (latestConfigKeyRef.current !== reqConfigKey || latestHasUnsavedRef.current) {
         notify('账号或配置已变化，请核对后重新确认')
         return
       }
       notify('已允许同步到这台手机，请在灵指 App 查看是否已收到')
     } catch (e: any) {
-      if (actionSeqRef.current !== reqSeq || latestSubIdRef.current !== reqSubId) {
+      if (!mountedRef.current || actionSeqRef.current !== reqSeq || latestSubIdRef.current !== reqSubId) {
         return
       }
       setConfirmPrimaryOnly(false)
       notify(e.message || '开启同步失败')
     } finally {
-      if (actionSeqRef.current === reqSeq && latestSubIdRef.current === reqSubId) {
+      if (mountedRef.current && actionSeqRef.current === reqSeq && latestSubIdRef.current === reqSubId) {
         setBusy(false)
       }
     }
@@ -98,7 +114,7 @@ export function WeChatDeviceAssignmentCard({
     setBusy(true)
     try {
       const next = await api.disableManagedDeviceAssignment(reqSubId)
-      if (actionSeqRef.current !== reqSeq || latestSubIdRef.current !== reqSubId) {
+      if (!mountedRef.current || actionSeqRef.current !== reqSeq || latestSubIdRef.current !== reqSubId) {
         return
       }
       if (next.subscription_id !== reqSubId) {
@@ -108,12 +124,12 @@ export function WeChatDeviceAssignmentCard({
       onUpdated(next)
       notify('已停止同步到这台手机')
     } catch (e: any) {
-      if (actionSeqRef.current !== reqSeq || latestSubIdRef.current !== reqSubId) {
+      if (!mountedRef.current || actionSeqRef.current !== reqSeq || latestSubIdRef.current !== reqSubId) {
         return
       }
       notify(e.message || '停止同步失败')
     } finally {
-      if (actionSeqRef.current === reqSeq && latestSubIdRef.current === reqSubId) {
+      if (mountedRef.current && actionSeqRef.current === reqSeq && latestSubIdRef.current === reqSubId) {
         setBusy(false)
       }
     }
@@ -172,46 +188,67 @@ export function WeChatDeviceAssignmentCard({
         <div className="rounded-2xl border border-slate-200 bg-white px-3.5 py-2.5 text-xs text-slate-500">
           正在核对当前实例同步状态...
         </div>
-      ) : enabled ? (
-        <div className="flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs font-medium text-emerald-950">
-          <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" />
-          <span>请在灵指 App 查看是否已收到，并核实主微信。</span>
-        </div>
       ) : (
-        <div className="space-y-3">
-          {!eligible && missingFields.length > 0 && (
+        <>
+          {hasUnsavedConfig && (
             <div className="flex items-start gap-2 rounded-2xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900">
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
               <div>
-                <div className="font-semibold">当前不可同步到这台手机</div>
-                <div className="mt-0.5 text-[11px] leading-relaxed">{missingFields.join('；')}</div>
+                <div className="font-semibold">请先保存客服配置</div>
+                {savedTargetSummary && (
+                  <div className="mt-0.5 text-[11px] leading-relaxed">{savedTargetSummary}</div>
+                )}
               </div>
             </div>
           )}
 
-          {eligible && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5">
-              <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={confirmPrimaryOnly}
-                  onChange={(e) => setConfirmPrimaryOnly(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
-                />
-                <span>我确认这是接待客户的主微信</span>
-              </label>
-              <button
-                type="button"
-                disabled={busy || !confirmPrimaryOnly}
-                onClick={handleEnable}
-                className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs disabled:opacity-45"
-              >
-                <Smartphone className="h-3.5 w-3.5" />
-                {busy ? '同步中...' : '同步到这台手机'}
-              </button>
+          {enabled ? (
+            <div className="flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs font-medium text-emerald-950">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" />
+              <span>请在灵指 App 查看是否已收到，并核实主微信。</span>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {!eligible && missingFields.length > 0 && (
+                <div className="flex items-start gap-2 rounded-2xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <div>
+                    <div className="font-semibold">当前不可同步到这台手机</div>
+                    <div className="mt-0.5 text-[11px] leading-relaxed">{missingFields.join('；')}</div>
+                  </div>
+                </div>
+              )}
+
+              {eligible && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-3.5">
+                  <label
+                    className={`flex items-center gap-2.5 text-xs ${
+                      hasUnsavedConfig ? 'cursor-not-allowed text-slate-400' : 'cursor-pointer text-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={hasUnsavedConfig ? false : confirmPrimaryOnly}
+                      disabled={busy || hasUnsavedConfig}
+                      onChange={(e) => setConfirmPrimaryOnly(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 disabled:opacity-50"
+                    />
+                    <span>我确认这是接待客户的主微信</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={busy || hasUnsavedConfig || !confirmPrimaryOnly}
+                    onClick={handleEnable}
+                    className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs disabled:opacity-45"
+                  >
+                    <Smartphone className="h-3.5 w-3.5" />
+                    {busy ? '同步中...' : '同步到这台手机'}
+                  </button>
+                </div>
+              )}
             </div>
           )}
-        </div>
+        </>
       )}
     </div>
   )
