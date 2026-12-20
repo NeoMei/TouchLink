@@ -1157,4 +1157,69 @@ class WeChatIsolationAndIdentityTest {
         )
         assertFalse(chatCheck.isPrivateChat)
     }
+
+    @Test
+    fun backfillPreservesLeftInboundTimeAndDatePhrasesWhileFilteringCenteredTimeBars() {
+        val engine = newEngine()
+        val meDecision = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 43,
+                nodeCount = 6,
+                nodes = meTabNodes("wxid_demo_cs_a"),
+                nowMs = 85_000L,
+            )
+        )
+        assertTrue(meDecision.allowed)
+
+        val nodes = listOf(
+            node(1, text = "林女士", bounds = intArrayOf(280, 50, 720, 110)),
+            node(2, text = "14:20", bounds = intArrayOf(430, 175, 570, 215)),
+            node(3, text = "14:30", bounds = intArrayOf(145, 240, 290, 310)),
+            node(4, text = "昨天可以", bounds = intArrayOf(145, 340, 350, 410)),
+            node(5, text = "14:30", bounds = intArrayOf(710, 440, 855, 510)),
+            node(6, text = "昨天 14:25", bounds = intArrayOf(380, 535, 620, 575)),
+            node(7, text = "好的", bounds = intArrayOf(145, 600, 280, 670)),
+            node(8, text = "", hint = "输入消息", cls = "EditText", bounds = intArrayOf(120, 880, 760, 960), flags = listOf("editable")),
+            node(9, text = "发送", cls = "Button", bounds = intArrayOf(800, 880, 960, 960), flags = listOf("clickable")),
+        )
+        val a11yRes = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 43,
+                nodeCount = nodes.size,
+                nodes = nodes,
+                nowMs = 86_000L,
+            ),
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertTrue(a11yRes.errorReasonZh, a11yRes.ok)
+        assertEquals(listOf("14:30", "昨天可以", "好的"), a11yRes.inboundMessages.map { it.text })
+        assertEquals("14:20", a11yRes.inboundMessages[0].sectionTimeHint)
+        assertEquals("14:20", a11yRes.inboundMessages[1].sectionTimeHint)
+        assertEquals("昨天 14:25", a11yRes.inboundMessages[2].sectionTimeHint)
+        assertEquals(1, a11yRes.skippedSelfCount)
+
+        val ocrRes = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("14:20", intArrayOf(430, 175, 570, 215)),
+                OcrLineBlock("14:30", intArrayOf(145, 240, 290, 310)),
+                OcrLineBlock("昨天可以", intArrayOf(145, 340, 350, 410)),
+                OcrLineBlock("昨天可以", intArrayOf(400, 440, 600, 490)),
+                OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+            ),
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertTrue(ocrRes.errorReasonZh, ocrRes.ok)
+        assertEquals(listOf("14:30", "昨天可以"), ocrRes.inboundMessages.map { it.text })
+        assertEquals("14:20", ocrRes.inboundMessages[0].sectionTimeHint)
+        assertEquals("14:20", ocrRes.inboundMessages[1].sectionTimeHint)
+    }
 }

@@ -148,8 +148,11 @@ object WeChatChatBackfillVerifier {
         "切换到键盘",
     )
 
-    private val TIME_OR_SYSTEM_REGEX = Regex(
-        "^(?:\\d{1,2}:\\d{2}|(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年|\\d{1,2}月\\d{1,2}日).{0,20}|\\d{1,3}%|Wi-?Fi|5G|4G|HD)$",
+    private val TIME_BAR_REGEX = Regex(
+        "^(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}:\\d{2}$|^(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d{4}[-/]\\d{1,2}[-/]\\d{1,2})(?:\\s+(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}:\\d{2})?$",
+    )
+    private val STATUS_BAR_REGEX = Regex(
+        "^(?:\\d{1,3}%|Wi-?Fi|5G|4G|HD)$",
         RegexOption.IGNORE_CASE,
     )
 
@@ -571,7 +574,8 @@ object WeChatChatBackfillVerifier {
                 t.isNotEmpty() &&
                     b.boundsNorm[1] in 60..460 &&
                     t !in PROFILE_NON_TITLE_LABELS &&
-                    !TIME_OR_SYSTEM_REGEX.matches(t) &&
+                    !TIME_BAR_REGEX.matches(t) &&
+                    !STATUS_BAR_REGEX.matches(t) &&
                     t != extractedId &&
                     !t.startsWith("微信号") &&
                     !t.startsWith("WeChat ID", ignoreCase = true) &&
@@ -871,7 +875,7 @@ object WeChatChatBackfillVerifier {
                 } else {
                     abs(b[2] - prev.bounds[2])
                 }
-                if (prevSide == side && gapY in -8..26 && alignDiff <= 55 && !TIME_OR_SYSTEM_REGEX.matches(txt)) {
+                if (prevSide == side && gapY in -8..26 && alignDiff <= 55) {
                     prev.bounds[0] = minOf(prev.bounds[0], b[0])
                     prev.bounds[1] = minOf(prev.bounds[1], b[1])
                     prev.bounds[2] = maxOf(prev.bounds[2], b[2])
@@ -917,7 +921,8 @@ object WeChatChatBackfillVerifier {
                 val cx = (box.bounds[0] + box.bounds[2]) / 2
                 cy in 25..148 && cx in 100..875 &&
                     box.text !in NON_HEADER_LABELS &&
-                    !TIME_OR_SYSTEM_REGEX.matches(box.text)
+                    !TIME_BAR_REGEX.matches(box.text) &&
+                    !STATUS_BAR_REGEX.matches(box.text)
             }
             .sortedBy { it.bounds[1] }
 
@@ -1017,10 +1022,8 @@ object WeChatChatBackfillVerifier {
             }
 
             val side = classifySide(box.bounds)
-            if (side == ChatBubbleSide.CENTER_SYSTEM || TIME_OR_SYSTEM_REGEX.matches(txt)) {
-                if (TIME_OR_SYSTEM_REGEX.matches(txt) && !txt.endsWith("%")) {
-                    currentSectionTime = txt
-                }
+            if (side == ChatBubbleSide.CENTER_SYSTEM && TIME_BAR_REGEX.matches(txt)) {
+                currentSectionTime = txt
                 parsedItems.add(
                     ParsedChatItem(
                         text = txt,
