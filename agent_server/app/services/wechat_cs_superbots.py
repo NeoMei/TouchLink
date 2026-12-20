@@ -135,20 +135,25 @@ async def cleanup_stale_superbots_records(session: AsyncSession, *, now: datetim
             WeChatCsDeviceAuthorization.expires_at <= cur,
         )
         .values(status="expired", updated_at=cur)
+        .execution_options(synchronize_session=False)
     )
     auth_cutoff = cur - timedelta(hours=DEVICE_AUTH_RETENTION_HOURS)
     await session.execute(
-        delete(WeChatCsDeviceAuthorization).where(
+        delete(WeChatCsDeviceAuthorization)
+        .where(
             WeChatCsDeviceAuthorization.status.in_(("expired", "denied", "cancelled")),
             WeChatCsDeviceAuthorization.expires_at < auth_cutoff,
         )
+        .execution_options(synchronize_session=False)
     )
     grant_cutoff = cur - timedelta(days=GRANT_RETENTION_DAYS)
     await session.execute(
-        delete(WeChatCsChannelGrant).where(
+        delete(WeChatCsChannelGrant)
+        .where(
             WeChatCsChannelGrant.revoked_at.is_not(None),
             WeChatCsChannelGrant.revoked_at < grant_cutoff,
         )
+        .execution_options(synchronize_session=False)
     )
 
 
@@ -238,6 +243,7 @@ async def invalidate_superbots_grants_for_sub(session: AsyncSession, sub: Servic
             WeChatCsDeviceAuthorization.claimed_at.is_(None),
         )
         .values(status="expired", updated_at=cur)
+        .execution_options(synchronize_session=False)
     )
     return len(grants) + int(auth_res.rowcount or 0)
 
@@ -709,6 +715,7 @@ async def approve_device_authorization(
                 approved_at=now,
                 updated_at=now,
             )
+            .execution_options(synchronize_session=False)
         )
         if res.rowcount != 1:
             await session.rollback()
@@ -780,6 +787,7 @@ async def deny_device_authorization(
                 denied_at=now,
                 updated_at=now,
             )
+            .execution_options(synchronize_session=False)
         )
         if res.rowcount != 1:
             await session.rollback()

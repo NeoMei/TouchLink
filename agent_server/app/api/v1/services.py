@@ -2474,7 +2474,6 @@ async def reconcile_wechat_cs_channel_unread(
         subscription_id=req.subscription_id,
         authorization=authorization,
         x_api_key=x_api_key,
-        allow_superbots_token=False,
     )
     ws_hub = request.app.state.ws_hub
     async with request.app.state.db.session_factory() as session:
