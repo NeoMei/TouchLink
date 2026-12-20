@@ -1128,4 +1128,33 @@ class WeChatIsolationAndIdentityTest {
         assertFalse("wechat_stable_contact_id" in capsAfterRestart.capabilities)
         assertNull(restartedEngine.getActiveVerifiedContact(200_700L))
     }
+
+    @Test
+    fun meTabEmojiMenuRowIsNotMisclassifiedAsChatInputControl() {
+        val meNodesWithEmoji = listOf(
+            node(1, text = "测试客服A", bounds = intArrayOf(220, 140, 620, 200)),
+            node(2, text = "微信号：wxid_demo_cs_a", bounds = intArrayOf(220, 220, 760, 275)),
+            node(3, text = "服务", bounds = intArrayOf(120, 420, 900, 500), flags = listOf("clickable")),
+            node(4, text = "收藏", bounds = intArrayOf(120, 520, 900, 600), flags = listOf("clickable")),
+            node(5, text = "卡包", bounds = intArrayOf(120, 620, 900, 700), flags = listOf("clickable")),
+            node(6, text = "表情", desc = "表情", bounds = intArrayOf(120, 720, 900, 800), flags = listOf("clickable")),
+            node(7, text = "设置", bounds = intArrayOf(120, 820, 900, 900), flags = listOf("clickable")),
+        )
+        val acct = WeChatInAppAccountDetector.detectInAppAccount(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            nodes = meNodesWithEmoji,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertEquals(InAppAccountStatus.MATCHED, acct.status)
+        assertTrue(acct.isMeTab)
+        assertEquals("wxid_demo_cs_a", acct.observedWechatId)
+
+        val chatCheck = WeChatInAppAccountDetector.detectPrivateChatState(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            nodes = meNodesWithEmoji,
+        )
+        assertFalse(chatCheck.isPrivateChat)
+    }
 }
