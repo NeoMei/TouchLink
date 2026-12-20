@@ -488,20 +488,21 @@ def inspect_chat_input_state(
     for n in nodes:
         cls = str(n.get("cls") or "")
         flags = {str(f).strip().lower() for f in (n.get("flags") or [])}
-        txt = str(n.get("text") or "").strip()
+        raw_txt = str(n.get("text") or "")
+        label_txt = raw_txt.strip()
         desc = str(n.get("desc") or "").strip()
         c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is None:
             continue
         if ("EditText" in cls or "editable" in flags) and c[1] >= 500:
-            hint = str(n.get("hint") or "").strip()
+            raw_hint = str(n.get("hint") or "")
             is_hint = (
-                not txt
-                or (bool(hint) and txt == hint)
+                not raw_txt
+                or (bool(raw_hint.strip()) and raw_txt == raw_hint)
                 or "showing_hint" in flags
                 or "hint" in flags
             )
-            effective_text = "" if is_hint else txt
+            effective_text = "" if is_hint else raw_txt
             b = n.get("bounds")
             nt, nb = (
                 (int(round(int(b[1]) * 1000.0 / sh)), int(round(int(b[3]) * 1000.0 / sh)))
@@ -518,7 +519,7 @@ def inspect_chat_input_state(
                     "disabled": "disabled" in flags,
                 }
             )
-        if _is_send_button_cls(cls) and (txt in ("发送", "Send") or desc in ("发送", "Send")) and c[1] >= 480 and c[0] >= 750 and "disabled" not in flags:
+        if _is_send_button_cls(cls) and (label_txt in ("发送", "Send") or desc in ("发送", "Send")) and c[1] >= 480 and c[0] >= 750 and "disabled" not in flags:
             send_candidates.append(c)
 
     single_input = input_candidates[0] if len(input_candidates) == 1 and not input_candidates[0]["disabled"] else None

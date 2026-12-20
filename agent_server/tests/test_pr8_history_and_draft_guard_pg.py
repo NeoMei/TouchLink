@@ -1312,6 +1312,53 @@ async def test_customer_outbound_send_preserves_draft_and_verifies_pre_tap_consi
         assert _chat_set_and_tap_rpcs(rpc_idx)[1] == []
         assert len(phone.sent_records) == sent_before
 
+        reply_239 = "测" * 239
+        phone.on_set_text_hook = lambda _f: phone.chat_drafts.__setitem__("陈女士", reply_239 + " ")
+        rpc_idx = len(phone.received_rpcs)
+        sent_before = len(phone.sent_records)
+        res_trunc_ws = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": reply_239,
+                    "client_request_id": "cust_trunc_ws_240",
+                },
+            )
+        ).json()
+        phone.on_set_text_hook = None
+        phone.chat_drafts["陈女士"] = ""
+        assert res_trunc_ws["ok"] is False
+        assert res_trunc_ws["error_code"] == "PRE_SEND_INPUT_TEXT_MISMATCH"
+        assert res_trunc_ws["outbound"]["verification"]["pre_tap_text_verified"] is False
+        assert _chat_set_and_tap_rpcs(rpc_idx)[1] == []
+        assert len(phone.sent_records) == sent_before
+
+        for cid, raw_draft in (("cust_ws_draft_1", " \n "), ("cust_hint_ws_draft_1", "输入消息 ")):
+            phone.chat_drafts["陈女士"] = raw_draft
+            rpc_idx = len(phone.received_rpcs)
+            sent_before = len(phone.sent_records)
+            res_ws_draft = (
+                await c.post(
+                    "/api/v1/services/wechat-cs/channel/messages/send",
+                    headers=mcp_hdr,
+                    json={
+                        "subscription_id": sub_id,
+                        "customer_ref": "stable:wxid_cust_a",
+                        "reply_text": "不应覆盖空白或带空白草稿",
+                        "client_request_id": cid,
+                    },
+                )
+            ).json()
+            assert res_ws_draft["ok"] is False
+            assert res_ws_draft["error_code"] == "CUSTOMER_INPUT_DRAFT_PRESENT"
+            assert phone.chat_drafts["陈女士"] == raw_draft
+            assert _chat_set_and_tap_rpcs(rpc_idx) == ([], [])
+            assert len(phone.sent_records) == sent_before
+        phone.chat_drafts["陈女士"] = ""
+
         secret_draft = "手工草稿_仅内部核对报价9800"
         phone.chat_drafts["陈女士"] = secret_draft
         rpc_idx = len(phone.received_rpcs)
