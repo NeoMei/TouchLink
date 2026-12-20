@@ -37,6 +37,9 @@ from app.services.wechat_cs_engine import (
     redact_sensitive_text,
 )
 from app.services.wechat_ui_locator import (
+    _iter_nodes,
+    _node_norm_center,
+    _uses_raw_pixel_bounds,
     device_exec_lock,
     find_chat_input_and_send,
     unwrap_observation,
@@ -1553,6 +1556,30 @@ async def _check_operator_receipt_guard(
     }
 
 
+def _has_unsent_chat_draft(obs: dict[str, Any] | None) -> bool:
+    inner = unwrap_observation(obs)
+    nodes, sw, sh = _iter_nodes(inner)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
+    for n in nodes:
+        cls = str(n.get("cls") or "")
+        if "EditText" not in cls:
+            continue
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
+        if c is None or c[1] < 500:
+            continue
+        txt = str(n.get("text") or "").strip()
+        if not txt:
+            continue
+        hint = str(n.get("hint") or "").strip()
+        flags = {str(f).strip().lower() for f in (n.get("flags") or [])}
+        if hint and txt == hint:
+            continue
+        if "showing_hint" in flags or "hint" in flags:
+            continue
+        return True
+    return False
+
+
 async def send_operator_receipt(
     db,
     ws_hub,
@@ -1603,6 +1630,7 @@ async def send_operator_receipt(
                         "text": existing.content_text,
                         "delivery_status": existing.delivery_status,
                         "error_code": str((existing.meta_json or {}).get("error_code") or ""),
+                        "needs_review": existing.delivery_status == "needs_review",
                         "idempotent_replay": True,
                     }
 
@@ -1704,6 +1732,10 @@ async def send_operator_receipt(
                                 if pre_tap_err:
                                     delivery_status = "failed"
                                     error_code = pre_tap_err
+                                    op_outcome_verified = True
+                                elif _has_unsent_chat_draft(chat_obs):
+                                    delivery_status = "needs_review"
+                                    error_code = "OPERATOR_INPUT_DRAFT_PRESENT"
                                     op_outcome_verified = True
                                 else:
                                     op_stable_id = pre_tap_ctx["op_stable_id"]
@@ -1817,6 +1849,14 @@ async def send_operator_receipt(
                     delivery_status = "unknown" if op_tap_sent else "failed"
                     error_code = "OP_RECEIPT_SEND_UNKNOWN" if op_tap_sent else "DEVICE_RPC_ERROR"
 
+        meta_payload: dict[str, Any] = {
+            "error_code": error_code,
+            "deliver_to_device": deliver_to_device,
+        }
+        if delivery_status == "needs_review":
+            meta_payload["needs_review"] = True
+            meta_payload["draft_detected"] = True
+
         async with db.session_factory() as session:
             msg = WeChatCsOperatorMessage(
                 subscription_id=sub.id,
@@ -1828,7 +1868,7 @@ async def send_operator_receipt(
                 message_digest=digest,
                 content_text=redacted,
                 delivery_status=delivery_status,
-                meta_json={"error_code": error_code, "deliver_to_device": deliver_to_device},
+                meta_json=meta_payload,
             )
             session.add(msg)
             await session.commit()
@@ -1838,6 +1878,7 @@ async def send_operator_receipt(
                 "text": redacted,
                 "delivery_status": delivery_status,
                 "error_code": error_code,
+                "needs_review": delivery_status == "needs_review",
                 "idempotent_replay": False,
             }
 

@@ -296,6 +296,7 @@ async def append_channel_event(
     reconcile_warning: str = "",
     meta_json: dict[str, Any] | None = None,
     occurred_at: datetime | None = None,
+    update_customer_recency: bool = True,
 ) -> tuple[WeChatCsInboundEvent, bool]:
     """
     Persists a per-account channel event with monotonic `seq` and optional `dedupe_key` idempotency.
@@ -353,6 +354,7 @@ async def append_channel_event(
     sub.event_seq = next_seq
     occ = _as_utc(occurred_at) or utcnow()
     eff_meta = dict(meta_json or {})
+    is_history_event = bool(eff_meta.get("is_history")) or bool(eff_meta.get("history_backfill"))
     if cust is not None and cust.human_takeover and direction == "inbound" and event_type == "inbound_message":
         eff_meta["collect_only"] = True
         eff_meta["auto_reply_allowed"] = False
@@ -386,7 +388,13 @@ async def append_channel_event(
     )
     session.add(ev)
 
-    if cust is not None and direction == "inbound" and event_type in ("inbound_message", "unread_detected"):
+    if (
+        cust is not None
+        and direction == "inbound"
+        and event_type in ("inbound_message", "unread_detected")
+        and update_customer_recency
+        and not is_history_event
+    ):
         cust.last_inbound_seq = next_seq
         cust.last_inbound_at = occ
         if content_text.strip():
@@ -2591,6 +2599,7 @@ async def record_device_chat_backfill_event(
                     "section_time": sec_time,
                 },
                 occurred_at=now,
+                update_customer_recency=False,
             )
             seq_list.append(int(ev.seq))
             if created:
