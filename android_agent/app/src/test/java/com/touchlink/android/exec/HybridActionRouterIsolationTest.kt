@@ -7,6 +7,7 @@ import com.touchlink.android.a11y.UiNodeSummary
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.wechat.ContactVerificationRole
+import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatIsolationConfig
@@ -998,5 +999,53 @@ class HybridActionRouterIsolationTest {
         assertTrue(openRes.ok)
         assertEquals("intent", openRes.executorActual)
         assertEquals(1, hNonWechat.intentBridge.launchAppCalls)
+    }
+
+    @Test
+    fun actionGuardBlocksSplitScreenCloneWeChatUnderNonWeChatTopWindow() = runBlocking {
+        val h = createHarness(verifyPrimary = false)
+        h.livePkg = "com.android.settings"
+        h.liveWinTitle = "设置"
+        h.liveWinId = 10
+        h.engine.onForegroundOrWindowChanged("com.android.settings", nowMs = h.nowMs)
+
+        var visibleWindows = listOf(
+            VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 10, zOrder = 0),
+            VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(分身)", windowId = 999, zOrder = 1),
+        )
+        val guard = ActionIsolationGuard(
+            engineProvider = { h.engine },
+            currentPkgProvider = { h.livePkg },
+            currentWindowTitleProvider = { h.liveWinTitle },
+            currentWindowIdProvider = { h.liveWinId },
+            screenLockedProvider = { h.screenLocked },
+            nowMsProvider = { h.nowMs },
+            visibleWindowsProvider = { visibleWindows },
+        )
+        val router = HybridActionRouter(
+            intentExecutor = IntentExecutor(guard, h.intentBridge),
+            a11yExecutor = A11yExecutor(guard, h.a11yBridge),
+            esp32Executor = Esp32Executor(guard, h.esp32Bridge),
+            guard = guard,
+            bridge = h.a11yBridge,
+        )
+
+        val blocked = router.execute(
+            JSONObject().put("type", "tap_coord").put("x", 500).put("y", 500),
+            ExecPolicy(executor = "auto", humanize = HumanizeMode.OFF, jitterMinMs = 0L, jitterMaxMs = 0L),
+        )
+        assertFalse(blocked.ok)
+        assertEquals("CLONE_WINDOW_FORBIDDEN", blocked.errorCode)
+        assertEquals(0, h.a11yBridge.totalDispatches())
+        assertEquals(0, h.esp32Bridge.sentCommands.size)
+
+        visibleWindows = listOf(
+            VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 10, zOrder = 0),
+        )
+        val okNonWechat = router.execute(
+            JSONObject().put("type", "tap_coord").put("x", 500).put("y", 500),
+            ExecPolicy(executor = "auto", humanize = HumanizeMode.OFF, jitterMinMs = 0L, jitterMaxMs = 0L),
+        )
+        assertTrue(okNonWechat.ok)
     }
 }

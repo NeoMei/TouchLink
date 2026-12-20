@@ -393,18 +393,12 @@ class AgentForegroundService : Service() {
             reportOcrLaunchError(ocrMode, msg)
             return
         }
-        val (fgPkg, fgTitle, fgWinId) = svc.getForegroundAppWindowMeta()
-        if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(fgPkg)) {
-            val msg = "当前前台不是微信窗口，请切到主微信后再点击"
-            reportOcrLaunchError(ocrMode, msg)
+        val pre = svc.evaluateOcrWindowPrecondition()
+        if (!pre.ok) {
+            reportOcrLaunchError(ocrMode, pre.reasonZh)
             return
         }
-        if (com.touchlink.android.wechat.WeChatInAppAccountDetector.hasCloneTitleMarker(fgTitle)) {
-            val msg = "检测到分身微信窗口，已禁止本机识字读取"
-            reportOcrLaunchError(ocrMode, msg)
-            return
-        }
-        WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = fgWinId)
+        WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = pre.windowId)
         startActivity(
             OneShotOcrConsentActivity.createLaunchIntent(
                 context = this,
@@ -454,6 +448,7 @@ class AgentForegroundService : Service() {
 
         scope.launch {
             try {
+                var capturedPreWinId = -1
                 val blocks = LocalScreenOcrCapture.captureSingleFrameAndRecognize(
                     context = this@AgentForegroundService,
                     resultCode = resultCode,
@@ -464,12 +459,29 @@ class AgentForegroundService : Service() {
                         if (!svc.isDeviceInteractiveAndUnlocked()) {
                             throw IllegalStateException("SCREEN_LOCKED: 屏幕已锁定或熄屏，已中止本机识字")
                         }
-                        val (fgPkg, fgTitle, _) = svc.getForegroundAppWindowMeta()
-                        if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(fgPkg)) {
-                            throw IllegalStateException("NOT_IN_WECHAT: 当前前台不是主微信窗口，已取消本机识字")
+                        val pre = svc.evaluateOcrWindowPrecondition()
+                        if (!pre.ok) {
+                            throw IllegalStateException("${pre.errorCode}: ${pre.reasonZh}")
                         }
-                        if (com.touchlink.android.wechat.WeChatInAppAccountDetector.hasCloneTitleMarker(fgTitle)) {
-                            throw IllegalStateException("CLONE_WINDOW_FORBIDDEN: 检测到分身微信窗口，已禁止本机识字")
+                        if (capturedPreWinId > 0 && pre.windowId > 0 && capturedPreWinId != pre.windowId) {
+                            throw IllegalStateException("WINDOW_CONTEXT_CHANGED: 截屏前微信窗口已切换，已中止本机识字")
+                        }
+                        if (pre.windowId > 0) {
+                            capturedPreWinId = pre.windowId
+                        }
+                    },
+                    afterCaptureCheck = {
+                        val svc = AgentAccessibilityService.instance
+                            ?: throw IllegalStateException("A11Y_DISABLED: 无障碍服务已断开，已中止本机识字")
+                        if (!svc.isDeviceInteractiveAndUnlocked()) {
+                            throw IllegalStateException("SCREEN_LOCKED: 屏幕已锁定或熄屏，已中止本机识字")
+                        }
+                        val postCap = svc.evaluateOcrWindowPrecondition()
+                        if (!postCap.ok) {
+                            throw IllegalStateException("${postCap.errorCode}: ${postCap.reasonZh}")
+                        }
+                        if (capturedPreWinId > 0 && postCap.windowId > 0 && capturedPreWinId != postCap.windowId) {
+                            throw IllegalStateException("WINDOW_CONTEXT_CHANGED: 截屏期间微信窗口已切换，已丢弃画面")
                         }
                     },
                     overlayGate = floatingBall,
@@ -486,21 +498,25 @@ class AgentForegroundService : Service() {
                     reportOcrLaunchError(ocrMode, "SCREEN_LOCKED: 屏幕已锁定或熄屏，请解锁后重试")
                     return@launch
                 }
-                val (fgPkg, winTitle, winId) = svc.getForegroundAppWindowMeta()
-                if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(fgPkg)) {
+                val postCheck = svc.evaluateOcrWindowPrecondition()
+                if (!postCheck.ok) {
                     WeChatIsolationController.cancelOcrConsentSuspension()
-                    reportOcrLaunchError(ocrMode, "NOT_IN_WECHAT: 已离开微信前台窗口，请返回主微信后重试")
+                    reportOcrLaunchError(ocrMode, "${postCheck.errorCode}: ${postCheck.reasonZh}")
                     return@launch
                 }
-                if (com.touchlink.android.wechat.WeChatInAppAccountDetector.hasCloneTitleMarker(winTitle)) {
+                if (capturedPreWinId > 0 && postCheck.windowId > 0 && capturedPreWinId != postCheck.windowId) {
                     WeChatIsolationController.cancelOcrConsentSuspension()
-                    reportOcrLaunchError(ocrMode, "CLONE_WINDOW_FORBIDDEN: 检测到分身微信窗口，已禁止读取")
+                    reportOcrLaunchError(ocrMode, "WINDOW_CONTEXT_CHANGED: 识别期间微信窗口已切换，已中止处理")
                     return@launch
                 }
+                val fgPkg = postCheck.pkg
+                val winTitle = postCheck.windowTitle
+                val winId = postCheck.windowId
                 WeChatIsolationController.restoreOcrConsentIfMatching(
                     pkg = fgPkg,
                     windowTitle = winTitle,
                     windowId = winId,
+                    visibleWindows = postCheck.visibleWindows,
                 )
 
                 if (ocrMode == "me_tab") {
@@ -538,6 +554,7 @@ class AgentForegroundService : Service() {
                         windowId = winId,
                         nodeCount = 0,
                         nodes = emptyList(),
+                        visibleWindows = postCheck.visibleWindows,
                     )
                     val res = WeChatIsolationController.onOcrContactVerificationStep(
                         ocrBlocks = blocks,
@@ -558,6 +575,7 @@ class AgentForegroundService : Service() {
                         windowId = winId,
                         nodeCount = 0,
                         nodes = emptyList(),
+                        visibleWindows = postCheck.visibleWindows,
                     )
                     val guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed(windowInput.nowMs)
                     val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
@@ -605,6 +623,7 @@ class AgentForegroundService : Service() {
                     alreadyCapturedKeys = WeChatIsolationController.engine.snapshotBackfillDedupKeys(),
                     verifiedContact = verifiedContact,
                     priorViewportsByScope = WeChatIsolationController.engine.snapshotBackfillViewports(),
+                    visibleWindows = postCheck.visibleWindows,
                 )
                 if (!extract.ok) {
                     val safeErr = WeChatPrivacySanitizer.redactStrictWeChatMessage(extract.errorReasonZh)

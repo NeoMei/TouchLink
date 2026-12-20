@@ -173,6 +173,14 @@ object WeChatInAppAccountDetector {
         return CLONE_TITLE_KEYWORDS.any { clean.contains(it, ignoreCase = true) }
     }
 
+    fun hasWeChatOrCloneTitleHint(title: String?): Boolean {
+        val clean = title?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        return hasCloneTitleMarker(clean) ||
+            clean.contains("微信") ||
+            clean.contains("WeChat", ignoreCase = true)
+    }
+
     private fun isPrimaryWeChatOptionLabel(raw: String): Boolean {
         val clean = raw.trim()
         return clean.equals("微信", ignoreCase = true) || clean.equals("WeChat", ignoreCase = true)

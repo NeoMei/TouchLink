@@ -897,6 +897,7 @@ object WeChatChatBackfillVerifier {
             guardDecision = guardDecision,
             expectedWechatId = expectedWechatId,
             sourceMode = "real_device_a11y",
+            visibleWindows = input.visibleWindows,
         )
         if (preErr != null) return preErr
 
@@ -974,6 +975,7 @@ object WeChatChatBackfillVerifier {
         conservativeManagerMode: Boolean = false,
         verifiedContact: VerifiedContactSession? = null,
         priorViewportsByScope: Map<String, List<List<BackfillContextItem>>> = emptyMap(),
+        visibleWindows: List<VisibleWindowMeta> = emptyList(),
     ): ChatBackfillExtractResult {
         val target = targetCustomerName.trim()
         val preErr = checkCommonPreconditions(
@@ -986,6 +988,7 @@ object WeChatChatBackfillVerifier {
             guardDecision = guardDecision,
             expectedWechatId = expectedWechatId,
             sourceMode = "real_device_ocr",
+            visibleWindows = visibleWindows,
         )
         if (preErr != null) return preErr
 
@@ -1044,7 +1047,39 @@ object WeChatChatBackfillVerifier {
         guardDecision: GuardDecision,
         expectedWechatId: String,
         sourceMode: String,
+        visibleWindows: List<VisibleWindowMeta> = emptyList(),
     ): ChatBackfillExtractResult? {
+        if (visibleWindows.isNotEmpty()) {
+            val hasClone = visibleWindows.any { w ->
+                val isWx = WeChatInAppAccountDetector.isWeChatPackage(w.pkg)
+                val unknown = !w.rootReadable || w.pkg.isBlank()
+                w.osWindowUserMatchPrimary == false ||
+                    ((isWx || unknown) && WeChatInAppAccountDetector.hasCloneTitleMarker(w.windowTitle))
+            }
+            if (hasClone) {
+                return ChatBackfillExtractResult(
+                    ok = false,
+                    errorCode = "CLONE_WINDOW_FORBIDDEN",
+                    errorReasonZh = "检测到分身微信 B 窗口可见，已禁止读取与采集",
+                    targetCustomerName = targetCustomerName,
+                    sourceMode = sourceMode,
+                )
+            }
+            val wechatWins = visibleWindows.filter { w ->
+                WeChatInAppAccountDetector.isWeChatPackage(w.pkg) ||
+                    ((!w.rootReadable || w.pkg.isBlank()) && WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(w.windowTitle))
+            }
+            val unknownWins = visibleWindows.filter { !it.rootReadable || it.pkg.isBlank() }
+            if (unknownWins.isNotEmpty() || wechatWins.size != 1 || visibleWindows.size != 1) {
+                return ChatBackfillExtractResult(
+                    ok = false,
+                    errorCode = "WECHAT_SOURCE_UNKNOWN",
+                    errorReasonZh = "检测到多窗口或身份不明窗口与微信同时可见，已禁止采集",
+                    targetCustomerName = targetCustomerName,
+                    sourceMode = sourceMode,
+                )
+            }
+        }
         if (expectedWechatId.trim().isEmpty()) {
             return ChatBackfillExtractResult(
                 ok = false,

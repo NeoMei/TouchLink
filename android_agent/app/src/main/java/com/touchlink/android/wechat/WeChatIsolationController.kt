@@ -77,7 +77,8 @@ object WeChatIsolationController {
 
     fun onPassiveContactVerificationStep(windowInput: WindowObservationInput): ContactVerificationResult? {
         if (!engine.hasPendingContactVerification()) return null
-        if (engine.isOcrPrimaryVerified() &&
+        if (windowInput.visibleWindows.isEmpty() &&
+            engine.isOcrPrimaryVerified() &&
             !WeChatInAppAccountDetector.hasReadableUiNodes(windowInput.nodes) &&
             WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg) &&
             windowInput.osWindowUserMatchPrimary != false &&
@@ -137,6 +138,7 @@ object WeChatIsolationController {
         windowId: Int,
         osWindowUserMatchPrimary: Boolean? = null,
         nowMs: Long = System.currentTimeMillis(),
+        visibleWindows: List<VisibleWindowMeta> = emptyList(),
     ): Boolean {
         val guardRestored = engine.restoreOcrConsentIfMatching(
             pkg = pkg,
@@ -144,6 +146,7 @@ object WeChatIsolationController {
             windowId = windowId,
             osWindowUserMatchPrimary = osWindowUserMatchPrimary,
             nowMs = nowMs,
+            visibleWindows = visibleWindows,
         )
         if (!guardRestored) {
             if (liveEngine.cancelOcrConsentSuspension("主微信、窗口或订阅配置已变更，实时接待已暂停，请重新核验", "OCR_CONSENT_MISMATCH")) {
@@ -902,6 +905,7 @@ object WeChatIsolationController {
         windowTitle: String,
         windowId: Int,
         hasFocusedEditable: Boolean,
+        visibleWindows: List<VisibleWindowMeta> = emptyList(),
     ): WindowObservationInput {
         return WindowObservationInput(
             pkg = snapshot?.pkg?.ifBlank { fallbackPkg } ?: fallbackPkg,
@@ -913,6 +917,7 @@ object WeChatIsolationController {
             hasFocusedEditable = hasFocusedEditable,
             nodes = snapshot?.nodes ?: emptyList(),
             osWindowUserMatchPrimary = null, // Public AccessibilityWindowInfo does not expose UserHandle
+            visibleWindows = visibleWindows,
         )
     }
 }

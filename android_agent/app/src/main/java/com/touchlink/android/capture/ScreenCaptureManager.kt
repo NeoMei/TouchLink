@@ -36,6 +36,8 @@ class ScreenCaptureManager(private val context: Context) {
     @Volatile
     private var latestFrameTimeMs: Long = 0L
     @Volatile
+    private var minValidFrameTimeMs: Long = 0L
+    @Volatile
     private var consecutiveBlackFrames: Int = 0
 
     fun isActive(): Boolean = projection != null && virtualDisplay != null
@@ -91,6 +93,7 @@ class ScreenCaptureManager(private val context: Context) {
     }
 
     private fun processIncomingFrame(reader: ImageReader) {
+        val frameCapturedAtMs = System.currentTimeMillis()
         val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
         try {
             val plane = img.planes[0]
@@ -125,8 +128,10 @@ class ScreenCaptureManager(private val context: Context) {
 
             val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
             synchronized(frameLock) {
-                latestJpegB64 = b64
-                latestFrameTimeMs = System.currentTimeMillis()
+                if (frameCapturedAtMs > minValidFrameTimeMs) {
+                    latestJpegB64 = b64
+                    latestFrameTimeMs = frameCapturedAtMs
+                }
             }
         } catch (_: Throwable) {
             // Ignore transient surface resize frames
@@ -157,11 +162,32 @@ class ScreenCaptureManager(private val context: Context) {
         return count > 0 && (sum / count) < 4L
     }
 
+    fun clearCachedFrame() {
+        synchronized(frameLock) {
+            latestJpegB64 = null
+            latestFrameTimeMs = 0L
+            minValidFrameTimeMs = max(minValidFrameTimeMs, System.currentTimeMillis())
+        }
+    }
+
+    fun invalidateFramesAtOrBefore(cutoffMs: Long) {
+        if (cutoffMs <= 0L) return
+        synchronized(frameLock) {
+            if (cutoffMs > minValidFrameTimeMs) {
+                minValidFrameTimeMs = cutoffMs
+            }
+            if (latestFrameTimeMs <= minValidFrameTimeMs) {
+                latestJpegB64 = null
+                latestFrameTimeMs = 0L
+            }
+        }
+    }
+
     suspend fun captureJpegBase64(minFrameTimeMs: Long = 0L): String? {
         if (minFrameTimeMs > 0L) {
             repeat(8) {
                 val fresh = synchronized(frameLock) {
-                    if (latestFrameTimeMs >= minFrameTimeMs) latestJpegB64 else null
+                    if (latestFrameTimeMs >= minFrameTimeMs && latestFrameTimeMs > minValidFrameTimeMs) latestJpegB64 else null
                 }
                 if (fresh != null) {
                     return fresh
@@ -170,7 +196,9 @@ class ScreenCaptureManager(private val context: Context) {
             }
         }
         repeat(30) {
-            val cached = synchronized(frameLock) { latestJpegB64 }
+            val cached = synchronized(frameLock) {
+                if (latestFrameTimeMs > minValidFrameTimeMs) latestJpegB64 else null
+            }
             if (cached != null) {
                 return cached
             }
@@ -196,6 +224,7 @@ class ScreenCaptureManager(private val context: Context) {
         synchronized(frameLock) {
             latestJpegB64 = null
             latestFrameTimeMs = 0L
+            minValidFrameTimeMs = 0L
             consecutiveBlackFrames = 0
         }
         runCatching { virtualDisplay?.release() }

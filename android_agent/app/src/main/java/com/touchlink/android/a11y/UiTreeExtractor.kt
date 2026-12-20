@@ -3,6 +3,8 @@ package com.touchlink.android.a11y
 import android.graphics.Rect
 import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
+import com.touchlink.android.wechat.WECHAT_PACKAGE
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -108,6 +110,10 @@ data class WindowRootEntry(
     val bounds: Rect,
     val label: String, // "dialog" | "top" | "app"
     val zOrder: Int,   // 0 = topmost
+    val pkg: String = "",
+    val windowTitle: String = "",
+    val windowId: Int = -1,
+    val osWindowUserMatchPrimary: Boolean? = null,
 )
 
 object UiTreeExtractor {
@@ -230,13 +236,39 @@ object UiTreeExtractor {
             )
         }
 
+        var hasCloneWindow = false
+        var wechatWindowCount = 0
+        var hasUnknownPkgWindow = false
+        for (entry in windows) {
+            val entryPkg = entry.pkg.ifBlank { entry.root.packageName?.toString().orEmpty() }.trim()
+            val isWxPkg = WeChatInAppAccountDetector.isWeChatPackage(entryPkg)
+            val isCloneTitle = WeChatInAppAccountDetector.hasCloneTitleMarker(entry.windowTitle)
+            if (entry.osWindowUserMatchPrimary == false ||
+                (isCloneTitle && (isWxPkg || entryPkg.isBlank()))
+            ) {
+                hasCloneWindow = true
+            }
+            if (isWxPkg || (entryPkg.isBlank() && WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(entry.windowTitle))) {
+                wechatWindowCount++
+            }
+            if (entryPkg.isBlank()) {
+                hasUnknownPkgWindow = true
+            }
+        }
+        if (hasCloneWindow || (wechatWindowCount > 0 && (windows.size > 1 || hasUnknownPkgWindow))) {
+            return blockedWeChatSnapshot(now, safeW, safeH, windows.size, snapId, rotation)
+        }
+
         val primaryPkg = windows.firstNotNullOfOrNull { w ->
-            w.root.packageName?.toString()?.takeIf { it.isNotBlank() && it != OWN_PACKAGE }
+            w.pkg.ifBlank { w.root.packageName?.toString().orEmpty() }
+                .trim()
+                .takeIf { it.isNotBlank() && it != OWN_PACKAGE }
         } ?: fallbackPkg
 
         val candidates = ArrayList<CandidateNode>(192)
         val rect = Rect()
         var loadingDetected = false
+        var sawWeChatNode = false
 
         // Track normalized coverage rects of higher-Z modal/dialog windows for occlusion filtering
         val upperModalNormRects = ArrayList<IntArray>()
@@ -250,6 +282,9 @@ object UiTreeExtractor {
 
                 val nodePkg = node.packageName?.toString().orEmpty()
                 if (nodePkg == OWN_PACKAGE) return
+                if (WeChatInAppAccountDetector.isWeChatPackage(nodePkg)) {
+                    sawWeChatNode = true
+                }
 
                 node.getBoundsInScreen(rect)
                 val validBounds = rect.width() > 0 && rect.height() > 0 &&
@@ -376,6 +411,10 @@ object UiTreeExtractor {
             }
         }
 
+        if (sawWeChatNode && (windows.size > 1 || !WeChatInAppAccountDetector.isWeChatPackage(primaryPkg))) {
+            return blockedWeChatSnapshot(now, safeW, safeH, windows.size, snapId, rotation)
+        }
+
         // Deduplicate near-identical overlapping nodes
         val deduped = ArrayList<CandidateNode>(candidates.size)
         for (cand in candidates) {
@@ -464,6 +503,30 @@ object UiTreeExtractor {
             truncatedNodes = truncatedCount,
         )
     }
+
+    private fun blockedWeChatSnapshot(
+        tsMs: Long,
+        screenW: Int,
+        screenH: Int,
+        windowCount: Int,
+        snapshotId: String,
+        rotation: Int,
+    ): UiTreeSnapshot = UiTreeSnapshot(
+        tsMs = tsMs,
+        pkg = WECHAT_PACKAGE,
+        activity = "",
+        screenW = screenW,
+        screenH = screenH,
+        treeHash = "blocked_wechat_multi_window",
+        nodes = emptyList(),
+        imeVisible = false,
+        imeBounds = null,
+        windowCount = windowCount,
+        snapshotId = snapshotId,
+        rotation = rotation,
+        loading = false,
+        truncatedNodes = 0,
+    )
 
     private fun rectToNorm(rect: Rect, safeW: Int, safeH: Int): IntArray {
         val nx1 = ((rect.left.coerceIn(0, safeW) * 1000) / safeW).coerceIn(0, 1000)

@@ -1,12 +1,18 @@
 package com.touchlink.android.exec
 
+import com.touchlink.android.a11y.ScreenshotCaptureResult
 import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.a11y.UiTreeSnapshot
+import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.ContactVerificationRole
+import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatIsolationConfig
 import com.touchlink.android.wechat.WeChatWindowSource
 import com.touchlink.android.wechat.WindowObservationInput
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -231,5 +237,212 @@ class ObservationGuardHelperTest {
         )
         assertTrue(nonWeChatNoA11y.allowed)
         assertEquals(WeChatWindowSource.NON_WECHAT, nonWeChatNoA11y.source)
+    }
+
+    private class FakeObservationBridge(
+        private val engine: WeChatGuardEngine,
+    ) : ObservationBridge {
+        var unlocked = true
+        var pkg = "com.android.settings"
+        var activity = ".Settings"
+        var windowId = 10
+        var visibleWindows: List<VisibleWindowMeta> = emptyList()
+        var nodes: List<UiNodeSummary> = emptyList()
+        var toasts: List<String> = emptyList()
+        var events: List<String> = emptyList()
+        var a11yShotResult = ScreenshotCaptureResult("A11Y_B64", "a11y", blocked = false, visualHash = "vh_1")
+        var projectionActive = false
+        var projectionResult = ScreenshotCaptureResult("PROJ_B64", "media_projection", blocked = false)
+        var onBeforeTakeScreenshot: (() -> Unit)? = null
+        var onBeforeMediaProjection: (() -> Unit)? = null
+        var clearObsCachesCalls = 0
+        var clearCapCacheCalls = 0
+        var invalidatedBeforeCutoffs = mutableListOf<Long>()
+        var nowMs = 50_000L
+
+        override fun hasA11y(): Boolean = true
+        override fun isDeviceUnlocked(): Boolean = unlocked
+        override fun currentPackage(): String = pkg
+        override fun currentActivity(): String = activity
+        override fun currentActiveWindowId(): Int = windowId
+
+        override fun captureUiTree(maxNodes: Int, maskPasswords: Boolean, updateCache: Boolean): UiTreeSnapshot? {
+            val dec = evaluateLiveGuard()
+            return if (!dec.allowed) {
+                UiTreeSnapshot(
+                    tsMs = nowMs,
+                    pkg = if (dec.source == WeChatWindowSource.NON_WECHAT) pkg else WECHAT_PACKAGE,
+                    activity = "",
+                    screenW = 1080,
+                    screenH = 2400,
+                    treeHash = "blocked_${dec.source.wire}",
+                    nodes = emptyList(),
+                    windowCount = visibleWindows.size.coerceAtLeast(1),
+                    snapshotId = "snap_blocked",
+                )
+            } else {
+                UiTreeSnapshot(
+                    tsMs = nowMs,
+                    pkg = pkg,
+                    activity = activity,
+                    screenW = 1080,
+                    screenH = 2400,
+                    treeHash = "hash_${pkg}_$windowId",
+                    nodes = nodes,
+                    windowCount = visibleWindows.size.coerceAtLeast(1),
+                    snapshotId = "snap_${pkg}_$windowId",
+                )
+            }
+        }
+
+        override fun evaluateLiveGuard(): GuardDecision {
+            return engine.onWindowObservation(
+                WindowObservationInput(
+                    pkg = pkg,
+                    activity = activity,
+                    windowId = windowId,
+                    nodeCount = nodes.size,
+                    nodes = nodes,
+                    nowMs = nowMs,
+                    visibleWindows = visibleWindows,
+                )
+            )
+        }
+
+        override fun getRecentToasts(windowMs: Long): List<String> = toasts
+        override fun eventsSince(sinceMs: Long): List<String> = events
+        override fun clearObservationCaches() { clearObsCachesCalls++ }
+        override fun getDisplaySize(): Pair<Int, Int> = 1080 to 2400
+        override fun supportsA11yScreenshot(): Boolean = true
+
+        override suspend fun takeA11yScreenshot(
+            quality: Int,
+            maxDim: Int,
+            somNodes: List<UiNodeSummary>?,
+            overlayGate: CaptureOverlayGate?,
+        ): ScreenshotCaptureResult {
+            onBeforeTakeScreenshot?.invoke()
+            return a11yShotResult
+        }
+
+        override fun isScreenCaptureActive(): Boolean = projectionActive
+        override fun invalidateScreenCaptureAtOrBefore(cutoffMs: Long) { invalidatedBeforeCutoffs.add(cutoffMs) }
+        override fun clearScreenCaptureCache() { clearCapCacheCalls++ }
+
+        override suspend fun captureMediaProjection(
+            somNodes: List<UiNodeSummary>?,
+            quality: Int,
+            minFrameTimeMs: Long,
+        ): ScreenshotCaptureResult {
+            onBeforeMediaProjection?.invoke()
+            return projectionResult
+        }
+    }
+
+    @Test
+    fun observationCollectorBlocksMultiWindowCloneScrubsAllDerivedDataAndDetectsCaptureWindowChange() = runBlocking {
+        val engine = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundAccountName = "客服A",
+                boundWechatId = "wxid_cs_primary",
+            )
+        )
+        val bridge = FakeObservationBridge(engine)
+        val collector = ObservationCollector(engine, bridge)
+
+        bridge.pkg = WECHAT_PACKAGE
+        bridge.activity = ".ui.LauncherUI"
+        bridge.windowId = 41
+        bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 41, zOrder = 0))
+        bridge.nodes = meNodes("wxid_cs_primary")
+        val primaryMeObs = collector.collectDetailed(includeTree = true, includeScreenshot = true)
+        assertFalse(primaryMeObs.screenshotBlocked)
+        assertEquals("A11Y_B64", primaryMeObs.screenshotB64)
+        assertNotNull(primaryMeObs.snapshot)
+        assertEquals(4, primaryMeObs.envelope.getInt("node_count"))
+
+        bridge.pkg = "com.android.settings"
+        bridge.activity = ".Settings"
+        bridge.windowId = 201
+        bridge.visibleWindows = listOf(
+            VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 201, zOrder = 0),
+            VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(分身)", windowId = 999, zOrder = 1),
+        )
+        bridge.nodes = listOf(node(1, text = "分身私密标题正文"))
+        bridge.toasts = listOf("分身Toast")
+        bridge.events = listOf("VIEW_CLICKED:分身")
+        val splitCloneObs = collector.collectDetailed(includeTree = true, includeScreenshot = true)
+        assertNull(splitCloneObs.snapshot)
+        assertNull(splitCloneObs.screenshotB64)
+        assertTrue(splitCloneObs.screenshotBlocked)
+        assertTrue(splitCloneObs.envelope.getBoolean("isolation_blocked"))
+        assertEquals("CLONE_WINDOW_FORBIDDEN", splitCloneObs.envelope.getString("block_error_code"))
+        assertEquals(0, splitCloneObs.envelope.getInt("node_count"))
+        assertEquals(0, splitCloneObs.envelope.getJSONArray("nodes").length())
+        assertEquals("", splitCloneObs.envelope.getString("activity"))
+        assertFalse(splitCloneObs.envelope.has("ui_diff"))
+        assertFalse(splitCloneObs.envelope.has("recent_toasts"))
+        assertFalse(splitCloneObs.envelope.has("last_action_events"))
+        assertFalse(splitCloneObs.envelope.has("window_title"))
+        assertEquals("blocked_wechat_isolation", splitCloneObs.envelope.getString("screenshot_source"))
+        assertTrue(bridge.clearObsCachesCalls >= 1)
+        assertTrue(bridge.clearCapCacheCalls >= 1)
+
+        bridge.pkg = "com.android.settings"
+        bridge.activity = ".Settings"
+        bridge.windowId = 202
+        bridge.visibleWindows = listOf(
+            VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 202, zOrder = 0),
+            VisibleWindowMeta(pkg = "com.android.chrome", windowTitle = "Chrome", windowId = 203, zOrder = 1),
+        )
+        bridge.nodes = listOf(node(1, text = "WLAN"))
+        bridge.toasts = emptyList()
+        bridge.events = emptyList()
+        val cleanNonWeChatObs = collector.collectDetailed(includeTree = true, includeScreenshot = true)
+        assertFalse(cleanNonWeChatObs.screenshotBlocked)
+        assertEquals("A11Y_B64", cleanNonWeChatObs.screenshotB64)
+        assertFalse(cleanNonWeChatObs.envelope.has("ui_diff"))
+
+        bridge.onBeforeTakeScreenshot = {
+            bridge.visibleWindows = listOf(
+                VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 202, zOrder = 0),
+                VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(分身)", windowId = 999, zOrder = 1),
+            )
+            bridge.nowMs += 50L
+        }
+        val switchedMidShot = collector.collectDetailed(includeTree = true, includeScreenshot = true)
+        assertNull(switchedMidShot.snapshot)
+        assertNull(switchedMidShot.screenshotB64)
+        assertTrue(switchedMidShot.screenshotBlocked)
+        assertTrue(switchedMidShot.envelope.getBoolean("isolation_blocked"))
+        assertEquals("CLONE_WINDOW_FORBIDDEN", switchedMidShot.envelope.getString("block_error_code"))
+        assertFalse(switchedMidShot.envelope.has("ui_diff"))
+        assertEquals(0, switchedMidShot.envelope.getInt("node_count"))
+
+        bridge.onBeforeTakeScreenshot = null
+        bridge.pkg = WECHAT_PACKAGE
+        bridge.activity = ".ui.LauncherUI"
+        bridge.windowId = 41
+        bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 41, zOrder = 0))
+        bridge.nodes = meNodes("wxid_cs_primary")
+        bridge.nowMs += 100L
+        val verifiedSetup = collector.collectDetailed(includeTree = true, includeScreenshot = false)
+        assertFalse(verifiedSetup.screenshotBlocked)
+
+        bridge.nodes = chatNodes("林女士", "你好")
+        bridge.a11yShotResult = ScreenshotCaptureResult(null, "a11y", blocked = false)
+        bridge.projectionActive = true
+        bridge.onBeforeMediaProjection = {
+            bridge.windowId = 77
+            bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 77, zOrder = 0))
+            bridge.nowMs += 50L
+        }
+        val projWinChanged = collector.collectDetailed(includeTree = true, includeScreenshot = true)
+        assertNull(projWinChanged.snapshot)
+        assertNull(projWinChanged.screenshotB64)
+        assertTrue(projWinChanged.screenshotBlocked)
+        assertTrue(projWinChanged.envelope.getBoolean("isolation_blocked"))
+        assertTrue(bridge.invalidatedBeforeCutoffs.isNotEmpty())
     }
 }

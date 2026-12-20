@@ -1984,4 +1984,153 @@ class WeChatIsolationAndIdentityTest {
         assertTrue(ocrVp2.errorReasonZh, ocrVp2.ok)
         assertEquals(listOf("请尽快发出"), ocrVp2.inboundMessages.map { it.text })
     }
+
+    @Test
+    fun multiWindowVisibleWeChatCloneUnknownOrSplitBlocksWhileSingleVerifiedPrimaryAndCleanAppsStayAllowed() {
+        val engine = newEngine()
+        val meWin = VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 301, zOrder = 0)
+        val meOk = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowTitle = "微信",
+                windowId = 301,
+                nodeCount = 6,
+                nodes = meTabNodes("wxid_demo_cs_a"),
+                nowMs = 300_000L,
+                visibleWindows = listOf(meWin),
+            )
+        )
+        assertTrue(meOk.allowed)
+        assertEquals(WeChatWindowSource.PRIMARY_VERIFIED, meOk.source)
+
+        val splitOverCloneFg = engine.onForegroundOrWindowChanged(
+            pkg = "com.android.settings",
+            activity = ".Settings",
+            windowId = 401,
+            nowMs = 300_100L,
+            windowTitle = "设置",
+            visibleWindows = listOf(
+                VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 401, zOrder = 0),
+                VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(分身)", windowId = 999, zOrder = 1),
+            ),
+        )
+        assertFalse(splitOverCloneFg.allowed)
+        assertEquals(WeChatWindowSource.CLONE_B, splitOverCloneFg.source)
+        assertEquals("CLONE_WINDOW_FORBIDDEN", splitOverCloneFg.errorCode)
+
+        val twoWeChatWins = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowTitle = "微信",
+                windowId = 301,
+                nodeCount = 4,
+                nodes = chatNodes("林女士", "你好"),
+                nowMs = 300_200L,
+                visibleWindows = listOf(
+                    meWin,
+                    VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 302, zOrder = 1),
+                ),
+            )
+        )
+        assertFalse(twoWeChatWins.allowed)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", twoWeChatWins.errorCode)
+
+        val unknownOverWeChat = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = "com.android.settings",
+                activity = ".Settings",
+                windowTitle = "设置",
+                windowId = 401,
+                nodeCount = 1,
+                nodes = listOf(node(1, text = "设置")),
+                nowMs = 300_300L,
+                visibleWindows = listOf(
+                    VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 401, zOrder = 0),
+                    VisibleWindowMeta(pkg = "", windowTitle = "", windowId = 402, zOrder = 1, rootReadable = false),
+                ),
+            )
+        )
+        assertFalse(unknownOverWeChat.allowed)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", unknownOverWeChat.errorCode)
+
+        val reVerified = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowTitle = "微信",
+                windowId = 301,
+                nodeCount = 6,
+                nodes = meTabNodes("wxid_demo_cs_a"),
+                nowMs = 300_400L,
+                visibleWindows = listOf(meWin),
+            )
+        )
+        assertTrue(reVerified.allowed)
+        assertEquals(WeChatWindowSource.PRIMARY_VERIFIED, reVerified.source)
+
+        engine.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "林女士", nowMs = 300_450L)
+        val ocrMultiWinBlocked = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110))),
+            input = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信",
+                windowId = 301,
+                nowMs = 300_500L,
+                visibleWindows = listOf(
+                    meWin,
+                    VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 401, zOrder = 1),
+                ),
+            ),
+            explicitOneTimeUserConsent = true,
+        )
+        assertFalse(ocrMultiWinBlocked.ok)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", ocrMultiWinBlocked.errorCode)
+
+        engine.beginOcrConsentSuspension(expectedWindowId = 301, nowMs = 300_600L)
+        assertFalse(
+            engine.restoreOcrConsentIfMatching(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信",
+                windowId = 301,
+                nowMs = 300_650L,
+                visibleWindows = listOf(
+                    meWin,
+                    VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(分身)", windowId = 999, zOrder = 1),
+                ),
+            )
+        )
+
+        val backfillMultiWinBlocked = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110))),
+            targetCustomerName = "林女士",
+            guardDecision = reVerified,
+            expectedWechatId = "wxid_demo_cs_a",
+            visibleWindows = listOf(
+                meWin,
+                VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 401, zOrder = 1),
+            ),
+        )
+        assertFalse(backfillMultiWinBlocked.ok)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", backfillMultiWinBlocked.errorCode)
+
+        val cleanMultiNonWeChat = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = "com.android.settings",
+                activity = ".Settings",
+                windowTitle = "应用双开",
+                windowId = 405,
+                nodeCount = 1,
+                nodes = listOf(node(1, text = "应用双开")),
+                nowMs = 300_700L,
+                visibleWindows = listOf(
+                    VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "应用双开", windowId = 405, zOrder = 0),
+                    VisibleWindowMeta(pkg = "com.android.chrome", windowTitle = "Chrome", windowId = 406, zOrder = 1),
+                ),
+            )
+        )
+        assertTrue(cleanMultiNonWeChat.allowed)
+        assertEquals(WeChatWindowSource.NON_WECHAT, cleanMultiNonWeChat.source)
+    }
 }

@@ -52,6 +52,7 @@ object LocalScreenOcrCapture {
         settleDelayMs: Long = 550L,
         timeoutMs: Long = 4000L,
         beforeCaptureCheck: (() -> Unit)? = null,
+        afterCaptureCheck: (() -> Unit)? = null,
         overlayGate: CaptureOverlayGate? = null,
     ): List<OcrLineBlock> {
         if (settleDelayMs > 0) {
@@ -68,6 +69,15 @@ object LocalScreenOcrCapture {
             }
         } else {
             captureSingleBitmapOnce(context, resultCode, projectionData, timeoutMs)
+        }
+        try {
+            afterCaptureCheck?.invoke()
+            currentCoroutineContext().ensureActive()
+        } catch (t: Throwable) {
+            if (!bitmap.isRecycled) {
+                runCatching { bitmap.recycle() }
+            }
+            throw t
         }
         return recognizeOnDevice(bitmap, captureW, captureH)
     }

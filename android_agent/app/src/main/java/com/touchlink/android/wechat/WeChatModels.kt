@@ -88,6 +88,18 @@ data class NotificationFilterResult(
     val eventPayload: JSONObject? = null,
 )
 
+data class VisibleWindowMeta(
+    val pkg: String = "",
+    val windowTitle: String = "",
+    val windowId: Int = -1,
+    val zOrder: Int = 0,
+    val isDialog: Boolean = false,
+    val isFocused: Boolean = false,
+    val isActive: Boolean = false,
+    val osWindowUserMatchPrimary: Boolean? = null,
+    val rootReadable: Boolean = true,
+)
+
 data class WindowObservationInput(
     val pkg: String,
     val activity: String = "",
@@ -99,6 +111,7 @@ data class WindowObservationInput(
     val nodes: List<UiNodeSummary> = emptyList(),
     val osWindowUserMatchPrimary: Boolean? = null,
     val nowMs: Long = System.currentTimeMillis(),
+    val visibleWindows: List<VisibleWindowMeta> = emptyList(),
 )
 
 data class InAppAccountCheckResult(
