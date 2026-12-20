@@ -1617,7 +1617,7 @@ async def send_operator_receipt(
                             WeChatCsOperatorMessage.subscription_id == sub.id,
                             WeChatCsOperatorMessage.direction == "outbound",
                             WeChatCsOperatorMessage.source_msg_id == clean_src,
-                            WeChatCsOperatorMessage.delivery_status.in_(("ui_displayed", "recorded", "unknown")),
+                            WeChatCsOperatorMessage.delivery_status.in_(("ui_displayed", "recorded", "unknown", "needs_review")),
                         )
                         .order_by(WeChatCsOperatorMessage.created_at.desc())
                         .limit(1)
