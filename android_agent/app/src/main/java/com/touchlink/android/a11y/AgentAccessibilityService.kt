@@ -439,10 +439,12 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        WeChatIsolationController.onAccessibilityAuthorizationLost()
         AgentRuntime.log("A11Y", "无障碍服务被中断")
     }
 
     override fun onDestroy() {
+        WeChatIsolationController.onAccessibilityAuthorizationLost()
         if (instance === this) {
             instance = null
         }

@@ -1997,6 +1997,7 @@ class WeChatGuardEngine(
             !verifiedPrimaryByOcr &&
             liveReceptionActive &&
             hasReadableNodes
+        val supportsVerifiedChatFollow = supportsVerifiedChatPrepare
 
         val caps = buildList {
             if (dualPresent) add("dual_wechat_present")
@@ -2007,6 +2008,7 @@ class WeChatGuardEngine(
             if (supportsA11yBackfill) add("wechat_a11y_chat_backfill")
             if (supportsLocalOcrBackfill) add("wechat_local_ocr_backfill")
             if (supportsVerifiedChatPrepare) add("wechat_verified_chat_prepare_v1")
+            if (supportsVerifiedChatFollow) add("wechat_verified_chat_follow_v1")
         }
 
         val blockers = buildList {
@@ -2036,6 +2038,7 @@ class WeChatGuardEngine(
             supportsStableContactId = supportsStableContact,
             supportsContactProfileVerification = supportsContactProfileVerify,
             supportsVerifiedChatPrepare = supportsVerifiedChatPrepare,
+            supportsVerifiedChatFollow = supportsVerifiedChatFollow,
             blockers = blockers,
             lowestRiskWorkflow = defaultLowestRiskWorkflow(),
         )

@@ -12,12 +12,49 @@ class WeChatLiveReceptionEngine(
 ) {
     private data class AnchorToken(
         val side: WeChatChatBackfillVerifier.ChatBubbleSide,
-        val text: String,
+        val textHash: String,
     )
 
     private data class ObservedAnchorItem(
         val token: AnchorToken,
         val bounds: IntArray,
+    )
+
+    private data class SwitchCheckpointKey(
+        val controlledEpoch: Long,
+        val subscriptionId: String,
+        val bindingVersion: Int?,
+        val deviceIdHash: String,
+        val primaryWechatIdHash: String,
+        val stableContactIdHash: String,
+        val roleWire: String,
+    )
+
+    private data class SwitchTargetCheckpoint(
+        val anchorHistory: List<AnchorToken>,
+        val lastObservedAnchors: List<ObservedAnchorItem>,
+        val occurrenceCounts: Map<String, Int>,
+        val progressKeys: Set<String>,
+        val savedAtMs: Long,
+        val displayTitle: String = "",
+        val chatWindowTitle: String = "",
+        val profileNickname: String = "",
+    )
+
+    internal data class FollowCheckpointCheckResult(
+        val ok: Boolean,
+        val errorCode: String = "",
+    )
+
+    internal data class FollowTargetCheckRequest(
+        val deviceId: String,
+        val subscriptionId: String,
+        val bindingVersion: Int,
+        val primaryWechatId: String,
+        val stableContactId: String,
+        val roleWire: String,
+        val displayName: String,
+        val nowMs: Long,
     )
 
     private enum class AnchorMotion {
@@ -44,9 +81,13 @@ class WeChatLiveReceptionEngine(
     private val anchorHistory = ArrayList<AnchorToken>()
     private val lastObservedAnchors = ArrayList<ObservedAnchorItem>()
     private val occurrenceCounts = HashMap<String, Int>()
+    private val progressKeys = LinkedHashSet<String>()
     private val pendingQueue = ArrayDeque<LiveInboundMessage>()
     private val assignedDedupeKeys = LinkedHashSet<String>()
     private val deliveredDedupeKeys = LinkedHashSet<String>()
+    private val switchCheckpoints = LinkedHashMap<SwitchCheckpointKey, SwitchTargetCheckpoint>()
+    private var nextControlledEpoch: Long = 1L
+    private var controlledReceptionEpoch: Long = 0L
     private sealed class AnchorResolution {
         data class Matched(
             val items: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>,
@@ -353,8 +394,19 @@ class WeChatLiveReceptionEngine(
         expectedIdentity: LiveReceptionIdentity,
         isExternalUploadInFlight: () -> Boolean,
         reasonZh: String,
+        checkpointInput: WindowObservationInput? = null,
+        checkpointContactSession: VerifiedContactSession? = null,
+        checkpointManagedProfile: WeChatManagedProfileState? = null,
+        checkpointIsOcrPrimaryVerified: Boolean = false,
+        followTargetCheck: FollowTargetCheckRequest? = null,
     ): ControlledSwitchOutResult = synchronized(lock) {
         if (status != LiveReceptionStatus.ACTIVE || activeSessionToken <= 0L) {
+            return@synchronized ControlledSwitchOutResult(
+                ok = false,
+                errorCode = "LIVE_RECEPTION_NOT_ACTIVE",
+            )
+        }
+        if (activeOcrMode || activeSourceProof != SOURCE_PROOF_A11Y_LIVE_CHAT) {
             return@synchronized ControlledSwitchOutResult(
                 ok = false,
                 errorCode = "LIVE_RECEPTION_NOT_ACTIVE",
@@ -385,15 +437,243 @@ class WeChatLiveReceptionEngine(
                 previousIdentity = currentIdentity,
             )
         }
-        clearStateLocked(LiveReceptionStatus.IDLE, "", reasonZh)
+        val sameTargetFollow = followTargetCheck != null &&
+            followTargetCheck.stableContactId == activeStableContactId &&
+            followTargetCheck.roleWire == activeRoleWire
+        if (followTargetCheck != null && !sameTargetFollow) {
+            val followCheck = validateSwitchCheckpointForFollowLocked(
+                deviceId = followTargetCheck.deviceId,
+                subscriptionId = followTargetCheck.subscriptionId,
+                bindingVersion = followTargetCheck.bindingVersion,
+                primaryWechatId = followTargetCheck.primaryWechatId,
+                stableContactId = followTargetCheck.stableContactId,
+                roleWire = followTargetCheck.roleWire,
+                displayName = followTargetCheck.displayName,
+                nowMs = followTargetCheck.nowMs,
+            )
+            if (!followCheck.ok) {
+                return@synchronized ControlledSwitchOutResult(
+                    ok = false,
+                    errorCode = followCheck.errorCode.ifBlank { "FOLLOW_CHECKPOINT_MISSING" },
+                    previousIdentity = currentIdentity,
+                )
+            }
+        }
+        val saved = if (checkpointInput != null && checkpointManagedProfile != null) {
+            saveSwitchCheckpointLocked(
+                input = checkpointInput,
+                contactSession = checkpointContactSession,
+                managedProfile = checkpointManagedProfile,
+                isOcrPrimaryVerified = checkpointIsOcrPrimaryVerified,
+            )
+        } else {
+            false
+        }
+        if (followTargetCheck != null && !saved) {
+            return@synchronized ControlledSwitchOutResult(
+                ok = false,
+                errorCode = "FOLLOW_CHECKPOINT_MISSING",
+                previousIdentity = currentIdentity,
+            )
+        }
+        clearStateLocked(
+            LiveReceptionStatus.IDLE,
+            "",
+            reasonZh,
+            clearCheckpoints = !saved,
+        )
         ControlledSwitchOutResult(
             ok = true,
             previousIdentity = currentIdentity,
         )
     }
 
-    fun resetSession(reasonZh: String = "实时接待已关闭") = synchronized(lock) {
-        clearStateLocked(LiveReceptionStatus.IDLE, "", reasonZh)
+    fun resetSession(
+        reasonZh: String = "实时接待已关闭",
+        preserveSwitchCheckpoints: Boolean = false,
+    ) = synchronized(lock) {
+        clearStateLocked(
+            LiveReceptionStatus.IDLE,
+            "",
+            reasonZh,
+            clearCheckpoints = !preserveSwitchCheckpoints,
+        )
+    }
+
+    fun clearSwitchCheckpoints() = synchronized(lock) {
+        clearSwitchCheckpointsLocked()
+    }
+
+    fun hasSwitchCheckpointForTest(
+        subscriptionId: String,
+        bindingVersion: Int?,
+        primaryWechatId: String,
+        stableContactId: String,
+        roleWire: String,
+        deviceId: String? = null,
+    ): Boolean = synchronized(lock) {
+        if (controlledReceptionEpoch <= 0L) return@synchronized false
+        val expectedSub = subscriptionId.trim()
+        val expectedPrimaryHash = sha256Hex(primaryWechatId)
+        val expectedContactHash = sha256Hex(stableContactId)
+        val expectedDeviceHash = deviceId?.trim()?.let { sha256Hex(it) }
+        switchCheckpoints.keys.any { k ->
+            k.controlledEpoch == controlledReceptionEpoch &&
+                k.subscriptionId == expectedSub &&
+                k.bindingVersion == bindingVersion &&
+                k.primaryWechatIdHash == expectedPrimaryHash &&
+                k.stableContactIdHash == expectedContactHash &&
+                k.roleWire == roleWire &&
+                (expectedDeviceHash == null || k.deviceIdHash == expectedDeviceHash)
+        }
+    }
+
+    internal fun validateSwitchCheckpointForFollow(
+        deviceId: String,
+        subscriptionId: String,
+        bindingVersion: Int,
+        primaryWechatId: String,
+        stableContactId: String,
+        roleWire: String,
+        displayName: String,
+        nowMs: Long,
+    ): FollowCheckpointCheckResult = synchronized(lock) {
+        validateSwitchCheckpointForFollowLocked(
+            deviceId = deviceId,
+            subscriptionId = subscriptionId,
+            bindingVersion = bindingVersion,
+            primaryWechatId = primaryWechatId,
+            stableContactId = stableContactId,
+            roleWire = roleWire,
+            displayName = displayName,
+            nowMs = nowMs,
+        )
+    }
+
+    private fun validateSwitchCheckpointForFollowLocked(
+        deviceId: String,
+        subscriptionId: String,
+        bindingVersion: Int,
+        primaryWechatId: String,
+        stableContactId: String,
+        roleWire: String,
+        displayName: String,
+        nowMs: Long,
+    ): FollowCheckpointCheckResult {
+        if (status != LiveReceptionStatus.ACTIVE || activeSessionToken <= 0L || activeOcrMode) {
+            return FollowCheckpointCheckResult(false, "LIVE_RECEPTION_NOT_ACTIVE")
+        }
+        if (controlledReceptionEpoch <= 0L) {
+            return FollowCheckpointCheckResult(false, "FOLLOW_CHECKPOINT_MISSING")
+        }
+        val cleanDeviceId = deviceId.trim()
+        if (cleanDeviceId.isEmpty() || subscriptionId.isBlank() || bindingVersion <= 0 || primaryWechatId.isBlank() || stableContactId.isBlank()) {
+            return FollowCheckpointCheckResult(false, "FOLLOW_CHECKPOINT_MISSING")
+        }
+        val key = SwitchCheckpointKey(
+            controlledEpoch = controlledReceptionEpoch,
+            subscriptionId = subscriptionId.trim(),
+            bindingVersion = bindingVersion,
+            deviceIdHash = sha256Hex(cleanDeviceId),
+            primaryWechatIdHash = sha256Hex(primaryWechatId),
+            stableContactIdHash = sha256Hex(stableContactId),
+            roleWire = roleWire,
+        )
+        val cp = switchCheckpoints[key]
+            ?: return FollowCheckpointCheckResult(false, "FOLLOW_CHECKPOINT_MISSING")
+        if (nowMs < cp.savedAtMs || (nowMs - cp.savedAtMs) > MAX_SWITCH_CHECKPOINT_AGE_MS) {
+            switchCheckpoints.remove(key)
+            return FollowCheckpointCheckResult(false, "FOLLOW_CHECKPOINT_EXPIRED")
+        }
+        if (cp.anchorHistory.isEmpty() || cp.lastObservedAnchors.isEmpty()) {
+            switchCheckpoints.remove(key)
+            return FollowCheckpointCheckResult(false, "LIVE_ANCHOR_LOST")
+        }
+        val titleMatches = WeChatInAppAccountDetector.titlesMatch(displayName, cp.displayTitle) ||
+            WeChatInAppAccountDetector.titlesMatch(displayName, cp.chatWindowTitle) ||
+            (cp.profileNickname.isNotBlank() && WeChatInAppAccountDetector.titlesMatch(displayName, cp.profileNickname))
+        if (!titleMatches) {
+            return FollowCheckpointCheckResult(false, "FOLLOW_TARGET_MISMATCH")
+        }
+        return FollowCheckpointCheckResult(true)
+    }
+
+    private fun saveSwitchCheckpointLocked(
+        input: WindowObservationInput,
+        contactSession: VerifiedContactSession?,
+        managedProfile: WeChatManagedProfileState,
+        isOcrPrimaryVerified: Boolean,
+    ): Boolean {
+        if (status != LiveReceptionStatus.ACTIVE || activeSessionToken <= 0L) {
+            return false
+        }
+        if (activeOcrMode || activeSourceProof != SOURCE_PROOF_A11Y_LIVE_CHAT || isOcrPrimaryVerified) {
+            return false
+        }
+        if (!WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)) {
+            return false
+        }
+        val hasDraft = !WeChatInAppAccountDetector.isSearchScreenNodes(input.nodes) &&
+            input.nodes.any { WeChatInAppAccountDetector.hasNonHintEditableDraft(it) }
+        if (input.imeVisible || input.hasFocusedEditable || hasDraft) {
+            return false
+        }
+        if (pendingQueue.isNotEmpty()) {
+            return false
+        }
+        if (!managedProfile.active ||
+            managedProfile.cloneSlot != "primary" ||
+            managedProfile.deviceId.isBlank() ||
+            managedProfile.subscriptionId.isBlank() ||
+            managedProfile.bindingVersion <= 0 ||
+            managedProfile.wechatId.isBlank()
+        ) {
+            return false
+        }
+        val sess = contactSession ?: return false
+        if (sess.stableContactId.isBlank() ||
+            sess.serverVerificationId.isBlank() ||
+            sess.isServerReceiptExpired(input.nowMs) ||
+            sess.primaryWechatId != managedProfile.wechatId ||
+            sess.primaryWechatId != activePrimaryWechatId ||
+            sess.stableContactId != activeStableContactId ||
+            sess.serverVerificationId != activeServerVerificationId ||
+            sess.role.liveWire() != activeRoleWire ||
+            sess.subscriptionId != managedProfile.subscriptionId ||
+            sess.bindingVersion != managedProfile.bindingVersion ||
+            activeSubscriptionId != managedProfile.subscriptionId ||
+            activeBindingVersion != managedProfile.bindingVersion
+        ) {
+            return false
+        }
+        if (controlledReceptionEpoch <= 0L) {
+            controlledReceptionEpoch = nextControlledEpoch++
+        }
+        val key = SwitchCheckpointKey(
+            controlledEpoch = controlledReceptionEpoch,
+            subscriptionId = managedProfile.subscriptionId.trim(),
+            bindingVersion = managedProfile.bindingVersion,
+            deviceIdHash = sha256Hex(managedProfile.deviceId.trim()),
+            primaryWechatIdHash = sha256Hex(activePrimaryWechatId),
+            stableContactIdHash = sha256Hex(activeStableContactId),
+            roleWire = activeRoleWire,
+        )
+        switchCheckpoints.remove(key)
+        switchCheckpoints[key] = SwitchTargetCheckpoint(
+            anchorHistory = anchorHistory.toList(),
+            lastObservedAnchors = lastObservedAnchors.map { it.copy(bounds = it.bounds.copyOf()) },
+            occurrenceCounts = HashMap(occurrenceCounts),
+            progressKeys = LinkedHashSet(progressKeys),
+            savedAtMs = input.nowMs,
+            displayTitle = sess.displayTitle,
+            chatWindowTitle = sess.chatWindowTitle,
+            profileNickname = sess.profileNickname,
+        )
+        while (switchCheckpoints.size > MAX_SWITCH_CHECKPOINTS) {
+            val eldest = switchCheckpoints.keys.firstOrNull() ?: break
+            switchCheckpoints.remove(eldest)
+        }
+        return true
     }
 
     fun onScrollEvent(scrolledUp: Boolean, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
@@ -410,9 +690,20 @@ class WeChatLiveReceptionEngine(
         wsOnline: Boolean,
         screenUnlocked: Boolean,
         nowMs: Long = input.nowMs,
+        allowSwitchCheckpointRestore: Boolean = false,
+        requireSwitchCheckpointRestore: Boolean = false,
+        expectedDeviceId: String = "",
     ): LiveReceptionStepResult = synchronized(lock) {
         if (!screenUnlocked) {
-            return if (status == LiveReceptionStatus.IDLE) {
+            clearSwitchCheckpointsLocked()
+            return if (requireSwitchCheckpointRestore) {
+                pauseAndResetOnInvalidLocked(
+                    "屏幕已锁定或熄屏，无法恢复实时接待，请在解锁并核验后重试",
+                    "SCREEN_LOCKED",
+                    invalidateSession = true,
+                    clearCheckpoints = true,
+                )
+            } else if (status == LiveReceptionStatus.IDLE) {
                 LiveReceptionStepResult(
                     status = LiveReceptionStatus.IDLE,
                     errorCode = "SCREEN_LOCKED",
@@ -424,49 +715,263 @@ class WeChatLiveReceptionEngine(
                     "屏幕已锁定或熄屏，无法开启实时接待，请在解锁并核验后重试",
                     "SCREEN_LOCKED",
                     invalidateSession = true,
+                    clearCheckpoints = true,
                 )
             }
         }
         if (!wsOnline) {
-            return LiveReceptionStepResult(
-                status = LiveReceptionStatus.IDLE,
-                errorCode = "WS_OFFLINE",
-                messageZh = "当前未连接服务端，请先上线后再开启接待当前会话",
-            )
+            clearSwitchCheckpointsLocked()
+            return if (requireSwitchCheckpointRestore) {
+                pauseAndResetOnInvalidLocked(
+                    "当前未连接服务端，实时接待已暂停，请上线并重新核验",
+                    "WS_OFFLINE",
+                    invalidateSession = true,
+                    clearCheckpoints = true,
+                )
+            } else {
+                LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = "WS_OFFLINE",
+                    messageZh = "当前未连接服务端，请先上线后再开启接待当前会话",
+                )
+            }
         }
         val preErr = validateContinuityLocked(input, guardDecision, contactSession, nowMs = nowMs)
         if (preErr != null) {
-            return LiveReceptionStepResult(
-                status = LiveReceptionStatus.IDLE,
-                errorCode = preErr.first,
-                messageZh = preErr.second,
-            )
+            clearSwitchCheckpointsLocked()
+            return if (requireSwitchCheckpointRestore) {
+                pauseAndResetOnInvalidLocked(
+                    preErr.second,
+                    preErr.first,
+                    invalidateSession = true,
+                    clearCheckpoints = true,
+                )
+            } else {
+                LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = preErr.first,
+                    messageZh = preErr.second,
+                )
+            }
         }
         val sess = contactSession!!
         val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromNodes(input.nodes)
         if (!parsed.ok || parsed.isGroupDetected) {
-            return LiveReceptionStepResult(
-                status = LiveReceptionStatus.IDLE,
-                errorCode = parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" },
-                messageZh = parsed.errorReasonZh.ifBlank { "当前窗口不是单人私聊，无法开启实时接待" },
-            )
+            if (allowSwitchCheckpointRestore || requireSwitchCheckpointRestore) {
+                clearSwitchCheckpointsLocked()
+            }
+            val code = parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" }
+            val msg = parsed.errorReasonZh.ifBlank { "当前窗口不是单人私聊，无法开启实时接待" }
+            return if (requireSwitchCheckpointRestore) {
+                pauseAndResetOnInvalidLocked(msg, code, invalidateSession = true, clearCheckpoints = true)
+            } else {
+                LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = code,
+                    messageZh = msg,
+                )
+            }
         }
         if (parsed.hasUncertainNoticeOrBubble) {
-            return LiveReceptionStepResult(
-                status = LiveReceptionStatus.IDLE,
-                errorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
-                messageZh = "当前画面存在系统通知或气泡归属不清，已保守中止建立基线，请确认画面清晰后重试",
-            )
+            if (allowSwitchCheckpointRestore || requireSwitchCheckpointRestore) {
+                clearSwitchCheckpointsLocked()
+            }
+            val msg = "当前画面存在系统通知或气泡归属不清，已保守中止建立基线，请确认画面清晰后重试"
+            return if (requireSwitchCheckpointRestore) {
+                pauseAndResetOnInvalidLocked(
+                    msg,
+                    "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                    invalidateSession = true,
+                    clearCheckpoints = true,
+                )
+            } else {
+                LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                    messageZh = msg,
+                )
+            }
         }
         if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
-            return LiveReceptionStepResult(
-                status = LiveReceptionStatus.IDLE,
-                errorCode = "CHAT_CONTACT_MISMATCH",
-                messageZh = "当前聊天标题与已核验联系人不一致，请先重新核验对方资料页",
+            if (allowSwitchCheckpointRestore || requireSwitchCheckpointRestore) {
+                clearSwitchCheckpointsLocked()
+            }
+            val msg = "当前聊天标题与已核验联系人不一致，请先重新核验对方资料页"
+            return if (requireSwitchCheckpointRestore) {
+                pauseAndResetOnInvalidLocked(
+                    msg,
+                    "CHAT_CONTACT_MISMATCH",
+                    invalidateSession = true,
+                    clearCheckpoints = true,
+                )
+            } else {
+                LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = "CHAT_CONTACT_MISMATCH",
+                    messageZh = msg,
+                )
+            }
+        }
+
+        if (requireSwitchCheckpointRestore && !allowSwitchCheckpointRestore) {
+            return pauseAndResetOnInvalidLocked(
+                reasonZh = "跟进连续性前置条件失效，已拒绝退化为初次开启接待",
+                errorCode = "FOLLOW_CHECKPOINT_MISSING",
+                invalidateSession = true,
+                clearCheckpoints = true,
             )
         }
 
-        clearStateLocked(LiveReceptionStatus.ACTIVE, "", "已开启当前会话实时接待，历史消息仅作基线不重复上报")
+        val cleanDeviceId = expectedDeviceId.trim()
+        val checkpointKey = if (allowSwitchCheckpointRestore &&
+            controlledReceptionEpoch > 0L &&
+            sess.subscriptionId.isNotBlank() &&
+            (sess.bindingVersion ?: 0) > 0
+        ) {
+            if (cleanDeviceId.isNotEmpty()) {
+                SwitchCheckpointKey(
+                    controlledEpoch = controlledReceptionEpoch,
+                    subscriptionId = sess.subscriptionId.trim(),
+                    bindingVersion = sess.bindingVersion,
+                    deviceIdHash = sha256Hex(cleanDeviceId),
+                    primaryWechatIdHash = sha256Hex(sess.primaryWechatId),
+                    stableContactIdHash = sha256Hex(sess.stableContactId),
+                    roleWire = sess.role.liveWire(),
+                )
+            } else {
+                switchCheckpoints.keys.firstOrNull { k ->
+                    k.controlledEpoch == controlledReceptionEpoch &&
+                        k.subscriptionId == sess.subscriptionId.trim() &&
+                        k.bindingVersion == sess.bindingVersion &&
+                        k.primaryWechatIdHash == sha256Hex(sess.primaryWechatId) &&
+                        k.stableContactIdHash == sha256Hex(sess.stableContactId) &&
+                        k.roleWire == sess.role.liveWire()
+                }
+            }
+        } else {
+            null
+        }
+        val checkpoint = if (checkpointKey != null) switchCheckpoints.remove(checkpointKey) else null
+        if (requireSwitchCheckpointRestore && (checkpoint == null || cleanDeviceId.isEmpty())) {
+            return pauseAndResetOnInvalidLocked(
+                reasonZh = "缺少有效的跟进连续性检查点，已拒绝退化为初次开启接待",
+                errorCode = "FOLLOW_CHECKPOINT_MISSING",
+                invalidateSession = true,
+                clearCheckpoints = true,
+            )
+        }
+        if (checkpoint != null) {
+            if (nowMs < checkpoint.savedAtMs || (nowMs - checkpoint.savedAtMs) > MAX_SWITCH_CHECKPOINT_AGE_MS) {
+                val expCode = if (requireSwitchCheckpointRestore) "FOLLOW_CHECKPOINT_EXPIRED" else "LIVE_ANCHOR_LOST"
+                clearStateLocked(
+                    LiveReceptionStatus.PAUSED,
+                    expCode,
+                    "切回会话临时记录已失效，为避免漏收或重放已暂停，请人工核对后再开启接待",
+                    clearCheckpoints = true,
+                )
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = true,
+                    sessionToken = 0L,
+                )
+            }
+            if (checkpoint.anchorHistory.isEmpty() || checkpoint.lastObservedAnchors.isEmpty()) {
+                return pauseAndResetOnInvalidLocked(
+                    reasonZh = "跟进连续性检查点缺少有效消息锚点证据，已暂停并禁止跳过连续性",
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    invalidateSession = true,
+                    clearCheckpoints = true,
+                )
+            }
+            val cpTitleOk = !requireSwitchCheckpointRestore ||
+                WeChatInAppAccountDetector.titlesMatch(parsed.observedHeaderTitle, checkpoint.displayTitle) ||
+                WeChatInAppAccountDetector.titlesMatch(parsed.observedHeaderTitle, checkpoint.chatWindowTitle) ||
+                (checkpoint.profileNickname.isNotBlank() && WeChatInAppAccountDetector.titlesMatch(parsed.observedHeaderTitle, checkpoint.profileNickname))
+            if (!cpTitleOk) {
+                return pauseAndResetOnInvalidLocked(
+                    reasonZh = "跟进目标与检查点会话对象不一致，已拒绝跳过连续性",
+                    errorCode = "FOLLOW_TARGET_MISMATCH",
+                    invalidateSession = true,
+                    clearCheckpoints = true,
+                )
+            }
+            clearStateLocked(
+                LiveReceptionStatus.ACTIVE,
+                "",
+                "已切回当前核验会话，正在核对离开期间消息",
+                clearCheckpoints = false,
+            )
+            activeSessionToken = nextSessionToken++
+            activeReceptionSessionId = newReceptionSessionId()
+            activePrimaryWechatId = sess.primaryWechatId
+            activeStableContactId = sess.stableContactId
+            activeServerVerificationId = sess.serverVerificationId
+            activeRoleWire = sess.role.liveWire()
+            activeHeaderTitle = parsed.observedHeaderTitle
+            activeSubscriptionId = sess.subscriptionId
+            activeBindingVersion = sess.bindingVersion
+            activeWindowId = input.windowId
+            activeSourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT
+            activeOcrMode = false
+            recentScrollUpAtMs = 0L
+            pendingScrollUpWarning = false
+
+            anchorHistory.addAll(checkpoint.anchorHistory)
+            checkpoint.lastObservedAnchors.forEach {
+                lastObservedAnchors.add(it.copy(bounds = it.bounds.copyOf()))
+            }
+            occurrenceCounts.putAll(checkpoint.occurrenceCounts)
+            progressKeys.addAll(checkpoint.progressKeys)
+
+            val stepRes = processParsedLiveItemsLocked(
+                parsed = parsed,
+                sess = sess,
+                nowMs = nowMs,
+                sourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT,
+                captureConsentMode = "",
+            )
+            if (stepRes.status != LiveReceptionStatus.ACTIVE) {
+                val errCode = stepRes.errorCode.ifBlank { "LIVE_ANCHOR_LOST" }
+                val errMsg = if (errCode == "EVENT_PAYLOAD_TOO_LARGE") {
+                    stepRes.messageZh
+                } else {
+                    "切回已核验私聊时旧末尾连续证据不足，存在漏收风险，已暂停并请人工核对后再开启接待"
+                }
+                return pauseAndResetOnInvalidLocked(
+                    reasonZh = errMsg,
+                    errorCode = errCode,
+                    invalidateSession = true,
+                    clearCheckpoints = true,
+                )
+            }
+            if (stepRes.newlyQueuedCount == 0) {
+                statusMessageZh = "已切回当前核验会话，离开期间无新增入站消息（已接收消息未重放）"
+                return stepRes.copy(
+                    messageZh = statusMessageZh,
+                    sessionToken = activeSessionToken,
+                    restoredFromCheckpoint = true,
+                )
+            }
+            return stepRes.copy(
+                sessionToken = activeSessionToken,
+                restoredFromCheckpoint = true,
+            )
+        }
+
+        val preserveEpoch = allowSwitchCheckpointRestore && controlledReceptionEpoch > 0L
+        clearStateLocked(
+            LiveReceptionStatus.ACTIVE,
+            "",
+            "已开启当前会话实时接待，历史消息仅作基线不重复上报",
+            clearCheckpoints = !preserveEpoch,
+        )
+        if (!preserveEpoch) {
+            controlledReceptionEpoch = nextControlledEpoch++
+        }
         activeSessionToken = nextSessionToken++
         activeReceptionSessionId = newReceptionSessionId()
         activePrimaryWechatId = sess.primaryWechatId
@@ -504,6 +1009,7 @@ class WeChatLiveReceptionEngine(
         nowMs: Long = input.nowMs,
         explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult = synchronized(lock) {
+        clearSwitchCheckpointsLocked()
         if (!screenUnlocked) {
             return if (status == LiveReceptionStatus.IDLE) {
                 LiveReceptionStepResult(
@@ -854,6 +1360,7 @@ class WeChatLiveReceptionEngine(
         nowMs: Long = input.nowMs,
         explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult = synchronized(lock) {
+        clearSwitchCheckpointsLocked()
         if (status == LiveReceptionStatus.IDLE) {
             return LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
@@ -1063,8 +1570,11 @@ class WeChatLiveReceptionEngine(
             appendAnchorLocked(token)
             lastObservedAnchors.add(ObservedAnchorItem(token, item.bounds.copyOf()))
             if (token.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
-                val occKey = "${item.sectionTimeHint}|${item.text}"
-                occurrenceCounts[occKey] = occurrenceCounts.getOrDefault(occKey, 0) + 1
+                val occHash = sha256Hex("${item.sectionTimeHint}|${item.text}")
+                val baseOcc = occurrenceCounts.getOrDefault(occHash, 0)
+                occurrenceCounts[occHash] = baseOcc + 1
+                progressKeys.add("${occHash.take(16)}:$baseOcc")
+                trimKeySet(progressKeys, 512)
             }
         }
     }
@@ -1092,6 +1602,7 @@ class WeChatLiveReceptionEngine(
                     errorCode = lastErrorCode,
                     messageZh = statusMessageZh,
                     contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
                 )
             }
             if (sourceProof == SOURCE_PROOF_OCR_LIVE_CHAT) {
@@ -1102,6 +1613,7 @@ class WeChatLiveReceptionEngine(
                 pendingCount = pendingQueue.size,
                 deliveredCount = deliveredCount,
                 messageZh = statusMessageZh,
+                sessionToken = activeSessionToken,
             )
         }
 
@@ -1118,6 +1630,7 @@ class WeChatLiveReceptionEngine(
                     errorCode = lastErrorCode,
                     messageZh = statusMessageZh,
                     contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
                 )
             }
             is AnchorResolution.Matched -> resolution.items
@@ -1141,20 +1654,21 @@ class WeChatLiveReceptionEngine(
         }
         val stagedMessages = ArrayList<LiveInboundMessage>(newItems.size)
         val stagedTokens = ArrayList<Pair<AnchorToken, String>>(newItems.size)
-        val stagedOccKeys = HashMap<String, Int>()
+        val stagedOccHashes = HashMap<String, Int>()
         for ((token, item) in newItems) {
             if (token.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
                 stagedTokens.add(token to "")
                 continue
             }
-            val occKey = "${item.sectionTimeHint}|${item.text}"
-            val baseOcc = stagedOccKeys[occKey] ?: occurrenceCounts.getOrDefault(occKey, 0)
-            stagedOccKeys[occKey] = baseOcc + 1
+            val occHash = sha256Hex("${item.sectionTimeHint}|${item.text}")
+            val baseOcc = stagedOccHashes[occHash] ?: occurrenceCounts.getOrDefault(occHash, 0)
+            stagedOccHashes[occHash] = baseOcc + 1
 
-            val contentHash = sha256Hex(occKey).take(16)
+            val contentHash = occHash.take(16)
+            val progressKey = "$contentHash:$baseOcc"
             val sourceMsgId = "live_${accountHash}_${contactHash}_${verifyHash}_${receptionId}_${contentHash}_$baseOcc"
             val dedupeKey = "live:primary:$accountHash:$contactHash:$verifyHash:$receptionId:$contentHash:$baseOcc"
-            if (dedupeKey in assignedDedupeKeys || dedupeKey in deliveredDedupeKeys) {
+            if (progressKey in progressKeys || dedupeKey in assignedDedupeKeys || dedupeKey in deliveredDedupeKeys) {
                 stagedTokens.add(token to "")
                 continue
             }
@@ -1196,12 +1710,15 @@ class WeChatLiveReceptionEngine(
                 )
             }
             stagedMessages.add(liveMsg)
-            stagedTokens.add(token to occKey)
+            stagedTokens.add(token to occHash)
         }
-        for ((token, occKey) in stagedTokens) {
+        for ((token, occHash) in stagedTokens) {
             appendAnchorLocked(token)
-            if (occKey.isNotEmpty()) {
-                occurrenceCounts[occKey] = occurrenceCounts.getOrDefault(occKey, 0) + 1
+            if (occHash.isNotEmpty()) {
+                val nextOcc = occurrenceCounts.getOrDefault(occHash, 0)
+                occurrenceCounts[occHash] = nextOcc + 1
+                progressKeys.add("${occHash.take(16)}:$nextOcc")
+                trimKeySet(progressKeys, 512)
             }
         }
         for (liveMsg in stagedMessages) {
@@ -1236,6 +1753,9 @@ class WeChatLiveReceptionEngine(
         wsOnline: Boolean,
         expectedSessionToken: Long? = null,
     ): Boolean = synchronized(lock) {
+        if (!wsOnline && (expectedSessionToken == null || (expectedSessionToken > 0L && expectedSessionToken == activeSessionToken))) {
+            clearSwitchCheckpointsLocked()
+        }
         if (expectedSessionToken != null && (expectedSessionToken <= 0L || expectedSessionToken != activeSessionToken)) {
             return@synchronized false
         }
@@ -1275,6 +1795,7 @@ class WeChatLiveReceptionEngine(
 
     fun onSessionInvalidated(reasonZh: String, errorCode: String) = synchronized(lock) {
         pendingOcrConsentSnapshot = null
+        clearSwitchCheckpointsLocked()
         if (status == LiveReceptionStatus.IDLE) return@synchronized
         pauseAndResetOnInvalidLocked(reasonZh, errorCode, invalidateSession = true)
     }
@@ -1566,7 +2087,7 @@ class WeChatLiveReceptionEngine(
     private fun toAnchorToken(item: WeChatChatBackfillVerifier.ParsedChatItem): AnchorToken? {
         if (item.isSystemNotice) return null
         if (item.side == WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS) return null
-        return AnchorToken(side = item.side, text = item.text)
+        return AnchorToken(side = item.side, textHash = sha256Hex(item.text))
     }
 
     private fun appendAnchorLocked(token: AnchorToken) {
@@ -1586,10 +2107,14 @@ class WeChatLiveReceptionEngine(
         reasonZh: String,
         errorCode: String,
         invalidateSession: Boolean,
+        clearCheckpoints: Boolean = invalidateSession,
     ): LiveReceptionStepResult {
         status = LiveReceptionStatus.PAUSED
         lastErrorCode = errorCode
         statusMessageZh = reasonZh
+        if (clearCheckpoints) {
+            clearSwitchCheckpointsLocked()
+        }
         if (invalidateSession) {
             activeSessionToken = 0L
             activeReceptionSessionId = ""
@@ -1601,6 +2126,7 @@ class WeChatLiveReceptionEngine(
             anchorHistory.clear()
             lastObservedAnchors.clear()
             occurrenceCounts.clear()
+            progressKeys.clear()
             pendingQueue.clear()
         }
         return LiveReceptionStepResult(
@@ -1614,10 +2140,23 @@ class WeChatLiveReceptionEngine(
         )
     }
 
-    private fun clearStateLocked(newStatus: LiveReceptionStatus, errorCode: String, msgZh: String) {
+    private fun clearSwitchCheckpointsLocked() {
+        switchCheckpoints.clear()
+        controlledReceptionEpoch = 0L
+    }
+
+    private fun clearStateLocked(
+        newStatus: LiveReceptionStatus,
+        errorCode: String,
+        msgZh: String,
+        clearCheckpoints: Boolean = true,
+    ) {
         status = newStatus
         lastErrorCode = errorCode
         statusMessageZh = msgZh
+        if (clearCheckpoints) {
+            clearSwitchCheckpointsLocked()
+        }
         activeSessionToken = 0L
         activeReceptionSessionId = ""
         pendingOcrConsentSnapshot = null
@@ -1634,6 +2173,7 @@ class WeChatLiveReceptionEngine(
         anchorHistory.clear()
         lastObservedAnchors.clear()
         occurrenceCounts.clear()
+        progressKeys.clear()
         pendingQueue.clear()
         assignedDedupeKeys.clear()
         deliveredDedupeKeys.clear()
@@ -1665,6 +2205,8 @@ class WeChatLiveReceptionEngine(
     companion object {
         private const val ANCHOR_BOUNDS_JITTER_TOLERANCE = 18
         private const val ANCHOR_UNIFORM_SHIFT_SPREAD_TOLERANCE = 48
+        private const val MAX_SWITCH_CHECKPOINTS = 16
+        private const val MAX_SWITCH_CHECKPOINT_AGE_MS = 1_800_000L
 
         private val RECOVERABLE_OCR_PAUSE_CODES = setOf(
             "OCR_LOW_CONFIDENCE",
