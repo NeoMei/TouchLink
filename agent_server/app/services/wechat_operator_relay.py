@@ -1600,7 +1600,7 @@ async def handle_operator_message_event(
                 "command_kind": existing.command_kind,
                 "error_code": existing.error_code,
                 "response_text": existing.response_text,
-                "command": serialize_operator_command(winner if False else existing),
+                "command": serialize_operator_command(existing),
             }
 
         async def _save_cmd(

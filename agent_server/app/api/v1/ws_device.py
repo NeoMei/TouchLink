@@ -238,51 +238,15 @@ async def device_ws_endpoint(
                 elif method in ("event.push", "event.pushEventWithAck"):
                     evt = DeviceEventPush.model_validate(params)
                     if evt.type == "WECHAT_CHAT_LIVE":
-                        acked = False
-
-                        async def _send_live_ack(res_payload: dict[str, Any]) -> None:
-                            nonlocal acked
-                            if req_id and not acked:
-                                acked = True
-                                await ws_hub.send_raw(
-                                    device_id,
-                                    {"jsonrpc": "2.0", "id": req_id, "result": res_payload},
-                                )
-
-                        async def _run_live_event() -> None:
-                            try:
-                                evt_res = await dispatcher.handle_device_event(
-                                    device_id,
-                                    evt.type,
-                                    evt.payload,
-                                    ack_sender=_send_live_ack,
-                                )
-                                if req_id and not acked:
-                                    await _send_live_ack(
-                                        evt_res
-                                        if isinstance(evt_res, dict)
-                                        else {
-                                            "ok": False,
-                                            "accepted": False,
-                                            "error_code": "LIVE_CHAT_UNHANDLED",
-                                            "error_detail": "实时消息未能受理，请重试",
-                                            "recovery_hint": "实时消息未能受理，请重试",
-                                        }
-                                    )
-                            except Exception as exc:
-                                logger.warning("Ordered WECHAT_CHAT_LIVE handler failed for device %s: %s", device_id, exc)
-                                if req_id and not acked:
-                                    await _send_live_ack(
-                                        {
-                                            "ok": False,
-                                            "accepted": False,
-                                            "error_code": "LIVE_CHAT_SERVER_ERROR",
-                                            "error_detail": f"服务端处理实时消息异常，请稍后重试 ({exc})",
-                                            "recovery_hint": "请稍后重试或重新核验当前联系人",
-                                        }
-                                    )
-
-                        if not ws_hub.enqueue_session_job(device_id, session_obj, _run_live_event):
+                        if not _enqueue_live_chat_event(
+                            ws_hub=ws_hub,
+                            dispatcher=dispatcher,
+                            device_id=device_id,
+                            session_obj=session_obj,
+                            req_id=req_id,
+                            event_type=evt.type,
+                            payload=evt.payload,
+                        ):
                             await _safe_send_error(ws_hub, device_id, req_id, -32010, "Session disconnected")
                     elif evt.type in ("NOTIFICATION_RECEIVED", "WECHAT_OPERATOR_COMMAND"):
                         # Offload so notification-triggered RPC sends back to this device never deadlock the WS receive loop.
@@ -344,6 +308,63 @@ async def device_ws_endpoint(
                 await record_device_connection_change(db, device_id=device_id, connected=False)
             except Exception:
                 logger.warning("Failed to record disconnect event for device %s", device_id)
+
+
+def _enqueue_live_chat_event(
+    *,
+    ws_hub,
+    dispatcher,
+    device_id: str,
+    session_obj,
+    req_id: Any,
+    event_type: str,
+    payload: dict[str, Any],
+) -> bool:
+    acked = False
+
+    async def _send_live_ack(res_payload: dict[str, Any]) -> None:
+        nonlocal acked
+        if req_id and not acked:
+            acked = True
+            await ws_hub.send_raw(
+                device_id,
+                {"jsonrpc": "2.0", "id": req_id, "result": res_payload},
+            )
+
+    async def _run_live_event() -> None:
+        try:
+            evt_res = await dispatcher.handle_device_event(
+                device_id,
+                event_type,
+                payload,
+                ack_sender=_send_live_ack,
+            )
+            if req_id and not acked:
+                await _send_live_ack(
+                    evt_res
+                    if isinstance(evt_res, dict)
+                    else {
+                        "ok": False,
+                        "accepted": False,
+                        "error_code": "LIVE_CHAT_UNHANDLED",
+                        "error_detail": "实时消息未能受理，请重试",
+                        "recovery_hint": "实时消息未能受理，请重试",
+                    }
+                )
+        except Exception as exc:
+            logger.warning("Ordered WECHAT_CHAT_LIVE handler failed for device %s: %s", device_id, exc)
+            if req_id and not acked:
+                await _send_live_ack(
+                    {
+                        "ok": False,
+                        "accepted": False,
+                        "error_code": "LIVE_CHAT_SERVER_ERROR",
+                        "error_detail": f"服务端处理实时消息异常，请稍后重试 ({exc})",
+                        "recovery_hint": "请稍后重试或重新核验当前联系人",
+                    }
+                )
+
+    return ws_hub.enqueue_session_job(device_id, session_obj, _run_live_event)
 
 
 async def _safe_send_error(ws_hub, device_id: str, req_id, code: int, message: str) -> None:
