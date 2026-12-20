@@ -1191,24 +1191,22 @@ class WeChatLiveReceptionEngine {
                 trimKeySet(deliveredDedupeKeys, 512)
                 deliveredCount++
             }
-            if (!(status == LiveReceptionStatus.PAUSED && lastErrorCode == "WS_OFFLINE")) {
+            if (status == LiveReceptionStatus.ACTIVE) {
                 lastErrorCode = ""
-                if (status == LiveReceptionStatus.ACTIVE) {
-                    statusMessageZh = "实时接待中 · 已确认接收 $deliveredCount 条"
-                }
+                statusMessageZh = "实时接待中 · 已确认接收 $deliveredCount 条"
             }
             return@synchronized eval
         }
 
         if (eval.shouldInvalidateContactSession) {
-            pauseAndResetOnInvalidLocked(
-                reasonZh = eval.recoverableHintZh,
-                errorCode = eval.errorCode,
-                invalidateSession = true,
-            )
-        } else if (status == LiveReceptionStatus.PAUSED && lastErrorCode == "WS_OFFLINE") {
-            return@synchronized eval
-        } else {
+            if (status != LiveReceptionStatus.IDLE && activeSessionToken > 0L) {
+                pauseAndResetOnInvalidLocked(
+                    reasonZh = eval.recoverableHintZh,
+                    errorCode = eval.errorCode,
+                    invalidateSession = true,
+                )
+            }
+        } else if (status == LiveReceptionStatus.ACTIVE) {
             lastErrorCode = eval.errorCode
             statusMessageZh = eval.recoverableHintZh
         }

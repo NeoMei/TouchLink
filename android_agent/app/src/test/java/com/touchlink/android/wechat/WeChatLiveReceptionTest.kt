@@ -1898,4 +1898,514 @@ class WeChatLiveReceptionTest {
         assertEquals(1, AgentRuntime.wechatLiveDeliveredCount.value)
         assertEquals("", snapshots.last().errorCode)
     }
+
+    @Test
+    fun pausedObservationPreservesPauseReasonOnDelayedPushOutcomesAndRecoversOnClearFrame() = runBlocking {
+        val guard = WeChatGuardEngine(WeChatIsolationConfig(sameDeviceDualMode = true, boundWechatId = "wxid_cs_primary_01"))
+        val live = WeChatLiveReceptionEngine()
+        val initial = listOf(node(10, text = "初始基线", bounds = intArrayOf(145, 220, 480, 280)))
+
+        fun startA11ySession(baseMs: Long, title: String, wxid: String): Long {
+            val v = verifyThroughContinuousFlow(
+                guard = guard,
+                role = ContactVerificationRole.CUSTOMER,
+                primaryWechatId = "wxid_cs_primary_01",
+                chatTitle = title,
+                contactWechatId = wxid,
+                initialBody = initial,
+                baseTimeMs = baseMs,
+            )
+            assertTrue(v.ok)
+            assertNotNull(guard.confirmServerContactVerification(v.session!!.verificationId, "cv_$baseMs", "sub_pause", 3))
+            val enter = chatScreen(title, initial, nowMs = baseMs + 500L)
+            val en = live.enable(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true, true)
+            assertEquals(LiveReceptionStatus.ACTIVE, en.status)
+            assertTrue(en.sessionToken > 0L)
+            AgentRuntime.setWechatLiveState(en)
+            return en.sessionToken
+        }
+
+        val wsOnline = java.util.concurrent.atomic.AtomicBoolean(true)
+        val snapshots = CopyOnWriteArrayList<LiveReceptionStepResult>()
+        val invalidatedCodes = CopyOnWriteArrayList<String>()
+        var pushHandler: suspend (LiveInboundMessage) -> JSONObject = { _ ->
+            JSONObject().put("ok", true).put("accepted", true)
+        }
+        val coordinator = LiveReceptionFlushCoordinator(
+            liveEngine = live,
+            isWsOnline = { wsOnline.get() },
+            pushLiveEvent = { msg -> pushHandler(msg) },
+            onStateSnapshot = { snap ->
+                snapshots.add(snap)
+                AgentRuntime.setWechatLiveState(snap)
+            },
+            onSessionInvalidatedByServer = { eval ->
+                invalidatedCodes.add(eval.errorCode)
+                guard.onScreenLockedOrOff()
+            },
+            onConnectionDropped = { token -> live.onConnectionStateChanged(false, expectedSessionToken = token) },
+            retryDelayMs = 0L,
+        )
+
+        val token1 = startA11ySession(200_000L, "客户暂停甲", "wxid_pause_a")
+        val msg1Body = initial + listOf(node(11, text = "咨询首单", bounds = intArrayOf(145, 340, 500, 400)))
+        val msg1Screen = chatScreen("客户暂停甲", msg1Body, nowMs = 201_000L)
+        val step1 = live.step(msg1Screen, guard.onWindowObservation(msg1Screen), guard.getActiveVerifiedContact(msg1Screen.nowMs), true, true)
+        assertEquals(1, step1.newlyQueuedCount)
+
+        val gate1 = CompletableDeferred<JSONObject>()
+        val started1 = CompletableDeferred<Unit>()
+        pushHandler = {
+            started1.complete(Unit)
+            gate1.await()
+        }
+        val flush1 = async { coordinator.flushSession(token1) }
+        withTimeout(2_000L) { started1.await() }
+
+        val uncertainScreen1 = chatScreen(
+            "客户暂停甲",
+            msg1Body + listOf(node(12, text = "拍了拍", bounds = intArrayOf(260, 430, 720, 480))),
+            nowMs = 201_200L,
+        )
+        val pausedRes1 = live.step(
+            uncertainScreen1,
+            guard.onWindowObservation(uncertainScreen1),
+            guard.getActiveVerifiedContact(uncertainScreen1.nowMs),
+            true,
+            true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, pausedRes1.status)
+        assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", pausedRes1.errorCode)
+        assertFalse(pausedRes1.contactSessionInvalidated)
+        val uncertainMsg1 = pausedRes1.messageZh
+
+        gate1.complete(JSONObject().put("ok", true).put("accepted", true))
+        withTimeout(2_000L) { flush1.await() }
+        assertEquals(0, live.getPendingCount())
+        assertEquals(1, live.getDeliveredCount())
+        assertEquals(LiveReceptionStatus.PAUSED, live.getStatus())
+        assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", live.snapshotState().errorCode)
+        assertEquals(uncertainMsg1, live.getStatusMessageZh())
+        assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", snapshots.last().errorCode)
+        assertEquals(uncertainMsg1, snapshots.last().messageZh)
+        assertEquals(1, snapshots.last().deliveredCount)
+        assertEquals(0, snapshots.last().pendingCount)
+        assertFalse(live.onConnectionStateChanged(true))
+
+        val clearBody2 = msg1Body + listOf(
+            node(12, text = "\"客户暂停甲\" 拍了拍我", bounds = intArrayOf(320, 430, 680, 470)),
+            node(13, text = "清晰恢复消息", bounds = intArrayOf(145, 500, 520, 560)),
+        )
+        val clearScreen2 = chatScreen("客户暂停甲", clearBody2, nowMs = 201_400L)
+        val recoveredStep2 = live.step(
+            clearScreen2,
+            guard.onWindowObservation(clearScreen2),
+            guard.getActiveVerifiedContact(clearScreen2.nowMs),
+            true,
+            true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, recoveredStep2.status)
+        assertEquals("", recoveredStep2.errorCode)
+        assertEquals(1, recoveredStep2.newlyQueuedCount)
+        assertEquals(1, recoveredStep2.pendingCount)
+        assertEquals(1, recoveredStep2.deliveredCount)
+        assertEquals(token1, recoveredStep2.sessionToken)
+
+        pushHandler = { JSONObject().put("ok", true).put("accepted", true) }
+        withTimeout(2_000L) { coordinator.flushSession(token1) }
+        assertEquals(0, live.getPendingCount())
+        assertEquals(2, live.getDeliveredCount())
+        assertEquals(LiveReceptionStatus.ACTIVE, live.getStatus())
+        assertEquals("", live.snapshotState().errorCode)
+
+        val msg3Body = clearBody2 + listOf(node(14, text = "待重试暂停消息", bounds = intArrayOf(145, 590, 540, 650)))
+        val msg3Screen = chatScreen("客户暂停甲", msg3Body, nowMs = 202_000L)
+        val step3 = live.step(msg3Screen, guard.onWindowObservation(msg3Screen), guard.getActiveVerifiedContact(msg3Screen.nowMs), true, true)
+        assertEquals(1, step3.newlyQueuedCount)
+        val msg3 = live.peekNextPending()!!
+
+        val gate3 = CompletableDeferred<JSONObject>()
+        val started3 = CompletableDeferred<Unit>()
+        pushHandler = {
+            started3.complete(Unit)
+            gate3.await()
+        }
+        val flush3 = async { coordinator.flushSession(token1) }
+        withTimeout(2_000L) { started3.await() }
+
+        val uncertainScreen3 = chatScreen(
+            "客户暂停甲",
+            msg3Body + listOf(node(15, text = "拍了拍", bounds = intArrayOf(260, 680, 720, 730))),
+            nowMs = 202_200L,
+        )
+        val pausedRes3 = live.step(
+            uncertainScreen3,
+            guard.onWindowObservation(uncertainScreen3),
+            guard.getActiveVerifiedContact(uncertainScreen3.nowMs),
+            true,
+            true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, pausedRes3.status)
+        assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", pausedRes3.errorCode)
+        val uncertainMsg3 = pausedRes3.messageZh
+
+        gate3.complete(
+            JSONObject()
+                .put("ok", false)
+                .put("accepted", false)
+                .put("error_code", "TEMPORARY_RETRY")
+        )
+        withTimeout(2_000L) { flush3.await() }
+        assertEquals(1, live.getPendingCount())
+        assertEquals(2, live.getDeliveredCount())
+        assertEquals(listOf(msg3.dedupeKey), live.peekAllPending().map { it.dedupeKey })
+        assertEquals(LiveReceptionStatus.PAUSED, live.getStatus())
+        assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", live.snapshotState().errorCode)
+        assertEquals(uncertainMsg3, live.getStatusMessageZh())
+        assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", snapshots.last().errorCode)
+        assertEquals(uncertainMsg3, snapshots.last().messageZh)
+        assertFalse(live.onConnectionStateChanged(true))
+
+        val clearScreen3 = chatScreen("客户暂停甲", msg3Body, nowMs = 202_400L)
+        val recoveredStep3 = live.step(
+            clearScreen3,
+            guard.onWindowObservation(clearScreen3),
+            guard.getActiveVerifiedContact(clearScreen3.nowMs),
+            true,
+            true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, recoveredStep3.status)
+        assertEquals("", recoveredStep3.errorCode)
+        assertEquals(0, recoveredStep3.newlyQueuedCount)
+        assertEquals(1, recoveredStep3.pendingCount)
+        assertEquals(2, recoveredStep3.deliveredCount)
+        assertEquals(token1, recoveredStep3.sessionToken)
+
+        var retriedMsg3: LiveInboundMessage? = null
+        pushHandler = { msg ->
+            retriedMsg3 = msg
+            JSONObject().put("ok", true).put("accepted", true)
+        }
+        withTimeout(2_000L) { coordinator.flushSession(token1) }
+        assertEquals(msg3.dedupeKey, retriedMsg3!!.dedupeKey)
+        assertEquals(0, live.getPendingCount())
+        assertEquals(3, live.getDeliveredCount())
+        assertEquals(LiveReceptionStatus.ACTIVE, live.getStatus())
+        assertEquals("", live.snapshotState().errorCode)
+
+        val msg4Body = msg3Body + listOf(node(16, text = "锚点暂停前消息", bounds = intArrayOf(145, 680, 560, 740)))
+        val msg4Screen = chatScreen("客户暂停甲", msg4Body, nowMs = 203_000L)
+        assertEquals(1, live.step(msg4Screen, guard.onWindowObservation(msg4Screen), guard.getActiveVerifiedContact(msg4Screen.nowMs), true, true).newlyQueuedCount)
+        val msg4 = live.peekNextPending()!!
+        live.onScrollEvent(scrolledUp = true, nowMs = 203_100L)
+        val historyScreen = chatScreen(
+            "客户暂停甲",
+            listOf(
+                node(1, text = "更早历史1", bounds = intArrayOf(145, 220, 480, 280)),
+                node(2, text = "更早历史2", bounds = intArrayOf(145, 310, 480, 370)),
+            ),
+            nowMs = 203_200L,
+        )
+        val anchorPaused = live.step(
+            historyScreen,
+            guard.onWindowObservation(historyScreen),
+            guard.getActiveVerifiedContact(historyScreen.nowMs),
+            true,
+            true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, anchorPaused.status)
+        assertEquals("LIVE_ANCHOR_LOST", anchorPaused.errorCode)
+        val anchorPausedMsg = anchorPaused.messageZh
+
+        val anchorFailEval = live.onLivePushOutcome(
+            dedupeKey = msg4.dedupeKey,
+            ack = null,
+            error = IllegalStateException("SERVER_ACK_TIMEOUT"),
+            expectedSessionToken = token1,
+        )
+        assertFalse(anchorFailEval.accepted)
+        assertEquals(1, live.getPendingCount())
+        assertEquals(3, live.getDeliveredCount())
+        assertEquals(LiveReceptionStatus.PAUSED, live.getStatus())
+        assertEquals("LIVE_ANCHOR_LOST", live.snapshotState().errorCode)
+        assertEquals(anchorPausedMsg, live.getStatusMessageZh())
+
+        val anchorOkEval = live.onLivePushOutcome(
+            dedupeKey = msg4.dedupeKey,
+            ack = JSONObject().put("ok", true).put("accepted", true),
+            error = null,
+            expectedSessionToken = token1,
+        )
+        assertTrue(anchorOkEval.accepted)
+        assertEquals(0, live.getPendingCount())
+        assertEquals(4, live.getDeliveredCount())
+        assertEquals(LiveReceptionStatus.PAUSED, live.getStatus())
+        assertEquals("LIVE_ANCHOR_LOST", live.snapshotState().errorCode)
+        assertEquals(anchorPausedMsg, live.getStatusMessageZh())
+        assertFalse(live.onConnectionStateChanged(true))
+
+        val token2 = startA11ySession(210_000L, "客户暂停乙", "wxid_pause_b")
+        assertTrue(token2 > token1)
+        val staleAfterReset = live.onLivePushOutcome(
+            dedupeKey = msg4.dedupeKey,
+            ack = JSONObject().put("ok", false).put("accepted", false).put("error_code", "CONTACT_VERIFICATION_EXPIRED"),
+            error = null,
+            expectedSessionToken = token1,
+        )
+        assertTrue(staleAfterReset.staleSessionIgnored)
+        assertEquals(token2, live.currentSessionToken())
+        assertEquals(LiveReceptionStatus.ACTIVE, live.getStatus())
+
+        val msg5Body = initial + listOf(node(11, text = "断线与失效测试", bounds = intArrayOf(145, 340, 560, 400)))
+        val msg5Screen = chatScreen("客户暂停乙", msg5Body, nowMs = 211_000L)
+        assertEquals(1, live.step(msg5Screen, guard.onWindowObservation(msg5Screen), guard.getActiveVerifiedContact(msg5Screen.nowMs), true, true).newlyQueuedCount)
+        val msg5 = live.peekNextPending()!!
+        assertTrue(live.onConnectionStateChanged(false, expectedSessionToken = token2))
+        val offlineMsg = live.getStatusMessageZh()
+        assertEquals("WS_OFFLINE", live.snapshotState().errorCode)
+
+        assertFalse(
+            live.onLivePushOutcome(
+                dedupeKey = msg5.dedupeKey,
+                ack = JSONObject().put("ok", false).put("accepted", false).put("error_code", "TEMPORARY_RETRY"),
+                error = null,
+                expectedSessionToken = token2,
+            ).accepted
+        )
+        assertEquals(1, live.getPendingCount())
+        assertEquals(0, live.getDeliveredCount())
+        assertEquals("WS_OFFLINE", live.snapshotState().errorCode)
+        assertEquals(offlineMsg, live.getStatusMessageZh())
+
+        assertTrue(
+            live.onLivePushOutcome(
+                dedupeKey = msg5.dedupeKey,
+                ack = JSONObject().put("ok", true).put("accepted", true),
+                error = null,
+                expectedSessionToken = token2,
+            ).accepted
+        )
+        assertEquals(0, live.getPendingCount())
+        assertEquals(1, live.getDeliveredCount())
+        assertEquals("WS_OFFLINE", live.snapshotState().errorCode)
+        assertEquals(offlineMsg, live.getStatusMessageZh())
+        assertTrue(live.onConnectionStateChanged(true, expectedSessionToken = token2))
+        assertEquals(LiveReceptionStatus.ACTIVE, live.getStatus())
+
+        val msg6Body = msg5Body + listOf(node(12, text = "暂停期间身份失效", bounds = intArrayOf(145, 430, 560, 490)))
+        val msg6Screen = chatScreen("客户暂停乙", msg6Body, nowMs = 212_000L)
+        assertEquals(1, live.step(msg6Screen, guard.onWindowObservation(msg6Screen), guard.getActiveVerifiedContact(msg6Screen.nowMs), true, true).newlyQueuedCount)
+        val gate6 = CompletableDeferred<JSONObject>()
+        val started6 = CompletableDeferred<Unit>()
+        pushHandler = {
+            started6.complete(Unit)
+            gate6.await()
+        }
+        val flush6 = async { coordinator.flushSession(token2) }
+        withTimeout(2_000L) { started6.await() }
+
+        val uncertain6 = chatScreen(
+            "客户暂停乙",
+            msg6Body + listOf(node(13, text = "拍了拍", bounds = intArrayOf(260, 520, 720, 570))),
+            nowMs = 212_200L,
+        )
+        assertEquals(
+            "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+            live.step(uncertain6, guard.onWindowObservation(uncertain6), guard.getActiveVerifiedContact(uncertain6.nowMs), true, true).errorCode,
+        )
+        gate6.complete(
+            JSONObject()
+                .put("ok", false)
+                .put("accepted", false)
+                .put("error_code", "CONTACT_VERIFICATION_EXPIRED")
+        )
+        withTimeout(2_000L) { flush6.await() }
+        assertEquals(listOf("CONTACT_VERIFICATION_EXPIRED"), invalidatedCodes.toList())
+        assertEquals(0L, live.currentSessionToken())
+        assertEquals(LiveReceptionStatus.PAUSED, live.getStatus())
+        assertEquals("CONTACT_VERIFICATION_EXPIRED", live.snapshotState().errorCode)
+        assertEquals(0, live.getPendingCount())
+
+        val vOcr = verifyThroughContinuousFlow(
+            guard = guard,
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_primary_01",
+            chatTitle = "客户暂停OCR",
+            contactWechatId = "wxid_pause_ocr",
+            initialBody = initial,
+            baseTimeMs = 220_000L,
+        )
+        assertTrue(vOcr.ok)
+        assertNotNull(guard.confirmServerContactVerification(vOcr.session!!.verificationId, "cv_pause_ocr", "sub_pause", 4))
+        val ocrObs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 96, nowMs = 220_500L)
+        val ocrGuard = guard.onWindowObservation(chatScreen("客户暂停OCR", initial, nowMs = 220_500L))
+        val ocrSess = guard.getActiveVerifiedContact(220_500L)
+        val ocrBase = listOf(
+            OcrLineBlock("客户暂停OCR", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("初始基线", intArrayOf(150, 220, 400, 265)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val ocrEnable = live.enableFromOcr(ocrBase, ocrObs, ocrGuard, ocrSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true)
+        assertEquals(LiveReceptionStatus.ACTIVE, ocrEnable.status)
+        val token3 = ocrEnable.sessionToken
+        assertTrue(token3 > token2)
+
+        val ocrMsgBlocks = listOf(
+            OcrLineBlock("客户暂停OCR", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("初始基线", intArrayOf(150, 220, 400, 265)),
+            OcrLineBlock("OCR待确认消息", intArrayOf(150, 300, 460, 345)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val ocrStep1 = live.stepFromOcr(
+            ocrBlocks = ocrMsgBlocks,
+            input = ocrObs.copy(nowMs = 221_000L),
+            guardDecision = ocrGuard,
+            contactSession = ocrSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 221_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(1, ocrStep1.newlyQueuedCount)
+        val ocrMsg = live.peekNextPending()!!
+
+        live.beginOcrConsentSuspension(expectedWindowId = 96, nowMs = 221_200L)
+        val consentPause = live.step(
+            input = WindowObservationInput(
+                pkg = "com.android.systemui",
+                activity = ".media.MediaProjectionPermissionActivity",
+                windowTitle = "开始录制或投屏？",
+                windowId = 999,
+                nowMs = 221_300L,
+            ),
+            guardDecision = GuardDecision(allowed = false, source = WeChatWindowSource.NON_WECHAT),
+            contactSession = ocrSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 221_300L,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, consentPause.status)
+        assertEquals("OCR_CONSENT_SUSPENDED", consentPause.errorCode)
+        val consentPauseMsg = consentPause.messageZh
+
+        assertFalse(
+            live.onLivePushOutcome(
+                dedupeKey = ocrMsg.dedupeKey,
+                ack = null,
+                error = IllegalStateException("SERVER_ACK_TIMEOUT"),
+                expectedSessionToken = token3,
+            ).accepted
+        )
+        assertEquals(1, live.getPendingCount())
+        assertEquals(0, live.getDeliveredCount())
+        assertEquals(LiveReceptionStatus.PAUSED, live.getStatus())
+        assertEquals("OCR_CONSENT_SUSPENDED", live.snapshotState().errorCode)
+        assertEquals(consentPauseMsg, live.getStatusMessageZh())
+
+        assertTrue(
+            live.onLivePushOutcome(
+                dedupeKey = ocrMsg.dedupeKey,
+                ack = JSONObject().put("ok", true).put("accepted", true),
+                error = null,
+                expectedSessionToken = token3,
+            ).accepted
+        )
+        assertEquals(0, live.getPendingCount())
+        assertEquals(1, live.getDeliveredCount())
+        assertEquals(LiveReceptionStatus.PAUSED, live.getStatus())
+        assertEquals("OCR_CONSENT_SUSPENDED", live.snapshotState().errorCode)
+        assertEquals(consentPauseMsg, live.getStatusMessageZh())
+
+        val staleOldAckOnOcr = live.onLivePushOutcome(
+            dedupeKey = msg5.dedupeKey,
+            ack = JSONObject().put("ok", true).put("accepted", true),
+            error = null,
+            expectedSessionToken = token2,
+        )
+        assertTrue(staleOldAckOnOcr.staleSessionIgnored)
+        assertEquals(token3, live.currentSessionToken())
+        assertEquals("OCR_CONSENT_SUSPENDED", live.snapshotState().errorCode)
+        assertEquals(consentPauseMsg, live.getStatusMessageZh())
+
+        assertTrue(live.cancelOcrConsentSuspension())
+        val ocrEnable2 = live.enableFromOcr(
+            ocrBase,
+            ocrObs.copy(nowMs = 222_000L),
+            ocrGuard,
+            ocrSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 222_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        val token4 = ocrEnable2.sessionToken
+        assertTrue(token4 > token3)
+        val ocrStep2 = live.stepFromOcr(
+            ocrBlocks = ocrMsgBlocks,
+            input = ocrObs.copy(nowMs = 222_500L),
+            guardDecision = ocrGuard,
+            contactSession = ocrSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 222_500L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(1, ocrStep2.newlyQueuedCount)
+        val ocrMsg2 = live.peekNextPending()!!
+        val ocrLowConf = live.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("客户暂停OCR", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("初始基线", intArrayOf(150, 220, 400, 265)),
+                OcrLineBlock("OCR待确认消息", intArrayOf(150, 300, 460, 345)),
+                OcrLineBlock("模糊验证码", intArrayOf(150, 380, 360, 425), confidence = 0.4f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = ocrObs.copy(nowMs = 222_700L),
+            guardDecision = ocrGuard,
+            contactSession = ocrSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 222_700L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, ocrLowConf.status)
+        assertEquals("OCR_LOW_CONFIDENCE", ocrLowConf.errorCode)
+        val ocrLowConfMsg = ocrLowConf.messageZh
+
+        assertTrue(
+            live.onLivePushOutcome(
+                dedupeKey = ocrMsg2.dedupeKey,
+                ack = JSONObject().put("ok", true).put("accepted", true),
+                error = null,
+                expectedSessionToken = token4,
+            ).accepted
+        )
+        assertEquals(0, live.getPendingCount())
+        assertEquals(1, live.getDeliveredCount())
+        assertEquals("OCR_LOW_CONFIDENCE", live.snapshotState().errorCode)
+        assertEquals(ocrLowConfMsg, live.getStatusMessageZh())
+        assertTrue(live.canResumeOcrIncrement(guardDecision = ocrGuard, contactSession = ocrSess))
+
+        val ocrRecovered = live.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("客户暂停OCR", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("初始基线", intArrayOf(150, 220, 400, 265)),
+                OcrLineBlock("OCR待确认消息", intArrayOf(150, 300, 460, 345)),
+                OcrLineBlock("清晰验证码 8899", intArrayOf(150, 380, 460, 425)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = ocrObs.copy(nowMs = 223_000L),
+            guardDecision = ocrGuard,
+            contactSession = ocrSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 223_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, ocrRecovered.status)
+        assertEquals("", ocrRecovered.errorCode)
+        assertEquals(1, ocrRecovered.newlyQueuedCount)
+        assertEquals(1, ocrRecovered.pendingCount)
+        assertEquals(1, ocrRecovered.deliveredCount)
+    }
 }
