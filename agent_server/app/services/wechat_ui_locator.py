@@ -495,13 +495,7 @@ def inspect_chat_input_state(
         if c is None:
             continue
         if ("EditText" in cls or "editable" in flags) and c[1] >= 500:
-            raw_hint = str(n.get("hint") or "")
-            is_hint = (
-                not raw_txt
-                or (bool(raw_hint.strip()) and raw_txt == raw_hint)
-                or "showing_hint" in flags
-                or "hint" in flags
-            )
+            is_hint = not raw_txt or "showing_hint" in flags
             effective_text = "" if is_hint else raw_txt
             b = n.get("bounds")
             nt, nb = (

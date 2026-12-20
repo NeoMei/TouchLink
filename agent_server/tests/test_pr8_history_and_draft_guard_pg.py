@@ -1231,7 +1231,28 @@ async def test_customer_outbound_send_preserves_draft_and_verifies_pre_tap_consi
         assert res_clean["outbound"]["verification"]["pre_tap_text_verified"] is True
 
         phone.chat_input_hints["陈女士"] = "输入消息"
-        res_hint = (
+        rpc_idx = len(phone.received_rpcs)
+        sent_before = len(phone.sent_records)
+        res_hint_text_draft = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": "不应把无标志同字输入误判为占位",
+                    "client_request_id": "cust_hint_text_draft_1",
+                },
+            )
+        ).json()
+        assert res_hint_text_draft["ok"] is False
+        assert res_hint_text_draft["error_code"] == "CUSTOMER_INPUT_DRAFT_PRESENT"
+        assert _chat_set_and_tap_rpcs(rpc_idx) == ([], [])
+        assert len(phone.sent_records) == sent_before
+
+        phone.chat_input_hints.pop("陈女士", None)
+        phone.chat_input_flags["陈女士"] = ["showing_hint"]
+        res_empty_showing_hint = (
             await c.post(
                 "/api/v1/services/wechat-cs/channel/messages/send",
                 headers=mcp_hdr,
@@ -1239,12 +1260,12 @@ async def test_customer_outbound_send_preserves_draft_and_verifies_pre_tap_consi
                     "subscription_id": sub_id,
                     "customer_ref": "stable:wxid_cust_a",
                     "reply_text": "支持当天顺丰发出",
-                    "client_request_id": "cust_hint_1",
+                    "client_request_id": "cust_hint_empty_flag_1",
                 },
             )
         ).json()
-        assert res_hint["ok"] is True
-        assert res_hint["outbound"]["status"] == "ui_displayed"
+        assert res_empty_showing_hint["ok"] is True
+        assert res_empty_showing_hint["outbound"]["status"] == "ui_displayed"
 
         phone.chat_input_hints["陈女士"] = "可按住 转文字"
         phone.chat_input_flags["陈女士"] = ["showing_hint"]
@@ -1262,6 +1283,25 @@ async def test_customer_outbound_send_preserves_draft_and_verifies_pre_tap_consi
         ).json()
         assert res_hint_flag["ok"] is True
         assert res_hint_flag["outbound"]["status"] == "ui_displayed"
+
+        phone.chat_input_hints["陈女士"] = "输入消息"
+        phone.chat_input_flags["陈女士"] = ["showing_hint"]
+        res_same_as_hint = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": "输入消息",
+                    "client_request_id": "cust_same_as_hint_1",
+                },
+            )
+        ).json()
+        assert res_same_as_hint["ok"] is True
+        assert res_same_as_hint["outbound"]["status"] == "ui_displayed"
+        assert res_same_as_hint["outbound"]["verification"]["pre_tap_text_verified"] is True
+        assert phone.sent_records[-1][2] == "输入消息"
 
         phone.hide_chat_input = True
         rpc_idx = len(phone.received_rpcs)

@@ -363,7 +363,13 @@ async def test_wechat_cs_working_hours_group_policy_and_ui_locator():
     assert inspect_chat_input_state(_input_obs(" \n "))["input_text"] == " \n "
     assert inspect_chat_input_state(_input_obs("输入消息 "))["has_draft"] is True
     assert inspect_chat_input_state(_input_obs("输入消息", hint=""))["has_draft"] is True
-    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息"))["has_draft"] is False
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息"))["has_draft"] is True
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息"))["input_text"] == "输入消息"
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息", flags=["hint"]))["has_draft"] is True
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息", flags=["hint"]))["input_text"] == "输入消息"
+    assert inspect_chat_input_state(_input_obs("", flags=["showing_hint"]))["has_draft"] is False
+    assert inspect_chat_input_state(_input_obs("", flags=["showing_hint"]))["input_text"] == ""
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息", flags=["showing_hint"]))["has_draft"] is False
     assert inspect_chat_input_state(_input_obs("可按住 转文字", flags=["showing_hint"]))["has_draft"] is False
 
 
