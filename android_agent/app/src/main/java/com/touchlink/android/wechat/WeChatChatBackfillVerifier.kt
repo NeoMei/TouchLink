@@ -167,8 +167,49 @@ object WeChatChatBackfillVerifier {
 
     private val GROUP_MARKERS = listOf("群公告", "群聊", "群成员", "@所有人")
     private val ME_TAB_WXID_REGEX = Regex("(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*([A-Za-z][A-Za-z0-9_-]{3,63})", RegexOption.IGNORE_CASE)
+    private val WECHAT_ID_LABEL_PREFIX_REGEX = Regex("^(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*(.+)$", RegexOption.IGNORE_CASE)
+    private val NICKNAME_LINE_REGEX = Regex("^(?:昵称|Nickname)\\s*[:：]\\s*(.+)$", RegexOption.IGNORE_CASE)
     private val NEW_MSG_PILL_REGEX = Regex("^\\d+\\s*条新消息$")
     private val NON_TEXT_PLACEHOLDERS = setOf("[图片]", "[语音]", "[视频]", "[文件]", "[动画表情]", "[位置]", "[名片]", "[链接]")
+    private val ME_TAB_EXCLUSIVE_LANDMARKS = setOf("服务", "支付", "卡包", "表情", "设置", "Services", "Pay", "Settings")
+    private val PROFILE_ACTION_LANDMARKS = setOf(
+        "发消息",
+        "音视频通话",
+        "朋友权限",
+        "设置备注和标签",
+        "添加到通讯录",
+        "更多信息",
+        "Messages",
+        "Audio/Video Call",
+        "Friend Permissions",
+        "Set Remark and Tags",
+        "Add to Contacts",
+    )
+    private val PROFILE_NON_TITLE_LABELS = setOf(
+        "返回",
+        "Navigate up",
+        "Back",
+        "更多",
+        "个人资料",
+        "朋友资料",
+        "朋友圈",
+        "来源",
+        "地区",
+        "个性签名",
+        "女",
+        "男",
+    ) + PROFILE_ACTION_LANDMARKS
+    private val NON_CHAT_PAGE_MARKERS = setOf(
+        "查找聊天内容",
+        "消息免打扰",
+        "置顶聊天",
+        "清空聊天记录",
+        "账号与安全",
+        "最常使用",
+        "聊天记录",
+    )
+    private val CLONE_OCR_KEYWORDS = listOf("分身", "双开", "应用分身", "(clone)", "clone", "dual", "multiapp")
+    private val SWITCH_OR_LOGIN_OCR_KEYWORDS = listOf("轻触头像", "当前使用", "切换微信号", "微信号/QQ号/邮箱登录", "手机号登录", "登录微信")
 
     enum class ChatBubbleSide {
         LEFT_INBOUND,
@@ -195,6 +236,32 @@ object WeChatChatBackfillVerifier {
         val items: List<ParsedChatItem> = emptyList(),
     )
 
+    fun detectOcrContextBlock(blocks: List<OcrLineBlock>): Pair<String, String>? {
+        if (blocks.isEmpty()) return null
+        var hasWeChat = false
+        var hasClone = false
+        for (b in blocks) {
+            val txt = b.text.trim()
+            if (txt.isEmpty()) continue
+            if (txt.contains("选择要打开")) {
+                return "DUAL_APP_CHOOSER_ACTIVE" to "本机识字检测到系统双开选择弹窗，已禁止读取"
+            }
+            if (txt.contains("微信") || txt.contains("WeChat", ignoreCase = true)) {
+                hasWeChat = true
+            }
+            if (CLONE_OCR_KEYWORDS.any { txt.contains(it, ignoreCase = true) }) {
+                hasClone = true
+            }
+            if (SWITCH_OR_LOGIN_OCR_KEYWORDS.any { txt.contains(it, ignoreCase = true) }) {
+                return "IN_APP_ACCOUNT_SWITCH_UI" to "本机识字检测到微信切号或登录界面，已清除历史核验并阻断"
+            }
+        }
+        if (hasWeChat && hasClone) {
+            return "DUAL_APP_CHOOSER_ACTIVE" to "本机识字检测到系统分身选择界面，已禁止读取分身或未核验槽位"
+        }
+        return null
+    }
+
     fun verifyMeTabFromOcr(
         blocks: List<OcrLineBlock>,
         expectedWechatId: String,
@@ -214,26 +281,322 @@ object WeChatChatBackfillVerifier {
                 reasonZh = "本机 OCR 未识别到屏幕文字，请确认当前位于主微信(u0)「我」页面且亮度正常",
             )
         }
-
-        for (b in blocks) {
-            if (b.boundsNorm.size == 4 && b.boundsNorm[1] > 560) continue
-            val m = ME_TAB_WXID_REGEX.find(b.text.trim()) ?: continue
-            val observed = m.groupValues[1].trim()
-            if (observed == expected) {
-                return MeTabOcrResult(ok = true, observedWechatId = observed)
-            }
+        detectOcrContextBlock(blocks)?.let { (code, reason) ->
+            return MeTabOcrResult(ok = false, errorCode = code, reasonZh = reason)
+        }
+        val hasProfileActions = blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS }
+        if (hasProfileActions) {
             return MeTabOcrResult(
                 ok = false,
-                observedWechatId = observed,
-                errorCode = "IN_APP_ACCOUNT_SWITCHED",
-                reasonZh = "识别到当前微信账号为「$observed」，与绑定客服微信号「$expected」不符，已阻断",
+                errorCode = "NOT_ME_TAB_SCREEN",
+                reasonZh = "当前似在联系人资料页而非「我」页，请切到主微信右下角「我」页核验本人微信号",
             )
+        }
+        val hasChatChrome = blocks.any { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 700 &&
+                b.text.trim() in setOf("发送", "Send", "按住 说话")
+        }
+        if (hasChatChrome) {
+            return MeTabOcrResult(
+                ok = false,
+                errorCode = "NOT_ME_TAB_SCREEN",
+                reasonZh = "当前位于聊天页而非「我」页，请先打开主微信右下角「我」页核验本人微信号",
+            )
+        }
+
+        var labelRowY: Int? = null
+        var labelRightX = 0
+        for (b in blocks) {
+            if (b.boundsNorm.size == 4 && b.boundsNorm[1] > 560) continue
+            val txt = b.text.trim()
+            val m = ME_TAB_WXID_REGEX.find(txt)
+            if (m != null) {
+                val observed = m.groupValues[1].trim()
+                if (observed == expected) {
+                    return MeTabOcrResult(ok = true, observedWechatId = observed)
+                }
+                return MeTabOcrResult(
+                    ok = false,
+                    observedWechatId = observed,
+                    errorCode = "IN_APP_ACCOUNT_SWITCHED",
+                    reasonZh = "识别到当前微信账号为「$observed」，与绑定客服微信号「$expected」不符，已阻断",
+                )
+            }
+            if ((txt == "微信号" || txt == "微信号：" || txt.equals("WeChat ID", ignoreCase = true)) && b.boundsNorm.size == 4) {
+                labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                labelRightX = b.boundsNorm[0]
+            }
+        }
+        if (labelRowY != null) {
+            for (b in blocks) {
+                if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 560) continue
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                if (abs(cy - labelRowY) > 65 || b.boundsNorm[0] < labelRightX) continue
+                val txt = b.text.trim()
+                if (txt == "微信号" || txt == "微信号：" || txt.equals("WeChat ID", ignoreCase = true)) continue
+                if (WeChatInAppAccountDetector.isValidFullWechatId(txt)) {
+                    if (txt == expected) {
+                        return MeTabOcrResult(ok = true, observedWechatId = txt)
+                    }
+                    return MeTabOcrResult(
+                        ok = false,
+                        observedWechatId = txt,
+                        errorCode = "IN_APP_ACCOUNT_SWITCHED",
+                        reasonZh = "识别到当前微信账号为「$txt」，与绑定客服微信号「$expected」不符，已阻断",
+                    )
+                }
+            }
         }
 
         return MeTabOcrResult(
             ok = false,
             errorCode = "OCR_ME_TAB_NOT_FOUND",
             reasonZh = "未在屏幕上部识别到「微信号：$expected」，请打开主微信(u0)右下角「我」页后重试",
+        )
+    }
+
+    fun detectPrivateChatFromOcr(blocks: List<OcrLineBlock>): PrivateChatAnchorResult {
+        if (blocks.isEmpty()) {
+            return PrivateChatAnchorResult(
+                isPrivateChat = false,
+                errorCode = "OCR_TEXT_EMPTY",
+                reasonZh = "本机识字未读取到屏幕内容，请确认位于主微信单人私聊窗口",
+            )
+        }
+        detectOcrContextBlock(blocks)?.let { (code, reason) ->
+            return PrivateChatAnchorResult(isPrivateChat = false, errorCode = code, reasonZh = reason)
+        }
+        val hasProfileLandmark = blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS }
+        if (hasProfileLandmark) {
+            return PrivateChatAnchorResult(
+                isPrivateChat = false,
+                errorCode = "NOT_IN_PRIVATE_CHAT",
+                reasonZh = "当前处于联系人资料页而非私聊窗口，请先打开对方单人私聊",
+            )
+        }
+        val hasMeExclusive = blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS }
+        if (hasMeExclusive) {
+            return PrivateChatAnchorResult(
+                isPrivateChat = false,
+                errorCode = "NOT_IN_PRIVATE_CHAT",
+                reasonZh = "当前处于微信「我」或设置页，请打开目标单人私聊窗口",
+            )
+        }
+        val hasNonChatMarker = blocks.any { it.text.trim() in NON_CHAT_PAGE_MARKERS }
+        if (hasNonChatMarker) {
+            return PrivateChatAnchorResult(
+                isPrivateChat = false,
+                errorCode = "NOT_IN_PRIVATE_CHAT",
+                reasonZh = "当前不是私聊消息窗口，请直达目标联系人单聊页面",
+            )
+        }
+        val parsed = parseVisiblePrivateChat(boxes = clusterOcrLineBoxes(blocks), requiredTargetName = null)
+        if (!parsed.ok) {
+            return PrivateChatAnchorResult(
+                isPrivateChat = false,
+                chatTitle = parsed.observedHeaderTitle,
+                isGroup = parsed.isGroupDetected,
+                errorCode = parsed.errorCode,
+                reasonZh = parsed.errorReasonZh,
+            )
+        }
+        val inboundTexts = mutableListOf<String>()
+        var observedPairingCode = ""
+        for (item in parsed.items) {
+            if (item.side != ChatBubbleSide.LEFT_INBOUND) continue
+            inboundTexts.add(item.text)
+            val code = WeChatInAppAccountDetector.parsePairingCode(item.text)
+            if (code != null) {
+                observedPairingCode = code
+            }
+        }
+        return PrivateChatAnchorResult(
+            isPrivateChat = true,
+            chatTitle = parsed.observedHeaderTitle,
+            isGroup = false,
+            inboundTexts = inboundTexts,
+            inboundPairingCode = observedPairingCode,
+        )
+    }
+
+    fun parseVisiblePrivateChatFromOcr(
+        blocks: List<OcrLineBlock>,
+        requiredTargetName: String? = null,
+    ): ParsedPrivateChatScreen {
+        if (blocks.isEmpty()) {
+            return ParsedPrivateChatScreen(
+                ok = false,
+                errorCode = "OCR_TEXT_EMPTY",
+                errorReasonZh = "本机识字未识别到聊天内容",
+            )
+        }
+        detectOcrContextBlock(blocks)?.let { (code, reason) ->
+            return ParsedPrivateChatScreen(ok = false, errorCode = code, errorReasonZh = reason)
+        }
+        if (blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS || it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS || it.text.trim() in NON_CHAT_PAGE_MARKERS }) {
+            return ParsedPrivateChatScreen(
+                ok = false,
+                errorCode = "NOT_IN_PRIVATE_CHAT",
+                errorReasonZh = "当前页面已离开单人私聊窗口，请回到已核验私聊页",
+            )
+        }
+        return parseVisiblePrivateChat(
+            boxes = clusterOcrLineBoxes(blocks),
+            requiredTargetName = requiredTargetName,
+        )
+    }
+
+    fun detectContactProfileFromOcr(
+        blocks: List<OcrLineBlock>,
+        ownWechatId: String,
+    ): ContactProfileCheckResult {
+        if (blocks.isEmpty()) {
+            return ContactProfileCheckResult(
+                found = false,
+                errorCode = "OCR_TEXT_EMPTY",
+                reasonZh = "本机识字未读取到屏幕内容，请确认位于联系人资料页",
+            )
+        }
+        detectOcrContextBlock(blocks)?.let { (code, reason) ->
+            return ContactProfileCheckResult(found = false, errorCode = code, reasonZh = reason)
+        }
+        val hasMeExclusive = blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS }
+        if (hasMeExclusive) {
+            return ContactProfileCheckResult(
+                found = false,
+                errorCode = "NOT_CONTACT_PROFILE_PAGE",
+                reasonZh = "当前位于「我」页面而非联系人个人资料页，请打开对方资料页",
+            )
+        }
+        val hasChatChrome = blocks.any { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 700 &&
+                b.text.trim() in setOf("发送", "Send", "按住 说话")
+        }
+        if (hasChatChrome) {
+            return ContactProfileCheckResult(
+                found = false,
+                errorCode = "NOT_CONTACT_PROFILE_PAGE",
+                reasonZh = "当前位于聊天窗口，请点击对方头像进入个人资料页（可见微信号）",
+            )
+        }
+        val hasProfileLandmark = blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS }
+        if (!hasProfileLandmark) {
+            return ContactProfileCheckResult(
+                found = false,
+                errorCode = "NOT_CONTACT_PROFILE_PAGE",
+                reasonZh = "未检测到联系人个人资料页特征（发消息/朋友权限/设置备注等）",
+            )
+        }
+
+        var sawWechatLabel = false
+        var incompleteWechatId = false
+        var extractedId = ""
+        var labelRowY: Int? = null
+        var labelRightX = 0
+        var extractedNickname = ""
+
+        for (b in blocks) {
+            if (b.boundsNorm.size != 4) continue
+            val candidate = b.text.trim()
+            if (candidate.isEmpty()) continue
+            val nickMatch = NICKNAME_LINE_REGEX.matchEntire(candidate)
+            if (nickMatch != null && extractedNickname.isEmpty()) {
+                extractedNickname = nickMatch.groupValues[1].trim()
+            }
+            if (b.boundsNorm[1] > 760) continue
+            val inlineMatch = WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(candidate)
+            if (inlineMatch != null) {
+                sawWechatLabel = true
+                val rhs = inlineMatch.groupValues[1].trim()
+                if (WeChatInAppAccountDetector.isValidFullWechatId(rhs)) {
+                    extractedId = rhs
+                    break
+                } else {
+                    incompleteWechatId = true
+                    labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                    labelRightX = b.boundsNorm[0]
+                }
+            } else if (candidate == "微信号" || candidate == "微信号：" || candidate.equals("WeChat ID", ignoreCase = true)) {
+                sawWechatLabel = true
+                labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                labelRightX = b.boundsNorm[0]
+            }
+        }
+
+        if (extractedId.isEmpty() && labelRowY != null) {
+            for (b in blocks) {
+                if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 760) continue
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                if (abs(cy - labelRowY) > 65 || b.boundsNorm[0] < labelRightX) continue
+                val t = b.text.trim()
+                if (t.isEmpty() || t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true)) continue
+                if (WeChatInAppAccountDetector.isValidFullWechatId(t)) {
+                    extractedId = t
+                    break
+                } else {
+                    incompleteWechatId = true
+                }
+            }
+        }
+
+        if (!sawWechatLabel) {
+            return ContactProfileCheckResult(
+                found = false,
+                errorCode = "CONTACT_WECHAT_ID_LABEL_MISSING",
+                reasonZh = "资料页未识别到「微信号」标签（严禁以昵称或备注代替稳定身份）",
+            )
+        }
+        if (extractedId.isEmpty()) {
+            return ContactProfileCheckResult(
+                found = false,
+                errorCode = if (incompleteWechatId) "CONTACT_WECHAT_ID_INCOMPLETE" else "CONTACT_WECHAT_ID_UNOBSERVABLE",
+                reasonZh = "检测到「微信号」标签但号码不完整、被遮挡或未公开，保持未验证状态",
+            )
+        }
+        val ownClean = ownWechatId.trim()
+        if (ownClean.isNotEmpty() && extractedId == ownClean) {
+            return ContactProfileCheckResult(
+                found = false,
+                wechatId = extractedId,
+                isOwnAccount = true,
+                errorCode = "CONTACT_IS_SELF_ACCOUNT",
+                reasonZh = "当前资料页微信号（$extractedId）为客服自身账号，不可作为对方联系人证据",
+            )
+        }
+
+        val displayTitle = blocks
+            .filter { b ->
+                if (b.boundsNorm.size != 4) return@filter false
+                val t = b.text.trim()
+                t.isNotEmpty() &&
+                    b.boundsNorm[1] in 60..460 &&
+                    t !in PROFILE_NON_TITLE_LABELS &&
+                    !TIME_OR_SYSTEM_REGEX.matches(t) &&
+                    t != extractedId &&
+                    !t.startsWith("微信号") &&
+                    !t.startsWith("WeChat ID", ignoreCase = true) &&
+                    !t.startsWith("昵称") &&
+                    !t.startsWith("地区")
+            }
+            .minByOrNull { it.boundsNorm[1] }
+            ?.text
+            ?.trim()
+            .orEmpty()
+
+        if (displayTitle.isEmpty()) {
+            return ContactProfileCheckResult(
+                found = false,
+                wechatId = extractedId,
+                errorCode = "CONTACT_DISPLAY_NAME_MISSING",
+                reasonZh = "资料页缺少可见联系人名称，无法与私聊窗口核对一致",
+            )
+        }
+
+        return ContactProfileCheckResult(
+            found = true,
+            wechatId = extractedId,
+            displayTitle = displayTitle,
+            nickname = extractedNickname,
         )
     }
 
@@ -258,7 +621,7 @@ object WeChatChatBackfillVerifier {
         )
         if (preErr != null) return preErr
 
-        if (input.nodes.isEmpty()) {
+        if (!WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)) {
             return ChatBackfillExtractResult(
                 ok = false,
                 errorCode = "A11Y_NODES_EMPTY",
@@ -343,6 +706,16 @@ object WeChatChatBackfillVerifier {
                 ok = false,
                 errorCode = "OCR_TEXT_EMPTY",
                 errorReasonZh = "单次屏幕识别未提取到文字（可能处于熄屏、隐私遮罩或画面加载中）",
+                targetCustomerName = target,
+                sourceMode = "real_device_ocr",
+                verifiedWechatId = guardDecision.observedWechatId.ifBlank { expectedWechatId.trim() },
+            )
+        }
+        detectOcrContextBlock(ocrBlocks)?.let { (code, reason) ->
+            return ChatBackfillExtractResult(
+                ok = false,
+                errorCode = code,
+                errorReasonZh = reason,
                 targetCustomerName = target,
                 sourceMode = "real_device_ocr",
                 verifiedWechatId = guardDecision.observedWechatId.ifBlank { expectedWechatId.trim() },

@@ -5,6 +5,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 const val WECHAT_PACKAGE = "com.tencent.mm"
+const val SOURCE_PROOF_A11Y_CONTACT_PROFILE = "a11y_contact_profile"
+const val SOURCE_PROOF_OCR_CONTACT_PROFILE = "media_projection_contact_profile"
+const val SOURCE_PROOF_A11Y_LIVE_CHAT = "a11y_verified_live_chat"
+const val SOURCE_PROOF_OCR_LIVE_CHAT = "media_projection_verified_live_chat"
 
 enum class WeChatSlot(val wire: String) {
     PRIMARY("primary"),
@@ -243,6 +247,7 @@ data class LiveInboundMessage(
     val bindingVersion: Int?,
     val contactVerificationId: String,
     val delivered: Boolean = false,
+    val sourceProof: String = SOURCE_PROOF_A11Y_LIVE_CHAT,
 ) {
     fun toWirePayload(): JSONObject = JSONObject().apply {
         if (subscriptionId.isNotBlank()) {
@@ -259,7 +264,7 @@ data class LiveInboundMessage(
         put("stable_contact_id", stableContactId)
         put("role", roleWire)
         put("observed_header_title", observedHeaderTitle)
-        put("source_proof", "a11y_verified_live_chat")
+        put("source_proof", sourceProof)
         put("source_msg_id", sourceMsgId)
         put("content_text", contentText)
         put("occurred_at", occurredAtIso)

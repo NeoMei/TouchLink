@@ -132,13 +132,15 @@ class AgentForegroundService : Service() {
             },
             onTapOcrBackfill = {
                 val cur = SettingsStore(this).load()
-                val mode = if (AgentRuntime.wechatPrimaryVerified.value) "chat" else "me_tab"
-                startActivity(
-                    OneShotOcrConsentActivity.createLaunchIntent(
-                        context = this,
-                        ocrMode = mode,
-                        targetCustomer = cur.wechatBackfillTargetCustomer,
-                    )
+                val mode = when {
+                    WeChatIsolationController.liveEngine.isActive() -> "live_increment"
+                    !AgentRuntime.wechatPrimaryVerified.value -> "me_tab"
+                    WeChatIsolationController.engine.hasPendingContactVerification() -> "verify_step"
+                    else -> "chat"
+                }
+                launchUserConsentedOneShotOcr(
+                    ocrMode = mode,
+                    targetCustomer = cur.wechatBackfillTargetCustomer,
                 )
             },
             onTapContactVerify = {
@@ -320,17 +322,73 @@ class AgentForegroundService : Service() {
         }
     }
 
+    private fun launchUserConsentedOneShotOcr(
+        ocrMode: String,
+        targetCustomer: String,
+    ) {
+        val svc = AgentAccessibilityService.instance
+        if (svc == null) {
+            val msg = "请先开启无障碍服务，再使用单次本机识字"
+            reportOcrLaunchError(ocrMode, msg)
+            return
+        }
+        if (!svc.isDeviceInteractiveAndUnlocked()) {
+            val msg = "屏幕已锁定或熄屏，请解锁后再执行本机识字"
+            reportOcrLaunchError(ocrMode, msg)
+            return
+        }
+        val (fgPkg, fgTitle, fgWinId) = svc.getForegroundAppWindowMeta()
+        if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(fgPkg)) {
+            val msg = "当前前台不是微信窗口，请切到主微信后再点击"
+            reportOcrLaunchError(ocrMode, msg)
+            return
+        }
+        if (com.touchlink.android.wechat.WeChatInAppAccountDetector.hasCloneTitleMarker(fgTitle)) {
+            val msg = "检测到分身微信窗口，已禁止本机识字读取"
+            reportOcrLaunchError(ocrMode, msg)
+            return
+        }
+        WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = fgWinId)
+        startActivity(
+            OneShotOcrConsentActivity.createLaunchIntent(
+                context = this,
+                ocrMode = ocrMode,
+                targetCustomer = targetCustomer,
+            )
+        )
+    }
+
+    private fun reportOcrLaunchError(ocrMode: String, msg: String) {
+        when (ocrMode) {
+            "verify_step" -> {
+                AgentRuntime.setWechatContactVerifyStatus(msg)
+                reportVerifyOverlay(msg)
+            }
+            "live_baseline", "live_increment" -> {
+                val res = com.touchlink.android.wechat.LiveReceptionStepResult(
+                    status = WeChatIsolationController.liveEngine.getStatus(),
+                    errorCode = "PRECONDITION_FAILED",
+                    messageZh = msg,
+                )
+                AgentRuntime.setWechatLiveState(res)
+                reportLiveOverlay(res)
+            }
+            else -> reportBackfillOutcome(msg, isError = true)
+        }
+    }
+
     private fun runOneShotOcrBackfill(intent: Intent) {
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         @Suppress("DEPRECATION")
         val projData = intent.getParcelableExtra<Intent>(EXTRA_PROJECTION_DATA)
+        val ocrMode = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_OCR_MODE).orEmpty().ifBlank { "chat" }
         if (projData == null) {
-            reportBackfillOutcome("缺少单次屏幕识字授权，请重试", isError = true)
+            WeChatIsolationController.cancelOcrConsentSuspension()
+            reportOcrLaunchError(ocrMode, "缺少单次屏幕识字授权，请重试")
             return
         }
         val settings = SettingsStore(this).load()
         WeChatIsolationController.syncSettings(settings)
-        val ocrMode = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_OCR_MODE).orEmpty().ifBlank { "chat" }
         val targetCustomer = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_TARGET_CUSTOMER).orEmpty()
             .trim().ifBlank { settings.wechatBackfillTargetCustomer.trim() }
         val expectedWechatId = settings.wechatCsBoundId.trim()
@@ -344,10 +402,49 @@ class AgentForegroundService : Service() {
                     context = this@AgentForegroundService,
                     resultCode = resultCode,
                     projectionData = projData,
+                    beforeCaptureCheck = {
+                        val svc = AgentAccessibilityService.instance
+                            ?: throw IllegalStateException("A11Y_DISABLED: 无障碍服务未开启，已中止本机识字")
+                        if (!svc.isDeviceInteractiveAndUnlocked()) {
+                            throw IllegalStateException("SCREEN_LOCKED: 屏幕已锁定或熄屏，已中止本机识字")
+                        }
+                        val (fgPkg, fgTitle, _) = svc.getForegroundAppWindowMeta()
+                        if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(fgPkg)) {
+                            throw IllegalStateException("NOT_IN_WECHAT: 当前前台不是主微信窗口，已取消本机识字")
+                        }
+                        if (com.touchlink.android.wechat.WeChatInAppAccountDetector.hasCloneTitleMarker(fgTitle)) {
+                            throw IllegalStateException("CLONE_WINDOW_FORBIDDEN: 检测到分身微信窗口，已禁止本机识字")
+                        }
+                    },
                 )
                 val svc = AgentAccessibilityService.instance
-                val (winTitle, winId) = svc?.getActiveWeChatWindowMeta() ?: ("" to -1)
-                val pkg = AgentAccessibilityService.currentPackage.value.ifBlank { "com.tencent.mm" }
+                if (svc == null) {
+                    WeChatIsolationController.cancelOcrConsentSuspension()
+                    reportOcrLaunchError(ocrMode, "A11Y_DISABLED: 无障碍服务已断开，已中止本机识字")
+                    return@launch
+                }
+                if (!svc.isDeviceInteractiveAndUnlocked()) {
+                    WeChatIsolationController.cancelOcrConsentSuspension()
+                    WeChatIsolationController.onScreenLockedOrOff()
+                    reportOcrLaunchError(ocrMode, "SCREEN_LOCKED: 屏幕已锁定或熄屏，请解锁后重试")
+                    return@launch
+                }
+                val (fgPkg, winTitle, winId) = svc.getForegroundAppWindowMeta()
+                if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(fgPkg)) {
+                    WeChatIsolationController.cancelOcrConsentSuspension()
+                    reportOcrLaunchError(ocrMode, "NOT_IN_WECHAT: 已离开微信前台窗口，请返回主微信后重试")
+                    return@launch
+                }
+                if (com.touchlink.android.wechat.WeChatInAppAccountDetector.hasCloneTitleMarker(winTitle)) {
+                    WeChatIsolationController.cancelOcrConsentSuspension()
+                    reportOcrLaunchError(ocrMode, "CLONE_WINDOW_FORBIDDEN: 检测到分身微信窗口，已禁止读取")
+                    return@launch
+                }
+                WeChatIsolationController.restoreOcrConsentIfMatching(
+                    pkg = fgPkg,
+                    windowTitle = winTitle,
+                    windowId = winId,
+                )
 
                 if (ocrMode == "me_tab") {
                     val meRes = WeChatChatBackfillVerifier.verifyMeTabFromOcr(blocks, expectedWechatId)
@@ -366,8 +463,70 @@ class AgentForegroundService : Service() {
                         reportBackfillOutcome("${decision.errorCode}: $safeErr", isError = true)
                         return@launch
                     }
-                    val okMsg = "主微信身份核验成功，请进入目标单人私聊后再执行历史补收"
+                    val okMsg = "主微信本人已核验，下一步打开目标私聊点「核验」或「补收」"
                     reportBackfillOutcome(okMsg, isError = false)
+                    return@launch
+                }
+
+                if (ocrMode == "verify_step") {
+                    if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
+                        WeChatIsolationController.engine.startContactVerificationFlow(
+                            role = ContactVerificationRole.CUSTOMER,
+                            targetDisplayName = targetCustomer,
+                        )
+                    }
+                    val windowInput = com.touchlink.android.wechat.WindowObservationInput(
+                        pkg = fgPkg,
+                        windowTitle = winTitle,
+                        windowId = winId,
+                        nodeCount = 0,
+                        nodes = emptyList(),
+                    )
+                    val res = WeChatIsolationController.onOcrContactVerificationStep(blocks, windowInput)
+                    if (res.eventPayload == null) {
+                        val safe = WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh)
+                        reportVerifyOverlay(if (res.errorCode.isNotBlank()) "${res.errorCode}: $safe" else safe)
+                    }
+                    return@launch
+                }
+
+                if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
+                    val windowInput = com.touchlink.android.wechat.WindowObservationInput(
+                        pkg = fgPkg,
+                        windowTitle = winTitle,
+                        windowId = winId,
+                        nodeCount = 0,
+                        nodes = emptyList(),
+                    )
+                    val guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed(windowInput.nowMs)
+                    val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
+                    val unlocked = svc.isDeviceInteractiveAndUnlocked()
+                    val res = if (ocrMode == "live_baseline") {
+                        WeChatIsolationController.enableLiveReceptionFromOcr(
+                            ocrBlocks = blocks,
+                            windowInput = windowInput,
+                            guardDecision = guardDecision,
+                            wsOnline = wsOnline,
+                            screenUnlocked = unlocked,
+                        )
+                    } else {
+                        WeChatIsolationController.stepLiveReceptionFromOcr(
+                            ocrBlocks = blocks,
+                            windowInput = windowInput,
+                            guardDecision = guardDecision,
+                            wsOnline = wsOnline,
+                            screenUnlocked = unlocked,
+                        )
+                    }
+                    if (res.status == LiveReceptionStatus.ACTIVE) {
+                        startLiveWatchLoop()
+                        if (res.pendingCount > 0) {
+                            flushPendingLiveMessages()
+                        }
+                    } else if (res.contactSessionInvalidated) {
+                        stopLiveWatchLoop()
+                    }
+                    reportLiveOverlay(res)
                     return@launch
                 }
 
@@ -377,7 +536,7 @@ class AgentForegroundService : Service() {
                     targetCustomerName = targetCustomer,
                     guardDecision = decision,
                     expectedWechatId = expectedWechatId,
-                    pkgHint = pkg,
+                    pkgHint = fgPkg,
                     windowTitleHint = winTitle,
                     alreadyCapturedKeys = WeChatIsolationController.engine.snapshotBackfillDedupKeys(),
                 )
@@ -388,7 +547,11 @@ class AgentForegroundService : Service() {
                 }
                 submitVerifiedBackfill(extract, captureConsentMode = "explicit_one_time_user_consent", windowId = winId)
             } catch (t: Throwable) {
-                reportBackfillOutcome("屏幕识字失败，请确认画面清晰后重试", isError = true)
+                WeChatIsolationController.cancelOcrConsentSuspension()
+                val msg = WeChatPrivacySanitizer.redactStrictWeChatMessage(
+                    t.message?.takeIf { it.isNotBlank() } ?: "屏幕识字失败，请确认画面清晰后重试"
+                )
+                reportOcrLaunchError(ocrMode, msg)
             } finally {
                 // Drop elevated MediaProjection foreground type immediately once one-shot frame is disposed
                 val activeSettings = SettingsStore(this@AgentForegroundService).load()
@@ -496,12 +659,45 @@ class AgentForegroundService : Service() {
                     targetDisplayName = settings.wechatBackfillTargetCustomer.trim(),
                 )
             }
-            val (windowInput, _) = svc.captureRawWeChatTreeForUserBackfill()
-            val res = WeChatIsolationController.onPassiveContactVerificationStep(windowInput)
-            if (res != null && res.eventPayload == null) {
-                val safe = WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh)
-                reportVerifyOverlay(if (res.errorCode.isNotBlank()) "${res.errorCode}: $safe" else safe)
+            val (windowInput, decision) = svc.captureRawWeChatTreeForUserBackfill()
+            if (com.touchlink.android.wechat.WeChatInAppAccountDetector.hasReadableUiNodes(windowInput.nodes)) {
+                val res = WeChatIsolationController.onPassiveContactVerificationStep(windowInput)
+                if (res != null && res.eventPayload == null) {
+                    val safe = WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh)
+                    reportVerifyOverlay(if (res.errorCode.isNotBlank()) "${res.errorCode}: $safe" else safe)
+                }
+                return@launch
             }
+            if (!svc.isDeviceInteractiveAndUnlocked()) {
+                val msg = "SCREEN_LOCKED: 屏幕已锁定或熄屏，请解锁后重试"
+                AgentRuntime.setWechatContactVerifyStatus(msg)
+                reportVerifyOverlay(msg)
+                return@launch
+            }
+            if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg)) {
+                val msg = "请先切到主微信窗口，再点击悬浮条「核验」"
+                AgentRuntime.setWechatContactVerifyStatus(msg)
+                reportVerifyOverlay(msg)
+                return@launch
+            }
+            if (decision.source == com.touchlink.android.wechat.WeChatWindowSource.CLONE_B ||
+                decision.source == com.touchlink.android.wechat.WeChatWindowSource.DUAL_APP_CHOOSER
+            ) {
+                val safe = WeChatPrivacySanitizer.redactStrictWeChatMessage(decision.reasonZh)
+                AgentRuntime.setWechatContactVerifyStatus(safe)
+                reportVerifyOverlay(safe)
+                return@launch
+            }
+            if (settings.wechatCsBoundId.isBlank()) {
+                val msg = "请先在灵指填写并绑定主微信客服微信号"
+                AgentRuntime.setWechatContactVerifyStatus(msg)
+                reportVerifyOverlay(msg)
+                return@launch
+            }
+            val promptMsg = "节点不可读，请在弹窗同意单次本机识字完成当前步核验"
+            AgentRuntime.setWechatContactVerifyStatus(promptMsg)
+            reportVerifyOverlay(promptMsg)
+            launchUserConsentedOneShotOcr("verify_step", settings.wechatBackfillTargetCustomer.trim())
         }
     }
 
@@ -543,7 +739,7 @@ class AgentForegroundService : Service() {
                     store.save(cur.copy(wechatCsSubscriptionId = nextSub, wechatCsBindingVersion = nextVer))
                 }
             }
-            val okMsg = "联系人已核验并获服务端确认，返回私聊后可点「接待」"
+            val okMsg = "联系人已核验并获服务端确认，下一步返回私聊后点「接待」"
             AgentRuntime.setWechatContactVerifyStatus(okMsg)
             AgentRuntime.log("VFY", "联系人核验已确认 role=${sess.role.liveWire()}")
             reportVerifyOverlay(okMsg)
@@ -566,16 +762,59 @@ class AgentForegroundService : Service() {
                 return@launch
             }
             val (windowInput, decision) = svc.captureRawWeChatTreeForUserBackfill()
-            val res = WeChatIsolationController.enableLiveReception(
-                windowInput = windowInput,
-                guardDecision = decision,
-                wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED,
-                screenUnlocked = svc.isDeviceInteractiveAndUnlocked(),
-            )
-            if (res.status == LiveReceptionStatus.ACTIVE) {
-                startLiveWatchLoop()
+            if (com.touchlink.android.wechat.WeChatInAppAccountDetector.hasReadableUiNodes(windowInput.nodes)) {
+                val res = WeChatIsolationController.enableLiveReception(
+                    windowInput = windowInput,
+                    guardDecision = decision,
+                    wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED,
+                    screenUnlocked = svc.isDeviceInteractiveAndUnlocked(),
+                )
+                if (res.status == LiveReceptionStatus.ACTIVE) {
+                    startLiveWatchLoop()
+                }
+                reportLiveOverlay(res)
+                return@launch
             }
-            reportLiveOverlay(res)
+            val unlocked = svc.isDeviceInteractiveAndUnlocked()
+            val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
+            val contact = WeChatIsolationController.engine.getActiveVerifiedContact(windowInput.nowMs)
+            val preCheckRes = when {
+                !unlocked -> com.touchlink.android.wechat.LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = "SCREEN_LOCKED",
+                    messageZh = "屏幕已锁定或熄屏，请解锁后再开启实时接待",
+                )
+                !wsOnline -> com.touchlink.android.wechat.LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = "WS_OFFLINE",
+                    messageZh = "当前未连接服务端，请先上线后再点「接待」",
+                )
+                !decision.allowed || decision.source != com.touchlink.android.wechat.WeChatWindowSource.PRIMARY_VERIFIED || !decision.inAppAccountVerified ->
+                    com.touchlink.android.wechat.LiveReceptionStepResult(
+                        status = LiveReceptionStatus.IDLE,
+                        errorCode = decision.errorCode.ifBlank { "WECHAT_PRIMARY_UNVERIFIED" },
+                        messageZh = "主微信尚未核验，下一步请打开主微信「我」页并点「核验」",
+                    )
+                contact == null || contact.stableContactId.isBlank() || contact.serverVerificationId.isBlank() ->
+                    com.touchlink.android.wechat.LiveReceptionStepResult(
+                        status = LiveReceptionStatus.IDLE,
+                        errorCode = "CONTACT_UNVERIFIED",
+                        messageZh = "尚未完成联系人核验，下一步请在私聊与资料页点「核验」",
+                    )
+                else -> null
+            }
+            if (preCheckRes != null) {
+                AgentRuntime.setWechatLiveState(preCheckRes)
+                reportLiveOverlay(preCheckRes)
+                return@launch
+            }
+            val waitMsg = com.touchlink.android.wechat.LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                messageZh = "请在弹窗同意单次本机识字，以建立当前私聊基线",
+            )
+            AgentRuntime.setWechatLiveState(waitMsg)
+            reportLiveOverlay(waitMsg)
+            launchUserConsentedOneShotOcr("live_baseline", settings.wechatBackfillTargetCustomer.trim())
         }
     }
 

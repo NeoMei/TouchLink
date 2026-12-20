@@ -1158,7 +1158,7 @@ private fun MainScreen(
                                 putExtra(AgentForegroundService.EXTRA_VERIFY_PAIRING_CODE, verifyPairingCode.trim())
                             }
                             ContextCompat.startForegroundService(context, svc)
-                            bannerMsg = "已开启核验悬浮条：1.打开主微信「我」页 2.进入目标单聊并点对方头像打开资料页 3.返回私聊后点悬浮条「接待」"
+                            bannerMsg = "已开启核验悬浮条：1.打开主微信「我」页点「核验」 2.进入目标单聊点「核验」 3.点对方头像进资料页再点「核验」 4.返回私聊点「接待」建基线（无障碍节点为空时将逐次请求单次本机识字授权）"
                         },
                         enabled = csWechatId.isNotBlank() && a11yConnected,
                         modifier = Modifier.fillMaxWidth(),

@@ -22,10 +22,28 @@ class WeChatGuardEngine(
     private var currentSource: WeChatWindowSource = WeChatWindowSource.NON_WECHAT
     private var lastObservedNodes: List<UiNodeSummary> = emptyList()
 
+    private data class OcrConsentSnapshot(
+        val expectedWindowId: Int,
+        val currentSource: WeChatWindowSource,
+        val verifiedPrimaryWindowId: Int?,
+        val verifiedPrimaryWechatId: String,
+        val verifiedPrimaryWechatName: String,
+        val verifiedPrimaryAtMs: Long,
+        val verifiedPrimaryByOcr: Boolean,
+        val pendingVerificationFlow: PendingVerificationFlow?,
+        val verifiedContactSession: VerifiedContactSession?,
+        val verifiedStableContactIdAvailable: Boolean,
+        val liveReceptionContinuityActive: Boolean,
+        val createdAtMs: Long,
+        val expiresAtMs: Long,
+    )
+
     private var verifiedPrimaryWindowId: Int? = null
     private var verifiedPrimaryWechatId: String = ""
     private var verifiedPrimaryWechatName: String = ""
     private var verifiedPrimaryAtMs: Long = 0L
+    private var verifiedPrimaryByOcr: Boolean = false
+    private var pendingOcrConsentSnapshot: OcrConsentSnapshot? = null
 
     private var inAppAccountSwitched: Boolean = false
     private var switchedObservedWechatId: String = ""
@@ -74,10 +92,101 @@ class WeChatGuardEngine(
     }
 
     fun onScreenLockedOrOff() = synchronized(lock) {
+        pendingOcrConsentSnapshot = null
         clearPrimaryVerificationLocked()
         if (WeChatInAppAccountDetector.isWeChatPackage(currentPkg)) {
             currentSource = WeChatWindowSource.UNKNOWN
         }
+    }
+
+    fun isOcrPrimaryVerified(): Boolean = synchronized(lock) {
+        verifiedPrimaryByOcr && currentSource == WeChatWindowSource.PRIMARY_VERIFIED
+    }
+
+    fun beginOcrConsentSuspension(
+        expectedWindowId: Int,
+        nowMs: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        if (!WeChatInAppAccountDetector.isWeChatPackage(currentPkg) ||
+            currentSource == WeChatWindowSource.CLONE_B ||
+            currentSource == WeChatWindowSource.DUAL_APP_CHOOSER ||
+            inAppAccountSwitched
+        ) {
+            pendingOcrConsentSnapshot = null
+            return@synchronized
+        }
+        pendingOcrConsentSnapshot = OcrConsentSnapshot(
+            expectedWindowId = expectedWindowId,
+            currentSource = currentSource,
+            verifiedPrimaryWindowId = verifiedPrimaryWindowId,
+            verifiedPrimaryWechatId = verifiedPrimaryWechatId,
+            verifiedPrimaryWechatName = verifiedPrimaryWechatName,
+            verifiedPrimaryAtMs = verifiedPrimaryAtMs,
+            verifiedPrimaryByOcr = verifiedPrimaryByOcr,
+            pendingVerificationFlow = pendingVerificationFlow,
+            verifiedContactSession = verifiedContactSession,
+            verifiedStableContactIdAvailable = verifiedStableContactIdAvailable,
+            liveReceptionContinuityActive = liveReceptionContinuityActive,
+            createdAtMs = nowMs,
+            expiresAtMs = nowMs + 25_000L,
+        )
+    }
+
+    fun cancelOcrConsentSuspension() = synchronized(lock) {
+        pendingOcrConsentSnapshot = null
+    }
+
+    fun restoreOcrConsentIfMatching(
+        pkg: String,
+        windowTitle: String,
+        windowId: Int,
+        osWindowUserMatchPrimary: Boolean? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot
+        pendingOcrConsentSnapshot = null
+        if (snap == null || nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs) {
+            return@synchronized false
+        }
+        if (!WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
+            osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(windowTitle) ||
+            inAppAccountSwitched
+        ) {
+            return@synchronized false
+        }
+        if (snap.expectedWindowId > 0 && windowId > 0 && snap.expectedWindowId != windowId) {
+            return@synchronized false
+        }
+        currentPkg = pkg.trim()
+        if (windowId > 0) currentWindowId = windowId
+        currentSource = snap.currentSource
+        verifiedPrimaryWindowId = snap.verifiedPrimaryWindowId
+        verifiedPrimaryWechatId = snap.verifiedPrimaryWechatId
+        verifiedPrimaryWechatName = snap.verifiedPrimaryWechatName
+        verifiedPrimaryAtMs = snap.verifiedPrimaryAtMs
+        verifiedPrimaryByOcr = snap.verifiedPrimaryByOcr
+        pendingVerificationFlow = snap.pendingVerificationFlow
+        verifiedContactSession = snap.verifiedContactSession
+        verifiedContactsByStableId.clear()
+        snap.verifiedContactSession?.let { verifiedContactsByStableId[it.stableContactId] = it }
+        verifiedStableContactIdAvailable = snap.verifiedStableContactIdAvailable
+        liveReceptionContinuityActive = snap.liveReceptionContinuityActive
+        true
+    }
+
+    fun markActiveContactChatEnteredFromOcr(nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+        val sess = verifiedContactSession ?: return@synchronized
+        if (currentSource != WeChatWindowSource.PRIMARY_VERIFIED || inAppAccountSwitched) return@synchronized
+        verifiedPrimaryAtMs = nowMs
+        liveReceptionContinuityActive = true
+        val updated = sess.copy(
+            chatEntered = true,
+            expiresAtMs = nowMs + 300_000L,
+        )
+        verifiedContactSession = updated
+        verifiedContactsByStableId.clear()
+        verifiedContactsByStableId[updated.stableContactId] = updated
     }
 
     fun confirmServerContactVerification(
@@ -181,6 +290,7 @@ class WeChatGuardEngine(
         val isChooser = WeChatInAppAccountDetector.isDualAppChooser(input.nodes)
         if (isChooser) {
             dualAppChooserObserved = true
+            pendingOcrConsentSnapshot = null
             clearPrimaryVerificationLocked()
             currentSource = WeChatWindowSource.DUAL_APP_CHOOSER
             return GuardDecision(
@@ -207,6 +317,7 @@ class WeChatGuardEngine(
 
         // 1. Explicit clone signal from OS window title or OS window user handle
         if (input.osWindowUserMatchPrimary == false || WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle)) {
+            pendingOcrConsentSnapshot = null
             clearPrimaryVerificationLocked()
             currentSource = WeChatWindowSource.CLONE_B
             if (input.imeVisible || input.hasFocusedEditable) {
@@ -271,6 +382,7 @@ class WeChatGuardEngine(
                 verifiedPrimaryWechatId = acct.observedWechatId
                 verifiedPrimaryWechatName = acct.observedNickname
                 verifiedPrimaryAtMs = input.nowMs
+                verifiedPrimaryByOcr = false
                 currentSource = WeChatWindowSource.PRIMARY_VERIFIED
                 return GuardDecision(
                     allowed = true,
@@ -284,8 +396,20 @@ class WeChatGuardEngine(
             else -> Unit
         }
 
-        // 3. Inaccessible / empty node tree inside WeChat -> cannot verify primary vs clone
-        if (input.nodeCount <= 0 && input.osWindowUserMatchPrimary != true) {
+        val hasReadableTree = WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)
+        if (!hasReadableTree && input.osWindowUserMatchPrimary != true) {
+            if (verifiedPrimaryByOcr && hasFreshMeTabProofLocked(input.nowMs, input.windowId) && !inAppAccountSwitched) {
+                currentSource = WeChatWindowSource.PRIMARY_VERIFIED
+                validateActiveContactContinuityLocked(input.nodes, input.nowMs)
+                return GuardDecision(
+                    allowed = true,
+                    source = WeChatWindowSource.PRIMARY_VERIFIED,
+                    activeCloneSlot = WeChatSlot.PRIMARY.wire,
+                    observedWechatId = verifiedPrimaryWechatId,
+                    observedWechatName = verifiedPrimaryWechatName,
+                    inAppAccountVerified = true,
+                )
+            }
             clearPrimaryVerificationLocked()
             currentSource = WeChatWindowSource.UNKNOWN
             return GuardDecision(
@@ -390,6 +514,7 @@ class WeChatGuardEngine(
         verifiedPrimaryWindowId = resolvedWinId
         verifiedPrimaryWechatId = cleanId
         verifiedPrimaryAtMs = nowMs
+        verifiedPrimaryByOcr = true
         currentSource = WeChatWindowSource.PRIMARY_VERIFIED
         return GuardDecision(
             allowed = true,
@@ -689,12 +814,12 @@ class WeChatGuardEngine(
                 reasonZh = "请先在主微信(u0)打开右下角「我」页完成主微信号(${config.boundWechatId.trim()})核验",
             )
         }
-        if (input.nodes.isEmpty()) {
+        if (!WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)) {
             return ContactVerificationResult(
                 ok = false,
                 step = "blocked",
                 errorCode = "A11Y_NODES_EMPTY",
-                reasonZh = "当前微信页面公开无障碍节点为空，无法读取私聊或个人资料页微信号，保持未验证状态",
+                reasonZh = "当前微信页面公开无障碍节点为空，无法读取私聊或个人资料页微信号，请改用用户主动同意的本机识字核验",
             )
         }
 
@@ -779,14 +904,125 @@ class WeChatGuardEngine(
             )
         }
 
-        if (flow.chatAnchorTitle.isBlank()) {
+        return finalizeContactProfileVerificationLocked(
+            flow = flow,
+            profile = profile,
+            observedPrimaryWechatId = decision.observedWechatId,
+            windowId = input.windowId,
+            nowMs = input.nowMs,
+            sourceProof = SOURCE_PROOF_A11Y_CONTACT_PROFILE,
+        )
+    }
+
+    fun stepContactVerificationFromOcr(
+        ocrBlocks: List<OcrLineBlock>,
+        input: WindowObservationInput,
+    ): ContactVerificationResult = synchronized(lock) {
+        val flow = pendingVerificationFlow ?: return ContactVerificationResult(
+            ok = false,
+            step = "blocked",
+            errorCode = "VERIFICATION_NOT_STARTED",
+            reasonZh = "请先由用户主动启动联系人核验流程",
+        )
+        if (!WeChatInAppAccountDetector.isWeChatPackage(input.pkg)) {
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "NOT_IN_WECHAT",
+                reasonZh = "当前前台不是主微信窗口，请在主微信界面执行本机识字核验",
+            )
+        }
+        if (input.osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle) ||
+            currentSource == WeChatWindowSource.CLONE_B
+        ) {
+            clearPrimaryVerificationLocked()
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "CLONE_WINDOW_FORBIDDEN",
+                reasonZh = "检测到分身微信(u999)，严禁在分身界面核验联系人，已清空核验状态",
+            )
+        }
+        if (currentSource == WeChatWindowSource.DUAL_APP_CHOOSER) {
+            clearPrimaryVerificationLocked()
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "DUAL_APP_CHOOSER_ACTIVE",
+                reasonZh = "当前处于双开选择弹窗，无法确认主微信(u0)，已阻断核验",
+            )
+        }
+        WeChatChatBackfillVerifier.detectOcrContextBlock(ocrBlocks)?.let { (code, reason) ->
+            clearPrimaryVerificationLocked()
+            if (code == "IN_APP_ACCOUNT_SWITCH_UI") {
+                inAppAccountSwitched = true
+            }
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = code,
+                reasonZh = reason,
+            )
+        }
+        if (inAppAccountSwitched) {
+            clearPrimaryVerificationLocked()
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "IN_APP_ACCOUNT_SWITCHED",
+                reasonZh = "检测到主微信账号已切换，请切回绑定主微信号后重试",
+            )
+        }
+
+        val boundId = config.boundWechatId.trim()
+        if (boundId.isEmpty()) {
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "WECHAT_ID_UNCONFIGURED",
+                reasonZh = "未配置绑定主微信客服微信号，请先填写并绑定客服微信号",
+            )
+        }
+
+        val hasPrimaryNow = hasFreshMeTabProofLocked(input.nowMs, input.windowId) &&
+            currentSource == WeChatWindowSource.PRIMARY_VERIFIED &&
+            verifiedPrimaryWechatId == boundId
+        if (!hasPrimaryNow) {
+            val meRes = WeChatChatBackfillVerifier.verifyMeTabFromOcr(ocrBlocks, boundId)
+            if (!meRes.ok) {
+                return ContactVerificationResult(
+                    ok = false,
+                    step = "need_primary_me_tab",
+                    errorCode = meRes.errorCode,
+                    reasonZh = meRes.reasonZh,
+                )
+            }
+            inAppAccountSwitched = false
+            switchedObservedWechatId = ""
+            currentPkg = WECHAT_PACKAGE
+            val resolvedWinId = when {
+                input.windowId > 0 -> input.windowId
+                currentWindowId > 0 -> currentWindowId
+                else -> 0
+            }
+            if (resolvedWinId > 0) currentWindowId = resolvedWinId
+            verifiedPrimaryWindowId = resolvedWinId
+            verifiedPrimaryWechatId = meRes.observedWechatId
+            verifiedPrimaryAtMs = input.nowMs
+            verifiedPrimaryByOcr = true
+            currentSource = WeChatWindowSource.PRIMARY_VERIFIED
+            pendingVerificationFlow = flow.copy(
+                primaryWechatId = meRes.observedWechatId,
+                windowId = resolvedWinId,
+            )
             return ContactVerificationResult(
                 ok = false,
                 step = "need_private_chat",
-                errorCode = "PRIVATE_CHAT_ANCHOR_MISSING",
-                reasonZh = "请先打开与对方的单人私聊窗口确认聊天对象，再进入其个人资料页读取微信号",
+                reasonZh = "主微信本人(${meRes.observedWechatId})核验通过。下一步：请打开目标单人私聊窗口后再点「核验」",
             )
         }
+
         if (flow.windowId > 0 && input.windowId > 0 && flow.windowId != input.windowId) {
             clearPrimaryVerificationLocked()
             return ContactVerificationResult(
@@ -796,7 +1032,123 @@ class WeChatGuardEngine(
                 reasonZh = "检测到窗口切换（win=${flow.windowId}->${input.windowId}），已清空旧核验，请从主微信「我」页重新核对",
             )
         }
-        if (flow.primaryWechatId.isNotBlank() && flow.primaryWechatId != decision.observedWechatId) {
+        if (flow.primaryWechatId.isNotBlank() && flow.primaryWechatId != verifiedPrimaryWechatId) {
+            clearPrimaryVerificationLocked()
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "IN_APP_ACCOUNT_SWITCHED",
+                reasonZh = "主微信登录账号前后不一致，已中止核验",
+            )
+        }
+
+        val profile = WeChatChatBackfillVerifier.detectContactProfileFromOcr(ocrBlocks, boundId)
+        if (profile.found) {
+            return finalizeContactProfileVerificationLocked(
+                flow = flow,
+                profile = profile,
+                observedPrimaryWechatId = verifiedPrimaryWechatId,
+                windowId = input.windowId,
+                nowMs = input.nowMs,
+                sourceProof = SOURCE_PROOF_OCR_CONTACT_PROFILE,
+            )
+        }
+        if (profile.errorCode != "NOT_CONTACT_PROFILE_PAGE" && profile.errorCode != "OCR_TEXT_EMPTY") {
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = profile.errorCode,
+                reasonZh = profile.reasonZh,
+            )
+        }
+
+        val chatAnchor = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(ocrBlocks)
+        if (chatAnchor.isGroup) {
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "GROUP_CHAT_FORBIDDEN",
+                reasonZh = chatAnchor.reasonZh,
+            )
+        }
+        if (chatAnchor.isPrivateChat) {
+            if (flow.targetDisplayName.isNotEmpty() && !WeChatInAppAccountDetector.titlesMatch(chatAnchor.chatTitle, flow.targetDisplayName)) {
+                return ContactVerificationResult(
+                    ok = false,
+                    step = "need_private_chat",
+                    errorCode = "CHAT_TITLE_MISMATCH",
+                    reasonZh = "当前私聊标题「${chatAnchor.chatTitle}」与目标「${flow.targetDisplayName}」不一致，请打开目标私聊",
+                )
+            }
+            val notifCode = findPrimaryNotificationPairingCodeLocked(chatAnchor.chatTitle, input.nowMs)
+            val resolvedCode = chatAnchor.inboundPairingCode.ifBlank { notifCode }
+            val expectedCode = flow.pairingCode.trim().uppercase()
+            if (flow.role == ContactVerificationRole.MANAGER && expectedCode.isNotEmpty() && resolvedCode != expectedCode) {
+                return ContactVerificationResult(
+                    ok = false,
+                    step = "need_private_chat",
+                    errorCode = "PAIRING_CODE_NOT_OBSERVED_IN_PRIVATE_CHAT",
+                    reasonZh = "未在「${chatAnchor.chatTitle}」的主微信(u0)入站私聊消息中核实配对码「$expectedCode」，请在经理单人私聊收到该配对码后重试",
+                )
+            }
+            val inboundOk = chatAnchor.inboundTexts.isNotEmpty() || notifCode.isNotEmpty() || flow.role == ContactVerificationRole.CUSTOMER
+            pendingVerificationFlow = flow.copy(
+                primaryWechatId = verifiedPrimaryWechatId,
+                windowId = input.windowId,
+                chatAnchorTitle = chatAnchor.chatTitle,
+                chatInboundConfirmed = inboundOk,
+                observedPairingCode = resolvedCode,
+            )
+            return ContactVerificationResult(
+                ok = false,
+                step = "need_contact_profile",
+                reasonZh = "已锚定主微信(u0)私聊「${chatAnchor.chatTitle}」。下一步：请点击对方头像进入个人资料页（确保可见完整「微信号：」），再点「核验」",
+            )
+        }
+
+        return if (flow.chatAnchorTitle.isBlank()) {
+            ContactVerificationResult(
+                ok = false,
+                step = "need_private_chat",
+                errorCode = chatAnchor.errorCode,
+                reasonZh = "主微信(${verifiedPrimaryWechatId})已核验。下一步：请打开目标单人私聊窗口后再点「核验」（${chatAnchor.reasonZh}）",
+            )
+        } else {
+            ContactVerificationResult(
+                ok = false,
+                step = "need_contact_profile",
+                errorCode = profile.errorCode,
+                reasonZh = "已锚定私聊「${flow.chatAnchorTitle}」。下一步：请进入对方个人资料页（可见完整「微信号：」）再点「核验」",
+            )
+        }
+    }
+
+    private fun finalizeContactProfileVerificationLocked(
+        flow: PendingVerificationFlow,
+        profile: ContactProfileCheckResult,
+        observedPrimaryWechatId: String,
+        windowId: Int,
+        nowMs: Long,
+        sourceProof: String,
+    ): ContactVerificationResult {
+        if (flow.chatAnchorTitle.isBlank()) {
+            return ContactVerificationResult(
+                ok = false,
+                step = "need_private_chat",
+                errorCode = "PRIVATE_CHAT_ANCHOR_MISSING",
+                reasonZh = "请先打开与对方的单人私聊窗口确认聊天对象，再进入其个人资料页读取微信号",
+            )
+        }
+        if (flow.windowId > 0 && windowId > 0 && flow.windowId != windowId) {
+            clearPrimaryVerificationLocked()
+            return ContactVerificationResult(
+                ok = false,
+                step = "need_primary_me_tab",
+                errorCode = "WINDOW_CONTEXT_CHANGED",
+                reasonZh = "检测到窗口切换（win=${flow.windowId}->$windowId），已清空旧核验，请从主微信「我」页重新核对",
+            )
+        }
+        if (flow.primaryWechatId.isNotBlank() && flow.primaryWechatId != observedPrimaryWechatId) {
             clearPrimaryVerificationLocked()
             return ContactVerificationResult(
                 ok = false,
@@ -846,23 +1198,23 @@ class WeChatGuardEngine(
         }
 
         val verId = "ctv_${flow.flowId}_${profile.wechatId}"
-        val dedupeKey = "ctv:${flow.role.wire}:${decision.observedWechatId}:${profile.wechatId}:${flow.observedPairingCode}:${flow.flowId}"
+        val dedupeKey = "ctv:${flow.role.wire}:$observedPrimaryWechatId:${profile.wechatId}:${flow.observedPairingCode}:${flow.flowId}"
         val session = VerifiedContactSession(
             verificationId = verId,
             role = flow.role,
             stableContactId = profile.wechatId,
             displayTitle = flow.chatAnchorTitle,
             profileNickname = profile.nickname,
-            primaryWechatId = decision.observedWechatId,
+            primaryWechatId = observedPrimaryWechatId,
             androidUserId = 0,
             cloneSlot = WeChatSlot.PRIMARY.wire,
-            windowId = input.windowId,
+            windowId = windowId,
             chatWindowTitle = flow.chatAnchorTitle,
             inboundConfirmed = flow.chatInboundConfirmed,
             pairingCode = flow.observedPairingCode,
-            sourceProof = "a11y_contact_profile",
-            verifiedAtMs = input.nowMs,
-            expiresAtMs = input.nowMs + 300_000L,
+            sourceProof = sourceProof,
+            verifiedAtMs = nowMs,
+            expiresAtMs = nowMs + 300_000L,
             dedupeKey = dedupeKey,
             subscriptionId = config.subscriptionId,
             bindingVersion = config.bindingVersion,
@@ -911,7 +1263,7 @@ class WeChatGuardEngine(
         return ContactVerificationResult(
             ok = true,
             step = "verified",
-            reasonZh = "已完成主微信(u0)联系人核验：${session.displayTitle}（微信号：${session.stableContactId}）",
+            reasonZh = "已完成主微信(u0)联系人核验：${session.displayTitle}（微信号：${session.stableContactId}）。下一步：请返回对方私聊并点「接待」",
             session = session,
             eventPayload = emitPayload,
         )
@@ -1358,6 +1710,7 @@ class WeChatGuardEngine(
         verifiedPrimaryWechatId = ""
         verifiedPrimaryWechatName = ""
         verifiedPrimaryAtMs = 0L
+        verifiedPrimaryByOcr = false
         clearContactVerificationLocked()
     }
 
@@ -1383,8 +1736,19 @@ class WeChatGuardEngine(
     private fun validateActiveContactContinuityLocked(nodes: List<UiNodeSummary>, nowMs: Long) {
         val session = verifiedContactSession ?: return
         if (pendingVerificationFlow != null) return
-        if (nodes.isEmpty() || nowMs < session.verifiedAtMs || nowMs > session.expiresAtMs || session.primaryWechatId != verifiedPrimaryWechatId) {
+        if (nowMs < session.verifiedAtMs || nowMs > session.expiresAtMs || session.primaryWechatId != verifiedPrimaryWechatId) {
             clearContactVerificationLocked()
+            return
+        }
+        if (!WeChatInAppAccountDetector.hasReadableUiNodes(nodes)) {
+            if (verifiedPrimaryByOcr && session.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE) {
+                if (liveReceptionContinuityActive) {
+                    verifiedPrimaryAtMs = nowMs
+                    verifiedContactSession = session.copy(expiresAtMs = nowMs + 300_000L)
+                }
+            } else {
+                clearContactVerificationLocked()
+            }
             return
         }
         val chat = WeChatInAppAccountDetector.detectPrivateChatState(currentPkg, currentActivity, nodes)
@@ -1446,7 +1810,9 @@ class WeChatGuardEngine(
         nodes: List<UiNodeSummary>,
     ): VerifiedContactSession? {
         val base = hasValidContactVerificationLocked(nowMs, windowId) ?: return null
-        if (nodes.isEmpty()) return null
+        if (!WeChatInAppAccountDetector.hasReadableUiNodes(nodes)) {
+            return if (verifiedPrimaryByOcr && base.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE) base else null
+        }
         val chat = WeChatInAppAccountDetector.detectPrivateChatState(currentPkg, currentActivity, nodes)
         if (chat.isGroup) return null
         if (chat.isPrivateChat) {

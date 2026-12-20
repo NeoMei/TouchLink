@@ -42,12 +42,14 @@ object LocalScreenOcrCapture {
         context: Context,
         resultCode: Int,
         projectionData: Intent,
-        settleDelayMs: Long = 450L,
+        settleDelayMs: Long = 550L,
         timeoutMs: Long = 4000L,
+        beforeCaptureCheck: (() -> Unit)? = null,
     ): List<OcrLineBlock> {
         if (settleDelayMs > 0) {
             delay(settleDelayMs)
         }
+        beforeCaptureCheck?.invoke()
         val (bitmap, captureW, captureH) = captureSingleBitmapOnce(context, resultCode, projectionData, timeoutMs)
         try {
             return recognizeOnDevice(bitmap, captureW, captureH)

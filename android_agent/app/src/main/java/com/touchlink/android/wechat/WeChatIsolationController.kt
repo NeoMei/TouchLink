@@ -61,7 +61,69 @@ object WeChatIsolationController {
 
     fun onPassiveContactVerificationStep(windowInput: WindowObservationInput): ContactVerificationResult? {
         if (!engine.hasPendingContactVerification()) return null
+        if (engine.isOcrPrimaryVerified() &&
+            !WeChatInAppAccountDetector.hasReadableUiNodes(windowInput.nodes) &&
+            WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg) &&
+            windowInput.osWindowUserMatchPrimary != false &&
+            !WeChatInAppAccountDetector.hasCloneTitleMarker(windowInput.windowTitle)
+        ) {
+            return null
+        }
         val res = engine.stepContactVerification(windowInput)
+        updateContactRuntimeState(res)
+        contactVerifyListener?.invoke(res)
+        return res
+    }
+
+    fun beginOcrConsentSuspension(
+        expectedWindowId: Int,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        engine.beginOcrConsentSuspension(expectedWindowId, nowMs)
+        liveEngine.beginOcrConsentSuspension(expectedWindowId, nowMs)
+    }
+
+    fun cancelOcrConsentSuspension() {
+        engine.cancelOcrConsentSuspension()
+        liveEngine.cancelOcrConsentSuspension()
+    }
+
+    fun restoreOcrConsentIfMatching(
+        pkg: String,
+        windowTitle: String,
+        windowId: Int,
+        osWindowUserMatchPrimary: Boolean? = null,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val guardRestored = engine.restoreOcrConsentIfMatching(
+            pkg = pkg,
+            windowTitle = windowTitle,
+            windowId = windowId,
+            osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+            nowMs = nowMs,
+        )
+        val liveRestored = liveEngine.restoreOcrConsentIfMatching(
+            pkg = pkg,
+            windowTitle = windowTitle,
+            windowId = windowId,
+            osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+            nowMs = nowMs,
+        )
+        if (guardRestored) {
+            updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+        }
+        if (liveRestored) {
+            AgentRuntime.setWechatLiveState(liveEngine.snapshotState())
+        }
+        return guardRestored || liveRestored
+    }
+
+    fun onOcrContactVerificationStep(
+        ocrBlocks: List<OcrLineBlock>,
+        windowInput: WindowObservationInput,
+    ): ContactVerificationResult {
+        val res = engine.stepContactVerificationFromOcr(ocrBlocks, windowInput)
+        updateRuntimeVerification(engine.checkScreenshotAllowed(windowInput.nowMs))
         updateContactRuntimeState(res)
         contactVerifyListener?.invoke(res)
         return res
@@ -149,6 +211,69 @@ object WeChatIsolationController {
             "LIVE",
             "开启当前会话接待 state=${res.status.name} role=${contact?.role?.liveWire() ?: "none"}"
         )
+        return res
+    }
+
+    fun enableLiveReceptionFromOcr(
+        ocrBlocks: List<OcrLineBlock>,
+        windowInput: WindowObservationInput,
+        guardDecision: GuardDecision,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+    ): LiveReceptionStepResult {
+        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+        val res = liveEngine.enableFromOcr(
+            ocrBlocks = ocrBlocks,
+            input = windowInput,
+            guardDecision = guardDecision,
+            contactSession = contact,
+            wsOnline = wsOnline,
+            screenUnlocked = screenUnlocked,
+            nowMs = windowInput.nowMs,
+        )
+        if (res.status == LiveReceptionStatus.ACTIVE) {
+            engine.markActiveContactChatEnteredFromOcr(windowInput.nowMs)
+        }
+        engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
+        AgentRuntime.setWechatLiveState(res)
+        liveStateListener?.invoke(res)
+        AgentRuntime.log(
+            "LIVE",
+            "开启本机识字实时接待基线 state=${res.status.name} role=${contact?.role?.liveWire() ?: "none"}"
+        )
+        return res
+    }
+
+    fun stepLiveReceptionFromOcr(
+        ocrBlocks: List<OcrLineBlock>,
+        windowInput: WindowObservationInput,
+        guardDecision: GuardDecision,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+    ): LiveReceptionStepResult {
+        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+        val res = liveEngine.stepFromOcr(
+            ocrBlocks = ocrBlocks,
+            input = windowInput,
+            guardDecision = guardDecision,
+            contactSession = contact,
+            wsOnline = wsOnline,
+            screenUnlocked = screenUnlocked,
+            nowMs = windowInput.nowMs,
+        )
+        if (res.contactSessionInvalidated) {
+            engine.setLiveReceptionContinuity(false)
+            if (!screenUnlocked) {
+                engine.onScreenLockedOrOff()
+            }
+            updateRuntimeVerification(guardDecision)
+            AgentRuntime.log("LIVE", "本机识字实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
+        } else if (res.newlyQueuedCount > 0) {
+            engine.markActiveContactChatEnteredFromOcr(windowInput.nowMs)
+            AgentRuntime.log("LIVE", "本机识字已采集可见增量 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
+        }
+        AgentRuntime.setWechatLiveState(res)
+        liveStateListener?.invoke(res)
         return res
     }
 

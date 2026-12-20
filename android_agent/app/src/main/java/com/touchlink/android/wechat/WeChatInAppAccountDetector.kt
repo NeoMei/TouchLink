@@ -67,6 +67,9 @@ object WeChatInAppAccountDetector {
         return clean == WECHAT_PACKAGE || clean.startsWith("$WECHAT_PACKAGE:")
     }
 
+    fun hasReadableUiNodes(nodes: List<UiNodeSummary>): Boolean =
+        nodes.any { it.text.isNotBlank() || it.desc.isNotBlank() || it.hint.isNotBlank() }
+
     fun parsePairingCode(text: String?): String? {
         val match = PAIRING_CODE_REGEX.matchEntire(text.orEmpty()) ?: return null
         return match.groupValues[1].trim().uppercase()

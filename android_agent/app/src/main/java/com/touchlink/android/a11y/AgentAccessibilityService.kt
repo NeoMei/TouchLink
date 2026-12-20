@@ -523,6 +523,43 @@ class AgentAccessibilityService : AccessibilityService() {
         return bestTitle to bestId
     }
 
+    fun getForegroundAppWindowMeta(): Triple<String, String, Int> {
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        var bestLayer = Int.MIN_VALUE
+        var bestScore = -1
+        var bestPkg = ""
+        var bestTitle = ""
+        var bestId = -1
+        for (w in winList) {
+            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val r = w.root ?: continue
+            val rPkg = r.packageName?.toString().orEmpty()
+            @Suppress("DEPRECATION")
+            runCatching { r.recycle() }
+            if (rPkg.isBlank() || rPkg == OWN_PACKAGE || rPkg == "com.android.systemui") continue
+            val score = (if (w.isFocused) 2 else 0) + (if (w.isActive) 1 else 0)
+            if (w.layer > bestLayer || (w.layer == bestLayer && score > bestScore)) {
+                bestLayer = w.layer
+                bestScore = score
+                bestPkg = rPkg
+                bestTitle = w.title?.toString()?.trim().orEmpty()
+                bestId = w.id
+            }
+        }
+        if (bestPkg.isNotBlank()) {
+            return Triple(bestPkg, bestTitle, bestId)
+        }
+        val active = runCatching { rootInActiveWindow }.getOrNull()
+        val activePkg = active?.packageName?.toString().orEmpty()
+        val activeWinId = active?.windowId ?: -1
+        @Suppress("DEPRECATION")
+        runCatching { active?.recycle() }
+        if (activePkg.isNotBlank() && activePkg != OWN_PACKAGE && activePkg != "com.android.systemui") {
+            return Triple(activePkg, "", activeWinId)
+        }
+        return Triple(_currentPackage.value, "", -1)
+    }
+
     fun hasFocusedEditableInput(): Boolean {
         val focused = findFocusedEditableNode() ?: return false
         @Suppress("DEPRECATION")

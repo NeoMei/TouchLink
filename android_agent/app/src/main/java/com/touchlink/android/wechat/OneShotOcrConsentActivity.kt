@@ -48,8 +48,12 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             }
             ContextCompat.startForegroundService(this, svc)
         } else {
+            WeChatIsolationController.cancelOcrConsentSuspension()
             val reason = "用户取消单次屏幕采集授权，未执行本机 OCR"
             AgentRuntime.setWechatBackfillStatus(reason)
+            if (ocrMode == "verify_step") {
+                AgentRuntime.setWechatContactVerifyStatus(reason)
+            }
             AgentRuntime.log("OCR", reason)
         }
         finish()
