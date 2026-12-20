@@ -29,6 +29,7 @@ from app.db.models import (
     Device,
     ServiceSubscription,
     WeChatCsCustomer,
+    WeChatCsEventLog,
     WeChatCsInboundEvent,
     WeChatCsOperatorCommand,
 )
@@ -1399,5 +1400,808 @@ async def test_wechat_chat_live_operator_commands_ordered_no_deadlock_pg(pg_live
         ).json()
         assert after_rel["ok"] is True
         assert after_rel["outbound"]["status"] == "ui_displayed"
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_media_projection_contact_profile_and_verified_live_chat_e2e_pg(pg_live_env):
+    c: httpx.AsyncClient = pg_live_env["client"]
+    hdr = pg_live_env["hdr"]
+    mcp_hdr = pg_live_env["mcp_hdr"]
+    sub_id = pg_live_env["sub_id"]
+    db = pg_live_env["db"]
+    ws_hub = pg_live_env["ws_hub"]
+
+    await c.put(
+        "/api/v1/services/wechat-cs/operator-relay/config",
+        headers=hdr,
+        json={"subscription_id": sub_id, "enabled": True, "allow_simulated_identity": False},
+    )
+
+    phone = _LiveProtocolWsPhone(pg_live_env["ws_url"], "dev-pg-real-01", pg_live_env["real_tok"], _real_caps())
+    phone.contacts["wxid_wang_mgr"] = ("王经理", "wxid_wang_mgr")
+    phone.contacts["wxid_zhao_ocr"] = ("赵女士", "wxid_zhao_ocr")
+    await phone.connect()
+    try:
+        pair = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/pairings",
+                headers=mcp_hdr,
+                json={"subscription_id": sub_id, "expected_operator_display_name": "王经理"},
+            )
+        ).json()
+        pairing_code = pair["pairing_code"]
+        pairing_id = pair["pairing"]["id"]
+
+        mgr_pair = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "manager",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "王经理",
+                    "pairing_code": pairing_code,
+                    "source_proof": "media_projection_contact_profile",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
+                    "identity_confidence": "verified_device",
+                    "dedupe_key": "ctv_ocr_mgr_pair_1",
+                },
+                req_id="ctv_ocr_mgr_pair_1",
+            )
+        )["result"]
+        assert mgr_pair["ok"] is True
+        assert mgr_pair["source_proof"] == "media_projection_contact_profile"
+
+        tn = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/notices",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "kind": "binding_test_notice",
+                    "text": "OCR配对核验测试提醒，无客户数据",
+                    "client_request_id": "tn_ocr_live_1",
+                },
+            )
+        ).json()
+        assert tn["ok"] is True
+
+        conf = (
+            await c.post(
+                f"/api/v1/services/wechat-cs/operator-relay/pairings/{pairing_id}/confirm",
+                headers=mcp_hdr,
+                json={"subscription_id": sub_id, "admin_confirmed_receipt": True},
+            )
+        ).json()
+        assert conf["ok"] is True
+        cur_bv = conf["binding_version"]
+
+        cust_ctv = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "pkg": "com.tencent.mm",
+                    "role": "customer",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "stable_contact_id": "wxid_zhao_ocr",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "赵女士",
+                    "contact_profile_title": "赵女士",
+                    "inbound_confirmed": True,
+                    "source_proof": "media_projection_contact_profile",
+                    "identity_confidence": "verified_device",
+                    "window_id": 88,
+                    "verification_id": "ctv_vf_ocr_zhao",
+                    "dedupe_key": "ctv_ocr_zhao_1",
+                    "verified_at_ms": 1766251200000,
+                },
+                req_id="ctv_ocr_zhao_1",
+            )
+        )["result"]
+        assert cust_ctv["ok"] is True
+        assert cust_ctv["source_proof"] == "media_projection_contact_profile"
+        assert cust_ctv["binding_version"] == cur_bv
+
+        op_ctv = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "operator",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "王经理",
+                    "source_proof": "media_projection_contact_profile",
+                    "identity_confidence": "verified_device",
+                    "dedupe_key": "ctv_ocr_mgr_live_1",
+                },
+                req_id="ctv_ocr_mgr_live_1",
+            )
+        )["result"]
+        assert op_ctv["ok"] is True
+        assert op_ctv["source_proof"] == "media_projection_contact_profile"
+
+        st_logged = (await c.get("/api/v1/services/wechat-cs/channel/status", headers=mcp_hdr)).json()
+        assert st_logged["subscription"]["wechat_login_state"] == "logged_in"
+        assert st_logged["account_snapshot"]["active_contact_verification_count"] == 2
+
+        live_payload = {
+            "subscription_id": sub_id,
+            "binding_version": cur_bv,
+            "verified_wechat_id": "wxid_cs_live",
+            "wechat_clone_slot": "primary",
+            "android_user_id": 0,
+            "stable_contact_id_verified": True,
+            "identity_confidence": "verified_device",
+            "stable_contact_id": "wxid_zhao_ocr",
+            "role": "customer",
+            "observed_header_title": "赵女士",
+            "source_proof": "media_projection_verified_live_chat",
+            "source_msg_id": "live_ocr_zhao_1",
+            "content_text": "黑色L码今天可以发顺丰吗？",
+            "occurred_at": "2026-12-21T01:35:00Z",
+            "direction": "inbound",
+            "is_group": False,
+            "dedupe_key": "dk_ocr_zhao_1",
+            "contact_verification_id": cust_ctv["contact_verification_id"],
+        }
+        live_ack = (await phone.push_event("WECHAT_CHAT_LIVE", live_payload, req_id="live_ocr_zhao_1", method="event.pushEventWithAck"))["result"]
+        assert live_ack["ok"] is True
+        assert live_ack["accepted"] is True
+        assert live_ack["deduplicated"] is False
+        assert live_ack["source_proof"] == "media_projection_verified_live_chat"
+        assert live_ack["customer_ref"] == "stable:wxid_zhao_ocr"
+
+        live_dup = (await phone.push_event("WECHAT_CHAT_LIVE", live_payload, req_id="live_ocr_zhao_dup", method="event.pushEventWithAck"))["result"]
+        assert live_dup["ok"] is True
+        assert live_dup["accepted"] is True
+        assert live_dup["deduplicated"] is True
+        assert live_dup["seq"] == live_ack["seq"]
+
+        ev_list = (await c.get("/api/v1/services/wechat-cs/channel/events?cursor_seq=0", headers=mcp_hdr)).json()["events"]
+        ocr_inbounds = [e for e in ev_list if e["event_type"] == "inbound_message" and e["source_msg_id"] == "live_ocr_zhao_1"]
+        assert len(ocr_inbounds) == 1
+        meta = ocr_inbounds[0]["meta"]
+        assert meta["source_mode"] == "real_device_ocr"
+        assert meta["source_proof"] == "media_projection_verified_live_chat"
+        assert meta["is_history"] is False
+        assert meta["history_backfill"] is False
+        assert meta["auto_reply_allowed"] is True
+        assert meta["live_chat"] is True
+        assert meta["stable_contact_id"] == "wxid_zhao_ocr"
+
+        async with db.session_factory() as session:
+            sub = await session.get(ServiceSubscription, sub_id)
+            await issue_relay_handle(
+                session,
+                sub=sub,
+                customer_ref="stable:wxid_zhao_ocr",
+                round_seq_hint=41,
+            )
+            await session.commit()
+
+        tk_ack = (
+            await phone.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": cur_bv,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "role": "operator",
+                    "observed_header_title": "王经理",
+                    "source_proof": "media_projection_verified_live_chat",
+                    "source_msg_id": "op_ocr_tk_1",
+                    "content_text": "接管 041",
+                    "occurred_at": "2026-12-21T01:36:00Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "op_ocr_tk_1",
+                    "contact_verification_id": op_ctv["contact_verification_id"],
+                },
+                req_id="op_ocr_tk_1",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert tk_ack["ok"] is True
+        assert tk_ack["accepted"] is True
+        assert tk_ack["command_kind"] == "takeover"
+
+        rep_ack = (
+            await phone.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": cur_bv,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "role": "operator",
+                    "observed_header_title": "王经理",
+                    "source_proof": "media_projection_verified_live_chat",
+                    "source_msg_id": "op_ocr_rep_1",
+                    "content_text": "回 041 可以，今天下午发出。",
+                    "occurred_at": "2026-12-21T01:36:05Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "op_ocr_rep_1",
+                    "contact_verification_id": op_ctv["contact_verification_id"],
+                },
+                req_id="op_ocr_rep_1",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert rep_ack["ok"] is True
+        assert rep_ack["accepted"] is True
+        for _ in range(100):
+            await asyncio.sleep(0.1)
+            if ("赵女士", "wxid_zhao_ocr", "可以，今天下午发出。") in phone.sent_records:
+                break
+        assert ("赵女士", "wxid_zhao_ocr", "可以，今天下午发出。") in phone.sent_records
+
+        sess = ws_hub.get_session("dev-pg-real-01")
+        assert sess is not None
+        sess.wechat_contact_verifications[cust_ctv["contact_verification_id"]]["expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=5)
+        expired_ocr = (
+            await phone.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    **live_payload,
+                    "source_msg_id": "live_ocr_expired_1",
+                    "dedupe_key": "live_ocr_expired_1",
+                },
+                req_id="live_ocr_expired_1",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert expired_ocr["ok"] is False
+        assert expired_ocr["accepted"] is False
+        assert expired_ocr["error_code"] == "CONTACT_VERIFICATION_INVALID"
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_media_projection_strict_matching_consent_and_no_history_promotion_pg(pg_live_env):
+    c: httpx.AsyncClient = pg_live_env["client"]
+    mcp_hdr = pg_live_env["mcp_hdr"]
+    sub_id = pg_live_env["sub_id"]
+    db = pg_live_env["db"]
+
+    for spoof_proof in ("media_projection_verified_live_chat", "media_projection_contact_profile"):
+        spoof_resp = await c.post(
+            "/api/v1/services/wechat-cs/channel/events/ingest",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "customer_name": "吴先生",
+                "source_msg_id": f"http_spoof_{spoof_proof}",
+                "content_text": "HTTP不得伪造OCR证据",
+                "meta": {"source_proof": spoof_proof},
+            },
+        )
+        assert spoof_resp.status_code == 403
+
+    phone = _LiveProtocolWsPhone(pg_live_env["ws_url"], "dev-pg-real-01", pg_live_env["real_tok"], _real_caps())
+    await phone.connect()
+    try:
+        bad_bkf_consent = (
+            await phone.push_event(
+                "WECHAT_CHAT_BACKFILL",
+                {
+                    "clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "target_customer_name": "吴先生",
+                    "observed_header_title": "吴先生",
+                    "verified_wechat_id": "wxid_cs_live",
+                    "source_mode": "real_device_ocr",
+                    "capture_consent_mode": "denied",
+                    "messages": [{"direction": "inbound", "content_text": "未授权不得补收"}],
+                },
+                req_id="bkf_bad_consent",
+            )
+        )["result"]
+        assert bad_bkf_consent["ok"] is False
+        assert bad_bkf_consent["error_code"] == "SCREEN_CONSENT_REQUIRED"
+
+        bad_bkf_proof = (
+            await phone.push_event(
+                "WECHAT_CHAT_BACKFILL",
+                {
+                    "clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "target_customer_name": "吴先生",
+                    "observed_header_title": "吴先生",
+                    "verified_wechat_id": "wxid_cs_live",
+                    "source_mode": "real_device_ocr",
+                    "source_proof": "media_projection_verified_live_chat",
+                    "messages": [{"direction": "inbound", "content_text": "补收不得冒充实时证据"}],
+                },
+                req_id="bkf_bad_proof",
+            )
+        )["result"]
+        assert bad_bkf_proof["ok"] is False
+        assert bad_bkf_proof["error_code"] == "INVALID_SOURCE_PROOF"
+
+        ok_bkf = (
+            await phone.push_event(
+                "WECHAT_CHAT_BACKFILL",
+                {
+                    "clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "target_customer_name": "吴先生",
+                    "observed_header_title": "吴先生",
+                    "verified_wechat_id": "wxid_cs_live",
+                    "source_mode": "real_device_ocr",
+                    "source_proof": "media_projection_local_ocr",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
+                    "messages": [
+                        {
+                            "direction": "inbound",
+                            "content_text": "历史消息原文",
+                            "source_msg_id": "bkf_ocr_hist_1",
+                            "dedupe_key": "bkf_ocr_hist_1",
+                        }
+                    ],
+                },
+                req_id="bkf_ocr_hist_1",
+            )
+        )["result"]
+        assert ok_bkf["ok"] is True
+        assert ok_bkf["history_only"] is True
+        assert ok_bkf["auto_reply_triggered"] is False
+
+        bad_ctv_cases = [
+            ({"source_proof": ""}, "INVALID_SOURCE_PROOF"),
+            ({"source_proof": "media_projection_local_ocr"}, "INVALID_SOURCE_PROOF"),
+            ({"source_proof": "unknown_proof"}, "INVALID_SOURCE_PROOF"),
+            ({"capture_consent_mode": "denied"}, "SCREEN_CONSENT_REQUIRED"),
+            ({"capture_consent_mode": "unknown"}, "SCREEN_CONSENT_REQUIRED"),
+            ({"media_projection_consented": False}, "SCREEN_CONSENT_REQUIRED"),
+            ({"source_mode": "real_device_a11y"}, "INVALID_SOURCE_PROOF"),
+            ({"clone_slot": "clone", "android_user_id": 999}, "CLONE_SLOT_FORBIDDEN"),
+            ({"verified_wechat_id": "wxid_other"}, "IN_APP_ACCOUNT_SWITCHED"),
+            ({"stable_contact_id": "wxid_cs_live"}, "CONTACT_IS_SELF_ACCOUNT"),
+            ({"contact_display_name": "VIP客户群(5)"}, "INVALID_CONTACT_DISPLAY_NAME"),
+        ]
+        base_ocr_ctv = {
+            "role": "customer",
+            "clone_slot": "primary",
+            "wechat_clone_slot": "primary",
+            "android_user_id": 0,
+            "is_clone": False,
+            "verified_wechat_id": "wxid_cs_live",
+            "stable_contact_id": "wxid_wu_ocr",
+            "stable_contact_id_verified": True,
+            "contact_display_name": "吴先生",
+            "source_proof": "media_projection_contact_profile",
+            "identity_confidence": "verified_device",
+            "dedupe_key": "ctv_bad_base",
+        }
+        for idx, (patch, exp_code) in enumerate(bad_ctv_cases):
+            cand = dict(base_ocr_ctv)
+            cand.update(patch)
+            cand["dedupe_key"] = f"ctv_bad_{idx}"
+            ack = (await phone.push_event("WECHAT_CONTACT_VERIFIED", cand, req_id=f"ctv_bad_{idx}"))["result"]
+            assert ack["ok"] is False
+            assert ack["error_code"] == exp_code
+
+        a11y_ctv = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "customer",
+                    "clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "stable_contact_id": "wxid_zhou_a11y",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "周小姐",
+                    "source_proof": "a11y_contact_profile",
+                    "dedupe_key": "ctv_zhou_a11y_1",
+                },
+                req_id="ctv_zhou_a11y_1",
+            )
+        )["result"]
+        assert a11y_ctv["ok"] is True
+
+        replay_mismatch = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "customer",
+                    "clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "stable_contact_id": "wxid_zhou_a11y",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "周小姐",
+                    "source_proof": "media_projection_contact_profile",
+                    "dedupe_key": "ctv_zhou_a11y_1",
+                },
+                req_id="ctv_zhou_mismatch_1",
+            )
+        )["result"]
+        assert replay_mismatch["ok"] is False
+        assert replay_mismatch["error_code"] == "SOURCE_PROOF_MISMATCH"
+
+        ocr_ctv = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "customer",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "stable_contact_id": "wxid_wu_ocr",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "吴先生",
+                    "source_proof": "media_projection_contact_profile",
+                    "dedupe_key": "ctv_wu_ocr_1",
+                },
+                req_id="ctv_wu_ocr_1",
+            )
+        )["result"]
+        assert ocr_ctv["ok"] is True
+        bv = ocr_ctv["binding_version"]
+
+        cross_a11y_to_ocr = (
+            await phone.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": a11y_ctv["binding_version"],
+                    "verified_wechat_id": "wxid_cs_live",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_zhou_a11y",
+                    "role": "customer",
+                    "observed_header_title": "周小姐",
+                    "source_proof": "media_projection_verified_live_chat",
+                    "source_msg_id": "cross_1",
+                    "content_text": "无障碍凭证不能发OCR实时消息",
+                    "occurred_at": "2026-12-21T01:40:00Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "cross_1",
+                    "contact_verification_id": a11y_ctv["contact_verification_id"],
+                },
+                req_id="cross_1",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert cross_a11y_to_ocr["ok"] is False
+        assert cross_a11y_to_ocr["accepted"] is False
+        assert cross_a11y_to_ocr["error_code"] == "SOURCE_PROOF_MISMATCH"
+
+        cross_ocr_to_a11y = (
+            await phone.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": bv,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_wu_ocr",
+                    "role": "customer",
+                    "observed_header_title": "吴先生",
+                    "source_proof": "a11y_verified_live_chat",
+                    "source_msg_id": "cross_2",
+                    "content_text": "OCR凭证不能发无障碍实时消息",
+                    "occurred_at": "2026-12-21T01:40:05Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "cross_2",
+                    "contact_verification_id": ocr_ctv["contact_verification_id"],
+                },
+                req_id="cross_2",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert cross_ocr_to_a11y["ok"] is False
+        assert cross_ocr_to_a11y["accepted"] is False
+        assert cross_ocr_to_a11y["error_code"] == "SOURCE_PROOF_MISMATCH"
+
+        bad_live_cases = [
+            ({"source_proof": "media_projection_local_ocr"}, "INVALID_SOURCE_PROOF"),
+            ({"capture_consent_mode": "denied"}, "SCREEN_CONSENT_REQUIRED"),
+            ({"screen_consent": "cancelled"}, "SCREEN_CONSENT_REQUIRED"),
+            ({"source_mode": "real_device_a11y"}, "INVALID_SOURCE_PROOF"),
+            ({"wechat_clone_slot": "clone", "android_user_id": 999}, "CLONE_SLOT_FORBIDDEN"),
+            ({"is_group": True}, "GROUP_CHAT_FORBIDDEN"),
+            ({"role": "operator"}, "CONTACT_VERIFICATION_MISMATCH"),
+            ({"stable_contact_id": "wxid_other_cust"}, "CONTACT_VERIFICATION_MISMATCH"),
+        ]
+        base_ocr_live = {
+            "subscription_id": sub_id,
+            "binding_version": bv,
+            "verified_wechat_id": "wxid_cs_live",
+            "wechat_clone_slot": "primary",
+            "android_user_id": 0,
+            "stable_contact_id_verified": True,
+            "identity_confidence": "verified_device",
+            "stable_contact_id": "wxid_wu_ocr",
+            "role": "customer",
+            "observed_header_title": "吴先生",
+            "source_proof": "media_projection_verified_live_chat",
+            "source_msg_id": "bad_ocr_live",
+            "content_text": "非法OCR实时消息",
+            "occurred_at": "2026-12-21T01:41:00Z",
+            "direction": "inbound",
+            "is_group": False,
+            "dedupe_key": "bad_ocr_live",
+            "contact_verification_id": ocr_ctv["contact_verification_id"],
+        }
+        for idx, (patch, exp_code) in enumerate(bad_live_cases):
+            cand = dict(base_ocr_live)
+            cand.update(patch)
+            cand["dedupe_key"] = f"bad_ocr_live_{idx}"
+            ack = (await phone.push_event("WECHAT_CHAT_LIVE", cand, req_id=f"bad_ocr_live_{idx}", method="event.pushEventWithAck"))["result"]
+            assert ack["ok"] is False
+            assert ack["accepted"] is False
+            assert ack["error_code"] == exp_code
+
+        hist_promote_attempt = (
+            await phone.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    **base_ocr_live,
+                    "source_msg_id": "bkf_ocr_hist_1",
+                    "dedupe_key": "promote_attempt_1",
+                    "content_text": "历史消息原文",
+                },
+                req_id="promote_attempt_1",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert hist_promote_attempt["ok"] is False
+        assert hist_promote_attempt["accepted"] is False
+        assert hist_promote_attempt["error_code"] == "HISTORY_PROMOTION_FORBIDDEN"
+
+        async with db.session_factory() as session:
+            hist_row = (
+                await session.execute(
+                    select(WeChatCsInboundEvent).where(
+                        WeChatCsInboundEvent.subscription_id == sub_id,
+                        WeChatCsInboundEvent.source_msg_id == "bkf_ocr_hist_1",
+                    )
+                )
+            ).scalar_one()
+            assert hist_row.meta_json["is_history"] is True
+            assert hist_row.meta_json["history_backfill"] is True
+            assert hist_row.meta_json["auto_reply_allowed"] is False
+            assert hist_row.meta_json["source_proof"] == "media_projection_local_ocr"
+
+        phone_reconn = _LiveProtocolWsPhone(pg_live_env["ws_url"], "dev-pg-real-01", pg_live_env["real_tok"], _real_caps())
+        await phone_reconn.connect()
+        try:
+            cross_conn = (
+                await phone_reconn.push_event(
+                    "WECHAT_CHAT_LIVE",
+                    {
+                        **base_ocr_live,
+                        "source_msg_id": "cross_conn_1",
+                        "dedupe_key": "cross_conn_1",
+                    },
+                    req_id="cross_conn_1",
+                    method="event.pushEventWithAck",
+                )
+            )["result"]
+            assert cross_conn["ok"] is False
+            assert cross_conn["accepted"] is False
+            assert cross_conn["error_code"] == "CONTACT_VERIFICATION_INVALID"
+        finally:
+            await phone_reconn.close()
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_realtime_exception_and_identifier_sanitization_pg(pg_live_env, monkeypatch, caplog):
+    c: httpx.AsyncClient = pg_live_env["client"]
+    sub_id = pg_live_env["sub_id"]
+    db = pg_live_env["db"]
+
+    secret_wxid_a = "wxid_secret_cust_999"
+    secret_name_a = "机密客户张某"
+    secret_name_b = "冲突客户李某"
+    secret_exc_marker = "DB_SECRET_EXCEPTION_DETAIL_wxid_secret_cust_999_张某密码"
+
+    phone = _LiveProtocolWsPhone(pg_live_env["ws_url"], "dev-pg-real-01", pg_live_env["real_tok"], _real_caps())
+    await phone.connect()
+    try:
+        with caplog.at_level("WARNING"):
+            ctv_ok = (
+                await phone.push_event(
+                    "WECHAT_CONTACT_VERIFIED",
+                    {
+                        "role": "customer",
+                        "clone_slot": "primary",
+                        "android_user_id": 0,
+                        "is_clone": False,
+                        "verified_wechat_id": "wxid_cs_live",
+                        "stable_contact_id": secret_wxid_a,
+                        "stable_contact_id_verified": True,
+                        "contact_display_name": secret_name_a,
+                        "source_proof": "media_projection_contact_profile",
+                        "dedupe_key": "ctv_san_1",
+                    },
+                    req_id="ctv_san_1",
+                )
+            )["result"]
+            assert ctv_ok["ok"] is True
+
+            async with db.session_factory() as session:
+                logs = (
+                    await session.execute(
+                        select(WeChatCsEventLog).where(
+                            WeChatCsEventLog.subscription_id == sub_id,
+                            WeChatCsEventLog.actor == "device_contact_verify",
+                        )
+                    )
+                ).scalars().all()
+                assert logs
+                assert secret_wxid_a not in logs[-1].action_detail
+
+            coll_res = (
+                await phone.push_event(
+                    "WECHAT_CONTACT_VERIFIED",
+                    {
+                        "role": "customer",
+                        "clone_slot": "primary",
+                        "android_user_id": 0,
+                        "is_clone": False,
+                        "verified_wechat_id": "wxid_cs_live",
+                        "stable_contact_id": secret_wxid_a,
+                        "stable_contact_id_verified": True,
+                        "contact_display_name": secret_name_b,
+                        "source_proof": "media_projection_contact_profile",
+                        "dedupe_key": "ctv_san_coll",
+                    },
+                    req_id="ctv_san_coll",
+                )
+            )["result"]
+            assert coll_res["ok"] is False
+            assert coll_res["error_code"] == "STABLE_CONTACT_COLLISION"
+            assert secret_wxid_a not in coll_res["error_detail"]
+            assert secret_name_a not in coll_res["error_detail"]
+            assert secret_name_b not in coll_res["error_detail"]
+
+            switch_ctv = (
+                await phone.push_event(
+                    "WECHAT_CONTACT_VERIFIED",
+                    {
+                        "role": "customer",
+                        "clone_slot": "primary",
+                        "android_user_id": 0,
+                        "is_clone": False,
+                        "verified_wechat_id": "wxid_switched_secret_777",
+                        "stable_contact_id": secret_wxid_a,
+                        "stable_contact_id_verified": True,
+                        "contact_display_name": secret_name_a,
+                        "source_proof": "media_projection_contact_profile",
+                        "dedupe_key": "ctv_san_switch",
+                    },
+                    req_id="ctv_san_switch",
+                )
+            )["result"]
+            assert switch_ctv["ok"] is False
+            assert switch_ctv["error_code"] == "IN_APP_ACCOUNT_SWITCHED"
+            assert "wxid_switched_secret_777" not in switch_ctv["error_detail"]
+            assert "wxid_cs_live" not in switch_ctv["error_detail"]
+
+            async def _boom_live(*args, **kwargs):
+                raise RuntimeError(secret_exc_marker)
+
+            async def _boom_ctv(*args, **kwargs):
+                raise RuntimeError(secret_exc_marker)
+
+            monkeypatch.setattr("app.services.wechat_cs_channel.record_device_chat_live_event", _boom_live)
+            live_err = (
+                await phone.push_event(
+                    "WECHAT_CHAT_LIVE",
+                    {
+                        "subscription_id": sub_id,
+                        "binding_version": ctv_ok["binding_version"],
+                        "verified_wechat_id": "wxid_cs_live",
+                        "wechat_clone_slot": "primary",
+                        "android_user_id": 0,
+                        "stable_contact_id_verified": True,
+                        "identity_confidence": "verified_device",
+                        "stable_contact_id": secret_wxid_a,
+                        "role": "customer",
+                        "observed_header_title": secret_name_a,
+                        "source_proof": "media_projection_verified_live_chat",
+                        "source_msg_id": "live_boom_1",
+                        "content_text": "机密正文内容",
+                        "occurred_at": "2026-12-21T01:45:00Z",
+                        "direction": "inbound",
+                        "is_group": False,
+                        "dedupe_key": "live_boom_1",
+                        "contact_verification_id": ctv_ok["contact_verification_id"],
+                    },
+                    req_id="live_boom_1",
+                    method="event.pushEventWithAck",
+                )
+            )["result"]
+            assert live_err["ok"] is False
+            assert live_err["accepted"] is False
+            assert live_err["error_code"] == "LIVE_CHAT_SERVER_ERROR"
+            assert secret_exc_marker not in live_err["error_detail"]
+            assert secret_wxid_a not in live_err["error_detail"]
+            assert secret_name_a not in live_err["error_detail"]
+            assert secret_exc_marker not in live_err["recovery_hint"]
+
+            monkeypatch.setattr("app.services.wechat_cs_channel.record_device_contact_verified_event", _boom_ctv)
+            ctv_err = (
+                await phone.push_event(
+                    "WECHAT_CONTACT_VERIFIED",
+                    {
+                        "role": "customer",
+                        "clone_slot": "primary",
+                        "android_user_id": 0,
+                        "is_clone": False,
+                        "verified_wechat_id": "wxid_cs_live",
+                        "stable_contact_id": secret_wxid_a,
+                        "stable_contact_id_verified": True,
+                        "contact_display_name": secret_name_a,
+                        "source_proof": "media_projection_contact_profile",
+                        "dedupe_key": "ctv_boom_1",
+                    },
+                    req_id="ctv_boom_1",
+                )
+            )["result"]
+            assert ctv_err["ok"] is False
+            assert ctv_err["error_code"] == "CONTACT_VERIFY_SERVER_ERROR"
+            assert secret_exc_marker not in ctv_err["error_detail"]
+            assert secret_wxid_a not in ctv_err["error_detail"]
+
+        log_text = caplog.text
+        assert secret_exc_marker not in log_text
+        assert secret_wxid_a not in log_text
+        assert secret_name_a not in log_text
+        assert secret_name_b not in log_text
+        assert "wxid_switched_secret_777" not in log_text
+        assert "STABLE_CONTACT_COLLISION" in log_text
+        assert "IN_APP_ACCOUNT_SWITCHED" in log_text
+        assert "LIVE_CHAT_SERVER_ERROR" in log_text
+        assert "CONTACT_VERIFY_SERVER_ERROR" in log_text
     finally:
         await phone.close()
