@@ -116,16 +116,35 @@ class LiveReceptionFlushCoordinator(
                     error = errObj,
                     expectedSessionToken = expectedSessionToken,
                 )
-                if (eval.staleSessionIgnored || liveEngine.currentSessionToken() != expectedSessionToken) {
+                if (eval.staleSessionIgnored) {
                     break
                 }
                 val snap = liveEngine.snapshotState()
+                if (eval.shouldInvalidateContactSession) {
+                    if (snap.status == LiveReceptionStatus.PAUSED &&
+                        snap.sessionToken == 0L &&
+                        snap.errorCode == eval.errorCode
+                    ) {
+                        onStateSnapshot(snap)
+                        val latest = liveEngine.snapshotState()
+                        if (latest.status == LiveReceptionStatus.PAUSED &&
+                            latest.sessionToken == 0L &&
+                            latest.errorCode == eval.errorCode
+                        ) {
+                            onLog("LIVE", "服务端校验会话失效，已销毁核验凭证 code=${eval.errorCode}")
+                            onSessionInvalidatedByServer(eval)
+                        }
+                    }
+                    break
+                }
+                if (liveEngine.currentSessionToken() != expectedSessionToken ||
+                    snap.sessionToken != expectedSessionToken
+                ) {
+                    break
+                }
                 onStateSnapshot(snap)
                 if (!eval.accepted) {
-                    if (eval.shouldInvalidateContactSession) {
-                        onLog("LIVE", "服务端校验会话失效，已销毁核验凭证 code=${eval.errorCode}")
-                        onSessionInvalidatedByServer(eval)
-                    } else if (!isWsOnline()) {
+                    if (!isWsOnline()) {
                         onConnectionDropped(expectedSessionToken)
                     } else {
                         onLog("LIVE", "实时消息待重试未丢弃 code=${eval.errorCode}")

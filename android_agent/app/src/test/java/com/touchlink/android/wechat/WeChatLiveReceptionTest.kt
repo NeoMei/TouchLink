@@ -1699,4 +1699,203 @@ class WeChatLiveReceptionTest {
         assertNotEquals(ocrMsg1.sourceMsgId, ocrMsg2.sourceMsgId)
         assertNotEquals(ocrMsg1.dedupeKey, ocrMsg2.dedupeKey)
     }
+
+    @Test
+    fun coordinatorServerInvalidationPublishesPausedStateAndCleansCredentialsOnceWhileIgnoringStaleAndStoppedSessions() = runBlocking {
+        val guard = WeChatGuardEngine(WeChatIsolationConfig(sameDeviceDualMode = true, boundWechatId = "wxid_cs_primary_01"))
+        val live = WeChatLiveReceptionEngine()
+        val initial = listOf(node(10, text = "初始基线", bounds = intArrayOf(145, 220, 480, 280)))
+
+        fun startSession(baseMs: Long, title: String, wxid: String): Long {
+            val v = verifyThroughContinuousFlow(
+                guard = guard,
+                role = ContactVerificationRole.CUSTOMER,
+                primaryWechatId = "wxid_cs_primary_01",
+                chatTitle = title,
+                contactWechatId = wxid,
+                initialBody = initial,
+                baseTimeMs = baseMs,
+            )
+            assertTrue(v.ok)
+            assertNotNull(guard.confirmServerContactVerification(v.session!!.verificationId, "cv_$baseMs", "sub_1", 2))
+            val enter = chatScreen(title, initial, nowMs = baseMs + 500L)
+            val en = live.enable(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true, true)
+            assertEquals(LiveReceptionStatus.ACTIVE, en.status)
+            assertTrue(en.sessionToken > 0L)
+            AgentRuntime.setWechatLiveState(en)
+            return en.sessionToken
+        }
+
+        val wsOnline = java.util.concurrent.atomic.AtomicBoolean(true)
+        val snapshots = CopyOnWriteArrayList<LiveReceptionStepResult>()
+        val invalidatedCodes = CopyOnWriteArrayList<String>()
+        var onSnapshotHook: (LiveReceptionStepResult) -> Unit = {}
+        var pushHandler: suspend (LiveInboundMessage) -> JSONObject = { _ ->
+            JSONObject().put("ok", true).put("accepted", true)
+        }
+        val coordinator = LiveReceptionFlushCoordinator(
+            liveEngine = live,
+            isWsOnline = { wsOnline.get() },
+            pushLiveEvent = { msg -> pushHandler(msg) },
+            onStateSnapshot = { snap ->
+                snapshots.add(snap)
+                AgentRuntime.setWechatLiveState(snap)
+                onSnapshotHook(snap)
+            },
+            onSessionInvalidatedByServer = { eval ->
+                invalidatedCodes.add(eval.errorCode)
+                guard.onScreenLockedOrOff()
+            },
+            onConnectionDropped = { token -> live.onConnectionStateChanged(false, expectedSessionToken = token) },
+            retryDelayMs = 0L,
+        )
+
+        val token1 = startSession(100_000L, "客户甲", "wxid_inv_a")
+        val s1Msg = chatScreen("客户甲", initial + listOf(node(11, text = "触发过期", bounds = intArrayOf(145, 340, 520, 410))), nowMs = 101_000L)
+        assertEquals(1, live.step(s1Msg, guard.onWindowObservation(s1Msg), guard.getActiveVerifiedContact(s1Msg.nowMs), true, true).newlyQueuedCount)
+        pushHandler = {
+            JSONObject()
+                .put("ok", false)
+                .put("accepted", false)
+                .put("error_code", "CONTACT_VERIFICATION_EXPIRED")
+        }
+        withTimeout(2_000L) { coordinator.flushSession(token1) }
+        assertEquals(listOf("CONTACT_VERIFICATION_EXPIRED"), invalidatedCodes.toList())
+        assertEquals(1, snapshots.size)
+        assertEquals(LiveReceptionStatus.PAUSED, snapshots.last().status)
+        assertEquals("CONTACT_VERIFICATION_EXPIRED", snapshots.last().errorCode)
+        assertEquals(0L, snapshots.last().sessionToken)
+        assertEquals(LiveReceptionStatus.PAUSED, AgentRuntime.wechatLiveStatus.value)
+        assertTrue(AgentRuntime.wechatLiveStatusText.value.contains("实时接待已暂停"))
+        assertEquals(0L, live.currentSessionToken())
+        assertEquals(0, live.getPendingCount())
+        assertNull(guard.getActiveVerifiedContact(101_500L))
+        assertFalse(guard.checkScreenshotAllowed(101_500L).inAppAccountVerified)
+
+        val token2 = startSession(110_000L, "客户乙", "wxid_inv_b")
+        val s2Msg = chatScreen("客户乙", initial + listOf(node(11, text = "触发版本失配", bounds = intArrayOf(145, 340, 540, 410))), nowMs = 111_000L)
+        assertEquals(1, live.step(s2Msg, guard.onWindowObservation(s2Msg), guard.getActiveVerifiedContact(s2Msg.nowMs), true, true).newlyQueuedCount)
+        pushHandler = {
+            JSONObject()
+                .put("ok", false)
+                .put("accepted", false)
+                .put("error_code", "BINDING_VERSION_MISMATCH")
+        }
+        val launchJob = coordinator.launchFlush(this, token2)
+        assertNotNull(launchJob)
+        withTimeout(2_000L) { launchJob!!.join() }
+        assertEquals(listOf("CONTACT_VERIFICATION_EXPIRED", "BINDING_VERSION_MISMATCH"), invalidatedCodes.toList())
+        assertEquals(2, snapshots.size)
+        assertEquals(LiveReceptionStatus.PAUSED, snapshots.last().status)
+        assertEquals("BINDING_VERSION_MISMATCH", snapshots.last().errorCode)
+        assertEquals(0L, snapshots.last().sessionToken)
+        assertEquals(LiveReceptionStatus.PAUSED, AgentRuntime.wechatLiveStatus.value)
+        assertTrue(AgentRuntime.wechatLiveStatusText.value.contains("实时接待已暂停"))
+        assertEquals(0L, live.currentSessionToken())
+        assertNull(guard.getActiveVerifiedContact(111_500L))
+
+        val token3 = startSession(120_000L, "客户丙", "wxid_inv_c")
+        val s3Msg = chatScreen("客户丙", initial + listOf(node(11, text = "旧会话消息", bounds = intArrayOf(145, 340, 540, 410))), nowMs = 121_000L)
+        assertEquals(1, live.step(s3Msg, guard.onWindowObservation(s3Msg), guard.getActiveVerifiedContact(s3Msg.nowMs), true, true).newlyQueuedCount)
+        val staleGate = CompletableDeferred<JSONObject>()
+        val staleStarted = CompletableDeferred<Unit>()
+        pushHandler = {
+            staleStarted.complete(Unit)
+            staleGate.await()
+        }
+        val staleFlush = async { coordinator.flushSession(token3) }
+        withTimeout(2_000L) { staleStarted.await() }
+
+        live.resetSession("切换新会话")
+        val token4 = startSession(130_000L, "客户丁", "wxid_inv_d")
+        val snapCountBeforeStale = snapshots.size
+        staleGate.complete(
+            JSONObject()
+                .put("ok", false)
+                .put("accepted", false)
+                .put("error_code", "CONTACT_VERIFICATION_EXPIRED")
+        )
+        withTimeout(2_000L) { staleFlush.await() }
+        assertEquals(2, invalidatedCodes.size)
+        assertEquals(snapCountBeforeStale, snapshots.size)
+        assertEquals(token4, live.currentSessionToken())
+        assertEquals(LiveReceptionStatus.ACTIVE, live.getStatus())
+        assertEquals(LiveReceptionStatus.ACTIVE, AgentRuntime.wechatLiveStatus.value)
+        assertEquals(0, AgentRuntime.wechatLivePendingCount.value)
+        assertNotNull(guard.getActiveVerifiedContact(131_000L))
+
+        val s4Msg = chatScreen("客户丁", initial + listOf(node(11, text = "显式停止竞争", bounds = intArrayOf(145, 340, 560, 410))), nowMs = 132_000L)
+        assertEquals(1, live.step(s4Msg, guard.onWindowObservation(s4Msg), guard.getActiveVerifiedContact(s4Msg.nowMs), true, true).newlyQueuedCount)
+        val stopGate = CompletableDeferred<JSONObject>()
+        val stopStarted = CompletableDeferred<Unit>()
+        pushHandler = {
+            stopStarted.complete(Unit)
+            stopGate.await()
+        }
+        val stoppedFlush = async { coordinator.flushSession(token4) }
+        withTimeout(2_000L) { stopStarted.await() }
+        live.resetSession("已手动停止接待当前会话")
+        AgentRuntime.setWechatLiveState(live.snapshotState())
+        stopGate.complete(
+            JSONObject()
+                .put("ok", false)
+                .put("accepted", false)
+                .put("error_code", "BINDING_VERSION_MISMATCH")
+        )
+        withTimeout(2_000L) { stoppedFlush.await() }
+        assertEquals(2, invalidatedCodes.size)
+        assertEquals(snapCountBeforeStale, snapshots.size)
+        assertEquals(LiveReceptionStatus.IDLE, live.getStatus())
+        assertEquals(LiveReceptionStatus.IDLE, AgentRuntime.wechatLiveStatus.value)
+
+        val token5 = startSession(140_000L, "客户戊", "wxid_inv_e")
+        val s5Msg = chatScreen("客户戊", initial + listOf(node(11, text = "新会话抢占竞争", bounds = intArrayOf(145, 340, 560, 410))), nowMs = 141_000L)
+        assertEquals(1, live.step(s5Msg, guard.onWindowObservation(s5Msg), guard.getActiveVerifiedContact(s5Msg.nowMs), true, true).newlyQueuedCount)
+        var token6 = 0L
+        onSnapshotHook = {
+            onSnapshotHook = {}
+            token6 = startSession(150_000L, "客户己", "wxid_inv_f")
+        }
+        pushHandler = {
+            JSONObject()
+                .put("ok", false)
+                .put("accepted", false)
+                .put("error_code", "CONTACT_VERIFICATION_EXPIRED")
+        }
+        withTimeout(2_000L) { coordinator.flushSession(token5) }
+        assertTrue(token6 > token5)
+        assertEquals(2, invalidatedCodes.size)
+        assertEquals(token6, live.currentSessionToken())
+        assertEquals(LiveReceptionStatus.ACTIVE, live.getStatus())
+        assertEquals(LiveReceptionStatus.ACTIVE, AgentRuntime.wechatLiveStatus.value)
+        assertEquals(0, AgentRuntime.wechatLivePendingCount.value)
+        assertNotNull(guard.getActiveVerifiedContact(151_000L))
+
+        val s6Msg = chatScreen("客户己", initial + listOf(node(11, text = "可重试消息", bounds = intArrayOf(145, 340, 540, 410))), nowMs = 152_000L)
+        assertEquals(1, live.step(s6Msg, guard.onWindowObservation(s6Msg), guard.getActiveVerifiedContact(s6Msg.nowMs), true, true).newlyQueuedCount)
+        pushHandler = {
+            JSONObject()
+                .put("ok", false)
+                .put("accepted", false)
+                .put("error_code", "TEMPORARY_RETRY")
+        }
+        withTimeout(2_000L) { coordinator.flushSession(token6) }
+        assertEquals(2, invalidatedCodes.size)
+        assertEquals(token6, live.currentSessionToken())
+        assertEquals(LiveReceptionStatus.ACTIVE, live.getStatus())
+        assertEquals("TEMPORARY_RETRY", snapshots.last().errorCode)
+        assertEquals(1, AgentRuntime.wechatLivePendingCount.value)
+        assertEquals(1, live.getPendingCount())
+        assertNotNull(guard.getActiveVerifiedContact(152_500L))
+
+        pushHandler = {
+            JSONObject().put("ok", true).put("accepted", true)
+        }
+        withTimeout(2_000L) { coordinator.flushSession(token6) }
+        assertEquals(0, live.getPendingCount())
+        assertEquals(1, live.getDeliveredCount())
+        assertEquals(LiveReceptionStatus.ACTIVE, AgentRuntime.wechatLiveStatus.value)
+        assertEquals(1, AgentRuntime.wechatLiveDeliveredCount.value)
+        assertEquals("", snapshots.last().errorCode)
+    }
 }
