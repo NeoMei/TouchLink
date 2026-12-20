@@ -122,9 +122,14 @@ export interface WeChatCsGroupConfig {
 
 export interface WeChatCsSubscription {
   id: string
+  tenant_id?: string
   service_code: string
+  account_label?: string
+  channel_type?: string
+  channel_capabilities?: Record<string, any>
   plan_id: string
   mode: 'official_agent' | 'external_mcp' | 'hybrid'
+  external_reply_only?: boolean
   status: string
   is_active: boolean
   expires_at: string | null
@@ -135,6 +140,13 @@ export interface WeChatCsSubscription {
   wechat_account_name: string
   wechat_id: string
   wechat_clone_slot: 'primary' | 'clone'
+  binding_version?: number
+  event_seq?: number
+  consumer_cursor_seq?: number
+  needs_unread_reconcile?: boolean
+  last_notification_at?: string | null
+  last_device_disconnect_at?: string | null
+  last_device_reconnect_at?: string | null
   mcp_token_prefix: string
   mcp_endpoint: string
   agent_persona: string
@@ -169,6 +181,7 @@ export interface WeChatCsRule {
 
 export interface WeChatCsLog {
   id: string
+  subscription_id?: string
   device_id: string
   actor: string
   customer_name: string
@@ -180,17 +193,27 @@ export interface WeChatCsLog {
   msg_type?: string
   is_group?: boolean
   status: string
+  client_request_id?: string
+  outbound_id?: string
+  binding_version?: number
+  redacted?: boolean
   created_at: string | null
 }
 
 export interface WeChatCsCustomer {
   id: string
+  subscription_id?: string
   customer_name: string
+  customer_key?: string
   is_group: boolean
   tags: string[]
   human_takeover: boolean
   takeover_reason: string
   takeover_at: string | null
+  takeover_version?: number
+  assigned_owner?: string
+  last_inbound_seq?: number
+  last_inbound_at?: string | null
   last_incoming_text: string
   last_reply_text: string
   last_message_at: string | null
@@ -200,6 +223,7 @@ export interface WeChatCsCustomer {
 
 export interface WeChatCsWorkspace {
   subscription: WeChatCsSubscription
+  instances?: WeChatCsSubscription[]
   new_mcp_token: string | null
   rules: WeChatCsRule[]
   logs: WeChatCsLog[]
@@ -553,27 +577,50 @@ export const api = {
     }),
 
   // Official Managed Services (WeChat Customer Service)
-  getWeChatCs: () => request<WeChatCsWorkspace>('/api/v1/services/wechat-cs'),
-  updateWeChatCsConfig: (payload: Record<string, any>) =>
-    request<{ subscription: WeChatCsSubscription }>('/api/v1/services/wechat-cs/config', {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
-  rotateWeChatCsMcpToken: () =>
-    request<{ mcp_token: string; mcp_token_prefix: string; mcp_endpoint: string }>(
-      '/api/v1/services/wechat-cs/mcp-token/rotate',
-      { method: 'POST', body: JSON.stringify({}) },
-    ),
-  disconnectWeChatCsAgent: () =>
-    request<{ ok: boolean; message: string; subscription: WeChatCsSubscription }>(
-      '/api/v1/services/wechat-cs/agent/disconnect',
-      { method: 'POST', body: JSON.stringify({}) },
-    ),
-  createWeChatCsRule: (payload: Record<string, any>) =>
-    request<WeChatCsRule>('/api/v1/services/wechat-cs/rules', {
+  listWeChatCsInstances: () => request<{ items: WeChatCsSubscription[] }>('/api/v1/services/wechat-cs/instances'),
+  createWeChatCsInstance: (payload: {
+    account_label?: string
+    wechat_account_name?: string
+    wechat_id?: string
+    wechat_clone_slot?: 'primary' | 'clone'
+    bound_device_id?: string
+    mode?: 'official_agent' | 'external_mcp' | 'hybrid'
+    external_reply_only?: boolean
+  }) =>
+    request<{ subscription: WeChatCsSubscription; new_mcp_token: string | null }>('/api/v1/services/wechat-cs/instances', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  getWeChatCs: (subscriptionId = '') =>
+    request<WeChatCsWorkspace>(
+      `/api/v1/services/wechat-cs${subscriptionId ? `?subscription_id=${encodeURIComponent(subscriptionId)}` : ''}`,
+    ),
+  updateWeChatCsConfig: (payload: Record<string, any>, subscriptionId = '') =>
+    request<{ subscription: WeChatCsSubscription }>(
+      `/api/v1/services/wechat-cs/config${subscriptionId ? `?subscription_id=${encodeURIComponent(subscriptionId)}` : ''}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ ...payload, subscription_id: subscriptionId || payload.subscription_id }),
+      },
+    ),
+  rotateWeChatCsMcpToken: (subscriptionId = '') =>
+    request<{ subscription_id?: string; mcp_token: string; mcp_token_prefix: string; mcp_endpoint: string }>(
+      `/api/v1/services/wechat-cs/mcp-token/rotate${subscriptionId ? `?subscription_id=${encodeURIComponent(subscriptionId)}` : ''}`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  disconnectWeChatCsAgent: (subscriptionId = '') =>
+    request<{ ok: boolean; message: string; subscription: WeChatCsSubscription }>(
+      `/api/v1/services/wechat-cs/agent/disconnect${subscriptionId ? `?subscription_id=${encodeURIComponent(subscriptionId)}` : ''}`,
+      { method: 'POST', body: JSON.stringify({}) },
+    ),
+  createWeChatCsRule: (payload: Record<string, any>, subscriptionId = '') =>
+    request<WeChatCsRule>(
+      `/api/v1/services/wechat-cs/rules${subscriptionId ? `?subscription_id=${encodeURIComponent(subscriptionId)}` : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ ...payload, subscription_id: subscriptionId || payload.subscription_id }),
+      },
+    ),
   updateWeChatCsRule: (id: string, payload: Record<string, any>) =>
     request<WeChatCsRule>(`/api/v1/services/wechat-cs/rules/${id}`, {
       method: 'PUT',
@@ -581,21 +628,28 @@ export const api = {
     }),
   deleteWeChatCsRule: (id: string) =>
     request<{ ok: boolean }>(`/api/v1/services/wechat-cs/rules/${id}`, { method: 'DELETE' }),
-  exportWeChatCsRules: () =>
-    request<{ version: number; exported_at: string; rules: Array<Record<string, any>> }>('/api/v1/services/wechat-cs/rules/export'),
-  importWeChatCsRules: (rules: Array<Record<string, any>>, replace_existing = false) =>
-    request<{ ok: boolean; imported_count: number; rules: WeChatCsRule[] }>('/api/v1/services/wechat-cs/rules/import', {
-      method: 'POST',
-      body: JSON.stringify({ rules, replace_existing }),
-    }),
-  listWeChatCsCustomers: (only_takeover = false, q = '') => {
+  exportWeChatCsRules: (subscriptionId = '') =>
+    request<{ version: number; exported_at: string; rules: Array<Record<string, any>> }>(
+      `/api/v1/services/wechat-cs/rules/export${subscriptionId ? `?subscription_id=${encodeURIComponent(subscriptionId)}` : ''}`,
+    ),
+  importWeChatCsRules: (rules: Array<Record<string, any>>, replace_existing = false, subscriptionId = '') =>
+    request<{ ok: boolean; imported_count: number; rules: WeChatCsRule[] }>(
+      `/api/v1/services/wechat-cs/rules/import${subscriptionId ? `?subscription_id=${encodeURIComponent(subscriptionId)}` : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ rules, replace_existing, subscription_id: subscriptionId || undefined }),
+      },
+    ),
+  listWeChatCsCustomers: (only_takeover = false, q = '', subscriptionId = '') => {
     const sp = new URLSearchParams()
     if (only_takeover) sp.set('only_takeover', 'true')
     if (q.trim()) sp.set('q', q.trim())
+    if (subscriptionId) sp.set('subscription_id', subscriptionId)
     const qs = sp.toString()
     return request<{ items: WeChatCsCustomer[] }>(`/api/v1/services/wechat-cs/customers${qs ? `?${qs}` : ''}`)
   },
   upsertWeChatCsCustomer: (payload: {
+    subscription_id?: string
     customer_name: string
     is_group?: boolean
     human_takeover?: boolean
@@ -615,6 +669,7 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   listWeChatCsLogs: (params: {
+    subscription_id?: string
     page?: number
     page_size?: number
     status?: string
@@ -623,6 +678,7 @@ export const api = {
     q?: string
   }) => {
     const sp = new URLSearchParams()
+    if (params.subscription_id) sp.set('subscription_id', params.subscription_id)
     if (params.page) sp.set('page', String(params.page))
     if (params.page_size) sp.set('page_size', String(params.page_size))
     if (params.status) sp.set('status', params.status)
@@ -634,8 +690,9 @@ export const api = {
       `/api/v1/services/wechat-cs/logs${qs ? `?${qs}` : ''}`,
     )
   },
-  downloadWeChatCsLogsCsv: async (params: { status?: string; actor?: string; q?: string }) => {
+  downloadWeChatCsLogsCsv: async (params: { subscription_id?: string; status?: string; actor?: string; q?: string }) => {
     const sp = new URLSearchParams()
+    if (params.subscription_id) sp.set('subscription_id', params.subscription_id)
     if (params.status) sp.set('status', params.status)
     if (params.actor) sp.set('actor', params.actor)
     if (params.q) sp.set('q', params.q)
@@ -650,7 +707,7 @@ export const api = {
   simulateWeChatCs: (
     customer_name: string,
     message: string,
-    opts?: { is_group?: boolean; msg_type?: string },
+    opts?: { subscription_id?: string; is_group?: boolean; msg_type?: string },
   ) =>
     request<{
       reply_text: string
@@ -662,15 +719,16 @@ export const api = {
     }>('/api/v1/services/wechat-cs/simulate', {
       method: 'POST',
       body: JSON.stringify({
+        subscription_id: opts?.subscription_id || undefined,
         customer_name,
         message,
         is_group: Boolean(opts?.is_group),
         msg_type: opts?.msg_type || 'text',
       }),
     }),
-  runWeChatCsNow: (dry_run = false, max_replies = 3) =>
+  runWeChatCsNow: (dry_run = false, max_replies = 3, subscriptionId = '') =>
     request<{ task_id: string; device_id: string; message: string }>('/api/v1/services/wechat-cs/run-now', {
       method: 'POST',
-      body: JSON.stringify({ dry_run, max_replies }),
+      body: JSON.stringify({ dry_run, max_replies, subscription_id: subscriptionId || undefined }),
     }),
 }

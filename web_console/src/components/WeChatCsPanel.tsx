@@ -81,9 +81,17 @@ const MSG_TYPE_LABELS: Record<string, string> = {
 
 const LOG_STATUS_LABELS: Record<string, { label: string; cls: string }> = {
   replied: { label: '已回复', cls: 'bg-emerald-50 text-emerald-700' },
+  ui_displayed: { label: '界面已显示', cls: 'bg-emerald-50 text-emerald-700' },
+  accepted: { label: '接口已受理', cls: 'bg-cyan-50 text-cyan-700' },
   escalated: { label: '已转人工', cls: 'bg-rose-50 text-rose-700' },
   skipped_takeover: { label: '人工静默跳过', cls: 'bg-amber-50 text-amber-700' },
   skipped_duplicate: { label: '防重跳过', cls: 'bg-slate-100 text-slate-600' },
+  cancelled_stale: { label: '绑定变更失效', cls: 'bg-amber-50 text-amber-700' },
+  send_unknown: { label: '结果未知待核查', cls: 'bg-amber-100 text-amber-800' },
+  takeover_enabled: { label: '人工接管', cls: 'bg-rose-50 text-rose-700' },
+  takeover_released: { label: '释放接管', cls: 'bg-emerald-50 text-emerald-700' },
+  device_offline: { label: '设备离线暂停', cls: 'bg-slate-200 text-slate-700' },
+  device_online: { label: '设备重连待核对', cls: 'bg-cyan-50 text-cyan-700' },
   mcp_executed: { label: 'MCP 执行', cls: 'bg-cyan-50 text-cyan-700' },
   failed: { label: '失败', cls: 'bg-rose-50 text-rose-700' },
 }
@@ -138,13 +146,17 @@ export function WeChatCsPanel({
   notify: (msg: string) => void
 }) {
   const [ws, setWs] = useState<WeChatCsWorkspace | null>(null)
+  const [selectedSubId, setSelectedSubId] = useState('')
   const [loading, setLoading] = useState(true)
   const [loadErr, setLoadErr] = useState('')
   const [subTab, setSubTab] = useState<'rules' | 'config' | 'customers' | 'mcp' | 'logs'>('rules')
   const [freshMcpToken, setFreshMcpToken] = useState('')
+  const [showNewInstanceModal, setShowNewInstanceModal] = useState(false)
 
   // Config draft state
+  const [accountLabel, setAccountLabel] = useState('')
   const [mode, setMode] = useState<'official_agent' | 'external_mcp' | 'hybrid'>('hybrid')
+  const [externalReplyOnly, setExternalReplyOnly] = useState(false)
   const [boundDevId, setBoundDevId] = useState('')
   const [wechatName, setWechatName] = useState('')
   const [wechatId, setWechatId] = useState('')
@@ -205,18 +217,21 @@ export function WeChatCsPanel({
   const [logsLoading, setLogsLoading] = useState(false)
   const LOG_PAGE_SIZE = 20
 
-  const loadWorkspace = async (silent = false) => {
+  const loadWorkspace = async (silent = false, targetSubId = selectedSubId) => {
     if (!silent) {
       setLoading(true)
       setLoadErr('')
     }
     try {
-      const data = await api.getWeChatCs()
+      const data = await api.getWeChatCs(targetSubId)
       setWs(data)
+      if (data.subscription?.id) setSelectedSubId(data.subscription.id)
       if (data.new_mcp_token) setFreshMcpToken(data.new_mcp_token)
       if (!silent) {
         const s = data.subscription
+        setAccountLabel(s.account_label || s.wechat_account_name || '')
         setMode(s.mode)
+        setExternalReplyOnly(Boolean(s.external_reply_only))
         setBoundDevId(s.bound_device_id)
         setWechatName(s.wechat_account_name)
         setWechatId(s.wechat_id)
@@ -250,10 +265,11 @@ export function WeChatCsPanel({
     }
   }
 
-  const loadLogs = async (page = logPage) => {
+  const loadLogs = async (page = logPage, targetSubId = selectedSubId) => {
     setLogsLoading(true)
     try {
       const res = await api.listWeChatCsLogs({
+        subscription_id: targetSubId,
         page,
         page_size: LOG_PAGE_SIZE,
         status: logStatusFilter,
@@ -276,52 +292,57 @@ export function WeChatCsPanel({
 
   useEffect(() => {
     if (subTab === 'logs') {
-      loadLogs(1)
+      loadLogs(1, selectedSubId)
     }
-  }, [subTab, logStatusFilter, logActorFilter])
+  }, [subTab, logStatusFilter, logActorFilter, selectedSubId])
 
   // Auto-poll live Agent connection & runtime telemetry every 4s while viewing MCP tab
   useEffect(() => {
     if (subTab !== 'mcp') return
     const timer = setInterval(() => {
-      loadWorkspace(true)
+      loadWorkspace(true, selectedSubId)
     }, 4000)
     return () => clearInterval(timer)
-  }, [subTab])
+  }, [subTab, selectedSubId])
 
   const saveConfig = async (override?: Record<string, any>) => {
     setSavingCfg(true)
     try {
-      await api.updateWeChatCsConfig({
-        mode,
-        bound_device_id: boundDevId,
-        wechat_account_name: wechatName,
-        wechat_id: wechatId,
-        wechat_clone_slot: cloneSlot,
-        agent_persona: persona,
-        greeting_text: greeting,
-        escalation_keywords: splitTokens(escKeywords),
-        escalation_notify_webhook: escWebhook,
-        escalation_notify_email: escEmail,
-        poll_interval_sec: pollSec,
-        auto_reply_enabled: autoReply,
-        working_hours: {
-          enabled: whEnabled,
-          start: whStart,
-          end: whEnd,
-          timezone: 'Asia/Shanghai',
-          off_hours_reply: whOffReply,
+      await api.updateWeChatCsConfig(
+        {
+          account_label: accountLabel,
+          mode,
+          external_reply_only: externalReplyOnly,
+          bound_device_id: boundDevId,
+          wechat_account_name: wechatName,
+          wechat_id: wechatId,
+          wechat_clone_slot: cloneSlot,
+          agent_persona: persona,
+          greeting_text: greeting,
+          escalation_keywords: splitTokens(escKeywords),
+          escalation_notify_webhook: escWebhook,
+          escalation_notify_email: escEmail,
+          poll_interval_sec: pollSec,
+          auto_reply_enabled: autoReply,
+          working_hours: {
+            enabled: whEnabled,
+            start: whStart,
+            end: whEnd,
+            timezone: 'Asia/Shanghai',
+            off_hours_reply: whOffReply,
+          },
+          group_cs: {
+            enabled: grpEnabled,
+            whitelist_groups: splitTokens(grpWhitelist),
+            reply_on_mention_only: grpMentionOnly,
+            bot_mention_names: splitTokens(grpMentionNames),
+          },
+          ...override,
         },
-        group_cs: {
-          enabled: grpEnabled,
-          whitelist_groups: splitTokens(grpWhitelist),
-          reply_on_mention_only: grpMentionOnly,
-          bot_mention_names: splitTokens(grpMentionNames),
-        },
-        ...override,
-      })
+        selectedSubId,
+      )
       notify('微信客服配置已保存')
-      loadWorkspace()
+      loadWorkspace(false, selectedSubId)
     } catch (e: any) {
       notify(e.message || '保存失败')
     } finally {
@@ -331,7 +352,7 @@ export function WeChatCsPanel({
 
   const runLivePatrol = async (dryRun: boolean) => {
     try {
-      const res = await api.runWeChatCsNow(dryRun, 3)
+      const res = await api.runWeChatCsNow(dryRun, 3, selectedSubId)
       notify(res.message)
       onOpenReplay(res.task_id)
     } catch (e: any) {
@@ -341,7 +362,7 @@ export function WeChatCsPanel({
 
   const handleExportRules = async () => {
     try {
-      const data = await api.exportWeChatCsRules()
+      const data = await api.exportWeChatCsRules(selectedSubId)
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -358,6 +379,7 @@ export function WeChatCsPanel({
   const handleExportLogsCsv = async () => {
     try {
       const blob = await api.downloadWeChatCsLogsCsv({
+        subscription_id: selectedSubId,
         status: logStatusFilter,
         actor: logActorFilter,
         q: logQuery,
@@ -440,9 +462,9 @@ export function WeChatCsPanel({
   const handleDisconnectAgent = async () => {
     setDisconnectingAgent(true)
     try {
-      const res = await api.disconnectWeChatCsAgent()
+      const res = await api.disconnectWeChatCsAgent(selectedSubId)
       notify(res.message)
-      loadWorkspace()
+      loadWorkspace(false, selectedSubId)
     } catch (e: any) {
       notify(e.message || '断开 Agent 失败')
     } finally {
@@ -469,10 +491,10 @@ export function WeChatCsPanel({
   const deviceOptions: TlSelectOption<string>[] = [
     {
       value: '',
-      label: '自动选择在线节点',
-      description: '优先调度当前在线且已配对 ESP32 的手机节点',
-      badge: '推荐',
-      badgeTone: 'emerald',
+      label: '未绑定专属手机（请先绑定）',
+      description: '确定性路由要求绑定专属手机设备，离线时不换机',
+      badge: '待绑定',
+      badgeTone: 'slate',
     },
     ...ws.devices.map((d) => {
       const isEsp = d.device_type === 'esp32' || (d.model_name || '').toLowerCase().includes('esp32')
@@ -487,10 +509,61 @@ export function WeChatCsPanel({
     }),
   ]
 
+  const instances = ws.instances && ws.instances.length > 0 ? ws.instances : [sub]
   const totalLogPages = Math.max(1, Math.ceil(logTotal / LOG_PAGE_SIZE))
 
   return (
     <div className="space-y-6">
+      {/* Multi-Instance Switcher Bar (1 Account Instance = 1 Exclusive External Agent) */}
+      <div className="tl-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-bold text-slate-700">客服账号实例 ({instances.length})</span>
+          {instances.map((inst) => {
+            const active = inst.id === sub.id
+            const rt = inst.agent_runtime
+            const label = inst.account_label || inst.wechat_account_name || inst.id
+            return (
+              <button
+                key={inst.id}
+                type="button"
+                onClick={() => {
+                  setFreshMcpToken('')
+                  setSelectedSubId(inst.id)
+                  loadWorkspace(false, inst.id)
+                }}
+                className={`flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs transition ${
+                  active
+                    ? 'border-emerald-500 bg-emerald-50 font-semibold text-emerald-900 ring-1 ring-emerald-200'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    inst.bound_device_online ? 'bg-emerald-500' : 'bg-slate-300'
+                  }`}
+                />
+                <span>{label}</span>
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                  {inst.wechat_clone_slot === 'clone' ? '分身' : '主微信'}
+                </span>
+                {rt?.bound && (
+                  <span className="rounded bg-cyan-50 px-1.5 py-0.5 text-[10px] text-cyan-700">
+                    {rt.agent_name || 'Agent 1/1'}
+                  </span>
+                )}
+              </button>
+            )
+          })}
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowNewInstanceModal(true)}
+          className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs whitespace-nowrap"
+        >
+          <Plus className="h-3.5 w-3.5" /> 新增客服账号实例
+        </button>
+      </div>
+
       {/* Executive Hero Status Card */}
       <div className="tl-wallet-hero rounded-3xl p-6 text-white">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -502,6 +575,14 @@ export function WeChatCsPanel({
               <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200">
                 {PLAN_LABELS[sub.plan_id] || sub.plan_id}
               </span>
+              <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] font-medium text-slate-200">
+                通道：{sub.channel_type === 'wecom_kf' ? '企微客服(预留)' : '真机微信'} · 绑定 v{sub.binding_version || 1}
+              </span>
+              {sub.needs_unread_reconcile && (
+                <span className="rounded-full bg-amber-400/25 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
+                  待重核未读
+                </span>
+              )}
               {sub.auto_reply_enabled && (
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-300" />
@@ -563,7 +644,7 @@ export function WeChatCsPanel({
             <div className="text-[11px] text-slate-300">绑定客服真机节点</div>
             <div className="mt-1 flex items-center gap-1.5 text-sm font-bold">
               <span className={`h-2 w-2 rounded-full ${sub.bound_device_online ? 'bg-emerald-400' : 'bg-slate-500'}`} />
-              <span>{sub.bound_device_id || '自动调度在线节点'}</span>
+              <span>{sub.bound_device_id || '未绑定专属手机'}</span>
               {sub.bound_device_esp32_ready && (
                 <span className="rounded bg-cyan-400/20 px-1.5 py-0.5 text-[10px] text-cyan-200">ESP32</span>
               )}
@@ -810,6 +891,15 @@ export function WeChatCsPanel({
             </div>
 
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <label className="tl-label">实例显示名称（用于多账号区分，如：北区售前 / 北区售后）</label>
+                <input
+                  value={accountLabel}
+                  onChange={(e) => setAccountLabel(e.target.value)}
+                  placeholder="例如：北区售前客服"
+                  className="tl-input"
+                />
+              </div>
               <div>
                 <label className="tl-label">绑定手机 + ESP32 节点</label>
                 <TlSelect
@@ -1004,6 +1094,16 @@ export function WeChatCsPanel({
               </div>
             </div>
 
+            <div className="flex items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-slate-50/70 px-4 py-3">
+              <div>
+                <div className="text-xs font-bold text-slate-900">纯外部决策模式（仅收信入流，禁止 TouchLink 自动回复）</div>
+                <div className="mt-0.5 text-[11px] text-slate-500">
+                  由 SuperBots 统一决策与审批发送时开启，彻底避免混合模式双回复
+                </div>
+              </div>
+              <TlSwitch checked={externalReplyOnly} onChange={setExternalReplyOnly} ariaLabel="纯外部决策模式" />
+            </div>
+
             <button
               disabled={savingCfg}
               onClick={() => saveConfig()}
@@ -1068,6 +1168,7 @@ export function WeChatCsPanel({
                   setSimBusy(true)
                   try {
                     const res = await api.simulateWeChatCs(simCustomer, simMsg, {
+                      subscription_id: selectedSubId,
                       is_group: simIsGroup,
                       msg_type: simMsgType,
                     })
@@ -1507,10 +1608,10 @@ export function WeChatCsPanel({
                 </div>
                 <button
                   onClick={async () => {
-                    const res = await api.rotateWeChatCsMcpToken()
+                    const res = await api.rotateWeChatCsMcpToken(selectedSubId)
                     setFreshMcpToken(res.mcp_token)
                     notify('已签发全新微信客服 MCP 密钥（原 Agent 会话已自动解绑），请立即复制保存！')
-                    loadWorkspace()
+                    loadWorkspace(false, selectedSubId)
                   }}
                   className="tl-btn-brand flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs whitespace-nowrap"
                 >
@@ -1617,10 +1718,15 @@ export function WeChatCsPanel({
                 className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
               >
                 <option value="">全部状态</option>
+                <option value="ui_displayed">界面已显示</option>
+                <option value="accepted">接口已受理</option>
                 <option value="replied">已回复</option>
+                <option value="send_unknown">结果未知待核查</option>
                 <option value="escalated">已转人工</option>
                 <option value="skipped_takeover">人工静默跳过</option>
                 <option value="skipped_duplicate">防重跳过</option>
+                <option value="cancelled_stale">绑定变更失效</option>
+                <option value="failed">失败</option>
               </select>
               <select
                 value={logActorFilter}
@@ -1630,6 +1736,9 @@ export function WeChatCsPanel({
                 <option value="">全部来源</option>
                 <option value="official_agent">官方客服 Agent</option>
                 <option value="external_mcp">自有 Agent (MCP)</option>
+                <option value="external_agent">外部通道 API</option>
+                <option value="human_operator">人工坐席</option>
+                <option value="system">系统事件</option>
               </select>
               <button onClick={() => loadLogs(1)} className="tl-btn-secondary rounded-xl px-3 py-1.5 text-xs">
                 筛选
@@ -1741,23 +1850,25 @@ export function WeChatCsPanel({
       {showRuleModal && (
         <RuleEditorModal
           initial={editingRule}
+          subscriptionId={selectedSubId}
           blueprints={ws.blueprints || []}
           onClose={() => setShowRuleModal(false)}
           onSaved={() => {
             setShowRuleModal(false)
             notify(editingRule ? '规则已更新' : '新话术/动作规则已创建')
-            loadWorkspace()
+            loadWorkspace(false, selectedSubId)
           }}
         />
       )}
 
       {showImportModal && (
         <RuleImportModal
+          subscriptionId={selectedSubId}
           onClose={() => setShowImportModal(false)}
           onImported={(count) => {
             setShowImportModal(false)
             notify(`已成功导入 ${count} 条话术/动作规则`)
-            loadWorkspace()
+            loadWorkspace(false, selectedSubId)
           }}
           notify={notify}
         />
@@ -1766,12 +1877,28 @@ export function WeChatCsPanel({
       {showAddCustModal && (
         <CustomerEditorModal
           initial={editingCust}
+          subscriptionId={selectedSubId}
           onClose={() => setShowAddCustModal(false)}
           onSaved={() => {
             setShowAddCustModal(false)
             notify(editingCust ? '客户状态已更新' : '客户记录已保存')
-            loadWorkspace()
+            loadWorkspace(false, selectedSubId)
           }}
+        />
+      )}
+
+      {showNewInstanceModal && (
+        <CreateInstanceModal
+          deviceOptions={deviceOptions}
+          onClose={() => setShowNewInstanceModal(false)}
+          onCreated={(newSubId, token) => {
+            setShowNewInstanceModal(false)
+            if (token) setFreshMcpToken(token)
+            setSelectedSubId(newSubId)
+            notify('已创建独立微信客服账号实例')
+            loadWorkspace(false, newSubId)
+          }}
+          notify={notify}
         />
       )}
     </div>
@@ -1780,11 +1907,13 @@ export function WeChatCsPanel({
 
 function RuleEditorModal({
   initial,
+  subscriptionId,
   blueprints,
   onClose,
   onSaved,
 }: {
   initial: WeChatCsRule | null
+  subscriptionId: string
   blueprints: Array<{ id: string; code: string; name: string; description: string }>
   onClose: () => void
   onSaved: () => void
@@ -1843,7 +1972,7 @@ function RuleEditorModal({
         enabled: initial ? initial.enabled : true,
       }
       if (initial) await api.updateWeChatCsRule(initial.id, payload)
-      else await api.createWeChatCsRule(payload)
+      else await api.createWeChatCsRule(payload, subscriptionId)
       onSaved()
     } finally {
       setSaving(false)
@@ -2008,10 +2137,12 @@ function RuleEditorModal({
 }
 
 function RuleImportModal({
+  subscriptionId,
   onClose,
   onImported,
   notify,
 }: {
+  subscriptionId: string
   onClose: () => void
   onImported: (count: number) => void
   notify: (msg: string) => void
@@ -2029,7 +2160,7 @@ function RuleImportModal({
         notify('JSON 格式无效：需要规则数组或包含 rules 数组的对象')
         return
       }
-      const res = await api.importWeChatCsRules(list, replaceExisting)
+      const res = await api.importWeChatCsRules(list, replaceExisting, subscriptionId)
       onImported(res.imported_count)
     } catch (e: any) {
       notify(e.message || '解析或导入 JSON 失败')
@@ -2084,10 +2215,12 @@ function RuleImportModal({
 
 function CustomerEditorModal({
   initial,
+  subscriptionId,
   onClose,
   onSaved,
 }: {
   initial: WeChatCsCustomer | null
+  subscriptionId: string
   onClose: () => void
   onSaved: () => void
 }) {
@@ -2111,6 +2244,7 @@ function CustomerEditorModal({
         })
       } else {
         await api.upsertWeChatCsCustomer({
+          subscription_id: subscriptionId,
           customer_name: customerName.trim(),
           is_group: isGroup,
           human_takeover: humanTakeover,
@@ -2194,6 +2328,138 @@ function CustomerEditorModal({
           />
         </div>
       )}
+    </TlModal>
+  )
+}
+
+function CreateInstanceModal({
+  deviceOptions,
+  onClose,
+  onCreated,
+  notify,
+}: {
+  deviceOptions: TlSelectOption<string>[]
+  onClose: () => void
+  onCreated: (newSubId: string, newToken: string | null) => void
+  notify: (msg: string) => void
+}) {
+  const [accountLabel, setAccountLabel] = useState('')
+  const [wechatAccountName, setWechatAccountName] = useState('')
+  const [wechatId, setWechatId] = useState('')
+  const [cloneSlot, setCloneSlot] = useState<'primary' | 'clone'>('primary')
+  const [deviceId, setDeviceId] = useState('')
+  const [mode, setMode] = useState<'hybrid' | 'external_mcp' | 'official_agent'>('external_mcp')
+  const [saving, setSaving] = useState(false)
+
+  const submit = async () => {
+    if (!accountLabel.trim() && !wechatAccountName.trim()) {
+      notify('请填写实例显示名称或微信客服昵称')
+      return
+    }
+    setSaving(true)
+    try {
+      const res = await api.createWeChatCsInstance({
+        account_label: accountLabel.trim(),
+        wechat_account_name: wechatAccountName.trim(),
+        wechat_id: wechatId.trim(),
+        wechat_clone_slot: cloneSlot,
+        bound_device_id: deviceId,
+        mode,
+        external_reply_only: mode === 'external_mcp',
+      })
+      onCreated(res.subscription.id, res.new_mcp_token)
+    } catch (e: any) {
+      notify(e.message || '创建客服实例失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <TlModal
+      title="新增独立微信客服实例"
+      subtitle="每个实例拥有独立客服微信号、MCP 密钥、客户隔离状态与 1:1 外部 Agent 名额"
+      icon={<Bot className="h-4 w-4" />}
+      maxWidth="max-w-lg"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" onClick={onClose} className="tl-btn-secondary rounded-xl px-4 py-2 text-xs">
+            取消
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={submit}
+            className="tl-btn-brand rounded-xl px-5 py-2 text-xs disabled:opacity-50"
+          >
+            {saving ? '创建中...' : '创建客服实例'}
+          </button>
+        </>
+      }
+    >
+      <div>
+        <label className="tl-label">实例名称（例如：北区售后客服）*</label>
+        <input
+          value={accountLabel}
+          onChange={(e) => setAccountLabel(e.target.value)}
+          placeholder="例如：北区售后客服"
+          className="tl-input"
+        />
+      </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div>
+          <label className="tl-label">微信客服昵称</label>
+          <input
+            value={wechatAccountName}
+            onChange={(e) => setWechatAccountName(e.target.value)}
+            placeholder="例如：售后小灵"
+            className="tl-input"
+          />
+        </div>
+        <div>
+          <label className="tl-label">微信号 (WeChat ID)</label>
+          <input
+            value={wechatId}
+            onChange={(e) => setWechatId(e.target.value)}
+            placeholder="例如：cs_after_02"
+            className="tl-input"
+          />
+        </div>
+      </div>
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div>
+          <label className="tl-label">绑定手机设备</label>
+          <TlSelect value={deviceId} onChange={setDeviceId} options={deviceOptions} ariaLabel="绑定手机设备" />
+        </div>
+        <div>
+          <label className="tl-label">微信登录槽位</label>
+          <TlSelect value={cloneSlot} onChange={setCloneSlot} options={CLONE_SLOT_OPTIONS} ariaLabel="微信登录槽位" />
+        </div>
+      </div>
+      <div>
+        <label className="tl-label">运行模式</label>
+        <div className="grid grid-cols-3 gap-2">
+          {[
+            { id: 'external_mcp' as const, label: '纯外部 Agent' },
+            { id: 'hybrid' as const, label: '混合模式' },
+            { id: 'official_agent' as const, label: '官方全托管' },
+          ].map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              onClick={() => setMode(m.id)}
+              className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                mode === m.id
+                  ? 'border-emerald-500 bg-emerald-50 text-emerald-900'
+                  : 'border-slate-200 bg-white text-slate-600'
+              }`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+      </div>
     </TlModal>
   )
 }
