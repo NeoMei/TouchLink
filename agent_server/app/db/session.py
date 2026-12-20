@@ -103,6 +103,9 @@ class DatabaseManager:
                 "wechat_cs_relay_sessions": [
                     ("client_request_id", "VARCHAR(128) DEFAULT ''"),
                 ],
+                "wechat_cs_operator_pairings": [
+                    ("relay_binding_version", "INTEGER DEFAULT 1"),
+                ],
             }
 
             def _rebuild_sqlite_table(

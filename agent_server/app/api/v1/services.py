@@ -2909,6 +2909,7 @@ async def get_wechat_cs_operator_relay_config(
         return {
             "subscription_id": fresh.id,
             "binding_version": int(fresh.binding_version or 1),
+            "relay_binding_version": int(cfg["relay_binding_version"]),
             "operator_relay": cfg,
             "device_verification_capability": cap,
             "latest_pairing": serialize_operator_pairing(latest_pair) if latest_pair else None,
@@ -2952,11 +2953,15 @@ async def put_wechat_cs_operator_relay_config(
             raise HTTPException(status_code=400, detail=str(exc))
         await session.commit()
         if changed:
-            request.app.state.ws_hub.clear_wechat_verifications(subscription_id=fresh.id)
+            request.app.state.ws_hub.clear_wechat_verifications(
+                subscription_id=fresh.id,
+                live_role="operator",
+            )
         return {
             "ok": True,
             "subscription_id": fresh.id,
             "binding_version": int(fresh.binding_version or 1),
+            "relay_binding_version": int(cfg["relay_binding_version"]),
             "binding_changed": changed,
             "invalidated_handle_count": invalidated,
             "operator_relay": cfg,
@@ -3110,7 +3115,7 @@ async def get_latest_wechat_cs_operator_relay_pairing(
 
 class ConfirmOperatorPairingRequest(BaseModel):
     subscription_id: str = ""
-    admin_confirmed_receipt: bool = True
+    admin_confirmed_receipt: bool = False
     allow_simulated_identity: bool = False
 
 
@@ -3142,11 +3147,15 @@ async def confirm_wechat_cs_operator_relay_pairing(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
         await session.commit()
-        request.app.state.ws_hub.clear_wechat_verifications(subscription_id=fresh.id)
+        request.app.state.ws_hub.clear_wechat_verifications(
+            subscription_id=fresh.id,
+            live_role="operator",
+        )
         return {
             "ok": True,
             "subscription_id": fresh.id,
             "binding_version": int(fresh.binding_version or 1),
+            "relay_binding_version": int(cfg["relay_binding_version"]),
             "invalidated_handle_count": invalidated,
             "pairing": serialize_operator_pairing(row),
             "operator_relay": cfg,

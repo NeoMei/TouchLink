@@ -2253,6 +2253,13 @@ async def record_device_chat_backfill_event(
                 "error_detail": f"未找到绑定设备 {device_id} (primary) 的有效客服订阅",
             }
         sub = matched[0]
+        sub_exp = _as_utc(sub.expires_at)
+        if sub_exp is not None and sub_exp < utcnow():
+            return {
+                "ok": False,
+                "error_code": "SUBSCRIPTION_INACTIVE",
+                "error_detail": "当前客服订阅已过期，禁止核验联系人",
+            }
         exp_wxid = (sub.wechat_id or "").strip()
         if exp_wxid and exp_wxid != verified_wxid:
             if ws_hub is not None:
@@ -2523,6 +2530,13 @@ async def record_device_contact_verified_event(
                 "error_detail": f"未找到绑定设备 {device_id} (primary) 的有效客服订阅",
             }
         sub = matched[0]
+        sub_exp = _as_utc(sub.expires_at)
+        if sub_exp is not None and sub_exp < utcnow():
+            return {
+                "ok": False,
+                "error_code": "SUBSCRIPTION_INACTIVE",
+                "error_detail": "当前客服订阅已过期，禁止核验联系人",
+            }
         exp_wxid = (sub.wechat_id or "").strip()
         if not exp_wxid:
             return {
@@ -2704,6 +2718,15 @@ async def record_device_contact_verified_event(
                         "ok": False,
                         "error_code": "BINDING_VERSION_CHANGED",
                         "error_detail": "绑定版本已变更，请重新签发经理配对码",
+                    }
+                if int(getattr(matched_pair, "relay_binding_version", 1) or 1) != int(cfg["relay_binding_version"]):
+                    matched_pair.status = "invalidated"
+                    matched_pair.updated_at = now
+                    await session.commit()
+                    return {
+                        "ok": False,
+                        "error_code": "RELAY_BINDING_MISMATCH",
+                        "error_detail": "客户经理配置版本已变更，请重新签发经理配对码",
                     }
                 if matched_pair.expected_operator_wechat_id and matched_pair.expected_operator_wechat_id != stable_id:
                     matched_pair.status = "blocked_unverified"

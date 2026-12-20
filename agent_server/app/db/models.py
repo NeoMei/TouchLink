@@ -777,6 +777,7 @@ class WeChatCsOperatorPairing(Base):
     code_hash: Mapped[str] = mapped_column(String(128), index=True)
     pairing_code_masked: Mapped[str] = mapped_column(String(32), default="")
     binding_version: Mapped[int] = mapped_column(Integer, default=1)
+    relay_binding_version: Mapped[int] = mapped_column(Integer, default=1)
     expected_operator_display_name: Mapped[str] = mapped_column(String(128), default="")
     expected_operator_wechat_id: Mapped[str] = mapped_column(String(128), default="")
     status: Mapped[str] = mapped_column(String(32), default="pending", index=True)

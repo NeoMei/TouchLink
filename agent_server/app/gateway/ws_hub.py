@@ -264,7 +264,22 @@ class DeviceWsHub:
         return True
 
     @staticmethod
-    def _clear_session_verifications(sess: DeviceSession, *, subscription_id: str | None = None) -> None:
+    def _clear_session_verifications(
+        sess: DeviceSession,
+        *,
+        subscription_id: str | None = None,
+        live_role: str | None = None,
+    ) -> None:
+        if live_role is not None:
+            stale_ids = [
+                cid
+                for cid, item in sess.wechat_contact_verifications.items()
+                if (subscription_id is None or item.get("subscription_id") == subscription_id)
+                and item.get("live_role") == live_role
+            ]
+            for cid in stale_ids:
+                sess.wechat_contact_verifications.pop(cid, None)
+            return
         if subscription_id is None:
             sess.wechat_login_verifications.clear()
             sess.wechat_contact_verifications.clear()
@@ -295,11 +310,21 @@ class DeviceWsHub:
         for cid in expired_cids:
             sess.wechat_contact_verifications.pop(cid, None)
 
-    def clear_wechat_verifications(self, device_id: str | None = None, *, subscription_id: str | None = None) -> None:
+    def clear_wechat_verifications(
+        self,
+        device_id: str | None = None,
+        *,
+        subscription_id: str | None = None,
+        live_role: str | None = None,
+    ) -> None:
         targets = [self._sessions.get(device_id)] if device_id else list(self._sessions.values())
         for sess in targets:
             if sess is not None:
-                self._clear_session_verifications(sess, subscription_id=subscription_id)
+                self._clear_session_verifications(
+                    sess,
+                    subscription_id=subscription_id,
+                    live_role=live_role,
+                )
 
     def record_wechat_contact_verification(
         self,
