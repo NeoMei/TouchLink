@@ -28,6 +28,8 @@ from app.db.models import (
 from app.main import create_app
 from app.services.wechat_ui_locator import device_exec_lock
 from app.services.wechat_verified_chat_prepare import (
+    FOLLOW_WAKE_FRESHNESS_MS,
+    FOLLOW_WAKE_MAX_PENDING,
     FOLLOW_WAKE_MAX_PER_WINDOW,
     VERIFIED_CHAT_FOLLOW_CAPABILITY,
     VERIFIED_CHAT_PREPARE_CAPABILITY,
@@ -534,6 +536,8 @@ async def test_follow_wake_positive_customer_operator_and_live_only(follow_wake_
     sub_id = follow_wake_env["sub_id"]
     db = follow_wake_env["db"]
 
+    device_exec_lock._owners.pop("dev-follow-01", None)
+    device_exec_lock._device_queues.pop("dev-follow-01", None)
     phone = _FollowSimPhone(follow_wake_env["ws_url"], "dev-follow-01", follow_wake_env["tok_follow"], _follow_caps())
     phone.contacts["wxid_wang_mgr"] = ("王经理", "wxid_wang_mgr")
     caplog.set_level(logging.INFO)
@@ -716,6 +720,8 @@ async def test_follow_wake_guards_capabilities_grants_credentials_and_ambiguity(
     finally:
         await legacy_phone.close()
 
+    device_exec_lock._owners.pop("dev-follow-01", None)
+    device_exec_lock._device_queues.pop("dev-follow-01", None)
     phone = _FollowSimPhone(follow_wake_env["ws_url"], "dev-follow-01", follow_wake_env["tok_follow"], _follow_caps())
     phone.contacts["wxid_wang_mgr"] = ("王经理", "wxid_wang_mgr")
     await phone.connect()
@@ -787,11 +793,39 @@ async def test_follow_wake_guards_capabilities_grants_credentials_and_ambiguity(
         phone.prepare_calls.clear()
         now_ms = int(time.time() * 1000)
         bad_payloads = [
-            {"pkg": "com.other.app", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
-            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "source_proof": "a11y_guess", "ts_ms": now_ms},
-            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "clone", "android_user_id": 999, "is_clone": True, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
-            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.other.app", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "a11y_guess", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "clone", "android_user_id": 999, "is_clone": True, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": "0", "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": False, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0.0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": None, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": 0, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": "false", "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": None, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
             {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": True, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "wechat_clone_slot": "clone", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "is_clone": True, "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "is_clone": "false", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "active_clone_slot": "clone", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle"},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": 0},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": None},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": False},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": int(time.time())},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": float(now_ms)},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms + 120_000},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms - 10_000},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms, "is_history": True},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms, "history_backfill": True},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms, "is_self_echo": True},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms, "stale": True},
+            {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms, "action": "removed"},
             {"pkg": "com.tencent.mm", "title": "VIP群(5)", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
             {"pkg": "com.tencent.mm", "title": "林女士", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms - 120_000},
             {"pkg": "com.tencent.mm", "title": "未知目标", "clone_slot": "primary", "android_user_id": 0, "is_group": False, "source_proof": "notification_listener_user_handle", "ts_ms": now_ms},
@@ -803,8 +837,34 @@ async def test_follow_wake_guards_capabilities_grants_credentials_and_ambiguity(
         ]
         for idx, pl in enumerate(bad_payloads):
             await phone.push_event("NOTIFICATION_RECEIVED", pl, req_id=f"bad_notif_{idx}")
+        await phone.push_event(
+            "NOTIFICATION_RECEIVED",
+            {
+                "pkg": "com.tencent.mm",
+                "title": "林女士",
+                "text": "LEGACY_SUMMARY_KEEP_301",
+                "clone_slot": "primary",
+                "android_user_id": 0,
+                "source_proof": "notification_listener_user_handle",
+                "ts_ms": 0,
+            },
+            req_id="legacy_summary_notif",
+        )
         await asyncio.sleep(0.25)
         assert phone.prepare_calls == []
+        async with db.session_factory() as session:
+            hints = list(
+                (
+                    await session.execute(
+                        select(WeChatCsInboundEvent).where(
+                            WeChatCsInboundEvent.subscription_id == sub_id,
+                            WeChatCsInboundEvent.event_type == "notification_hint",
+                            WeChatCsInboundEvent.raw_summary == "LEGACY_SUMMARY_KEEP_301",
+                        )
+                    )
+                ).scalars().all()
+            )
+            assert len(hints) == 1
 
         sess = ws_hub.get_session("dev-follow-01")
         assert sess is not None
@@ -880,6 +940,8 @@ async def test_follow_wake_coalesce_lock_recheck_and_rate_cap(follow_wake_env):
     db = follow_wake_env["db"]
     ws_hub = follow_wake_env["ws_hub"]
 
+    device_exec_lock._owners.pop("dev-follow-01", None)
+    device_exec_lock._device_queues.pop("dev-follow-01", None)
     phone = _FollowSimPhone(follow_wake_env["ws_url"], "dev-follow-01", follow_wake_env["tok_follow"], _follow_caps())
     await phone.connect()
     try:
@@ -971,3 +1033,304 @@ async def test_follow_wake_coalesce_lock_recheck_and_rate_cap(follow_wake_env):
         assert c
     finally:
         await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake_env, monkeypatch, caplog):
+    c: httpx.AsyncClient = follow_wake_env["client"]
+    hdr = follow_wake_env["hdr"]
+    sub_id = follow_wake_env["sub_id"]
+    db = follow_wake_env["db"]
+    ws_hub = follow_wake_env["ws_hub"]
+    caplog.set_level(logging.WARNING)
+
+    device_exec_lock._owners.pop("dev-follow-01", None)
+    device_exec_lock._device_queues.pop("dev-follow-01", None)
+    phone = _FollowSimPhone(follow_wake_env["ws_url"], "dev-follow-01", follow_wake_env["tok_follow"], _follow_caps())
+    phone2: _FollowSimPhone | None = None
+    await phone.connect()
+    try:
+        for i in range(10):
+            await _verify_customer(phone, name=f"客户{i}", wxid=f"wxid_cust_{i}", dedupe=f"ctv_q_{i}")
+        phone.prepare_calls.clear()
+
+        sess = ws_hub.get_session("dev-follow-01")
+        assert sess is not None
+        sess.connected_at = datetime.now(timezone.utc) - timedelta(minutes=2)
+
+        async with device_exec_lock.serial_hold("dev-follow-01", "hold:lock_expire"):
+            await phone.push_event(
+                "NOTIFICATION_RECEIVED",
+                {
+                    "pkg": "com.tencent.mm",
+                    "title": "客户0",
+                    "text": "WAIT_LOCK_EXPIRE_1",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "source_proof": "notification_listener_user_handle",
+                    "ts_ms": int(time.time() * 1000) - FOLLOW_WAKE_FRESHNESS_MS + 450,
+                },
+                req_id="wait_lock_expire_1",
+            )
+            await asyncio.sleep(0.65)
+        await asyncio.sleep(0.2)
+        assert phone.prepare_calls == []
+
+        async def _slow_event_job() -> None:
+            await asyncio.sleep(0.65)
+
+        assert ws_hub.enqueue_session_job("dev-follow-01", sess, _slow_event_job) is True
+        await phone.push_event(
+            "NOTIFICATION_RECEIVED",
+            {
+                "pkg": "com.tencent.mm",
+                "title": "客户0",
+                "text": "WAIT_EVENTQ_EXPIRE_202",
+                "clone_slot": "primary",
+                "wechat_clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "is_group": False,
+                "source_proof": "notification_listener_user_handle",
+                "ts_ms": int(time.time() * 1000) - FOLLOW_WAKE_FRESHNESS_MS + 450,
+            },
+            req_id="wait_eventq_expire_1",
+        )
+        await asyncio.sleep(0.9)
+        assert phone.prepare_calls == []
+        async with db.session_factory() as session:
+            hints = list(
+                (
+                    await session.execute(
+                        select(WeChatCsInboundEvent).where(
+                            WeChatCsInboundEvent.subscription_id == sub_id,
+                            WeChatCsInboundEvent.event_type == "notification_hint",
+                            WeChatCsInboundEvent.raw_summary == "WAIT_EVENTQ_EXPIRE_202",
+                        )
+                    )
+                ).scalars().all()
+            )
+            assert len(hints) == 1
+
+        async with device_exec_lock.serial_hold("dev-follow-01", "hold:cross_conn"):
+            await phone.push_event(
+                "NOTIFICATION_RECEIVED",
+                {
+                    "pkg": "com.tencent.mm",
+                    "title": "客户0",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "source_proof": "notification_listener_user_handle",
+                    "ts_ms": int(time.time() * 1000),
+                },
+                req_id="cross_conn_notif_1",
+            )
+            await asyncio.sleep(0.1)
+            await phone.close()
+            phone2 = _FollowSimPhone(follow_wake_env["ws_url"], "dev-follow-01", follow_wake_env["tok_follow"], _follow_caps())
+            await phone2.connect()
+            for i in range(10):
+                await _verify_customer(phone2, name=f"客户{i}", wxid=f"wxid_cust_{i}", dedupe=f"ctv_q2_{i}")
+            phone2.prepare_calls.clear()
+        await asyncio.sleep(0.25)
+        assert phone.prepare_calls == []
+        assert phone2.prepare_calls == []
+
+        async with device_exec_lock.serial_hold("dev-follow-01", "hold:revoke_grant"):
+            await phone2.push_event(
+                "NOTIFICATION_RECEIVED",
+                {
+                    "pkg": "com.tencent.mm",
+                    "title": "客户0",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "source_proof": "notification_listener_user_handle",
+                    "ts_ms": int(time.time() * 1000),
+                },
+                req_id="grant_revoke_in_queue",
+            )
+            await asyncio.sleep(0.1)
+            rev = await c.post("/api/v1/services/wechat-cs/superbots/revoke", headers=hdr, json={"subscription_id": sub_id})
+            assert rev.status_code == 200
+        await asyncio.sleep(0.25)
+        assert phone2.prepare_calls == []
+
+        dc = await c.post("/api/v1/services/wechat-cs/superbots/device")
+        assert dc.status_code == 200
+        ap = await c.post(
+            "/api/v1/services/wechat-cs/superbots/consent/approve",
+            headers=hdr,
+            json={"user_code": dc.json()["user_code"], "subscription_id": sub_id},
+        )
+        assert ap.status_code == 200
+        tk = await c.post("/api/v1/services/wechat-cs/superbots/poll", json={"device_code": dc.json()["device_code"]})
+        assert tk.status_code == 200
+
+        sess2 = ws_hub.get_session("dev-follow-01")
+        assert sess2 is not None
+        sess2.connected_at = datetime.now(timezone.utc) - timedelta(minutes=2)
+        sess2.follow_wake_recent_ts.clear()
+
+        async with device_exec_lock.serial_hold("dev-follow-01", "hold:backlog"):
+            now_ms = int(time.time() * 1000)
+            await phone2.push_event(
+                "NOTIFICATION_RECEIVED",
+                {
+                    "pkg": "com.tencent.mm",
+                    "title": "客户0",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "source_proof": "notification_listener_user_handle",
+                    "ts_ms": now_ms,
+                },
+                req_id="backlog_0",
+            )
+            await asyncio.sleep(0.05)
+            await phone2.push_event(
+                "NOTIFICATION_RECEIVED",
+                {
+                    "pkg": "com.tencent.mm",
+                    "title": "客户1",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "source_proof": "notification_listener_user_handle",
+                    "ts_ms": now_ms - FOLLOW_WAKE_FRESHNESS_MS + 400,
+                },
+                req_id="backlog_1_expire",
+            )
+            for idx in range(2, 8):
+                await phone2.push_event(
+                    "NOTIFICATION_RECEIVED",
+                    {
+                        "pkg": "com.tencent.mm",
+                        "title": f"客户{idx}",
+                        "clone_slot": "primary",
+                        "wechat_clone_slot": "primary",
+                        "android_user_id": 0,
+                        "is_clone": False,
+                        "is_group": False,
+                        "source_proof": "notification_listener_user_handle",
+                        "ts_ms": int(time.time() * 1000),
+                    },
+                    req_id=f"backlog_{idx}",
+                )
+            await phone2.push_event(
+                "NOTIFICATION_RECEIVED",
+                {
+                    "pkg": "com.tencent.mm",
+                    "title": "客户2",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "source_proof": "notification_listener_user_handle",
+                    "ts_ms": int(time.time() * 1000),
+                },
+                req_id="backlog_2_dup",
+            )
+            await phone2.push_event(
+                "NOTIFICATION_RECEIVED",
+                {
+                    "pkg": "com.tencent.mm",
+                    "title": "客户8",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "source_proof": "notification_listener_user_handle",
+                    "ts_ms": int(time.time() * 1000),
+                },
+                req_id="backlog_8_dropped",
+            )
+            await asyncio.sleep(0.05)
+            assert len(sess2.follow_wake_pending) == FOLLOW_WAKE_MAX_PENDING
+            await asyncio.sleep(0.55)
+        await _wait_prepare_count(phone2, 7, timeout=5.0)
+        await asyncio.sleep(0.25)
+        assert len(phone2.prepare_calls) == 7
+        assert [call["display_name"] for call in phone2.prepare_calls] == [
+            "客户0",
+            "客户2",
+            "客户3",
+            "客户4",
+            "客户5",
+            "客户6",
+            "客户7",
+        ]
+
+        caplog.clear()
+        orig_prepare = __import__(
+            "app.services.wechat_verified_chat_prepare",
+            fromlist=["prepare_verified_private_chat"],
+        ).prepare_verified_private_chat
+
+        async def _raise_secret_runtime(*args, **kwargs):
+            raise RuntimeError("DEVICE_BUSY:SECRET_HOLDER_XYZ_999")
+
+        async def _raise_secret_value(*args, **kwargs):
+            raise ValueError("SECRET_EXCEPTION_MSG_888")
+
+        import app.services.wechat_verified_chat_prepare as prep_mod
+
+        sess2.follow_wake_recent_ts.clear()
+        monkeypatch.setattr(prep_mod, "prepare_verified_private_chat", _raise_secret_runtime)
+        await phone2.push_event(
+            "NOTIFICATION_RECEIVED",
+            {
+                "pkg": "com.tencent.mm",
+                "title": "客户0",
+                "clone_slot": "primary",
+                "wechat_clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "is_group": False,
+                "source_proof": "notification_listener_user_handle",
+                "ts_ms": int(time.time() * 1000),
+            },
+            req_id="secret_err_1",
+        )
+        await asyncio.sleep(0.2)
+        monkeypatch.setattr(prep_mod, "prepare_verified_private_chat", _raise_secret_value)
+        await phone2.push_event(
+            "NOTIFICATION_RECEIVED",
+            {
+                "pkg": "com.tencent.mm",
+                "title": "客户1",
+                "clone_slot": "primary",
+                "wechat_clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "is_group": False,
+                "source_proof": "notification_listener_user_handle",
+                "ts_ms": int(time.time() * 1000),
+            },
+            req_id="secret_err_2",
+        )
+        await asyncio.sleep(0.2)
+        monkeypatch.setattr(prep_mod, "prepare_verified_private_chat", orig_prepare)
+        assert "SECRET_HOLDER_XYZ_999" not in caplog.text
+        assert "SECRET_EXCEPTION_MSG_888" not in caplog.text
+        assert "FOLLOW_WAKE_ERROR" in caplog.text
+    finally:
+        if phone2 is not None:
+            await phone2.close()
+        await phone.close()
+        device_exec_lock._owners.pop("dev-follow-01", None)
+        device_exec_lock._device_queues.pop("dev-follow-01", None)
