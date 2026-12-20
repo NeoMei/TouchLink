@@ -2491,6 +2491,125 @@ async def record_device_chat_backfill_event(
             and req_stable_id != cname
             and str(payload.get("identity_confidence") or "") == "verified_device"
         )
+
+        from app.db.models import WeChatCsOperatorPairing
+        from app.services.wechat_operator_relay import (
+            get_operator_relay_config,
+            is_operator_private_chat,
+        )
+
+        now = utcnow()
+        cfg = get_operator_relay_config(sub)
+        cur_bv = int(sub.binding_version or 1)
+        cur_relay_bv = int(cfg["relay_binding_version"])
+        cfg_op_wxid = (cfg.get("operator_wechat_id") or "").strip()
+        cfg_op_name = (cfg.get("operator_display_name") or "").strip()
+        op_wxids: set[str] = {cfg_op_wxid} if cfg_op_wxid else set()
+        op_names: set[str] = {cfg_op_name} if cfg_op_name else set()
+        missing_wxid_for_matched_name = bool(
+            cfg_op_name
+            and not cfg_op_wxid
+            and (cname.lower() == cfg_op_name.lower() or header_title.lower() == cfg_op_name.lower())
+        )
+
+        pairing_rows = list(
+            (
+                await session.execute(
+                    select(WeChatCsOperatorPairing).where(
+                        WeChatCsOperatorPairing.subscription_id == sub.id,
+                        WeChatCsOperatorPairing.status.in_(("pending", "device_verified", "blocked_unverified")),
+                    )
+                )
+            ).scalars().all()
+        )
+        for pairing in pairing_rows:
+            p_exp = _as_utc(pairing.expires_at)
+            if p_exp is not None and p_exp < now:
+                continue
+            if int(pairing.binding_version or 1) != cur_bv:
+                continue
+            if int(getattr(pairing, "relay_binding_version", 1) or 1) != cur_relay_bv:
+                continue
+            p_wxids = {
+                w
+                for w in (
+                    (pairing.expected_operator_wechat_id or "").strip(),
+                    (pairing.observed_sender_wechat_id or "").strip(),
+                    (pairing.observed_stable_contact_key or "").strip(),
+                )
+                if w
+            }
+            p_names = {
+                n
+                for n in (
+                    (pairing.expected_operator_display_name or "").strip(),
+                    (pairing.observed_sender_name or "").strip(),
+                )
+                if n
+            }
+            op_wxids.update(p_wxids)
+            op_names.update(p_names)
+            if any(n.lower() in (cname.lower(), header_title.lower()) for n in p_names) and not p_wxids:
+                missing_wxid_for_matched_name = True
+
+        req_role = str(payload.get("role") or "").strip().lower()
+        req_live_role = str(payload.get("live_role") or "").strip().lower()
+        req_is_operator = bool(payload.get("is_operator", False) or payload.get("is_manager", False))
+        req_sender_wxid = str(payload.get("sender_wechat_id") or "").strip()
+        req_target_wxid = str(payload.get("target_wechat_id") or payload.get("contact_wechat_id") or "").strip()
+        raw_customer_ref = str(payload.get("customer_ref") or "").strip()
+        ref_stable_id = raw_customer_ref[7:].strip() if raw_customer_ref.startswith("stable:") else raw_customer_ref
+        cand_wxids = {w for w in (req_stable_id, req_sender_wxid, req_target_wxid, ref_stable_id) if w}
+
+        explicit_operator_role = (
+            req_role in ("operator", "manager")
+            or req_live_role in ("operator", "manager")
+            or req_is_operator
+        )
+        wxid_matches_operator = bool(
+            (cand_wxids & op_wxids)
+            or cname in op_wxids
+            or header_title in op_wxids
+            or any(is_operator_private_chat(sub, sender_name="", sender_wechat_id=w) for w in cand_wxids)
+        )
+        msg_operator_hit = any(
+            isinstance(item, dict)
+            and (
+                str(item.get("role") or "").strip().lower() in ("operator", "manager")
+                or str(item.get("live_role") or "").strip().lower() in ("operator", "manager")
+                or bool(item.get("is_operator", False) or item.get("is_manager", False))
+                or str(item.get("sender_wechat_id") or "").strip() in op_wxids
+                or str(item.get("stable_contact_id") or "").strip() in op_wxids
+            )
+            for item in raw_msgs
+        )
+        op_names_lower = {n.lower() for n in op_names}
+        name_matches_operator = bool(
+            cname.lower() in op_names_lower
+            or header_title.lower() in op_names_lower
+            or is_operator_private_chat(sub, sender_name=cname, sender_wechat_id="")
+            or is_operator_private_chat(sub, sender_name=header_title, sender_wechat_id="")
+        )
+        verified_different_customer = bool(
+            req_is_verified_cand
+            and op_wxids
+            and not missing_wxid_for_matched_name
+            and req_stable_id not in op_wxids
+            and not (cand_wxids - {req_stable_id})
+        )
+        if (
+            explicit_operator_role
+            or wxid_matches_operator
+            or msg_operator_hit
+            or (name_matches_operator and not verified_different_customer)
+        ):
+            logger.warning("WECHAT_CHAT_BACKFILL rejected device=%s error_code=OPERATOR_ROLE_CONFLICT", device_id)
+            return {
+                "ok": False,
+                "error_code": "OPERATOR_ROLE_CONFLICT",
+                "error_detail": "内部客户经理私聊或未核实同名会话禁止作为客户历史补收，请先核实独立客户微信号",
+            }
+
         try:
             cust = await get_or_create_customer(
                 session,
@@ -2513,7 +2632,6 @@ async def record_device_chat_backfill_event(
                 "error_code": "STABLE_CONTACT_COLLISION",
                 "error_detail": "客户稳定微信号与既有档案冲突，已拒绝补收",
             }
-        cur_bv = int(sub.binding_version or 1)
         contact_verified = (
             not simulated
             and req_stable_verified
@@ -2535,7 +2653,6 @@ async def record_device_chat_backfill_event(
         cust_identity_scope = f"{cust.id}:{eff_stable_id}" if eff_stable_id else cust.id
         cust_hash = hashlib.sha256(cust_identity_scope.encode("utf-8")).hexdigest()[:12]
 
-        now = utcnow()
         ingested = 0
         deduped = 0
         skipped_outbound = 0
