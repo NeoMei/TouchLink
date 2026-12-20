@@ -814,6 +814,22 @@ async def record_device_notification_event(
                 await handle_operator_message_event(db, ws_hub, **divert)
             except Exception:
                 logger.warning("Failed to handle diverted operator relay notification for sub %s", divert["sub_id"])
+    if ws_hub is not None:
+        from app.services.wechat_verified_chat_prepare import maybe_schedule_verified_chat_follow_wake
+
+        try:
+            await maybe_schedule_verified_chat_follow_wake(
+                db,
+                ws_hub,
+                device_id=device_id,
+                payload=raw_payload,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Verified chat follow wake failed device=%s error_code=FOLLOW_WAKE_ERROR exc_type=%s",
+                device_id,
+                type(exc).__name__,
+            )
     return wake_sub_ids
 
 

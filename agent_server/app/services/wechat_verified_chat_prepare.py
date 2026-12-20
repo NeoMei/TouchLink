@@ -1,11 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 
-from app.db.models import Device, ServiceSubscription, WeChatCsCustomer, utcnow
+from sqlalchemy import select
+
+from app.db.models import (
+    Device,
+    ServiceSubscription,
+    User,
+    WeChatCsChannelGrant,
+    WeChatCsCustomer,
+    WeChatCsInboundEvent,
+    WeChatCsOperatorPairing,
+    utcnow,
+)
 from app.gateway.ws_hub import RpcCallError
 from app.services.wechat_cs_engine import is_valid_wechat_id
 from app.services.wechat_ui_locator import (
@@ -17,6 +30,15 @@ from app.services.wechat_ui_locator import (
 logger = logging.getLogger("agent_server.wechat_verified_chat_prepare")
 
 VERIFIED_CHAT_PREPARE_CAPABILITY = "wechat_verified_chat_prepare_v1"
+VERIFIED_CHAT_FOLLOW_CAPABILITY = "wechat_verified_chat_follow_v1"
+FOLLOW_NOTIFICATION_SOURCE_PROOF = "notification_listener_user_handle"
+FOLLOW_WAKE_FRESHNESS_MS = 60_000
+FOLLOW_WAKE_FUTURE_SKEW_MS = 30_000
+FOLLOW_WAKE_CONNECT_SKEW_MS = 5_000
+FOLLOW_WAKE_MAX_PENDING = 8
+FOLLOW_WAKE_WINDOW_SEC = 60.0
+FOLLOW_WAKE_MAX_PER_WINDOW = 10
+FOLLOW_WAKE_SAME_TARGET_COOLDOWN_SEC = 2.0
 WECHAT_PACKAGE = "com.tencent.mm"
 VALID_CONTACT_PROFILE_PROOFS = {
     "a11y_contact_profile",
@@ -560,6 +582,9 @@ async def prepare_verified_private_chat(
     role: str,
     rpc_timeout: float = 35.0,
     meta_out: dict[str, Any] | None = None,
+    resume_only: bool = False,
+    expected_ws_session_id: str = "",
+    expected_session: Any = None,
 ) -> tuple[bool, str, str, dict[str, Any]]:
     clean_role = (role or "").strip().lower()
     if clean_role not in ("customer", "operator"):
@@ -573,18 +598,35 @@ async def prepare_verified_private_chat(
         return False, "INVALID_PARAMS", "私聊核验准备参数不完整", {}
 
     async with device_exec_lock.ensure_serial_hold(device_id, f"prepare:{clean_sub}:{clean_role}"):
+        if not _is_same_active_session(
+            ws_hub,
+            device_id,
+            expected_ws_session_id=expected_ws_session_id,
+            expected_session=expected_session,
+        ):
+            return False, "DEVICE_OFFLINE", "绑定设备离线，无法执行私聊切换核验", {}
         sess = ws_hub.get_session(device_id) if ws_hub is not None else None
         if sess is None or not getattr(sess, "registered", False) or getattr(sess, "closed", False):
             return False, "DEVICE_OFFLINE", "绑定设备离线，无法执行私聊切换核验", {}
+        if resume_only and getattr(sess, "paused", False):
+            return False, "DEVICE_PAUSED", "绑定设备已暂停，无法执行通知唤醒", {}
 
         caps = {str(c).strip() for c in (getattr(sess, "capabilities", None) or []) if str(c).strip()}
         if "simulated_test_device" in caps:
             return False, "SIMULATED_IDENTITY_FORBIDDEN", "模拟测试设备禁止执行真机私聊核验切换", {}
         if VERIFIED_CHAT_PREPARE_CAPABILITY not in caps:
             return False, "DEVICE_CAPABILITY_UNSUPPORTED", "设备未声明私聊切换核验能力", {}
+        if resume_only and VERIFIED_CHAT_FOLLOW_CAPABILITY not in caps:
+            return False, "DEVICE_CAPABILITY_UNSUPPORTED", "设备未声明已核验私聊通知唤醒能力", {}
+
+        if getattr(sess, "follow_wake_last_target", None) != (clean_sub, clean_role, clean_stable):
+            if hasattr(sess, "follow_wake_last_target"):
+                sess.follow_wake_last_target = None
+            if hasattr(sess, "follow_wake_last_at_mono"):
+                sess.follow_wake_last_at_mono = 0.0
 
         expected_ws_session_id = getattr(sess, "ws_session_id", "")
-        rpc_params = {
+        rpc_params: dict[str, Any] = {
             "subscription_id": clean_sub,
             "binding_version": bv,
             "verified_wechat_id": clean_wxid,
@@ -592,6 +634,8 @@ async def prepare_verified_private_chat(
             "display_name": clean_name,
             "role": clean_role,
         }
+        if resume_only:
+            rpc_params["resume_only"] = True
         try:
             prep_res = await ws_hub.call_rpc(
                 device_id,
@@ -724,3 +768,601 @@ async def prepare_verified_private_chat(
         if meta_out is not None:
             meta_out["contact_verification_id"] = ctv_id
         return True, "", "", obs_dict
+
+
+def _has_live_follow_and_prepare_caps(dev: Device | None, ws_hub, device_id: str) -> bool:
+    if ws_hub is None or not device_id:
+        return False
+    sess = ws_hub.get_session(device_id)
+    if sess is None or not getattr(sess, "registered", False) or getattr(sess, "closed", False):
+        return False
+    if getattr(sess, "paused", False):
+        return False
+    if _is_simulated_device(dev, ws_hub, device_id):
+        return False
+    sess_caps = {str(c).strip() for c in (getattr(sess, "capabilities", None) or []) if str(c).strip()}
+    return VERIFIED_CHAT_PREPARE_CAPABILITY in sess_caps and VERIFIED_CHAT_FOLLOW_CAPABILITY in sess_caps
+
+
+def _is_follow_notification_ts_fresh(
+    ts_ms: Any,
+    sess: Any,
+    *,
+    now_ms: int | None = None,
+) -> bool:
+    if type(ts_ms) is not int:
+        return False
+    if ts_ms <= 1_000_000_000_000:
+        return False
+    cur_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    if cur_ms - ts_ms > FOLLOW_WAKE_FRESHNESS_MS:
+        return False
+    if ts_ms > cur_ms + FOLLOW_WAKE_FUTURE_SKEW_MS:
+        return False
+    conn_dt = _as_utc(getattr(sess, "connected_at", None))
+    if conn_dt is not None and ts_ms < int(conn_dt.timestamp() * 1000) - FOLLOW_WAKE_CONNECT_SKEW_MS:
+        return False
+    return True
+
+
+def _is_fresh_primary_single_chat_notification(
+    payload: dict[str, Any],
+    sess: Any,
+) -> tuple[bool, str, int]:
+    pkg_val = payload.get("pkg")
+    if not isinstance(pkg_val, str) or pkg_val.strip() != WECHAT_PACKAGE:
+        return False, "", 0
+    sp_val = payload.get("source_proof")
+    if not isinstance(sp_val, str) or sp_val.strip() != FOLLOW_NOTIFICATION_SOURCE_PROOF:
+        return False, "", 0
+    if "is_clone" in payload and payload.get("is_clone") is not False:
+        return False, "", 0
+    raw_slot_val = payload.get("wechat_clone_slot")
+    alt_slot_val = payload.get("clone_slot")
+    raw_slot = raw_slot_val.strip().lower() if isinstance(raw_slot_val, str) else ""
+    alt_slot = alt_slot_val.strip().lower() if isinstance(alt_slot_val, str) else ""
+    if ("wechat_clone_slot" in payload and raw_slot != "primary") or ("clone_slot" in payload and alt_slot != "primary"):
+        return False, "", 0
+    if raw_slot != "primary" and alt_slot != "primary":
+        return False, "", 0
+    if "active_clone_slot" in payload:
+        active_slot_val = payload.get("active_clone_slot")
+        if not isinstance(active_slot_val, str) or active_slot_val.strip().lower() != "primary":
+            return False, "", 0
+    if "android_user_id" not in payload:
+        return False, "", 0
+    raw_uid = payload.get("android_user_id")
+    if type(raw_uid) is not int or raw_uid != 0:
+        return False, "", 0
+    if "user_id" in payload and payload.get("user_id") is not None:
+        raw_alt_uid = payload.get("user_id")
+        if type(raw_alt_uid) is not int or raw_alt_uid != 0:
+            return False, "", 0
+    if payload.get("is_group") is not False:
+        return False, "", 0
+    if any(bool(payload.get(k)) for k in ("is_history", "history_backfill", "is_self_echo", "stale")):
+        return False, "", 0
+    if str(payload.get("identity_confidence") or "").strip().lower() == "simulated":
+        return False, "", 0
+    action_val = payload.get("action")
+    if isinstance(action_val, str) and action_val.strip().lower() in ("removed", "cancel", "cancelled", "cleared"):
+        return False, "", 0
+    raw_ts = payload.get("ts_ms")
+    if not _is_follow_notification_ts_fresh(raw_ts, sess):
+        return False, "", 0
+    title_val = payload.get("title")
+    clean_title = title_val.strip() if isinstance(title_val, str) else ""
+    if not clean_title or clean_title in ("微信", "WeChat") or _GROUP_TITLE_SUFFIX_RE.search(clean_title):
+        return False, "", 0
+    return True, clean_title, raw_ts
+
+
+async def _has_valid_superbots_grant(
+    session,
+    sub: ServiceSubscription,
+    dev: Device | None,
+    *,
+    now: datetime,
+) -> bool:
+    from app.services.wechat_cs_superbots import (
+        _grant_matches_subscription,
+        _validate_superbots_device,
+    )
+
+    grant = (
+        await session.execute(
+            select(WeChatCsChannelGrant)
+            .where(
+                WeChatCsChannelGrant.subscription_id == sub.id,
+                WeChatCsChannelGrant.revoked_at.is_(None),
+                WeChatCsChannelGrant.active_subscription_id == sub.id,
+                WeChatCsChannelGrant.provider == "superbots",
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if grant is None:
+        return False
+    ok, _ = _grant_matches_subscription(grant, sub, now=now)
+    if not ok:
+        return False
+    user = await session.get(User, grant.user_id)
+    if user is None or user.status != "active":
+        return False
+    valid_dev, err_code, _ = await _validate_superbots_device(session, user=user, sub=sub)
+    if dev is None or valid_dev is None or err_code or valid_dev.id != dev.id:
+        return False
+    return True
+
+
+async def _resolve_verified_follow_target(
+    db,
+    ws_hub,
+    *,
+    device_id: str,
+    clean_title: str,
+    expected_sub_id: str = "",
+    expected_role: str = "",
+    expected_stable_contact_id: str = "",
+    expected_binding_version: int = 0,
+    expected_session: Any = None,
+    expected_ws_session_id: str = "",
+) -> dict[str, Any] | None:
+    from app.services.wechat_operator_relay import get_operator_relay_config
+
+    if not device_id or not clean_title:
+        return None
+    if not _is_same_active_session(
+        ws_hub,
+        device_id,
+        expected_ws_session_id=expected_ws_session_id,
+        expected_session=expected_session,
+    ):
+        return None
+    async with db.session_factory() as session:
+        dev = await session.get(Device, device_id)
+        if dev is None or dev.status == "paused" or not _has_live_follow_and_prepare_caps(dev, ws_hub, device_id):
+            return None
+        subs = list(
+            (
+                await session.execute(
+                    select(ServiceSubscription).where(
+                        ServiceSubscription.service_code == "wechat_cs",
+                        ServiceSubscription.status == "active",
+                        ServiceSubscription.channel_type == "device_wechat",
+                        ServiceSubscription.bound_device_id == device_id,
+                    ).order_by(ServiceSubscription.id)
+                )
+            ).scalars().all()
+        )
+        primary_subs = [s for s in subs if (s.wechat_clone_slot or "primary").strip() == "primary"]
+        if len(primary_subs) != 1:
+            return None
+        sub = primary_subs[0]
+        now = utcnow()
+        if not _is_primary_sub_ready(sub, device_id, now=now):
+            return None
+        cur_bv = int(sub.binding_version or 1)
+        verified_wxid = (sub.wechat_id or "").strip()
+        if expected_sub_id and sub.id != expected_sub_id:
+            return None
+        if expected_binding_version > 0 and cur_bv != expected_binding_version:
+            return None
+        if not await _has_valid_superbots_grant(session, sub, dev, now=now):
+            return None
+        if (
+            ws_hub.get_wechat_login_verification(
+                device_id,
+                sub.id,
+                binding_version=cur_bv,
+                wechat_id=verified_wxid,
+                clone_slot="primary",
+            )
+            is None
+        ):
+            return None
+
+        cfg = get_operator_relay_config(sub)
+        op_wxid = (
+            str(cfg.get("operator_wechat_id") or "").strip()
+            if (cfg.get("enabled") and cfg.get("binding_state") == "bound")
+            else ""
+        )
+        op_name_match = bool(
+            cfg.get("enabled")
+            and cfg.get("binding_state") == "bound"
+            and str(cfg.get("operator_display_name") or "").strip() == clean_title
+        )
+
+        cust_rows = list(
+            (
+                await session.execute(
+                    select(WeChatCsCustomer).where(
+                        WeChatCsCustomer.subscription_id == sub.id,
+                        WeChatCsCustomer.customer_name == clean_title,
+                    )
+                )
+            ).scalars().all()
+        )
+        if len(cust_rows) > 1 or (len(cust_rows) >= 1 and op_name_match):
+            return None
+
+        if len(cust_rows) == 1:
+            if expected_role and expected_role != "customer":
+                return None
+            cust = cust_rows[0]
+            if not is_verified_customer_prepare_eligible(
+                sub=sub,
+                cust=cust,
+                dev=dev,
+                ws_hub=ws_hub,
+                device_id=device_id,
+                operator_wechat_id=op_wxid,
+                now=now,
+            ):
+                return None
+            stable_id = (cust.stable_contact_id or "").strip()
+            if expected_stable_contact_id and stable_id != expected_stable_contact_id:
+                return None
+            ctv_events = list(
+                (
+                    await session.execute(
+                        select(WeChatCsInboundEvent).where(
+                            WeChatCsInboundEvent.subscription_id == sub.id,
+                            WeChatCsInboundEvent.event_type == "contact_verified",
+                            WeChatCsInboundEvent.device_id == device_id,
+                            WeChatCsInboundEvent.binding_version == cur_bv,
+                            WeChatCsInboundEvent.customer_id == cust.id,
+                        )
+                    )
+                ).scalars().all()
+            )
+            if not any(
+                isinstance(ev.meta_json, dict)
+                and ev.meta_json.get("live_role") == "customer"
+                and ev.meta_json.get("stable_contact_id") == stable_id
+                and ev.meta_json.get("verified_wechat_id") == verified_wxid
+                and ev.meta_json.get("wechat_clone_slot") == "primary"
+                and ev.meta_json.get("real_device") is True
+                for ev in ctv_events
+            ):
+                return None
+            if not _is_same_active_session(
+                ws_hub,
+                device_id,
+                expected_ws_session_id=expected_ws_session_id,
+                expected_session=expected_session,
+            ) or not ws_hub.has_active_wechat_contact_verification(
+                device_id,
+                subscription_id=sub.id,
+                binding_version=cur_bv,
+                verified_wechat_id=verified_wxid,
+                stable_contact_id=stable_id,
+                contact_display_name=clean_title,
+                live_role="customer",
+                clone_slot="primary",
+            ):
+                return None
+            return {
+                "device_id": device_id,
+                "subscription_id": sub.id,
+                "binding_version": cur_bv,
+                "verified_wechat_id": verified_wxid,
+                "expected_wechat_account_name": (sub.wechat_account_name or "").strip(),
+                "stable_contact_id": stable_id,
+                "display_name": clean_title,
+                "role": "customer",
+            }
+
+        if not op_name_match:
+            return None
+        if expected_role and expected_role != "operator":
+            return None
+        if not is_verified_operator_prepare_eligible(
+            sub=sub,
+            cfg=cfg,
+            dev=dev,
+            ws_hub=ws_hub,
+            device_id=device_id,
+            allow_device_verified_pairing=False,
+            now=now,
+        ):
+            return None
+        if expected_stable_contact_id and op_wxid != expected_stable_contact_id:
+            return None
+        pair_rows = list(
+            (
+                await session.execute(
+                    select(WeChatCsOperatorPairing)
+                    .where(
+                        WeChatCsOperatorPairing.subscription_id == sub.id,
+                        WeChatCsOperatorPairing.status == "confirmed",
+                        WeChatCsOperatorPairing.binding_version == cur_bv,
+                        WeChatCsOperatorPairing.observed_device_id == device_id,
+                    )
+                    .order_by(WeChatCsOperatorPairing.confirmed_at.desc())
+                )
+            ).scalars().all()
+        )
+        if not any(
+            row.confirmed_at is not None
+            and (row.observed_clone_slot or "").strip() == "primary"
+            and (row.observed_identity_confidence or "").strip() == "verified_device"
+            and (row.observed_sender_wechat_id or "").strip() == op_wxid
+            and int(getattr(row, "relay_binding_version", 1) or 1) + 1 == int(cfg["relay_binding_version"])
+            and bool((row.test_notice_id or "").strip())
+            and (row.test_notice_status or "").strip() in ("ui_displayed", "unknown")
+            and (row.observed_sender_name or row.expected_operator_display_name or "").strip() == clean_title
+            for row in pair_rows
+        ):
+            return None
+        if not _is_same_active_session(
+            ws_hub,
+            device_id,
+            expected_ws_session_id=expected_ws_session_id,
+            expected_session=expected_session,
+        ) or not ws_hub.has_active_wechat_contact_verification(
+            device_id,
+            subscription_id=sub.id,
+            binding_version=cur_bv,
+            verified_wechat_id=verified_wxid,
+            stable_contact_id=op_wxid,
+            contact_display_name=clean_title,
+            live_role="operator",
+            clone_slot="primary",
+        ):
+            return None
+        return {
+            "device_id": device_id,
+            "subscription_id": sub.id,
+            "binding_version": cur_bv,
+            "verified_wechat_id": verified_wxid,
+            "expected_wechat_account_name": (sub.wechat_account_name or "").strip(),
+            "stable_contact_id": op_wxid,
+            "display_name": clean_title,
+            "role": "operator",
+        }
+
+
+async def maybe_schedule_verified_chat_follow_wake(
+    db,
+    ws_hub,
+    *,
+    device_id: str,
+    payload: dict[str, Any],
+) -> bool:
+    if ws_hub is None or not device_id or not isinstance(payload, dict):
+        return False
+    sess = ws_hub.get_session(device_id)
+    if sess is None or not getattr(sess, "registered", False) or getattr(sess, "closed", False) or getattr(sess, "paused", False):
+        return False
+    expected_ws_session_id = getattr(sess, "ws_session_id", "")
+    sess_caps = {str(c).strip() for c in (getattr(sess, "capabilities", None) or []) if str(c).strip()}
+    if (
+        VERIFIED_CHAT_FOLLOW_CAPABILITY not in sess_caps
+        or VERIFIED_CHAT_PREPARE_CAPABILITY not in sess_caps
+        or "simulated_test_device" in sess_caps
+    ):
+        return False
+    ok_notif, clean_title, notif_ts_ms = _is_fresh_primary_single_chat_notification(payload, sess)
+    if not ok_notif:
+        return False
+    plan = await _resolve_verified_follow_target(
+        db,
+        ws_hub,
+        device_id=device_id,
+        clean_title=clean_title,
+        expected_session=sess,
+        expected_ws_session_id=expected_ws_session_id,
+    )
+    if plan is None:
+        return False
+    if (
+        not _is_same_active_session(
+            ws_hub,
+            device_id,
+            expected_ws_session_id=expected_ws_session_id,
+            expected_session=sess,
+        )
+        or not getattr(sess, "registered", False)
+        or getattr(sess, "paused", False)
+        or not _is_follow_notification_ts_fresh(notif_ts_ms, sess)
+    ):
+        return False
+    plan["ts_ms"] = notif_ts_ms
+    plan["ws_session_id"] = expected_ws_session_id
+
+    key = (plan["subscription_id"], plan["role"], plan["stable_contact_id"])
+    now_mono = time.monotonic()
+    while sess.follow_wake_recent_ts and (now_mono - sess.follow_wake_recent_ts[0]) >= FOLLOW_WAKE_WINDOW_SEC:
+        sess.follow_wake_recent_ts.popleft()
+    if len(sess.follow_wake_recent_ts) >= FOLLOW_WAKE_MAX_PER_WINDOW:
+        return False
+    if (
+        sess.follow_wake_last_target == key
+        and (now_mono - sess.follow_wake_last_at_mono) < FOLLOW_WAKE_SAME_TARGET_COOLDOWN_SEC
+        and not sess.follow_wake_pending
+    ):
+        return False
+    now_ms = int(time.time() * 1000)
+    stale_keys = [
+        k
+        for k, v in sess.follow_wake_pending.items()
+        if v.get("ws_session_id") != expected_ws_session_id
+        or not _is_follow_notification_ts_fresh(v.get("ts_ms"), sess, now_ms=now_ms)
+    ]
+    for k in stale_keys:
+        sess.follow_wake_pending.pop(k, None)
+    if key in sess.follow_wake_pending:
+        existing_ts = int(sess.follow_wake_pending[key].get("ts_ms") or 0)
+        if notif_ts_ms < existing_ts:
+            plan["ts_ms"] = existing_ts
+        sess.follow_wake_pending[key] = plan
+        return True
+    if len(sess.follow_wake_pending) >= FOLLOW_WAKE_MAX_PENDING:
+        return False
+    sess.follow_wake_pending[key] = plan
+    if sess.follow_wake_scheduled:
+        return True
+    sess.follow_wake_scheduled = True
+
+    async def _run_follow_wake_loop() -> None:
+        try:
+            while True:
+                if (
+                    not _is_same_active_session(
+                        ws_hub,
+                        device_id,
+                        expected_ws_session_id=expected_ws_session_id,
+                        expected_session=sess,
+                    )
+                    or not getattr(sess, "registered", False)
+                    or getattr(sess, "paused", False)
+                ):
+                    sess.follow_wake_pending.clear()
+                    break
+                cur_mono = time.monotonic()
+                while sess.follow_wake_recent_ts and (cur_mono - sess.follow_wake_recent_ts[0]) >= FOLLOW_WAKE_WINDOW_SEC:
+                    sess.follow_wake_recent_ts.popleft()
+                if len(sess.follow_wake_recent_ts) >= FOLLOW_WAKE_MAX_PER_WINDOW:
+                    sess.follow_wake_pending.clear()
+                    break
+                pop_now_ms = int(time.time() * 1000)
+                stale_keys = [
+                    k
+                    for k, v in sess.follow_wake_pending.items()
+                    if v.get("ws_session_id") != expected_ws_session_id
+                    or not _is_follow_notification_ts_fresh(v.get("ts_ms"), sess, now_ms=pop_now_ms)
+                ]
+                for k in stale_keys:
+                    sess.follow_wake_pending.pop(k, None)
+                if not sess.follow_wake_pending:
+                    break
+                wait_ev = sess.verify_done_events.get(sess.verify_seq) if sess.verify_seq else None
+                if wait_ev is not None:
+                    await wait_ev.wait()
+                    continue
+                queued_plan: dict[str, Any] | None = None
+                next_key: tuple[str, str, str] | None = None
+                try:
+                    async with device_exec_lock.ensure_serial_hold(
+                        device_id,
+                        f"follow_wake:{expected_ws_session_id[:12]}",
+                    ):
+                        if (
+                            not _is_same_active_session(
+                                ws_hub,
+                                device_id,
+                                expected_ws_session_id=expected_ws_session_id,
+                                expected_session=sess,
+                            )
+                            or not getattr(sess, "registered", False)
+                            or getattr(sess, "paused", False)
+                        ):
+                            sess.follow_wake_pending.clear()
+                            continue
+                        lock_now_ms = int(time.time() * 1000)
+                        while sess.follow_wake_pending:
+                            cand_key = next(iter(sess.follow_wake_pending))
+                            cand_plan = sess.follow_wake_pending.pop(cand_key)
+                            if (
+                                cand_plan.get("ws_session_id") == expected_ws_session_id
+                                and _is_follow_notification_ts_fresh(cand_plan.get("ts_ms"), sess, now_ms=lock_now_ms)
+                            ):
+                                next_key = cand_key
+                                queued_plan = cand_plan
+                                break
+                        if queued_plan is None or next_key is None:
+                            continue
+                        verified_plan = await _resolve_verified_follow_target(
+                            db,
+                            ws_hub,
+                            device_id=device_id,
+                            clean_title=queued_plan["display_name"],
+                            expected_sub_id=queued_plan["subscription_id"],
+                            expected_role=queued_plan["role"],
+                            expected_stable_contact_id=queued_plan["stable_contact_id"],
+                            expected_binding_version=int(queued_plan["binding_version"]),
+                            expected_session=sess,
+                            expected_ws_session_id=expected_ws_session_id,
+                        )
+                        if verified_plan is None:
+                            continue
+                        if (
+                            not _is_same_active_session(
+                                ws_hub,
+                                device_id,
+                                expected_ws_session_id=expected_ws_session_id,
+                                expected_session=sess,
+                            )
+                            or not getattr(sess, "registered", False)
+                            or getattr(sess, "paused", False)
+                            or not _is_follow_notification_ts_fresh(queued_plan.get("ts_ms"), sess)
+                        ):
+                            continue
+                        now_exec = time.monotonic()
+                        while sess.follow_wake_recent_ts and (now_exec - sess.follow_wake_recent_ts[0]) >= FOLLOW_WAKE_WINDOW_SEC:
+                            sess.follow_wake_recent_ts.popleft()
+                        if len(sess.follow_wake_recent_ts) >= FOLLOW_WAKE_MAX_PER_WINDOW:
+                            sess.follow_wake_pending.clear()
+                            continue
+                        sess.follow_wake_recent_ts.append(now_exec)
+                        sess.follow_wake_last_target = next_key
+                        sess.follow_wake_last_at_mono = now_exec
+                        ok_prep, err_code, _, _ = await prepare_verified_private_chat(
+                            ws_hub,
+                            device_id=device_id,
+                            subscription_id=verified_plan["subscription_id"],
+                            binding_version=int(verified_plan["binding_version"]),
+                            verified_wechat_id=verified_plan["verified_wechat_id"],
+                            expected_wechat_account_name=verified_plan["expected_wechat_account_name"],
+                            stable_contact_id=verified_plan["stable_contact_id"],
+                            display_name=verified_plan["display_name"],
+                            role=verified_plan["role"],
+                            resume_only=True,
+                            expected_ws_session_id=expected_ws_session_id,
+                            expected_session=sess,
+                        )
+                        if not ok_prep:
+                            safe_err_code = (
+                                err_code
+                                if _SAFE_ERROR_CODE_RE.match(str(err_code or ""))
+                                else "PREPARE_PRIVATE_CHAT_FAILED"
+                            )
+                            logger.warning(
+                                "Verified chat follow prepare skipped device=%s sub=%s role=%s error_code=%s",
+                                device_id,
+                                verified_plan["subscription_id"],
+                                verified_plan["role"],
+                                safe_err_code,
+                            )
+                except Exception as exc:
+                    raw_code = str(exc).split(":", 1)[0].strip() if isinstance(exc, RuntimeError) else ""
+                    safe_code = raw_code if _SAFE_ERROR_CODE_RE.match(raw_code) else "FOLLOW_WAKE_ERROR"
+                    logger.warning(
+                        "Verified chat follow wake skipped device=%s sub=%s role=%s error_code=%s exc_type=%s",
+                        device_id,
+                        (queued_plan or {}).get("subscription_id", ""),
+                        (queued_plan or {}).get("role", ""),
+                        safe_code,
+                        type(exc).__name__,
+                    )
+                await asyncio.sleep(0)
+        finally:
+            sess.follow_wake_scheduled = False
+            if (
+                not _is_same_active_session(
+                    ws_hub,
+                    device_id,
+                    expected_ws_session_id=expected_ws_session_id,
+                    expected_session=sess,
+                )
+                or getattr(sess, "paused", False)
+            ):
+                sess.follow_wake_pending.clear()
+
+    if not ws_hub.schedule_follow_wake_job(device_id, sess, _run_follow_wake_loop):
+        sess.follow_wake_scheduled = False
+        sess.follow_wake_pending.pop(key, None)
+        return False
+    return True

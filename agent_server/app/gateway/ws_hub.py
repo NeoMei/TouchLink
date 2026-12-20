@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextvars
 import logging
 import time
@@ -61,6 +62,12 @@ class DeviceSession:
     verify_worker_task: asyncio.Task[None] | None = None
     verify_seq: int = 0
     verify_done_events: dict[int, asyncio.Event] = field(default_factory=dict)
+    follow_wake_pending: dict[tuple[str, str, str], dict[str, Any]] = field(default_factory=dict)
+    follow_wake_scheduled: bool = False
+    follow_wake_task: asyncio.Task[None] | None = None
+    follow_wake_recent_ts: deque[float] = field(default_factory=deque)
+    follow_wake_last_target: tuple[str, str, str] | None = None
+    follow_wake_last_at_mono: float = 0.0
     closed: bool = False
 
 
@@ -249,6 +256,15 @@ class DeviceWsHub:
         for ev in sess.verify_done_events.values():
             ev.set()
         sess.verify_done_events.clear()
+        sess.follow_wake_pending.clear()
+        sess.follow_wake_scheduled = False
+        ftask = sess.follow_wake_task
+        sess.follow_wake_task = None
+        if ftask is not None and not ftask.done():
+            ftask.cancel()
+        sess.follow_wake_recent_ts.clear()
+        sess.follow_wake_last_target = None
+        sess.follow_wake_last_at_mono = 0.0
 
     def _resolve_active_session(
         self,
@@ -314,6 +330,40 @@ class DeviceWsHub:
             session.event_queue.put_nowait(_barrier_job)
         else:
             session.event_queue.put_nowait(job_factory)
+        return True
+
+    def schedule_follow_wake_job(
+        self,
+        device_id: str,
+        session: DeviceSession,
+        job_factory: Callable[[], Awaitable[None]],
+    ) -> bool:
+        if session.closed or self._sessions.get(device_id) is not session:
+            return False
+        if session.follow_wake_task is not None and not session.follow_wake_task.done():
+            return True
+
+        async def _run_follow_worker() -> None:
+            token = _ACTIVE_WS_WORKER_SESSION.set((device_id, session.ws_session_id))
+            try:
+                await job_factory()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Follow wake worker failed for device %s (error_code=FOLLOW_WAKE_WORKER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+            finally:
+                _ACTIVE_WS_WORKER_SESSION.reset(token)
+                if session.follow_wake_task is asyncio.current_task():
+                    session.follow_wake_task = None
+
+        session.follow_wake_task = asyncio.create_task(
+            _run_follow_worker(),
+            name=f"ws-follow-wake-{device_id}",
+        )
         return True
 
     def enqueue_contact_verify_job(
@@ -725,6 +775,38 @@ class DeviceWsHub:
             and int(item.get("binding_version") or 0) == int(binding_version)
             and item.get("verified_wechat_id") == wechat_id
             and item.get("ws_session_id") == sess.ws_session_id
+        )
+
+    def has_active_wechat_contact_verification(
+        self,
+        device_id: str,
+        *,
+        subscription_id: str,
+        binding_version: int,
+        verified_wechat_id: str,
+        stable_contact_id: str,
+        contact_display_name: str,
+        live_role: str,
+        clone_slot: str = "primary",
+    ) -> bool:
+        sess = self._sessions.get(device_id)
+        if sess is None or not sess.registered or sess.closed:
+            return False
+        now = self._now()
+        self._prune_expired_verifications(sess, now)
+        return any(
+            item.get("ws_session_id") == sess.ws_session_id
+            and item.get("device_id") == device_id
+            and item.get("subscription_id") == subscription_id
+            and int(item.get("binding_version") or 0) == int(binding_version)
+            and item.get("verified_wechat_id") == verified_wechat_id
+            and item.get("wechat_clone_slot") == clone_slot
+            and item.get("live_role") == live_role
+            and item.get("stable_contact_id") == stable_contact_id
+            and item.get("contact_display_name") == contact_display_name
+            and str(item.get("source_proof") or "").strip()
+            in ("a11y_contact_profile", "media_projection_contact_profile")
+            for item in sess.wechat_contact_verifications.values()
         )
 
     async def send_session_raw(
