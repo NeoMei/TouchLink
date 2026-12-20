@@ -1,0 +1,558 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import HTTPException
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.security import constant_time_equals
+from app.db.models import (
+    Device,
+    ServiceSubscription,
+    User,
+    WeChatCsChannelGrant,
+    WeChatCsManagedDeviceAssignment,
+    resolve_device_type,
+    utcnow,
+)
+from app.services.wechat_cs_engine import list_user_wechat_cs_subscriptions, record_audit_log
+from app.services.wechat_cs_superbots import is_valid_wechat_id, reconcile_active_grant_for_sub
+
+MANAGED_PROFILE_CAPABILITY = "wechat_managed_profile_v1"
+SHARED_POOL_NAMES = {"shared", "public", "shared_pool"}
+SYNC_NOTICE_TEXT = "只把当前客服微信的资料同步给绑定手机，不共享个人账号或登录凭据。"
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _validate_assignment_device(
+    *,
+    user: User | None,
+    sub: ServiceSubscription,
+    dev: Device | None,
+) -> tuple[str, str]:
+    if user is None or user.status != "active":
+        return "USER_INACTIVE", "当前账号状态不可用，无法同步受管手机配置"
+    if sub.user_id != user.id:
+        return "SUBSCRIPTION_FORBIDDEN", "当前账号无权操作该微信客服实例"
+    if dev is None:
+        return "DEVICE_NOT_FOUND", "绑定的手机设备不存在或已失效，请重新绑定本人名下受管手机"
+
+    pool_l = (dev.pool_name or "").strip().lower()
+    if resolve_device_type(dev) != "phone" or pool_l == "clean_hw":
+        return "ESP32_NOT_SUPPORTED", "仅支持受管 Android 手机，不支持 ESP32 硬件节点"
+
+    dev_owner = (dev.owner_user_id or "").strip()
+    if not dev_owner or pool_l in SHARED_POOL_NAMES:
+        return "SHARED_DEVICE_NOT_SUPPORTED", "不支持共享设备或未确认归属的公共池设备，请更换为本人名下专属手机"
+
+    if dev_owner != sub.user_id or dev_owner != user.id:
+        return "DEVICE_OWNERSHIP_MISMATCH", "所选手机设备的归属人与当前服务所有者不一致，无法同步配置"
+
+    eff_tenant = (sub.tenant_id or user.tenant_id or "").strip()
+    dev_tenant = (dev.tenant_id or "").strip()
+    if dev_tenant and dev_tenant != eff_tenant:
+        return "DEVICE_TENANT_MISMATCH", "手机设备所属团队与当前账号不一致，无法确认归属"
+
+    caps = (
+        {str(c).strip() for c in dev.capabilities if str(c).strip()}
+        if isinstance(dev.capabilities, (list, tuple, set))
+        else set()
+    )
+    if MANAGED_PROFILE_CAPABILITY not in caps:
+        return (
+            "DEVICE_CAPABILITY_UNSUPPORTED",
+            "当前手机端未声明主微信同步能力，请先更新手机端 App 并重新接入后再启用",
+        )
+
+    return "", ""
+
+
+async def evaluate_device_assignment_eligibility(
+    session: AsyncSession,
+    *,
+    user: User,
+    sub: ServiceSubscription,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    cur = _as_utc(now) or utcnow()
+    blockers: list[dict[str, str]] = []
+
+    if user.status != "active":
+        blockers.append({"code": "USER_INACTIVE", "field": "user", "message": "当前账号状态异常，暂不可操作"})
+
+    if sub.user_id != user.id:
+        blockers.append({"code": "SUBSCRIPTION_FORBIDDEN", "field": "ownership", "message": "当前账号无权管理该微信客服实例"})
+
+    if sub.service_code != "wechat_cs" or (sub.channel_type or "device_wechat") != "device_wechat":
+        blockers.append({"code": "CHANNEL_UNSUPPORTED", "field": "channel", "message": "当前客服通道暂不支持同步到受管手机"})
+
+    exp = _as_utc(sub.expires_at)
+    if sub.status != "active" or (exp is not None and exp <= cur):
+        blockers.append({"code": "SUBSCRIPTION_INACTIVE", "field": "status", "message": "客服订阅未启用或已到期，请先恢复订阅后再同步"})
+
+    if sub.mode not in ("external_mcp", "hybrid") or not bool(getattr(sub, "external_reply_only", False)):
+        blockers.append({"code": "NOT_EXTERNAL_ONLY", "field": "mode", "message": "请先切换为外部接待并开启仅外部决策模式"})
+
+    if (sub.active_agent_session_id or "").strip():
+        blockers.append({"code": "OCCUPIED_BY_MCP_AGENT", "field": "occupancy", "message": "当前客服实例已被其他外部智能体占用，请先断开后再操作"})
+
+    if (sub.wechat_clone_slot or "primary") != "primary":
+        blockers.append({"code": "PRIMARY_SLOT_REQUIRED", "field": "slot", "message": "仅支持下发本机主微信客服配置，不支持微信双开分身槽位"})
+
+    if not is_valid_wechat_id(sub.wechat_id):
+        blockers.append({"code": "INVALID_WECHAT_ID", "field": "wechat", "message": "缺少完整有效的客服微信号，请先补全真实微信号"})
+
+    dev_id = (sub.bound_device_id or "").strip()
+    dev: Device | None = None
+    if not dev_id:
+        blockers.append({"code": "MISSING_BOUND_DEVICE", "field": "device", "message": "请先为该客服实例绑定一台本人名下的受管手机"})
+    else:
+        dev = await session.get(Device, dev_id, populate_existing=True)
+        dev_err_code, dev_err_msg = _validate_assignment_device(user=user, sub=sub, dev=dev)
+        if dev_err_code:
+            blockers.append({"code": dev_err_code, "field": "device", "message": dev_err_msg})
+
+    if dev_id:
+        other_primary_rows = list(
+            (
+                await session.execute(
+                    select(ServiceSubscription).where(
+                        ServiceSubscription.service_code == "wechat_cs",
+                        ServiceSubscription.status == "active",
+                        ServiceSubscription.bound_device_id == dev_id,
+                        ServiceSubscription.wechat_clone_slot == "primary",
+                        ServiceSubscription.id != sub.id,
+                    )
+                )
+            ).scalars().all()
+        )
+        active_other_primary = [
+            s
+            for s in other_primary_rows
+            if _as_utc(s.expires_at) is None or _as_utc(s.expires_at) > cur
+        ]
+        if active_other_primary:
+            blockers.append(
+                {
+                    "code": "PRIMARY_ACCOUNT_NOT_UNIQUE",
+                    "field": "slot",
+                    "message": "该手机的主微信槽位存在多个有效客服实例，仅支持唯一有效主号时同步",
+                }
+            )
+
+        other_assignment = (
+            await session.execute(
+                select(WeChatCsManagedDeviceAssignment.id)
+                .where(
+                    WeChatCsManagedDeviceAssignment.active_device_id == dev_id,
+                    WeChatCsManagedDeviceAssignment.subscription_id != sub.id,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if other_assignment is not None:
+            blockers.append(
+                {
+                    "code": "DEVICE_ASSIGNMENT_CONFLICT",
+                    "field": "device",
+                    "message": "该手机当前已启用其他客服实例的主号同步，请先停止原有同步",
+                }
+            )
+
+    grant = await reconcile_active_grant_for_sub(session, sub, now=cur)
+    if grant is None:
+        blockers.append(
+            {
+                "code": "SUPERBOTS_GRANT_REQUIRED",
+                "field": "grant",
+                "message": "当前实例尚未完成有效的 SuperBots 授权接入，请先完成授权后再同步到手机",
+            }
+        )
+    else:
+        grant_ok = (
+            grant.provider == "superbots"
+            and grant.user_id == sub.user_id
+            and grant.bound_device_id == dev_id
+            and int(grant.binding_version or 1) == int(getattr(sub, "binding_version", 1) or 1)
+            and (grant.wechat_clone_slot or "primary") == "primary"
+            and (grant.wechat_id or "") == (sub.wechat_id or "")
+            and (grant.wechat_account_name or "") == (sub.wechat_account_name or "")
+        )
+        if not grant_ok:
+            blockers.append(
+                {
+                    "code": "GRANT_BINDING_MISMATCH",
+                    "field": "grant",
+                    "message": "SuperBots 授权信息与当前手机号槽位或绑定版本不一致，请重新授权",
+                }
+            )
+
+    return {
+        "eligible": len(blockers) == 0,
+        "blockers": blockers,
+        "missing_fields": [b["message"] for b in blockers],
+        "active_grant": grant,
+        "device": dev,
+    }
+
+
+async def invalidate_device_assignments_for_sub(
+    session: AsyncSession,
+    sub: ServiceSubscription,
+    *,
+    reason: str = "binding_changed",
+    now: datetime | None = None,
+) -> int:
+    cur = _as_utc(now) or utcnow()
+    res = await session.execute(
+        update(WeChatCsManagedDeviceAssignment)
+        .where(
+            WeChatCsManagedDeviceAssignment.subscription_id == sub.id,
+            WeChatCsManagedDeviceAssignment.enabled.is_(True),
+        )
+        .values(
+            enabled=False,
+            active_device_id=None,
+            disabled_reason=reason[:64],
+            disabled_at=cur,
+            updated_at=cur,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    return int(res.rowcount or 0)
+
+
+async def reconcile_assignment_for_sub(
+    session: AsyncSession,
+    *,
+    sub: ServiceSubscription,
+    user: User | None = None,
+    now: datetime | None = None,
+) -> WeChatCsManagedDeviceAssignment | None:
+    cur = _as_utc(now) or utcnow()
+    row = (
+        await session.execute(
+            select(WeChatCsManagedDeviceAssignment)
+            .where(WeChatCsManagedDeviceAssignment.subscription_id == sub.id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is None or not row.enabled:
+        return row
+
+    eff_user = user or await session.get(User, row.user_id)
+    reason = ""
+    if eff_user is None or eff_user.status != "active":
+        reason = "user_inactive"
+    elif row.user_id != sub.user_id:
+        reason = "ownership_changed"
+    elif not row.device_id or row.device_id != (sub.bound_device_id or "").strip():
+        reason = "device_changed"
+    elif int(row.binding_version or 0) != int(getattr(sub, "binding_version", 1) or 1):
+        reason = "binding_version_changed"
+    elif row.wechat_clone_slot != "primary" or (sub.wechat_clone_slot or "primary") != "primary":
+        reason = "slot_mismatch"
+    elif (row.wechat_id or "") != (sub.wechat_id or "") or (row.wechat_account_name or "") != (sub.wechat_account_name or ""):
+        reason = "wechat_changed"
+    else:
+        elig = await evaluate_device_assignment_eligibility(session, user=eff_user, sub=sub, now=cur)
+        active_grant: WeChatCsChannelGrant | None = elig["active_grant"]
+        if not elig["eligible"]:
+            reason = elig["blockers"][0]["code"].lower()
+        elif active_grant is None or active_grant.id != row.grant_id:
+            reason = "grant_changed"
+
+    if reason:
+        row.enabled = False
+        row.active_device_id = None
+        row.disabled_reason = reason[:64]
+        row.disabled_at = cur
+        row.updated_at = cur
+        await session.flush()
+
+    return row
+
+
+def _serialize_assignment_status(
+    *,
+    sub: ServiceSubscription,
+    row: WeChatCsManagedDeviceAssignment | None,
+    elig: dict[str, Any],
+) -> dict[str, Any]:
+    is_enabled = bool(row is not None and row.enabled)
+    return {
+        "subscription_id": sub.id,
+        "enabled": is_enabled,
+        "eligible": bool(elig["eligible"]),
+        "blockers": elig["blockers"],
+        "missing_fields": elig["missing_fields"],
+        "sync_notice": SYNC_NOTICE_TEXT,
+        "assignment": (
+            {
+                "id": row.id,
+                "enabled": bool(row.enabled),
+                "device_id": row.device_id,
+                "grant_id": row.grant_id,
+                "binding_version": int(row.binding_version or 1),
+                "wechat_clone_slot": row.wechat_clone_slot,
+                "wechat_id": row.wechat_id,
+                "wechat_account_name": row.wechat_account_name,
+                "confirmed_primary_only": bool(row.confirmed_primary_only),
+                "disabled_reason": row.disabled_reason or "",
+                "enabled_at": _as_utc(row.enabled_at).isoformat() if row.enabled_at else None,
+                "disabled_at": _as_utc(row.disabled_at).isoformat() if row.disabled_at else None,
+                "updated_at": _as_utc(row.updated_at).isoformat() if row.updated_at else None,
+            }
+            if row is not None
+            else None
+        ),
+    }
+
+
+async def get_managed_device_assignment_status(
+    session: AsyncSession,
+    *,
+    user: User,
+    subscription_id: str = "",
+) -> dict[str, Any]:
+    sub_id = (subscription_id or "").strip()
+    if sub_id:
+        sub = await session.get(ServiceSubscription, sub_id)
+        if sub is None or sub.service_code != "wechat_cs":
+            raise HTTPException(status_code=404, detail="微信客服实例不存在")
+        if sub.user_id != user.id:
+            raise HTTPException(status_code=403, detail="无权访问该微信客服实例")
+    else:
+        subs = await list_user_wechat_cs_subscriptions(session, user=user)
+        if not subs:
+            return {
+                "subscription_id": "",
+                "enabled": False,
+                "eligible": False,
+                "blockers": [],
+                "missing_fields": [],
+                "sync_notice": SYNC_NOTICE_TEXT,
+                "assignment": None,
+            }
+        sub = subs[0]
+
+    now = utcnow()
+    row = await reconcile_assignment_for_sub(session, sub=sub, user=user, now=now)
+    elig = await evaluate_device_assignment_eligibility(session, user=user, sub=sub, now=now)
+    await session.commit()
+    return _serialize_assignment_status(sub=sub, row=row, elig=elig)
+
+
+async def enable_managed_device_assignment(
+    db,
+    *,
+    user: User,
+    subscription_id: str,
+    confirm_primary_only: bool,
+) -> dict[str, Any]:
+    if not confirm_primary_only:
+        raise HTTPException(status_code=400, detail="请先确认仅下发本机主微信客服配置且不包含登录态或密钥")
+
+    sub_id = (subscription_id or "").strip()
+    if not sub_id:
+        raise HTTPException(status_code=400, detail="请指定有效的微信客服实例")
+
+    now = utcnow()
+    async with db.session_factory() as session:
+        sub = (
+            await session.execute(
+                select(ServiceSubscription)
+                .where(ServiceSubscription.id == sub_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if sub is None or sub.service_code != "wechat_cs":
+            raise HTTPException(status_code=404, detail="微信客服实例不存在")
+        if sub.user_id != user.id:
+            raise HTTPException(status_code=403, detail="仅服务所有者本人可授权同步到受管手机")
+
+        await reconcile_assignment_for_sub(session, sub=sub, user=user, now=now)
+        elig = await evaluate_device_assignment_eligibility(session, user=user, sub=sub, now=now)
+        if not elig["eligible"]:
+            missing_text = "；".join(elig["missing_fields"])
+            raise HTTPException(status_code=409, detail=f"当前不满足同步条件：{missing_text}")
+
+        grant: WeChatCsChannelGrant = elig["active_grant"]
+        ver = int(getattr(sub, "binding_version", 1) or 1)
+        dev_id = (sub.bound_device_id or "").strip()
+
+        row = (
+            await session.execute(
+                select(WeChatCsManagedDeviceAssignment)
+                .where(WeChatCsManagedDeviceAssignment.subscription_id == sub.id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            row = WeChatCsManagedDeviceAssignment(
+                subscription_id=sub.id,
+                user_id=user.id,
+                grant_id=grant.id,
+                device_id=dev_id,
+                active_device_id=dev_id,
+                binding_version=ver,
+                wechat_clone_slot="primary",
+                wechat_id=sub.wechat_id or "",
+                wechat_account_name=sub.wechat_account_name or "",
+                enabled=True,
+                confirmed_primary_only=True,
+                disabled_reason="",
+                enabled_at=now,
+                disabled_at=None,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(row)
+        else:
+            row.user_id = user.id
+            row.grant_id = grant.id
+            row.device_id = dev_id
+            row.active_device_id = dev_id
+            row.binding_version = ver
+            row.wechat_clone_slot = "primary"
+            row.wechat_id = sub.wechat_id or ""
+            row.wechat_account_name = sub.wechat_account_name or ""
+            row.enabled = True
+            row.confirmed_primary_only = True
+            row.disabled_reason = ""
+            row.enabled_at = now
+            row.disabled_at = None
+            row.updated_at = now
+
+        record_audit_log(
+            session,
+            sub=sub,
+            actor="human_operator",
+            action_taken="managed_device_sync_enabled",
+            action_detail=f"已允许向受管手机 {dev_id} 同步主微信资料",
+            status="replied",
+        )
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise HTTPException(status_code=409, detail="该受管手机已被其他有效主微信客服实例同步占用") from exc
+
+        return _serialize_assignment_status(sub=sub, row=row, elig=elig)
+
+
+async def disable_managed_device_assignment(
+    db,
+    *,
+    user: User,
+    subscription_id: str,
+) -> dict[str, Any]:
+    sub_id = (subscription_id or "").strip()
+    if not sub_id:
+        raise HTTPException(status_code=400, detail="请指定有效的微信客服实例")
+
+    now = utcnow()
+    async with db.session_factory() as session:
+        sub = (
+            await session.execute(
+                select(ServiceSubscription)
+                .where(ServiceSubscription.id == sub_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if sub is None or sub.service_code != "wechat_cs":
+            raise HTTPException(status_code=404, detail="微信客服实例不存在")
+        if sub.user_id != user.id:
+            raise HTTPException(status_code=403, detail="无权操作该微信客服实例")
+
+        row = (
+            await session.execute(
+                select(WeChatCsManagedDeviceAssignment)
+                .where(WeChatCsManagedDeviceAssignment.subscription_id == sub.id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        was_enabled = bool(row is not None and row.enabled)
+        if row is not None and row.enabled:
+            row.enabled = False
+            row.active_device_id = None
+            row.disabled_reason = "admin_disabled"
+            row.disabled_at = now
+            row.updated_at = now
+
+        if was_enabled:
+            record_audit_log(
+                session,
+                sub=sub,
+                actor="human_operator",
+                action_taken="managed_device_sync_disabled",
+                action_detail=f"已停止向受管手机 {sub.bound_device_id or '未绑定'} 同步主微信资料",
+                status="replied",
+            )
+        elig = await evaluate_device_assignment_eligibility(session, user=user, sub=sub, now=now)
+        await session.commit()
+        return _serialize_assignment_status(sub=sub, row=row, elig=elig)
+
+
+async def resolve_device_managed_profile(
+    session: AsyncSession,
+    *,
+    device_id: str,
+    expected_token_hash: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    cur = _as_utc(now) or utcnow()
+    dev_id = (device_id or "").strip()
+    if not dev_id:
+        return {"enabled": False}
+
+    row = (
+        await session.execute(
+            select(WeChatCsManagedDeviceAssignment)
+            .where(
+                WeChatCsManagedDeviceAssignment.active_device_id == dev_id,
+                WeChatCsManagedDeviceAssignment.enabled.is_(True),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        return {"enabled": False}
+
+    dev = await session.get(Device, dev_id)
+    sub = await session.get(ServiceSubscription, row.subscription_id)
+    if dev is None or sub is None:
+        row.enabled = False
+        row.active_device_id = None
+        row.disabled_reason = "device_or_subscription_missing"
+        row.disabled_at = cur
+        row.updated_at = cur
+        await session.flush()
+        return {"enabled": False}
+
+    if expected_token_hash is not None and not constant_time_equals(dev.token_hash, expected_token_hash):
+        return {"enabled": False}
+
+    row = await reconcile_assignment_for_sub(session, sub=sub, now=cur)
+    if row is None or not row.enabled:
+        return {"enabled": False}
+
+    return {
+        "enabled": True,
+        "device_id": dev.id,
+        "subscription_id": sub.id,
+        "binding_version": int(getattr(sub, "binding_version", 1) or 1),
+        "wechat_clone_slot": "primary",
+        "wechat_id": sub.wechat_id,
+        "wechat_account_name": sub.wechat_account_name or "",
+    }

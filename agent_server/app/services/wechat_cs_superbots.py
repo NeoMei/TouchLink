@@ -311,6 +311,9 @@ async def invalidate_superbots_grants_for_sub(session: AsyncSession, sub: Servic
         .values(status="expired", updated_at=cur)
         .execution_options(synchronize_session=False)
     )
+    from app.services.wechat_cs_device_assignment import invalidate_device_assignments_for_sub
+
+    await invalidate_device_assignments_for_sub(session, sub, reason=reason, now=cur)
     return len(grants) + int(auth_res.rowcount or 0)
 
 

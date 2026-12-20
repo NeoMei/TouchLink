@@ -39,9 +39,11 @@ import {
   WeChatCsLog,
   WeChatCsRule,
   WeChatCsWorkspace,
+  WeChatManagedDeviceAssignmentStatus,
 } from '../api'
 import { fmtTime } from '../formatters'
 import { TlModal, TlSegmentedTabs, TlSelect, TlSelectOption, TlSwitch } from './UiPrimitives'
+import { WeChatDeviceAssignmentCard } from './WeChatDeviceAssignmentCard'
 
 const PLAN_LABELS: Record<string, string> = {
   trial: '免费体验版',
@@ -159,8 +161,24 @@ export function WeChatCsPanel({
   const [freshMcpToken, setFreshMcpToken] = useState('')
   const [showNewInstanceModal, setShowNewInstanceModal] = useState(false)
   const [sbStatus, setSbStatus] = useState<SuperBotsGrantStatus | null>(null)
+  const [managedDeviceStatus, setManagedDeviceStatus] = useState<WeChatManagedDeviceAssignmentStatus | null>(null)
   const [showSuperBotsModal, setShowSuperBotsModal] = useState(() => Boolean(superbotsCode))
   const [revokingSuperBots, setRevokingSuperBots] = useState(false)
+  const [hydratedSubId, setHydratedSubId] = useState('')
+  const activeSubIdRef = useRef('')
+  const hydratedSubIdRef = useRef('')
+  const instanceEpochRef = useRef(0)
+  const foregroundReqSeqRef = useRef(0)
+  const pendingForegroundSeqRef = useRef<number | null>(null)
+  const silentReqSeqRef = useRef(0)
+  const sbStatusReqSeqRef = useRef(0)
+  const managedStatusReqSeqRef = useRef(0)
+  const logsReqSeqRef = useRef(0)
+  const saveSeqRef = useRef(0)
+  const rotateTokenSeqRef = useRef(0)
+  const disconnectSeqRef = useRef(0)
+  const revokeSeqRef = useRef(0)
+  const simReqSeqRef = useRef(0)
 
   // Config draft state
   const [accountLabel, setAccountLabel] = useState('')
@@ -226,76 +244,215 @@ export function WeChatCsPanel({
   const [logsLoading, setLogsLoading] = useState(false)
   const LOG_PAGE_SIZE = 20
 
+  const applyConfigFromSubscription = (s: WeChatCsWorkspace['subscription']) => {
+    setAccountLabel(s.account_label || s.wechat_account_name || '')
+    setMode(s.mode)
+    setExternalReplyOnly(Boolean(s.external_reply_only))
+    setBoundDevId(s.bound_device_id)
+    setWechatName(s.wechat_account_name)
+    setWechatId(s.wechat_id)
+    setCloneSlot(s.wechat_clone_slot)
+    setPersona(s.agent_persona)
+    setGreeting(s.greeting_text)
+    setEscKeywords((s.escalation_keywords || []).join('，'))
+    setEscWebhook(s.escalation_notify_webhook || '')
+    setEscEmail(s.escalation_notify_email || '')
+    setPollSec(s.poll_interval_sec || 30)
+    setAutoReply(Boolean(s.auto_reply_enabled))
+    const wh = s.working_hours
+    setWhEnabled(Boolean(wh?.enabled))
+    setWhStart(wh?.start || '09:00')
+    setWhEnd(wh?.end || '21:00')
+    setWhOffReply(wh?.off_hours_reply || '您好，当前为非工作时间，我们已记录您的问题，工作时间第一时间为您处理。')
+    const gc = s.group_cs
+    setGrpEnabled(Boolean(gc?.enabled))
+    setGrpWhitelist((gc?.whitelist_groups || []).join('，'))
+    setGrpMentionOnly(gc?.reply_on_mention_only ?? true)
+    setGrpMentionNames((gc?.bot_mention_names || []).join('，'))
+  }
+
+  const refreshInstanceSideStatuses = (effectiveSubId: string) => {
+    if (!effectiveSubId) return
+    const reqEpoch = instanceEpochRef.current
+    const sbSeq = ++sbStatusReqSeqRef.current
+    const mdSeq = ++managedStatusReqSeqRef.current
+    api
+      .getSuperBotsStatus(effectiveSubId)
+      .then((res) => {
+        if (
+          instanceEpochRef.current === reqEpoch &&
+          sbStatusReqSeqRef.current === sbSeq &&
+          activeSubIdRef.current === effectiveSubId &&
+          res.subscription_id === effectiveSubId
+        ) {
+          setSbStatus(res)
+        }
+      })
+      .catch(() => {})
+    api
+      .getManagedDeviceAssignmentStatus(effectiveSubId)
+      .then((res) => {
+        if (
+          instanceEpochRef.current === reqEpoch &&
+          managedStatusReqSeqRef.current === mdSeq &&
+          activeSubIdRef.current === effectiveSubId &&
+          res.subscription_id === effectiveSubId
+        ) {
+          setManagedDeviceStatus(res)
+        }
+      })
+      .catch(() => {
+        if (
+          instanceEpochRef.current === reqEpoch &&
+          managedStatusReqSeqRef.current === mdSeq &&
+          activeSubIdRef.current === effectiveSubId
+        ) {
+          setManagedDeviceStatus((prev) => (prev && prev.subscription_id === effectiveSubId ? prev : null))
+        }
+      })
+  }
+
+  const switchInstance = (nextSubId: string) => {
+    instanceEpochRef.current += 1
+    activeSubIdRef.current = nextSubId
+    hydratedSubIdRef.current = ''
+    foregroundReqSeqRef.current += 1
+    pendingForegroundSeqRef.current = null
+    silentReqSeqRef.current += 1
+    managedStatusReqSeqRef.current += 1
+    sbStatusReqSeqRef.current += 1
+    logsReqSeqRef.current += 1
+    saveSeqRef.current += 1
+    rotateTokenSeqRef.current += 1
+    disconnectSeqRef.current += 1
+    revokeSeqRef.current += 1
+    simReqSeqRef.current += 1
+    setHydratedSubId('')
+    setSelectedSubId(nextSubId)
+    setManagedDeviceStatus(null)
+    setSbStatus(null)
+    setFreshMcpToken('')
+    setSavingCfg(false)
+    setDisconnectingAgent(false)
+    setRevokingSuperBots(false)
+    setSimBusy(false)
+    setSimRes(null)
+    setLogsLoading(false)
+    setLogItems([])
+    setLogTotal(0)
+    setLogPage(1)
+  }
+
   const loadWorkspace = async (silent = false, targetSubId = selectedSubId) => {
-    if (!silent) {
-      setLoading(true)
-      setLoadErr('')
+    const requestedSubId = targetSubId
+    if (requestedSubId !== activeSubIdRef.current) {
+      return
     }
+    if (silent) {
+      if (pendingForegroundSeqRef.current !== null) return
+      if (!requestedSubId || hydratedSubIdRef.current !== requestedSubId || activeSubIdRef.current !== requestedSubId) {
+        return
+      }
+      const silentSeq = ++silentReqSeqRef.current
+      const silentEpoch = instanceEpochRef.current
+      try {
+        const data = await api.getWeChatCs(requestedSubId)
+        if (silentReqSeqRef.current !== silentSeq || instanceEpochRef.current !== silentEpoch) return
+        if (pendingForegroundSeqRef.current !== null) return
+        const effectiveSubId = data.subscription?.id || requestedSubId
+        if (
+          activeSubIdRef.current !== requestedSubId ||
+          effectiveSubId !== activeSubIdRef.current ||
+          hydratedSubIdRef.current !== effectiveSubId
+        ) {
+          return
+        }
+        setWs(data)
+        refreshInstanceSideStatuses(effectiveSubId)
+        if (data.new_mcp_token) setFreshMcpToken(data.new_mcp_token)
+      } catch {
+      }
+      return
+    }
+
+    const fgSeq = ++foregroundReqSeqRef.current
+    const fgEpoch = instanceEpochRef.current
+    silentReqSeqRef.current += 1
+    pendingForegroundSeqRef.current = fgSeq
+    setLoading(true)
+    setLoadErr('')
     try {
-      const data = await api.getWeChatCs(targetSubId)
-      setWs(data)
-      const effectiveSubId = data.subscription?.id || targetSubId
-      if (data.subscription?.id) setSelectedSubId(data.subscription.id)
+      const data = await api.getWeChatCs(requestedSubId)
+      if (foregroundReqSeqRef.current !== fgSeq || instanceEpochRef.current !== fgEpoch) return
+      const effectiveSubId = data.subscription?.id || requestedSubId
+      if (
+        requestedSubId &&
+        activeSubIdRef.current &&
+        activeSubIdRef.current !== requestedSubId &&
+        effectiveSubId !== activeSubIdRef.current
+      ) {
+        return
+      }
       if (effectiveSubId) {
-        api.getSuperBotsStatus(effectiveSubId).then(setSbStatus).catch(() => {})
+        activeSubIdRef.current = effectiveSubId
+        hydratedSubIdRef.current = effectiveSubId
+        setHydratedSubId(effectiveSubId)
       }
+      setWs(data)
+      if (data.subscription?.id) setSelectedSubId(data.subscription.id)
+      refreshInstanceSideStatuses(effectiveSubId)
       if (data.new_mcp_token) setFreshMcpToken(data.new_mcp_token)
-      if (!silent) {
-        const s = data.subscription
-        setAccountLabel(s.account_label || s.wechat_account_name || '')
-        setMode(s.mode)
-        setExternalReplyOnly(Boolean(s.external_reply_only))
-        setBoundDevId(s.bound_device_id)
-        setWechatName(s.wechat_account_name)
-        setWechatId(s.wechat_id)
-        setCloneSlot(s.wechat_clone_slot)
-        setPersona(s.agent_persona)
-        setGreeting(s.greeting_text)
-        setEscKeywords((s.escalation_keywords || []).join('，'))
-        setEscWebhook(s.escalation_notify_webhook || '')
-        setEscEmail(s.escalation_notify_email || '')
-        setPollSec(s.poll_interval_sec || 30)
-        setAutoReply(Boolean(s.auto_reply_enabled))
-        const wh = s.working_hours
-        setWhEnabled(Boolean(wh?.enabled))
-        setWhStart(wh?.start || '09:00')
-        setWhEnd(wh?.end || '21:00')
-        setWhOffReply(wh?.off_hours_reply || '您好，当前为非工作时间，我们已记录您的问题，工作时间第一时间为您处理。')
-        const gc = s.group_cs
-        setGrpEnabled(Boolean(gc?.enabled))
-        setGrpWhitelist((gc?.whitelist_groups || []).join('，'))
-        setGrpMentionOnly(gc?.reply_on_mention_only ?? true)
-        setGrpMentionNames((gc?.bot_mention_names || []).join('，'))
-      }
+      applyConfigFromSubscription(data.subscription)
     } catch (e: any) {
-      if (!silent) {
-        const msg = e.message || '加载微信客服工作台失败'
-        setLoadErr(msg)
-        notify(msg)
-      }
+      if (foregroundReqSeqRef.current !== fgSeq || instanceEpochRef.current !== fgEpoch) return
+      const msg = e.message || '加载微信客服工作台失败'
+      setLoadErr(msg)
+      notify(msg)
     } finally {
-      if (!silent) setLoading(false)
+      if (pendingForegroundSeqRef.current === fgSeq && instanceEpochRef.current === fgEpoch) {
+        pendingForegroundSeqRef.current = null
+        setLoading(false)
+      }
     }
   }
 
   const loadLogs = async (page = logPage, targetSubId = selectedSubId) => {
+    const reqSubId = targetSubId || activeSubIdRef.current
+    const reqSeq = ++logsReqSeqRef.current
+    const reqEpoch = instanceEpochRef.current
     setLogsLoading(true)
     try {
       const res = await api.listWeChatCsLogs({
-        subscription_id: targetSubId,
+        subscription_id: reqSubId,
         page,
         page_size: LOG_PAGE_SIZE,
         status: logStatusFilter,
         actor: logActorFilter,
         q: logQuery,
       })
+      if (
+        logsReqSeqRef.current !== reqSeq ||
+        instanceEpochRef.current !== reqEpoch ||
+        (reqSubId && activeSubIdRef.current && activeSubIdRef.current !== reqSubId)
+      ) {
+        return
+      }
       setLogItems(res.items)
       setLogTotal(res.total)
       setLogPage(res.page)
     } catch (e: any) {
+      if (
+        logsReqSeqRef.current !== reqSeq ||
+        instanceEpochRef.current !== reqEpoch ||
+        (reqSubId && activeSubIdRef.current && activeSubIdRef.current !== reqSubId)
+      ) {
+        return
+      }
       notify(e.message || '加载日志失败')
     } finally {
-      setLogsLoading(false)
+      if (logsReqSeqRef.current === reqSeq && instanceEpochRef.current === reqEpoch) {
+        setLogsLoading(false)
+      }
     }
   }
 
@@ -315,16 +472,28 @@ export function WeChatCsPanel({
     }
   }, [subTab, logStatusFilter, logActorFilter, selectedSubId])
 
-  // Auto-poll live Agent connection & runtime telemetry every 4s while viewing MCP tab
   useEffect(() => {
-    if (subTab !== 'mcp') return
+    if (subTab !== 'mcp' || !selectedSubId || hydratedSubId !== selectedSubId) return
     const timer = setInterval(() => {
       loadWorkspace(true, selectedSubId)
     }, 4000)
     return () => clearInterval(timer)
-  }, [subTab, selectedSubId])
+  }, [subTab, selectedSubId, hydratedSubId])
 
   const saveConfig = async (override?: Record<string, any>) => {
+    const targetSubId = selectedSubId || ws?.subscription?.id || ''
+    if (
+      !targetSubId ||
+      pendingForegroundSeqRef.current !== null ||
+      hydratedSubIdRef.current !== targetSubId ||
+      activeSubIdRef.current !== targetSubId ||
+      ws?.subscription?.id !== targetSubId
+    ) {
+      notify('正在切换客服实例，请等待配置加载完成后再保存')
+      return
+    }
+    const reqSeq = ++saveSeqRef.current
+    const reqEpoch = instanceEpochRef.current
     setSavingCfg(true)
     try {
       await api.updateWeChatCsConfig(
@@ -358,30 +527,53 @@ export function WeChatCsPanel({
           },
           ...override,
         },
-        selectedSubId,
+        targetSubId,
       )
+      if (
+        saveSeqRef.current !== reqSeq ||
+        instanceEpochRef.current !== reqEpoch ||
+        activeSubIdRef.current !== targetSubId
+      ) {
+        return
+      }
       notify('微信客服配置已保存')
-      loadWorkspace(false, selectedSubId)
+      loadWorkspace(false, targetSubId)
     } catch (e: any) {
+      if (
+        saveSeqRef.current !== reqSeq ||
+        instanceEpochRef.current !== reqEpoch ||
+        activeSubIdRef.current !== targetSubId
+      ) {
+        return
+      }
       notify(e.message || '保存失败')
     } finally {
-      setSavingCfg(false)
+      if (saveSeqRef.current === reqSeq && instanceEpochRef.current === reqEpoch) {
+        setSavingCfg(false)
+      }
     }
   }
 
   const runLivePatrol = async (dryRun: boolean) => {
+    const targetSubId = selectedSubId || ws?.subscription?.id || ''
+    const reqEpoch = instanceEpochRef.current
     try {
-      const res = await api.runWeChatCsNow(dryRun, 3, selectedSubId)
+      const res = await api.runWeChatCsNow(dryRun, 3, targetSubId)
+      if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
       notify(res.message)
       onOpenReplay(res.task_id)
     } catch (e: any) {
+      if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
       notify(e.message || '触发失败')
     }
   }
 
   const handleExportRules = async () => {
+    const targetSubId = selectedSubId || ws?.subscription?.id || ''
+    const reqEpoch = instanceEpochRef.current
     try {
-      const data = await api.exportWeChatCsRules(selectedSubId)
+      const data = await api.exportWeChatCsRules(targetSubId)
+      if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
       const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json;charset=utf-8' })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
@@ -391,18 +583,22 @@ export function WeChatCsPanel({
       URL.revokeObjectURL(url)
       notify(`已导出 ${data.rules.length} 条规则`)
     } catch (e: any) {
+      if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
       notify(e.message || '导出规则失败')
     }
   }
 
   const handleExportLogsCsv = async () => {
+    const targetSubId = selectedSubId || ws?.subscription?.id || ''
+    const reqEpoch = instanceEpochRef.current
     try {
       const blob = await api.downloadWeChatCsLogsCsv({
-        subscription_id: selectedSubId,
+        subscription_id: targetSubId,
         status: logStatusFilter,
         actor: logActorFilter,
         q: logQuery,
       })
+      if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
@@ -411,6 +607,7 @@ export function WeChatCsPanel({
       URL.revokeObjectURL(url)
       notify('已导出客服接待日志 CSV')
     } catch (e: any) {
+      if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
       notify(e.message || '导出 CSV 失败')
     }
   }
@@ -479,15 +676,35 @@ export function WeChatCsPanel({
   }
 
   const handleDisconnectAgent = async () => {
+    const targetSubId = effectiveCardSubId
+    if (!isFormReady || !targetSubId) return
+    const reqSeq = ++disconnectSeqRef.current
+    const reqEpoch = instanceEpochRef.current
     setDisconnectingAgent(true)
     try {
-      const res = await api.disconnectWeChatCsAgent(selectedSubId)
+      const res = await api.disconnectWeChatCsAgent(targetSubId)
+      if (
+        disconnectSeqRef.current !== reqSeq ||
+        instanceEpochRef.current !== reqEpoch ||
+        activeSubIdRef.current !== targetSubId
+      ) {
+        return
+      }
       notify(res.message)
-      loadWorkspace(false, selectedSubId)
+      loadWorkspace(false, targetSubId)
     } catch (e: any) {
+      if (
+        disconnectSeqRef.current !== reqSeq ||
+        instanceEpochRef.current !== reqEpoch ||
+        activeSubIdRef.current !== targetSubId
+      ) {
+        return
+      }
       notify(e.message || '断开 Agent 失败')
     } finally {
-      setDisconnectingAgent(false)
+      if (disconnectSeqRef.current === reqSeq && instanceEpochRef.current === reqEpoch) {
+        setDisconnectingAgent(false)
+      }
     }
   }
 
@@ -530,17 +747,93 @@ export function WeChatCsPanel({
 
   const instances = ws.instances && ws.instances.length > 0 ? ws.instances : [sub]
   const totalLogPages = Math.max(1, Math.ceil(logTotal / LOG_PAGE_SIZE))
+  const effectiveCardSubId = selectedSubId || sub.id
+  const renderEpoch = instanceEpochRef.current
+  const isFormReady = Boolean(
+    effectiveCardSubId && hydratedSubId === effectiveCardSubId && sub.id === effectiveCardSubId,
+  )
+  const scopedManagedStatus =
+    managedDeviceStatus && managedDeviceStatus.subscription_id === effectiveCardSubId
+      ? managedDeviceStatus
+      : null
+  const assignmentConfigKey = [
+    effectiveCardSubId,
+    sub.id,
+    sub.account_label || '',
+    sub.bound_device_id || '',
+    sub.wechat_id || '',
+    sub.wechat_account_name || '',
+    sub.wechat_clone_slot || 'primary',
+    String(sub.binding_version || 1),
+    sub.mode,
+    String(Boolean(sub.external_reply_only)),
+    sbStatus?.subscription_id === effectiveCardSubId ? String(Boolean(sbStatus.authorized)) : '',
+    sbStatus?.subscription_id === effectiveCardSubId ? sbStatus.grant?.id || '' : '',
+    accountLabel,
+    boundDevId,
+    wechatId,
+    wechatName,
+    cloneSlot,
+    mode,
+    String(externalReplyOnly),
+  ].join('|')
+
+  const hasUnsavedSyncConfig = Boolean(
+    isFormReady &&
+      ((boundDevId || '') !== (sub.bound_device_id || '') ||
+        (wechatId || '') !== (sub.wechat_id || '') ||
+        (wechatName || '') !== (sub.wechat_account_name || '') ||
+        (cloneSlot || 'primary') !== (sub.wechat_clone_slot || 'primary') ||
+        mode !== sub.mode ||
+        externalReplyOnly !== Boolean(sub.external_reply_only)),
+  )
+  const savedDeviceObj = ws.devices.find((d) => d.id === sub.bound_device_id)
+  const savedDeviceName = sub.bound_device_id
+    ? savedDeviceObj?.model_name || sub.bound_device_model
+      ? `${savedDeviceObj?.model_name || sub.bound_device_model} (${sub.bound_device_id})`
+      : sub.bound_device_id
+    : '未绑定手机'
+  const savedModeLabel =
+    sub.mode === 'official_agent'
+      ? '官方 Agent 全托管'
+      : sub.mode === 'external_mcp'
+      ? '仅自有 Agent (MCP)'
+      : '官方 + MCP 混合'
+  const savedSlotLabel = (sub.wechat_clone_slot || 'primary') === 'clone' ? '微信双开分身' : '主微信'
+  const savedReplyLabel = sub.external_reply_only ? '仅外部接待' : '允许官方回复'
+  const savedWechatLabel = `${sub.wechat_account_name || '未填昵称'} / ${sub.wechat_id || '未填微信号'}`
+  const savedSyncTargetSummary = `已保存目标：设备 ${savedDeviceName} · 微信 ${savedWechatLabel} · 槽位 ${savedSlotLabel} · ${savedModeLabel}（${savedReplyLabel}）`
 
   const handleRevokeSuperBots = async () => {
+    const targetSubId = effectiveCardSubId
+    if (!isFormReady || !targetSubId) return
+    const reqSeq = ++revokeSeqRef.current
+    const reqEpoch = instanceEpochRef.current
     setRevokingSuperBots(true)
     try {
-      await api.revokeSuperBotsGrant(sub.id)
+      await api.revokeSuperBotsGrant(targetSubId)
+      if (
+        revokeSeqRef.current !== reqSeq ||
+        instanceEpochRef.current !== reqEpoch ||
+        activeSubIdRef.current !== targetSubId
+      ) {
+        return
+      }
       notify('已撤销 SuperBots 微信客服授权')
-      await loadWorkspace(false, sub.id)
+      await loadWorkspace(false, targetSubId)
     } catch (e: any) {
+      if (
+        revokeSeqRef.current !== reqSeq ||
+        instanceEpochRef.current !== reqEpoch ||
+        activeSubIdRef.current !== targetSubId
+      ) {
+        return
+      }
       notify(e.message || '撤销 SuperBots 授权失败')
     } finally {
-      setRevokingSuperBots(false)
+      if (revokeSeqRef.current === reqSeq && instanceEpochRef.current === reqEpoch) {
+        setRevokingSuperBots(false)
+      }
     }
   }
 
@@ -579,7 +872,7 @@ export function WeChatCsPanel({
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-xs font-bold text-slate-700">客服账号实例 ({instances.length})</span>
           {instances.map((inst) => {
-            const active = inst.id === sub.id
+            const active = inst.id === effectiveCardSubId
             const rt = inst.agent_runtime
             const label = inst.account_label || inst.wechat_account_name || inst.id
             return (
@@ -587,8 +880,7 @@ export function WeChatCsPanel({
                 key={inst.id}
                 type="button"
                 onClick={() => {
-                  setFreshMcpToken('')
-                  setSelectedSubId(inst.id)
+                  switchInstance(inst.id)
                   loadWorkspace(false, inst.id)
                 }}
                 className={`flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs transition ${
@@ -657,6 +949,11 @@ export function WeChatCsPanel({
                   已授权 SuperBots
                 </span>
               )}
+              {scopedManagedStatus?.enabled && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                  已允许同步
+                </span>
+              )}
             </div>
             <h2 className="text-xl font-bold tracking-tight text-white">
               {sub.wechat_account_name
@@ -671,7 +968,7 @@ export function WeChatCsPanel({
           <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => runLivePatrol(false)}
-              disabled={sub.mode === 'external_mcp'}
+              disabled={sub.mode === 'external_mcp' || !isFormReady}
               title={sub.mode === 'external_mcp' ? '仅 MCP 模式下已禁用官方托管巡检' : undefined}
               className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs whitespace-nowrap disabled:opacity-45"
             >
@@ -679,7 +976,7 @@ export function WeChatCsPanel({
             </button>
             <button
               onClick={() => runLivePatrol(true)}
-              disabled={sub.mode === 'external_mcp'}
+              disabled={sub.mode === 'external_mcp' || !isFormReady}
               className="tl-btn-hero-ghost rounded-xl px-3.5 py-2 text-xs whitespace-nowrap disabled:opacity-45"
             >
               仅巡检演练
@@ -763,8 +1060,8 @@ export function WeChatCsPanel({
 
         <button
           onClick={() => {
-            loadWorkspace()
-            if (subTab === 'logs') loadLogs(logPage)
+            loadWorkspace(false, effectiveCardSubId)
+            if (subTab === 'logs') loadLogs(logPage, effectiveCardSubId)
           }}
           className="tl-btn-secondary flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs"
         >
@@ -880,8 +1177,16 @@ export function WeChatCsPanel({
                         checked={r.enabled}
                         ariaLabel={`切换规则 ${r.name} 启用状态`}
                         onChange={async (checked) => {
-                          await api.updateWeChatCsRule(r.id, { ...r, enabled: checked })
-                          loadWorkspace()
+                          const targetSubId = effectiveCardSubId
+                          const reqEpoch = instanceEpochRef.current
+                          try {
+                            await api.updateWeChatCsRule(r.id, { ...r, enabled: checked })
+                            if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
+                            loadWorkspace(false, targetSubId)
+                          } catch (e: any) {
+                            if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
+                            notify(e.message || '更新规则状态失败')
+                          }
                         }}
                       />
                       <span className="text-xs font-medium text-slate-600">{r.enabled ? '已启用' : '已停用'}</span>
@@ -898,9 +1203,17 @@ export function WeChatCsPanel({
                       </button>
                       <button
                         onClick={async () => {
-                          await api.deleteWeChatCsRule(r.id)
-                          notify('已删除规则')
-                          loadWorkspace()
+                          const targetSubId = effectiveCardSubId
+                          const reqEpoch = instanceEpochRef.current
+                          try {
+                            await api.deleteWeChatCsRule(r.id)
+                            if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
+                            notify('已删除规则')
+                            loadWorkspace(false, targetSubId)
+                          } catch (e: any) {
+                            if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
+                            notify(e.message || '删除规则失败')
+                          }
                         }}
                         className="tl-btn-danger rounded-xl px-2.5 py-1.5 text-xs"
                         aria-label="删除规则"
@@ -927,6 +1240,26 @@ export function WeChatCsPanel({
               </p>
             </div>
 
+            {!isFormReady && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50/90 px-4 py-3 text-xs text-amber-900">
+                <span>
+                  {loading
+                    ? '正在切换并加载当前客服实例配置，加载完成前暂不可编辑或提交...'
+                    : loadErr || '当前客服实例配置尚未加载完成，请重试后再编辑或保存'}
+                </span>
+                {!loading && (
+                  <button
+                    type="button"
+                    onClick={() => loadWorkspace(false, effectiveCardSubId)}
+                    className="tl-btn-secondary rounded-xl px-3 py-1.5 text-xs"
+                  >
+                    重新加载
+                  </button>
+                )}
+              </div>
+            )}
+
+            <fieldset disabled={!isFormReady || savingCfg} className="space-y-5 disabled:opacity-60">
             <div>
               <label className="tl-label">运行模式（严格生效隔离）</label>
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
@@ -971,6 +1304,7 @@ export function WeChatCsPanel({
                   value={boundDevId}
                   onChange={setBoundDevId}
                   options={deviceOptions}
+                  disabled={!isFormReady || savingCfg}
                   ariaLabel="绑定手机 + ESP32 节点"
                 />
               </div>
@@ -980,6 +1314,7 @@ export function WeChatCsPanel({
                   value={cloneSlot}
                   onChange={setCloneSlot}
                   options={CLONE_SLOT_OPTIONS}
+                  disabled={!isFormReady || savingCfg}
                   ariaLabel="微信登录槽位"
                 />
               </div>
@@ -1002,6 +1337,23 @@ export function WeChatCsPanel({
                 />
               </div>
             </div>
+
+            <WeChatDeviceAssignmentCard
+              key={effectiveCardSubId}
+              subscriptionId={effectiveCardSubId}
+              status={scopedManagedStatus}
+              configKey={assignmentConfigKey}
+              hasUnsavedConfig={hasUnsavedSyncConfig}
+              savedTargetSummary={savedSyncTargetSummary}
+              onUpdated={(next) => {
+                if (next.subscription_id !== activeSubIdRef.current) return
+                managedStatusReqSeqRef.current += 1
+                setManagedDeviceStatus(next)
+                loadWorkspace(true, next.subscription_id)
+              }}
+              notify={notify}
+              compact
+            />
 
             <div>
               <label className="tl-label">官方客服 Agent 人设与回复原则</label>
@@ -1069,7 +1421,7 @@ export function WeChatCsPanel({
                     开启后，未命中关键词规则的消息在非工作时段将自动回复下方留言（北京时间 Asia/Shanghai）
                   </div>
                 </div>
-                <TlSwitch checked={whEnabled} onChange={setWhEnabled} ariaLabel="启用工作时间段" />
+                <TlSwitch checked={whEnabled} onChange={setWhEnabled} disabled={!isFormReady || savingCfg} ariaLabel="启用工作时间段" />
               </div>
               {whEnabled && (
                 <div className="space-y-3 pt-1">
@@ -1104,7 +1456,7 @@ export function WeChatCsPanel({
                     开启后允许自动接待白名单群聊或被 @提及 的客户群消息（默认关闭，仅接待私聊）
                   </div>
                 </div>
-                <TlSwitch checked={grpEnabled} onChange={setGrpEnabled} ariaLabel="启用群聊客服模式" />
+                <TlSwitch checked={grpEnabled} onChange={setGrpEnabled} disabled={!isFormReady || savingCfg} ariaLabel="启用群聊客服模式" />
               </div>
               {grpEnabled && (
                 <div className="space-y-3 pt-1">
@@ -1119,7 +1471,7 @@ export function WeChatCsPanel({
                   </div>
                   <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5">
                     <span className="text-xs font-medium text-slate-700">仅在群内 @客服昵称 时触发回复（推荐）</span>
-                    <TlSwitch size="sm" checked={grpMentionOnly} onChange={setGrpMentionOnly} ariaLabel="仅被@时触发回复" />
+                    <TlSwitch size="sm" checked={grpMentionOnly} onChange={setGrpMentionOnly} disabled={!isFormReady || savingCfg} ariaLabel="仅被@时触发回复" />
                   </div>
                   <div>
                     <label className="tl-label">额外 @触发别名（逗号分隔，默认自动包含客服昵称）</label>
@@ -1144,7 +1496,7 @@ export function WeChatCsPanel({
                     {sub.last_patrol_at ? ` · 上次巡检：${fmtTime(sub.last_patrol_at)}` : ''}
                   </div>
                 </div>
-                <TlSwitch checked={autoReply} onChange={setAutoReply} ariaLabel="启用官方 Agent 自动值守" />
+                <TlSwitch checked={autoReply} onChange={setAutoReply} disabled={!isFormReady || savingCfg} ariaLabel="启用官方 Agent 自动值守" />
               </div>
               <div className="rounded-2xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
                 <label className="tl-label">巡检间隔 (秒)</label>
@@ -1166,16 +1518,17 @@ export function WeChatCsPanel({
                   由 SuperBots 统一决策与审批发送时开启，彻底避免混合模式双回复
                 </div>
               </div>
-              <TlSwitch checked={externalReplyOnly} onChange={setExternalReplyOnly} ariaLabel="纯外部决策模式" />
+              <TlSwitch checked={externalReplyOnly} onChange={setExternalReplyOnly} disabled={!isFormReady || savingCfg} ariaLabel="纯外部决策模式" />
             </div>
 
             <button
-              disabled={savingCfg}
+              disabled={savingCfg || !isFormReady}
               onClick={() => saveConfig()}
               className="tl-btn-brand w-full rounded-xl py-2.5 text-xs font-semibold disabled:opacity-50"
             >
-              {savingCfg ? '保存中...' : '保存全部客服账号与值守配置'}
+              {savingCfg ? '保存中...' : !isFormReady ? '正在切换实例...' : '保存全部客服账号与值守配置'}
             </button>
+            </fieldset>
           </div>
 
           {/* Live Simulator Card */}
@@ -1228,20 +1581,40 @@ export function WeChatCsPanel({
               </div>
 
               <button
-                disabled={simBusy || !simMsg.trim()}
+                disabled={simBusy || !simMsg.trim() || !isFormReady}
                 onClick={async () => {
+                  const targetSubId = effectiveCardSubId
+                  if (!isFormReady || !targetSubId) return
+                  const reqSeq = ++simReqSeqRef.current
+                  const reqEpoch = instanceEpochRef.current
                   setSimBusy(true)
                   try {
                     const res = await api.simulateWeChatCs(simCustomer, simMsg, {
-                      subscription_id: selectedSubId,
+                      subscription_id: targetSubId,
                       is_group: simIsGroup,
                       msg_type: simMsgType,
                     })
+                    if (
+                      simReqSeqRef.current !== reqSeq ||
+                      instanceEpochRef.current !== reqEpoch ||
+                      activeSubIdRef.current !== targetSubId
+                    ) {
+                      return
+                    }
                     setSimRes(res)
                   } catch (e: any) {
-                    notify(e.message)
+                    if (
+                      simReqSeqRef.current !== reqSeq ||
+                      instanceEpochRef.current !== reqEpoch ||
+                      activeSubIdRef.current !== targetSubId
+                    ) {
+                      return
+                    }
+                    notify(e.message || '模拟演练失败')
                   } finally {
-                    setSimBusy(false)
+                    if (simReqSeqRef.current === reqSeq && instanceEpochRef.current === reqEpoch) {
+                      setSimBusy(false)
+                    }
                   }
                 }}
                 className="tl-btn-brand flex w-full items-center justify-center gap-1.5 rounded-xl py-2.5 text-xs font-semibold disabled:opacity-50"
@@ -1420,12 +1793,20 @@ export function WeChatCsPanel({
                       </button>
                       <button
                         onClick={async () => {
-                          await api.updateWeChatCsCustomer(c.id, {
-                            human_takeover: !c.human_takeover,
-                            takeover_reason: !c.human_takeover ? '控制台手动切换为人工接管' : '',
-                          })
-                          notify(c.human_takeover ? `已恢复「${c.customer_name}」的 AI 自动接待` : `已将「${c.customer_name}」设为人工接管静默`)
-                          loadWorkspace()
+                          const targetSubId = effectiveCardSubId
+                          const reqEpoch = instanceEpochRef.current
+                          try {
+                            await api.updateWeChatCsCustomer(c.id, {
+                              human_takeover: !c.human_takeover,
+                              takeover_reason: !c.human_takeover ? '控制台手动切换为人工接管' : '',
+                            })
+                            if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
+                            notify(c.human_takeover ? `已恢复「${c.customer_name}」的 AI 自动接待` : `已将「${c.customer_name}」设为人工接管静默`)
+                            loadWorkspace(false, targetSubId)
+                          } catch (e: any) {
+                            if (instanceEpochRef.current !== reqEpoch || activeSubIdRef.current !== targetSubId) return
+                            notify(e.message || '更新客户接管状态失败')
+                          }
                         }}
                         className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition ${
                           c.human_takeover
@@ -1453,8 +1834,9 @@ export function WeChatCsPanel({
                 <strong>提示：</strong>当前运行模式为「官方 Agent 全托管」，服务端已自动拒绝外部 MCP 连接。如需接入自有智能体，请切换为「仅自有 Agent (MCP)」或「混合模式」。
               </span>
               <button
+                disabled={savingCfg || !isFormReady}
                 onClick={() => saveConfig({ mode: 'hybrid' })}
-                className="rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700"
+                className="rounded-xl bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
               >
                 一键切为混合模式
               </button>
@@ -1492,7 +1874,7 @@ export function WeChatCsPanel({
               {sbStatus?.authorized || sbStatus?.pending_claim ? (
                 <button
                   type="button"
-                  disabled={revokingSuperBots}
+                  disabled={revokingSuperBots || !isFormReady}
                   onClick={handleRevokeSuperBots}
                   className="tl-btn-danger flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs disabled:opacity-50"
                 >
@@ -1502,14 +1884,31 @@ export function WeChatCsPanel({
               ) : (
                 <button
                   type="button"
+                  disabled={!isFormReady || !sbStatus}
                   onClick={() => setShowSuperBotsModal(true)}
-                  className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs"
+                  className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs disabled:opacity-50"
                 >
                   <ShieldCheck className="h-3.5 w-3.5" /> 核对码授权 SuperBots
                 </button>
               )}
             </div>
           </div>
+
+          <WeChatDeviceAssignmentCard
+            key={effectiveCardSubId}
+            subscriptionId={effectiveCardSubId}
+            status={scopedManagedStatus}
+            configKey={assignmentConfigKey}
+            hasUnsavedConfig={hasUnsavedSyncConfig}
+            savedTargetSummary={savedSyncTargetSummary}
+            onUpdated={(next) => {
+              if (next.subscription_id !== activeSubIdRef.current) return
+              managedStatusReqSeqRef.current += 1
+              setManagedDeviceStatus(next)
+              loadWorkspace(true, next.subscription_id)
+            }}
+            notify={notify}
+          />
 
           {/* Live Single-Agent Connection & Runtime Monitor Card */}
           <div className="tl-card rounded-3xl p-6">
@@ -1587,14 +1986,14 @@ export function WeChatCsPanel({
                   <Clock className="h-3 w-3 text-emerald-600" /> 每 4 秒自动同步
                 </span>
                 <button
-                  onClick={() => loadWorkspace()}
+                  onClick={() => loadWorkspace(false, effectiveCardSubId)}
                   className="tl-btn-secondary flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs"
                 >
                   <RefreshCw className="h-3.5 w-3.5" /> 立即刷新
                 </button>
                 {agentRt.bound && (
                   <button
-                    disabled={disconnectingAgent}
+                    disabled={disconnectingAgent || !isFormReady}
                     onClick={handleDisconnectAgent}
                     className="tl-btn-danger flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs disabled:opacity-50"
                   >
@@ -1722,13 +2121,37 @@ export function WeChatCsPanel({
                   </p>
                 </div>
                 <button
+                  disabled={!isFormReady}
                   onClick={async () => {
-                    const res = await api.rotateWeChatCsMcpToken(selectedSubId)
-                    setFreshMcpToken(res.mcp_token)
-                    notify('已签发全新微信客服 MCP 密钥（原 Agent 会话已自动解绑），请立即复制保存！')
-                    loadWorkspace(false, selectedSubId)
+                    const targetSubId = effectiveCardSubId
+                    if (!isFormReady || !targetSubId) return
+                    const reqSeq = ++rotateTokenSeqRef.current
+                    const reqEpoch = instanceEpochRef.current
+                    try {
+                      const res = await api.rotateWeChatCsMcpToken(targetSubId)
+                      if (
+                        rotateTokenSeqRef.current !== reqSeq ||
+                        instanceEpochRef.current !== reqEpoch ||
+                        activeSubIdRef.current !== targetSubId ||
+                        (res.subscription_id && res.subscription_id !== targetSubId)
+                      ) {
+                        return
+                      }
+                      setFreshMcpToken(res.mcp_token)
+                      notify('已签发全新微信客服 MCP 密钥（原 Agent 会话已自动解绑），请立即复制保存！')
+                      loadWorkspace(false, targetSubId)
+                    } catch (e: any) {
+                      if (
+                        rotateTokenSeqRef.current !== reqSeq ||
+                        instanceEpochRef.current !== reqEpoch ||
+                        activeSubIdRef.current !== targetSubId
+                      ) {
+                        return
+                      }
+                      notify(e.message || '签发 MCP 密钥失败')
+                    }
                   }}
-                  className="tl-btn-brand flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs whitespace-nowrap"
+                  className="tl-btn-brand flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs whitespace-nowrap disabled:opacity-50"
                 >
                   <KeyRound className="h-3.5 w-3.5" /> 签发 / 重置 MCP 密钥
                 </button>
@@ -1965,25 +2388,31 @@ export function WeChatCsPanel({
       {showRuleModal && (
         <RuleEditorModal
           initial={editingRule}
-          subscriptionId={selectedSubId}
+          subscriptionId={effectiveCardSubId}
           blueprints={ws.blueprints || []}
           onClose={() => setShowRuleModal(false)}
           onSaved={() => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowRuleModal(false)
             notify(editingRule ? '规则已更新' : '新话术/动作规则已创建')
-            loadWorkspace(false, selectedSubId)
+            loadWorkspace(false, effectiveCardSubId)
           }}
         />
       )}
 
       {showImportModal && (
         <RuleImportModal
-          subscriptionId={selectedSubId}
+          subscriptionId={effectiveCardSubId}
           onClose={() => setShowImportModal(false)}
           onImported={(count) => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowImportModal(false)
             notify(`已成功导入 ${count} 条话术/动作规则`)
-            loadWorkspace(false, selectedSubId)
+            loadWorkspace(false, effectiveCardSubId)
           }}
           notify={notify}
         />
@@ -1992,12 +2421,15 @@ export function WeChatCsPanel({
       {showAddCustModal && (
         <CustomerEditorModal
           initial={editingCust}
-          subscriptionId={selectedSubId}
+          subscriptionId={effectiveCardSubId}
           onClose={() => setShowAddCustModal(false)}
           onSaved={() => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowAddCustModal(false)
             notify(editingCust ? '客户状态已更新' : '客户记录已保存')
-            loadWorkspace(false, selectedSubId)
+            loadWorkspace(false, effectiveCardSubId)
           }}
         />
       )}
@@ -2007,9 +2439,12 @@ export function WeChatCsPanel({
           deviceOptions={deviceOptions}
           onClose={() => setShowNewInstanceModal(false)}
           onCreated={(newSubId, token) => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowNewInstanceModal(false)
+            switchInstance(newSubId)
             if (token) setFreshMcpToken(token)
-            setSelectedSubId(newSubId)
             notify('已创建独立微信客服账号实例')
             loadWorkspace(false, newSubId)
           }}
@@ -2020,13 +2455,19 @@ export function WeChatCsPanel({
       {showSuperBotsModal && (
         <SuperBotsConsentModal
           initialCode={superbotsCode}
-          defaultSubscriptionId={sub.id}
+          defaultSubscriptionId={effectiveCardSubId}
           onClose={() => setShowSuperBotsModal(false)}
           onCompleted={(nextSubId) => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowSuperBotsModal(false)
             onClearSuperBotsCode?.()
-            if (nextSubId) setSelectedSubId(nextSubId)
-            loadWorkspace(false, nextSubId || selectedSubId)
+            const targetId = nextSubId || activeSubIdRef.current
+            if (nextSubId && nextSubId !== activeSubIdRef.current) {
+              switchInstance(nextSubId)
+            }
+            loadWorkspace(false, targetId)
           }}
           notify={notify}
         />
@@ -2072,9 +2513,20 @@ function RuleEditorModal({
   const [notifyWebhook, setNotifyWebhook] = useState(String(initParams.notify_webhook || ''))
   const [notifyEmail, setNotifyEmail] = useState(String(initParams.notify_email || ''))
   const [saving, setSaving] = useState(false)
+  const mountedRef = useRef(true)
+  const submitSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      submitSeqRef.current += 1
+    }
+  }, [])
 
   const submit = async () => {
     if (!name.trim()) return
+    const seq = ++submitSeqRef.current
     setSaving(true)
     try {
       const actionParams: Record<string, any> = {}
@@ -2103,9 +2555,12 @@ function RuleEditorModal({
       }
       if (initial) await api.updateWeChatCsRule(initial.id, payload)
       else await api.createWeChatCsRule(payload, subscriptionId)
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       onSaved()
     } finally {
-      setSaving(false)
+      if (mountedRef.current && submitSeqRef.current === seq) {
+        setSaving(false)
+      }
     }
   }
 
@@ -2280,8 +2735,19 @@ function RuleImportModal({
   const [rawJson, setRawJson] = useState('')
   const [replaceExisting, setReplaceExisting] = useState(false)
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+  const submitSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      submitSeqRef.current += 1
+    }
+  }, [])
 
   const handleImport = async () => {
+    const seq = ++submitSeqRef.current
     setBusy(true)
     try {
       const parsed = JSON.parse(rawJson)
@@ -2291,11 +2757,15 @@ function RuleImportModal({
         return
       }
       const res = await api.importWeChatCsRules(list, replaceExisting, subscriptionId)
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       onImported(res.imported_count)
     } catch (e: any) {
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       notify(e.message || '解析或导入 JSON 失败')
     } finally {
-      setBusy(false)
+      if (mountedRef.current && submitSeqRef.current === seq) {
+        setBusy(false)
+      }
     }
   }
 
@@ -2360,9 +2830,20 @@ function CustomerEditorModal({
   const [reason, setReason] = useState(initial?.takeover_reason || '')
   const [tagsText, setTagsText] = useState((initial?.tags || []).join('，'))
   const [saving, setSaving] = useState(false)
+  const mountedRef = useRef(true)
+  const submitSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      submitSeqRef.current += 1
+    }
+  }, [])
 
   const submit = async () => {
     if (!customerName.trim()) return
+    const seq = ++submitSeqRef.current
     setSaving(true)
     try {
       const tags = splitTokens(tagsText)
@@ -2382,9 +2863,12 @@ function CustomerEditorModal({
           tags,
         })
       }
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       onSaved()
     } finally {
-      setSaving(false)
+      if (mountedRef.current && submitSeqRef.current === seq) {
+        setSaving(false)
+      }
     }
   }
 
@@ -2480,12 +2964,23 @@ function CreateInstanceModal({
   const [deviceId, setDeviceId] = useState('')
   const [mode, setMode] = useState<'hybrid' | 'external_mcp' | 'official_agent'>('external_mcp')
   const [saving, setSaving] = useState(false)
+  const mountedRef = useRef(true)
+  const submitSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      submitSeqRef.current += 1
+    }
+  }, [])
 
   const submit = async () => {
     if (!accountLabel.trim() && !wechatAccountName.trim()) {
       notify('请填写实例显示名称或微信客服昵称')
       return
     }
+    const seq = ++submitSeqRef.current
     setSaving(true)
     try {
       const res = await api.createWeChatCsInstance({
@@ -2497,11 +2992,15 @@ function CreateInstanceModal({
         mode,
         external_reply_only: mode === 'external_mcp',
       })
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       onCreated(res.subscription.id, res.new_mcp_token)
     } catch (e: any) {
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       notify(e.message || '创建客服实例失败')
     } finally {
-      setSaving(false)
+      if (mountedRef.current && submitSeqRef.current === seq) {
+        setSaving(false)
+      }
     }
   }
 
@@ -2619,9 +3118,12 @@ function SuperBotsConsentModal({
   const [errMsg, setErrMsg] = useState('')
   const requestSeqRef = useRef(0)
   const currentCodeRef = useRef(normalizeConsentCode(initialCode))
+  const mountedRef = useRef(true)
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
+      mountedRef.current = false
       requestSeqRef.current += 1
     }
   }, [])
@@ -2656,7 +3158,7 @@ function SuperBotsConsentModal({
     setChosenSubId('')
     try {
       const res = await api.getSuperBotsConsent(clean)
-      if (seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
+      if (!mountedRef.current || seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
         return
       }
       const responseCode = normalizeConsentCode(res.user_code || '')
@@ -2678,14 +3180,14 @@ function SuperBotsConsentModal({
         setChosenSubId('')
       }
     } catch (e: any) {
-      if (seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
+      if (!mountedRef.current || seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
         return
       }
       setCtx(null)
       setChosenSubId('')
       setErrMsg(e.message || '查询授权请求失败')
     } finally {
-      if (seq === requestSeqRef.current && currentCodeRef.current === clean) {
+      if (mountedRef.current && seq === requestSeqRef.current && currentCodeRef.current === clean) {
         setLoading(false)
       }
     }
@@ -2713,13 +3215,20 @@ function SuperBotsConsentModal({
     if (!canApprove || !ctx) return
     const targetCode = normalizeConsentCode(ctx.user_code || '')
     if (!targetCode || targetCode !== normalizeConsentCode(userCode)) return
+    const seq = ++requestSeqRef.current
     setBusy(true)
     setErrMsg('')
     try {
       const res = await api.approveSuperBotsConsent(targetCode, chosenSubId)
+      if (!mountedRef.current || requestSeqRef.current !== seq || currentCodeRef.current !== targetCode) {
+        return
+      }
       notify(`已批准 SuperBots 接入「${res.account_label || res.wechat_account_name || '所选客服实例'}」`)
       onCompleted(res.subscription_id)
     } catch (e: any) {
+      if (!mountedRef.current || requestSeqRef.current !== seq || currentCodeRef.current !== targetCode) {
+        return
+      }
       const msg = e.message || '批准授权失败'
       setErrMsg(msg)
       notify(msg)
@@ -2727,7 +3236,9 @@ function SuperBotsConsentModal({
         await fetchConsent(targetCode)
       }
     } finally {
-      setBusy(false)
+      if (mountedRef.current) {
+        setBusy(false)
+      }
     }
   }
 
@@ -2735,18 +3246,27 @@ function SuperBotsConsentModal({
     if (!canDeny || !ctx) return
     const targetCode = normalizeConsentCode(ctx.user_code || '')
     if (!targetCode || targetCode !== normalizeConsentCode(userCode)) return
+    const seq = ++requestSeqRef.current
     setBusy(true)
     setErrMsg('')
     try {
       await api.denySuperBotsConsent(targetCode)
+      if (!mountedRef.current || requestSeqRef.current !== seq || currentCodeRef.current !== targetCode) {
+        return
+      }
       notify('已拒绝并取消本次 SuperBots 授权')
       onCompleted()
     } catch (e: any) {
+      if (!mountedRef.current || requestSeqRef.current !== seq || currentCodeRef.current !== targetCode) {
+        return
+      }
       const msg = e.message || '取消授权失败'
       setErrMsg(msg)
       notify(msg)
     } finally {
-      setBusy(false)
+      if (mountedRef.current) {
+        setBusy(false)
+      }
     }
   }
 
