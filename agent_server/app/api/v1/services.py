@@ -2681,6 +2681,7 @@ async def reconcile_wechat_cs_channel_unread(
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         await session.commit()
+        needs_unread_reconcile = bool(db_sub.needs_unread_reconcile)
     return {
         "ok": True,
         "subscription_id": fresh.id,
@@ -2688,7 +2689,7 @@ async def reconcile_wechat_cs_channel_unread(
         "binding_version": expected_bv,
         "wechat_clone_slot": expected_slot,
         "wechat_id": expected_wxid,
-        "needs_unread_reconcile": False,
+        "needs_unread_reconcile": needs_unread_reconcile,
         "unread_candidates": items,
     }
 
