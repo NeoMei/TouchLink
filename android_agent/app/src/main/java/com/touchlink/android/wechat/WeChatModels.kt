@@ -267,7 +267,11 @@ data class PendingVerificationFlow(
     val chatInboundConfirmed: Boolean = false,
     val observedPairingCode: String = "",
     val startedAtMs: Long = System.currentTimeMillis(),
+    val expectedStableContactId: String = "",
 )
+
+const val SERVER_CONTACT_VERIFICATION_TTL_MS = 900_000L
+const val SERVER_CONTACT_VERIFICATION_REUSE_MARGIN_MS = 60_000L
 
 data class VerifiedContactSession(
     val verificationId: String,
@@ -291,7 +295,26 @@ data class VerifiedContactSession(
     val bindingVersion: Int? = null,
     val chatEntered: Boolean = false,
     val captureConsentMode: String = "",
-)
+    val serverVerifiedAtMs: Long = 0L,
+    val serverExpiresAtMs: Long = 0L,
+) {
+    fun effectiveServerExpiresAtMs(): Long = when {
+        serverExpiresAtMs > 0L -> serverExpiresAtMs
+        serverVerificationId.isNotBlank() -> verifiedAtMs + SERVER_CONTACT_VERIFICATION_TTL_MS
+        else -> expiresAtMs
+    }
+
+    fun isServerReceiptExpired(nowMs: Long): Boolean =
+        serverVerificationId.isNotBlank() && nowMs >= effectiveServerExpiresAtMs()
+
+    fun hasSufficientServerReceiptMargin(
+        nowMs: Long,
+        marginMs: Long = SERVER_CONTACT_VERIFICATION_REUSE_MARGIN_MS,
+    ): Boolean {
+        if (serverVerificationId.isBlank()) return false
+        return effectiveServerExpiresAtMs() - nowMs > marginMs
+    }
+}
 
 enum class LiveReceptionStatus(val labelZh: String) {
     IDLE("未开启"),
@@ -420,6 +443,7 @@ data class WeChatCapabilityReport(
     val supportsInAppAccountCheck: Boolean,
     val supportsStableContactId: Boolean,
     val supportsContactProfileVerification: Boolean = false,
+    val supportsVerifiedChatPrepare: Boolean = false,
     val blockers: List<String>,
     val lowestRiskWorkflow: List<String>,
 ) {
@@ -432,6 +456,7 @@ data class WeChatCapabilityReport(
         put("supports_in_app_account_check", supportsInAppAccountCheck)
         put("supports_stable_contact_id", supportsStableContactId)
         put("supports_contact_profile_verification", supportsContactProfileVerification)
+        put("supports_verified_chat_prepare", supportsVerifiedChatPrepare)
         put("pairing_state", if (supportsStableContactId && supportsCloneIsolation) "verifiable" else "unbound_blocked")
         put("blockers", JSONArray(blockers))
         put("lowest_risk_verifiable_flow", JSONArray(lowestRiskWorkflow))

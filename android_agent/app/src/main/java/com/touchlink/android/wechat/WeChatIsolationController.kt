@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Process
 import android.os.UserManager
 import android.provider.Settings
+import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.AgentSettings
@@ -40,6 +41,162 @@ object WeChatIsolationController {
 
     @Volatile
     private var liveStateListener: ((LiveReceptionStepResult) -> Unit)? = null
+
+    @Volatile
+    private var prepareFlowActive: Boolean = false
+
+    private var liveSessionEpoch: Long = 0L
+
+    fun isPrepareFlowActive(): Boolean = prepareFlowActive
+
+    fun currentSessionEpoch(): Long = synchronized(managedLock) { liveSessionEpoch }
+
+    fun setPrepareFlowActive(active: Boolean) = synchronized(managedLock) {
+        prepareFlowActive = active
+    }
+
+    internal data class ControlledSwitchOutOutcome(
+        val ok: Boolean,
+        val errorCode: String = "",
+        val previousContact: VerifiedContactSession? = null,
+        val previousLiveIdentity: WeChatLiveReceptionEngine.LiveReceptionIdentity? = null,
+    )
+
+    internal fun prepareControlledSwitchOut(
+        expectedLiveIdentity: WeChatLiveReceptionEngine.LiveReceptionIdentity,
+        expectedPrimaryWechatId: String,
+        expectedSubscriptionId: String,
+        expectedBindingVersion: Int,
+        deviceId: String,
+        nowMs: Long,
+        reasonZh: String,
+        isExternalUploadInFlight: () -> Boolean,
+        stopLiveLoop: () -> Unit,
+        extraPrecheck: (() -> String?)? = null,
+    ): ControlledSwitchOutOutcome {
+        var liveSnapshotToPublish: LiveReceptionStepResult? = null
+        val outcome = synchronized(managedLock) {
+            if (prepareFlowActive) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "BUSY",
+                )
+            }
+            extraPrecheck?.invoke()?.let { err ->
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = err,
+                )
+            }
+            if (!hasActiveManagedProfile(deviceId)) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "MANAGED_PROFILE_REQUIRED",
+                )
+            }
+            val managed = activeManagedProfile
+            if (managed.subscriptionId != expectedSubscriptionId) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "SUBSCRIPTION_MISMATCH",
+                )
+            }
+            if (managed.bindingVersion != expectedBindingVersion) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "BINDING_VERSION_MISMATCH",
+                )
+            }
+            if (managed.wechatId != expectedPrimaryWechatId) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "VERIFIED_WECHAT_ID_MISMATCH",
+                )
+            }
+            val cfg = engine.getConfig()
+            if (cfg.subscriptionId != expectedSubscriptionId ||
+                cfg.bindingVersion != expectedBindingVersion ||
+                cfg.boundWechatId.trim() != expectedPrimaryWechatId ||
+                cfg.normalizedCsSlot() != "primary"
+            ) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "BINDING_IDENTITY_MISMATCH",
+                )
+            }
+            val effectiveNowMs = maxOf(nowMs, engine.latestProofTimestampMs())
+            if (engine.hasActiveOcrConsentSuspension(effectiveNowMs)) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "CONSENT_DIALOG_ACTIVE",
+                )
+            }
+            if (engine.hasRecentUserInput(effectiveNowMs) || engine.hasActiveEditableDraft()) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "USER_INPUT_ACTIVE",
+                )
+            }
+            val activeContact = engine.getActiveVerifiedContact(effectiveNowMs)
+            if (activeContact == null ||
+                activeContact.serverVerificationId.isBlank() ||
+                activeContact.primaryWechatId != expectedPrimaryWechatId ||
+                activeContact.stableContactId != expectedLiveIdentity.stableContactId ||
+                activeContact.serverVerificationId != expectedLiveIdentity.serverVerificationId ||
+                activeContact.role.liveWire() != expectedLiveIdentity.roleWire ||
+                activeContact.subscriptionId != expectedSubscriptionId ||
+                activeContact.bindingVersion != expectedBindingVersion
+            ) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "CONTROLLED_CHAT_REQUIRED",
+                )
+            }
+            val switchRes = liveEngine.tryControlledSwitchOut(
+                expectedIdentity = expectedLiveIdentity,
+                isExternalUploadInFlight = isExternalUploadInFlight,
+                reasonZh = reasonZh,
+            )
+            if (!switchRes.ok) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = switchRes.errorCode,
+                    previousContact = activeContact,
+                    previousLiveIdentity = switchRes.previousIdentity,
+                )
+            }
+            prepareFlowActive = true
+            liveSessionEpoch++
+            engine.setLiveReceptionContinuity(false)
+            engine.clearContactVerificationForPrepare()
+            updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+            liveSnapshotToPublish = liveEngine.snapshotState()
+            ControlledSwitchOutOutcome(
+                ok = true,
+                previousContact = activeContact,
+                previousLiveIdentity = switchRes.previousIdentity,
+            )
+        }
+        if (outcome.ok) {
+            stopLiveLoop()
+            liveSnapshotToPublish?.let { snap ->
+                AgentRuntime.setWechatLiveState(snap)
+                liveStateListener?.invoke(snap)
+            }
+        }
+        return outcome
+    }
+
+    fun clearContactVerificationForPrepare() = synchronized(managedLock) {
+        engine.clearContactVerificationForPrepare()
+        updateRuntimeVerification(engine.checkScreenshotAllowed())
+    }
+
+    fun stepContactVerificationForPrepare(windowInput: WindowObservationInput): ContactVerificationResult {
+        val res = engine.stepContactVerification(windowInput)
+        updateContactRuntimeState(res)
+        return res
+    }
 
     fun setNotificationForwarder(forwarder: ((eventType: String, payload: JSONObject) -> Unit)?) {
         eventForwarder = forwarder
@@ -447,21 +604,29 @@ object WeChatIsolationController {
         wsOnline: Boolean,
         screenUnlocked: Boolean,
     ): LiveReceptionStepResult {
-        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
-        val res = liveEngine.enable(
-            input = windowInput,
-            guardDecision = guardDecision,
-            contactSession = contact,
-            wsOnline = wsOnline,
-            screenUnlocked = screenUnlocked,
-            nowMs = windowInput.nowMs,
-        )
-        engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
-        AgentRuntime.setWechatLiveState(res)
+        var roleWire = "none"
+        val res = synchronized(managedLock) {
+            val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+            roleWire = contact?.role?.liveWire() ?: "none"
+            val stepRes = liveEngine.enable(
+                input = windowInput,
+                guardDecision = guardDecision,
+                contactSession = contact,
+                wsOnline = wsOnline,
+                screenUnlocked = screenUnlocked,
+                nowMs = windowInput.nowMs,
+            )
+            if (stepRes.status == LiveReceptionStatus.ACTIVE) {
+                liveSessionEpoch++
+            }
+            engine.setLiveReceptionContinuity(stepRes.status == LiveReceptionStatus.ACTIVE)
+            AgentRuntime.setWechatLiveState(stepRes)
+            stepRes
+        }
         liveStateListener?.invoke(res)
         AgentRuntime.log(
             "LIVE",
-            "开启当前会话接待 state=${res.status.name} role=${contact?.role?.liveWire() ?: "none"}"
+            "开启当前会话接待 state=${res.status.name} role=$roleWire"
         )
         return res
     }
@@ -537,10 +702,12 @@ object WeChatIsolationController {
     }
 
     fun disableLiveReception(reasonZh: String = "已手动停止接待当前会话"): LiveReceptionStepResult {
-        engine.setLiveReceptionContinuity(false)
-        liveEngine.resetSession(reasonZh)
-        val res = liveEngine.snapshotState()
-        AgentRuntime.setWechatLiveState(res)
+        val res = synchronized(managedLock) {
+            liveSessionEpoch++
+            engine.setLiveReceptionContinuity(false)
+            liveEngine.resetSession(reasonZh)
+            liveEngine.snapshotState().also { AgentRuntime.setWechatLiveState(it) }
+        }
         liveStateListener?.invoke(res)
         AgentRuntime.log("LIVE", "已手动停止当前会话接待")
         return res
@@ -551,36 +718,50 @@ object WeChatIsolationController {
         decision: GuardDecision,
         wsOnline: Boolean,
         screenUnlocked: Boolean,
+        expectedSessionEpoch: Long? = null,
     ) {
-        updateRuntimeVerification(decision)
-        if (engine.hasPendingContactVerification()) {
-            onPassiveContactVerificationStep(windowInput)
-        }
-        if (liveEngine.getStatus() != LiveReceptionStatus.IDLE) {
-            val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
-            val res = liveEngine.step(
-                input = windowInput,
-                guardDecision = decision,
-                contactSession = contact,
-                wsOnline = wsOnline,
-                screenUnlocked = screenUnlocked,
-                nowMs = windowInput.nowMs,
-            )
-            if (res.contactSessionInvalidated) {
-                engine.setLiveReceptionContinuity(false)
-                if (!screenUnlocked) {
-                    engine.onScreenLockedOrOff()
-                }
-                updateRuntimeVerification(decision)
-                AgentRuntime.log("LIVE", "实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
-            } else {
-                engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
-                if (res.newlyQueuedCount > 0) {
-                    AgentRuntime.log("LIVE", "已增量采集新消息 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
-                }
+        val liveResToPublish = synchronized(managedLock) {
+            if (prepareFlowActive) {
+                return@synchronized null
             }
-            AgentRuntime.setWechatLiveState(res)
-            liveStateListener?.invoke(res)
+            if (expectedSessionEpoch != null && expectedSessionEpoch != liveSessionEpoch) {
+                return@synchronized null
+            }
+            updateRuntimeVerification(decision)
+            if (engine.hasPendingContactVerification()) {
+                onPassiveContactVerificationStep(windowInput)
+            }
+            if (liveEngine.getStatus() != LiveReceptionStatus.IDLE) {
+                val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+                val res = liveEngine.step(
+                    input = windowInput,
+                    guardDecision = decision,
+                    contactSession = contact,
+                    wsOnline = wsOnline,
+                    screenUnlocked = screenUnlocked,
+                    nowMs = windowInput.nowMs,
+                )
+                if (res.contactSessionInvalidated) {
+                    engine.setLiveReceptionContinuity(false)
+                    if (!screenUnlocked) {
+                        engine.onScreenLockedOrOff()
+                    }
+                    updateRuntimeVerification(decision)
+                    AgentRuntime.log("LIVE", "实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
+                } else {
+                    engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
+                    if (res.newlyQueuedCount > 0) {
+                        AgentRuntime.log("LIVE", "已增量采集新消息 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
+                    }
+                }
+                AgentRuntime.setWechatLiveState(res)
+                res
+            } else {
+                null
+            }
+        }
+        if (liveResToPublish != null) {
+            liveStateListener?.invoke(liveResToPublish)
         }
     }
 
@@ -1030,9 +1211,41 @@ object WeChatIsolationController {
         AgentRuntime.log("ISO", "[${res.dropReasonCode}] ${WeChatPrivacySanitizer.redactStrictWeChatMessage(res.dropReasonZh)}")
     }
 
-    fun evaluateCapabilities(context: Context, a11yEnabled: Boolean): WeChatCapabilityReport {
+    fun evaluateCapabilities(
+        context: Context,
+        a11yEnabled: Boolean,
+        devicePaused: Boolean = AgentRuntime.devicePaused.value,
+        screenUnlocked: Boolean = AgentAccessibilityService.instance?.isDeviceInteractiveAndUnlocked() ?: true,
+    ): WeChatCapabilityReport {
         refreshSystemProbe(context)
-        return engine.evaluateCapabilities(a11yEnabled = a11yEnabled)
+        val svc = AgentAccessibilityService.instance
+        val singleWindowOk = if (svc == null) {
+            true
+        } else {
+            val metas = svc.getVisibleAppWindowMetas()
+            metas.isEmpty() || (
+                metas.size == 1 && metas.single().let { w ->
+                    w.rootReadable &&
+                        WeChatInAppAccountDetector.isWeChatPackage(w.pkg) &&
+                        w.osWindowUserMatchPrimary != false &&
+                        !WeChatInAppAccountDetector.hasCloneTitleMarker(w.windowTitle) &&
+                        !w.isDialog
+                }
+            )
+        }
+        val settings = lastManualSettings
+        val managedOk = settings?.let { hasActiveManagedProfile(it.deviceId) }
+            ?: activeManagedProfile.let {
+                it.active && it.subscriptionId.isNotBlank() && it.bindingVersion > 0 &&
+                    it.cloneSlot == "primary" && it.wechatId.isNotBlank()
+            }
+        return engine.evaluateCapabilities(
+            a11yEnabled = a11yEnabled,
+            managedProfileActive = managedOk,
+            liveReceptionActive = liveEngine.isActive(),
+            devicePaused = devicePaused,
+            screenUnlocked = screenUnlocked && singleWindowOk,
+        )
     }
 
     fun toWindowInput(

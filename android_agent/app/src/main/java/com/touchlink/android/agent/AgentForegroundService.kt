@@ -41,8 +41,10 @@ import com.touchlink.android.overlay.FloatingOverlayCoordinator
 import com.touchlink.android.overlay.FloatingOverlayRenderState
 import com.touchlink.android.wechat.ContactVerificationResult
 import com.touchlink.android.wechat.ContactVerificationRole
+import com.touchlink.android.wechat.DefaultPrepareHostBridge
 import com.touchlink.android.wechat.LiveReceptionFlushCoordinator
 import com.touchlink.android.wechat.LiveReceptionStatus
+import com.touchlink.android.wechat.WeChatPrivateChatPreparer
 import com.touchlink.android.wechat.LocalScreenOcrCapture
 import com.touchlink.android.wechat.OneShotOcrConsentActivity
 import com.touchlink.android.wechat.WeChatChatBackfillVerifier
@@ -205,6 +207,21 @@ class AgentForegroundService : Service() {
                 WeChatIsolationController.onConnectionStateChanged(false, expectedSessionToken = token)
             },
             onLog = { tag, msg -> AgentRuntime.log(tag, msg) },
+        )
+        rpcDispatcher.setPrivateChatPreparer(
+            WeChatPrivateChatPreparer(
+                controller = WeChatIsolationController,
+                host = DefaultPrepareHostBridge(
+                    controller = WeChatIsolationController,
+                    deviceIdProvider = { SettingsStore(this).load().deviceId },
+                    isPendingFlush = { liveFlushCoordinator.isFlushing() },
+                    pushVerifiedAck = { payload, timeoutMs ->
+                        wsClient.pushEventWithAck("WECHAT_CONTACT_VERIFIED", payload, timeoutMs = timeoutMs)
+                    },
+                    stopLiveLoop = { stopLiveWatchLoop() },
+                    startLiveLoop = { token -> startLiveWatchLoop(token) },
+                ),
+            )
         )
         WeChatIsolationController.syncSettings(SettingsStore(this).load())
         WeChatIsolationController.refreshSystemProbe(this)

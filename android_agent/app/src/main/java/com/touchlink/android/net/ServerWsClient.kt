@@ -925,6 +925,7 @@ class ServerWsClient(
                         "emergency.stop",
                         "env.reset",
                         WsManagedProfileProtocol.METHOD_WECHAT_MANAGED_PROFILE,
+                        "wechat.preparePrivateChat",
                     )
                 )
             )

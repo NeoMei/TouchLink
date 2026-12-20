@@ -10,6 +10,7 @@ import com.touchlink.android.exec.ExecPolicy
 import com.touchlink.android.exec.HybridActionRouter
 import com.touchlink.android.exec.ObservationCollector
 import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WeChatPrivateChatPreparer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -56,6 +57,13 @@ class RpcDispatcher(
 
     @Volatile
     private var activeExecTaskId: String? = null
+
+    @Volatile
+    private var privateChatPreparer: WeChatPrivateChatPreparer? = null
+
+    fun setPrivateChatPreparer(preparer: WeChatPrivateChatPreparer?) {
+        privateChatPreparer = preparer
+    }
 
     fun cancelActiveWork(reason: String, onlyForTaskId: String? = null) {
         val currentTid = activeExecTaskId
@@ -109,11 +117,17 @@ class RpcDispatcher(
             }
         }
 
-        // Reject overlapping mutating executions cleanly with BUSY (-32012) instead of corrupting UI state
-        if ((method == "action.exec" || method == "action.batch") && activeExecJob?.isActive == true) {
+        val isSerializedExec = method == "action.exec" ||
+            method == "action.batch" ||
+            method == "wechat.preparePrivateChat"
+        if (isSerializedExec && activeExecJob?.isActive == true) {
             AgentRuntime.log("RPC", "拒绝并发 $method：已有动作正在执行")
             if (reqId != null) {
-                sendReply(rpcError(reqId, -32012, "BUSY: another action is already in flight"))
+                if (method == "wechat.preparePrivateChat") {
+                    sendReply(rpcSuccess(reqId, JSONObject().put("ok", false).put("error_code", "BUSY")))
+                } else {
+                    sendReply(rpcError(reqId, -32012, "BUSY: another action is already in flight"))
+                }
             }
             return
         }
@@ -128,7 +142,13 @@ class RpcDispatcher(
         val job = scope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
             val taskId = params.optString("task_id", "").ifBlank { null }
             val deadlineMs = params.optLong("deadline_ms", 0L).coerceIn(0L, 180_000L)
-            val isMutating = method in setOf("observe.snapshot", "action.exec", "action.batch", "env.reset")
+            val isMutating = method in setOf(
+                "observe.snapshot",
+                "action.exec",
+                "action.batch",
+                "env.reset",
+                "wechat.preparePrivateChat",
+            )
 
             suspend fun runHandler(): JSONObject {
                 if (taskId != null) {
@@ -142,6 +162,7 @@ class RpcDispatcher(
                     "action.exec" -> handleExec(params)
                     "action.batch" -> handleBatch(params)
                     "env.reset" -> handleEnvReset(params)
+                    "wechat.preparePrivateChat" -> handlePreparePrivateChat(params)
                     else -> throw IllegalArgumentException("METHOD_NOT_FOUND:$method")
                 }
             }
@@ -167,7 +188,11 @@ class RpcDispatcher(
                 router.esp32Executor.emergencyStop()
                 AgentRuntime.log("RPC", "$method 超时 (${deadlineMs}ms)")
                 if (reqId != null) {
-                    sendReply(rpcError(reqId, -32008, "Step deadline exceeded (${deadlineMs}ms)"))
+                    if (method == "wechat.preparePrivateChat") {
+                        sendReply(rpcSuccess(reqId, JSONObject().put("ok", false).put("error_code", "PREPARE_TIMEOUT")))
+                    } else {
+                        sendReply(rpcError(reqId, -32008, "Step deadline exceeded (${deadlineMs}ms)"))
+                    }
                 }
             } catch (ce: CancellationException) {
                 router.esp32Executor.emergencyStop()
@@ -186,12 +211,16 @@ class RpcDispatcher(
                     }
                 }
             } catch (t: Throwable) {
-                AgentRuntime.log("RPC", "$method 异常: ${t.message}")
+                AgentRuntime.log("RPC", "$method 异常: ${t::class.simpleName}")
                 if (reqId != null) {
-                    sendReply(rpcError(reqId, -32000, t.message ?: "Execution failed"))
+                    if (method == "wechat.preparePrivateChat") {
+                        sendReply(rpcSuccess(reqId, JSONObject().put("ok", false).put("error_code", "PREPARE_FAILED")))
+                    } else {
+                        sendReply(rpcError(reqId, -32000, t.message ?: "Execution failed"))
+                    }
                 }
             } finally {
-                if (method == "action.exec" || method == "action.batch") {
+                if (isSerializedExec) {
                     val ownJob = coroutineContext[Job]
                     val stillOwn = activeExecJob === ownJob
                     if (stillOwn) {
@@ -208,7 +237,7 @@ class RpcDispatcher(
             }
         }
 
-        if (method == "action.exec" || method == "action.batch") {
+        if (isSerializedExec) {
             activeExecJob = job
         }
         job.start()
@@ -319,6 +348,12 @@ class RpcDispatcher(
         }
         AgentRuntime.log("RST", "已完成跨任务环境清理")
         return JSONObject().put("ok", true)
+    }
+
+    private suspend fun handlePreparePrivateChat(params: JSONObject): JSONObject {
+        val preparer = privateChatPreparer
+            ?: return JSONObject().put("ok", false).put("error_code", "UNSUPPORTED")
+        return preparer.prepare(params).toJson()
     }
 
     private fun rpcSuccess(id: String, result: JSONObject): JSONObject = JSONObject().apply {

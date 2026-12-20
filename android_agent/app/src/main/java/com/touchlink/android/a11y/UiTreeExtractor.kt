@@ -81,6 +81,7 @@ data class UiTreeSnapshot(
     val rotation: Int = 0,
     val loading: Boolean = false,
     val truncatedNodes: Int = 0,
+    val preserveFullText: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("ts_ms", tsMs)
@@ -538,6 +539,7 @@ object UiTreeExtractor {
             rotation = rotation,
             loading = loadingDetected,
             truncatedNodes = truncatedCount,
+            preserveFullText = preserveFullText,
         )
     }
 
