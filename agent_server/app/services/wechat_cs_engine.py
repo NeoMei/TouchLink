@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
@@ -543,15 +544,84 @@ def apply_customer_tags(customer: WeChatCsCustomer, tags: list[str]) -> list[str
     return existing
 
 
+_RE_PHONE = re.compile(r"(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)")
+_RE_ID_CARD = re.compile(r"(?<!\d)(\d{6})\d{8}(\d{3}[\dXx])(?!\d)")
+_RE_LONG_DIGITS = re.compile(r"(?<!\d)(\d{4})\d{4,11}(\d{4})(?!\d)")
+_RE_EMAIL = re.compile(r"([A-Za-z0-9._%+-]{1,2})[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
+_RE_SECRET_TOKEN = re.compile(r"\b((?:tl_mcp|devtok|sk|tk)_[A-Za-z0-9_-]{6,})\b")
+_RE_BEARER = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/-]{8,}", re.IGNORECASE)
+
+
+def redact_sensitive_text(text: str | None) -> str:
+    """Masks phone numbers, ID cards, long card/account numbers, emails, and auth tokens for audit storage/export."""
+    s = str(text or "")
+    if not s:
+        return ""
+    s = _RE_BEARER.sub(r"\1***", s)
+    s = _RE_SECRET_TOKEN.sub(lambda m: f"{m.group(1)[:8]}****", s)
+    s = _RE_ID_CARD.sub(r"\1********\2", s)
+    s = _RE_PHONE.sub(r"\1****\2", s)
+    s = _RE_LONG_DIGITS.sub(r"\1********\2", s)
+    s = _RE_EMAIL.sub(r"\1***\2", s)
+    return s
+
+
+def record_audit_log(
+    session: AsyncSession,
+    *,
+    sub: ServiceSubscription,
+    actor: str,
+    customer_name: str = "",
+    incoming_text: str = "",
+    reply_text: str = "",
+    matched_rule_name: str = "",
+    action_taken: str = "reply_text",
+    action_detail: str = "",
+    msg_type: str = "text",
+    is_group: bool = False,
+    status: str = "replied",
+    device_id: str = "",
+    client_request_id: str = "",
+    outbound_id: str = "",
+) -> WeChatCsEventLog:
+    row = WeChatCsEventLog(
+        subscription_id=sub.id,
+        user_id=sub.user_id,
+        device_id=device_id or sub.bound_device_id or "",
+        actor=actor,
+        customer_name=customer_name,
+        incoming_text=redact_sensitive_text(incoming_text),
+        reply_text=redact_sensitive_text(reply_text),
+        matched_rule_name=matched_rule_name,
+        action_taken=action_taken,
+        action_detail=redact_sensitive_text(action_detail),
+        msg_type=msg_type,
+        is_group=bool(is_group),
+        status=status,
+        client_request_id=client_request_id,
+        outbound_id=outbound_id,
+        binding_version=int(getattr(sub, "binding_version", 1) or 1),
+        redacted=True,
+    )
+    session.add(row)
+    return row
+
+
 def set_customer_takeover(
     customer: WeChatCsCustomer,
     *,
     enabled: bool,
     reason: str = "",
+    owner: str = "",
 ) -> None:
     customer.human_takeover = bool(enabled)
     customer.takeover_reason = reason.strip() if enabled else ""
     customer.takeover_at = utcnow() if enabled else None
+    customer.takeover_version = int(getattr(customer, "takeover_version", 0) or 0) + 1
+    if enabled:
+        customer.assigned_owner = owner.strip() or "human"
+    else:
+        customer.assigned_owner = owner.strip() or "ai"
     customer.updated_at = utcnow()
 
 
@@ -568,7 +638,7 @@ async def get_customer_history(
         .where(
             WeChatCsEventLog.subscription_id == subscription_id,
             WeChatCsEventLog.customer_name == customer_name,
-            WeChatCsEventLog.status.in_(["replied", "escalated"]),
+            WeChatCsEventLog.status.in_(["replied", "ui_displayed", "escalated"]),
         )
         .order_by(WeChatCsEventLog.created_at.desc())
         .limit(limit)
@@ -834,47 +904,165 @@ async def execute_rule_side_effects(
 # ==================== Subscription Bootstrap ====================
 
 
+async def validate_device_and_slot_binding(
+    session: AsyncSession,
+    *,
+    user: User,
+    device_id: str,
+    clone_slot: str,
+    exclude_sub_id: str = "",
+) -> None:
+    """
+    Validates device ownership (when registered in devices table) and prevents
+    two active WeChat CS instances from colliding on the same (device_id, wechat_clone_slot).
+    """
+    dev_id = (device_id or "").strip()
+    slot = "clone" if clone_slot == "clone" else "primary"
+    if not dev_id:
+        return
+
+    dev = await session.get(Device, dev_id)
+    if dev is not None and user.role != "admin":
+        owner_ok = dev.owner_user_id in (None, user.id)
+        tenant_ok = bool(user.tenant_id and dev.tenant_id == user.tenant_id)
+        if not (owner_ok or tenant_ok):
+            raise PermissionError(f"DEVICE_OWNERSHIP_MISMATCH: 设备 {dev_id} 不属于当前用户或企业")
+
+    conflict_stmt = select(ServiceSubscription).where(
+        ServiceSubscription.service_code == "wechat_cs",
+        ServiceSubscription.status == "active",
+        ServiceSubscription.bound_device_id == dev_id,
+        ServiceSubscription.wechat_clone_slot == slot,
+    )
+    if exclude_sub_id:
+        conflict_stmt = conflict_stmt.where(ServiceSubscription.id != exclude_sub_id)
+    existing = (await session.execute(conflict_stmt.limit(1))).scalar_one_or_none()
+    if existing is not None:
+        slot_label = "微信双开分身" if slot == "clone" else "主微信"
+        label = existing.account_label or existing.wechat_account_name or existing.id
+        raise ValueError(f"DEVICE_SLOT_CONFLICT: 设备 {dev_id} 的{slot_label}已被客服实例「{label}」占用")
+
+
+async def list_user_wechat_cs_subscriptions(
+    session: AsyncSession,
+    *,
+    user: User,
+) -> list[ServiceSubscription]:
+    res = await session.execute(
+        select(ServiceSubscription)
+        .where(
+            ServiceSubscription.user_id == user.id,
+            ServiceSubscription.service_code == "wechat_cs",
+        )
+        .order_by(ServiceSubscription.created_at.asc())
+    )
+    return list(res.scalars().all())
+
+
+async def resolve_user_wechat_cs_subscription(
+    session: AsyncSession,
+    *,
+    user: User,
+    subscription_id: str | None = None,
+) -> ServiceSubscription | None:
+    if subscription_id and subscription_id.strip():
+        sub = await session.get(ServiceSubscription, subscription_id.strip())
+        if sub is None or sub.service_code != "wechat_cs":
+            raise LookupError("SUBSCRIPTION_NOT_FOUND")
+        if sub.user_id != user.id and user.role != "admin":
+            raise PermissionError("SUBSCRIPTION_FORBIDDEN")
+        return sub
+    res = await session.execute(
+        select(ServiceSubscription)
+        .where(
+            ServiceSubscription.user_id == user.id,
+            ServiceSubscription.service_code == "wechat_cs",
+        )
+        .order_by(ServiceSubscription.created_at.asc())
+        .limit(1)
+    )
+    return res.scalar_one_or_none()
+
+
 async def ensure_wechat_cs_subscription(
     session: AsyncSession,
     *,
     user: User,
+    subscription_id: str | None = None,
+    create_new_instance: bool = False,
     plan_id: str | None = None,
     extend_days: int = 0,
     seed_default_rules: bool = True,
+    account_label: str = "",
+    bound_device_id: str = "",
+    wechat_account_name: str = "",
+    wechat_id: str = "",
+    wechat_clone_slot: str = "primary",
+    mode: str | None = None,
+    channel_type: str = "device_wechat",
 ) -> tuple[ServiceSubscription, str]:
     """
-    Idempotently creates or updates a user's `wechat_cs` subscription and seeds starter rules.
+    Idempotently creates or updates a `wechat_cs` instance and seeds starter rules.
+    Supports multi-instance per user/enterprise while preserving 100% compatibility
+    for legacy single-subscription callers (when subscription_id is None and create_new_instance is False).
     Returns (subscription, plaintext_mcp_token_if_newly_generated).
     """
-    res = await session.execute(
-        select(ServiceSubscription).where(
-            ServiceSubscription.user_id == user.id,
-            ServiceSubscription.service_code == "wechat_cs",
-        )
-    )
-    sub = res.scalar_one_or_none()
+    sub: ServiceSubscription | None = None
+    if not create_new_instance:
+        sub = await resolve_user_wechat_cs_subscription(session, user=user, subscription_id=subscription_id)
+
     new_plaintext_token = ""
     now = utcnow()
 
     if sub is None:
         new_plaintext_token = generate_token("tl_mcp")
-        dev_res = await session.execute(
-            select(Device)
-            .where(Device.owner_user_id == user.id)
-            .order_by(Device.last_heartbeat_at.desc().nullslast())
-            .limit(1)
+        slot = "clone" if wechat_clone_slot == "clone" else "primary"
+        chosen_dev = bound_device_id.strip()
+        if not chosen_dev and not create_new_instance:
+            dev_res = await session.execute(
+                select(Device)
+                .where(Device.owner_user_id == user.id)
+                .order_by(Device.last_heartbeat_at.desc().nullslast())
+                .limit(1)
+            )
+            dev = dev_res.scalar_one_or_none()
+            if dev is not None:
+                chosen_dev = dev.id
+        if chosen_dev:
+            await validate_device_and_slot_binding(
+                session,
+                user=user,
+                device_id=chosen_dev,
+                clone_slot=slot,
+            )
+
+        existing_count = len(await list_user_wechat_cs_subscriptions(session, user=user))
+        eff_label = (
+            account_label.strip()
+            or wechat_account_name.strip()
+            or (f"客服账号 #{existing_count + 1}" if existing_count > 0 else "默认客服账号")
         )
-        dev = dev_res.scalar_one_or_none()
+        eff_mode = mode if mode in ("official_agent", "external_mcp", "hybrid") else (
+            "external_mcp" if plan_id == "tl_svc_wechat_cs_mcp" else "hybrid"
+        )
         sub = ServiceSubscription(
             user_id=user.id,
+            tenant_id=user.tenant_id or "",
             service_code="wechat_cs",
+            account_label=eff_label,
+            channel_type=channel_type if channel_type in ("device_wechat", "wecom_kf") else "device_wechat",
             plan_id=plan_id or "trial",
-            mode="external_mcp" if plan_id == "tl_svc_wechat_cs_mcp" else "hybrid",
+            mode=eff_mode,
             status="active",
             expires_at=now + timedelta(days=extend_days or 7),
-            bound_device_id=dev.id if dev else "",
+            bound_device_id=chosen_dev,
+            wechat_account_name=wechat_account_name.strip(),
+            wechat_id=wechat_id.strip(),
+            wechat_clone_slot=slot,
+            binding_version=1,
             mcp_token_hash=hash_secret(new_plaintext_token),
             mcp_token_prefix=f"{new_plaintext_token[:14]}...",
+            external_reply_only=(eff_mode == "external_mcp"),
         )
         session.add(sub)
         await session.flush()
@@ -890,6 +1078,10 @@ async def ensure_wechat_cs_subscription(
                 )
             await session.flush()
     else:
+        if not sub.tenant_id and user.tenant_id:
+            sub.tenant_id = user.tenant_id
+        if account_label.strip():
+            sub.account_label = account_label.strip()
         if plan_id:
             sub.plan_id = plan_id
             sub.status = "active"

@@ -263,6 +263,7 @@ def _serialize_order(o: StoreOrder) -> dict[str, Any]:
         "grant_tokens": o.grant_tokens,
         "grant_bounty_cents": o.grant_bounty_cents,
         "shipping": o.shipping_json or {},
+        "meta": o.meta_json or {},
         "paid_at": o.paid_at.isoformat() if o.paid_at else None,
         "created_at": o.created_at.isoformat() if o.created_at else None,
     }
@@ -316,12 +317,18 @@ async def _fulfill_paid_order(session: AsyncSession, order: StoreOrder) -> bool:
         days = int(sku.get("service_days") or 30) * max(1, order.quantity)
         u = await session.get(User, order.user_id)
         if u is not None:
-            await ensure_wechat_cs_subscription(
+            meta = dict(order.meta_json or {})
+            sub_obj, _ = await ensure_wechat_cs_subscription(
                 session,
                 user=u,
+                subscription_id=str(meta.get("subscription_id") or "") or None,
+                create_new_instance=bool(meta.get("create_new_instance", False)),
+                account_label=str(meta.get("account_label") or ""),
                 plan_id=order.sku_id,
                 extend_days=days,
             )
+            meta["fulfilled_subscription_id"] = sub_obj.id
+            order.meta_json = meta
         order.fulfillment_status = "credited"
         idem_sub = f"store_order:{order.id}:service_sub_paid"
         exists_sub = (
@@ -408,6 +415,9 @@ class CreateStoreOrderRequest(BaseModel):
     custom_amount_cents: int | None = Field(default=None, ge=100, le=5000000)
     shipping: ShippingInfo | None = None
     unihub_access_token: str = ""
+    subscription_id: str = ""
+    create_new_instance: bool = False
+    account_label: str = ""
 
 
 @router.post("/orders", status_code=201)
@@ -516,7 +526,13 @@ async def create_store_order(
         grant_tokens=grant_tokens,
         grant_bounty_cents=grant_bounty,
         shipping_json=shipping_dict,
-        meta_json={"payment_mode": payment_mode, "expires_at": expires_at},
+        meta_json={
+            "payment_mode": payment_mode,
+            "expires_at": expires_at,
+            "subscription_id": req.subscription_id.strip(),
+            "create_new_instance": bool(req.create_new_instance),
+            "account_label": req.account_label.strip(),
+        },
     )
     session.add(order)
     await session.commit()
