@@ -7,8 +7,9 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, inspect, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import attributes as orm_attributes
 
 from app.db.models import (
     Device,
@@ -303,15 +304,35 @@ async def append_channel_event(
     Returns (event_row, created_bool).
     """
     clean_dedupe = (dedupe_key or "").strip()
-    if clean_dedupe:
-        existing = (
+    bind = session.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    with session.no_autoflush:
+        if dialect == "sqlite":
             await session.execute(
-                select(WeChatCsInboundEvent).where(
-                    WeChatCsInboundEvent.subscription_id == sub.id,
-                    WeChatCsInboundEvent.dedupe_key == clean_dedupe,
-                ).limit(1)
+                text("UPDATE service_subscriptions SET event_seq=event_seq WHERE id=:sid"),
+                {"sid": sub.id},
             )
-        ).scalar_one_or_none()
+        lock_stmt = select(ServiceSubscription.event_seq).where(
+            ServiceSubscription.id == sub.id
+        )
+        if dialect != "sqlite":
+            lock_stmt = lock_stmt.with_for_update(key_share=True)
+        lock_row = (await session.execute(lock_stmt)).one_or_none()
+
+    base_seq = int(sub.event_seq or 0) if lock_row is None else int(lock_row[0] or 0)
+    if lock_row is not None and not inspect(sub).attrs.event_seq.history.has_changes():
+        orm_attributes.set_committed_value(sub, "event_seq", base_seq)
+
+    if clean_dedupe:
+        with session.no_autoflush:
+            existing = (
+                await session.execute(
+                    select(WeChatCsInboundEvent).where(
+                        WeChatCsInboundEvent.subscription_id == sub.id,
+                        WeChatCsInboundEvent.dedupe_key == clean_dedupe,
+                    ).limit(1)
+                )
+            ).scalar_one_or_none()
         if existing is not None:
             return existing, False
 
@@ -350,7 +371,7 @@ async def append_channel_event(
             else:
                 raise
 
-    next_seq = int(sub.event_seq or 0) + 1
+    next_seq = base_seq + 1
     sub.event_seq = next_seq
     occ = _as_utc(occurred_at) or utcnow()
     eff_meta = dict(meta_json or {})
@@ -425,28 +446,29 @@ async def cancel_pending_outbound_for_customer(
     )
     cid = (customer_id or "").strip()
     cname = (customer_name or "").strip()
-    if cid:
-        dup_cust = False
-        if cname:
-            dup_cust, _ = await check_duplicate_customer_name(
-                session, subscription_id=subscription_id, customer_name=cname
-            )
-        if dup_cust or not cname:
-            stmt = stmt.where(WeChatCsOutboundMessage.customer_id == cid)
-        else:
-            stmt = stmt.where(
-                or_(
-                    WeChatCsOutboundMessage.customer_id == cid,
-                    and_(
-                        WeChatCsOutboundMessage.customer_id == "",
-                        WeChatCsOutboundMessage.customer_name == cname,
-                    ),
+    with session.no_autoflush:
+        if cid:
+            dup_cust = False
+            if cname:
+                dup_cust, _ = await check_duplicate_customer_name(
+                    session, subscription_id=subscription_id, customer_name=cname
                 )
-            )
-    else:
-        stmt = stmt.where(WeChatCsOutboundMessage.customer_name == cname)
-    res = await session.execute(stmt)
-    rows = list(res.scalars().all())
+            if dup_cust or not cname:
+                stmt = stmt.where(WeChatCsOutboundMessage.customer_id == cid)
+            else:
+                stmt = stmt.where(
+                    or_(
+                        WeChatCsOutboundMessage.customer_id == cid,
+                        and_(
+                            WeChatCsOutboundMessage.customer_id == "",
+                            WeChatCsOutboundMessage.customer_name == cname,
+                        ),
+                    )
+                )
+        else:
+            stmt = stmt.where(WeChatCsOutboundMessage.customer_name == cname)
+        res = await session.execute(stmt)
+        rows = list(res.scalars().all())
     now = utcnow()
     for row in rows:
         row.status = new_status
@@ -605,7 +627,7 @@ async def record_device_notification_event(
                         ServiceSubscription.service_code == "wechat_cs",
                         ServiceSubscription.status == "active",
                         ServiceSubscription.bound_device_id == device_id,
-                    )
+                    ).order_by(ServiceSubscription.id)
                 )
             ).scalars().all()
         )
@@ -801,7 +823,7 @@ async def record_device_connection_change(
                         ServiceSubscription.service_code == "wechat_cs",
                         ServiceSubscription.status == "active",
                         ServiceSubscription.bound_device_id == device_id,
-                    )
+                    ).order_by(ServiceSubscription.id)
                 )
             ).scalars().all()
         )
