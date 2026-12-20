@@ -2406,12 +2406,32 @@ async def ingest_wechat_cs_channel_event(
             meta_json=req.meta,
         )
         await session.commit()
-        return {
-            "ok": True,
-            "created": created,
-            "deduplicated": not created,
-            "event": serialize_inbound_event(ev),
-        }
+        forward_ctx = None
+        if created and req.event_type == "inbound_message" and ev.customer_id:
+            cust_obj = await session.get(WeChatCsCustomer, ev.customer_id)
+            if cust_obj is not None and cust_obj.human_takeover:
+                forward_ctx = {
+                    "sub_id": fresh.id,
+                    "customer_id": cust_obj.id,
+                    "customer_name": cust_obj.customer_name,
+                    "incoming_text": req.content_text or req.raw_summary,
+                    "inbound_seq": int(ev.seq),
+                }
+    if forward_ctx is not None:
+        from app.services.wechat_operator_relay import forward_customer_inbound_to_operator
+
+        await forward_customer_inbound_to_operator(
+            request.app.state.db,
+            request.app.state.ws_hub,
+            **forward_ctx,
+            deliver_to_device=False,
+        )
+    return {
+        "ok": True,
+        "created": created,
+        "deduplicated": not created,
+        "event": serialize_inbound_event(ev),
+    }
 
 
 class ChannelReconcileRequest(BaseModel):
@@ -2609,4 +2629,269 @@ async def release_wechat_cs_channel_customer(
             "ok": True,
             "customer": _serialize_customer(cust),
             "event": serialize_inbound_event(ev),
+        }
+
+
+# ==================== Phase 2 Pilot: Native WeChat Operator Relay (Default OFF) ====================
+
+
+class OperatorRelayConfigUpdateRequest(BaseModel):
+    subscription_id: str = ""
+    enabled: bool | None = None
+    operator_id: str | None = None
+    operator_display_name: str | None = None
+    operator_wechat_id: str | None = None
+    binding_state: str | None = None
+    identity_confidence: str | None = None
+    allow_simulated_identity: bool | None = None
+    default_handle_ttl_sec: int | None = None
+
+
+@router.get("/api/v1/services/wechat-cs/operator-relay/config")
+async def get_wechat_cs_operator_relay_config(
+    request: Request,
+    subscription_id: str = "",
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    from app.services.wechat_operator_relay import get_operator_relay_config
+
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="Subscription not found")
+        cfg = get_operator_relay_config(fresh)
+        return {
+            "subscription_id": fresh.id,
+            "binding_version": int(fresh.binding_version or 1),
+            "operator_relay": cfg,
+            "quote_routing_status": "blocked_pending_real_device_verification",
+        }
+
+
+@router.put("/api/v1/services/wechat-cs/operator-relay/config")
+async def put_wechat_cs_operator_relay_config(
+    req: OperatorRelayConfigUpdateRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    from app.services.wechat_operator_relay import update_operator_relay_config
+
+    sub, actor = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    if actor == "external_agent":
+        raise HTTPException(status_code=403, detail="仅控制台会话 JWT 可修改操作员微信绑定配置")
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="Subscription not found")
+        try:
+            cfg, changed, invalidated = await update_operator_relay_config(
+                session,
+                sub=fresh,
+                enabled=req.enabled,
+                operator_id=req.operator_id,
+                operator_display_name=req.operator_display_name,
+                operator_wechat_id=req.operator_wechat_id,
+                binding_state=req.binding_state,
+                identity_confidence=req.identity_confidence,
+                allow_simulated_identity=req.allow_simulated_identity,
+                default_handle_ttl_sec=req.default_handle_ttl_sec,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        await session.commit()
+        return {
+            "ok": True,
+            "subscription_id": fresh.id,
+            "binding_version": int(fresh.binding_version or 1),
+            "binding_changed": changed,
+            "invalidated_handle_count": invalidated,
+            "operator_relay": cfg,
+        }
+
+
+@router.get("/api/v1/services/wechat-cs/operator-relay/handles")
+async def list_wechat_cs_operator_relay_handles(
+    request: Request,
+    subscription_id: str = "",
+    status: str = "",
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    from app.db.models import WeChatCsRelaySession
+    from app.services.wechat_operator_relay import serialize_relay_session
+
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        stmt = select(WeChatCsRelaySession).where(WeChatCsRelaySession.subscription_id == sub.id)
+        if status.strip():
+            stmt = stmt.where(WeChatCsRelaySession.status == status.strip())
+        rows = list((await session.execute(stmt.order_by(WeChatCsRelaySession.round_seq.desc()).limit(100))).scalars().all())
+        return {"items": [serialize_relay_session(r) for r in rows]}
+
+
+class IssueRelayHandleRequest(BaseModel):
+    subscription_id: str = ""
+    customer_name: str = Field(..., min_length=1, max_length=128)
+    is_group: bool = False
+    round_seq_hint: int | None = Field(default=None, ge=1, le=999999)
+    ttl_sec: int | None = Field(default=None, ge=60, le=604800)
+
+
+@router.post("/api/v1/services/wechat-cs/operator-relay/handles/issue", status_code=201)
+async def issue_wechat_cs_operator_relay_handle(
+    req: IssueRelayHandleRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    from app.services.wechat_operator_relay import get_operator_relay_config, issue_relay_handle, serialize_relay_session
+
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="Subscription not found")
+        if not get_operator_relay_config(fresh)["enabled"]:
+            raise HTTPException(status_code=409, detail="OPERATOR_RELAY_DISABLED: 人工微信中继功能默认关闭")
+        row = await issue_relay_handle(
+            session,
+            sub=fresh,
+            customer_name=req.customer_name,
+            is_group=req.is_group,
+            round_seq_hint=req.round_seq_hint,
+            ttl_sec=req.ttl_sec,
+        )
+        await session.commit()
+        return {"ok": True, "handle": serialize_relay_session(row)}
+
+
+class OperatorRelayInboundRequest(BaseModel):
+    subscription_id: str = ""
+    text: str = Field(..., min_length=1, max_length=4000)
+    sender_display_name: str = ""
+    sender_wechat_id: str = ""
+    device_id: str = ""
+    clone_slot: str = ""
+    source_msg_id: str = ""
+    dedupe_key: str = ""
+    identity_confidence: str = "unverified"
+    is_self_echo: bool = False
+    is_quote_reply: bool = False
+    quoted_msg_id: str = ""
+    quoted_sender_account: str = ""
+    deliver_receipt_to_device: bool = False
+
+
+@router.post("/api/v1/services/wechat-cs/operator-relay/inbound")
+async def ingest_wechat_cs_operator_relay_inbound(
+    req: OperatorRelayInboundRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    from app.services.wechat_operator_relay import handle_operator_message_event
+
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    return await handle_operator_message_event(
+        request.app.state.db,
+        request.app.state.ws_hub,
+        sub_id=sub.id,
+        text=req.text,
+        sender_display_name=req.sender_display_name,
+        sender_wechat_id=req.sender_wechat_id,
+        device_id=req.device_id,
+        clone_slot=req.clone_slot,
+        source_msg_id=req.source_msg_id,
+        dedupe_key=req.dedupe_key,
+        identity_confidence=req.identity_confidence,
+        is_self_echo=req.is_self_echo,
+        is_quote_reply=req.is_quote_reply,
+        quoted_msg_id=req.quoted_msg_id,
+        quoted_sender_account=req.quoted_sender_account,
+        deliver_receipt_to_device=req.deliver_receipt_to_device,
+        dispatcher=getattr(request.app.state, "dispatcher", None),
+        webhooks=getattr(request.app.state, "webhooks", None),
+    )
+
+
+@router.get("/api/v1/services/wechat-cs/operator-relay/commands")
+async def list_wechat_cs_operator_relay_commands(
+    request: Request,
+    subscription_id: str = "",
+    limit: int = Query(default=50, ge=1, le=200),
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    from app.db.models import WeChatCsOperatorCommand
+    from app.services.wechat_operator_relay import serialize_operator_command
+
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(WeChatCsOperatorCommand)
+                    .where(WeChatCsOperatorCommand.subscription_id == sub.id)
+                    .order_by(WeChatCsOperatorCommand.created_at.desc())
+                    .limit(limit)
+                )
+            ).scalars().all()
+        )
+        return {"items": [serialize_operator_command(r) for r in rows]}
+
+
+@router.get("/api/v1/services/wechat-cs/operator-relay/messages")
+async def list_wechat_cs_operator_relay_messages(
+    request: Request,
+    subscription_id: str = "",
+    limit: int = Query(default=50, ge=1, le=200),
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    from app.db.models import WeChatCsOperatorMessage
+
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(WeChatCsOperatorMessage)
+                    .where(WeChatCsOperatorMessage.subscription_id == sub.id)
+                    .order_by(WeChatCsOperatorMessage.created_at.desc())
+                    .limit(limit)
+                )
+            ).scalars().all()
+        )
+        return {
+            "items": [
+                {
+                    "id": m.id,
+                    "direction": m.direction,
+                    "operator_id": m.operator_id,
+                    "handle_code": m.handle_code,
+                    "source_msg_id": m.source_msg_id,
+                    "content_text": redact_sensitive_text(m.content_text),
+                    "delivery_status": m.delivery_status,
+                    "meta": m.meta_json or {},
+                    "created_at": m.created_at.isoformat() if m.created_at else None,
+                }
+                for m in rows
+            ]
         }

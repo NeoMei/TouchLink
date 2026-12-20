@@ -258,6 +258,13 @@ async def cancel_stale_outbound_for_binding(
         row.error_detail = f"绑定版本已变更为 v{new_binding_version}，旧任务失效"
         row.updated_at = now
         row.completed_at = now
+    from app.services.wechat_operator_relay import invalidate_relay_handles_for_binding
+
+    await invalidate_relay_handles_for_binding(
+        session,
+        subscription_id=subscription_id,
+        reason=f"绑定版本已变更为 v{new_binding_version}，旧短号句柄失效",
+    )
     return len(rows)
 
 
@@ -367,13 +374,39 @@ async def record_device_notification_event(
         now = utcnow()
         occ = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc) if ts_ms and ts_ms > 1_000_000_000_000 else now
         digest = hashlib.sha256(f"{title.strip()}|{text.strip()}".encode("utf-8")).hexdigest()[:16]
+        operator_diverts: list[dict[str, Any]] = []
+
+        from app.services.wechat_operator_relay import is_operator_private_chat
 
         for sub in matched_subs:
+            sender_wxid = str(raw_payload.get("sender_wechat_id") or "").strip()
+            clean_title = title.strip()
+            if is_operator_private_chat(sub, sender_name=clean_title, sender_wechat_id=sender_wxid):
+                # Divert internal operator private-chat lane away from customer queue, LLM, and patrol wake-up!
+                if not ambiguous_multi:
+                    operator_diverts.append(
+                        {
+                            "sub_id": sub.id,
+                            "text": str(raw_payload.get("full_text") or text or "").strip(),
+                            "sender_display_name": clean_title,
+                            "sender_wechat_id": sender_wxid,
+                            "device_id": device_id,
+                            "clone_slot": hint_slot,
+                            "source_msg_id": str(raw_payload.get("source_msg_id") or ""),
+                            "identity_confidence": str(raw_payload.get("identity_confidence") or "unverified"),
+                            "is_self_echo": bool(raw_payload.get("is_self_echo", False)),
+                            "is_quote_reply": bool(raw_payload.get("is_quote_reply", False)),
+                            "quoted_msg_id": str(raw_payload.get("quoted_msg_id") or ""),
+                            "quoted_sender_account": str(raw_payload.get("quoted_sender_account") or ""),
+                        }
+                    )
+                continue
+
             sub.last_notification_at = now
             if ambiguous_multi:
                 sub.needs_unread_reconcile = True
             dedupe_key = f"notif:{device_id}:{sub.wechat_clone_slot}:{ts_ms or int(now.timestamp())}:{digest}"
-            cname = title.strip() if title.strip() and title.strip() not in ("微信", "WeChat") else ""
+            cname = clean_title if clean_title and clean_title not in ("微信", "WeChat") else ""
             _, created = await append_channel_event(
                 session,
                 sub=sub,
@@ -391,7 +424,7 @@ async def record_device_notification_event(
                     if ambiguous_multi
                     else ""
                 ),
-                meta_json={"pkg": clean_pkg or WECHAT_PACKAGE, "title": title.strip(), "ts_ms": ts_ms},
+                meta_json={"pkg": clean_pkg or WECHAT_PACKAGE, "title": clean_title, "ts_ms": ts_ms},
                 occurred_at=occ,
             )
             if (
@@ -404,6 +437,15 @@ async def record_device_notification_event(
                 wake_sub_ids.append(sub.id)
 
         await session.commit()
+
+    if operator_diverts:
+        from app.services.wechat_operator_relay import handle_operator_message_event
+
+        for divert in operator_diverts:
+            try:
+                await handle_operator_message_event(db, None, **divert)
+            except Exception:
+                logger.warning("Failed to handle diverted operator relay notification for sub %s", divert["sub_id"])
     return wake_sub_ids
 
 
@@ -737,6 +779,7 @@ async def execute_idempotent_outbound_send(
     expected_takeover_version: int | None = None,
     expected_last_inbound_seq: int | None = None,
     verify_ui: bool = True,
+    relay_authorization: dict[str, Any] | None = None,
     dispatcher=None,
     webhooks=None,
 ) -> dict[str, Any]:
@@ -861,7 +904,38 @@ async def execute_idempotent_outbound_send(
             }
 
         # Pre-send Guard 3: Human takeover & version check
-        if cust.human_takeover:
+        # Ordinary AI / external agents are ALWAYS blocked during human takeover!
+        # Only explicit, verified `human_operator_relay` calls may send body-only replies
+        # without ever temporarily releasing `cust.human_takeover`.
+        if relay_authorization is not None:
+            if actor != "human_operator_relay":
+                msg = "仅受授权的人工微信中继路径可携带接管中继凭据发送"
+                row = _make_rejected_row("cancelled_takeover", "RELAY_ACTOR_FORBIDDEN", msg)
+                await session.commit()
+                return {
+                    "ok": False,
+                    "idempotent_replay": False,
+                    "error_code": "RELAY_ACTOR_FORBIDDEN",
+                    "error_detail": msg,
+                    "outbound": serialize_outbound_message(row),
+                }
+            from app.services.wechat_operator_relay import verify_operator_relay_send_guard
+
+            r_ok, r_code, r_msg, _ = await verify_operator_relay_send_guard(
+                session, sub=db_sub, cust=cust, relay_auth=relay_authorization
+            )
+            if not r_ok:
+                rej_status = "cancelled_stale" if r_code in ("STALE_HANDLE", "BINDING_VERSION_MISMATCH", "RELAY_BINDING_MISMATCH", "TAKEOVER_VERSION_MISMATCH", "NOT_IN_TAKEOVER") else "cancelled_takeover"
+                row = _make_rejected_row(rej_status, r_code, r_msg)
+                await session.commit()
+                return {
+                    "ok": False,
+                    "idempotent_replay": False,
+                    "error_code": r_code,
+                    "error_detail": r_msg,
+                    "outbound": serialize_outbound_message(row),
+                }
+        elif cust.human_takeover:
             msg = f"客户「{cname}」处于人工接管静默期（{cust.takeover_reason or '人工跟进中'}），已取消发送"
             row = _make_rejected_row("cancelled_takeover", "HUMAN_TAKEOVER", msg)
             await session.commit()
@@ -956,7 +1030,21 @@ async def execute_idempotent_outbound_send(
     final_conf = "failed"
     err_code = ""
     err_detail = ""
-    verification: dict[str, Any] = {"pre_send_checks": {"binding_version": cur_binding_ver, "takeover_version": cur_takeover_ver}}
+    verification: dict[str, Any] = {
+        "pre_send_checks": {
+            "binding_version": cur_binding_ver,
+            "takeover_version": cur_takeover_ver,
+        }
+    }
+    if relay_authorization is not None:
+        eff_conf = str(relay_authorization.get("identity_confidence") or "unverified")
+        verification["operator_relay"] = {
+            "operator_id": str(relay_authorization.get("operator_id") or ""),
+            "handle_code": str(relay_authorization.get("handle_code") or ""),
+            "identity_confidence": eff_conf,
+            "real_device_verified": eff_conf == "verified_device",
+            "kept_human_takeover_active": True,
+        }
     safety_pause_needed = False
 
     try:
@@ -976,19 +1064,34 @@ async def execute_idempotent_outbound_send(
                 async with db.session_factory() as session:
                     fresh_sub = await session.get(ServiceSubscription, sub.id)
                     fresh_cust = await get_or_create_customer(session, sub=fresh_sub or sub, customer_name=cname)
+                    pre_tap_ok = True
                     if fresh_sub is None or int(fresh_sub.binding_version or 1) != cur_binding_ver:
+                        pre_tap_ok = False
                         final_status = "cancelled_stale"
                         err_code = "BINDING_VERSION_MISMATCH"
                         err_detail = "执行发送前检测到账号绑定版本已变更，已中止发送"
+                    elif relay_authorization is not None:
+                        from app.services.wechat_operator_relay import verify_operator_relay_send_guard
+
+                        r_ok, r_code, r_msg, _ = await verify_operator_relay_send_guard(
+                            session, sub=fresh_sub, cust=fresh_cust, relay_auth=relay_authorization
+                        )
+                        if not r_ok:
+                            pre_tap_ok = False
+                            final_status = "cancelled_stale" if r_code in ("STALE_HANDLE", "BINDING_VERSION_MISMATCH", "RELAY_BINDING_MISMATCH", "TAKEOVER_VERSION_MISMATCH", "NOT_IN_TAKEOVER") else "cancelled_takeover"
+                            err_code = r_code
+                            err_detail = r_msg
                     elif fresh_cust.human_takeover or int(fresh_cust.takeover_version or 0) != cur_takeover_ver:
+                        pre_tap_ok = False
                         final_status = "cancelled_takeover"
                         err_code = "HUMAN_TAKEOVER"
                         err_detail = "执行发送前检测到人工已接管，已中止发送"
-                    elif expected_last_inbound_seq is not None and int(fresh_cust.last_inbound_seq or 0) > int(expected_last_inbound_seq):
+                    if pre_tap_ok and expected_last_inbound_seq is not None and int(fresh_cust.last_inbound_seq or 0) > int(expected_last_inbound_seq):
+                        pre_tap_ok = False
                         final_status = "cancelled_stale"
                         err_code = "STALE_DRAFT_NEW_INBOUND"
                         err_detail = "执行发送前检测到客户发来新消息，已中止发送"
-                    else:
+                    if pre_tap_ok:
                         input_pos, send_pos = find_chat_input_and_send(chat_obs)
                         set_res = await ws_hub.call_rpc(
                             dev_id,

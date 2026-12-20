@@ -409,20 +409,45 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
             sub_id = str(payload.get("subscription_id") or "")
             group_cs_cfg: dict[str, Any] = {}
             takeover_names: set[str] = set()
+            operator_skip_names: set[str] = set()
+            collect_only_names: set[str] = set()
             if sub_id:
+                from app.services.wechat_operator_relay import (
+                    find_active_relay_handle_for_customer,
+                    get_operator_relay_config,
+                )
+
                 async with self._session_factory()() as session:
                     sub_obj = await session.get(ServiceSubscription, sub_id)
+                    relay_enabled = False
                     if sub_obj is not None:
                         group_cs_cfg = dict(sub_obj.group_cs_json or {})
+                        r_cfg = get_operator_relay_config(sub_obj)
+                        relay_enabled = bool(r_cfg["enabled"])
+                        if relay_enabled and r_cfg["operator_display_name"]:
+                            # Never let patrol open the internal operator private chat as a customer!
+                            operator_skip_names.add(r_cfg["operator_display_name"])
                     muted_res = await session.execute(
-                        select(WeChatCsCustomer.customer_name).where(
+                        select(WeChatCsCustomer).where(
                             WeChatCsCustomer.subscription_id == sub_id,
                             WeChatCsCustomer.human_takeover.is_(True),
                         )
                     )
-                    takeover_names = {str(n).strip() for n in muted_res.scalars().all() if str(n).strip()}
+                    for m_cust in muted_res.scalars().all():
+                        nm = str(m_cust.customer_name or "").strip()
+                        if not nm:
+                            continue
+                        if relay_enabled and sub_obj is not None:
+                            active_h = await find_active_relay_handle_for_customer(
+                                session, sub=sub_obj, customer_id=m_cust.id
+                            )
+                            if active_h is not None:
+                                # Keep collecting inbound messages during active operator takeover (no AI reply!)
+                                collect_only_names.add(nm)
+                                continue
+                        takeover_names.add(nm)
 
-            skip_names = set(visited_customers) | takeover_names
+            skip_names = set(visited_customers) | takeover_names | operator_skip_names
             unread_chat = await self._detect_unread_chat(
                 obs,
                 skip_names=skip_names,
@@ -525,15 +550,54 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
                 async with self._session_factory()() as session:
                     sub = await session.get(ServiceSubscription, sub_id)
                     if sub is not None:
-                        cust = await get_or_create_customer(
-                            session,
-                            sub=sub,
-                            customer_name=customer_name,
-                            is_group=is_group,
-                        )
+                        from app.services.wechat_operator_relay import is_operator_private_chat
+
+                        if is_operator_private_chat(sub, sender_name=customer_name):
+                            skip_send_reason = "内部操作员专用私聊，禁止进入客户表、事件队列或自动回复"
+                            await session.commit()
+                            cust = None
+                        else:
+                            cust = await get_or_create_customer(
+                                session,
+                                sub=sub,
+                                customer_name=customer_name,
+                                is_group=is_group,
+                            )
                         # Guard 1: Human Takeover Mute Check
-                        if cust.human_takeover:
-                            skip_send_reason = f"客户处于人工接管静默期（{cust.takeover_reason or '人工跟进中'}）"
+                        # During active takeover, KEEP collecting new inbound messages into the
+                        # persistent event stream (and forward to the bound operator if relay is active),
+                        # while strictly blocking AI / rules / outbound auto-reply!
+                        if cust is None:
+                            pass
+                        elif cust.human_takeover:
+                            forward_ctx: dict[str, Any] | None = None
+                            if incoming and incoming.strip():
+                                from app.services.wechat_cs_channel import append_channel_event
+
+                                msg_digest = compute_message_hash(customer_name, incoming)
+                                ev, created = await append_channel_event(
+                                    session,
+                                    sub=sub,
+                                    event_type="inbound_message",
+                                    customer_name=customer_name,
+                                    customer_id=cust.id,
+                                    is_group=is_group,
+                                    dedupe_key=f"takeover_in:{sub.id}:{cust.id}:{msg_digest}",
+                                    direction="inbound",
+                                    msg_type=msg_type,
+                                    content_text=incoming,
+                                    raw_summary=incoming[:300],
+                                    meta_json={"collected_during_takeover": True, "takeover_version": int(cust.takeover_version or 0)},
+                                )
+                                if created:
+                                    forward_ctx = {
+                                        "sub_id": sub.id,
+                                        "customer_id": cust.id,
+                                        "customer_name": customer_name,
+                                        "incoming_text": incoming,
+                                        "inbound_seq": int(ev.seq),
+                                    }
+                            skip_send_reason = f"客户处于人工接管静默期（{cust.takeover_reason or '人工跟进中'}），仅采集未自动回复"
                             record_audit_log(
                                 session,
                                 sub=sub,
@@ -542,14 +606,23 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
                                 customer_name=customer_name,
                                 incoming_text=incoming,
                                 reply_text="",
-                                matched_rule_name="人工接管静默",
-                                action_taken="skip",
+                                matched_rule_name="人工接管静默(只采不回)",
+                                action_taken="collect_only" if forward_ctx else "skip",
                                 action_detail=skip_send_reason,
                                 msg_type=msg_type,
                                 is_group=is_group,
                                 status="skipped_takeover",
                             )
                             await session.commit()
+                            if forward_ctx is not None:
+                                from app.services.wechat_operator_relay import forward_customer_inbound_to_operator
+
+                                await forward_customer_inbound_to_operator(
+                                    self._db_override or db_manager,
+                                    None,
+                                    **forward_ctx,
+                                    deliver_to_device=False,
+                                )
                         # Guard 2: Duplicate Message Protection
                         elif is_duplicate_message(cust, incoming):
                             skip_send_reason = "近期已回复过相同消息，触发防重复回复保护"
