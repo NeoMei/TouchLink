@@ -1,0 +1,1825 @@
+package com.touchlink.android.wechat
+
+import kotlinx.coroutines.TimeoutCancellationException
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.time.Instant
+import java.util.UUID
+import kotlin.math.abs
+
+class WeChatLiveReceptionEngine(
+    private val maxWireFrameBytes: Int = WECHAT_MAX_EVENT_FRAME_BYTES,
+) {
+    private data class AnchorToken(
+        val side: WeChatChatBackfillVerifier.ChatBubbleSide,
+        val text: String,
+    )
+
+    private data class ObservedAnchorItem(
+        val token: AnchorToken,
+        val bounds: IntArray,
+    )
+
+    private enum class AnchorMotion {
+        STATIONARY,
+        UNIFORM_UP,
+        AMBIGUOUS_OR_DOWN,
+        UNKNOWN,
+    }
+
+    private val lock = Any()
+
+    private var status: LiveReceptionStatus = LiveReceptionStatus.IDLE
+    private var statusMessageZh: String = "尚未开启当前会话实时接待"
+    private var lastErrorCode: String = ""
+    private var activePrimaryWechatId: String = ""
+    private var activeStableContactId: String = ""
+    private var activeServerVerificationId: String = ""
+    private var activeRoleWire: String = ""
+    private var activeHeaderTitle: String = ""
+    private var activeSubscriptionId: String = ""
+    private var activeBindingVersion: Int? = null
+    private var activeWindowId: Int = -1
+
+    private val anchorHistory = ArrayList<AnchorToken>()
+    private val lastObservedAnchors = ArrayList<ObservedAnchorItem>()
+    private val occurrenceCounts = HashMap<String, Int>()
+    private val pendingQueue = ArrayDeque<LiveInboundMessage>()
+    private val assignedDedupeKeys = LinkedHashSet<String>()
+    private val deliveredDedupeKeys = LinkedHashSet<String>()
+    private sealed class AnchorResolution {
+        data class Matched(
+            val items: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>,
+        ) : AnchorResolution()
+
+        data class Lost(
+            val errorCode: String,
+            val reasonZh: String,
+        ) : AnchorResolution()
+    }
+
+    private var deliveredCount: Int = 0
+    private var recentScrollUpAtMs: Long = 0L
+    private var pendingScrollUpWarning: Boolean = false
+    private var nextSessionToken: Long = 1L
+    private var activeSessionToken: Long = 0L
+    private var activeReceptionSessionId: String = ""
+
+    private data class OcrLiveConsentSnapshot(
+        val expectedWindowId: Int,
+        val sessionToken: Long,
+        val receptionSessionId: String,
+        val status: LiveReceptionStatus,
+        val statusMessageZh: String,
+        val lastErrorCode: String,
+        val activePrimaryWechatId: String,
+        val activeStableContactId: String,
+        val activeServerVerificationId: String,
+        val activeRoleWire: String,
+        val activeHeaderTitle: String,
+        val activeSubscriptionId: String,
+        val activeBindingVersion: Int?,
+        val activeWindowId: Int,
+        val activeSourceProof: String,
+        val activeOcrMode: Boolean,
+        val anchorHistory: List<AnchorToken>,
+        val lastObservedAnchors: List<ObservedAnchorItem>,
+        val occurrenceCounts: Map<String, Int>,
+        val deliveredCount: Int,
+        val recentScrollUpAtMs: Long,
+        val pendingScrollUpWarning: Boolean,
+        val createdAtMs: Long,
+        val expiresAtMs: Long,
+    )
+
+    private var activeSourceProof: String = SOURCE_PROOF_A11Y_LIVE_CHAT
+    private var activeOcrMode: Boolean = false
+    private var pendingOcrConsentSnapshot: OcrLiveConsentSnapshot? = null
+
+    fun isActive(): Boolean = synchronized(lock) { status == LiveReceptionStatus.ACTIVE }
+
+    fun isOcrMode(): Boolean = synchronized(lock) { status != LiveReceptionStatus.IDLE && activeOcrMode }
+
+    fun canResumeOcrIncrement(
+        guardDecision: GuardDecision? = null,
+        contactSession: VerifiedContactSession? = null,
+    ): Boolean = synchronized(lock) {
+        if (status == LiveReceptionStatus.IDLE || activeSessionToken <= 0L) {
+            return@synchronized false
+        }
+        val recoverableStatus = status == LiveReceptionStatus.ACTIVE || (
+            status == LiveReceptionStatus.PAUSED &&
+                activeOcrMode &&
+                (lastErrorCode in RECOVERABLE_OCR_PAUSE_CODES || lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES)
+            )
+        if (!recoverableStatus) {
+            return@synchronized false
+        }
+        if (guardDecision != null) {
+            if (!guardDecision.allowed ||
+                guardDecision.source != WeChatWindowSource.PRIMARY_VERIFIED ||
+                !guardDecision.inAppAccountVerified ||
+                guardDecision.observedWechatId.isBlank() ||
+                guardDecision.observedWechatId != activePrimaryWechatId
+            ) {
+                return@synchronized false
+            }
+            if (contactSession == null ||
+                contactSession.stableContactId.isBlank() ||
+                contactSession.serverVerificationId.isBlank() ||
+                contactSession.primaryWechatId != activePrimaryWechatId ||
+                contactSession.stableContactId != activeStableContactId ||
+                contactSession.serverVerificationId != activeServerVerificationId ||
+                contactSession.role.liveWire() != activeRoleWire
+            ) {
+                return@synchronized false
+            }
+        } else if (contactSession != null) {
+            if (contactSession.stableContactId.isBlank() ||
+                contactSession.serverVerificationId.isBlank() ||
+                contactSession.primaryWechatId != activePrimaryWechatId ||
+                contactSession.stableContactId != activeStableContactId ||
+                contactSession.serverVerificationId != activeServerVerificationId ||
+                contactSession.role.liveWire() != activeRoleWire
+            ) {
+                return@synchronized false
+            }
+        }
+        true
+    }
+
+    fun currentSessionToken(): Long = synchronized(lock) { activeSessionToken }
+
+    fun beginOcrConsentSuspension(
+        expectedWindowId: Int,
+        nowMs: Long = System.currentTimeMillis(),
+    ) = synchronized(lock) {
+        if (status == LiveReceptionStatus.IDLE || !activeOcrMode || activeSessionToken <= 0L) {
+            pendingOcrConsentSnapshot = null
+            return@synchronized
+        }
+        if (status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED" && pendingOcrConsentSnapshot != null) {
+            return@synchronized
+        }
+        pendingOcrConsentSnapshot = OcrLiveConsentSnapshot(
+            expectedWindowId = expectedWindowId,
+            sessionToken = activeSessionToken,
+            receptionSessionId = activeReceptionSessionId,
+            status = status,
+            statusMessageZh = statusMessageZh,
+            lastErrorCode = lastErrorCode,
+            activePrimaryWechatId = activePrimaryWechatId,
+            activeStableContactId = activeStableContactId,
+            activeServerVerificationId = activeServerVerificationId,
+            activeRoleWire = activeRoleWire,
+            activeHeaderTitle = activeHeaderTitle,
+            activeSubscriptionId = activeSubscriptionId,
+            activeBindingVersion = activeBindingVersion,
+            activeWindowId = activeWindowId,
+            activeSourceProof = activeSourceProof,
+            activeOcrMode = activeOcrMode,
+            anchorHistory = anchorHistory.toList(),
+            lastObservedAnchors = lastObservedAnchors.map { it.copy(bounds = it.bounds.copyOf()) },
+            occurrenceCounts = HashMap(occurrenceCounts),
+            deliveredCount = deliveredCount,
+            recentScrollUpAtMs = recentScrollUpAtMs,
+            pendingScrollUpWarning = pendingScrollUpWarning,
+            createdAtMs = nowMs,
+            expiresAtMs = nowMs + 25_000L,
+        )
+    }
+
+    fun cancelOcrConsentSuspension(
+        reasonZh: String = "用户取消单次屏幕识字授权，实时接待已暂停，请重新核验",
+        errorCode: String = "OCR_CONSENT_CANCELLED",
+    ): Boolean = synchronized(lock) {
+        val hadSuspension = pendingOcrConsentSnapshot != null ||
+            (status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED")
+        pendingOcrConsentSnapshot = null
+        if (hadSuspension && status != LiveReceptionStatus.IDLE) {
+            pauseAndResetOnInvalidLocked(reasonZh, errorCode, invalidateSession = true)
+            return@synchronized true
+        }
+        false
+    }
+
+    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot
+        if (snap != null && (nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs)) {
+            pendingOcrConsentSnapshot = null
+            if (status != LiveReceptionStatus.IDLE) {
+                pauseAndResetOnInvalidLocked(
+                    "单次屏幕识字授权已超时失效，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_TIMEOUT",
+                    invalidateSession = true,
+                )
+                return@synchronized true
+            }
+        } else if (snap == null && status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED") {
+            pauseAndResetOnInvalidLocked(
+                "单次屏幕识字授权已失效，实时接待已暂停，请重新核验",
+                "OCR_CONSENT_TIMEOUT",
+                invalidateSession = true,
+            )
+            return@synchronized true
+        }
+        false
+    }
+
+    fun restoreOcrConsentIfMatching(
+        pkg: String,
+        windowTitle: String,
+        windowId: Int,
+        osWindowUserMatchPrimary: Boolean? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        expectedPrimaryWechatId: String? = null,
+        expectedStableContactId: String? = null,
+        expectedServerVerificationId: String? = null,
+        expectedSubscriptionId: String? = null,
+        expectedBindingVersion: Int? = null,
+        enforceSubscriptionMatch: Boolean = false,
+    ): Boolean = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot
+        pendingOcrConsentSnapshot = null
+        if (snap == null || nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs) {
+            if (status != LiveReceptionStatus.IDLE && (snap != null || lastErrorCode == "OCR_CONSENT_SUSPENDED")) {
+                pauseAndResetOnInvalidLocked(
+                    "单次屏幕识字授权已超时或失效，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_TIMEOUT",
+                    invalidateSession = true,
+                )
+            }
+            return@synchronized false
+        }
+        val identityMismatch = (expectedPrimaryWechatId != null && snap.activePrimaryWechatId != expectedPrimaryWechatId) ||
+            (expectedStableContactId != null && snap.activeStableContactId != expectedStableContactId) ||
+            (expectedServerVerificationId != null && snap.activeServerVerificationId != expectedServerVerificationId) ||
+            (enforceSubscriptionMatch &&
+                (snap.activeSubscriptionId != expectedSubscriptionId.orEmpty().trim() ||
+                    snap.activeBindingVersion != expectedBindingVersion))
+        if (!WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
+            osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(windowTitle) ||
+            identityMismatch ||
+            (snap.expectedWindowId > 0 && windowId > 0 && snap.expectedWindowId != windowId) ||
+            snap.sessionToken <= 0L ||
+            activeSessionToken != snap.sessionToken ||
+            activeReceptionSessionId != snap.receptionSessionId
+        ) {
+            if (status != LiveReceptionStatus.IDLE) {
+                pauseAndResetOnInvalidLocked(
+                    "主微信、联系人或订阅状态已变更，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_MISMATCH",
+                    invalidateSession = true,
+                )
+            }
+            return@synchronized false
+        }
+        activeSessionToken = snap.sessionToken
+        activeReceptionSessionId = snap.receptionSessionId
+        status = snap.status
+        lastErrorCode = snap.lastErrorCode
+        statusMessageZh = if (
+            snap.status == LiveReceptionStatus.ACTIVE &&
+            snap.lastErrorCode.isEmpty() &&
+            deliveredCount > snap.deliveredCount
+        ) {
+            "实时接待中 · 已确认接收 $deliveredCount 条"
+        } else {
+            snap.statusMessageZh
+        }
+        activePrimaryWechatId = snap.activePrimaryWechatId
+        activeStableContactId = snap.activeStableContactId
+        activeServerVerificationId = snap.activeServerVerificationId
+        activeRoleWire = snap.activeRoleWire
+        activeHeaderTitle = snap.activeHeaderTitle
+        activeSubscriptionId = snap.activeSubscriptionId
+        activeBindingVersion = snap.activeBindingVersion
+        activeWindowId = snap.activeWindowId
+        activeSourceProof = snap.activeSourceProof
+        activeOcrMode = snap.activeOcrMode
+        anchorHistory.clear()
+        anchorHistory.addAll(snap.anchorHistory)
+        lastObservedAnchors.clear()
+        snap.lastObservedAnchors.forEach { lastObservedAnchors.add(it.copy(bounds = it.bounds.copyOf())) }
+        occurrenceCounts.clear()
+        occurrenceCounts.putAll(snap.occurrenceCounts)
+        recentScrollUpAtMs = snap.recentScrollUpAtMs
+        pendingScrollUpWarning = snap.pendingScrollUpWarning
+        true
+    }
+
+    fun getStatus(): LiveReceptionStatus = synchronized(lock) { status }
+
+    fun getStatusMessageZh(): String = synchronized(lock) { statusMessageZh }
+
+    fun getDeliveredCount(): Int = synchronized(lock) { deliveredCount }
+
+    fun getPendingCount(): Int = synchronized(lock) { pendingQueue.size }
+
+    fun resetSession(reasonZh: String = "实时接待已关闭") = synchronized(lock) {
+        clearStateLocked(LiveReceptionStatus.IDLE, "", reasonZh)
+    }
+
+    fun onScrollEvent(scrolledUp: Boolean, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+        if (scrolledUp) {
+            recentScrollUpAtMs = nowMs
+            pendingScrollUpWarning = true
+        }
+    }
+
+    fun enable(
+        input: WindowObservationInput,
+        guardDecision: GuardDecision,
+        contactSession: VerifiedContactSession?,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+        nowMs: Long = input.nowMs,
+    ): LiveReceptionStepResult = synchronized(lock) {
+        if (!screenUnlocked) {
+            return if (status == LiveReceptionStatus.IDLE) {
+                LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = "SCREEN_LOCKED",
+                    messageZh = "屏幕已锁定或熄屏，无法开启实时接待，请在解锁并核验后重试",
+                    sessionToken = activeSessionToken,
+                )
+            } else {
+                pauseAndResetOnInvalidLocked(
+                    "屏幕已锁定或熄屏，无法开启实时接待，请在解锁并核验后重试",
+                    "SCREEN_LOCKED",
+                    invalidateSession = true,
+                )
+            }
+        }
+        if (!wsOnline) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = "WS_OFFLINE",
+                messageZh = "当前未连接服务端，请先上线后再开启接待当前会话",
+            )
+        }
+        val preErr = validateContinuityLocked(input, guardDecision, contactSession)
+        if (preErr != null) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = preErr.first,
+                messageZh = preErr.second,
+            )
+        }
+        val sess = contactSession!!
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromNodes(input.nodes)
+        if (!parsed.ok || parsed.isGroupDetected) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" },
+                messageZh = parsed.errorReasonZh.ifBlank { "当前窗口不是单人私聊，无法开启实时接待" },
+            )
+        }
+        if (parsed.hasUncertainNoticeOrBubble) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                messageZh = "当前画面存在系统通知或气泡归属不清，已保守中止建立基线，请确认画面清晰后重试",
+            )
+        }
+        if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = "CHAT_CONTACT_MISMATCH",
+                messageZh = "当前聊天标题与已核验联系人不一致，请先重新核验对方资料页",
+            )
+        }
+
+        clearStateLocked(LiveReceptionStatus.ACTIVE, "", "已开启当前会话实时接待，历史消息仅作基线不重复上报")
+        activeSessionToken = nextSessionToken++
+        activeReceptionSessionId = newReceptionSessionId()
+        activePrimaryWechatId = sess.primaryWechatId
+        activeStableContactId = sess.stableContactId
+        activeServerVerificationId = sess.serverVerificationId
+        activeRoleWire = sess.role.liveWire()
+        activeHeaderTitle = parsed.observedHeaderTitle
+        activeSubscriptionId = sess.subscriptionId
+        activeBindingVersion = sess.bindingVersion
+        activeWindowId = input.windowId
+        activeSourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT
+        activeOcrMode = false
+        recentScrollUpAtMs = 0L
+        pendingScrollUpWarning = false
+
+        recordBaselineItemsLocked(parsed.items)
+
+        LiveReceptionStepResult(
+            status = status,
+            newlyQueuedCount = 0,
+            pendingCount = pendingQueue.size,
+            deliveredCount = deliveredCount,
+            messageZh = statusMessageZh,
+            sessionToken = activeSessionToken,
+        )
+    }
+
+    fun enableFromOcr(
+        ocrBlocks: List<OcrLineBlock>,
+        input: WindowObservationInput,
+        guardDecision: GuardDecision,
+        contactSession: VerifiedContactSession?,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+        nowMs: Long = input.nowMs,
+        explicitOneTimeUserConsent: Boolean = false,
+    ): LiveReceptionStepResult = synchronized(lock) {
+        if (!screenUnlocked) {
+            return if (status == LiveReceptionStatus.IDLE) {
+                LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = "SCREEN_LOCKED",
+                    messageZh = "屏幕已锁定或熄屏，无法开启实时接待，请在解锁并核验后重试",
+                    sessionToken = activeSessionToken,
+                )
+            } else {
+                pauseAndResetOnInvalidLocked(
+                    "屏幕已锁定或熄屏，无法开启实时接待，请在解锁并核验后重试",
+                    "SCREEN_LOCKED",
+                    invalidateSession = true,
+                )
+            }
+        }
+        if (!explicitOneTimeUserConsent) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = "SCREEN_CONSENT_REQUIRED",
+                messageZh = "本机屏幕识字建立实时基线必须经过本次系统单次明确授权",
+            )
+        }
+        if (!wsOnline) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = "WS_OFFLINE",
+                messageZh = "当前未连接服务端，请先上线后再开启接待当前会话",
+            )
+        }
+        val preErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true)
+        if (preErr != null) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = preErr.first,
+                messageZh = preErr.second,
+            )
+        }
+        val sess = contactSession!!
+        if (sess.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE && sess.sourceProof != SOURCE_PROOF_A11Y_CONTACT_PROFILE) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = "CONTACT_UNVERIFIED",
+                messageZh = "缺少有效的联系人资料页核验凭证，请先完成资料页微信号核验",
+            )
+        }
+        val isManager = sess.role == ContactVerificationRole.MANAGER
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = ocrBlocks,
+            conservativeManagerMode = isManager,
+        )
+        if (!parsed.ok || parsed.isGroupDetected) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" },
+                messageZh = parsed.errorReasonZh.ifBlank { "当前窗口不是单人私聊，无法建立实时基线" },
+            )
+        }
+        if (parsed.hasUncertainNoticeOrBubble || parsed.hasLowConfidenceInbound || (isManager && parsed.hasUncertainInboundBoundary)) {
+            val code = when {
+                parsed.hasLowConfidenceInbound -> "OCR_LOW_CONFIDENCE"
+                parsed.hasUncertainNoticeOrBubble -> "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN"
+                else -> "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
+            }
+            val msg = when (code) {
+                "OCR_LOW_CONFIDENCE" -> "识字置信度不足，已保守拒绝建立基线，请确认画面清晰后重试"
+                "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN" -> "检测到消息气泡与系统通知归属或识字不清，已保守拒绝建立基线，请确认画面清晰后重试"
+                else -> "检测到经理指令存在邻近换行但缺少气泡边界结构证据，已保守拒绝建立基线，请确认画面清晰后重试"
+            }
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = code,
+                messageZh = msg,
+            )
+        }
+        if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = "CHAT_CONTACT_MISMATCH",
+                messageZh = "当前聊天标题「${parsed.observedHeaderTitle}」与已核验联系人「${sess.displayTitle}」不一致，请回到对方私聊",
+            )
+        }
+
+        clearStateLocked(
+            LiveReceptionStatus.ACTIVE,
+            "",
+            "已通过本机识字建立「${parsed.observedHeaderTitle}」私聊基线（历史不重复上报），有新来信时请点「识字」采集可见增量",
+        )
+        activeSessionToken = nextSessionToken++
+        activeReceptionSessionId = newReceptionSessionId()
+        activePrimaryWechatId = sess.primaryWechatId
+        activeStableContactId = sess.stableContactId
+        activeServerVerificationId = sess.serverVerificationId
+        activeRoleWire = sess.role.liveWire()
+        activeHeaderTitle = parsed.observedHeaderTitle
+        activeSubscriptionId = sess.subscriptionId
+        activeBindingVersion = sess.bindingVersion
+        activeWindowId = input.windowId
+        activeSourceProof = SOURCE_PROOF_OCR_LIVE_CHAT
+        activeOcrMode = true
+        recentScrollUpAtMs = 0L
+        pendingScrollUpWarning = false
+
+        recordBaselineItemsLocked(parsed.items)
+
+        LiveReceptionStepResult(
+            status = status,
+            newlyQueuedCount = 0,
+            pendingCount = pendingQueue.size,
+            deliveredCount = deliveredCount,
+            messageZh = statusMessageZh,
+            sessionToken = activeSessionToken,
+        )
+    }
+
+    fun step(
+        input: WindowObservationInput,
+        guardDecision: GuardDecision,
+        contactSession: VerifiedContactSession?,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+        nowMs: Long = input.nowMs,
+    ): LiveReceptionStepResult = synchronized(lock) {
+        if (status == LiveReceptionStatus.IDLE) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                messageZh = statusMessageZh,
+            )
+        }
+
+        if (!screenUnlocked) {
+            return pauseAndResetOnInvalidLocked(
+                "屏幕已熄屏或锁定，实时接待已暂停，解锁后请重新核验当前会话",
+                "SCREEN_LOCKED",
+                invalidateSession = true,
+            )
+        }
+
+        if (guardDecision.source == WeChatWindowSource.CLONE_B ||
+            guardDecision.source == WeChatWindowSource.DUAL_APP_CHOOSER ||
+            input.osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle)
+        ) {
+            return pauseAndResetOnInvalidLocked(
+                "检测到分身或双开选择窗口，已停止读取并暂停实时接待",
+                if (guardDecision.source == WeChatWindowSource.DUAL_APP_CHOOSER) "DUAL_APP_CHOOSER_ACTIVE" else "CLONE_WINDOW_FORBIDDEN",
+                invalidateSession = true,
+            )
+        }
+
+        if (!WeChatInAppAccountDetector.isWeChatPackage(input.pkg)) {
+            val snap = pendingOcrConsentSnapshot
+            val trustedConsentDialog = snap != null &&
+                nowMs in snap.createdAtMs..snap.expiresAtMs &&
+                activeOcrMode &&
+                WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                    pkg = input.pkg,
+                    activity = input.activity,
+                    windowTitle = input.windowTitle,
+                )
+            if (trustedConsentDialog) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "OCR_CONSENT_SUSPENDED"
+                statusMessageZh = "正在等待单次屏幕识字系统授权，请确认后自动恢复当前会话"
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                )
+            }
+            return pauseAndResetOnInvalidLocked(
+                "已离开微信前台窗口，实时接待已暂停，返回后请重新核验",
+                "LEFT_WECHAT",
+                invalidateSession = true,
+            )
+        }
+
+        if (status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED") {
+            val snap = pendingOcrConsentSnapshot
+            if (snap == null || nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs) {
+                return pauseAndResetOnInvalidLocked(
+                    "单次屏幕识字授权已超时或失效，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_TIMEOUT",
+                    invalidateSession = true,
+                )
+            }
+            if (guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCHED" ||
+                guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCH_UI" ||
+                (snap.expectedWindowId > 0 && input.windowId > 0 && snap.expectedWindowId != input.windowId)
+            ) {
+                return pauseAndResetOnInvalidLocked(
+                    "微信窗口或账号状态已变更，实时接待已暂停，请重新核验",
+                    guardDecision.errorCode.ifBlank { "WINDOW_CONTEXT_CHANGED" },
+                    invalidateSession = true,
+                )
+            }
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
+            )
+        }
+
+        val contErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = activeOcrMode)
+        if (contErr != null) {
+            return pauseAndResetOnInvalidLocked(
+                contErr.second,
+                contErr.first,
+                invalidateSession = true,
+            )
+        }
+
+        val sess = contactSession!!
+        if (sess.serverVerificationId != activeServerVerificationId ||
+            sess.stableContactId != activeStableContactId ||
+            sess.primaryWechatId != activePrimaryWechatId ||
+            (activeWindowId > 0 && input.windowId > 0 && input.windowId != activeWindowId)
+        ) {
+            return pauseAndResetOnInvalidLocked(
+                "会话窗口或联系人已变更，实时接待已暂停，请重新核验",
+                "CONTACT_SESSION_CHANGED",
+                invalidateSession = true,
+            )
+        }
+
+        if (activeOcrMode) {
+            if (!wsOnline) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "WS_OFFLINE"
+                statusMessageZh = "网络或服务连接已断开，OCR 实时接待已暂停，恢复在线后可继续"
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                )
+            }
+            if (status == LiveReceptionStatus.PAUSED && lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES) {
+                status = LiveReceptionStatus.ACTIVE
+                lastErrorCode = ""
+                statusMessageZh = "连接已恢复，可继续点击「识字」采集当前私聊可见增量"
+            }
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                sessionToken = activeSessionToken,
+            )
+        }
+
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromNodes(input.nodes)
+        if (!parsed.ok || parsed.isGroupDetected) {
+            val code = parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" }
+            val msg = if (parsed.isGroupDetected) {
+                "检测到群聊窗口，已停止接待并清除会话凭证"
+            } else {
+                "已退出当前私聊页面，实时接待已暂停，请重新核验"
+            }
+            return pauseAndResetOnInvalidLocked(msg, code, invalidateSession = true)
+        }
+
+        if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
+            return pauseAndResetOnInvalidLocked(
+                "当前聊天对象已切换，实时接待已暂停，请重新核验对方资料页",
+                "CHAT_CONTACT_CHANGED",
+                invalidateSession = true,
+            )
+        }
+
+        if (parsed.hasUncertainNoticeOrBubble) {
+            status = LiveReceptionStatus.PAUSED
+            lastErrorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN"
+            statusMessageZh = "检测到消息气泡与系统通知归属不清，已保守暂停而不误发送，请确认画面清晰后重试"
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
+            )
+        }
+
+        if (!wsOnline) {
+            status = LiveReceptionStatus.PAUSED
+            lastErrorCode = "WS_OFFLINE"
+            statusMessageZh = "网络或服务连接已断开，实时接待已暂停，恢复在线后可继续"
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
+            )
+        }
+
+        if (status == LiveReceptionStatus.PAUSED) {
+            if (lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES || lastErrorCode == "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN") {
+                status = LiveReceptionStatus.ACTIVE
+                lastErrorCode = ""
+                statusMessageZh = "连接已恢复，正在继续接待当前会话"
+            } else {
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                )
+            }
+        }
+
+        return processParsedLiveItemsLocked(
+            parsed = parsed,
+            sess = sess,
+            nowMs = nowMs,
+            sourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT,
+            captureConsentMode = "",
+        )
+    }
+
+    fun stepFromOcr(
+        ocrBlocks: List<OcrLineBlock>,
+        input: WindowObservationInput,
+        guardDecision: GuardDecision,
+        contactSession: VerifiedContactSession?,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+        nowMs: Long = input.nowMs,
+        explicitOneTimeUserConsent: Boolean = false,
+    ): LiveReceptionStepResult = synchronized(lock) {
+        if (status == LiveReceptionStatus.IDLE) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = "LIVE_NOT_ACTIVE",
+                messageZh = "尚未建立私聊实时基线，请先返回已核验私聊并点「接待」",
+            )
+        }
+        if (!explicitOneTimeUserConsent) {
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = "SCREEN_CONSENT_REQUIRED",
+                messageZh = "本机屏幕识字采集增量必须经过本次系统单次明确授权",
+            )
+        }
+        if (!screenUnlocked) {
+            return pauseAndResetOnInvalidLocked(
+                "屏幕已熄屏或锁定，实时接待已暂停，解锁后请重新核验当前会话",
+                "SCREEN_LOCKED",
+                invalidateSession = true,
+            )
+        }
+        if (guardDecision.source == WeChatWindowSource.CLONE_B ||
+            guardDecision.source == WeChatWindowSource.DUAL_APP_CHOOSER ||
+            input.osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle)
+        ) {
+            return pauseAndResetOnInvalidLocked(
+                "检测到分身或双开选择窗口，已停止读取并暂停实时接待",
+                if (guardDecision.source == WeChatWindowSource.DUAL_APP_CHOOSER) "DUAL_APP_CHOOSER_ACTIVE" else "CLONE_WINDOW_FORBIDDEN",
+                invalidateSession = true,
+            )
+        }
+        if (!WeChatInAppAccountDetector.isWeChatPackage(input.pkg)) {
+            val snap = pendingOcrConsentSnapshot
+            val trustedConsentDialog = snap != null &&
+                nowMs in snap.createdAtMs..snap.expiresAtMs &&
+                activeOcrMode &&
+                WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                    pkg = input.pkg,
+                    activity = input.activity,
+                    windowTitle = input.windowTitle,
+                )
+            if (trustedConsentDialog) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "OCR_CONSENT_SUSPENDED"
+                statusMessageZh = "正在等待单次屏幕识字系统授权，请确认后自动恢复当前会话"
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                )
+            }
+            return pauseAndResetOnInvalidLocked(
+                "已离开微信前台窗口，实时接待已暂停，返回后请重新核验",
+                "LEFT_WECHAT",
+                invalidateSession = true,
+            )
+        }
+
+        if (status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED") {
+            val snap = pendingOcrConsentSnapshot
+            if (snap == null || nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs) {
+                return pauseAndResetOnInvalidLocked(
+                    "单次屏幕识字授权已超时或失效，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_TIMEOUT",
+                    invalidateSession = true,
+                )
+            }
+            if (guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCHED" ||
+                guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCH_UI" ||
+                (snap.expectedWindowId > 0 && input.windowId > 0 && snap.expectedWindowId != input.windowId)
+            ) {
+                return pauseAndResetOnInvalidLocked(
+                    "微信窗口或账号状态已变更，实时接待已暂停，请重新核验",
+                    guardDecision.errorCode.ifBlank { "WINDOW_CONTEXT_CHANGED" },
+                    invalidateSession = true,
+                )
+            }
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
+            )
+        }
+        val contErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true)
+        if (contErr != null) {
+            return pauseAndResetOnInvalidLocked(
+                contErr.second,
+                contErr.first,
+                invalidateSession = true,
+            )
+        }
+        val sess = contactSession!!
+        if (sess.serverVerificationId != activeServerVerificationId ||
+            sess.stableContactId != activeStableContactId ||
+            sess.primaryWechatId != activePrimaryWechatId ||
+            (activeWindowId > 0 && input.windowId > 0 && input.windowId != activeWindowId)
+        ) {
+            return pauseAndResetOnInvalidLocked(
+                "会话窗口或联系人已变更，实时接待已暂停，请重新核验",
+                "CONTACT_SESSION_CHANGED",
+                invalidateSession = true,
+            )
+        }
+
+        val isManager = sess.role == ContactVerificationRole.MANAGER
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = ocrBlocks,
+            conservativeManagerMode = isManager,
+        )
+        if (!parsed.ok || parsed.isGroupDetected) {
+            val code = parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" }
+            val msg = if (parsed.isGroupDetected) {
+                "检测到群聊窗口，已停止接待并清除会话凭证"
+            } else {
+                parsed.errorReasonZh.ifBlank { "当前画面不是已核验私聊，实时接待已暂停，请重新核验" }
+            }
+            return pauseAndResetOnInvalidLocked(msg, code, invalidateSession = true)
+        }
+        if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
+            return pauseAndResetOnInvalidLocked(
+                "当前聊天对象已切换，实时接待已暂停，请重新核验对方资料页",
+                "CHAT_CONTACT_CHANGED",
+                invalidateSession = true,
+            )
+        }
+        if (parsed.hasUncertainNoticeOrBubble || parsed.hasLowConfidenceInbound || (isManager && parsed.hasUncertainInboundBoundary)) {
+            val code = when {
+                parsed.hasLowConfidenceInbound -> "OCR_LOW_CONFIDENCE"
+                parsed.hasUncertainNoticeOrBubble -> "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN"
+                else -> "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
+            }
+            val msg = when (code) {
+                "OCR_LOW_CONFIDENCE" -> "识字置信度不足，已保守暂停而不自动入队，请确认画面清晰后重试"
+                "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN" -> "检测到消息气泡与系统通知归属或识字不清，已保守暂停而不误发送，请确认画面清晰后重试"
+                else -> "检测到经理指令存在邻近换行但缺少气泡边界结构证据，为防拆断或误并指令已保守暂停，请确认画面清晰后重试"
+            }
+            status = LiveReceptionStatus.PAUSED
+            lastErrorCode = code
+            statusMessageZh = msg
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
+            )
+        }
+        if (!wsOnline) {
+            status = LiveReceptionStatus.PAUSED
+            lastErrorCode = "WS_OFFLINE"
+            statusMessageZh = "网络或服务连接已断开，实时接待已暂停，恢复在线后可继续"
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
+            )
+        }
+        if (status == LiveReceptionStatus.PAUSED) {
+            if (lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES || lastErrorCode in RECOVERABLE_OCR_PAUSE_CODES) {
+                status = LiveReceptionStatus.ACTIVE
+                lastErrorCode = ""
+                statusMessageZh = "连接已恢复，正在采集可见新消息"
+            } else {
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                )
+            }
+        }
+        return processParsedLiveItemsLocked(
+            parsed = parsed,
+            sess = sess,
+            nowMs = nowMs,
+            sourceProof = SOURCE_PROOF_OCR_LIVE_CHAT,
+            captureConsentMode = if (explicitOneTimeUserConsent) "explicit_one_time_user_consent" else "",
+        )
+    }
+
+    private fun recordBaselineItemsLocked(items: List<WeChatChatBackfillVerifier.ParsedChatItem>) {
+        lastObservedAnchors.clear()
+        for (item in items) {
+            val token = toAnchorToken(item) ?: continue
+            appendAnchorLocked(token)
+            lastObservedAnchors.add(ObservedAnchorItem(token, item.bounds.copyOf()))
+            if (token.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
+                val occKey = "${item.sectionTimeHint}|${item.text}"
+                occurrenceCounts[occKey] = occurrenceCounts.getOrDefault(occKey, 0) + 1
+            }
+        }
+    }
+
+    private fun processParsedLiveItemsLocked(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        sess: VerifiedContactSession,
+        nowMs: Long,
+        sourceProof: String,
+        captureConsentMode: String = "",
+    ): LiveReceptionStepResult {
+        val visiblePairs = parsed.items.mapNotNull { item ->
+            toAnchorToken(item)?.let { tok -> tok to item }
+        }
+        if (visiblePairs.isEmpty()) {
+            if (anchorHistory.isNotEmpty()) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "LIVE_ANCHOR_LOST"
+                statusMessageZh = "当前画面未找到连续基线锚点，实时接待已暂停，请回到最新消息处重新核对或手动补收历史"
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                )
+            }
+            if (sourceProof == SOURCE_PROOF_OCR_LIVE_CHAT) {
+                statusMessageZh = "当前画面未发现新的可见来信，有新消息时再点「识字」"
+            }
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                messageZh = statusMessageZh,
+            )
+        }
+
+        val newItems = when (val resolution = resolveNewlyAppendedItemsLocked(visiblePairs, nowMs)) {
+            is AnchorResolution.Lost -> {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = resolution.errorCode
+                statusMessageZh = resolution.reasonZh
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                )
+            }
+            is AnchorResolution.Matched -> resolution.items
+        }
+        var newlyQueued = 0
+        val accountHash = sha256Hex(sess.primaryWechatId).take(12)
+        val contactHash = sha256Hex(sess.stableContactId).take(12)
+        val verifyHash = sha256Hex(sess.serverVerificationId).take(8)
+        val receptionId = activeReceptionSessionId.ifBlank {
+            newReceptionSessionId().also { activeReceptionSessionId = it }
+        }
+        val occurredAtIso = Instant.ofEpochMilli(nowMs).toString()
+
+        val resolvedConsentMode = if (
+            sourceProof == SOURCE_PROOF_OCR_LIVE_CHAT &&
+            captureConsentMode == "explicit_one_time_user_consent"
+        ) {
+            "explicit_one_time_user_consent"
+        } else {
+            ""
+        }
+        val stagedMessages = ArrayList<LiveInboundMessage>(newItems.size)
+        val stagedTokens = ArrayList<Pair<AnchorToken, String>>(newItems.size)
+        val stagedOccKeys = HashMap<String, Int>()
+        for ((token, item) in newItems) {
+            if (token.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
+                stagedTokens.add(token to "")
+                continue
+            }
+            val occKey = "${item.sectionTimeHint}|${item.text}"
+            val baseOcc = stagedOccKeys[occKey] ?: occurrenceCounts.getOrDefault(occKey, 0)
+            stagedOccKeys[occKey] = baseOcc + 1
+
+            val contentHash = sha256Hex(occKey).take(16)
+            val sourceMsgId = "live_${accountHash}_${contactHash}_${verifyHash}_${receptionId}_${contentHash}_$baseOcc"
+            val dedupeKey = "live:primary:$accountHash:$contactHash:$verifyHash:$receptionId:$contentHash:$baseOcc"
+            if (dedupeKey in assignedDedupeKeys || dedupeKey in deliveredDedupeKeys) {
+                stagedTokens.add(token to "")
+                continue
+            }
+            val liveMsg = LiveInboundMessage(
+                sourceMsgId = sourceMsgId,
+                dedupeKey = dedupeKey,
+                contentText = item.text,
+                occurredAtIso = occurredAtIso,
+                occurredAtMs = nowMs,
+                observedHeaderTitle = parsed.observedHeaderTitle,
+                verifiedWechatId = sess.primaryWechatId,
+                stableContactId = sess.stableContactId,
+                roleWire = sess.role.liveWire(),
+                subscriptionId = sess.subscriptionId,
+                bindingVersion = sess.bindingVersion,
+                contactVerificationId = sess.serverVerificationId,
+                delivered = false,
+                sourceProof = sourceProof,
+                captureConsentMode = resolvedConsentMode,
+            )
+            val wireErr = validateWeChatWireLimits(
+                eventType = "WECHAT_CHAT_LIVE",
+                payload = liveMsg.toWirePayload(),
+                maxFrameBytes = maxWireFrameBytes,
+            )
+            if (wireErr != null) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = wireErr.first
+                statusMessageZh = wireErr.second
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                )
+            }
+            stagedMessages.add(liveMsg)
+            stagedTokens.add(token to occKey)
+        }
+        for ((token, occKey) in stagedTokens) {
+            appendAnchorLocked(token)
+            if (occKey.isNotEmpty()) {
+                occurrenceCounts[occKey] = occurrenceCounts.getOrDefault(occKey, 0) + 1
+            }
+        }
+        for (liveMsg in stagedMessages) {
+            assignedDedupeKeys.add(liveMsg.dedupeKey)
+            trimKeySet(assignedDedupeKeys, 512)
+            pendingQueue.addLast(liveMsg)
+            newlyQueued++
+        }
+
+        lastObservedAnchors.clear()
+        for ((token, item) in visiblePairs) {
+            lastObservedAnchors.add(ObservedAnchorItem(token, item.bounds.copyOf()))
+        }
+
+        if (newlyQueued > 0) {
+            statusMessageZh = "已采集到 $newlyQueued 条新消息，等待服务端确认"
+        } else if (sourceProof == SOURCE_PROOF_OCR_LIVE_CHAT) {
+            statusMessageZh = "当前画面无新增客户来信（基线已保持），有新消息时再点「识字」"
+        }
+
+        return LiveReceptionStepResult(
+            status = status,
+            newlyQueuedCount = newlyQueued,
+            pendingCount = pendingQueue.size,
+            deliveredCount = deliveredCount,
+            messageZh = statusMessageZh,
+            sessionToken = activeSessionToken,
+        )
+    }
+
+    fun onConnectionStateChanged(
+        wsOnline: Boolean,
+        expectedSessionToken: Long? = null,
+    ): Boolean = synchronized(lock) {
+        if (expectedSessionToken != null && (expectedSessionToken <= 0L || expectedSessionToken != activeSessionToken)) {
+            return@synchronized false
+        }
+        if (status == LiveReceptionStatus.IDLE || activeSessionToken <= 0L) {
+            return@synchronized false
+        }
+        if (!wsOnline) {
+            status = LiveReceptionStatus.PAUSED
+            lastErrorCode = "WS_OFFLINE"
+            statusMessageZh = "网络或服务连接已断开，实时接待已暂停，恢复在线后可继续"
+            return@synchronized true
+        }
+        if (status == LiveReceptionStatus.PAUSED && lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES) {
+            status = LiveReceptionStatus.ACTIVE
+            lastErrorCode = ""
+            statusMessageZh = if (pendingQueue.isNotEmpty()) {
+                "服务连接已恢复，正在重试待确认消息"
+            } else {
+                "服务连接已恢复，继续接待当前会话"
+            }
+            return@synchronized true
+        }
+        false
+    }
+
+    fun resumeForManualRetry(): LiveReceptionStepResult = synchronized(lock) {
+        if (status == LiveReceptionStatus.PAUSED &&
+            activeSessionToken > 0L &&
+            lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES
+        ) {
+            status = LiveReceptionStatus.ACTIVE
+            lastErrorCode = ""
+            statusMessageZh = if (pendingQueue.isNotEmpty()) "正在重试待确认消息" else "继续接待当前会话"
+        }
+        snapshotState()
+    }
+
+    fun onSessionInvalidated(reasonZh: String, errorCode: String) = synchronized(lock) {
+        pendingOcrConsentSnapshot = null
+        if (status == LiveReceptionStatus.IDLE) return@synchronized
+        pauseAndResetOnInvalidLocked(reasonZh, errorCode, invalidateSession = true)
+    }
+
+    fun peekNextPending(): LiveInboundMessage? = synchronized(lock) {
+        if (status != LiveReceptionStatus.ACTIVE || activeSessionToken <= 0L) return@synchronized null
+        pendingQueue.firstOrNull()
+    }
+
+    fun peekNextPendingWithToken(): Pair<Long, LiveInboundMessage>? = synchronized(lock) {
+        if (status != LiveReceptionStatus.ACTIVE || activeSessionToken <= 0L) return@synchronized null
+        val next = pendingQueue.firstOrNull() ?: return@synchronized null
+        activeSessionToken to next
+    }
+
+    fun peekAllPending(): List<LiveInboundMessage> = synchronized(lock) {
+        pendingQueue.toList()
+    }
+
+    fun onLivePushOutcome(
+        dedupeKey: String,
+        ack: JSONObject?,
+        error: Throwable?,
+        expectedSessionToken: Long? = null,
+    ): LiveAckEvaluation = synchronized(lock) {
+        if (expectedSessionToken != null && (expectedSessionToken <= 0L || expectedSessionToken != activeSessionToken)) {
+            return@synchronized LiveAckEvaluation(
+                accepted = false,
+                errorCode = "STALE_SESSION_IGNORED",
+                recoverableHintZh = "",
+                shouldInvalidateContactSession = false,
+                staleSessionIgnored = true,
+            )
+        }
+        val eval = evaluateLiveAck(ack, error)
+        if (eval.accepted) {
+            val idx = pendingQueue.indexOfFirst { it.dedupeKey == dedupeKey }
+            if (idx >= 0) {
+                val list = pendingQueue.toMutableList()
+                list.removeAt(idx)
+                pendingQueue.clear()
+                list.forEach { pendingQueue.addLast(it) }
+                deliveredDedupeKeys.add(dedupeKey)
+                trimKeySet(deliveredDedupeKeys, 512)
+                deliveredCount++
+            }
+            if (status == LiveReceptionStatus.ACTIVE) {
+                lastErrorCode = ""
+                statusMessageZh = "实时接待中 · 已确认接收 $deliveredCount 条"
+            }
+            return@synchronized eval
+        }
+
+        if (eval.shouldInvalidateContactSession) {
+            if (status != LiveReceptionStatus.IDLE && activeSessionToken > 0L) {
+                pauseAndResetOnInvalidLocked(
+                    reasonZh = eval.recoverableHintZh,
+                    errorCode = eval.errorCode,
+                    invalidateSession = true,
+                )
+            }
+        } else if (eval.errorCode == "EVENT_PAYLOAD_TOO_LARGE" && status != LiveReceptionStatus.IDLE) {
+            status = LiveReceptionStatus.PAUSED
+            lastErrorCode = eval.errorCode
+            statusMessageZh = eval.recoverableHintZh
+        } else if (status == LiveReceptionStatus.ACTIVE) {
+            lastErrorCode = eval.errorCode
+            statusMessageZh = eval.recoverableHintZh
+        }
+        eval
+    }
+
+    fun snapshotState(): LiveReceptionStepResult = synchronized(lock) {
+        LiveReceptionStepResult(
+            status = status,
+            pendingCount = pendingQueue.size,
+            deliveredCount = deliveredCount,
+            errorCode = lastErrorCode,
+            messageZh = statusMessageZh,
+            sessionToken = activeSessionToken,
+        )
+    }
+
+    private fun validateContinuityLocked(
+        input: WindowObservationInput,
+        guardDecision: GuardDecision,
+        contactSession: VerifiedContactSession?,
+        allowEmptyNodes: Boolean = false,
+    ): Pair<String, String>? {
+        if (guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCHED" || guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCH_UI") {
+            return guardDecision.errorCode to "检测到微信账号已切换或进入切号界面，实时接待已暂停，请切回绑定微信并重新核验"
+        }
+        if (!guardDecision.allowed ||
+            guardDecision.source != WeChatWindowSource.PRIMARY_VERIFIED ||
+            !guardDecision.inAppAccountVerified ||
+            guardDecision.observedWechatId.isBlank()
+        ) {
+            return guardDecision.errorCode.ifBlank { "WECHAT_PRIMARY_UNVERIFIED" } to "主微信账号尚未连续核验，请先在主微信「我」页确认身份后再继续"
+        }
+        if (!allowEmptyNodes && !WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)) {
+            return "A11Y_NODES_EMPTY" to "当前窗口无障碍内容不可读取，请确认已开启无障碍权限；也可在私聊点「接待」走本机识字基线"
+        }
+        if (contactSession == null || contactSession.stableContactId.isBlank()) {
+            return "CONTACT_UNVERIFIED" to "尚未核验当前聊天对方的微信号，请先打开对方个人资料页完成核验"
+        }
+        if (contactSession.primaryWechatId != guardDecision.observedWechatId) {
+            return "IN_APP_ACCOUNT_SWITCHED" to "当前主微信账号与联系人核验时不一致，请重新核验"
+        }
+        if (contactSession.serverVerificationId.isBlank()) {
+            return "CONTACT_SERVER_UNCONFIRMED" to "尚未取得服务端联系人核验凭证，请确认网络连接并重新核验联系人"
+        }
+        return null
+    }
+
+    private fun resolveNewlyAppendedItemsLocked(
+        visiblePairs: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>,
+        nowMs: Long,
+    ): AnchorResolution {
+        if (anchorHistory.isEmpty()) {
+            return AnchorResolution.Matched(visiblePairs)
+        }
+        val visibleTokens = visiblePairs.map { it.first }
+        val maxK = minOf(anchorHistory.size, visibleTokens.size)
+        val recentlyScrolledUp = pendingScrollUpWarning || (nowMs - recentScrollUpAtMs) in 0L..1800L
+
+        for (k in maxK downTo 1) {
+            val suffixStart = anchorHistory.size - k
+            val matchPositions = mutableListOf<Int>()
+            for (p in 0..(visibleTokens.size - k)) {
+                if (k < anchorHistory.size && p > 0) continue
+                if (p > 0 && p + k < visibleTokens.size) continue
+                if (recentlyScrolledUp && k == 1 && p > 0) continue
+                var allMatch = true
+                for (offset in 0 until k) {
+                    if (anchorHistory[suffixStart + offset] != visibleTokens[p + offset]) {
+                        allMatch = false
+                        break
+                    }
+                }
+                if (allMatch) {
+                    matchPositions.add(p)
+                }
+            }
+            if (matchPositions.isEmpty()) continue
+
+            val chosenPos: Int
+            if (matchPositions.size == 1) {
+                chosenPos = matchPositions[0]
+            } else {
+                if (recentlyScrolledUp) {
+                    return AnchorResolution.Lost(
+                        errorCode = "LIVE_ANCHOR_LOST",
+                        reasonZh = "检测到上滑历史且尾锚点存在重复消息歧义，无法唯一判定新旧消息位置，实时接待已暂停，请回到底部重新核对或手动补收历史",
+                    )
+                }
+                val firstPos = matchPositions.first()
+                val lastPos = matchPositions.last()
+                val firstMotion = classifyCandidateMotionLocked(k, firstPos, visiblePairs)
+                val lastMotion = classifyCandidateMotionLocked(k, lastPos, visiblePairs)
+                val lastPrevBottom = lastObservedAnchors.lastOrNull()?.bounds?.getOrNull(3)
+                val nextItemTop = visiblePairs.getOrNull(firstPos + k)?.second?.bounds?.getOrNull(1)
+                val appendedBelowPrev = lastPrevBottom != null &&
+                    nextItemTop != null &&
+                    nextItemTop >= lastPrevBottom - ANCHOR_BOUNDS_JITTER_TOLERANCE
+                if (firstPos == 0 &&
+                    firstMotion == AnchorMotion.STATIONARY &&
+                    lastMotion == AnchorMotion.AMBIGUOUS_OR_DOWN &&
+                    appendedBelowPrev
+                ) {
+                    chosenPos = firstPos
+                } else {
+                    return AnchorResolution.Lost(
+                        errorCode = "LIVE_ANCHOR_LOST",
+                        reasonZh = "连续重复消息存在多种对齐方式，无法唯一判定是否产生新消息，实时接待已暂停，请回到最新消息处核对",
+                    )
+                }
+            }
+
+            if (chosenPos > 0) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "检测到基线前出现更早消息，可能已向上滚动历史，实时接待已暂停，请回到底部核对",
+                )
+            }
+
+            val startIdx = chosenPos + k
+            if (recentlyScrolledUp && startIdx < visibleTokens.size) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "检测到上滑历史且尾锚点存在同文或位移风险，实时接待已暂停，请回到底部重新核对或手动补收历史",
+                )
+            }
+            if (startIdx >= visiblePairs.size) {
+                if (k >= 2 || anchorHistory.size == 1) {
+                    pendingScrollUpWarning = false
+                }
+                return AnchorResolution.Matched(emptyList())
+            }
+
+            val motion = classifyCandidateMotionLocked(k, chosenPos, visiblePairs)
+            if (motion == AnchorMotion.AMBIGUOUS_OR_DOWN) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "画面消息位置发生异常下移或错位，无法唯一判定连续性，实时接待已暂停，请回到底部核对",
+                )
+            }
+            if (k == 1 && anchorHistory.size >= 2 && motion != AnchorMotion.STATIONARY) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "仅剩单条尾锚点且画面已发生位移，无法确认是否发生上滑历史，实时接待已暂停，请回到底部核对",
+                )
+            }
+            if (appearsEarlierInAnchorHistoryLocked(visibleTokens)) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "当前画面与历史已收消息片段完全重合，无法唯一判定是否上滑回顾，实时接待已暂停，请回到底部核对",
+                )
+            }
+
+            pendingScrollUpWarning = false
+            return AnchorResolution.Matched(visiblePairs.subList(startIdx, visiblePairs.size))
+        }
+        return AnchorResolution.Lost(
+            errorCode = "LIVE_ANCHOR_LOST",
+            reasonZh = "当前画面未找到连续基线锚点，实时接待已暂停，请回到最新消息处重新核对或手动补收历史",
+        )
+    }
+
+    private fun hasValidBounds(bounds: IntArray): Boolean =
+        bounds.size == 4 && bounds[2] > bounds[0] && bounds[3] > bounds[1]
+
+    private fun classifyCandidateMotionLocked(
+        k: Int,
+        p: Int,
+        visiblePairs: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>,
+    ): AnchorMotion {
+        if (lastObservedAnchors.isEmpty()) return AnchorMotion.UNKNOWN
+        val overlapLen = minOf(k, lastObservedAnchors.size)
+        val prevStart = lastObservedAnchors.size - overlapLen
+        val currStart = p + k - overlapLen
+        var maxAbsDy = 0
+        var minDy = Int.MAX_VALUE
+        var maxDy = Int.MIN_VALUE
+        for (i in 0 until overlapLen) {
+            val prev = lastObservedAnchors[prevStart + i]
+            val curr = visiblePairs[currStart + i]
+            if (prev.token != curr.first) return AnchorMotion.UNKNOWN
+            if (!hasValidBounds(prev.bounds) || !hasValidBounds(curr.second.bounds)) {
+                return AnchorMotion.UNKNOWN
+            }
+            val dyTop = curr.second.bounds[1] - prev.bounds[1]
+            val dyBottom = curr.second.bounds[3] - prev.bounds[3]
+            maxAbsDy = maxOf(maxAbsDy, abs(dyTop), abs(dyBottom))
+            minDy = minOf(minDy, dyTop, dyBottom)
+            maxDy = maxOf(maxDy, dyTop, dyBottom)
+        }
+        if (maxAbsDy <= ANCHOR_BOUNDS_JITTER_TOLERANCE) {
+            return AnchorMotion.STATIONARY
+        }
+        if (maxDy <= ANCHOR_BOUNDS_JITTER_TOLERANCE &&
+            minDy < -ANCHOR_BOUNDS_JITTER_TOLERANCE &&
+            (maxDy - minDy) <= ANCHOR_UNIFORM_SHIFT_SPREAD_TOLERANCE
+        ) {
+            return AnchorMotion.UNIFORM_UP
+        }
+        return AnchorMotion.AMBIGUOUS_OR_DOWN
+    }
+
+    private fun appearsEarlierInAnchorHistoryLocked(visibleTokens: List<AnchorToken>): Boolean {
+        if (visibleTokens.size < 2 || visibleTokens.size >= anchorHistory.size) return false
+        val maxStart = anchorHistory.size - visibleTokens.size - 1
+        for (start in 0..maxStart) {
+            var matches = true
+            for (i in visibleTokens.indices) {
+                if (anchorHistory[start + i] != visibleTokens[i]) {
+                    matches = false
+                    break
+                }
+            }
+            if (matches) return true
+        }
+        return false
+    }
+
+    private fun toAnchorToken(item: WeChatChatBackfillVerifier.ParsedChatItem): AnchorToken? {
+        if (item.isSystemNotice) return null
+        if (item.side == WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS) return null
+        return AnchorToken(side = item.side, text = item.text)
+    }
+
+    private fun appendAnchorLocked(token: AnchorToken) {
+        anchorHistory.add(token)
+        while (anchorHistory.size > 240) {
+            anchorHistory.removeAt(0)
+        }
+    }
+
+    private fun titlesMatchContact(headerTitle: String, sess: VerifiedContactSession): Boolean {
+        return WeChatInAppAccountDetector.titlesMatch(headerTitle, sess.displayTitle) ||
+            WeChatInAppAccountDetector.titlesMatch(headerTitle, sess.chatWindowTitle) ||
+            (sess.profileNickname.isNotBlank() && WeChatInAppAccountDetector.titlesMatch(headerTitle, sess.profileNickname))
+    }
+
+    private fun pauseAndResetOnInvalidLocked(
+        reasonZh: String,
+        errorCode: String,
+        invalidateSession: Boolean,
+    ): LiveReceptionStepResult {
+        status = LiveReceptionStatus.PAUSED
+        lastErrorCode = errorCode
+        statusMessageZh = reasonZh
+        if (invalidateSession) {
+            activeSessionToken = 0L
+            activeReceptionSessionId = ""
+            pendingOcrConsentSnapshot = null
+            activeServerVerificationId = ""
+            activeStableContactId = ""
+            activeHeaderTitle = ""
+            activeWindowId = -1
+            anchorHistory.clear()
+            lastObservedAnchors.clear()
+            occurrenceCounts.clear()
+            pendingQueue.clear()
+        }
+        return LiveReceptionStepResult(
+            status = status,
+            pendingCount = pendingQueue.size,
+            deliveredCount = deliveredCount,
+            errorCode = errorCode,
+            messageZh = reasonZh,
+            contactSessionInvalidated = invalidateSession,
+            sessionToken = activeSessionToken,
+        )
+    }
+
+    private fun clearStateLocked(newStatus: LiveReceptionStatus, errorCode: String, msgZh: String) {
+        status = newStatus
+        lastErrorCode = errorCode
+        statusMessageZh = msgZh
+        activeSessionToken = 0L
+        activeReceptionSessionId = ""
+        pendingOcrConsentSnapshot = null
+        activePrimaryWechatId = ""
+        activeStableContactId = ""
+        activeServerVerificationId = ""
+        activeRoleWire = ""
+        activeHeaderTitle = ""
+        activeSubscriptionId = ""
+        activeBindingVersion = null
+        activeWindowId = -1
+        activeSourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT
+        activeOcrMode = false
+        anchorHistory.clear()
+        lastObservedAnchors.clear()
+        occurrenceCounts.clear()
+        pendingQueue.clear()
+        assignedDedupeKeys.clear()
+        deliveredDedupeKeys.clear()
+        deliveredCount = 0
+        recentScrollUpAtMs = 0L
+        pendingScrollUpWarning = false
+    }
+
+    private fun trimKeySet(set: LinkedHashSet<String>, maxSize: Int) {
+        while (set.size > maxSize) {
+            val it = set.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            } else {
+                break
+            }
+        }
+    }
+
+    private fun newReceptionSessionId(): String =
+        UUID.randomUUID().toString().replace("-", "").take(12)
+
+    private fun sha256Hex(raw: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        private const val ANCHOR_BOUNDS_JITTER_TOLERANCE = 18
+        private const val ANCHOR_UNIFORM_SHIFT_SPREAD_TOLERANCE = 48
+
+        private val RECOVERABLE_OCR_PAUSE_CODES = setOf(
+            "OCR_LOW_CONFIDENCE",
+            "OCR_BUBBLE_BOUNDARY_UNCERTAIN",
+            "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+        )
+
+        private val RECOVERABLE_CONNECTION_PAUSE_CODES = setOf(
+            "WS_OFFLINE",
+            "ACK_RETRY_WAIT",
+            "SERVER_ACK_TIMEOUT",
+            "SERVER_ACK_UNSUPPORTED",
+            "SERVER_ACK_MISSING",
+            "SERVER_NOT_ACCEPTED",
+            "SERVER_REJECTED",
+        )
+
+        private enum class AckFailureKind {
+            TIMEOUT,
+            UNSUPPORTED,
+            NETWORK_OR_OTHER,
+        }
+
+        private fun classifyAckError(error: Throwable): AckFailureKind {
+            val msg = error.message.orEmpty()
+            return when {
+                error is TimeoutCancellationException ||
+                    msg.contains("SERVER_ACK_TIMEOUT") ||
+                    msg.contains("timeout", ignoreCase = true) ||
+                    msg.contains("Timed out", ignoreCase = true) -> AckFailureKind.TIMEOUT
+                msg.contains("SERVER_ACK_MISSING") ||
+                    msg.contains("SERVER_ACK_UNSUPPORTED") -> AckFailureKind.UNSUPPORTED
+                else -> AckFailureKind.NETWORK_OR_OTHER
+            }
+        }
+
+        private fun isPayloadTooLargeError(error: Throwable): Boolean =
+            error.message.orEmpty().contains("EVENT_PAYLOAD_TOO_LARGE") ||
+                error.message.orEmpty().contains("PAYLOAD_TOO_LARGE")
+
+        fun evaluateContactVerifyAck(ack: JSONObject?, error: Throwable?): ContactVerifyAckEvaluation {
+            if (error != null) {
+                return when (classifyAckError(error)) {
+                    AckFailureKind.TIMEOUT -> ContactVerifyAckEvaluation(
+                        ok = false,
+                        errorCode = "SERVER_ACK_TIMEOUT",
+                        reasonZh = "等待服务端联系人核验回执超时（服务端可能暂不支持 event.push 回执），不可开启实时接待",
+                    )
+                    AckFailureKind.UNSUPPORTED -> ContactVerifyAckEvaluation(
+                        ok = false,
+                        errorCode = "SERVER_ACK_UNSUPPORTED",
+                        reasonZh = "服务端暂不支持 event.push 核验回执，未确认联系会话，不可开启实时接待",
+                    )
+                    AckFailureKind.NETWORK_OR_OTHER -> ContactVerifyAckEvaluation(
+                        ok = false,
+                        errorCode = "CONTACT_VERIFY_ACK_ERROR",
+                        reasonZh = "联系人核验上传未获服务端确认，请检查网络或服务端版本后重新核验",
+                    )
+                }
+            }
+            if (ack == null) {
+                return ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "SERVER_ACK_MISSING",
+                    reasonZh = "服务端未返回联系人核验回执（服务端可能暂不支持 event.push 回执），无法开启实时接待",
+                )
+            }
+            val ok = ack.optBoolean("ok", false)
+            val acceptedOk = !ack.has("accepted") || ack.optBoolean("accepted", false)
+            val serverCode = ack.optString("error_code", "").trim()
+            val serverDetail = ack.optString("error_detail", ack.optString("message", "")).trim()
+            if (!ok || !acceptedOk) {
+                return ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = serverCode.ifBlank { "SERVER_REJECTED" },
+                    reasonZh = if (serverDetail.isNotBlank()) {
+                        "服务端未确认联系人核验：$serverDetail"
+                    } else {
+                        "服务端未确认联系人核验（旧版服务端暂不支持或核验未通过），请更新或重试"
+                    },
+                )
+            }
+            val verificationId = ack.optString("contact_verification_id", "").trim()
+            if (verificationId.isEmpty()) {
+                return ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "CONTACT_VERIFICATION_ID_MISSING",
+                    reasonZh = "服务端未返回联系会话核验编号（旧版服务端暂不支持 event.push 回执），不可开启实时接待",
+                )
+            }
+            val subId = ack.optString("subscription_id", "").trim()
+            val bindVer = if (ack.has("binding_version") && !ack.isNull("binding_version")) {
+                ack.optInt("binding_version", 0).takeIf { it > 0 }
+            } else {
+                null
+            }
+            return ContactVerifyAckEvaluation(
+                ok = true,
+                contactVerificationId = verificationId,
+                subscriptionId = subId,
+                bindingVersion = bindVer,
+                reasonZh = "联系人核验已获服务端确认，返回私聊即可开启接待",
+            )
+        }
+
+        fun evaluateLiveAck(ack: JSONObject?, error: Throwable?): LiveAckEvaluation {
+            if (error != null) {
+                if (isPayloadTooLargeError(error)) {
+                    return LiveAckEvaluation(
+                        accepted = false,
+                        errorCode = "EVENT_PAYLOAD_TOO_LARGE",
+                        recoverableHintZh = "实时消息超出服务端单帧上限，已拒绝截断上传",
+                        shouldInvalidateContactSession = false,
+                    )
+                }
+                return when (classifyAckError(error)) {
+                    AckFailureKind.TIMEOUT -> LiveAckEvaluation(
+                        accepted = false,
+                        errorCode = "SERVER_ACK_TIMEOUT",
+                        recoverableHintZh = "等待服务端回执超时（服务端可能暂不支持 event.push 回执），已保留原消息等待重试",
+                        shouldInvalidateContactSession = false,
+                    )
+                    AckFailureKind.UNSUPPORTED -> LiveAckEvaluation(
+                        accepted = false,
+                        errorCode = "SERVER_ACK_UNSUPPORTED",
+                        recoverableHintZh = "服务端暂不支持 event.push 回执，未确认接收，已保留原消息等待重试",
+                        shouldInvalidateContactSession = false,
+                    )
+                    AckFailureKind.NETWORK_OR_OTHER -> LiveAckEvaluation(
+                        accepted = false,
+                        errorCode = "ACK_RETRY_WAIT",
+                        recoverableHintZh = "网络异常未能送达服务端，已保留原消息等待重试",
+                        shouldInvalidateContactSession = false,
+                    )
+                }
+            }
+            if (ack == null) {
+                return LiveAckEvaluation(
+                    accepted = false,
+                    errorCode = "SERVER_ACK_MISSING",
+                    recoverableHintZh = "服务端未返回确认回执（服务端可能暂不支持 event.push 回执），已保留原消息等待重试",
+                    shouldInvalidateContactSession = false,
+                )
+            }
+            val ok = ack.optBoolean("ok", false)
+            val accepted = ack.optBoolean("accepted", false)
+            if (ok && accepted) {
+                return LiveAckEvaluation(accepted = true)
+            }
+            val code = ack.optString("error_code", "").trim()
+            val detail = ack.optString("error_detail", ack.optString("message", "")).trim()
+            val invalidate = code in setOf(
+                "CONTACT_VERIFICATION_INVALID",
+                "CONTACT_VERIFICATION_EXPIRED",
+                "CONTACT_VERIFICATION_NOT_FOUND",
+                "BINDING_VERSION_MISMATCH",
+                "STABLE_CONTACT_MISMATCH",
+            )
+            val hint = when {
+                invalidate -> "服务端校验联系会话已失效，实时接待已暂停，请重新核验联系人"
+                ok && !accepted -> "服务端未确认接收实时消息（可能为旧版服务端未处理），已保留原消息等待重试或使用手动补收历史"
+                detail.isNotBlank() -> "服务端拒绝接收实时消息：$detail（可重试或改用手动补收历史）"
+                else -> "服务端未确认接收实时消息，已保留原消息等待重试"
+            }
+            return LiveAckEvaluation(
+                accepted = false,
+                errorCode = code.ifBlank { if (ok) "SERVER_NOT_ACCEPTED" else "SERVER_REJECTED" },
+                recoverableHintZh = hint,
+                shouldInvalidateContactSession = invalidate,
+            )
+        }
+
+        fun evaluateBackfillAck(
+            ack: JSONObject?,
+            error: Throwable?,
+            fallbackIngestedCount: Int,
+        ): BackfillAckEvaluation {
+            if (error != null) {
+                if (isPayloadTooLargeError(error)) {
+                    return BackfillAckEvaluation(
+                        ok = false,
+                        errorCode = "EVENT_PAYLOAD_TOO_LARGE",
+                        reasonZh = "上传内容超出服务端单帧上限，已拒绝截断上传",
+                    )
+                }
+                return when (classifyAckError(error)) {
+                    AckFailureKind.TIMEOUT -> BackfillAckEvaluation(
+                        ok = false,
+                        errorCode = "SERVER_ACK_TIMEOUT",
+                        reasonZh = "等待服务端历史补收回执超时（服务端可能暂不支持 event.push 回执），不可视作成功",
+                    )
+                    AckFailureKind.UNSUPPORTED -> BackfillAckEvaluation(
+                        ok = false,
+                        errorCode = "SERVER_ACK_UNSUPPORTED",
+                        reasonZh = "服务端暂不支持 event.push 回执，历史补收未获确认",
+                    )
+                    AckFailureKind.NETWORK_OR_OTHER -> BackfillAckEvaluation(
+                        ok = false,
+                        errorCode = "BACKFILL_ACK_ERROR",
+                        reasonZh = "历史补收上传未获服务端确认，请检查网络连接后重试",
+                    )
+                }
+            }
+            if (ack == null) {
+                return BackfillAckEvaluation(
+                    ok = false,
+                    errorCode = "SERVER_ACK_MISSING",
+                    reasonZh = "服务端未返回历史补收回执（服务端可能暂不支持 event.push 回执），不可视作成功",
+                )
+            }
+            val ok = ack.optBoolean("ok", false)
+            val acceptedOk = !ack.has("accepted") || ack.optBoolean("accepted", false)
+            if (!ok || !acceptedOk) {
+                val code = ack.optString("error_code", "").trim().ifBlank {
+                    if (ok && !acceptedOk) "SERVER_NOT_ACCEPTED" else "SERVER_REJECTED"
+                }
+                val detail = ack.optString("error_detail", ack.optString("message", "")).trim().ifBlank {
+                    if (ok && !acceptedOk) {
+                        "服务端未确认接收历史补收（可能为旧版服务端暂不支持 event.push 回执）"
+                    } else {
+                        "服务端未确认历史补收"
+                    }
+                }
+                return BackfillAckEvaluation(
+                    ok = false,
+                    errorCode = code,
+                    reasonZh = detail,
+                )
+            }
+            return BackfillAckEvaluation(
+                ok = true,
+                ingestedCount = ack.optInt("ingested_count", fallbackIngestedCount),
+                deduplicatedCount = ack.optInt("deduplicated_count", 0),
+            )
+        }
+    }
+}

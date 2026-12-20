@@ -1,0 +1,439 @@
+package com.touchlink.android.wechat
+
+import com.touchlink.android.a11y.UiNodeSummary
+import org.json.JSONArray
+import org.json.JSONObject
+
+const val WECHAT_PACKAGE = "com.tencent.mm"
+const val SOURCE_PROOF_A11Y_CONTACT_PROFILE = "a11y_contact_profile"
+const val SOURCE_PROOF_OCR_CONTACT_PROFILE = "media_projection_contact_profile"
+const val SOURCE_PROOF_A11Y_LIVE_CHAT = "a11y_verified_live_chat"
+const val SOURCE_PROOF_OCR_LIVE_CHAT = "media_projection_verified_live_chat"
+const val WECHAT_MAX_CUSTOMER_NAME_CHARS = 128
+const val WECHAT_MAX_SOURCE_MSG_ID_CHARS = 128
+const val WECHAT_MAX_DEDUPE_KEY_CHARS = 160
+const val WECHAT_MAX_EVENT_FRAME_BYTES = 8 * 1024 * 1024
+
+internal fun validateWeChatWireLimits(
+    eventType: String,
+    payload: JSONObject,
+    maxFrameBytes: Int = WECHAT_MAX_EVENT_FRAME_BYTES,
+): Pair<String, String>? {
+    val headerTitle = payload.optString("observed_header_title", "")
+    val targetName = payload.optString("target_customer_name", "")
+    if (headerTitle.length > WECHAT_MAX_CUSTOMER_NAME_CHARS || targetName.length > WECHAT_MAX_CUSTOMER_NAME_CHARS) {
+        return "EVENT_PAYLOAD_TOO_LARGE" to "客户名称或会话标题超出服务端 128 字符上限，已拒绝截断上传"
+    }
+    if (eventType == "WECHAT_CHAT_LIVE") {
+        if (payload.optString("source_msg_id", "").length > WECHAT_MAX_SOURCE_MSG_ID_CHARS ||
+            payload.optString("dedupe_key", "").length > WECHAT_MAX_DEDUPE_KEY_CHARS
+        ) {
+            return "EVENT_PAYLOAD_TOO_LARGE" to "消息标识超出服务端字段上限，已拒绝截断上传"
+        }
+    } else if (eventType == "WECHAT_CHAT_BACKFILL") {
+        val msgs = payload.optJSONArray("messages")
+        if (msgs != null) {
+            for (i in 0 until msgs.length()) {
+                val item = msgs.optJSONObject(i) ?: continue
+                if (item.optString("source_msg_id", "").length > WECHAT_MAX_SOURCE_MSG_ID_CHARS ||
+                    item.optString("dedupe_key", "").length > WECHAT_MAX_DEDUPE_KEY_CHARS
+                ) {
+                    return "EVENT_PAYLOAD_TOO_LARGE" to "补收消息标识超出服务端字段上限，已拒绝截断上传"
+                }
+            }
+        }
+    }
+    val frame = JSONObject().apply {
+        put("jsonrpc", "2.0")
+        put("id", "evt_0000000000")
+        put("method", "event.push")
+        put(
+            "params",
+            JSONObject()
+                .put("type", eventType)
+                .put("ts_ms", 0L)
+                .put("payload", payload),
+        )
+    }
+    val frameBytes = frame.toString().toByteArray(Charsets.UTF_8).size
+    if (frameBytes > maxFrameBytes) {
+        return "EVENT_PAYLOAD_TOO_LARGE" to "上传内容超出服务端单帧上限 (${frameBytes} > $maxFrameBytes bytes)，已拒绝截断上传"
+    }
+    return null
+}
+
+enum class WeChatSlot(val wire: String) {
+    PRIMARY("primary"),
+    CLONE("clone"),
+    UNKNOWN("unknown"),
+}
+
+enum class WeChatWindowSource(val wire: String) {
+    NON_WECHAT("non_wechat"),
+    DUAL_APP_CHOOSER("dual_app_chooser"),
+    PRIMARY_VERIFIED("primary_verified"),
+    CLONE_B("clone_b"),
+    UNKNOWN("unknown"),
+}
+
+enum class WeChatActionKind {
+    SAFE_READONLY,
+    SWITCH_APP,
+    CLICK_OR_GESTURE,
+    INPUT_OR_SEND,
+}
+
+enum class InAppAccountStatus {
+    NOT_APPLICABLE,
+    UNOBSERVABLE,
+    UNCONFIGURED_EXPECTED_ID,
+    MATCHED,
+    SWITCHED,
+    SWITCH_UI_ACTIVE,
+}
+
+data class WeChatIsolationConfig(
+    val sameDeviceDualMode: Boolean = true,
+    val csSlot: String = "primary",
+    val managerSlot: String = "clone",
+    val boundAccountName: String = "",
+    val boundWechatId: String = "",
+    val managerDisplayName: String = "",
+    val meTabProofTtlMs: Long = 120_000L,
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+) {
+    val isActive: Boolean
+        get() = sameDeviceDualMode || boundAccountName.isNotBlank() || boundWechatId.isNotBlank()
+
+    fun normalizedCsSlot(): String = if (sameDeviceDualMode) "primary" else csSlot.ifBlank { "primary" }
+}
+
+data class ProfileProbeSnapshot(
+    val profilesWithWeChatCount: Int = 0,
+    val cloneProfileDetected: Boolean = false,
+    val primaryUserId: Int = 0,
+    val probeMethod: String = "unprobed",
+    val probeDetail: String = "",
+)
+
+data class WeChatNotificationSignal(
+    val pkg: String,
+    val fromNotificationListener: Boolean,
+    val matchesPrimaryUserHandle: Boolean?,
+    val androidUserId: Int?,
+    val title: String = "",
+    val text: String = "",
+    val fullText: String = "",
+    val isGroupConversation: Boolean? = null,
+    val postTimeMs: Long = System.currentTimeMillis(),
+    val stableContactId: String = "",
+    val sourceMsgId: String = "",
+)
+
+data class NotificationFilterResult(
+    val allowed: Boolean,
+    val dropReasonCode: String = "",
+    val dropReasonZh: String = "",
+    val isPairingCommand: Boolean = false,
+    val pairingBlocked: Boolean = false,
+    val eventPayload: JSONObject? = null,
+)
+
+data class VisibleWindowMeta(
+    val pkg: String = "",
+    val windowTitle: String = "",
+    val windowId: Int = -1,
+    val zOrder: Int = 0,
+    val isDialog: Boolean = false,
+    val isFocused: Boolean = false,
+    val isActive: Boolean = false,
+    val osWindowUserMatchPrimary: Boolean? = null,
+    val rootReadable: Boolean = true,
+)
+
+data class WindowObservationInput(
+    val pkg: String,
+    val activity: String = "",
+    val windowTitle: String = "",
+    val windowId: Int = -1,
+    val nodeCount: Int = 0,
+    val imeVisible: Boolean = false,
+    val hasFocusedEditable: Boolean = false,
+    val nodes: List<UiNodeSummary> = emptyList(),
+    val osWindowUserMatchPrimary: Boolean? = null,
+    val nowMs: Long = System.currentTimeMillis(),
+    val visibleWindows: List<VisibleWindowMeta> = emptyList(),
+)
+
+data class InAppAccountCheckResult(
+    val status: InAppAccountStatus,
+    val observedWechatId: String = "",
+    val observedNickname: String = "",
+    val isMeTab: Boolean = false,
+    val errorCode: String = "",
+    val reasonZh: String = "",
+)
+
+data class DuplicateContactResult(
+    val ambiguous: Boolean,
+    val matchCount: Int,
+    val targetName: String,
+    val errorCode: String = "",
+    val reasonZh: String = "",
+)
+
+data class GuardDecision(
+    val allowed: Boolean,
+    val errorCode: String = "",
+    val reasonZh: String = "",
+    val source: WeChatWindowSource = WeChatWindowSource.NON_WECHAT,
+    val activeCloneSlot: String = "",
+    val observedWechatId: String = "",
+    val observedWechatName: String = "",
+    val inAppAccountVerified: Boolean = false,
+)
+
+data class PairingCandidateInput(
+    val rawText: String,
+    val fromNotificationListener: Boolean,
+    val matchesPrimaryUserHandle: Boolean?,
+    val androidUserId: Int?,
+    val senderDisplayName: String,
+    val isGroupConversation: Boolean?,
+    val stableContactId: String = "",
+    val senderWechatId: String = "",
+    val duplicateNameDetected: Boolean = false,
+)
+
+data class PairingGuardResult(
+    val allowed: Boolean,
+    val pairingCode: String = "",
+    val errorCode: String = "",
+    val reasonZh: String = "",
+    val lowestRiskWorkflow: List<String> = emptyList(),
+    val bindingState: String = "unbound",
+)
+
+data class FilteredObservationResult(
+    val decision: GuardDecision,
+    val envelope: JSONObject,
+    val screenshotB64: String?,
+    val screenshotBlocked: Boolean,
+)
+
+enum class ContactVerificationRole(val wire: String) {
+    MANAGER("manager"),
+    CUSTOMER("customer");
+
+    fun liveWire(): String = if (this == MANAGER) "operator" else "customer"
+}
+
+data class ContactProfileCheckResult(
+    val found: Boolean,
+    val wechatId: String = "",
+    val displayTitle: String = "",
+    val nickname: String = "",
+    val isOwnAccount: Boolean = false,
+    val errorCode: String = "",
+    val reasonZh: String = "",
+)
+
+data class PrivateChatAnchorResult(
+    val isPrivateChat: Boolean,
+    val chatTitle: String = "",
+    val isGroup: Boolean = false,
+    val inboundTexts: List<String> = emptyList(),
+    val inboundPairingCode: String = "",
+    val errorCode: String = "",
+    val reasonZh: String = "",
+)
+
+data class SearchContactMatchResult(
+    val matchedName: String = "",
+    val matchedWechatId: String = "",
+    val ambiguous: Boolean = false,
+    val mismatchWechatId: String = "",
+)
+
+data class PendingVerificationFlow(
+    val flowId: String,
+    val role: ContactVerificationRole,
+    val targetDisplayName: String = "",
+    val pairingCode: String = "",
+    val primaryWechatId: String = "",
+    val windowId: Int = -1,
+    val chatAnchorTitle: String = "",
+    val chatInboundConfirmed: Boolean = false,
+    val observedPairingCode: String = "",
+    val startedAtMs: Long = System.currentTimeMillis(),
+)
+
+data class VerifiedContactSession(
+    val verificationId: String,
+    val role: ContactVerificationRole,
+    val stableContactId: String,
+    val displayTitle: String,
+    val profileNickname: String = "",
+    val primaryWechatId: String,
+    val androidUserId: Int = 0,
+    val cloneSlot: String = "primary",
+    val windowId: Int = -1,
+    val chatWindowTitle: String = "",
+    val inboundConfirmed: Boolean = false,
+    val pairingCode: String = "",
+    val sourceProof: String = "a11y_contact_profile",
+    val verifiedAtMs: Long = System.currentTimeMillis(),
+    val expiresAtMs: Long = System.currentTimeMillis() + 300_000L,
+    val dedupeKey: String = "",
+    val serverVerificationId: String = "",
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+    val chatEntered: Boolean = false,
+    val captureConsentMode: String = "",
+)
+
+enum class LiveReceptionStatus(val labelZh: String) {
+    IDLE("未开启"),
+    ACTIVE("接待中"),
+    PAUSED("已暂停"),
+}
+
+data class LiveInboundMessage(
+    val sourceMsgId: String,
+    val dedupeKey: String,
+    val contentText: String,
+    val occurredAtIso: String,
+    val occurredAtMs: Long,
+    val observedHeaderTitle: String,
+    val verifiedWechatId: String,
+    val stableContactId: String,
+    val roleWire: String,
+    val subscriptionId: String,
+    val bindingVersion: Int?,
+    val contactVerificationId: String,
+    val delivered: Boolean = false,
+    val sourceProof: String = SOURCE_PROOF_A11Y_LIVE_CHAT,
+    val captureConsentMode: String = "",
+) {
+    fun toWirePayload(): JSONObject = JSONObject().apply {
+        if (subscriptionId.isNotBlank()) {
+            put("subscription_id", subscriptionId)
+        }
+        if (bindingVersion != null && bindingVersion > 0) {
+            put("binding_version", bindingVersion)
+        }
+        put("verified_wechat_id", verifiedWechatId)
+        put("wechat_clone_slot", WeChatSlot.PRIMARY.wire)
+        put("android_user_id", 0)
+        put("stable_contact_id_verified", true)
+        put("identity_confidence", "verified_device")
+        put("stable_contact_id", stableContactId)
+        put("role", roleWire)
+        put("observed_header_title", observedHeaderTitle)
+        put("source_proof", sourceProof)
+        if (sourceProof == SOURCE_PROOF_OCR_LIVE_CHAT &&
+            captureConsentMode == "explicit_one_time_user_consent"
+        ) {
+            put("capture_consent_mode", captureConsentMode)
+        }
+        put("source_msg_id", sourceMsgId)
+        put("content_text", contentText)
+        put("occurred_at", occurredAtIso)
+        put("direction", "inbound")
+        put("is_group", false)
+        put("dedupe_key", dedupeKey)
+        put("contact_verification_id", contactVerificationId)
+    }
+}
+
+data class LiveAckEvaluation(
+    val accepted: Boolean,
+    val errorCode: String = "",
+    val recoverableHintZh: String = "",
+    val shouldInvalidateContactSession: Boolean = false,
+    val staleSessionIgnored: Boolean = false,
+)
+
+data class ContactVerifyAckEvaluation(
+    val ok: Boolean,
+    val contactVerificationId: String = "",
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+    val errorCode: String = "",
+    val reasonZh: String = "",
+    val staleSessionIgnored: Boolean = false,
+)
+
+data class BackfillAckEvaluation(
+    val ok: Boolean,
+    val ingestedCount: Int = 0,
+    val deduplicatedCount: Int = 0,
+    val errorCode: String = "",
+    val reasonZh: String = "",
+)
+
+data class LiveReceptionStepResult(
+    val status: LiveReceptionStatus,
+    val newlyQueuedCount: Int = 0,
+    val pendingCount: Int = 0,
+    val deliveredCount: Int = 0,
+    val errorCode: String = "",
+    val messageZh: String = "",
+    val contactSessionInvalidated: Boolean = false,
+    val sessionToken: Long = 0L,
+)
+
+data class ContactVerificationResult(
+    val ok: Boolean,
+    val step: String = "blocked",
+    val errorCode: String = "",
+    val reasonZh: String = "",
+    val session: VerifiedContactSession? = null,
+    val eventPayload: JSONObject? = null,
+)
+
+enum class ManagedProfileSyncStatus(val labelZh: String) {
+    NONE("未同步受管配置"),
+    SYNCED_PENDING_VERIFY("已同步待核实"),
+}
+
+data class WeChatManagedProfileState(
+    val active: Boolean = false,
+    val syncStatus: ManagedProfileSyncStatus = ManagedProfileSyncStatus.NONE,
+    val deviceId: String = "",
+    val subscriptionId: String = "",
+    val bindingVersion: Int = 0,
+    val cloneSlot: String = "",
+    val wechatId: String = "",
+    val wechatAccountName: String = "",
+    val syncedAtMs: Long = 0L,
+    val noticeZh: String = "",
+)
+
+data class WeChatCapabilityReport(
+    val capabilities: List<String>,
+    val dualWeChatPresent: Boolean,
+    val supportsCloneIsolation: Boolean,
+    val supportsNotificationUserIsolation: Boolean,
+    val supportsWindowUserIsolation: Boolean,
+    val supportsInAppAccountCheck: Boolean,
+    val supportsStableContactId: Boolean,
+    val supportsContactProfileVerification: Boolean = false,
+    val blockers: List<String>,
+    val lowestRiskWorkflow: List<String>,
+) {
+    fun toStatusJson(): JSONObject = JSONObject().apply {
+        put("capabilities", JSONArray(capabilities))
+        put("dual_wechat_present", dualWeChatPresent)
+        put("supports_clone_isolation", supportsCloneIsolation)
+        put("supports_notification_user_isolation", supportsNotificationUserIsolation)
+        put("supports_window_user_isolation", supportsWindowUserIsolation)
+        put("supports_in_app_account_check", supportsInAppAccountCheck)
+        put("supports_stable_contact_id", supportsStableContactId)
+        put("supports_contact_profile_verification", supportsContactProfileVerification)
+        put("pairing_state", if (supportsStableContactId && supportsCloneIsolation) "verifiable" else "unbound_blocked")
+        put("blockers", JSONArray(blockers))
+        put("lowest_risk_verifiable_flow", JSONArray(lowestRiskWorkflow))
+    }
+}

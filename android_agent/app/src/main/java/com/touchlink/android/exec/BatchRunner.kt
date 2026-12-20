@@ -26,6 +26,8 @@ class BatchRunner(
         var allOk = true
         var lastActualExecutor = "none"
         var lastFallbackReason: String? = null
+        var lastErrorCode: String? = null
+        var lastErrorDetail: String? = null
 
         for (i in 0 until stepsArr.length()) {
             currentCoroutineContext().ensureActive()
@@ -50,6 +52,10 @@ class BatchRunner(
             if (!res.fallbackReason.isNullOrBlank()) {
                 lastFallbackReason = res.fallbackReason
             }
+            if (!res.ok) {
+                lastErrorCode = res.errorCode
+                lastErrorDetail = res.detail
+            }
 
             stepResults.put(
                 res.toJson().apply {
@@ -60,8 +66,8 @@ class BatchRunner(
 
             if (!res.ok) {
                 allOk = false
-                AgentRuntime.log("BAT", "Batch 第 ${i + 1} 步失败: ${res.detail}")
-                if (onFail == "abort") break
+                AgentRuntime.log("BAT", "Batch 第 ${i + 1} 步失败: ${res.errorCode ?: "ERROR"}")
+                if (ActionIsolationGuard.isBlockedResult(res) || onFail == "abort") break
             } else if (waitAfterMs > 0) {
                 delay(waitAfterMs)
             }
@@ -84,6 +90,8 @@ class BatchRunner(
             put("total_steps", stepsArr.length())
             put("executor_actual", lastActualExecutor)
             if (!lastFallbackReason.isNullOrBlank()) put("fallback_reason", lastFallbackReason)
+            if (!lastErrorCode.isNullOrBlank()) put("error_code", lastErrorCode)
+            if (!lastErrorDetail.isNullOrBlank()) put("detail", lastErrorDetail)
             put("latency_ms", System.currentTimeMillis() - t0)
             put("steps", stepResults)
             if (observation != null) put("observation", observation)

@@ -1,0 +1,1060 @@
+package com.touchlink.android.wechat
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.pm.LauncherApps
+import android.os.Build
+import android.os.Process
+import android.os.UserManager
+import android.provider.Settings
+import com.touchlink.android.a11y.UiTreeSnapshot
+import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.model.AgentSettings
+import com.touchlink.android.net.WeChatCsBindingInfo
+import org.json.JSONObject
+
+object WeChatIsolationController {
+    val engine = WeChatGuardEngine()
+    val liveEngine = WeChatLiveReceptionEngine()
+
+    private val managedLock = Any()
+
+    @Volatile
+    private var activeManagedProfile: WeChatManagedProfileState = WeChatManagedProfileState()
+
+    @Volatile
+    private var lastManualSettings: AgentSettings? = null
+
+    data class ManagedApplyOutcome(
+        val accepted: Boolean,
+        val changed: Boolean,
+        val verificationReset: Boolean,
+        val errorCode: String = "",
+    )
+
+    @Volatile
+    private var eventForwarder: ((eventType: String, payload: JSONObject) -> Unit)? = null
+
+    @Volatile
+    private var contactVerifyListener: ((ContactVerificationResult) -> Unit)? = null
+
+    @Volatile
+    private var liveStateListener: ((LiveReceptionStepResult) -> Unit)? = null
+
+    fun setNotificationForwarder(forwarder: ((eventType: String, payload: JSONObject) -> Unit)?) {
+        eventForwarder = forwarder
+    }
+
+    fun setContactVerificationListener(listener: ((ContactVerificationResult) -> Unit)?) {
+        contactVerifyListener = listener
+    }
+
+    fun setLiveStateListener(listener: ((LiveReceptionStepResult) -> Unit)?) {
+        liveStateListener = listener
+    }
+
+    fun pushDeviceEvent(eventType: String, payload: JSONObject) {
+        eventForwarder?.invoke(eventType, payload)
+    }
+
+    fun updateRuntimeVerification(decision: GuardDecision) {
+        AgentRuntime.setWechatVerification(
+            verified = decision.allowed &&
+                decision.source == WeChatWindowSource.PRIMARY_VERIFIED &&
+                decision.inAppAccountVerified &&
+                decision.observedWechatId.isNotBlank(),
+            wechatId = decision.observedWechatId,
+        )
+        val activeContact = engine.getActiveVerifiedContact()
+        AgentRuntime.setWechatContactVerification(
+            verified = activeContact != null,
+            stableId = activeContact?.stableContactId.orEmpty(),
+            displayName = activeContact?.displayTitle.orEmpty(),
+            serverConfirmed = activeContact?.serverVerificationId?.isNotBlank() == true,
+            roleWire = activeContact?.role?.liveWire().orEmpty(),
+        )
+    }
+
+    fun onPassiveContactVerificationStep(windowInput: WindowObservationInput): ContactVerificationResult? {
+        if (!engine.hasPendingContactVerification()) return null
+        if (windowInput.visibleWindows.isEmpty() &&
+            engine.isOcrPrimaryVerified() &&
+            !WeChatInAppAccountDetector.hasReadableUiNodes(windowInput.nodes) &&
+            WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg) &&
+            windowInput.osWindowUserMatchPrimary != false &&
+            !WeChatInAppAccountDetector.hasCloneTitleMarker(windowInput.windowTitle)
+        ) {
+            return null
+        }
+        val res = engine.stepContactVerification(windowInput)
+        updateContactRuntimeState(res)
+        contactVerifyListener?.invoke(res)
+        return res
+    }
+
+    fun beginOcrConsentSuspension(
+        expectedWindowId: Int,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        engine.beginOcrConsentSuspension(expectedWindowId, nowMs)
+        liveEngine.beginOcrConsentSuspension(expectedWindowId, nowMs)
+    }
+
+    fun cancelOcrConsentSuspension(
+        reasonZh: String = "用户取消单次屏幕识字授权，实时接待已暂停，请重新核验",
+        errorCode: String = "OCR_CONSENT_CANCELLED",
+    ) {
+        engine.cancelOcrConsentSuspension()
+        val invalidated = liveEngine.cancelOcrConsentSuspension(reasonZh, errorCode)
+        if (invalidated) {
+            engine.setLiveReceptionContinuity(false)
+            engine.onScreenLockedOrOff()
+            updateRuntimeVerification(engine.checkScreenshotAllowed())
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+    }
+
+    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val expired = liveEngine.expireOcrConsentSuspensionIfNeeded(nowMs)
+        if (expired) {
+            engine.cancelOcrConsentSuspension()
+            engine.setLiveReceptionContinuity(false)
+            engine.onScreenLockedOrOff()
+            updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        } else {
+            engine.hasActiveOcrConsentSuspension(nowMs)
+        }
+        return expired
+    }
+
+    fun restoreOcrConsentIfMatching(
+        pkg: String,
+        windowTitle: String,
+        windowId: Int,
+        osWindowUserMatchPrimary: Boolean? = null,
+        nowMs: Long = System.currentTimeMillis(),
+        visibleWindows: List<VisibleWindowMeta> = emptyList(),
+    ): Boolean {
+        val guardRestored = engine.restoreOcrConsentIfMatching(
+            pkg = pkg,
+            windowTitle = windowTitle,
+            windowId = windowId,
+            osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+            nowMs = nowMs,
+            visibleWindows = visibleWindows,
+        )
+        if (!guardRestored) {
+            if (liveEngine.cancelOcrConsentSuspension("主微信、窗口或订阅配置已变更，实时接待已暂停，请重新核验", "OCR_CONSENT_MISMATCH")) {
+                engine.setLiveReceptionContinuity(false)
+                engine.onScreenLockedOrOff()
+                updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+                val res = liveEngine.snapshotState()
+                AgentRuntime.setWechatLiveState(res)
+                liveStateListener?.invoke(res)
+            }
+            return false
+        }
+        val decision = engine.checkScreenshotAllowed(nowMs)
+        val cfg = engine.getConfig()
+        val contact = engine.getActiveVerifiedContact(nowMs)
+        val liveRestored = liveEngine.restoreOcrConsentIfMatching(
+            pkg = pkg,
+            windowTitle = windowTitle,
+            windowId = windowId,
+            osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+            nowMs = nowMs,
+            expectedPrimaryWechatId = decision.observedWechatId.takeIf { it.isNotBlank() },
+            expectedStableContactId = contact?.stableContactId,
+            expectedServerVerificationId = contact?.serverVerificationId,
+            expectedSubscriptionId = cfg.subscriptionId,
+            expectedBindingVersion = cfg.bindingVersion,
+            enforceSubscriptionMatch = true,
+        )
+        updateRuntimeVerification(decision)
+        engine.setLiveReceptionContinuity(liveEngine.isActive())
+        if (liveRestored || liveEngine.getStatus() != LiveReceptionStatus.IDLE) {
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+        return guardRestored || liveRestored
+    }
+
+    fun onOcrContactVerificationStep(
+        ocrBlocks: List<OcrLineBlock>,
+        windowInput: WindowObservationInput,
+        explicitOneTimeUserConsent: Boolean = false,
+    ): ContactVerificationResult {
+        val res = engine.stepContactVerificationFromOcr(
+            ocrBlocks = ocrBlocks,
+            input = windowInput,
+            explicitOneTimeUserConsent = explicitOneTimeUserConsent,
+        )
+        updateRuntimeVerification(engine.checkScreenshotAllowed(windowInput.nowMs))
+        updateContactRuntimeState(res)
+        contactVerifyListener?.invoke(res)
+        return res
+    }
+
+    fun updateContactRuntimeState(res: ContactVerificationResult) {
+        val sess = res.session
+        if (res.ok && sess != null) {
+            AgentRuntime.setWechatContactVerification(
+                verified = true,
+                stableId = sess.stableContactId,
+                displayName = sess.displayTitle,
+                serverConfirmed = sess.serverVerificationId.isNotBlank(),
+                roleWire = sess.role.liveWire(),
+            )
+            AgentRuntime.setWechatContactVerifyStatus(
+                WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh)
+            )
+        } else {
+            val active = engine.getActiveVerifiedContact()
+            AgentRuntime.setWechatContactVerification(
+                verified = active != null,
+                stableId = active?.stableContactId.orEmpty(),
+                displayName = active?.displayTitle.orEmpty(),
+                serverConfirmed = active?.serverVerificationId?.isNotBlank() == true,
+                roleWire = active?.role?.liveWire().orEmpty(),
+            )
+            if (res.reasonZh.isNotBlank()) {
+                AgentRuntime.setWechatContactVerifyStatus(
+                    if (res.errorCode.isNotBlank()) "${res.errorCode}: ${res.reasonZh}" else res.reasonZh
+                )
+            }
+        }
+    }
+
+    fun confirmContactVerificationFromServer(
+        localVerificationId: String,
+        ack: JSONObject?,
+        error: Throwable?,
+        loadSettings: (() -> AgentSettings)? = null,
+        saveSettings: ((AgentSettings) -> Unit)? = null,
+        nowMs: Long? = null,
+    ): ContactVerifyAckEvaluation = synchronized(managedLock) {
+        if (!engine.isCurrentContactSession(localVerificationId)) {
+            return@synchronized ContactVerifyAckEvaluation(
+                ok = false,
+                errorCode = "STALE_SESSION_IGNORED",
+                staleSessionIgnored = true,
+            )
+        }
+        val eval = WeChatLiveReceptionEngine.evaluateContactVerifyAck(ack, error)
+        if (!eval.ok) {
+            if (!engine.isCurrentContactSession(localVerificationId)) {
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "STALE_SESSION_IGNORED",
+                    staleSessionIgnored = true,
+                )
+            }
+            return@synchronized eval
+        }
+
+        val curSettings = loadSettings?.invoke()
+        val managed = activeManagedProfile
+        if (managed.active) {
+            if (curSettings != null &&
+                (curSettings.deviceId.trim() != managed.deviceId || curSettings.deviceToken.isBlank())
+            ) {
+                clearManagedProfileLocked("设备已更换或认证已失效，已清除受管配置并停止旧核验", curSettings)
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "DEVICE_MISMATCH",
+                    reasonZh = "设备或认证状态已变更，已使本次核验失效",
+                )
+            }
+            if ((eval.subscriptionId.isNotBlank() && eval.subscriptionId != managed.subscriptionId.trim()) ||
+                (eval.bindingVersion != null && eval.bindingVersion != managed.bindingVersion)
+            ) {
+                engine.invalidateCurrentContactSessionIfMatches(localVerificationId)
+                invalidateActiveLiveOnContactFailureLocked(
+                    "服务端回执与当前受管实例绑定冲突，已使本次核验失效",
+                    "CONTACT_BINDING_CONFLICT",
+                )
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "CONTACT_BINDING_CONFLICT",
+                    reasonZh = "服务端回执与当前受管实例绑定冲突，已使本次核验失效",
+                )
+            }
+        } else if (curSettings != null) {
+            val cfg = engine.getConfig()
+            val curBound = curSettings.wechatCsBoundId.trim()
+            val curSlot = curSettings.wechatCsCloneSlot.trim().ifEmpty { "primary" }
+            val cfgSlot = cfg.csSlot.trim().ifEmpty { "primary" }
+            if (curBound.isBlank() ||
+                curBound != cfg.boundWechatId.trim() ||
+                curSettings.wechatDualModeSameDevice != cfg.sameDeviceDualMode ||
+                curSlot != cfgSlot
+            ) {
+                engine.invalidateCurrentContactSessionIfMatches(localVerificationId, clearPrimary = true)
+                invalidateActiveLiveOnContactFailureLocked(
+                    "本地微信绑定账号或配置已变更，已使本次核验失效",
+                    "WECHAT_ACCOUNT_CHANGED",
+                )
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "WECHAT_ACCOUNT_CHANGED",
+                    reasonZh = "本地微信绑定账号或配置已变更，已使本次核验失效",
+                )
+            }
+            val curSub = curSettings.wechatCsSubscriptionId.trim()
+            val cfgSub = cfg.subscriptionId.trim()
+            val curVer = curSettings.wechatCsBindingVersion.takeIf { it > 0 }
+            val cfgVer = cfg.bindingVersion?.takeIf { it > 0 }
+            if (curSub != cfgSub || curVer != cfgVer) {
+                engine.invalidateCurrentContactSessionIfMatches(localVerificationId)
+                invalidateActiveLiveOnContactFailureLocked(
+                    "本地实例绑定配置已变更，已使本次核验失效",
+                    "CONTACT_BINDING_CONFLICT",
+                )
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "CONTACT_BINDING_CONFLICT",
+                    reasonZh = "本地实例绑定配置已变更，已使本次核验失效",
+                )
+            }
+            if ((curSub.isNotEmpty() && eval.subscriptionId.isNotBlank() && eval.subscriptionId != curSub) ||
+                (curVer != null && eval.bindingVersion != null && eval.bindingVersion != curVer)
+            ) {
+                engine.invalidateCurrentContactSessionIfMatches(localVerificationId)
+                invalidateActiveLiveOnContactFailureLocked(
+                    "服务端返回的实例绑定信息与当前已知配置冲突，已使本次核验失效",
+                    "CONTACT_BINDING_CONFLICT",
+                )
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "CONTACT_BINDING_CONFLICT",
+                    reasonZh = "服务端返回的实例绑定信息与当前已知配置冲突，已使本次核验失效",
+                )
+            }
+        }
+
+        val outcome = engine.confirmServerContactVerificationDetailed(
+            localVerificationId = localVerificationId,
+            serverVerificationId = eval.contactVerificationId,
+            subscriptionId = eval.subscriptionId,
+            bindingVersion = eval.bindingVersion,
+            nowMs = nowMs,
+            fillMissingConfigBinding = !managed.active && saveSettings == null,
+        )
+        if (outcome.staleSessionIgnored) {
+            return@synchronized ContactVerifyAckEvaluation(
+                ok = false,
+                errorCode = "STALE_SESSION_IGNORED",
+                staleSessionIgnored = true,
+            )
+        }
+        val updated = outcome.session
+        if (updated == null) {
+            if (outcome.invalidated) {
+                invalidateActiveLiveOnContactFailureLocked(outcome.reasonZh, outcome.errorCode)
+            }
+            return@synchronized ContactVerifyAckEvaluation(
+                ok = false,
+                errorCode = outcome.errorCode.ifBlank { "CONTACT_SESSION_EXPIRED" },
+                reasonZh = outcome.reasonZh.ifBlank { "联系人本地核验会话已失效，请重新核验联系人资料页" },
+            )
+        }
+
+        if (!managed.active && curSettings != null && saveSettings != null) {
+            val nextSub = curSettings.wechatCsSubscriptionId.trim().ifBlank { updated.subscriptionId.trim() }
+            val nextVer = curSettings.wechatCsBindingVersion.takeIf { it > 0 } ?: updated.bindingVersion ?: 0
+            val settingsChanged = nextSub != curSettings.wechatCsSubscriptionId.trim() ||
+                nextVer != curSettings.wechatCsBindingVersion
+            val updatedSettings = if (settingsChanged) {
+                curSettings.copy(wechatCsSubscriptionId = nextSub, wechatCsBindingVersion = nextVer)
+            } else {
+                curSettings
+            }
+            if (settingsChanged) {
+                try {
+                    saveSettings.invoke(updatedSettings)
+                } catch (t: Throwable) {
+                    engine.invalidateCurrentContactSessionIfMatches(localVerificationId)
+                    invalidateActiveLiveOnContactFailureLocked(
+                        "保存实例绑定配置失败，已安全失效本次核验",
+                        "SETTINGS_PERSIST_FAILED",
+                    )
+                    return@synchronized ContactVerifyAckEvaluation(
+                        ok = false,
+                        errorCode = "SETTINGS_PERSIST_FAILED",
+                        reasonZh = "保存实例绑定配置失败，已安全失效本次核验",
+                    )
+                }
+            }
+            lastManualSettings = updatedSettings
+            engine.fillMissingConfigBindingForConfirmedSession(
+                localVerificationId = localVerificationId,
+                subscriptionId = updated.subscriptionId,
+                bindingVersion = updated.bindingVersion,
+            )
+            refreshSensitiveContextLocked(updatedSettings)
+        }
+
+        AgentRuntime.setWechatContactVerification(
+            verified = true,
+            stableId = updated.stableContactId,
+            displayName = updated.displayTitle,
+            serverConfirmed = true,
+            roleWire = updated.role.liveWire(),
+        )
+        eval
+    }
+
+    private fun invalidateActiveLiveOnContactFailureLocked(reasonZh: String, errorCode: String) {
+        if (liveEngine.getStatus() != LiveReceptionStatus.IDLE) {
+            liveEngine.onSessionInvalidated(reasonZh, errorCode)
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+        updateRuntimeVerification(engine.checkScreenshotAllowed())
+        AgentRuntime.setWechatContactVerifyStatus(WeChatPrivacySanitizer.redactStrictWeChatMessage(reasonZh))
+    }
+
+    fun resolveOcrTapMode(
+        guardEngine: WeChatGuardEngine = engine,
+        liveReceptionEngine: WeChatLiveReceptionEngine = liveEngine,
+        primaryVerified: Boolean = AgentRuntime.wechatPrimaryVerified.value,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String {
+        val guardDecision = guardEngine.checkScreenshotAllowed(nowMs)
+        val contactSession = guardEngine.getActiveVerifiedContact(nowMs)
+        if (primaryVerified && liveReceptionEngine.canResumeOcrIncrement(guardDecision = guardDecision, contactSession = contactSession)) {
+            return "live_increment"
+        }
+        if (!primaryVerified || !guardDecision.allowed || !guardDecision.inAppAccountVerified) {
+            return "me_tab"
+        }
+        if (guardEngine.hasPendingContactVerification()) {
+            return "verify_step"
+        }
+        return "chat"
+    }
+
+    fun enableLiveReception(
+        windowInput: WindowObservationInput,
+        guardDecision: GuardDecision,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+    ): LiveReceptionStepResult {
+        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+        val res = liveEngine.enable(
+            input = windowInput,
+            guardDecision = guardDecision,
+            contactSession = contact,
+            wsOnline = wsOnline,
+            screenUnlocked = screenUnlocked,
+            nowMs = windowInput.nowMs,
+        )
+        engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
+        AgentRuntime.setWechatLiveState(res)
+        liveStateListener?.invoke(res)
+        AgentRuntime.log(
+            "LIVE",
+            "开启当前会话接待 state=${res.status.name} role=${contact?.role?.liveWire() ?: "none"}"
+        )
+        return res
+    }
+
+    fun enableLiveReceptionFromOcr(
+        ocrBlocks: List<OcrLineBlock>,
+        windowInput: WindowObservationInput,
+        guardDecision: GuardDecision,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+        explicitOneTimeUserConsent: Boolean = false,
+    ): LiveReceptionStepResult {
+        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+        val res = liveEngine.enableFromOcr(
+            ocrBlocks = ocrBlocks,
+            input = windowInput,
+            guardDecision = guardDecision,
+            contactSession = contact,
+            wsOnline = wsOnline,
+            screenUnlocked = screenUnlocked,
+            nowMs = windowInput.nowMs,
+            explicitOneTimeUserConsent = explicitOneTimeUserConsent,
+        )
+        if (res.status == LiveReceptionStatus.ACTIVE) {
+            engine.markActiveContactChatEnteredFromOcr(windowInput.nowMs)
+        }
+        engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
+        AgentRuntime.setWechatLiveState(res)
+        liveStateListener?.invoke(res)
+        AgentRuntime.log(
+            "LIVE",
+            "开启本机识字实时接待基线 state=${res.status.name} role=${contact?.role?.liveWire() ?: "none"}"
+        )
+        return res
+    }
+
+    fun stepLiveReceptionFromOcr(
+        ocrBlocks: List<OcrLineBlock>,
+        windowInput: WindowObservationInput,
+        guardDecision: GuardDecision,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+        explicitOneTimeUserConsent: Boolean = false,
+    ): LiveReceptionStepResult {
+        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+        val res = liveEngine.stepFromOcr(
+            ocrBlocks = ocrBlocks,
+            input = windowInput,
+            guardDecision = guardDecision,
+            contactSession = contact,
+            wsOnline = wsOnline,
+            screenUnlocked = screenUnlocked,
+            nowMs = windowInput.nowMs,
+            explicitOneTimeUserConsent = explicitOneTimeUserConsent,
+        )
+        if (res.contactSessionInvalidated) {
+            engine.setLiveReceptionContinuity(false)
+            if (!screenUnlocked) {
+                engine.onScreenLockedOrOff()
+            }
+            updateRuntimeVerification(guardDecision)
+            AgentRuntime.log("LIVE", "本机识字实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
+        } else {
+            engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
+            if (res.newlyQueuedCount > 0) {
+                engine.markActiveContactChatEnteredFromOcr(windowInput.nowMs)
+                AgentRuntime.log("LIVE", "本机识字已采集可见增量 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
+            }
+        }
+        AgentRuntime.setWechatLiveState(res)
+        liveStateListener?.invoke(res)
+        return res
+    }
+
+    fun disableLiveReception(reasonZh: String = "已手动停止接待当前会话"): LiveReceptionStepResult {
+        engine.setLiveReceptionContinuity(false)
+        liveEngine.resetSession(reasonZh)
+        val res = liveEngine.snapshotState()
+        AgentRuntime.setWechatLiveState(res)
+        liveStateListener?.invoke(res)
+        AgentRuntime.log("LIVE", "已手动停止当前会话接待")
+        return res
+    }
+
+    fun onWeChatWindowEvaluated(
+        windowInput: WindowObservationInput,
+        decision: GuardDecision,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+    ) {
+        updateRuntimeVerification(decision)
+        if (engine.hasPendingContactVerification()) {
+            onPassiveContactVerificationStep(windowInput)
+        }
+        if (liveEngine.getStatus() != LiveReceptionStatus.IDLE) {
+            val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+            val res = liveEngine.step(
+                input = windowInput,
+                guardDecision = decision,
+                contactSession = contact,
+                wsOnline = wsOnline,
+                screenUnlocked = screenUnlocked,
+                nowMs = windowInput.nowMs,
+            )
+            if (res.contactSessionInvalidated) {
+                engine.setLiveReceptionContinuity(false)
+                if (!screenUnlocked) {
+                    engine.onScreenLockedOrOff()
+                }
+                updateRuntimeVerification(decision)
+                AgentRuntime.log("LIVE", "实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
+            } else {
+                engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
+                if (res.newlyQueuedCount > 0) {
+                    AgentRuntime.log("LIVE", "已增量采集新消息 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
+                }
+            }
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+    }
+
+    fun onConnectionStateChanged(
+        wsOnline: Boolean,
+        expectedSessionToken: Long? = null,
+    ) {
+        val applied = liveEngine.onConnectionStateChanged(wsOnline, expectedSessionToken)
+        if (applied) {
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+            AgentRuntime.log(
+                "LIVE",
+                if (wsOnline) "网络已恢复，实时接待恢复就绪" else "网络或服务已断开，实时接待已暂停"
+            )
+        }
+    }
+
+    fun onScreenLockedOrOff() {
+        engine.onScreenLockedOrOff()
+        val wasIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
+        liveEngine.onSessionInvalidated(
+            "屏幕已熄屏或锁定，实时接待已暂停，解锁后请重新核验当前会话",
+            "SCREEN_LOCKED",
+        )
+        AgentRuntime.setWechatVerification(false, "")
+        AgentRuntime.setWechatContactVerifyStatus("屏幕已锁定，请解锁后重新核验")
+        if (!wasIdle) {
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+            AgentRuntime.log("LIVE", "屏幕已锁定或熄屏，已暂停实时接待并销毁会话凭证")
+        }
+    }
+
+    fun onWeChatScroll(scrolledUp: Boolean) {
+        liveEngine.onScrollEvent(scrolledUp)
+    }
+
+    fun getActiveManagedProfile(): WeChatManagedProfileState = activeManagedProfile
+
+    fun hasActiveManagedProfile(currentDeviceId: String): Boolean {
+        val cur = activeManagedProfile
+        val cleanId = currentDeviceId.trim()
+        return cur.active &&
+            cleanId.isNotEmpty() &&
+            cur.deviceId == cleanId &&
+            cur.subscriptionId.isNotBlank() &&
+            cur.bindingVersion > 0 &&
+            cur.cloneSlot == "primary" &&
+            cur.wechatId.isNotBlank()
+    }
+
+    private fun hasValidManagedProfileLocked(settings: AgentSettings?): Boolean {
+        val managed = activeManagedProfile
+        return managed.active &&
+            managed.deviceId.isNotBlank() &&
+            managed.subscriptionId.isNotBlank() &&
+            managed.bindingVersion > 0 &&
+            managed.cloneSlot == "primary" &&
+            managed.wechatId.isNotBlank() &&
+            (settings == null ||
+                (settings.deviceId.trim() == managed.deviceId && settings.deviceToken.isNotBlank()))
+    }
+
+    fun effectiveBoundWechatId(settings: AgentSettings): String {
+        val cur = activeManagedProfile
+        return if (cur.active &&
+            cur.deviceId == settings.deviceId.trim() &&
+            settings.deviceToken.isNotBlank() &&
+            cur.subscriptionId.isNotBlank() &&
+            cur.bindingVersion > 0 &&
+            cur.cloneSlot == "primary" &&
+            cur.wechatId.isNotBlank()
+        ) {
+            cur.wechatId
+        } else {
+            settings.wechatCsBoundId.trim()
+        }
+    }
+
+    fun effectiveBoundAccountName(settings: AgentSettings): String {
+        val cur = activeManagedProfile
+        return if (cur.active &&
+            cur.deviceId == settings.deviceId.trim() &&
+            settings.deviceToken.isNotBlank() &&
+            cur.subscriptionId.isNotBlank() &&
+            cur.bindingVersion > 0 &&
+            cur.cloneSlot == "primary" &&
+            cur.wechatId.isNotBlank()
+        ) {
+            cur.wechatAccountName
+        } else {
+            settings.wechatCsBoundName.trim()
+        }
+    }
+
+    fun applyManagedProfile(
+        profile: WeChatManagedProfileState,
+        settings: AgentSettings? = null,
+    ): ManagedApplyOutcome = synchronized(managedLock) {
+        if (settings != null) {
+            lastManualSettings = settings
+        }
+        val effectiveSettings = settings ?: lastManualSettings
+        if (!profile.active ||
+            profile.deviceId.isBlank() ||
+            profile.subscriptionId.isBlank() ||
+            profile.bindingVersion <= 0 ||
+            profile.cloneSlot != "primary" ||
+            profile.wechatId.isBlank()
+        ) {
+            clearManagedProfileLocked("受管主微信配置参数无效，已停止旧核验", effectiveSettings)
+            return@synchronized ManagedApplyOutcome(
+                accepted = false,
+                changed = false,
+                verificationReset = true,
+                errorCode = "INVALID_MANAGED_PROFILE",
+            )
+        }
+        if (effectiveSettings != null &&
+            (effectiveSettings.deviceId.trim() != profile.deviceId || effectiveSettings.deviceToken.isBlank())
+        ) {
+            clearManagedProfileLocked("当前设备与受管配置不匹配，已停止旧核验", effectiveSettings)
+            return@synchronized ManagedApplyOutcome(
+                accepted = false,
+                changed = false,
+                verificationReset = true,
+                errorCode = "DEVICE_MISMATCH",
+            )
+        }
+
+        val prev = activeManagedProfile
+        if (prev.active &&
+            prev.deviceId == profile.deviceId &&
+            prev.subscriptionId == profile.subscriptionId &&
+            prev.bindingVersion == profile.bindingVersion &&
+            prev.cloneSlot == profile.cloneSlot &&
+            prev.wechatId == profile.wechatId &&
+            prev.wechatAccountName == profile.wechatAccountName
+        ) {
+            engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+            refreshSensitiveContextLocked(effectiveSettings)
+            return@synchronized ManagedApplyOutcome(
+                accepted = true,
+                changed = false,
+                verificationReset = false,
+            )
+        }
+
+        stopAndClearVerificationLocked("受管主微信配置已同步更新，请打开主微信「我」页完成核验")
+        val normalized = profile.copy(
+            active = true,
+            syncStatus = ManagedProfileSyncStatus.SYNCED_PENDING_VERIFY,
+        )
+        activeManagedProfile = normalized
+        AgentRuntime.setWechatManagedProfile(normalized)
+        engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+        refreshSensitiveContextLocked(effectiveSettings)
+        ManagedApplyOutcome(
+            accepted = true,
+            changed = true,
+            verificationReset = true,
+        )
+    }
+
+    fun clearManagedProfile(
+        reasonZh: String = "受管主微信状态已清除，请重新核验",
+        settings: AgentSettings? = null,
+    ): Boolean = synchronized(managedLock) {
+        if (settings != null) {
+            lastManualSettings = settings
+        }
+        clearManagedProfileLocked(reasonZh, settings ?: lastManualSettings)
+    }
+
+    private fun clearManagedProfileLocked(
+        reasonZh: String,
+        effectiveSettings: AgentSettings?,
+    ): Boolean {
+        val wasActive = activeManagedProfile.active
+        activeManagedProfile = WeChatManagedProfileState()
+        AgentRuntime.setWechatManagedProfile(activeManagedProfile)
+        if (wasActive) {
+            stopAndClearVerificationLocked(reasonZh)
+        }
+        engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+        refreshSensitiveContextLocked(effectiveSettings)
+        return wasActive
+    }
+
+    private fun stopAndClearVerificationLocked(reasonZh: String) {
+        engine.resetAllVerificationForManagedChange()
+        val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
+        liveEngine.resetSession(reasonZh)
+        AgentRuntime.setWechatVerification(false, "")
+        AgentRuntime.setWechatContactVerification(false, "", "", false, "")
+        AgentRuntime.setWechatContactVerifyStatus(WeChatPrivacySanitizer.redactStrictWeChatMessage(reasonZh))
+        if (!wasLiveIdle) {
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+    }
+
+    fun invalidateIssuedWeChatIdentity(
+        reasonZh: String = "主微信核验身份已失效，请重新核验",
+        errorCode: String = "WECHAT_PRIMARY_UNVERIFIED",
+    ) = synchronized(managedLock) {
+        invalidateIssuedPersonalIdentityLocked(reasonZh, errorCode)
+    }
+
+    private fun invalidateIssuedPersonalIdentityLocked(
+        reasonZh: String,
+        errorCode: String,
+    ) {
+        engine.onScreenLockedOrOff()
+        val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
+        liveEngine.onSessionInvalidated(reasonZh, errorCode)
+        updateRuntimeVerification(engine.checkScreenshotAllowed())
+        AgentRuntime.setWechatContactVerifyStatus(WeChatPrivacySanitizer.redactStrictWeChatMessage(reasonZh))
+        if (!wasLiveIdle) {
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+    }
+
+    fun clearPersonalBindingOnAuthFailure(
+        previous: AgentSettings,
+        reasonZh: String = "个人平台登录已过期或退出，已清除原个人账号与核验身份",
+        errorCode: String = "PERSONAL_AUTH_INVALID",
+    ): AgentSettings = synchronized(managedLock) {
+        val cleared = previous.copy(
+            wechatCsCloneSlot = "primary",
+            wechatCsBoundName = "",
+            wechatCsBoundId = "",
+            wechatCsSubscriptionId = "",
+            wechatCsBindingVersion = 0,
+        )
+        lastManualSettings = cleared
+        if (!hasValidManagedProfileLocked(cleared)) {
+            invalidateIssuedPersonalIdentityLocked(reasonZh, errorCode)
+        }
+        syncSettingsLocked(cleared)
+        cleared
+    }
+
+    fun syncPrimaryBindingFromPlatform(
+        previous: AgentSettings,
+        synced: WeChatCsBindingInfo?,
+    ): AgentSettings = synchronized(managedLock) {
+        if (synced == null) {
+            val cleared = previous.copy(
+                wechatCsCloneSlot = "primary",
+                wechatCsBoundName = "",
+                wechatCsBoundId = "",
+                wechatCsSubscriptionId = "",
+                wechatCsBindingVersion = 0,
+            )
+            lastManualSettings = cleared
+            if (!hasValidManagedProfileLocked(cleared)) {
+                invalidateIssuedPersonalIdentityLocked(
+                    "同步服务端主号失败，已清空本地缓存与核验身份",
+                    "PRIMARY_SYNC_FAILED",
+                )
+            }
+            syncSettingsLocked(cleared)
+            return@synchronized cleared
+        }
+        val cleanName = synced.accountName.trim()
+        val cleanId = synced.wechatId.trim()
+        val cleanSub = synced.subscriptionId.trim()
+        val cleanVer = synced.bindingVersion?.takeIf { it > 0 } ?: 0
+        val missingIdentity = cleanId.isEmpty() || cleanSub.isEmpty() || cleanVer <= 0
+        val updated = previous.copy(
+            wechatCsCloneSlot = "primary",
+            wechatCsBoundName = if (missingIdentity) "" else cleanName,
+            wechatCsBoundId = if (missingIdentity) "" else cleanId,
+            wechatCsSubscriptionId = if (cleanSub.isEmpty() || (cleanId.isNotEmpty() && cleanVer <= 0)) "" else cleanSub,
+            wechatCsBindingVersion = if (missingIdentity) 0 else cleanVer,
+        )
+        val changed = updated.wechatCsBoundName != previous.wechatCsBoundName.trim() ||
+            updated.wechatCsBoundId != previous.wechatCsBoundId.trim() ||
+            updated.wechatCsSubscriptionId != previous.wechatCsSubscriptionId.trim() ||
+            updated.wechatCsBindingVersion != previous.wechatCsBindingVersion
+        lastManualSettings = updated
+        if (!hasValidManagedProfileLocked(updated) && (missingIdentity || changed)) {
+            invalidateIssuedPersonalIdentityLocked(
+                if (missingIdentity) "服务端主号字段为空，已清空本地缓存与核验身份" else "服务端主号配置已更新，请重新核验当前微信身份",
+                if (missingIdentity) "PRIMARY_BINDING_EMPTY" else "WECHAT_CONFIG_CHANGED",
+            )
+        }
+        syncSettingsLocked(updated)
+        updated
+    }
+
+    private fun effectiveConfigLocked(settings: AgentSettings?): WeChatIsolationConfig {
+        if (hasValidManagedProfileLocked(settings)) {
+            val managed = activeManagedProfile
+            return WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                csSlot = "primary",
+                managerSlot = "clone",
+                boundAccountName = managed.wechatAccountName,
+                boundWechatId = managed.wechatId,
+                managerDisplayName = settings?.wechatManagerDisplayName.orEmpty(),
+                subscriptionId = managed.subscriptionId,
+                bindingVersion = managed.bindingVersion.takeIf { it > 0 },
+            )
+        }
+        return if (settings != null) {
+            WeChatIsolationConfig(
+                sameDeviceDualMode = settings.wechatDualModeSameDevice,
+                csSlot = settings.wechatCsCloneSlot,
+                managerSlot = "clone",
+                boundAccountName = settings.wechatCsBoundName,
+                boundWechatId = settings.wechatCsBoundId,
+                managerDisplayName = settings.wechatManagerDisplayName,
+                subscriptionId = settings.wechatCsSubscriptionId,
+                bindingVersion = settings.wechatCsBindingVersion.takeIf { it > 0 },
+            )
+        } else {
+            WeChatIsolationConfig()
+        }
+    }
+
+    private fun refreshSensitiveContextLocked(settings: AgentSettings?) {
+        val managed = activeManagedProfile
+        AgentRuntime.updateSensitiveContext(
+            settings?.deviceToken.orEmpty(),
+            settings?.sessionJwt.orEmpty(),
+            settings?.unihubAccessToken.orEmpty(),
+            settings?.userDisplayName.orEmpty(),
+            settings?.wechatCsBoundId.orEmpty(),
+            settings?.wechatCsBoundName.orEmpty(),
+            managed.wechatId,
+            managed.wechatAccountName,
+        )
+    }
+
+    fun syncSettings(settings: AgentSettings) = synchronized(managedLock) {
+        syncSettingsLocked(settings)
+    }
+
+    private fun syncSettingsLocked(settings: AgentSettings) {
+        lastManualSettings = settings
+        val managed = activeManagedProfile
+        if (managed.active &&
+            (settings.deviceId.trim() != managed.deviceId || settings.deviceToken.isBlank())
+        ) {
+            clearManagedProfileLocked("设备已更换或认证已失效，已清除受管配置并停止旧核验", settings)
+            return
+        }
+        val invalidated = engine.updateConfig(effectiveConfigLocked(settings))
+        refreshSensitiveContextLocked(settings)
+        if (invalidated) {
+            val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
+            liveEngine.onSessionInvalidated("主微信配置已变更，实时接待已暂停，请重新核验", "WECHAT_CONFIG_CHANGED")
+            updateRuntimeVerification(engine.checkScreenshotAllowed())
+            if (!wasLiveIdle) {
+                val res = liveEngine.snapshotState()
+                AgentRuntime.setWechatLiveState(res)
+                liveStateListener?.invoke(res)
+            }
+        }
+    }
+
+    fun refreshSystemProbe(context: Context): ProfileProbeSnapshot {
+        val myUser = Process.myUserHandle()
+        val myUserId = runCatching { Process.myUid() / 100_000 }.getOrDefault(0)
+        val launcherApps = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+        val userManager = context.getSystemService(Context.USER_SERVICE) as? UserManager
+
+        val profiles = runCatching {
+            launcherApps?.profiles ?: userManager?.userProfiles ?: listOf(myUser)
+        }.getOrDefault(listOf(myUser))
+
+        var wechatProfiles = 0
+        var cloneDetected = false
+        val details = mutableListOf<String>()
+
+        for (profile in profiles) {
+            val hasWeChat = runCatching {
+                launcherApps?.getActivityList(WECHAT_PACKAGE, profile)?.isNotEmpty() == true
+            }.getOrDefault(false)
+            if (hasWeChat) {
+                wechatProfiles++
+            }
+            val userType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM && launcherApps != null) {
+                runCatching { launcherApps.getLauncherUserInfo(profile)?.userType.orEmpty() }.getOrDefault("")
+            } else {
+                ""
+            }
+            val isCloneType = userType == UserManager.USER_TYPE_PROFILE_CLONE
+            if (hasWeChat && (profile != myUser || isCloneType)) {
+                cloneDetected = true
+            }
+            details.add("${profile}(wx=$hasWeChat${if (userType.isNotEmpty()) ",type=$userType" else ""})")
+        }
+
+        val listenerEnabledInSettings = isNotificationListenerEnabled(context)
+        if (!listenerEnabledInSettings && !WeChatNotificationListenerService.connected.value) {
+            engine.setNotificationListenerConnected(false)
+        } else if (WeChatNotificationListenerService.connected.value) {
+            engine.setNotificationListenerConnected(true)
+        }
+
+        val probe = ProfileProbeSnapshot(
+            profilesWithWeChatCount = wechatProfiles,
+            cloneProfileDetected = cloneDetected,
+            primaryUserId = myUserId,
+            probeMethod = if (launcherApps != null) "launcher_apps" else "unavailable",
+            probeDetail = details.joinToString("; "),
+        )
+        engine.updateProfileProbe(probe)
+        return probe
+    }
+
+    fun isNotificationListenerEnabled(context: Context): Boolean {
+        val enabled = runCatching {
+            Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners").orEmpty()
+        }.getOrDefault("")
+        val flat = ComponentName(context, WeChatNotificationListenerService::class.java).flattenToString()
+        val shortFlat = ComponentName(context, WeChatNotificationListenerService::class.java).flattenToShortString()
+        return enabled.contains(flat) || enabled.contains(shortFlat)
+    }
+
+    fun onNotificationListenerStateChanged(connected: Boolean) {
+        engine.setNotificationListenerConnected(connected)
+        AgentRuntime.log("ISO", if (connected) "微信通知 UserHandle 隔离监听已连接" else "微信通知 UserHandle 隔离监听已断开")
+    }
+
+    fun onStatusBarWeChatNotification(signal: WeChatNotificationSignal) {
+        val res = engine.evaluateNotification(signal)
+        if (!res.allowed) {
+            AgentRuntime.log("ISO", "[${res.dropReasonCode}] ${WeChatPrivacySanitizer.redactStrictWeChatMessage(res.dropReasonZh)}")
+            return
+        }
+        val payload = res.eventPayload ?: return
+        eventForwarder?.invoke("NOTIFICATION_RECEIVED", payload)
+    }
+
+    fun onA11yNotificationDropped(nowMs: Long) {
+        val res = engine.onUnverifiedA11yWeChatNotification(nowMs)
+        AgentRuntime.log("ISO", "[${res.dropReasonCode}] ${WeChatPrivacySanitizer.redactStrictWeChatMessage(res.dropReasonZh)}")
+    }
+
+    fun evaluateCapabilities(context: Context, a11yEnabled: Boolean): WeChatCapabilityReport {
+        refreshSystemProbe(context)
+        return engine.evaluateCapabilities(a11yEnabled = a11yEnabled)
+    }
+
+    fun toWindowInput(
+        snapshot: UiTreeSnapshot?,
+        fallbackPkg: String,
+        fallbackActivity: String,
+        windowTitle: String,
+        windowId: Int,
+        hasFocusedEditable: Boolean,
+        visibleWindows: List<VisibleWindowMeta> = emptyList(),
+    ): WindowObservationInput {
+        return WindowObservationInput(
+            pkg = snapshot?.pkg?.ifBlank { fallbackPkg } ?: fallbackPkg,
+            activity = snapshot?.activity?.ifBlank { fallbackActivity } ?: fallbackActivity,
+            windowTitle = windowTitle,
+            windowId = windowId,
+            nodeCount = snapshot?.nodes?.size ?: 0,
+            imeVisible = snapshot?.imeVisible ?: false,
+            hasFocusedEditable = hasFocusedEditable,
+            nodes = snapshot?.nodes ?: emptyList(),
+            osWindowUserMatchPrimary = null, // Public AccessibilityWindowInfo does not expose UserHandle
+            visibleWindows = visibleWindows,
+        )
+    }
+}

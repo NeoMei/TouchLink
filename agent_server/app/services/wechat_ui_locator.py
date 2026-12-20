@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import time
-from typing import Any, Iterable
+from typing import Any
+from typing import Iterable
+import uuid
 
 from app.core.protocol import ObservationEnvelope, UiNode
 
@@ -16,6 +19,12 @@ from app.core.protocol import ObservationEnvelope, UiNode
 class _DeviceOwner:
     owner: str
     acquired_at: float
+    hold_id: str = ""
+
+
+_HELD_DEVICE_LOCKS: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "held_device_locks", default=None
+)
 
 
 class DeviceExecutionLock:
@@ -45,7 +54,11 @@ class DeviceExecutionLock:
             existing = self._owners.get(device_id)
             if existing is not None:
                 return False, existing.owner
-            self._owners[device_id] = _DeviceOwner(owner=owner, acquired_at=time.monotonic())
+            self._owners[device_id] = _DeviceOwner(
+                owner=owner,
+                acquired_at=time.monotonic(),
+                hold_id=uuid.uuid4().hex,
+            )
             return True, ""
 
     async def release(self, device_id: str, owner: str) -> None:
@@ -61,9 +74,14 @@ class DeviceExecutionLock:
         ok, holder = await self.try_acquire(device_id, owner)
         if not ok:
             raise RuntimeError(f"DEVICE_BUSY:{holder}")
+        held_prev = _HELD_DEVICE_LOCKS.get() or {}
+        owner_rec = self._owners.get(device_id)
+        hold_id = owner_rec.hold_id if owner_rec is not None else ""
+        token = _HELD_DEVICE_LOCKS.set({**held_prev, device_id: hold_id})
         try:
             yield
         finally:
+            _HELD_DEVICE_LOCKS.reset(token)
             await self.release(device_id, owner)
 
     @asynccontextmanager
@@ -91,12 +109,31 @@ class DeviceExecutionLock:
                 if time.monotonic() >= deadline:
                     raise RuntimeError(f"DEVICE_BUSY:{holder}")
                 await asyncio.sleep(0.05)
+            held_prev = _HELD_DEVICE_LOCKS.get() or {}
+            owner_rec = self._owners.get(device_id)
+            hold_id = owner_rec.hold_id if owner_rec is not None else ""
+            token = _HELD_DEVICE_LOCKS.set({**held_prev, device_id: hold_id})
             try:
                 yield
             finally:
+                _HELD_DEVICE_LOCKS.reset(token)
                 await self.release(device_id, owner)
         finally:
             q_lock.release()
+
+    @asynccontextmanager
+    async def ensure_serial_hold(self, device_id: str, owner: str, wait_timeout_sec: float = 20.0):
+        if not device_id:
+            yield
+            return
+        held = _HELD_DEVICE_LOCKS.get() or {}
+        held_id = held.get(device_id, "")
+        owner_rec = self._owners.get(device_id)
+        if held_id and owner_rec is not None and owner_rec.hold_id == held_id:
+            yield
+            return
+        async with self.serial_hold(device_id, owner, wait_timeout_sec=wait_timeout_sec):
+            yield
 
 
 device_exec_lock = DeviceExecutionLock()
