@@ -33,7 +33,7 @@ from app.db.models import (
     WeChatCsOperatorMessage,
     WeChatCsOutboundMessage,
 )
-from app.gateway.ws_hub import DeviceWsHub
+from app.gateway.ws_hub import DeviceWsHub, MAX_SUPERSEDED_CONTACT_VERIFICATIONS_PER_DEVICE
 from app.main import create_app
 from app.services.wechat_cs_channel import execute_idempotent_outbound_send
 from app.services.wechat_operator_relay import issue_relay_handle, send_operator_receipt
@@ -41,6 +41,7 @@ from app.services.wechat_ui_locator import device_exec_lock
 from app.services.wechat_verified_chat_prepare import (
     VERIFIED_CHAT_PREPARE_CAPABILITY,
     prepare_verified_private_chat,
+    verify_hub_contact_credential,
     verify_prepared_chat_snapshot,
 )
 
@@ -1789,3 +1790,184 @@ async def test_prepare_clears_stale_verifications_scoped_to_session_and_binding(
     assert snap_ok is False and snap_code == "IN_APP_ACCOUNT_SWITCHED"
     assert hub.get_wechat_login_verification(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") is not None
     assert hub.get_wechat_contact_verification(dev_id, new_ctv_holder["id"]) is not None
+
+
+@pytest.mark.asyncio
+async def test_superseded_contact_verification_keeps_original_ttl_bounds_and_scope():
+    clock = {"now": datetime(2026, 12, 21, 0, 0, 0, tzinfo=timezone.utc)}
+    hub = DeviceWsHub(now_fn=lambda: clock["now"])
+    dev_id = "dev-unit-superseded-01"
+    sess = await hub.attach(dev_id, _DummyWs())
+    hub.mark_registered(dev_id, capabilities=[VERIFIED_CHAT_PREPARE_CAPABILITY])
+
+    def _rec(
+        *,
+        sub_id: str = "sub_1",
+        bv: int = 1,
+        wxid: str = "wxid_main",
+        slot: str = "primary",
+        contact_id: str = "wxid_cust_a",
+        display_name: str = "客户A",
+        live_role: str = "customer",
+        proof: str = "a11y_contact_profile",
+        dedupe: str = "",
+        ttl_sec: int = 60,
+        reuse_on_same_dedupe: bool = False,
+    ) -> dict[str, Any]:
+        res = hub.record_wechat_contact_verification(
+            dev_id,
+            subscription_id=sub_id,
+            binding_version=bv,
+            verified_wechat_id=wxid,
+            wechat_clone_slot=slot,
+            stable_contact_id=contact_id,
+            contact_display_name=display_name,
+            live_role=live_role,
+            source_proof=proof,
+            dedupe_key=dedupe,
+            ttl_sec=ttl_sec,
+            reuse_on_same_dedupe=reuse_on_same_dedupe,
+        )
+        assert res is not None
+        return res
+
+    r1 = _rec(dedupe="k1", ttl_sec=60)
+    c1 = r1["contact_verification_id"]
+    exp1 = r1["expires_at"]
+    assert exp1 == clock["now"] + timedelta(seconds=60)
+
+    clock["now"] += timedelta(seconds=40)
+    r2 = _rec(dedupe="k2", ttl_sec=60)
+    c2 = r2["contact_verification_id"]
+    exp2 = r2["expires_at"]
+    assert exp2 == clock["now"] + timedelta(seconds=60)
+
+    assert hub.get_wechat_contact_verification(dev_id, c1) is None
+    strict_sup_ok, strict_sup_code, _, _ = verify_hub_contact_credential(
+        hub,
+        device_id=dev_id,
+        expected_ws_session_id=sess.ws_session_id,
+        contact_verification_id=c1,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        stable_contact_id="wxid_cust_a",
+        display_name="客户A",
+        role="customer",
+    )
+    assert strict_sup_ok is False and strict_sup_code == "CONTACT_VERIFICATION_INVALID"
+
+    strict_cur_ok, strict_cur_code, _, _ = verify_hub_contact_credential(
+        hub,
+        device_id=dev_id,
+        expected_ws_session_id=sess.ws_session_id,
+        contact_verification_id=c2,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        stable_contact_id="wxid_cust_a",
+        display_name="客户A",
+        role="customer",
+    )
+    assert strict_cur_ok is True and strict_cur_code == ""
+
+    sup1 = hub.get_wechat_contact_verification(dev_id, c1, allow_superseded=True)
+    assert sup1 is not None and sup1["expires_at"] == exp1
+
+    clock["now"] += timedelta(seconds=15)
+    r3 = _rec(dedupe="k3", ttl_sec=60)
+    c3 = r3["contact_verification_id"]
+    exp3 = r3["expires_at"]
+
+    _rec(dedupe="k3", ttl_sec=60, reuse_on_same_dedupe=True)
+    sup1_still = hub.get_wechat_contact_verification(dev_id, c1, allow_superseded=True)
+    assert sup1_still is not None and sup1_still["expires_at"] == exp1
+
+    clock["now"] = exp1
+    assert hub.get_wechat_contact_verification(dev_id, c1, allow_superseded=True) is None
+    assert c1 not in sess.superseded_contact_verifications
+    sup2 = hub.get_wechat_contact_verification(dev_id, c2, allow_superseded=True)
+    assert sup2 is not None and sup2["expires_at"] == exp2
+
+    clock["now"] = exp2 - timedelta(seconds=10)
+    r4 = _rec(dedupe="k4", ttl_sec=60)
+    c4 = r4["contact_verification_id"]
+    clock["now"] = exp2
+    assert hub.get_wechat_contact_verification(dev_id, c2, allow_superseded=True) is None
+    sup3 = hub.get_wechat_contact_verification(dev_id, c3, allow_superseded=True)
+    assert sup3 is not None and sup3["expires_at"] == exp3
+    clock["now"] = exp3
+    assert hub.get_wechat_contact_verification(dev_id, c3, allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, c4) is not None
+
+    n1 = _rec(contact_id="wxid_cust_rename", display_name="原名", dedupe="n1")["contact_verification_id"]
+    n2 = _rec(contact_id="wxid_cust_rename", display_name="原名", dedupe="n2")["contact_verification_id"]
+    assert hub.get_wechat_contact_verification(dev_id, n1, allow_superseded=True) is not None
+    n3 = _rec(contact_id="wxid_cust_rename", display_name="新名", dedupe="n3")["contact_verification_id"]
+    assert hub.get_wechat_contact_verification(dev_id, n1, allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, n2, allow_superseded=True) is None
+    _rec(contact_id="wxid_cust_rename", display_name="原名", dedupe="n4")
+    assert hub.get_wechat_contact_verification(dev_id, n1, allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, n3, allow_superseded=True) is None
+
+    s1 = _rec(contact_id="wxid_cust_switch", display_name="换号客", dedupe="s1")["contact_verification_id"]
+    s2 = _rec(contact_id="wxid_cust_switch", display_name="换号客", dedupe="s2")["contact_verification_id"]
+    assert hub.get_wechat_contact_verification(dev_id, s1, allow_superseded=True) is not None
+    _rec(contact_id="wxid_cust_switch", display_name="换号客", wxid="wxid_switched", dedupe="s3")
+    assert hub.get_wechat_contact_verification(dev_id, s1, allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, s2, allow_superseded=True) is None
+
+    op1 = _rec(contact_id="wxid_op", display_name="王经理", live_role="operator", dedupe="op1")["contact_verification_id"]
+    op2 = _rec(contact_id="wxid_op", display_name="王经理", live_role="operator", dedupe="op2")["contact_verification_id"]
+    sub2_c1 = _rec(sub_id="sub_2", wxid="wxid_other_sub", contact_id="wxid_other_c", display_name="他号客", dedupe="o1")["contact_verification_id"]
+    sub2_c2 = _rec(sub_id="sub_2", wxid="wxid_other_sub", contact_id="wxid_other_c", display_name="他号客", dedupe="o2")["contact_verification_id"]
+
+    hub.clear_wechat_verifications(dev_id, subscription_id="sub_1", live_role="operator")
+    assert hub.get_wechat_contact_verification(dev_id, op1, allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, op2) is None
+    assert hub.get_wechat_contact_verification(dev_id, sub2_c1, allow_superseded=True) is not None
+    assert hub.get_wechat_contact_verification(dev_id, sub2_c2) is not None
+
+    hub.clear_wechat_verifications(dev_id, subscription_id="sub_2")
+    assert hub.get_wechat_contact_verification(dev_id, sub2_c1, allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, sub2_c2) is None
+
+    chain_ids: list[str] = []
+    chain_exps: list[datetime] = []
+    for idx in range(MAX_SUPERSEDED_CONTACT_VERIFICATIONS_PER_DEVICE + 6):
+        clock["now"] += timedelta(seconds=1)
+        rec = _rec(contact_id="wxid_cust_cap", display_name="高频客", dedupe=f"cap_{idx}", ttl_sec=500)
+        chain_ids.append(rec["contact_verification_id"])
+        chain_exps.append(rec["expires_at"])
+
+    assert len(sess.superseded_contact_verifications) == MAX_SUPERSEDED_CONTACT_VERIFICATIONS_PER_DEVICE
+    for evicted_cid in chain_ids[:5]:
+        assert hub.get_wechat_contact_verification(dev_id, evicted_cid, allow_superseded=True) is None
+    kept_first = hub.get_wechat_contact_verification(dev_id, chain_ids[5], allow_superseded=True)
+    assert kept_first is not None and kept_first["expires_at"] == chain_exps[5]
+    assert hub.get_wechat_contact_verification(dev_id, chain_ids[-2], allow_superseded=True) is not None
+    assert hub.get_wechat_contact_verification(dev_id, chain_ids[-1]) is not None
+
+    x1 = _rec(contact_id="wxid_cust_inv", display_name="失效客", dedupe="x1")["contact_verification_id"]
+    x2 = _rec(contact_id="wxid_cust_inv", display_name="失效客", dedupe="x2")["contact_verification_id"]
+    assert hub.get_wechat_contact_verification(dev_id, x1, allow_superseded=True) is not None
+    hub.invalidate_wechat_contact_verification(dev_id, x2)
+    assert hub.get_wechat_contact_verification(dev_id, x1, allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, x2) is None
+
+    await hub.detach(dev_id, sess)
+    assert hub.get_wechat_contact_verification(dev_id, chain_ids[-2], allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, chain_ids[-1]) is None
+    assert len(sess.superseded_contact_verifications) == 0
+
+    sess2 = await hub.attach(dev_id, _DummyWs())
+    hub.mark_registered(dev_id, capabilities=[VERIFIED_CHAT_PREPARE_CAPABILITY])
+    r_pre1 = _rec(contact_id="wxid_cust_reconn", display_name="重连客", dedupe="rc1")["contact_verification_id"]
+    r_pre2 = _rec(contact_id="wxid_cust_reconn", display_name="重连客", dedupe="rc2")["contact_verification_id"]
+    assert hub.get_wechat_contact_verification(dev_id, r_pre1, allow_superseded=True) is not None
+    sess3 = await hub.attach(dev_id, _DummyWs())
+    hub.mark_registered(dev_id, capabilities=[VERIFIED_CHAT_PREPARE_CAPABILITY])
+    assert hub.get_wechat_contact_verification(dev_id, r_pre1, allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, r_pre2) is None
+    assert len(sess2.superseded_contact_verifications) == 0
+    await hub.detach(dev_id, sess3)
