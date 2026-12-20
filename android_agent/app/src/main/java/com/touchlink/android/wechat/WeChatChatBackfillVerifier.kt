@@ -10,6 +10,9 @@ data class OcrLineBlock(
     val text: String,
     val boundsNorm: IntArray, // [x1, y1, x2, y2] normalized 0..1000
     val confidence: Float = 1.0f,
+    val bubbleId: String = "",
+    val bubbleBoundsNorm: IntArray? = null,
+    val hasBubbleContainerProof: Boolean = false,
 )
 
 data class ChatBackfillMessage(
@@ -251,6 +254,8 @@ object WeChatChatBackfillVerifier {
         val sectionTimeHint: String,
         val bounds: IntArray,
         val isSystemNotice: Boolean = false,
+        val confidence: Float = 1.0f,
+        val hasBubbleContainerProof: Boolean = false,
     )
 
     data class ParsedPrivateChatScreen(
@@ -260,6 +265,8 @@ object WeChatChatBackfillVerifier {
         val observedHeaderTitle: String = "",
         val isGroupDetected: Boolean = false,
         val items: List<ParsedChatItem> = emptyList(),
+        val hasUncertainInboundBoundary: Boolean = false,
+        val hasLowConfidenceInbound: Boolean = false,
     )
 
     fun detectOcrContextBlock(blocks: List<OcrLineBlock>): Pair<String, String>? {
@@ -395,7 +402,12 @@ object WeChatChatBackfillVerifier {
         detectNonPrivateChatOcrReason(blocks, requiredTargetName = null)?.let { (code, reason) ->
             return PrivateChatAnchorResult(isPrivateChat = false, errorCode = code, reasonZh = reason)
         }
-        val parsed = parseVisiblePrivateChat(boxes = clusterOcrLineBoxes(blocks), requiredTargetName = null)
+        val clustered = clusterOcrLineBoxes(blocks)
+        val parsed = parseVisiblePrivateChat(
+            boxes = clustered.boxes,
+            requiredTargetName = null,
+            hasUncertainInboundBoundary = clustered.hasUncertainInboundBoundary,
+        )
         if (!parsed.ok) {
             return PrivateChatAnchorResult(
                 isPrivateChat = false,
@@ -410,9 +422,11 @@ object WeChatChatBackfillVerifier {
         for (item in parsed.items) {
             if (item.side != ChatBubbleSide.LEFT_INBOUND) continue
             inboundTexts.add(item.text)
-            val code = WeChatInAppAccountDetector.parsePairingCode(item.text)
-            if (code != null) {
-                observedPairingCode = code
+            if (item.confidence >= 0.70f && !parsed.hasUncertainInboundBoundary) {
+                val code = WeChatInAppAccountDetector.parsePairingCode(item.text)
+                if (code != null) {
+                    observedPairingCode = code
+                }
             }
         }
         return PrivateChatAnchorResult(
@@ -427,6 +441,7 @@ object WeChatChatBackfillVerifier {
     fun parseVisiblePrivateChatFromOcr(
         blocks: List<OcrLineBlock>,
         requiredTargetName: String? = null,
+        conservativeManagerMode: Boolean = false,
     ): ParsedPrivateChatScreen {
         if (blocks.isEmpty()) {
             return ParsedPrivateChatScreen(
@@ -445,9 +460,11 @@ object WeChatChatBackfillVerifier {
                 errorReasonZh = reason,
             )
         }
+        val clustered = clusterOcrLineBoxes(blocks, conservativeManagerMode = conservativeManagerMode)
         return parseVisiblePrivateChat(
-            boxes = clusterOcrLineBoxes(blocks),
+            boxes = clustered.boxes,
             requiredTargetName = requiredTargetName,
+            hasUncertainInboundBoundary = clustered.hasUncertainInboundBoundary,
         )
     }
 
@@ -781,6 +798,7 @@ object WeChatChatBackfillVerifier {
         windowTitleHint: String = "",
         osWindowUserMatchPrimary: Boolean? = null,
         alreadyCapturedKeys: Set<String> = emptySet(),
+        conservativeManagerMode: Boolean = false,
     ): ChatBackfillExtractResult {
         val target = targetCustomerName.trim()
         val preErr = checkCommonPreconditions(
@@ -817,13 +835,25 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        val mergedBoxes = clusterOcrLineBoxes(ocrBlocks)
+        val clustered = clusterOcrLineBoxes(ocrBlocks, conservativeManagerMode = conservativeManagerMode)
+        if (conservativeManagerMode && clustered.hasUncertainInboundBoundary) {
+            return ChatBackfillExtractResult(
+                ok = false,
+                errorCode = "OCR_BUBBLE_BOUNDARY_UNCERTAIN",
+                errorReasonZh = "检测到相邻经理指令缺少气泡边界结构证据，已保守中止合并与提取",
+                targetCustomerName = target,
+                sourceMode = "real_device_ocr",
+                verifiedWechatId = guardDecision.observedWechatId.ifBlank { expectedWechatId.trim() },
+            )
+        }
         return extractVerifiedInbound(
-            boxes = mergedBoxes,
+            boxes = clustered.boxes,
             targetCustomerName = target,
             verifiedWechatId = guardDecision.observedWechatId.ifBlank { expectedWechatId.trim() },
             sourceMode = "real_device_ocr",
             alreadyCapturedKeys = alreadyCapturedKeys,
+            hasUncertainInboundBoundary = clustered.hasUncertainInboundBoundary,
+            conservativeManagerMode = conservativeManagerMode,
         )
     }
 
@@ -939,45 +969,131 @@ object WeChatChatBackfillVerifier {
         val cls: String,
         val bounds: IntArray,
         val fromEditable: Boolean = false,
+        val confidence: Float = 1.0f,
+        val bubbleId: String = "",
+        val bubbleBoundsNorm: IntArray? = null,
+        val hasBubbleContainerProof: Boolean = false,
     )
 
-    private fun clusterOcrLineBoxes(blocks: List<OcrLineBlock>): List<VisibleTextBox> {
+    private data class OcrClusterResult(
+        val boxes: List<VisibleTextBox>,
+        val hasUncertainInboundBoundary: Boolean = false,
+    )
+
+    private fun isMergeableChatText(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.isEmpty()) return false
+        if (clean in NON_MESSAGE_CHROME) return false
+        if (TIME_BAR_REGEX.matches(clean)) return false
+        if (NEW_MSG_PILL_REGEX.matches(clean)) return false
+        if (SYSTEM_NOTICE_PREFIXES.any { clean.contains(it) }) return false
+        return true
+    }
+
+    private fun hasMatchingBubbleContainer(prev: VisibleTextBox, blk: OcrLineBlock): Boolean {
+        if (!prev.hasBubbleContainerProof || !blk.hasBubbleContainerProof) return false
+        if (prev.bubbleId.isBlank() || prev.bubbleId != blk.bubbleId) return false
+        val pb = prev.bubbleBoundsNorm
+        val cb = blk.bubbleBoundsNorm
+        if (pb != null || cb != null) {
+            if (pb == null || cb == null || pb.size != 4 || cb.size != 4) return false
+            if (abs(pb[0] - cb[0]) > 12 || abs(pb[1] - cb[1]) > 12 ||
+                abs(pb[2] - cb[2]) > 12 || abs(pb[3] - cb[3]) > 12
+            ) {
+                return false
+            }
+            val lineB = blk.boundsNorm
+            if (prev.bounds[0] < pb[0] - 8 || prev.bounds[2] > pb[2] + 8 ||
+                lineB[0] < pb[0] - 8 || lineB[2] > pb[2] + 8 ||
+                prev.bounds[1] < pb[1] - 8 || lineB[3] > pb[3] + 8
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun clusterOcrLineBoxes(
+        blocks: List<OcrLineBlock>,
+        conservativeManagerMode: Boolean = false,
+    ): OcrClusterResult {
         val sorted = blocks
-            .filter { it.text.trim().isNotEmpty() && it.boundsNorm.size == 4 }
+            .filter {
+                it.text.trim().isNotEmpty() &&
+                    it.boundsNorm.size == 4 &&
+                    it.boundsNorm[2] > it.boundsNorm[0] &&
+                    it.boundsNorm[3] > it.boundsNorm[1]
+            }
             .sortedWith(compareBy<OcrLineBlock> { it.boundsNorm[1] }.thenBy { it.boundsNorm[0] })
 
         val clustered = mutableListOf<VisibleTextBox>()
+        var uncertainInboundBoundary = false
         for (blk in sorted) {
             val txt = blk.text.trim()
             val b = blk.boundsNorm
             val cy = (b[1] + b[3]) / 2
-            val marginLeft = b[0]
-            val marginRight = 1000 - b[2]
-
-            // Keep top header and bottom chrome individual; only merge message-area multi-line bubbles with matching side
             val inMessageBand = cy in 145..865
             val side = classifySide(b)
             val prev = clustered.lastOrNull()
             if (inMessageBand && prev != null && (side == ChatBubbleSide.LEFT_INBOUND || side == ChatBubbleSide.RIGHT_SELF)) {
+                val prevCy = (prev.bounds[1] + prev.bounds[3]) / 2
                 val prevSide = classifySide(prev.bounds)
-                val gapY = b[1] - prev.bounds[3]
-                val alignDiff = if (side == ChatBubbleSide.LEFT_INBOUND) {
-                    abs(b[0] - prev.bounds[0])
-                } else {
-                    abs(b[2] - prev.bounds[2])
-                }
-                if (prevSide == side && gapY in -8..26 && alignDiff <= 55) {
-                    prev.bounds[0] = minOf(prev.bounds[0], b[0])
-                    prev.bounds[1] = minOf(prev.bounds[1], b[1])
-                    prev.bounds[2] = maxOf(prev.bounds[2], b[2])
-                    prev.bounds[3] = maxOf(prev.bounds[3], b[3])
-                    clustered[clustered.lastIndex] = prev.copy(text = "${prev.text}\n$txt")
-                    continue
+                if (prevCy in 145..865 && prevSide == side && isMergeableChatText(prev.text) && isMergeableChatText(txt)) {
+                    val gapY = b[1] - prev.bounds[3]
+                    val prevH = (prev.bounds[3] - prev.bounds[1]).coerceAtLeast(1)
+                    val curH = (b[3] - b[1]).coerceAtLeast(1)
+                    val minH = minOf(prevH, curH)
+                    val maxContainerGap = maxOf(18, (minH * 0.75f).toInt()).coerceAtMost(32)
+                    val leftDiff = abs(b[0] - prev.bounds[0])
+                    val rightDiff = abs(b[2] - prev.bounds[2])
+                    val alignedInsideBubble = leftDiff <= 45 || (side == ChatBubbleSide.RIGHT_SELF && rightDiff <= 45)
+                    val sameContainer = hasMatchingBubbleContainer(prev, blk)
+                    if (sameContainer && gapY in -8..maxContainerGap && alignedInsideBubble) {
+                        prev.bounds[0] = minOf(prev.bounds[0], b[0])
+                        prev.bounds[1] = minOf(prev.bounds[1], b[1])
+                        prev.bounds[2] = maxOf(prev.bounds[2], b[2])
+                        prev.bounds[3] = maxOf(prev.bounds[3], b[3])
+                        clustered[clustered.lastIndex] = prev.copy(
+                            text = "${prev.text}\n$txt",
+                            confidence = minOf(prev.confidence, blk.confidence),
+                        )
+                        continue
+                    }
+                    val explicitlySeparate = prev.hasBubbleContainerProof &&
+                        blk.hasBubbleContainerProof &&
+                        prev.bubbleId.isNotBlank() &&
+                        blk.bubbleId.isNotBlank() &&
+                        prev.bubbleId != blk.bubbleId
+                    val ambiguousGapMax = if (conservativeManagerMode) {
+                        maxOf(16, (minH * 0.45f).toInt()).coerceAtMost(26)
+                    } else {
+                        maxOf(14, (minH * 0.38f).toInt()).coerceAtMost(18)
+                    }
+                    if (!explicitlySeparate &&
+                        side == ChatBubbleSide.LEFT_INBOUND &&
+                        gapY in -8..ambiguousGapMax &&
+                        leftDiff <= 45
+                    ) {
+                        uncertainInboundBoundary = true
+                    }
                 }
             }
-            clustered.add(VisibleTextBox(text = txt, cls = "OcrLine", bounds = b.copyOf()))
+            clustered.add(
+                VisibleTextBox(
+                    text = txt,
+                    cls = "OcrLine",
+                    bounds = b.copyOf(),
+                    confidence = blk.confidence,
+                    bubbleId = blk.bubbleId,
+                    bubbleBoundsNorm = blk.bubbleBoundsNorm?.copyOf(),
+                    hasBubbleContainerProof = blk.hasBubbleContainerProof,
+                )
+            )
         }
-        return clustered
+        return OcrClusterResult(
+            boxes = clustered,
+            hasUncertainInboundBoundary = uncertainInboundBoundary,
+        )
     }
 
     private fun classifySide(bounds: IntArray): ChatBubbleSide {
@@ -1005,6 +1121,7 @@ object WeChatChatBackfillVerifier {
     private fun parseVisiblePrivateChat(
         boxes: List<VisibleTextBox>,
         requiredTargetName: String?,
+        hasUncertainInboundBoundary: Boolean = false,
     ): ParsedPrivateChatScreen {
         val headerCandidates = boxes
             .filter { box ->
@@ -1084,6 +1201,7 @@ object WeChatChatBackfillVerifier {
 
         val parsedItems = mutableListOf<ParsedChatItem>()
         var currentSectionTime = ""
+        var hasLowConfidenceInbound = false
 
         for (box in messageCandidates) {
             val txt = box.text.trim()
@@ -1159,6 +1277,9 @@ object WeChatChatBackfillVerifier {
 
             val normText = txt.replace(Regex("\\s+"), " ").trim()
             if (normText.isEmpty()) continue
+            if (box.confidence < 0.70f) {
+                hasLowConfidenceInbound = true
+            }
             val msgType = if (normText in NON_TEXT_PLACEHOLDERS) "non_text" else "text"
             parsedItems.add(
                 ParsedChatItem(
@@ -1167,6 +1288,8 @@ object WeChatChatBackfillVerifier {
                     msgType = msgType,
                     sectionTimeHint = currentSectionTime,
                     bounds = box.bounds.copyOf(),
+                    confidence = box.confidence,
+                    hasBubbleContainerProof = box.hasBubbleContainerProof,
                 )
             )
         }
@@ -1176,6 +1299,8 @@ object WeChatChatBackfillVerifier {
             observedHeaderTitle = primaryHeader,
             isGroupDetected = false,
             items = parsedItems,
+            hasUncertainInboundBoundary = hasUncertainInboundBoundary,
+            hasLowConfidenceInbound = hasLowConfidenceInbound,
         )
     }
 
@@ -1185,8 +1310,14 @@ object WeChatChatBackfillVerifier {
         verifiedWechatId: String,
         sourceMode: String,
         alreadyCapturedKeys: Set<String>,
+        hasUncertainInboundBoundary: Boolean = false,
+        conservativeManagerMode: Boolean = false,
     ): ChatBackfillExtractResult {
-        val parsed = parseVisiblePrivateChat(boxes = boxes, requiredTargetName = targetCustomerName)
+        val parsed = parseVisiblePrivateChat(
+            boxes = boxes,
+            requiredTargetName = targetCustomerName,
+            hasUncertainInboundBoundary = hasUncertainInboundBoundary,
+        )
         if (!parsed.ok) {
             return ChatBackfillExtractResult(
                 ok = false,
@@ -1197,6 +1328,17 @@ object WeChatChatBackfillVerifier {
                 sourceMode = sourceMode,
                 verifiedWechatId = verifiedWechatId,
                 isGroupDetected = parsed.isGroupDetected,
+            )
+        }
+        if (conservativeManagerMode && parsed.hasLowConfidenceInbound) {
+            return ChatBackfillExtractResult(
+                ok = false,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                errorReasonZh = "经理指令识字置信度不足，已保守中止提取，请确认画面清晰后重试",
+                targetCustomerName = targetCustomerName,
+                observedHeaderTitle = parsed.observedHeaderTitle,
+                sourceMode = sourceMode,
+                verifiedWechatId = verifiedWechatId,
             )
         }
 

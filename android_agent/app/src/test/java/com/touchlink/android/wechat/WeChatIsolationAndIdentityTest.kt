@@ -758,8 +758,20 @@ class WeChatIsolationAndIdentityTest {
             ocrBlocks = listOf(
                 OcrLineBlock("林女士", intArrayOf(380, 60, 620, 110)),
                 OcrLineBlock("15:10", intArrayOf(440, 170, 560, 205)),
-                OcrLineBlock("请问蓝色款L码", intArrayOf(150, 240, 560, 280)),
-                OcrLineBlock("明天能顺丰发出吗？", intArrayOf(152, 285, 610, 325)),
+                OcrLineBlock(
+                    "请问蓝色款L码",
+                    intArrayOf(150, 240, 560, 280),
+                    bubbleId = "ocr_b_1",
+                    bubbleBoundsNorm = intArrayOf(132, 226, 630, 338),
+                    hasBubbleContainerProof = true,
+                ),
+                OcrLineBlock(
+                    "明天能顺丰发出吗？",
+                    intArrayOf(152, 285, 610, 325),
+                    bubbleId = "ocr_b_1",
+                    bubbleBoundsNorm = intArrayOf(132, 226, 630, 338),
+                    hasBubbleContainerProof = true,
+                ),
                 OcrLineBlock("好的，今天安排顺丰发出", intArrayOf(340, 360, 845, 410)),
                 OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
             ),

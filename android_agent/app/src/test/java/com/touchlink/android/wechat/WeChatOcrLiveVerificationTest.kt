@@ -757,4 +757,169 @@ class WeChatOcrLiveVerificationTest {
         assertEquals(LiveReceptionStatus.PAUSED, leftToMeRes.status)
         assertTrue(leftToMeRes.contactSessionInvalidated)
     }
+
+    @Test
+    fun ocrPreservesBubbleBoundariesAndHandlesInsufficientManagerEvidenceConservatively() {
+        val closeSeparateWithoutProof = listOf(
+            OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("绑定 AB12CD", intArrayOf(150, 230, 420, 270)),
+            OcrLineBlock("接管当前客户", intArrayOf(150, 290, 480, 330)),
+            OcrLineBlock("暂停自动回复", intArrayOf(150, 352, 480, 392)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val parsedCloseNoProof = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(closeSeparateWithoutProof)
+        assertTrue(parsedCloseNoProof.ok)
+        assertEquals(
+            listOf("绑定 AB12CD", "接管当前客户", "暂停自动回复"),
+            parsedCloseNoProof.items.map { it.text },
+        )
+        val anchorCloseNoProof = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(closeSeparateWithoutProof)
+        assertTrue(anchorCloseNoProof.isPrivateChat)
+        assertEquals("AB12CD", anchorCloseNoProof.inboundPairingCode)
+
+        val canvasRgb = 0xEDEDED
+        val bubbleRgb = 0xFFFFFF
+        val segmented = LocalScreenOcrCapture.assignBubbleContainersFromSampler(
+            blocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("第一行内容很长需要换行", intArrayOf(150, 220, 620, 260)),
+                OcrLineBlock("第二行仍在同一个气泡内", intArrayOf(150, 268, 560, 308)),
+                OcrLineBlock("绑定 AB12CD", intArrayOf(150, 334, 420, 374)),
+                OcrLineBlock("接管当前客户", intArrayOf(150, 396, 480, 436)),
+            ),
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { px, py ->
+                when {
+                    px in 135..640 && py in 210..318 -> bubbleRgb
+                    px in 135..440 && py in 326..382 -> bubbleRgb
+                    px in 135..500 && py in 388..444 -> bubbleRgb
+                    else -> canvasRgb
+                }
+            },
+        )
+        val segmentedParsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(segmented)
+        assertTrue(segmentedParsed.ok)
+        assertEquals(
+            listOf("第一行内容很长需要换行 第二行仍在同一个气泡内", "绑定 AB12CD", "接管当前客户"),
+            segmentedParsed.items.map { it.text },
+        )
+
+        val engine = newGuardEngine()
+        val liveEngine = WeChatLiveReceptionEngine()
+        engine.startContactVerificationFlow(ContactVerificationRole.MANAGER, "王经理", pairingCode = "AB12CD", nowMs = 50_000L)
+        engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("客服主号", intArrayOf(240, 150, 520, 205)),
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(240, 220, 690, 265)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 50_100L),
+        )
+        val uncertainPairingBlocks = listOf(
+            OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("绑定 AB12CD", intArrayOf(150, 230, 420, 270)),
+            OcrLineBlock("不要执行", intArrayOf(150, 278, 360, 318)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val uncertainAnchor = engine.stepContactVerificationFromOcr(
+            ocrBlocks = uncertainPairingBlocks,
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 50_150L),
+        )
+        assertFalse(uncertainAnchor.ok)
+        assertEquals("PAIRING_CODE_NOT_OBSERVED_IN_PRIVATE_CHAT", uncertainAnchor.errorCode)
+
+        val lowConfAnchor = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 AB12CD", intArrayOf(150, 230, 420, 270), confidence = 0.45f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 50_180L),
+        )
+        assertFalse(lowConfAnchor.ok)
+        assertEquals("PAIRING_CODE_NOT_OBSERVED_IN_PRIVATE_CHAT", lowConfAnchor.errorCode)
+
+        val cleanAnchor = engine.stepContactVerificationFromOcr(
+            ocrBlocks = closeSeparateWithoutProof,
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 50_200L),
+        )
+        assertEquals("need_contact_profile", cleanAnchor.step)
+
+        val mgrProfile = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(280, 150, 520, 200)),
+                OcrLineBlock("微信号：wxid_wang_mgr", intArrayOf(280, 220, 720, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 50_300L),
+        )
+        assertTrue(mgrProfile.ok)
+        engine.confirmServerContactVerification(mgrProfile.session!!.verificationId, "cv_mgr_ocr_1", "sub_primary_1", 2)
+
+        val baselineOk = liveEngine.enableFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 AB12CD", intArrayOf(150, 230, 420, 270), bubbleId = "b1", hasBubbleContainerProof = true),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 50_400L),
+            guardDecision = engine.checkScreenshotAllowed(50_400L),
+            contactSession = engine.getActiveVerifiedContact(50_400L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 50_400L,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, baselineOk.status)
+        engine.markActiveContactChatEnteredFromOcr(50_400L)
+        engine.setLiveReceptionContinuity(true)
+
+        val uncertainMgrStep = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 AB12CD", intArrayOf(150, 230, 420, 270)),
+                OcrLineBlock("不要", intArrayOf(150, 310, 260, 350)),
+                OcrLineBlock("退款", intArrayOf(150, 356, 260, 396)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 50_500L),
+            guardDecision = engine.checkScreenshotAllowed(50_500L),
+            contactSession = engine.getActiveVerifiedContact(50_500L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 50_500L,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, uncertainMgrStep.status)
+        assertEquals("OCR_BUBBLE_BOUNDARY_UNCERTAIN", uncertainMgrStep.errorCode)
+        assertEquals(0, liveEngine.getPendingCount())
+
+        val provenTwoMgrCmds = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 AB12CD", intArrayOf(150, 230, 420, 270), bubbleId = "b1", hasBubbleContainerProof = true),
+                OcrLineBlock("接管当前客户", intArrayOf(150, 278, 480, 318), bubbleId = "b2", hasBubbleContainerProof = true),
+                OcrLineBlock("暂停自动回复", intArrayOf(150, 326, 480, 366), bubbleId = "b3", hasBubbleContainerProof = true),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 50_600L),
+            guardDecision = engine.checkScreenshotAllowed(50_600L),
+            contactSession = engine.getActiveVerifiedContact(50_600L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 50_600L,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, provenTwoMgrCmds.status)
+        assertEquals(2, provenTwoMgrCmds.newlyQueuedCount)
+        assertEquals(2, liveEngine.getPendingCount())
+        val cmd1 = liveEngine.peekNextPending()!!
+        assertEquals("接管当前客户", cmd1.contentText)
+    }
 }

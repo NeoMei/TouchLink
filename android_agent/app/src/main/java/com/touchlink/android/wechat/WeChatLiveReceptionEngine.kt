@@ -308,12 +308,29 @@ class WeChatLiveReceptionEngine {
                 messageZh = "缺少有效的联系人资料页核验凭证，请先完成资料页微信号核验",
             )
         }
-        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(ocrBlocks)
+        val isManager = sess.role == ContactVerificationRole.MANAGER
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = ocrBlocks,
+            conservativeManagerMode = isManager,
+        )
         if (!parsed.ok || parsed.isGroupDetected) {
             return LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
                 errorCode = parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" },
                 messageZh = parsed.errorReasonZh.ifBlank { "当前窗口不是单人私聊，无法建立实时基线" },
+            )
+        }
+        if (isManager && (parsed.hasUncertainInboundBoundary || parsed.hasLowConfidenceInbound)) {
+            val code = if (parsed.hasLowConfidenceInbound) "OCR_LOW_CONFIDENCE" else "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
+            val msg = if (parsed.hasLowConfidenceInbound) {
+                "经理指令识字置信度不足，已保守拒绝建立基线，请确认画面清晰后重试"
+            } else {
+                "检测到经理指令存在邻近换行但缺少气泡边界结构证据，已保守拒绝建立基线，请确认画面清晰后重试"
+            }
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = code,
+                messageZh = msg,
             )
         }
         if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
@@ -581,7 +598,11 @@ class WeChatLiveReceptionEngine {
             )
         }
 
-        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(ocrBlocks)
+        val isManager = sess.role == ContactVerificationRole.MANAGER
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = ocrBlocks,
+            conservativeManagerMode = isManager,
+        )
         if (!parsed.ok || parsed.isGroupDetected) {
             val code = parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" }
             val msg = if (parsed.isGroupDetected) {
@@ -598,6 +619,25 @@ class WeChatLiveReceptionEngine {
                 invalidateSession = true,
             )
         }
+        if (isManager && (parsed.hasUncertainInboundBoundary || parsed.hasLowConfidenceInbound)) {
+            val code = if (parsed.hasLowConfidenceInbound) "OCR_LOW_CONFIDENCE" else "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
+            val msg = if (parsed.hasLowConfidenceInbound) {
+                "经理指令识字置信度不足，已保守暂停而不自动入队，请确认画面清晰后重试"
+            } else {
+                "检测到经理指令存在邻近换行但缺少气泡边界结构证据，为防拆断或误并指令已保守暂停，请确认画面清晰后重试"
+            }
+            status = LiveReceptionStatus.PAUSED
+            lastErrorCode = code
+            statusMessageZh = msg
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+            )
+        }
         if (!wsOnline) {
             status = LiveReceptionStatus.PAUSED
             lastErrorCode = "WS_OFFLINE"
@@ -612,7 +652,7 @@ class WeChatLiveReceptionEngine {
             )
         }
         if (status == LiveReceptionStatus.PAUSED) {
-            if (lastErrorCode == "WS_OFFLINE" || lastErrorCode == "ACK_RETRY_WAIT") {
+            if (lastErrorCode in setOf("WS_OFFLINE", "ACK_RETRY_WAIT", "OCR_BUBBLE_BOUNDARY_UNCERTAIN", "OCR_LOW_CONFIDENCE")) {
                 status = LiveReceptionStatus.ACTIVE
                 lastErrorCode = ""
                 statusMessageZh = "连接已恢复，正在采集可见新消息"
