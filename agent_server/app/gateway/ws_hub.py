@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 import uuid
@@ -40,6 +41,7 @@ class DeviceSession:
     paused: bool = False
     protocol_version: str = "1.0"
     supported_methods: list[str] = field(default_factory=list)
+    capabilities: list[str] = field(default_factory=list)
     firmware_version: str = ""
     reset_reason: str = ""
     min_free_heap: int = -1
@@ -49,6 +51,20 @@ class DeviceSession:
     last_flushed_snapshot: tuple[Any, ...] = field(default_factory=tuple)
     pending_rpcs: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    ws_session_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    wechat_login_verifications: dict[str, dict[str, Any]] = field(default_factory=dict)
+    wechat_contact_verifications: dict[str, dict[str, Any]] = field(default_factory=dict)
+    event_queue: asyncio.Queue[Callable[[], Awaitable[None]]] | None = None
+    event_worker_task: asyncio.Task[None] | None = None
+    closed: bool = False
+
+
+_ACTIVE_WS_WORKER_SESSION: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "active_ws_worker_session", default=None
+)
+
+
+DEFAULT_CONTACT_VERIFICATION_TTL_SEC = 900
 
 
 class DeviceWsHub:
@@ -79,6 +95,8 @@ class DeviceWsHub:
         async with self._lock:
             old = self._sessions.pop(device_id, None)
             if old is not None:
+                self._stop_session_worker(old)
+                self._clear_session_verifications(old)
                 self._fail_pending(old, "Replaced by new WebSocket connection")
                 try:
                     await asyncio.wait_for(
@@ -106,6 +124,8 @@ class DeviceWsHub:
                 ev = self._reconnect_events.get(device_id)
                 if ev is not None:
                     ev.clear()
+            self._stop_session_worker(session)
+            self._clear_session_verifications(session)
             self._fail_pending(session, "Device disconnected")
             return was_current
 
@@ -143,6 +163,7 @@ class DeviceWsHub:
         *,
         protocol_version: str = "1.0",
         supported_methods: list[str] | None = None,
+        capabilities: list[str] | None = None,
         firmware_version: str = "",
         reset_reason: str = "",
         min_free_heap: int = -1,
@@ -150,7 +171,7 @@ class DeviceWsHub:
         session: DeviceSession | None = None,
     ) -> bool:
         sess = self._sessions.get(device_id)
-        if sess is None or (session is not None and sess is not session):
+        if sess is None or sess.closed or (session is not None and sess is not session):
             return False
         sess.registered = True
         if supports_wechat_managed_profile is not None:
@@ -158,6 +179,8 @@ class DeviceWsHub:
         sess.protocol_version = protocol_version or "1.0"
         if supported_methods is not None:
             sess.supported_methods = list(supported_methods)
+        if capabilities is not None:
+            sess.capabilities = list(capabilities)
         sess.firmware_version = firmware_version
         sess.reset_reason = reset_reason
         sess.min_free_heap = min_free_heap
@@ -189,6 +212,304 @@ class DeviceWsHub:
         if sess is not None and (session is None or sess is session):
             sess.last_seen = datetime.now(timezone.utc)
 
+    @staticmethod
+    def _stop_session_worker(sess: DeviceSession) -> None:
+        sess.closed = True
+        q = sess.event_queue
+        if q is not None:
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                    q.task_done()
+                except asyncio.QueueEmpty:
+                    break
+        task = sess.event_worker_task
+        sess.event_worker_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _resolve_active_session(
+        self,
+        device_id: str,
+        session: DeviceSession | None = None,
+    ) -> DeviceSession | None:
+        current = self._sessions.get(device_id)
+        if session is not None:
+            if session.closed or current is not session:
+                return None
+            return session
+        worker_ctx = _ACTIVE_WS_WORKER_SESSION.get()
+        if worker_ctx is not None and worker_ctx[0] == device_id:
+            if current is None or current.closed or current.ws_session_id != worker_ctx[1]:
+                return None
+        if current is None or current.closed:
+            return None
+        return current
+
+    def enqueue_session_job(
+        self,
+        device_id: str,
+        session: DeviceSession,
+        job_factory: Callable[[], Awaitable[None]],
+    ) -> bool:
+        if session.closed or self._sessions.get(device_id) is not session:
+            return False
+        if session.event_queue is None:
+            session.event_queue = asyncio.Queue()
+        if session.event_worker_task is None or session.event_worker_task.done():
+            q = session.event_queue
+
+            async def _worker() -> None:
+                while True:
+                    fn = await q.get()
+                    if session.closed or self._sessions.get(device_id) is not session:
+                        q.task_done()
+                        break
+                    token = _ACTIVE_WS_WORKER_SESSION.set((device_id, session.ws_session_id))
+                    try:
+                        await fn()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Ordered session job failed for device %s (error_code=ORDERED_SESSION_JOB_ERROR, exc_type=%s)",
+                            device_id,
+                            type(exc).__name__,
+                        )
+                    finally:
+                        _ACTIVE_WS_WORKER_SESSION.reset(token)
+                        q.task_done()
+
+            session.event_worker_task = asyncio.create_task(_worker(), name=f"ws-ordered-{device_id}")
+        session.event_queue.put_nowait(job_factory)
+        return True
+
+    @staticmethod
+    def _clear_session_verifications(
+        sess: DeviceSession,
+        *,
+        subscription_id: str | None = None,
+        live_role: str | None = None,
+    ) -> None:
+        if live_role is not None:
+            stale_ids = [
+                cid
+                for cid, item in sess.wechat_contact_verifications.items()
+                if (subscription_id is None or item.get("subscription_id") == subscription_id)
+                and item.get("live_role") == live_role
+            ]
+            for cid in stale_ids:
+                sess.wechat_contact_verifications.pop(cid, None)
+            return
+        if subscription_id is None:
+            sess.wechat_login_verifications.clear()
+            sess.wechat_contact_verifications.clear()
+            return
+        sess.wechat_login_verifications.pop(subscription_id, None)
+        stale_ids = [
+            cid
+            for cid, item in sess.wechat_contact_verifications.items()
+            if item.get("subscription_id") == subscription_id
+        ]
+        for cid in stale_ids:
+            sess.wechat_contact_verifications.pop(cid, None)
+
+    @staticmethod
+    def _prune_expired_verifications(sess: DeviceSession, now: datetime) -> None:
+        expired_subs = [
+            sid
+            for sid, item in sess.wechat_login_verifications.items()
+            if item.get("expires_at") is not None and item["expires_at"] <= now
+        ]
+        for sid in expired_subs:
+            sess.wechat_login_verifications.pop(sid, None)
+        expired_cids = [
+            cid
+            for cid, item in sess.wechat_contact_verifications.items()
+            if item.get("expires_at") is not None and item["expires_at"] <= now
+        ]
+        for cid in expired_cids:
+            sess.wechat_contact_verifications.pop(cid, None)
+
+    def clear_wechat_verifications(
+        self,
+        device_id: str | None = None,
+        *,
+        subscription_id: str | None = None,
+        live_role: str | None = None,
+    ) -> None:
+        targets = [self._sessions.get(device_id)] if device_id else list(self._sessions.values())
+        for sess in targets:
+            if sess is not None:
+                self._clear_session_verifications(
+                    sess,
+                    subscription_id=subscription_id,
+                    live_role=live_role,
+                )
+
+    def record_wechat_contact_verification(
+        self,
+        device_id: str,
+        *,
+        subscription_id: str,
+        binding_version: int,
+        verified_wechat_id: str,
+        wechat_clone_slot: str,
+        stable_contact_id: str,
+        contact_display_name: str,
+        live_role: str,
+        source_proof: str,
+        dedupe_key: str = "",
+        ttl_sec: int = DEFAULT_CONTACT_VERIFICATION_TTL_SEC,
+        reuse_on_same_dedupe: bool = False,
+    ) -> dict[str, Any] | None:
+        sess = self._sessions.get(device_id)
+        if sess is None or not sess.registered:
+            return None
+        now = datetime.now(timezone.utc)
+        self._prune_expired_verifications(sess, now)
+        exp = now + timedelta(seconds=max(1, int(ttl_sec)))
+
+        sess.wechat_login_verifications[subscription_id] = {
+            "subscription_id": subscription_id,
+            "device_id": device_id,
+            "ws_session_id": sess.ws_session_id,
+            "binding_version": int(binding_version),
+            "verified_wechat_id": verified_wechat_id,
+            "wechat_clone_slot": wechat_clone_slot,
+            "source_proof": source_proof,
+            "verified_at": now,
+            "expires_at": exp,
+        }
+
+        if reuse_on_same_dedupe and dedupe_key:
+            for existing in sess.wechat_contact_verifications.values():
+                if (
+                    existing.get("subscription_id") == subscription_id
+                    and int(existing.get("binding_version") or 0) == int(binding_version)
+                    and existing.get("verified_wechat_id") == verified_wechat_id
+                    and existing.get("wechat_clone_slot") == wechat_clone_slot
+                    and existing.get("stable_contact_id") == stable_contact_id
+                    and existing.get("contact_display_name") == contact_display_name
+                    and existing.get("live_role") == live_role
+                    and existing.get("source_proof") == source_proof
+                    and existing.get("dedupe_key") == dedupe_key
+                ):
+                    existing["verified_at"] = now
+                    existing["expires_at"] = exp
+                    return dict(existing)
+
+        stale_same_contact = [
+            cid
+            for cid, item in sess.wechat_contact_verifications.items()
+            if item.get("subscription_id") == subscription_id
+            and item.get("live_role") == live_role
+            and item.get("stable_contact_id") == stable_contact_id
+        ]
+        for cid in stale_same_contact:
+            sess.wechat_contact_verifications.pop(cid, None)
+
+        ctv_id = f"ctv_{uuid.uuid4().hex[:20]}"
+        rec = {
+            "contact_verification_id": ctv_id,
+            "subscription_id": subscription_id,
+            "device_id": device_id,
+            "ws_session_id": sess.ws_session_id,
+            "binding_version": int(binding_version),
+            "verified_wechat_id": verified_wechat_id,
+            "wechat_clone_slot": wechat_clone_slot,
+            "stable_contact_id": stable_contact_id,
+            "contact_display_name": contact_display_name,
+            "live_role": live_role,
+            "source_proof": source_proof,
+            "dedupe_key": dedupe_key,
+            "verified_at": now,
+            "expires_at": exp,
+        }
+        sess.wechat_contact_verifications[ctv_id] = rec
+        return dict(rec)
+
+    def get_wechat_contact_verification(self, device_id: str, contact_verification_id: str) -> dict[str, Any] | None:
+        sess = self._sessions.get(device_id)
+        if sess is None or not sess.registered:
+            return None
+        now = datetime.now(timezone.utc)
+        self._prune_expired_verifications(sess, now)
+        rec = sess.wechat_contact_verifications.get((contact_verification_id or "").strip())
+        if rec is None or rec.get("ws_session_id") != sess.ws_session_id:
+            return None
+        return dict(rec)
+
+    def invalidate_wechat_contact_verification(self, device_id: str, contact_verification_id: str) -> None:
+        sess = self._sessions.get(device_id)
+        if sess is not None:
+            sess.wechat_contact_verifications.pop((contact_verification_id or "").strip(), None)
+
+    def get_wechat_login_verification(
+        self,
+        device_id: str,
+        subscription_id: str,
+        *,
+        binding_version: int,
+        wechat_id: str,
+        clone_slot: str = "primary",
+    ) -> dict[str, Any] | None:
+        sess = self._sessions.get(device_id)
+        if sess is None or not sess.registered:
+            return None
+        now = datetime.now(timezone.utc)
+        self._prune_expired_verifications(sess, now)
+        rec = sess.wechat_login_verifications.get(subscription_id)
+        if rec is None:
+            return None
+        if (
+            rec.get("ws_session_id") != sess.ws_session_id
+            or rec.get("device_id") != device_id
+            or int(rec.get("binding_version") or 0) != int(binding_version)
+            or rec.get("verified_wechat_id") != wechat_id
+            or rec.get("wechat_clone_slot") != clone_slot
+        ):
+            return None
+        return dict(rec)
+
+    def refresh_wechat_login_verification(
+        self,
+        device_id: str,
+        subscription_id: str,
+        *,
+        ttl_sec: int = DEFAULT_CONTACT_VERIFICATION_TTL_SEC,
+    ) -> None:
+        sess = self._sessions.get(device_id)
+        if sess is None or not sess.registered:
+            return
+        rec = sess.wechat_login_verifications.get(subscription_id)
+        if rec is not None:
+            now = datetime.now(timezone.utc)
+            rec["verified_at"] = now
+            rec["expires_at"] = now + timedelta(seconds=max(1, int(ttl_sec)))
+
+    def count_active_contact_verifications(
+        self,
+        device_id: str,
+        subscription_id: str,
+        *,
+        binding_version: int,
+        wechat_id: str,
+    ) -> int:
+        sess = self._sessions.get(device_id)
+        if sess is None or not sess.registered:
+            return 0
+        now = datetime.now(timezone.utc)
+        self._prune_expired_verifications(sess, now)
+        return sum(
+            1
+            for item in sess.wechat_contact_verifications.values()
+            if item.get("subscription_id") == subscription_id
+            and int(item.get("binding_version") or 0) == int(binding_version)
+            and item.get("verified_wechat_id") == wechat_id
+            and item.get("ws_session_id") == sess.ws_session_id
+        )
+
     async def send_session_raw(
         self,
         session: DeviceSession,
@@ -197,14 +518,14 @@ class DeviceWsHub:
         require_registered: bool = False,
         timeout: float | None = None,
     ) -> bool:
-        if self._sessions.get(session.device_id) is not session:
+        if session.closed or self._sessions.get(session.device_id) is not session:
             return False
         if not session.authenticated or (require_registered and not session.registered):
             return False
         send_timeout = timeout if timeout is not None else settings.ws_send_timeout_sec
         try:
             async with session.send_lock:
-                if self._sessions.get(session.device_id) is not session:
+                if session.closed or self._sessions.get(session.device_id) is not session:
                     return False
                 if not session.authenticated or (require_registered and not session.registered):
                     return False
@@ -219,13 +540,22 @@ class DeviceWsHub:
                 pass
             raise RpcCallError(f"Device {session.device_id} send timed out", code=-32010) from exc
 
-    async def send_raw(self, device_id: str, payload: dict[str, Any], timeout: float | None = None) -> None:
-        sess = self._sessions.get(device_id)
+    async def send_raw(
+        self,
+        device_id: str,
+        payload: dict[str, Any],
+        timeout: float | None = None,
+        *,
+        session: DeviceSession | None = None,
+    ) -> None:
+        sess = self._resolve_active_session(device_id, session)
         if sess is None:
             raise RpcCallError(f"Device {device_id} not connected", code=-32010)
         send_timeout = timeout if timeout is not None else settings.ws_send_timeout_sec
         try:
             async with sess.send_lock:
+                if sess.closed or self._sessions.get(device_id) is not sess:
+                    raise RpcCallError(f"Device {device_id} session disconnected", code=-32010)
                 await asyncio.wait_for(sess.websocket.send_json(payload), timeout=send_timeout)
         except asyncio.TimeoutError as exc:
             self.rpc_timeouts += 1
@@ -242,8 +572,10 @@ class DeviceWsHub:
         method: str,
         params: dict[str, Any] | None = None,
         timeout: float = 35.0,
+        *,
+        session: DeviceSession | None = None,
     ) -> dict[str, Any]:
-        sess = self._sessions.get(device_id)
+        sess = self._resolve_active_session(device_id, session)
         if sess is None or not sess.registered:
             self.rpc_errors += 1
             raise RpcCallError(f"Device {device_id} is offline", code=-32010)
@@ -262,6 +594,8 @@ class DeviceWsHub:
         }
         try:
             async with sess.send_lock:
+                if sess.closed or self._sessions.get(device_id) is not sess:
+                    raise RpcCallError(f"Device {device_id} session disconnected", code=-32010)
                 await asyncio.wait_for(
                     sess.websocket.send_json(frame),
                     timeout=min(timeout, settings.ws_send_timeout_sec),

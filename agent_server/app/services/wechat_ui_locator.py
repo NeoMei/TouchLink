@@ -344,9 +344,77 @@ def find_search_result_row(
     return res["match"]
 
 
+def find_search_result_by_wechat_id(
+    obs: ObservationEnvelope | dict[str, Any] | None,
+    expected_wechat_id: str,
+    expected_display_name: str = "",
+) -> dict[str, Any]:
+    import re
+
+    nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
+    target_id = (expected_wechat_id or "").strip()
+    if not target_id:
+        return {"match": None, "ambiguous": False, "mismatch_id": "", "candidates": []}
+
+    id_re = re.compile(r"^(?:微信号|WeChat\s*ID)\s*[:：]\s*([A-Za-z0-9_-]+)$", re.IGNORECASE)
+    matched_rows: list[tuple[int, int, str]] = []
+    mismatch_ids: list[str] = []
+
+    for n in nodes:
+        cls = str(n.get("cls") or "")
+        if "EditText" in cls:
+            continue
+        txt = str(n.get("text") or "").strip() or str(n.get("desc") or "").strip()
+        if not txt:
+            continue
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
+        if c is None or c[1] < 140 or c[1] > 860:
+            continue
+        m = id_re.match(txt)
+        if not m:
+            continue
+        obs_id = m.group(1).strip()
+        if obs_id == target_id:
+            row_title = ""
+            best_dy = 9999
+            for cand in nodes:
+                if "EditText" in str(cand.get("cls") or ""):
+                    continue
+                ct = str(cand.get("text") or "").strip()
+                if not ct or id_re.match(ct) or ct in ("联系人", "最常使用", "聊天记录", "通讯录"):
+                    continue
+                cc = _node_norm_center(cand, sw, sh, raw_pixels=raw_px)
+                if cc is None or cc[1] < 140 or cc[1] > 860:
+                    continue
+                dy = abs(cc[1] - c[1])
+                if dy <= 95 and dy < best_dy:
+                    best_dy = dy
+                    row_title = ct
+            matched_rows.append((c[0], c[1], row_title or expected_display_name.strip() or target_id))
+        else:
+            mismatch_ids.append(obs_id)
+
+    if len(matched_rows) == 1:
+        row = matched_rows[0]
+        if expected_display_name.strip() and row[2] and row[2].strip().lower() != expected_display_name.strip().lower():
+            return {"match": None, "ambiguous": False, "mismatch_id": target_id, "title_mismatch": row[2], "candidates": [row[2]]}
+        return {"match": row, "ambiguous": False, "mismatch_id": "", "candidates": [row[2]]}
+    if len(matched_rows) > 1:
+        return {"match": None, "ambiguous": True, "mismatch_id": "", "candidates": [m[2] for m in matched_rows]}
+    return {
+        "match": None,
+        "ambiguous": False,
+        "mismatch_id": mismatch_ids[0] if mismatch_ids else "",
+        "candidates": [],
+    }
+
+
 def verify_chat_title(
     obs: ObservationEnvelope | dict[str, Any] | None,
     expected_customer: str,
+    *,
+    exact_only: bool = False,
 ) -> tuple[bool, str]:
     """
     Checks top bar title text to confirm we opened the intended customer's chat window.
@@ -368,12 +436,14 @@ def verify_chat_title(
     if not top_texts:
         return False, ""
 
-    # Compare against all top bar title texts (strip group member count like "(12)")
     import re
 
     for t in top_texts:
         cleaned = re.sub(r"\(\d+\)$", "", t).strip().lower()
-        if expected and (expected == cleaned or expected in cleaned or cleaned in expected):
+        if exact_only:
+            if expected and expected == cleaned:
+                return True, t
+        elif expected and (expected == cleaned or expected in cleaned or cleaned in expected):
             return True, t
     return False, top_texts[0]
 

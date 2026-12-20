@@ -180,7 +180,14 @@ class TaskDispatcher:
 
         return True
 
-    async def handle_device_event(self, device_id: str, event_type: str, payload: dict[str, Any]) -> None:
+    async def handle_device_event(
+        self,
+        device_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        ack_sender=None,
+    ) -> dict[str, Any] | None:
         if event_type == "HUMAN_STOP_TRIGGERED":
             if payload.get("pause_device", False):
                 self.ws_hub.set_paused(device_id, True)
@@ -222,11 +229,111 @@ class TaskDispatcher:
                     text=str(payload.get("text") or ""),
                     ts_ms=int(payload.get("ts_ms") or 0),
                     payload=payload,
+                    ws_hub=self.ws_hub,
                 )
                 if wake_subs:
                     self.request_dispatch()
-            except Exception:
-                logger.warning("Failed to ingest NOTIFICATION_RECEIVED for device %s", device_id)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to ingest NOTIFICATION_RECEIVED for device %s (error_code=NOTIFICATION_INGEST_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+        elif event_type == "WECHAT_CHAT_BACKFILL":
+            try:
+                from app.services.wechat_cs_channel import record_device_chat_backfill_event
+
+                return await record_device_chat_backfill_event(
+                    self.db,
+                    device_id=device_id,
+                    payload=payload,
+                    ws_hub=self.ws_hub,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to ingest WECHAT_CHAT_BACKFILL for device %s (error_code=BACKFILL_SERVER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+                return {
+                    "ok": False,
+                    "error_code": "BACKFILL_SERVER_ERROR",
+                    "error_detail": "服务端处理历史补收异常，请稍后重试",
+                }
+        elif event_type == "WECHAT_CONTACT_VERIFIED":
+            try:
+                from app.services.wechat_cs_channel import record_device_contact_verified_event
+
+                return await record_device_contact_verified_event(
+                    self.db,
+                    self.ws_hub,
+                    device_id=device_id,
+                    payload=payload,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to ingest WECHAT_CONTACT_VERIFIED for device %s (error_code=CONTACT_VERIFY_SERVER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+                return {
+                    "ok": False,
+                    "error_code": "CONTACT_VERIFY_SERVER_ERROR",
+                    "error_detail": "服务端处理联系人核验异常，请稍后重试",
+                }
+        elif event_type == "WECHAT_CHAT_LIVE":
+            try:
+                from app.services.wechat_cs_channel import record_device_chat_live_event
+
+                return await record_device_chat_live_event(
+                    self.db,
+                    self.ws_hub,
+                    device_id=device_id,
+                    payload=payload,
+                    dispatcher=self,
+                    webhooks=self.webhooks,
+                    ack_sender=ack_sender,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to ingest WECHAT_CHAT_LIVE for device %s (error_code=LIVE_CHAT_SERVER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+                err_res = {
+                    "ok": False,
+                    "accepted": False,
+                    "error_code": "LIVE_CHAT_SERVER_ERROR",
+                    "error_detail": "服务端处理实时消息失败，请稍后重试",
+                    "recovery_hint": "请稍后重试或重新核验当前联系人",
+                }
+                if ack_sender is not None:
+                    await ack_sender(err_res)
+                return err_res
+        elif event_type == "WECHAT_OPERATOR_COMMAND":
+            try:
+                from app.services.wechat_operator_relay import record_device_operator_command_event
+
+                return await record_device_operator_command_event(
+                    self.db,
+                    self.ws_hub,
+                    device_id=device_id,
+                    payload=payload,
+                    dispatcher=self,
+                    webhooks=self.webhooks,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to ingest WECHAT_OPERATOR_COMMAND for device %s (error_code=OPERATOR_COMMAND_SERVER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+                return {
+                    "ok": False,
+                    "error_code": "OPERATOR_COMMAND_SERVER_ERROR",
+                    "error_detail": "服务端处理经理指令异常，请稍后重试",
+                }
+        return None
 
     async def _scheduler_loop(self) -> None:
         while not self._stop_event.is_set():

@@ -530,13 +530,15 @@ class WeChatCsCustomer(Base):
     """Per-customer state for WeChat CS: human takeover muting, tags, and duplicate-reply protection."""
 
     __tablename__ = "wechat_cs_customers"
-    __table_args__ = (UniqueConstraint("subscription_id", "customer_name", name="uq_wechat_cs_sub_customer"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("csc"))
     subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
     customer_name: Mapped[str] = mapped_column(String(128), index=True)
     customer_key: Mapped[str] = mapped_column(String(128), default="", index=True)
+    stable_contact_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    stable_contact_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    stable_contact_binding_version: Mapped[int] = mapped_column(Integer, default=0)
     is_group: Mapped[bool] = mapped_column(Boolean, default=False)
     tags_json: Mapped[list[str]] = mapped_column(JSON, default=list)
     human_takeover: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
@@ -675,6 +677,125 @@ class WeChatCsOutboundMessage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WeChatCsRelaySession(Base):
+    """Per-round unique short-code handle (e.g. `037`) binding an operator relay command to one customer."""
+
+    __tablename__ = "wechat_cs_relay_sessions"
+    __table_args__ = (
+        UniqueConstraint("subscription_id", "round_seq", name="uq_wechat_cs_relay_sub_round"),
+        UniqueConstraint("subscription_id", "handle_code", name="uq_wechat_cs_relay_sub_handle"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("rlh"))
+    subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    round_seq: Mapped[int] = mapped_column(Integer, index=True)
+    handle_code: Mapped[str] = mapped_column(String(16), index=True)
+    client_request_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    customer_id: Mapped[str] = mapped_column(String(36), index=True)
+    customer_name: Mapped[str] = mapped_column(String(128), index=True)
+    operator_id: Mapped[str] = mapped_column(String(64), default="")
+    binding_version: Mapped[int] = mapped_column(Integer, default=1)
+    relay_binding_version: Mapped[int] = mapped_column(Integer, default=1)
+    takeover_version: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(24), default="pending_takeover", index=True)
+    # pending_takeover | active_takeover | released | invalidated_binding | expired
+    identity_confidence: Mapped[str] = mapped_column(String(32), default="unverified")
+    # verified_device | simulated | unverified
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WeChatCsOperatorCommand(Base):
+    """Isolated audit and idempotency log for internal operator private-chat commands."""
+
+    __tablename__ = "wechat_cs_operator_commands"
+    __table_args__ = (
+        UniqueConstraint("subscription_id", "dedupe_key", name="uq_wechat_cs_opcmd_dedupe"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("opcmd"))
+    subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    source_msg_id: Mapped[str] = mapped_column(String(128), default="")
+    dedupe_key: Mapped[str] = mapped_column(String(160), index=True)
+    sender_display_name: Mapped[str] = mapped_column(String(128), default="")
+    sender_wechat_id: Mapped[str] = mapped_column(String(128), default="")
+    device_id: Mapped[str] = mapped_column(String(64), default="")
+    clone_slot: Mapped[str] = mapped_column(String(24), default="")
+    identity_confidence: Mapped[str] = mapped_column(String(32), default="unverified")
+    raw_command_text: Mapped[str] = mapped_column(Text, default="")
+    command_kind: Mapped[str] = mapped_column(String(32), default="unknown_command", index=True)
+    # takeover | history | reply | release | quote_blocked | bare_text_blocked | unknown_command | loop_suppressed | unauthorized | disabled
+    handle_code: Mapped[str] = mapped_column(String(16), default="", index=True)
+    customer_id: Mapped[str] = mapped_column(String(36), default="")
+    customer_name: Mapped[str] = mapped_column(String(128), default="")
+    binding_version: Mapped[int] = mapped_column(Integer, default=1)
+    relay_binding_version: Mapped[int] = mapped_column(Integer, default=1)
+    takeover_version: Mapped[int] = mapped_column(Integer, default=0)
+    outbound_id: Mapped[str] = mapped_column(String(36), default="")
+    status: Mapped[str] = mapped_column(String(32), default="rejected", index=True)
+    # executed | blocked | rejected | deduplicated | stale | loop_suppressed | ui_displayed | failed | send_unknown | disabled
+    error_code: Mapped[str] = mapped_column(String(64), default="")
+    response_text: Mapped[str] = mapped_column(Text, default="")
+    meta_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class WeChatCsOperatorMessage(Base):
+    """Isolated internal operator private-chat message log used for relay receipts and loop suppression."""
+
+    __tablename__ = "wechat_cs_operator_messages"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("opmsg"))
+    subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    direction: Mapped[str] = mapped_column(String(16), default="outbound", index=True)  # inbound | outbound
+    operator_id: Mapped[str] = mapped_column(String(64), default="")
+    handle_code: Mapped[str] = mapped_column(String(16), default="", index=True)
+    source_msg_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    message_digest: Mapped[str] = mapped_column(String(64), default="", index=True)
+    content_text: Mapped[str] = mapped_column(Text, default="")
+    delivery_status: Mapped[str] = mapped_column(String(32), default="recorded")
+    # recorded | ui_displayed | failed | unknown | queued_local_pilot
+    meta_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class WeChatCsOperatorPairing(Base):
+    """Time-limited, single-use operator pairing record backed by device-side contact verification."""
+
+    __tablename__ = "wechat_cs_operator_pairings"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("opair"))
+    subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    code_hash: Mapped[str] = mapped_column(String(128), index=True)
+    pairing_code_masked: Mapped[str] = mapped_column(String(32), default="")
+    binding_version: Mapped[int] = mapped_column(Integer, default=1)
+    relay_binding_version: Mapped[int] = mapped_column(Integer, default=1)
+    expected_operator_display_name: Mapped[str] = mapped_column(String(128), default="")
+    expected_operator_wechat_id: Mapped[str] = mapped_column(String(128), default="")
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    # pending | device_verified | blocked_unverified | confirmed | expired | invalidated
+    observed_sender_name: Mapped[str] = mapped_column(String(128), default="")
+    observed_sender_wechat_id: Mapped[str] = mapped_column(String(128), default="")
+    observed_stable_contact_key: Mapped[str] = mapped_column(String(160), default="")
+    observed_device_id: Mapped[str] = mapped_column(String(64), default="")
+    observed_clone_slot: Mapped[str] = mapped_column(String(24), default="")
+    observed_identity_confidence: Mapped[str] = mapped_column(String(32), default="unverified")
+    verification_gap: Mapped[str] = mapped_column(Text, default="")
+    test_notice_id: Mapped[str] = mapped_column(String(36), default="")
+    test_notice_status: Mapped[str] = mapped_column(String(32), default="none")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class WeChatCsDeviceAuthorization(Base):

@@ -38,7 +38,7 @@ class DatabaseManager:
                     ("device_type", "VARCHAR(24) DEFAULT ''"),
                     ("owner_user_id", "VARCHAR(36)"),
                     ("trust_tier", "VARCHAR(32) DEFAULT 'standard'"),
-                    ("auto_accept_bounties", "BOOLEAN DEFAULT 0"),
+                    ("auto_accept_bounties", "BOOLEAN DEFAULT FALSE"),
                 ],
                 "tasks": [
                     ("bounty_id", "VARCHAR(36)"),
@@ -70,11 +70,11 @@ class DatabaseManager:
                     ("active_agent_call_count", "INTEGER DEFAULT 0"),
                     ("event_seq", "INTEGER DEFAULT 0"),
                     ("consumer_cursor_seq", "INTEGER DEFAULT 0"),
-                    ("needs_unread_reconcile", "BOOLEAN DEFAULT 0"),
+                    ("needs_unread_reconcile", "BOOLEAN DEFAULT FALSE"),
                     ("last_notification_at", "TIMESTAMP"),
                     ("last_device_disconnect_at", "TIMESTAMP"),
                     ("last_device_reconnect_at", "TIMESTAMP"),
-                    ("external_reply_only", "BOOLEAN DEFAULT 0"),
+                    ("external_reply_only", "BOOLEAN DEFAULT FALSE"),
                     ("group_cs_json", "JSON DEFAULT '{}'"),
                     ("escalation_notify_webhook", "VARCHAR(512) DEFAULT ''"),
                     ("escalation_notify_email", "VARCHAR(256) DEFAULT ''"),
@@ -83,6 +83,9 @@ class DatabaseManager:
                 ],
                 "wechat_cs_customers": [
                     ("customer_key", "VARCHAR(128) DEFAULT ''"),
+                    ("stable_contact_id", "VARCHAR(128) DEFAULT ''"),
+                    ("stable_contact_verified", "BOOLEAN DEFAULT FALSE"),
+                    ("stable_contact_binding_version", "INTEGER DEFAULT 0"),
                     ("takeover_version", "INTEGER DEFAULT 0"),
                     ("assigned_owner", "VARCHAR(128) DEFAULT ''"),
                     ("last_inbound_seq", "INTEGER DEFAULT 0"),
@@ -91,17 +94,64 @@ class DatabaseManager:
                 "wechat_cs_event_logs": [
                     ("action_detail", "TEXT DEFAULT ''"),
                     ("msg_type", "VARCHAR(24) DEFAULT 'text'"),
-                    ("is_group", "BOOLEAN DEFAULT 0"),
+                    ("is_group", "BOOLEAN DEFAULT FALSE"),
                     ("client_request_id", "VARCHAR(128) DEFAULT ''"),
                     ("outbound_id", "VARCHAR(36) DEFAULT ''"),
                     ("binding_version", "INTEGER DEFAULT 1"),
-                    ("redacted", "BOOLEAN DEFAULT 1"),
+                    ("redacted", "BOOLEAN DEFAULT TRUE"),
+                ],
+                "wechat_cs_relay_sessions": [
+                    ("client_request_id", "VARCHAR(128) DEFAULT ''"),
+                ],
+                "wechat_cs_operator_pairings": [
+                    ("relay_binding_version", "INTEGER DEFAULT 1"),
                 ],
             }
 
-            def _migrate_columns(sync_conn) -> None:
+            def _rebuild_sqlite_table(
+                sync_conn,
+                model_cls,
+                *,
+                json_array_cols: tuple[str, ...] = (),
+                int_defaults: dict[str, str] | None = None,
+            ) -> None:
                 from sqlalchemy import MetaData, Table
-                from app.db.models import ServiceSubscription
+
+                tbl_name = model_cls.__tablename__
+                tmp_name = f"{tbl_name}__migrating"
+                tmp_meta = MetaData()
+                cols_copy = [c._copy() for c in model_cls.__table__.columns]
+                tmp_tbl = Table(tmp_name, tmp_meta, *cols_copy)
+                tmp_tbl.create(sync_conn, checkfirst=True)
+                col_names = [c.name for c in model_cls.__table__.columns]
+                cols_csv = ", ".join(col_names)
+                defaults = int_defaults or {}
+                select_exprs: list[str] = []
+                for c in model_cls.__table__.columns:
+                    if c.nullable:
+                        select_exprs.append(c.name)
+                    elif str(c.type).upper().startswith("JSON"):
+                        fallback = "'[]'" if c.name in json_array_cols else "'{}'"
+                        select_exprs.append(f"COALESCE({c.name}, {fallback})")
+                    elif str(c.type).upper().startswith("BOOL") or str(c.type).upper().startswith("INT"):
+                        fallback = defaults.get(c.name, "0")
+                        select_exprs.append(f"COALESCE({c.name}, {fallback})")
+                    else:
+                        select_exprs.append(f"COALESCE({c.name}, '')")
+                select_csv = ", ".join(select_exprs)
+                sync_conn.execute(
+                    text(
+                        f"INSERT INTO {tmp_name} ({cols_csv}) "
+                        f"SELECT {select_csv} FROM {tbl_name}"
+                    )
+                )
+                sync_conn.execute(text(f"DROP TABLE {tbl_name}"))
+                sync_conn.execute(text(f"ALTER TABLE {tmp_name} RENAME TO {tbl_name}"))
+                for idx in model_cls.__table__.indexes:
+                    idx.create(sync_conn, checkfirst=True)
+
+            def _migrate_columns(sync_conn) -> None:
+                from app.db.models import ServiceSubscription, WeChatCsCustomer
 
                 insp = inspect(sync_conn)
                 existing_tables = set(insp.get_table_names())
@@ -116,49 +166,40 @@ class DatabaseManager:
                 # Migrate legacy single-subscription constraint uq_service_sub_user_code
                 # so one user/enterprise can hold multiple independent WeChat CS instances
                 # without losing existing rows, deadlines, tokens, rules, customers, or logs.
+                dialect = sync_conn.dialect.name
                 if "service_subscriptions" in existing_tables:
-                    dialect = sync_conn.dialect.name
                     if dialect == "sqlite":
                         ddl_row = sync_conn.execute(
                             text("SELECT sql FROM sqlite_master WHERE type='table' AND name='service_subscriptions'")
                         ).scalar_one_or_none()
                         ddl_str = (ddl_row or "").lower()
                         if "uq_service_sub_user_code" in ddl_str or "unique (user_id, service_code)" in ddl_str:
-                            tmp_meta = MetaData()
-                            # Clone columns without UniqueConstraint or conflicting index names
-                            cols_copy = [c._copy() for c in ServiceSubscription.__table__.columns]
-                            tmp_tbl = Table("service_subscriptions__migrating", tmp_meta, *cols_copy)
-                            tmp_tbl.create(sync_conn, checkfirst=True)
-                            col_names = [c.name for c in ServiceSubscription.__table__.columns]
-                            cols_csv = ", ".join(col_names)
-                            select_exprs: list[str] = []
-                            for c in ServiceSubscription.__table__.columns:
-                                if c.nullable:
-                                    select_exprs.append(c.name)
-                                elif str(c.type).upper().startswith("JSON"):
-                                    fallback = "'[]'" if c.name in ("escalation_keywords", "recent_agent_events_json") else "'{}'"
-                                    select_exprs.append(f"COALESCE({c.name}, {fallback})")
-                                elif str(c.type).upper().startswith("BOOL") or str(c.type).upper().startswith("INT"):
-                                    fallback = "1" if c.name == "binding_version" else ("30" if c.name == "poll_interval_sec" else "0")
-                                    select_exprs.append(f"COALESCE({c.name}, {fallback})")
-                                else:
-                                    select_exprs.append(f"COALESCE({c.name}, '')")
-                            select_csv = ", ".join(select_exprs)
-                            sync_conn.execute(
-                                text(
-                                    f"INSERT INTO service_subscriptions__migrating ({cols_csv}) "
-                                    f"SELECT {select_csv} FROM service_subscriptions"
-                                )
+                            _rebuild_sqlite_table(
+                                sync_conn,
+                                ServiceSubscription,
+                                json_array_cols=("escalation_keywords", "recent_agent_events_json"),
+                                int_defaults={"binding_version": "1", "poll_interval_sec": "30"},
                             )
-                            sync_conn.execute(text("DROP TABLE service_subscriptions"))
-                            sync_conn.execute(
-                                text("ALTER TABLE service_subscriptions__migrating RENAME TO service_subscriptions")
-                            )
-                            for idx in ServiceSubscription.__table__.indexes:
-                                idx.create(sync_conn, checkfirst=True)
                     elif dialect == "postgresql":
                         sync_conn.execute(
                             text("ALTER TABLE service_subscriptions DROP CONSTRAINT IF EXISTS uq_service_sub_user_code")
+                        )
+
+                if "wechat_cs_customers" in existing_tables:
+                    if dialect == "sqlite":
+                        ddl_row = sync_conn.execute(
+                            text("SELECT sql FROM sqlite_master WHERE type='table' AND name='wechat_cs_customers'")
+                        ).scalar_one_or_none()
+                        ddl_str = (ddl_row or "").lower()
+                        if "uq_wechat_cs_sub_customer" in ddl_str or "unique (subscription_id, customer_name)" in ddl_str:
+                            _rebuild_sqlite_table(
+                                sync_conn,
+                                WeChatCsCustomer,
+                                json_array_cols=("tags_json",),
+                            )
+                    elif dialect == "postgresql":
+                        sync_conn.execute(
+                            text("ALTER TABLE wechat_cs_customers DROP CONSTRAINT IF EXISTS uq_wechat_cs_sub_customer")
                         )
 
             await conn.run_sync(_migrate_columns)
