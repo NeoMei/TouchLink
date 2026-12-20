@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import time
 from typing import Any, Iterable
 
 from app.core.protocol import ObservationEnvelope, UiNode
@@ -20,12 +21,14 @@ class _DeviceOwner:
 class DeviceExecutionLock:
     """
     Prevents concurrent screen collisions on the same bound phone between
-    Official WeChat CS Patrol tasks and External MCP real-device tool calls.
+    Official WeChat CS Patrol tasks and External MCP / Channel real-device calls.
+    Strictly non-reentrant and supports serialized per-device queuing via serial_hold.
     """
 
     def __init__(self) -> None:
         self._owners: dict[str, _DeviceOwner] = {}
         self._guard = asyncio.Lock()
+        self._device_queues: dict[str, asyncio.Lock] = {}
 
     def current_owner(self, device_id: str) -> str:
         item = self._owners.get(device_id)
@@ -37,11 +40,10 @@ class DeviceExecutionLock:
     async def try_acquire(self, device_id: str, owner: str) -> tuple[bool, str]:
         if not device_id:
             return True, ""
-        import time
 
         async with self._guard:
             existing = self._owners.get(device_id)
-            if existing is not None and existing.owner != owner:
+            if existing is not None:
                 return False, existing.owner
             self._owners[device_id] = _DeviceOwner(owner=owner, acquired_at=time.monotonic())
             return True, ""
@@ -64,6 +66,38 @@ class DeviceExecutionLock:
         finally:
             await self.release(device_id, owner)
 
+    @asynccontextmanager
+    async def serial_hold(self, device_id: str, owner: str, wait_timeout_sec: float = 20.0):
+        """
+        Serializes operations targeting the same physical device using a per-device queue lock,
+        then acquires the non-reentrant execution ownership slot.
+        """
+        if not device_id:
+            yield
+            return
+        q_lock = self._device_queues.setdefault(device_id, asyncio.Lock())
+        try:
+            await asyncio.wait_for(q_lock.acquire(), timeout=max(0.1, wait_timeout_sec))
+        except asyncio.TimeoutError as exc:
+            holder = self.current_owner(device_id) or "other_operation"
+            raise RuntimeError(f"DEVICE_BUSY:{holder}") from exc
+
+        try:
+            deadline = time.monotonic() + max(0.5, wait_timeout_sec)
+            while True:
+                ok, holder = await self.try_acquire(device_id, owner)
+                if ok:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"DEVICE_BUSY:{holder}")
+                await asyncio.sleep(0.05)
+            try:
+                yield
+            finally:
+                await self.release(device_id, owner)
+        finally:
+            q_lock.release()
+
 
 device_exec_lock = DeviceExecutionLock()
 
@@ -71,7 +105,17 @@ device_exec_lock = DeviceExecutionLock()
 # ==================== Smart A11y UI Node Locator ====================
 
 
+def unwrap_observation(payload: ObservationEnvelope | dict[str, Any] | None) -> ObservationEnvelope | dict[str, Any] | None:
+    """Extracts the inner `observation` dict when Android RPC wraps it in `{ok, observation}`."""
+    if payload is None or isinstance(payload, ObservationEnvelope):
+        return payload
+    if isinstance(payload, dict) and isinstance(payload.get("observation"), dict):
+        return payload["observation"]
+    return payload
+
+
 def _iter_nodes(obs: ObservationEnvelope | dict[str, Any] | None) -> tuple[list[dict[str, Any]], int, int]:
+    obs = unwrap_observation(obs)
     if obs is None:
         return [], 1080, 2400
     if isinstance(obs, ObservationEnvelope):
@@ -112,7 +156,27 @@ def _iter_nodes(obs: ObservationEnvelope | dict[str, Any] | None) -> tuple[list[
     return out, sw, sh
 
 
-def _node_norm_center(node: dict[str, Any], sw: int, sh: int) -> tuple[int, int] | None:
+def _uses_raw_pixel_bounds(nodes: list[dict[str, Any]], sw: int, sh: int) -> bool:
+    if sw <= 1000 and sh <= 1000:
+        return False
+    for n in nodes:
+        b = n.get("bounds")
+        if isinstance(b, (list, tuple)) and len(b) == 4:
+            try:
+                if int(b[2]) > 1000 or int(b[3]) > 1000:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _node_norm_center(
+    node: dict[str, Any],
+    sw: int,
+    sh: int,
+    *,
+    raw_pixels: bool | None = None,
+) -> tuple[int, int] | None:
     b = node.get("bounds")
     if not isinstance(b, (list, tuple)) or len(b) != 4:
         return None
@@ -122,12 +186,14 @@ def _node_norm_center(node: dict[str, Any], sw: int, sh: int) -> tuple[int, int]
         return None
     if r <= l or bot <= t:
         return None
-    # Detect whether bounds are already normalized 0..1000 or raw pixels
-    if max(r, bot) <= 1000 and sw >= 1000 and sh >= 1200 and r <= 1000 and bot <= 1000 and sw > 1000:
-        # Could be pixel coordinates on top half; always normalize against screen_w / screen_h
-        pass
-    cx = int(round(((l + r) / 2.0) * 1000.0 / sw))
-    cy = int(round(((t + bot) / 2.0) * 1000.0 / sh))
+    if raw_pixels is None:
+        raw_pixels = (r > 1000 or bot > 1000) and (sw > 1000 or sh > 1000)
+    if raw_pixels:
+        cx = int(round(((l + r) / 2.0) * 1000.0 / sw))
+        cy = int(round(((t + bot) / 2.0) * 1000.0 / sh))
+    else:
+        cx = (l + r) // 2
+        cy = (t + bot) // 2
     return max(1, min(999, cx)), max(1, min(999, cy))
 
 
@@ -142,6 +208,7 @@ def find_dual_app_choice(
 ) -> tuple[int, int] | None:
     """Detects Android dual-app picker (ColorOS/MIUI/HarmonyOS) and returns normalized tap coords."""
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     labels = [_label(n) for n in nodes]
     has_wechat = any("微信" in lb for lb in labels)
     has_clone = any(("分身" in lb or "双开" in lb or "应用分身" in lb) for lb in labels)
@@ -152,7 +219,7 @@ def find_dual_app_choice(
         lb = _label(n)
         if not lb:
             continue
-        c = _node_norm_center(n, sw, sh)
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is None:
             continue
         if clone_slot == "clone" and ("分身" in lb or "双开" in lb):
@@ -165,10 +232,11 @@ def find_dual_app_choice(
 
 def find_back_button(obs: ObservationEnvelope | dict[str, Any] | None) -> tuple[int, int] | None:
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     for n in nodes:
         lb = _label(n)
         if any(k in lb for k in ("返回", "Navigate up", "Back")):
-            c = _node_norm_center(n, sw, sh)
+            c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
             if c is not None and c[0] < 220 and c[1] < 150:
                 return c
     return None
@@ -176,11 +244,12 @@ def find_back_button(obs: ObservationEnvelope | dict[str, Any] | None) -> tuple[
 
 def find_wechat_home_tab(obs: ObservationEnvelope | dict[str, Any] | None) -> tuple[int, int] | None:
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     for n in nodes:
         txt = str(n.get("text") or "").strip()
         desc = str(n.get("desc") or "").strip()
         if txt == "微信" or desc.startswith("微信"):
-            c = _node_norm_center(n, sw, sh)
+            c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
             if c is not None and c[1] > 880 and c[0] < 300:
                 return c
     return None
@@ -188,10 +257,11 @@ def find_wechat_home_tab(obs: ObservationEnvelope | dict[str, Any] | None) -> tu
 
 def find_search_button(obs: ObservationEnvelope | dict[str, Any] | None) -> tuple[int, int]:
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     for n in nodes:
         lb = _label(n)
         if lb in ("搜索", "Search") or ("搜索" in lb and "搜索框" not in lb):
-            c = _node_norm_center(n, sw, sh)
+            c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
             if c is not None and c[1] < 160:
                 return c
     return (820, 74)
@@ -199,31 +269,34 @@ def find_search_button(obs: ObservationEnvelope | dict[str, Any] | None) -> tupl
 
 def find_search_input(obs: ObservationEnvelope | dict[str, Any] | None) -> tuple[int, int]:
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     for n in nodes:
         cls = str(n.get("cls") or "")
         lb = _label(n)
         if "EditText" in cls or "搜索" in lb:
-            c = _node_norm_center(n, sw, sh)
+            c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
             if c is not None and c[1] < 180:
                 return c
     return (450, 76)
 
 
-def find_search_result_row(
+def find_search_result_matches(
     obs: ObservationEnvelope | dict[str, Any] | None,
     customer_name: str,
-) -> tuple[int, int, str] | None:
+) -> dict[str, Any]:
     """
-    Finds the best matching contact/group row in WeChat search results (avoiding search bar and headers).
-    Returns (nx, ny, matched_label) or None if no node text matches.
+    Finds all matching contact/group rows in WeChat search results (avoiding search bar and headers),
+    so callers can detect ambiguous / duplicate-name contacts safely.
+    Returns {"match": (x, y, label) | None, "ambiguous": bool, "candidates": list[str]}.
     """
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     target = (customer_name or "").strip().lower()
     if not target:
-        return None
+        return {"match": None, "ambiguous": False, "candidates": []}
 
-    exact_match: tuple[int, int, str] | None = None
-    partial_match: tuple[int, int, str] | None = None
+    exact_matches: list[tuple[int, int, str]] = []
+    partial_matches: list[tuple[int, int, str]] = []
     for n in nodes:
         cls = str(n.get("cls") or "")
         if "EditText" in cls:
@@ -231,16 +304,44 @@ def find_search_result_row(
         txt = str(n.get("text") or "").strip()
         if not txt:
             continue
-        c = _node_norm_center(n, sw, sh)
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is None or c[1] < 140 or c[1] > 860:
             continue
         low = txt.lower()
         if low == target:
-            exact_match = (c[0], c[1], txt)
-            break
-        if (target in low or low in target) and partial_match is None:
-            partial_match = (c[0], c[1], txt)
-    return exact_match or partial_match
+            exact_matches.append((c[0], c[1], txt))
+        elif target in low or low in target:
+            partial_matches.append((c[0], c[1], txt))
+
+    if len(exact_matches) == 1:
+        return {"match": exact_matches[0], "ambiguous": False, "candidates": [exact_matches[0][2]]}
+    if len(exact_matches) > 1:
+        return {
+            "match": None,
+            "ambiguous": True,
+            "candidates": [m[2] for m in exact_matches],
+        }
+    if len(partial_matches) == 1:
+        return {"match": partial_matches[0], "ambiguous": False, "candidates": [partial_matches[0][2]]}
+    if len(partial_matches) > 1:
+        return {
+            "match": None,
+            "ambiguous": True,
+            "candidates": [m[2] for m in partial_matches],
+        }
+    return {"match": None, "ambiguous": False, "candidates": []}
+
+
+def find_search_result_row(
+    obs: ObservationEnvelope | dict[str, Any] | None,
+    customer_name: str,
+) -> tuple[int, int, str] | None:
+    """
+    Finds the unambiguous matching contact/group row in WeChat search results.
+    Returns (nx, ny, matched_label) or None if missing or ambiguous.
+    """
+    res = find_search_result_matches(obs, customer_name)
+    return res["match"]
 
 
 def verify_chat_title(
@@ -249,21 +350,23 @@ def verify_chat_title(
 ) -> tuple[bool, str]:
     """
     Checks top bar title text to confirm we opened the intended customer's chat window.
-    Returns (verified, detected_title). If a11y tree has no top-bar text at all, returns (True, "").
+    Returns (verified, detected_title). Missing top-bar title returns (False, "") so callers
+    never send blindly into an unverified chat window.
     """
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     expected = (expected_customer or "").strip().lower()
     top_texts: list[str] = []
     for n in nodes:
         txt = str(n.get("text") or "").strip()
         if not txt or txt in ("返回", "更多功能按钮", "聊天信息"):
             continue
-        c = _node_norm_center(n, sw, sh)
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is not None and c[1] < 145 and 100 <= c[0] <= 860:
             top_texts.append(txt)
 
     if not top_texts:
-        return True, ""
+        return False, ""
 
     # Compare against all top bar title texts (strip group member count like "(12)")
     import re
@@ -280,6 +383,7 @@ def find_chat_input_and_send(
 ) -> tuple[tuple[int, int], tuple[int, int]]:
     """Returns ((input_x, input_y), (send_x, send_y)) in 0..1000 normalized coordinates."""
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     input_pos: tuple[int, int] | None = None
     send_pos: tuple[int, int] | None = None
 
@@ -287,7 +391,7 @@ def find_chat_input_and_send(
         cls = str(n.get("cls") or "")
         txt = str(n.get("text") or "").strip()
         desc = str(n.get("desc") or "").strip()
-        c = _node_norm_center(n, sw, sh)
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is None:
             continue
         if "EditText" in cls and c[1] >= 500:
@@ -298,14 +402,68 @@ def find_chat_input_and_send(
     return (input_pos or (420, 948)), (send_pos or (935, 948))
 
 
+def verify_message_displayed_in_chat(
+    obs: ObservationEnvelope | dict[str, Any] | None,
+    reply_text: str,
+) -> tuple[str, str]:
+    """
+    Post-send UI verification on the chat screen observation.
+    Returns (verdict, detail) where verdict is one of:
+      - 'ui_displayed': reply text (or snippet) appears in the message bubble area outside EditText
+      - 'failed': reply text is still stuck inside the EditText input box (not sent)
+      - 'unknown': UI tree empty or inconclusive; caller must NOT treat as delivered or blindly retry
+    """
+    inner = unwrap_observation(obs)
+    nodes, sw, sh = _iter_nodes(inner)
+    if not nodes:
+        return "unknown", "发送后未获取到有效界面节点，无法确认是否已上屏"
+
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
+    target = " ".join((reply_text or "").strip().split())
+    if not target:
+        return "unknown", "回复内容为空"
+
+    snippet = target[: min(len(target), 16)]
+    still_in_input = False
+    bubble_matched = False
+    for n in nodes:
+        cls = str(n.get("cls") or "")
+        txt = " ".join(str(n.get("text") or "").strip().split())
+        if not txt:
+            continue
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
+        if "EditText" in cls and c is not None and c[1] >= 500:
+            if target == txt or (len(snippet) >= 4 and snippet in txt):
+                still_in_input = True
+            continue
+        if c is not None and 130 <= c[1] <= 900:
+            if target in txt or (len(snippet) >= 4 and snippet in txt):
+                bubble_matched = True
+
+    if bubble_matched and not still_in_input:
+        return "ui_displayed", "聊天界面气泡已显示发送内容（未确认对方终端送达回执）"
+    if still_in_input and not bubble_matched:
+        return "failed", "发送点击后文本仍停留在输入框中，消息未发出"
+    if isinstance(inner, dict):
+        ui_diff = inner.get("ui_diff")
+        if isinstance(ui_diff, dict) and isinstance(ui_diff.get("added"), list):
+            for added in ui_diff["added"]:
+                norm_added = " ".join(str(added or "").strip().split())
+                if norm_added and (target in norm_added or (len(snippet) >= 4 and snippet in norm_added)):
+                    if not still_in_input:
+                        return "ui_displayed", "界面增量变更已确认消息气泡上屏"
+    return "unknown", "界面树未明确呈现已发送消息气泡，结果未知（禁止盲目重发）"
+
+
 def is_wechat_home_list(obs: ObservationEnvelope | dict[str, Any] | None) -> bool:
     """Heuristic check for whether the current screen is WeChat's main chat list tab."""
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     has_bottom_nav = False
     has_contacts = False
     for n in nodes:
         txt = str(n.get("text") or "").strip()
-        c = _node_norm_center(n, sw, sh)
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is None or c[1] < 860:
             continue
         if txt == "微信":
@@ -324,13 +482,14 @@ def find_unread_candidates_from_a11y(
     Detects rows whose text/desc mentions '未读' or numeric badge near a contact name.
     """
     nodes, sw, sh = _iter_nodes(obs)
+    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     ignore_set = {s.strip() for s in ignore_names if s.strip()}
     out: list[dict[str, Any]] = []
     for n in nodes:
         lb = _label(n)
         if not lb or "未读" not in lb:
             continue
-        c = _node_norm_center(n, sw, sh)
+        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is None or c[1] < 120 or c[1] > 880:
             continue
         name = lb.split("未读")[0].strip(" ,，:：[]【】") or "微信客户"
