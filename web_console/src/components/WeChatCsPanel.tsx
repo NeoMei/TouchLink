@@ -1470,20 +1470,26 @@ export function WeChatCsPanel({
                   className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                     sbStatus?.authorized
                       ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                      : sbStatus?.pending_claim
+                      ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
                       : 'bg-slate-100 text-slate-600'
                   }`}
                 >
-                  {sbStatus?.authorized ? '已授权接入' : '未授权'}
+                  {sbStatus?.authorized ? '已授权接入' : sbStatus?.pending_claim ? '待领取授权' : '未授权'}
                 </span>
               </div>
               <p className="text-xs text-slate-500">
-                {sbStatus?.authorized && sbStatus.grant
-                  ? `当前实例已通过核对码授权 SuperBots（凭证前缀 ${sbStatus.grant.token_prefix} · 绑定 v${sbStatus.grant.binding_version}），新绑定、换机、换微信或到期将自动失效。`
-                  : '仅限开启「纯外部决策模式（仅外部接待）」且资料完整的空闲实例；不会修改或影响既有 MCP 密钥。'}
+                {sbStatus?.authorized
+                  ? '当前实例已授权给 SuperBots 使用中；更换手机设备、更换客服微信号、关闭仅外部接待或订阅到期时授权将自动失效。'
+                  : sbStatus?.pending_claim
+                  ? '您已批准当前实例接入 SuperBots，正等待 SuperBots 完成领取；如需取消可随时撤销授权。'
+                  : !sbStatus?.eligible && sbStatus?.missing_fields?.length
+                  ? `当前暂不可授权，请先补充：${sbStatus.missing_fields.join('；')}`
+                  : '仅限开启「仅外部接待」且已绑定完整微信号与可用手机设备的空闲实例；不会影响既有连接密钥。'}
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {sbStatus?.authorized ? (
+              {sbStatus?.authorized || sbStatus?.pending_claim ? (
                 <button
                   type="button"
                   disabled={revokingSuperBots}
@@ -2652,7 +2658,7 @@ function SuperBotsConsentModal({
     setErrMsg('')
     try {
       const res = await api.approveSuperBotsConsent(ctx.user_code, chosenSubId)
-      notify(`已批准 SuperBots 接入「${res.wechat_account_name || res.subscription_id}」`)
+      notify(`已批准 SuperBots 接入「${res.account_label || res.wechat_account_name || '所选客服实例'}」`)
       onCompleted(res.subscription_id)
     } catch (e: any) {
       const msg = e.message || '批准授权失败'
@@ -2807,13 +2813,13 @@ function SuperBotsConsentModal({
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-xs font-bold text-slate-900">
                               {inst.account_label}
-                              {inst.wechat_account_name ? ` · ${inst.wechat_account_name}` : ''}
+                              {inst.wechat_account_name && inst.wechat_account_name !== inst.account_label
+                                ? ` · ${inst.wechat_account_name}`
+                                : ''}
                             </span>
-                            {inst.wechat_id && (
-                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
-                                {inst.wechat_id}
-                              </span>
-                            )}
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                              {inst.wechat_id ? `微信号：${inst.wechat_id}` : '未填写微信号'}
+                            </span>
                             <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
                               {inst.wechat_clone_slot === 'clone' ? '分身' : '主微信'}
                             </span>
@@ -2829,13 +2835,19 @@ function SuperBotsConsentModal({
                           </span>
                         </div>
                         <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] text-slate-500">
-                          <span>设备：{inst.bound_device_id || '未绑定'}</span>
-                          <span>模式：{inst.external_reply_only ? '仅外部接待' : '非仅外部接待'}</span>
-                          <span>绑定：v{inst.binding_version}</span>
+                          <span>
+                            手机设备：
+                            {inst.bound_device_model
+                              ? `${inst.bound_device_model}（${inst.bound_device_online ? '在线' : '离线'}）`
+                              : inst.bound_device_id
+                              ? `已绑定（${inst.bound_device_online ? '在线' : '离线'}）`
+                              : '未绑定'}
+                          </span>
+                          <span>接待模式：{inst.external_reply_only ? '仅外部接待' : '非仅外部接待'}</span>
                         </div>
                         {!inst.eligible && inst.missing_fields.length > 0 && (
                           <div className="mt-2 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700">
-                            缺失或限制：{inst.missing_fields.join('；')}
+                            请先补充或调整：{inst.missing_fields.join('；')}
                           </div>
                         )}
                       </button>

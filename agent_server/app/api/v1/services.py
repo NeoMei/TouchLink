@@ -65,6 +65,7 @@ from app.services.wechat_cs_engine import (
 from app.services.wechat_cs_superbots import (
     authenticate_superbots_channel_token,
     has_active_superbots_grant,
+    has_pending_superbots_approval,
     invalidate_superbots_grants_for_sub,
 )
 from app.services.wechat_ui_locator import (
@@ -1640,7 +1641,13 @@ async def _acquire_or_verify_agent_slot(
     now = utcnow()
 
     async with db.session_factory() as session:
-        db_sub = await session.get(ServiceSubscription, sub.id)
+        db_sub = (
+            await session.execute(
+                select(ServiceSubscription)
+                .where(ServiceSubscription.id == sub.id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
         if db_sub is None:
             raise HTTPException(status_code=404, detail="Subscription not found")
 
@@ -1654,6 +1661,20 @@ async def _acquire_or_verify_agent_slot(
                 return "", {
                     "code": -32009,
                     "message": "该订阅当前已授权给 SuperBots 使用，使用中禁止被其他外部 Agent 抢占。请先在 TouchLink 控制台撤销 SuperBots 授权。",
+                    "data": {
+                        "error_code": "AGENT_SLOT_OCCUPIED",
+                        "slot_limit": 1,
+                        "active_agent_name": "SuperBots",
+                    },
+                }
+            if await has_pending_superbots_approval(session, db_sub.id, now=now):
+                st = dict(db_sub.stats_json or {})
+                st["rejected_agent_attempts"] = int(st.get("rejected_agent_attempts", 0)) + 1
+                db_sub.stats_json = st
+                await session.commit()
+                return "", {
+                    "code": -32009,
+                    "message": "该订阅已有待领取的 SuperBots 授权，请先在 TouchLink 控制台撤销后再接入其他外部 Agent。",
                     "data": {
                         "error_code": "AGENT_SLOT_OCCUPIED",
                         "slot_limit": 1,

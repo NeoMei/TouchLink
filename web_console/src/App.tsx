@@ -63,7 +63,7 @@ const LOGO_URL = '/console/touchlink-logo.svg'
 const SUPERBOTS_CODE_STORAGE_KEY = 'tl_superbots_code'
 
 function normalizeSuperBotsCode(raw: string | null): string {
-  return (raw || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 16)
+  return (raw || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8)
 }
 
 export default function App() {
@@ -150,9 +150,19 @@ export default function App() {
     } else if (normalizeSuperBotsCode(sessionStorage.getItem(SUPERBOTS_CODE_STORAGE_KEY))) {
       setSection('wechat_cs')
     }
+    let urlDirty = false
+    for (const k of ['device_code', 'channel_token', 'mcp_token']) {
+      if (params.has(k)) {
+        params.delete(k)
+        urlDirty = true
+      }
+    }
     if (cbToken) {
       setToken(cbToken)
       params.delete('token')
+      urlDirty = true
+    }
+    if (urlDirty) {
       const qs = params.toString()
       window.history.replaceState({}, '', qs ? `${window.location.pathname}?${qs}` : window.location.pathname)
     }
@@ -216,6 +226,9 @@ export default function App() {
     try {
       const p = new URLSearchParams(window.location.search)
       p.delete('token')
+      p.delete('device_code')
+      p.delete('channel_token')
+      p.delete('mcp_token')
       if (superbotsCode && !p.get('superbots_code')) {
         p.set('section', 'wechat_cs')
         p.set('superbots_code', superbotsCode)

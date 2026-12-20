@@ -794,7 +794,14 @@ export const api = {
       `/api/v1/services/wechat-cs/superbots/consent?user_code=${encodeURIComponent(userCode)}`,
     ),
   approveSuperBotsConsent: (userCode: string, subscriptionId: string) =>
-    request<{ ok: boolean; status: string; user_code: string; subscription_id: string; wechat_account_name: string }>(
+    request<{
+      ok: boolean
+      status: string
+      user_code: string
+      subscription_id: string
+      account_label?: string
+      wechat_account_name: string
+    }>(
       '/api/v1/services/wechat-cs/superbots/consent/approve',
       {
         method: 'POST',
