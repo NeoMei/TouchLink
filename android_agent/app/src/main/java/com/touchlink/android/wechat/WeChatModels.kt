@@ -405,6 +405,7 @@ data class LiveReceptionStepResult(
     val messageZh: String = "",
     val contactSessionInvalidated: Boolean = false,
     val sessionToken: Long = 0L,
+    val restoredFromCheckpoint: Boolean = false,
 )
 
 data class ContactVerificationResult(
@@ -444,6 +445,7 @@ data class WeChatCapabilityReport(
     val supportsStableContactId: Boolean,
     val supportsContactProfileVerification: Boolean = false,
     val supportsVerifiedChatPrepare: Boolean = false,
+    val supportsVerifiedChatFollow: Boolean = false,
     val blockers: List<String>,
     val lowestRiskWorkflow: List<String>,
 ) {
@@ -457,6 +459,7 @@ data class WeChatCapabilityReport(
         put("supports_stable_contact_id", supportsStableContactId)
         put("supports_contact_profile_verification", supportsContactProfileVerification)
         put("supports_verified_chat_prepare", supportsVerifiedChatPrepare)
+        put("supports_verified_chat_follow", supportsVerifiedChatFollow)
         put("pairing_state", if (supportsStableContactId && supportsCloneIsolation) "verifiable" else "unbound_blocked")
         put("blockers", JSONArray(blockers))
         put("lowest_risk_verifiable_flow", JSONArray(lowestRiskWorkflow))

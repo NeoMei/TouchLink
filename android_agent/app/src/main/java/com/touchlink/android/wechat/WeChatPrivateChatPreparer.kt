@@ -18,6 +18,7 @@ data class PreparePrivateChatRequest(
     val stableContactId: String,
     val displayName: String,
     val role: ContactVerificationRole,
+    val resumeOnly: Boolean = false,
 )
 
 data class PreparePrivateChatResult(
@@ -53,10 +54,12 @@ internal interface PrepareHostBridge {
         req: PreparePrivateChatRequest,
         nowMs: Long,
         reasonZh: String,
+        windowInput: WindowObservationInput? = null,
     ): WeChatIsolationController.ControlledSwitchOutOutcome
     fun enableLiveReceptionAfterPrepare(
         windowInput: WindowObservationInput,
         decision: GuardDecision,
+        resumeOnly: Boolean = false,
     ): LiveReceptionStepResult
     fun onLiveSessionStarted(sessionToken: Long)
 }
@@ -113,6 +116,7 @@ internal class DefaultPrepareHostBridge(
         req: PreparePrivateChatRequest,
         nowMs: Long,
         reasonZh: String,
+        windowInput: WindowObservationInput?,
     ): WeChatIsolationController.ControlledSwitchOutOutcome =
         controller.prepareControlledSwitchOut(
             expectedLiveIdentity = expectedLiveIdentity,
@@ -133,16 +137,23 @@ internal class DefaultPrepareHostBridge(
                     else -> null
                 }
             },
+            windowInput = windowInput,
+            resumeOnly = req.resumeOnly,
+            targetStableContactId = req.stableContactId,
+            targetRoleWire = req.role.liveWire(),
+            targetDisplayName = req.displayName,
         )
 
     override fun enableLiveReceptionAfterPrepare(
         windowInput: WindowObservationInput,
         decision: GuardDecision,
+        resumeOnly: Boolean,
     ): LiveReceptionStepResult = controller.enableLiveReception(
         windowInput = windowInput,
         guardDecision = decision,
         wsOnline = isWsRegistered(),
         screenUnlocked = isDeviceUnlocked(),
+        resumeOnly = resumeOnly,
     )
 
     override fun onLiveSessionStarted(sessionToken: Long) {
@@ -237,6 +248,14 @@ class WeChatPrivateChatPreparer internal constructor(
                 "operator" -> ContactVerificationRole.MANAGER
                 else -> return null to "INVALID_ROLE"
             }
+            val resumeOnly = if (!params.has("resume_only")) {
+                false
+            } else {
+                when (val rawResumeOnly = params.opt("resume_only")) {
+                    is Boolean -> rawResumeOnly
+                    else -> return null to "INVALID_RESUME_ONLY"
+                }
+            }
             return PreparePrivateChatRequest(
                 subscriptionId = subscriptionId,
                 bindingVersion = bindingVersion,
@@ -244,6 +263,7 @@ class WeChatPrivateChatPreparer internal constructor(
                 stableContactId = stableContactId,
                 displayName = displayName,
                 role = role,
+                resumeOnly = resumeOnly,
             ) to ""
         }
     }
@@ -253,12 +273,14 @@ class WeChatPrivateChatPreparer internal constructor(
         if (req == null) {
             return fail(parseErr)
         }
+        val startStopSeq = controller.currentManualStopSeq()
 
         val initGate = checkGuardAndObserve(
             req = req,
             allowSearchInputIme = false,
             requireNoUserInput = true,
             requireActiveLive = true,
+            startStopSeq = startStopSeq,
         )
         if (initGate is GuardCheck.Fail) {
             return fail(initGate.errorCode)
@@ -291,6 +313,10 @@ class WeChatPrivateChatPreparer internal constructor(
             liveIdentity.roleWire != activeContact.role.liveWire() ||
             liveIdentity.subscriptionId != activeContact.subscriptionId ||
             liveIdentity.bindingVersion != activeContact.bindingVersion ||
+            activeContact.primaryWechatId != req.verifiedWechatId ||
+            activeContact.subscriptionId != req.subscriptionId ||
+            activeContact.bindingVersion != req.bindingVersion ||
+            (liveIdentity.headerTitle.isNotBlank() && !WeChatInAppAccountDetector.titlesMatch(initChat.chatTitle, liveIdentity.headerTitle)) ||
             !matchesSessionTitle(initChat.chatTitle, activeContact)
         ) {
             return fail("CONTROLLED_CHAT_REQUIRED")
@@ -318,17 +344,22 @@ class WeChatPrivateChatPreparer internal constructor(
             req = req,
             nowMs = initInput.nowMs,
             reasonZh = "切换目标私聊前先停止原会话",
+            windowInput = initInput,
         )
         if (!switchOut.ok) {
             return fail(switchOut.errorCode)
         }
+        var switchSucceeded = false
         try {
-            return executeSwitchAndVerify(
+            val res = executeSwitchAndVerify(
                 req = req,
                 disallowedOldVerificationId = activeContact.serverVerificationId,
+                startStopSeq = startStopSeq,
             )
+            switchSucceeded = res.ok
+            return res
         } finally {
-            controller.setPrepareFlowActive(false)
+            controller.finishControlledPrepareSwitch(switchSucceeded)
             controller.engine.cancelContactVerificationFlow()
         }
     }
@@ -336,11 +367,12 @@ class WeChatPrivateChatPreparer internal constructor(
     private suspend fun executeSwitchAndVerify(
         req: PreparePrivateChatRequest,
         disallowedOldVerificationId: String = "",
+        startStopSeq: Long = controller.currentManualStopSeq(),
     ): PreparePrivateChatResult {
         var currentObs: Pair<WindowObservationInput, GuardDecision>? = null
         var onList = false
         for (step in 0 until MAX_LIST_STEPS) {
-            val gate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false)
+            val gate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false, startStopSeq = startStopSeq)
             if (gate is GuardCheck.Fail) return fail(gate.errorCode)
             val (input, decision) = (gate as GuardCheck.Ok).let { it.input to it.decision }
             currentObs = input to decision
@@ -360,7 +392,7 @@ class WeChatPrivateChatPreparer internal constructor(
             host.waitSettled()
         }
         if (!onList) {
-            val gate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false)
+            val gate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false, startStopSeq = startStopSeq)
             if (gate is GuardCheck.Fail) return fail(gate.errorCode)
             val (input, decision) = (gate as GuardCheck.Ok).let { it.input to it.decision }
             currentObs = input to decision
@@ -379,7 +411,7 @@ class WeChatPrivateChatPreparer internal constructor(
             host.waitSettled()
         }
 
-        val searchOpenGate = checkGuardAndObserve(req, allowSearchInputIme = true, requireNoUserInput = false)
+        val searchOpenGate = checkGuardAndObserve(req, allowSearchInputIme = true, requireNoUserInput = false, startStopSeq = startStopSeq)
         if (searchOpenGate is GuardCheck.Fail) return fail(searchOpenGate.errorCode)
         val searchInput = (searchOpenGate as GuardCheck.Ok).input
         val searchEdit = findSearchEditNode(searchInput.nodes)
@@ -392,7 +424,7 @@ class WeChatPrivateChatPreparer internal constructor(
         var clickedMatch = false
         var lastMismatch = false
         for (poll in 0 until MAX_SEARCH_POLLS) {
-            val pollGate = checkGuardAndObserve(req, allowSearchInputIme = true, requireNoUserInput = false)
+            val pollGate = checkGuardAndObserve(req, allowSearchInputIme = true, requireNoUserInput = false, startStopSeq = startStopSeq)
             if (pollGate is GuardCheck.Fail) return fail(pollGate.errorCode)
             val nodes = (pollGate as GuardCheck.Ok).input.nodes
             val sr = WeChatInAppAccountDetector.detectSearchResultForWechatId(nodes, req.stableContactId)
@@ -430,7 +462,7 @@ class WeChatPrivateChatPreparer internal constructor(
 
         var enteredChatInput: WindowObservationInput? = null
         for (poll in 0 until MAX_ENTER_CHAT_POLLS) {
-            val chatGate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false)
+            val chatGate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false, startStopSeq = startStopSeq)
             if (chatGate is GuardCheck.Fail) return fail(chatGate.errorCode)
             val input = (chatGate as GuardCheck.Ok).input
             val chatAnchor = WeChatInAppAccountDetector.detectPrivateChatState(input.pkg, input.activity, input.nodes)
@@ -464,7 +496,7 @@ class WeChatPrivateChatPreparer internal constructor(
 
         var profileInput: WindowObservationInput? = null
         for (step in 0 until MAX_PROFILE_STEPS) {
-            val profGate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false)
+            val profGate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false, startStopSeq = startStopSeq)
             if (profGate is GuardCheck.Fail) return fail(profGate.errorCode)
             val input = (profGate as GuardCheck.Ok).input
             val profCheck = WeChatInAppAccountDetector.detectContactProfilePage(
@@ -511,7 +543,7 @@ class WeChatPrivateChatPreparer internal constructor(
             return fail("CONTACT_WECHAT_ID_MISMATCH")
         }
 
-        val preAckErr = checkIdentityAndStopFlags(req)
+        val preAckErr = checkIdentityAndStopFlags(req, startStopSeq)
         if (preAckErr != null) return fail(preAckErr)
 
         var ackObj: JSONObject? = null
@@ -524,7 +556,7 @@ class WeChatPrivateChatPreparer internal constructor(
             ackErr = t
         }
 
-        val postAckErr = checkIdentityAndStopFlags(req)
+        val postAckErr = checkIdentityAndStopFlags(req, startStopSeq)
         if (postAckErr != null) {
             controller.clearContactVerificationForPrepare()
             return fail(postAckErr)
@@ -555,7 +587,7 @@ class WeChatPrivateChatPreparer internal constructor(
 
         var returnedChat: Pair<WindowObservationInput, GuardDecision>? = null
         for (step in 0 until MAX_RETURN_CHAT_STEPS) {
-            val retGate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false)
+            val retGate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false, startStopSeq = startStopSeq)
             if (retGate is GuardCheck.Fail) {
                 controller.clearContactVerificationForPrepare()
                 return fail(retGate.errorCode)
@@ -590,7 +622,7 @@ class WeChatPrivateChatPreparer internal constructor(
             host.waitSettled()
         }
         if (returnedChat == null) {
-            val retGate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false)
+            val retGate = checkGuardAndObserve(req, allowSearchInputIme = false, requireNoUserInput = false, startStopSeq = startStopSeq)
             if (retGate is GuardCheck.Fail) {
                 controller.clearContactVerificationForPrepare()
                 return fail(retGate.errorCode)
@@ -632,10 +664,23 @@ class WeChatPrivateChatPreparer internal constructor(
             return fail("CONTACT_SESSION_INVALIDATED")
         }
 
-        val liveRes = host.enableLiveReceptionAfterPrepare(finalInput, finalDecision)
-        if (liveRes.status != LiveReceptionStatus.ACTIVE || liveRes.sessionToken <= 0L) {
+        val liveRes = host.enableLiveReceptionAfterPrepare(finalInput, finalDecision, resumeOnly = req.resumeOnly)
+        val postEnableErr = checkIdentityAndStopFlags(req, startStopSeq)
+        if (postEnableErr != null) {
+            controller.disableLiveReception("操作已停止")
             controller.clearContactVerificationForPrepare()
-            return fail(liveRes.errorCode.ifBlank { "LIVE_RECEPTION_ENABLE_FAILED" })
+            return fail(postEnableErr)
+        }
+        if (liveRes.status != LiveReceptionStatus.ACTIVE ||
+            liveRes.sessionToken <= 0L ||
+            (req.resumeOnly && !liveRes.restoredFromCheckpoint)
+        ) {
+            controller.clearContactVerificationForPrepare()
+            return fail(
+                liveRes.errorCode.ifBlank {
+                    if (req.resumeOnly) "FOLLOW_CHECKPOINT_MISSING" else "LIVE_RECEPTION_ENABLE_FAILED"
+                }
+            )
         }
         host.onLiveSessionStarted(liveRes.sessionToken)
         AgentRuntime.log("PREP", "已切换并核验目标私聊 role=${req.role.liveWire()}")
@@ -645,9 +690,13 @@ class WeChatPrivateChatPreparer internal constructor(
         )
     }
 
-    private suspend fun checkIdentityAndStopFlags(req: PreparePrivateChatRequest): String? {
+    private suspend fun checkIdentityAndStopFlags(
+        req: PreparePrivateChatRequest,
+        startStopSeq: Long = controller.currentManualStopSeq(),
+    ): String? {
         currentCoroutineContext().ensureActive()
         if (host.isDevicePaused()) return "DEVICE_PAUSED"
+        if (controller.isManuallyStoppedSince(startStopSeq)) return "LIVE_RECEPTION_STOPPED"
         if (!host.isWsRegistered()) return "WS_OFFLINE"
         if (!host.isA11yConnected()) return "A11Y_DISABLED"
         if (!host.isDeviceUnlocked()) return "SCREEN_LOCKED"
@@ -673,18 +722,21 @@ class WeChatPrivateChatPreparer internal constructor(
         allowSearchInputIme: Boolean,
         requireNoUserInput: Boolean,
         requireActiveLive: Boolean = false,
+        startStopSeq: Long = controller.currentManualStopSeq(),
     ): GuardCheck {
-        checkIdentityAndStopFlags(req)?.let { return GuardCheck.Fail(it) }
-        if (requireActiveLive && controller.liveEngine.getStatus() != LiveReceptionStatus.ACTIVE) {
+        checkIdentityAndStopFlags(req, startStopSeq)?.let { return GuardCheck.Fail(it) }
+        if (requireActiveLive &&
+            (controller.liveEngine.getStatus() != LiveReceptionStatus.ACTIVE || controller.liveEngine.isOcrMode())
+        ) {
             return GuardCheck.Fail("LIVE_RECEPTION_NOT_ACTIVE")
         }
-        if (host.isPendingUploadActive()) {
+        if (host.isPendingUploadActive() || controller.liveEngine.getPendingCount() > 0) {
             return GuardCheck.Fail("PENDING_LIVE_UPLOAD")
         }
         val (input, decision) = host.captureWeChatObservation()
             ?: return GuardCheck.Fail("A11Y_NODES_EMPTY")
 
-        checkIdentityAndStopFlags(req)?.let { return GuardCheck.Fail(it) }
+        checkIdentityAndStopFlags(req, startStopSeq)?.let { return GuardCheck.Fail(it) }
         if (controller.engine.hasActiveOcrConsentSuspension(input.nowMs)) {
             return GuardCheck.Fail("CONSENT_DIALOG_ACTIVE")
         }
@@ -713,7 +765,10 @@ class WeChatPrivateChatPreparer internal constructor(
         ) {
             return GuardCheck.Fail(decision.errorCode.ifBlank { "WECHAT_PRIMARY_UNVERIFIED" })
         }
-        if (controller.engine.isOcrPrimaryVerified() || !WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)) {
+        if (controller.engine.isOcrPrimaryVerified() ||
+            controller.liveEngine.isOcrMode() ||
+            !WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)
+        ) {
             return GuardCheck.Fail("A11Y_NODES_EMPTY")
         }
         val hasDraft = if (allowSearchInputIme) {

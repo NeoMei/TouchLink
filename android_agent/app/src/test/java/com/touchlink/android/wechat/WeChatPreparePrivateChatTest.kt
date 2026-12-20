@@ -312,7 +312,13 @@ class WeChatPreparePrivateChatTest {
                 )
                 ScreenState.CHAT_B -> chatNodes(
                     targetNameB,
-                    listOf(node(10, text = "请问发货了吗", bounds = intArrayOf(145, 240, 520, 305))),
+                    listOf(
+                        if (targetWechatIdB == "wxid_cust_a_01") {
+                            node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300))
+                        } else {
+                            node(10, text = "请问发货了吗", bounds = intArrayOf(145, 240, 520, 305))
+                        }
+                    ),
                     withPeerAvatar = false,
                     inputEditText = chatBInputText,
                     inputEditHint = chatBInputHint,
@@ -412,6 +418,7 @@ class WeChatPreparePrivateChatTest {
             req: PreparePrivateChatRequest,
             nowMs: Long,
             reasonZh: String,
+            windowInput: WindowObservationInput?,
         ): WeChatIsolationController.ControlledSwitchOutOutcome {
             onBeforeSwitchOut?.invoke()
             return WeChatIsolationController.prepareControlledSwitchOut(
@@ -433,18 +440,25 @@ class WeChatPreparePrivateChatTest {
                         else -> null
                     }
                 },
+                windowInput = windowInput,
+                resumeOnly = req.resumeOnly,
+                targetStableContactId = req.stableContactId,
+                targetRoleWire = req.role.liveWire(),
+                targetDisplayName = req.displayName,
             )
         }
 
         override fun enableLiveReceptionAfterPrepare(
             windowInput: WindowObservationInput,
             decision: GuardDecision,
+            resumeOnly: Boolean,
         ): LiveReceptionStepResult {
             return WeChatIsolationController.enableLiveReception(
                 windowInput = windowInput,
                 guardDecision = decision,
                 wsOnline = wsRegistered,
                 screenUnlocked = deviceUnlocked,
+                resumeOnly = resumeOnly,
             )
         }
 
@@ -523,52 +537,55 @@ class WeChatPreparePrivateChatTest {
     @Test
     fun capabilityGatingNeverClaimsSupportWithoutSafetyPreconditions() {
         val t = 100_000L
-        assertFalse(
-            "wechat_verified_chat_prepare_v1" in WeChatIsolationController.engine.evaluateCapabilities(
-                a11yEnabled = false,
-                nowMs = t,
-                managedProfileActive = true,
-                liveReceptionActive = true,
-            ).capabilities
+        val disabledCap = WeChatIsolationController.engine.evaluateCapabilities(
+            a11yEnabled = false,
+            nowMs = t,
+            managedProfileActive = true,
+            liveReceptionActive = true,
         )
+        assertFalse("wechat_verified_chat_prepare_v1" in disabledCap.capabilities)
+        assertFalse("wechat_verified_chat_follow_v1" in disabledCap.capabilities)
 
         val meInput = obsInput(meTabNodes(), nowMs = t)
         WeChatIsolationController.engine.onWindowObservation(meInput)
 
-        assertFalse(
-            "wechat_verified_chat_prepare_v1" in WeChatIsolationController.engine.evaluateCapabilities(
-                a11yEnabled = true,
-                nowMs = t + 10L,
-                managedProfileActive = false,
-                liveReceptionActive = true,
-            ).capabilities
+        val unmanagedCap = WeChatIsolationController.engine.evaluateCapabilities(
+            a11yEnabled = true,
+            nowMs = t + 10L,
+            managedProfileActive = false,
+            liveReceptionActive = true,
         )
-        assertFalse(
-            "wechat_verified_chat_prepare_v1" in WeChatIsolationController.engine.evaluateCapabilities(
-                a11yEnabled = true,
-                nowMs = t + 10L,
-                managedProfileActive = true,
-                liveReceptionActive = false,
-            ).capabilities
+        assertFalse("wechat_verified_chat_prepare_v1" in unmanagedCap.capabilities)
+        assertFalse("wechat_verified_chat_follow_v1" in unmanagedCap.capabilities)
+
+        val notLiveCap = WeChatIsolationController.engine.evaluateCapabilities(
+            a11yEnabled = true,
+            nowMs = t + 10L,
+            managedProfileActive = true,
+            liveReceptionActive = false,
         )
-        assertFalse(
-            "wechat_verified_chat_prepare_v1" in WeChatIsolationController.engine.evaluateCapabilities(
-                a11yEnabled = true,
-                nowMs = t + 10L,
-                managedProfileActive = true,
-                liveReceptionActive = true,
-                devicePaused = true,
-            ).capabilities
+        assertFalse("wechat_verified_chat_prepare_v1" in notLiveCap.capabilities)
+        assertFalse("wechat_verified_chat_follow_v1" in notLiveCap.capabilities)
+
+        val pausedCap = WeChatIsolationController.engine.evaluateCapabilities(
+            a11yEnabled = true,
+            nowMs = t + 10L,
+            managedProfileActive = true,
+            liveReceptionActive = true,
+            devicePaused = true,
         )
-        assertFalse(
-            "wechat_verified_chat_prepare_v1" in WeChatIsolationController.engine.evaluateCapabilities(
-                a11yEnabled = true,
-                nowMs = t + 10L,
-                managedProfileActive = true,
-                liveReceptionActive = true,
-                screenUnlocked = false,
-            ).capabilities
+        assertFalse("wechat_verified_chat_prepare_v1" in pausedCap.capabilities)
+        assertFalse("wechat_verified_chat_follow_v1" in pausedCap.capabilities)
+
+        val lockedCap = WeChatIsolationController.engine.evaluateCapabilities(
+            a11yEnabled = true,
+            nowMs = t + 10L,
+            managedProfileActive = true,
+            liveReceptionActive = true,
+            screenUnlocked = false,
         )
+        assertFalse("wechat_verified_chat_prepare_v1" in lockedCap.capabilities)
+        assertFalse("wechat_verified_chat_follow_v1" in lockedCap.capabilities)
 
         val okCap = WeChatIsolationController.engine.evaluateCapabilities(
             a11yEnabled = true,
@@ -579,17 +596,19 @@ class WeChatPreparePrivateChatTest {
             screenUnlocked = true,
         )
         assertTrue(okCap.supportsVerifiedChatPrepare)
+        assertTrue(okCap.supportsVerifiedChatFollow)
         assertTrue("wechat_verified_chat_prepare_v1" in okCap.capabilities)
+        assertTrue("wechat_verified_chat_follow_v1" in okCap.capabilities)
 
         WeChatIsolationController.engine.onWindowObservation(obsInput(emptyList(), nowMs = t + 20L))
-        assertFalse(
-            "wechat_verified_chat_prepare_v1" in WeChatIsolationController.engine.evaluateCapabilities(
-                a11yEnabled = true,
-                nowMs = t + 30L,
-                managedProfileActive = true,
-                liveReceptionActive = true,
-            ).capabilities
+        val emptyCap = WeChatIsolationController.engine.evaluateCapabilities(
+            a11yEnabled = true,
+            nowMs = t + 30L,
+            managedProfileActive = true,
+            liveReceptionActive = true,
         )
+        assertFalse("wechat_verified_chat_prepare_v1" in emptyCap.capabilities)
+        assertFalse("wechat_verified_chat_follow_v1" in emptyCap.capabilities)
     }
 
     @Test
@@ -607,6 +626,13 @@ class WeChatPreparePrivateChatTest {
             prepareParams(role = "admin") to "INVALID_ROLE",
             prepareParams().put("content_text", "hi") to "MESSAGE_BODY_FORBIDDEN",
             prepareParams().put("message", "hi") to "MESSAGE_BODY_FORBIDDEN",
+            prepareParams().put("resume_only", "true") to "INVALID_RESUME_ONLY",
+            prepareParams().put("resume_only", "false") to "INVALID_RESUME_ONLY",
+            prepareParams().put("resume_only", 1) to "INVALID_RESUME_ONLY",
+            prepareParams().put("resume_only", 0) to "INVALID_RESUME_ONLY",
+            prepareParams().put("resume_only", JSONObject.NULL) to "INVALID_RESUME_ONLY",
+            prepareParams().put("resume_only", org.json.JSONArray()) to "INVALID_RESUME_ONLY",
+            prepareParams().put("resume_only", JSONObject()) to "INVALID_RESUME_ONLY",
         )
         for ((req, expectedCode) in badCases) {
             val res = preparer.prepare(req)
@@ -1478,7 +1504,7 @@ class WeChatPreparePrivateChatTest {
             chatBInputFlags = listOf("editable", "showing_hint")
         }
         val reuseAllowedRes = WeChatPrivateChatPreparer(WeChatIsolationController, hostShowingHintAllowed).prepare(
-            prepareParams(stableContactId = "wxid_cust_a_01", displayName = "客户甲")
+            prepareParams(stableContactId = "wxid_cust_a_01", displayName = "客户甲").put("resume_only", true)
         )
         assertTrue(reuseAllowedRes.errorCode, reuseAllowedRes.ok)
 

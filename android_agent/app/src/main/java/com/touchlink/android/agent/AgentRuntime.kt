@@ -106,6 +106,9 @@ object AgentRuntime {
 
     fun setDevicePaused(paused: Boolean) {
         _devicePaused.value = paused
+        if (paused) {
+            WeChatIsolationController.liveEngine.clearSwitchCheckpoints()
+        }
     }
 
     fun setWechatVerification(verified: Boolean, wechatId: String) {

@@ -943,6 +943,9 @@ class AgentForegroundService : Service() {
     private fun disableLiveReceptionFromUser() {
         stopLiveWatchLoop()
         val res = WeChatIsolationController.disableLiveReception("已手动停止接待当前会话")
+        if (WeChatIsolationController.isPrepareFlowActive()) {
+            rpcDispatcher.cancelActiveWork("已手动停止接待当前会话")
+        }
         reportLiveOverlay(res)
     }
 
