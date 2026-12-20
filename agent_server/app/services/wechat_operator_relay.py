@@ -23,6 +23,7 @@ from app.db.models import (
     WeChatCsOperatorCommand,
     WeChatCsOperatorMessage,
     WeChatCsOperatorPairing,
+    WeChatCsOutboundMessage,
     WeChatCsRelaySession,
     utcnow,
 )
@@ -1364,6 +1365,8 @@ async def send_operator_receipt(
                 delivery_status = "failed"
                 error_code = guard_err
             else:
+                op_tap_sent = False
+                op_outcome_verified = False
                 try:
                     async with device_exec_lock.serial_hold(dev_id, f"op_receipt:{sub.id}:{handle_code or 'sys'}"):
                         ok_open, open_code, _, chat_obs = await smart_open_customer_chat(
@@ -1379,6 +1382,7 @@ async def send_operator_receipt(
                         if not ok_open:
                             delivery_status = "failed"
                             error_code = open_code
+                            op_outcome_verified = True
                         else:
                             input_pos, send_pos = find_chat_input_and_send(chat_obs)
                             set_act: dict[str, Any] = {
@@ -1405,7 +1409,9 @@ async def send_operator_receipt(
                             if set_res.get("ok") is not True:
                                 delivery_status = "failed"
                                 error_code = str(set_res.get("error_code") or "OP_RECEIPT_SET_TEXT_FAILED")
+                                op_outcome_verified = True
                             else:
+                                op_tap_sent = True
                                 tap_act: dict[str, Any] = {"type": "tap", "x": send_pos[0], "y": send_pos[1]}
                                 if require_verified_op and op_stable_id:
                                     tap_act["expected_stable_contact_id"] = op_stable_id
@@ -1425,10 +1431,12 @@ async def send_operator_receipt(
                                 except RpcCallError:
                                     delivery_status = "unknown"
                                     error_code = "OP_RECEIPT_SEND_UNKNOWN"
+                                    op_outcome_verified = True
                                 else:
                                     if tap_res.get("ok") is not True:
                                         delivery_status = "failed"
                                         error_code = str(tap_res.get("error_code") or "OP_RECEIPT_TAP_FAILED")
+                                        op_outcome_verified = True
                                     else:
                                         post_obs = unwrap_observation(tap_res)
                                         verdict, _ = verify_message_displayed_in_chat(
@@ -1437,13 +1445,47 @@ async def send_operator_receipt(
                                         delivery_status = "ui_displayed" if verdict == "ui_displayed" else ("failed" if verdict == "failed" else "unknown")
                                         if delivery_status == "unknown":
                                             error_code = "OP_RECEIPT_VERIFY_INCONCLUSIVE"
+                                        op_outcome_verified = True
+                except asyncio.CancelledError:
+                    if not op_outcome_verified:
+                        if op_tap_sent:
+                            delivery_status = "unknown"
+                            error_code = "OP_RECEIPT_SEND_UNKNOWN"
+                        else:
+                            delivery_status = "failed"
+                            error_code = "WS_DISCONNECTED"
+
+                    async def _persist_cancelled_receipt() -> None:
+                        async with db.session_factory() as session:
+                            session.add(
+                                WeChatCsOperatorMessage(
+                                    subscription_id=sub.id,
+                                    user_id=sub.user_id,
+                                    direction="outbound",
+                                    operator_id=operator_id,
+                                    handle_code=handle_code,
+                                    source_msg_id=clean_src,
+                                    message_digest=digest,
+                                    content_text=redacted,
+                                    delivery_status=delivery_status,
+                                    meta_json={"error_code": error_code, "deliver_to_device": deliver_to_device},
+                                )
+                            )
+                            await session.commit()
+
+                    persist_task = asyncio.ensure_future(_persist_cancelled_receipt())
+                    try:
+                        await asyncio.shield(persist_task)
+                    except asyncio.CancelledError:
+                        await persist_task
+                    raise
                 except RuntimeError as exc:
                     delivery_status = "failed"
                     msg_err = str(exc)
                     error_code = msg_err.split(":", 1)[0].strip() if ":" in msg_err else "DEVICE_BUSY"
                 except RpcCallError:
-                    delivery_status = "failed"
-                    error_code = "DEVICE_RPC_ERROR"
+                    delivery_status = "unknown" if op_tap_sent else "failed"
+                    error_code = "OP_RECEIPT_SEND_UNKNOWN" if op_tap_sent else "DEVICE_RPC_ERROR"
 
         async with db.session_factory() as session:
             msg = WeChatCsOperatorMessage(
@@ -2465,25 +2507,114 @@ async def handle_operator_message_event(
             }
         )
 
-    # Execute relay send OUTSIDE previous DB session; NEVER releases `human_takeover`!
-    send_res = await execute_idempotent_outbound_send(
-        db,
-        ws_hub,
-        sub=target_sub,
-        customer_name=target_cust_name,
-        customer_id=target_cust_id,
-        stable_contact_id=target_cust_stable_id,
-        reply_text=body,  # Pure message body ONLY (no `回 037` prefix or operator tag)
-        client_request_id=f"relay:{eff_dedupe}",
-        matched_rule_name=f"人工微信中继({handle_code})",
-        actor="human_operator_relay",
-        expected_binding_version=exp_bv,
-        expected_takeover_version=exp_tv,
-        verify_ui=True,
-        relay_authorization=relay_auth,
-        dispatcher=dispatcher,
-        webhooks=webhooks,
-    )
+    try:
+        send_res = await execute_idempotent_outbound_send(
+            db,
+            ws_hub,
+            sub=target_sub,
+            customer_name=target_cust_name,
+            customer_id=target_cust_id,
+            stable_contact_id=target_cust_stable_id,
+            reply_text=body,
+            client_request_id=f"relay:{eff_dedupe}",
+            matched_rule_name=f"人工微信中继({handle_code})",
+            actor="human_operator_relay",
+            expected_binding_version=exp_bv,
+            expected_takeover_version=exp_tv,
+            verify_ui=True,
+            relay_authorization=relay_auth,
+            dispatcher=dispatcher,
+            webhooks=webhooks,
+        )
+    except asyncio.CancelledError:
+        async def _persist_cancelled_reply_cmd() -> None:
+            async with db.session_factory() as session:
+                fresh_sub = await session.get(ServiceSubscription, target_sub.id)
+                out_row = (
+                    await session.execute(
+                        select(WeChatCsOutboundMessage)
+                        .where(
+                            WeChatCsOutboundMessage.subscription_id == target_sub.id,
+                            WeChatCsOutboundMessage.client_request_id == f"relay:{eff_dedupe}",
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                out_status = str(out_row.status if out_row is not None else "failed")
+                err_code = str(out_row.error_code if out_row is not None else "WS_DISCONNECTED")
+                out_id = str(out_row.id if out_row is not None else "")
+                deliv_conf = str(out_row.delivery_confidence if out_row is not None else "failed")
+                cmd_status = (
+                    "ui_displayed"
+                    if out_status == "ui_displayed"
+                    else ("send_unknown" if out_status == "unknown" else ("stale" if out_status in ("cancelled_stale", "cancelled_takeover") else "failed"))
+                )
+                resp_txt = (
+                    f"[{handle_code}] 正文已在客服微信界面显示（非客户已读回执）"
+                    if out_status == "ui_displayed"
+                    else (
+                        f"[{handle_code}] 发送结果未知（禁止自动重发，请先核查手机界面）"
+                        if out_status == "unknown"
+                        else f"[{handle_code}] 发送未完成：{err_code or out_status}"
+                    )
+                )
+                if fresh_sub is not None:
+                    session.add(
+                        WeChatCsOperatorCommand(
+                            subscription_id=fresh_sub.id,
+                            user_id=fresh_sub.user_id,
+                            source_msg_id=(source_msg_id or "").strip(),
+                            dedupe_key=eff_dedupe,
+                            sender_display_name=(sender_display_name or "").strip(),
+                            sender_wechat_id=(sender_wechat_id or "").strip(),
+                            device_id=(device_id or "").strip(),
+                            clone_slot=(clone_slot or "").strip(),
+                            identity_confidence=eff_conf,
+                            raw_command_text=redact_sensitive_text(clean_text),
+                            command_kind="reply",
+                            handle_code=handle_code,
+                            customer_id=target_cust_id,
+                            customer_name=target_cust_name,
+                            binding_version=exp_bv,
+                            relay_binding_version=int(relay_auth["relay_binding_version"]),
+                            takeover_version=exp_tv,
+                            outbound_id=out_id,
+                            status=cmd_status,
+                            error_code=err_code,
+                            response_text=redact_sensitive_text(resp_txt),
+                            meta_json={
+                                "outbound_status": out_status,
+                                "delivery_confidence": deliv_conf,
+                                "retry_allowed": False,
+                                "real_device_verified": eff_conf == "verified_device",
+                            },
+                        )
+                    )
+                    session.add(
+                        WeChatCsOperatorMessage(
+                            subscription_id=fresh_sub.id,
+                            user_id=fresh_sub.user_id,
+                            direction="inbound",
+                            operator_id=relay_auth["operator_id"],
+                            handle_code=handle_code,
+                            source_msg_id=(source_msg_id or "").strip(),
+                            message_digest=normalize_message_digest(clean_text),
+                            content_text=redact_sensitive_text(clean_text),
+                            delivery_status=cmd_status,
+                            meta_json={"outbound_id": out_id, "error_code": err_code},
+                        )
+                    )
+                    try:
+                        await session.commit()
+                    except IntegrityError:
+                        await session.rollback()
+
+        persist_task = asyncio.ensure_future(_persist_cancelled_reply_cmd())
+        try:
+            await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            await persist_task
+        raise
     out = send_res.get("outbound") or {}
     out_status = str(out.get("status") or "failed")
     err_code = str(send_res.get("error_code") or "")

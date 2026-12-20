@@ -1610,6 +1610,7 @@ async def execute_idempotent_outbound_send(
 
     # 3. Serialized full device sequence
     tap_sent = False
+    outcome_verified = False
     final_status = "failed"
     final_conf = "failed"
     err_code = ""
@@ -1631,6 +1632,104 @@ async def execute_idempotent_outbound_send(
         }
     safety_pause_needed = False
 
+    async def _persist_final_outbound() -> dict[str, Any] | None:
+        if safety_pause_needed:
+            await _escalate_safety_pause(
+                db,
+                sub_id=sub.id,
+                customer_name=cname,
+                customer_id=cust_id,
+                incoming_text=incoming_text,
+                error_code=err_code,
+                reason=err_detail,
+                actor=actor,
+                webhooks=webhooks,
+            )
+
+        async with db.session_factory() as session:
+            row = await session.get(WeChatCsOutboundMessage, outbound_id)
+            db_sub = await session.get(ServiceSubscription, sub.id)
+            now = utcnow()
+            if row is not None:
+                row.status = final_status
+                row.delivery_confidence = final_conf
+                row.error_code = err_code
+                row.error_detail = err_detail
+                row.verification_json = verification
+                row.updated_at = now
+                row.completed_at = now
+
+            if db_sub is not None:
+                cust = await session.get(WeChatCsCustomer, cust_id)
+                if final_status == "ui_displayed" and cust is not None:
+                    if incoming_text:
+                        cust.last_incoming_hash = compute_message_hash(cname, incoming_text)
+                        cust.last_incoming_text = incoming_text
+                    cust.last_reply_text = reply
+                    cust.last_message_at = now
+                    cust.message_count = int(cust.message_count or 0) + 1
+                    st = dict(db_sub.stats_json or {})
+                    st["replies_sent"] = int(st.get("replies_sent", 0)) + 1
+                    db_sub.stats_json = st
+
+                audit_status = (
+                    "ui_displayed"
+                    if final_status == "ui_displayed"
+                    else ("send_unknown" if final_status == "unknown" else ("cancelled_stale" if final_status == "cancelled_stale" else ("skipped_takeover" if final_status == "cancelled_takeover" else "failed")))
+                )
+                record_audit_log(
+                    session,
+                    sub=db_sub,
+                    actor=actor,
+                    device_id=dev_id,
+                    customer_name=cname,
+                    incoming_text=incoming_text,
+                    reply_text=reply,
+                    matched_rule_name=matched_rule_name,
+                    action_taken="reply_text",
+                    action_detail=err_detail or verification.get("post_send_ui_detail", ""),
+                    status=audit_status,
+                    client_request_id=req_id,
+                    outbound_id=outbound_id,
+                )
+                await append_channel_event(
+                    session,
+                    sub=db_sub,
+                    event_type="outbound_status",
+                    customer_name=cname,
+                    customer_id=cust.id if cust is not None else cust_id,
+                    direction="outbound",
+                    content_text=reply if final_status == "ui_displayed" else "",
+                    meta_json={
+                        "outbound_id": outbound_id,
+                        "client_request_id": req_id,
+                        "actor": actor,
+                        "status": final_status,
+                        "delivery_confidence": final_conf,
+                        "error_code": err_code,
+                        "wechat_clone_slot": db_sub.wechat_clone_slot or "primary",
+                        "binding_version": int(db_sub.binding_version or 1),
+                        "stable_contact_id": expected_cust_stable_id if require_verified_contact else "",
+                        "customer_ref": f"stable:{expected_cust_stable_id}" if (require_verified_contact and expected_cust_stable_id) else "",
+                        "stable_contact_id_verified": bool(require_verified_contact and verification.get("stable_contact_verified")),
+                        "identity_confidence": "verified_device" if (require_verified_contact and verification.get("stable_contact_verified")) else "unverified",
+                        **(
+                            {
+                                "handle_code": str(relay_authorization.get("handle_code") or ""),
+                                "operator_id": str(relay_authorization.get("operator_id") or ""),
+                                "binding_version": int(relay_authorization.get("binding_version") or cur_binding_ver),
+                                "relay_binding_version": int(relay_authorization.get("relay_binding_version") or 1),
+                                "takeover_version": int(relay_authorization.get("takeover_version") or cur_takeover_ver),
+                                "identity_confidence": str(relay_authorization.get("identity_confidence") or "unverified"),
+                            }
+                            if relay_authorization is not None
+                            else {}
+                        ),
+                    },
+                )
+            await session.commit()
+            return serialize_outbound_message(row) if row is not None else None
+
     try:
         async with device_exec_lock.serial_hold(dev_id, f"send:{sub.id}:{req_id}"):
             ok_open, open_code, open_reason, chat_obs = await smart_open_customer_chat(
@@ -1646,6 +1745,7 @@ async def execute_idempotent_outbound_send(
             if not ok_open:
                 err_code = open_code
                 err_detail = open_reason
+                outcome_verified = True
                 verification["chat_title_verified"] = False
                 if open_code in ("AMBIGUOUS_CUSTOMER", "TITLE_MISSING", "TITLE_MISMATCH"):
                     safety_pause_needed = True
@@ -1663,6 +1763,7 @@ async def execute_idempotent_outbound_send(
                         final_status = "cancelled_stale"
                         err_code = "BINDING_VERSION_MISMATCH"
                         err_detail = "执行发送前检测到账号绑定版本已变更，已中止发送"
+                        outcome_verified = True
                     elif require_verified_contact and (
                         not fresh_cust.stable_contact_verified
                         or (fresh_cust.stable_contact_id or "").strip() != expected_cust_stable_id
@@ -1672,6 +1773,7 @@ async def execute_idempotent_outbound_send(
                         final_status = "cancelled_stale"
                         err_code = "STABLE_CONTACT_UNVERIFIED"
                         err_detail = "执行发送前检测到联系人稳定微信号未核验或已变更，已中止发送"
+                        outcome_verified = True
                     elif relay_authorization is not None:
                         from app.services.wechat_operator_relay import verify_operator_relay_send_guard
 
@@ -1683,16 +1785,19 @@ async def execute_idempotent_outbound_send(
                             final_status = "cancelled_stale" if r_code in ("STALE_HANDLE", "BINDING_VERSION_MISMATCH", "RELAY_BINDING_MISMATCH", "TAKEOVER_VERSION_MISMATCH", "NOT_IN_TAKEOVER") else "cancelled_takeover"
                             err_code = r_code
                             err_detail = r_msg
+                            outcome_verified = True
                     elif fresh_cust.human_takeover or int(fresh_cust.takeover_version or 0) != cur_takeover_ver:
                         pre_tap_ok = False
                         final_status = "cancelled_takeover"
                         err_code = "HUMAN_TAKEOVER"
                         err_detail = "执行发送前检测到人工已接管，已中止发送"
+                        outcome_verified = True
                     if pre_tap_ok and expected_last_inbound_seq is not None and int(fresh_cust.last_inbound_seq or 0) > int(expected_last_inbound_seq):
                         pre_tap_ok = False
                         final_status = "cancelled_stale"
                         err_code = "STALE_DRAFT_NEW_INBOUND"
                         err_detail = "执行发送前检测到客户发来新消息，已中止发送"
+                        outcome_verified = True
                     if pre_tap_ok:
                         input_pos, send_pos = find_chat_input_and_send(chat_obs)
                         set_action: dict[str, Any] = {
@@ -1743,6 +1848,7 @@ async def execute_idempotent_outbound_send(
                             err_code = "SEND_RESULT_UNKNOWN"
                             err_detail = f"点击发送后通信异常({tap_exc})，发送结果未知，禁止盲目重发"
                             verification["tap_send_ok"] = None
+                            outcome_verified = True
                         else:
                             if tap_res.get("ok") is not True:
                                 final_status = "failed"
@@ -1750,6 +1856,7 @@ async def execute_idempotent_outbound_send(
                                 err_code = str(tap_res.get("error_code") or "SEND_TAP_FAILED")
                                 err_detail = str(tap_res.get("detail") or "点击发送按钮失败")
                                 verification["tap_send_ok"] = False
+                                outcome_verified = True
                             else:
                                 verification["tap_send_ok"] = True
                                 post_obs = unwrap_observation(tap_res)
@@ -1787,9 +1894,30 @@ async def execute_idempotent_outbound_send(
                                         err_code = "POST_SEND_VERIFY_INCONCLUSIVE"
                                         err_detail = v_detail
                                         verification["post_send_ui_visible"] = None
+                                    outcome_verified = True
                                 else:
                                     final_status = "accepted"
                                     final_conf = "accepted_only"
+                                    outcome_verified = True
+    except asyncio.CancelledError:
+        if not outcome_verified:
+            if tap_sent:
+                final_status = "unknown"
+                final_conf = "unknown"
+                err_code = "SEND_RESULT_UNKNOWN"
+                err_detail = "发送过程中连接中断，结果未知，禁止盲目重发"
+                verification["tap_send_ok"] = None
+            else:
+                final_status = "failed"
+                final_conf = "failed"
+                err_code = err_code or "WS_DISCONNECTED"
+                err_detail = err_detail or "设备连接中断，发送未发出已取消"
+        persist_task = asyncio.ensure_future(_persist_final_outbound())
+        try:
+            await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            await persist_task
+        raise
     except RuntimeError as exc:
         msg = str(exc)
         if msg.startswith("DEVICE_BUSY:"):
@@ -1813,7 +1941,7 @@ async def execute_idempotent_outbound_send(
             err_code,
             type(exc).__name__,
         )
-        if tap_sent and final_status not in ("ui_displayed", "failed"):
+        if tap_sent and not outcome_verified:
             final_status = "unknown"
             final_conf = "unknown"
             err_code = "SEND_RESULT_UNKNOWN"
@@ -1852,103 +1980,7 @@ async def execute_idempotent_outbound_send(
             err_code = "INTERNAL_SEND_ERROR"
             err_detail = "服务端发送处理异常，请稍后重试"
 
-    if safety_pause_needed:
-        await _escalate_safety_pause(
-            db,
-            sub_id=sub.id,
-            customer_name=cname,
-            customer_id=cust_id,
-            incoming_text=incoming_text,
-            error_code=err_code,
-            reason=err_detail,
-            actor=actor,
-            webhooks=webhooks,
-        )
-
-    # 4. Persist final outbound record, customer stats (only on ui_displayed), outbound event & audit log
-    async with db.session_factory() as session:
-        row = await session.get(WeChatCsOutboundMessage, outbound_id)
-        db_sub = await session.get(ServiceSubscription, sub.id)
-        now = utcnow()
-        if row is not None:
-            row.status = final_status
-            row.delivery_confidence = final_conf
-            row.error_code = err_code
-            row.error_detail = err_detail
-            row.verification_json = verification
-            row.updated_at = now
-            row.completed_at = now
-
-        if db_sub is not None:
-            cust = await session.get(WeChatCsCustomer, cust_id)
-            if final_status == "ui_displayed" and cust is not None:
-                if incoming_text:
-                    cust.last_incoming_hash = compute_message_hash(cname, incoming_text)
-                    cust.last_incoming_text = incoming_text
-                cust.last_reply_text = reply
-                cust.last_message_at = now
-                cust.message_count = int(cust.message_count or 0) + 1
-                st = dict(db_sub.stats_json or {})
-                st["replies_sent"] = int(st.get("replies_sent", 0)) + 1
-                db_sub.stats_json = st
-
-            audit_status = (
-                "ui_displayed"
-                if final_status == "ui_displayed"
-                else ("send_unknown" if final_status == "unknown" else ("cancelled_stale" if final_status == "cancelled_stale" else ("skipped_takeover" if final_status == "cancelled_takeover" else "failed")))
-            )
-            record_audit_log(
-                session,
-                sub=db_sub,
-                actor=actor,
-                device_id=dev_id,
-                customer_name=cname,
-                incoming_text=incoming_text,
-                reply_text=reply,
-                matched_rule_name=matched_rule_name,
-                action_taken="reply_text",
-                action_detail=err_detail or verification.get("post_send_ui_detail", ""),
-                status=audit_status,
-                client_request_id=req_id,
-                outbound_id=outbound_id,
-            )
-            await append_channel_event(
-                session,
-                sub=db_sub,
-                event_type="outbound_status",
-                customer_name=cname,
-                customer_id=cust.id if cust is not None else cust_id,
-                direction="outbound",
-                content_text=reply if final_status == "ui_displayed" else "",
-                meta_json={
-                    "outbound_id": outbound_id,
-                    "client_request_id": req_id,
-                    "actor": actor,
-                    "status": final_status,
-                    "delivery_confidence": final_conf,
-                    "error_code": err_code,
-                    "wechat_clone_slot": db_sub.wechat_clone_slot or "primary",
-                    "binding_version": int(db_sub.binding_version or 1),
-                    "stable_contact_id": expected_cust_stable_id if require_verified_contact else "",
-                    "customer_ref": f"stable:{expected_cust_stable_id}" if (require_verified_contact and expected_cust_stable_id) else "",
-                    "stable_contact_id_verified": bool(require_verified_contact and verification.get("stable_contact_verified")),
-                    "identity_confidence": "verified_device" if (require_verified_contact and verification.get("stable_contact_verified")) else "unverified",
-                    **(
-                        {
-                            "handle_code": str(relay_authorization.get("handle_code") or ""),
-                            "operator_id": str(relay_authorization.get("operator_id") or ""),
-                            "binding_version": int(relay_authorization.get("binding_version") or cur_binding_ver),
-                            "relay_binding_version": int(relay_authorization.get("relay_binding_version") or 1),
-                            "takeover_version": int(relay_authorization.get("takeover_version") or cur_takeover_ver),
-                            "identity_confidence": str(relay_authorization.get("identity_confidence") or "unverified"),
-                        }
-                        if relay_authorization is not None
-                        else {}
-                    ),
-                },
-            )
-        await session.commit()
-        serialized = serialize_outbound_message(row) if row is not None else None
+    serialized = await _persist_final_outbound()
 
     return {
         "ok": final_status in ("ui_displayed", "accepted"),

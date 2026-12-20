@@ -994,3 +994,383 @@ async def test_operator_history_never_falls_back_to_same_name_audit_logs_pg(pg_r
         assert "张伟审计日志旧消息" not in cmd1.response_text
     finally:
         await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_ws_disconnect_cancels_inflight_send_persists_unknown_and_blocks_new_ws_borrow_pg(pg_reg_env):
+    c: httpx.AsyncClient = pg_reg_env["client"]
+    hdr = pg_reg_env["hdr"]
+    mcp_hdr = pg_reg_env["mcp_hdr"]
+    sub_id = pg_reg_env["sub_id"]
+    db = pg_reg_env["db"]
+
+    await c.put(
+        "/api/v1/services/wechat-cs/operator-relay/config",
+        headers=hdr,
+        json={"subscription_id": sub_id, "enabled": True, "allow_simulated_identity": False},
+    )
+
+    phone1 = _SimRelayPhone(pg_reg_env["ws_url"], "dev-pg-reg-01", pg_reg_env["real_tok"], _real_caps())
+    phone1.contacts["wxid_wang_mgr"] = ("王经理", "wxid_wang_mgr")
+    phone1.contacts["wxid_lin_disc"] = ("林女士", "wxid_lin_disc")
+    await phone1.connect()
+    phone2 = None
+    phone3 = None
+    try:
+        pair = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/pairings",
+                headers=mcp_hdr,
+                json={"subscription_id": sub_id, "expected_operator_display_name": "王经理"},
+            )
+        ).json()
+        op_ctv = (
+            await phone1.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "manager",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "王经理",
+                    "pairing_code": pair["pairing_code"],
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_disc_mgr",
+                },
+                req_id="ctv_disc_mgr",
+            )
+        )["result"]
+        assert op_ctv["ok"] is True
+
+        tn = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/notices",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "kind": "binding_test_notice",
+                    "text": "断线收尾测试提醒",
+                    "client_request_id": "tn_disc_mgr",
+                },
+            )
+        ).json()
+        assert tn["ok"] is True
+
+        conf = (
+            await c.post(
+                f"/api/v1/services/wechat-cs/operator-relay/pairings/{pair['pairing']['id']}/confirm",
+                headers=mcp_hdr,
+                json={"subscription_id": sub_id, "admin_confirmed_receipt": True},
+            )
+        ).json()
+        assert conf["ok"] is True
+        cur_bv = int(conf["binding_version"])
+
+        cust_ctv = (
+            await phone1.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "customer",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "stable_contact_id": "wxid_lin_disc",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "林女士",
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_disc_cust",
+                },
+                req_id="ctv_disc_cust",
+            )
+        )["result"]
+        assert cust_ctv["ok"] is True
+
+        async with db.session_factory() as session:
+            sub = await session.get(ServiceSubscription, sub_id)
+            assert sub is not None
+            await issue_relay_handle(session, sub=sub, customer_ref="stable:wxid_lin_disc", round_seq_hint=61)
+            await session.commit()
+
+        op_live_ctv = (
+            await phone1.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "manager",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "王经理",
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_disc_mgr_live",
+                },
+                req_id="ctv_disc_mgr_live",
+            )
+        )["result"]
+
+        tk_ack = (
+            await phone1.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": cur_bv,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "role": "operator",
+                    "observed_header_title": "王经理",
+                    "source_proof": "a11y_verified_live_chat",
+                    "source_msg_id": "op_disc_tk_61",
+                    "content_text": "接管 061",
+                    "occurred_at": "2026-12-21T01:57:00Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "op_disc_tk_61",
+                    "contact_verification_id": op_live_ctv["contact_verification_id"],
+                },
+                req_id="op_disc_tk_61",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert tk_ack["ok"] is True
+
+        for _ in range(80):
+            await asyncio.sleep(0.05)
+            if any("已接管客户" in r[2] for r in phone1.sent_records):
+                break
+
+        tap_reached = asyncio.Event()
+        hold_tap = asyncio.Event()
+
+        async def _pause_on_tap(_frame):
+            tap_reached.set()
+            await hold_tap.wait()
+
+        phone1.on_tap_send_hook = _pause_on_tap
+
+        rep_ack = (
+            await phone1.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": cur_bv,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "role": "operator",
+                    "observed_header_title": "王经理",
+                    "source_proof": "a11y_verified_live_chat",
+                    "source_msg_id": "op_disc_rep_61",
+                    "content_text": "回 061 断线未知消息",
+                    "occurred_at": "2026-12-21T01:57:05Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "op_disc_rep_61",
+                    "contact_verification_id": op_live_ctv["contact_verification_id"],
+                },
+                req_id="op_disc_rep_61",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert rep_ack["ok"] is True
+        await asyncio.wait_for(tap_reached.wait(), timeout=10.0)
+
+        phone2 = _SimRelayPhone(pg_reg_env["ws_url"], "dev-pg-reg-01", pg_reg_env["real_tok"], _real_caps())
+        phone2.contacts["wxid_wang_mgr"] = ("王经理", "wxid_wang_mgr")
+        phone2.contacts["wxid_lin_disc"] = ("林女士", "wxid_lin_disc")
+        await phone2.connect()
+        hold_tap.set()
+
+        out_row = None
+        cmd_row = None
+        for _ in range(80):
+            await asyncio.sleep(0.05)
+            async with db.session_factory() as session:
+                out_row = (
+                    await session.execute(
+                        select(WeChatCsOutboundMessage)
+                        .where(
+                            WeChatCsOutboundMessage.subscription_id == sub_id,
+                            WeChatCsOutboundMessage.reply_text == "断线未知消息",
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                cmd_row = (
+                    await session.execute(
+                        select(WeChatCsOperatorCommand)
+                        .where(
+                            WeChatCsOperatorCommand.subscription_id == sub_id,
+                            WeChatCsOperatorCommand.source_msg_id == "op_disc_rep_61",
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+            if out_row is not None and out_row.status != "accepted" and cmd_row is not None:
+                break
+        assert out_row is not None
+        assert out_row.status == "unknown"
+        assert out_row.error_code == "SEND_RESULT_UNKNOWN"
+        assert cmd_row is not None
+        assert cmd_row.status == "send_unknown"
+        assert phone2.received_rpcs == []
+
+        op_live_ctv2 = (
+            await phone2.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "manager",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "王经理",
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_disc_mgr_live_2",
+                },
+                req_id="ctv_disc_mgr_live_2",
+            )
+        )["result"]
+
+        replay_ack = (
+            await phone2.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": cur_bv,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "role": "operator",
+                    "observed_header_title": "王经理",
+                    "source_proof": "a11y_verified_live_chat",
+                    "source_msg_id": "op_disc_rep_61",
+                    "content_text": "回 061 断线未知消息",
+                    "occurred_at": "2026-12-21T01:57:05Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "op_disc_rep_61",
+                    "contact_verification_id": op_live_ctv2["contact_verification_id"],
+                },
+                req_id="op_disc_rep_61_replay",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert replay_ack["ok"] is False
+        assert replay_ack["deduplicated"] is True
+        assert replay_ack["status"] == "deduplicated"
+        assert replay_ack["error_code"] == "SEND_RESULT_UNKNOWN"
+        assert phone2.sent_records == []
+
+        http_replay = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "client_request_id": out_row.client_request_id,
+                    "customer_ref": "stable:wxid_lin_disc",
+                    "reply_text": "断线未知消息",
+                },
+            )
+        ).json()
+        assert http_replay["ok"] is False
+        assert http_replay["idempotent_replay"] is True
+        assert http_replay["outbound"]["status"] == "unknown"
+        assert http_replay["outbound"]["retry_allowed"] is False
+        assert phone2.sent_records == []
+
+        open_reached = asyncio.Event()
+        hold_open = asyncio.Event()
+
+        async def _pause_on_open(frame):
+            if frame.get("method") == "action.exec" and ((frame.get("params") or {}).get("action") or {}).get("type") == "open_app":
+                open_reached.set()
+                await hold_open.wait()
+
+        phone2.on_rpc_hook = _pause_on_open
+
+        rep2_ack = (
+            await phone2.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": cur_bv,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "role": "operator",
+                    "observed_header_title": "王经理",
+                    "source_proof": "a11y_verified_live_chat",
+                    "source_msg_id": "op_disc_rep_61_pretap",
+                    "content_text": "回 061 击前断线消息",
+                    "occurred_at": "2026-12-21T01:57:10Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "op_disc_rep_61_pretap",
+                    "contact_verification_id": op_live_ctv2["contact_verification_id"],
+                },
+                req_id="op_disc_rep_61_pretap",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert rep2_ack["ok"] is True
+        await asyncio.wait_for(open_reached.wait(), timeout=10.0)
+
+        phone3 = _SimRelayPhone(pg_reg_env["ws_url"], "dev-pg-reg-01", pg_reg_env["real_tok"], _real_caps())
+        await phone3.connect()
+        hold_open.set()
+
+        out_pre = None
+        for _ in range(80):
+            await asyncio.sleep(0.05)
+            async with db.session_factory() as session:
+                out_pre = (
+                    await session.execute(
+                        select(WeChatCsOutboundMessage)
+                        .where(
+                            WeChatCsOutboundMessage.subscription_id == sub_id,
+                            WeChatCsOutboundMessage.reply_text == "击前断线消息",
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+            if out_pre is not None and out_pre.status != "accepted":
+                break
+        assert out_pre is not None
+        assert out_pre.status == "failed"
+        assert phone3.received_rpcs == []
+    finally:
+        await phone1.close()
+        if phone2 is not None:
+            await phone2.close()
+        if phone3 is not None:
+            await phone3.close()
