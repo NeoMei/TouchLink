@@ -171,7 +171,39 @@ object WeChatChatBackfillVerifier {
         "开启了朋友验证",
     )
 
-    private val GROUP_MARKERS = listOf("群公告", "群聊", "群成员", "@所有人")
+    private val GROUP_HEADER_EXACT = setOf("群聊", "群公告", "群成员", "未命名群聊", "发起群聊")
+    private val GROUP_HEADER_SUBTITLE_REGEX = Regex("^[\\(（]\\d+[\\)）]$|^[\\(（]?\\d+人[\\)）]?$")
+    private val GROUP_SYSTEM_BANNER_MARKERS = listOf(
+        "加入了群聊",
+        "加入群聊",
+        "移出了群聊",
+        "退出群聊",
+        "修改群名为",
+        "成为新群主",
+        "开启了群聊邀请确认",
+        "发起了群收款",
+        "邀请你加入了群",
+        "扫描二维码加入群",
+        "群公告",
+        "群待办",
+        "群接龙",
+        "群直播",
+    )
+    private val GROUP_STRUCTURE_MARKERS = listOf(
+        "群公告",
+        "群成员",
+        "群待办",
+        "群接龙",
+        "群直播",
+        "群收款",
+        "选择提醒的人",
+        "有人@我",
+        "有人@你",
+        "@所有人",
+        "群聊",
+    )
+    private val GROUP_MENTION_PILL_TEXTS = setOf("有人@我", "[有人@我]", "有人@你", "[有人@你]")
+    private val GROUP_ROLE_BADGES = setOf("群主", "管理员")
     private val ME_TAB_WXID_REGEX = Regex("(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*([A-Za-z][A-Za-z0-9_-]{3,63})", RegexOption.IGNORE_CASE)
     private val WECHAT_ID_LABEL_PREFIX_REGEX = Regex("^(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*(.+)$", RegexOption.IGNORE_CASE)
     private val NICKNAME_LINE_REGEX = Regex("^(?:昵称|Nickname)\\s*[:：]\\s*(.+)$", RegexOption.IGNORE_CASE)
@@ -752,6 +784,7 @@ object WeChatChatBackfillVerifier {
             verifiedWechatId = guardDecision.observedWechatId.ifBlank { expectedWechatId.trim() },
             sourceMode = "real_device_a11y",
             alreadyCapturedKeys = alreadyCapturedKeys,
+            rawNodes = input.nodes,
         )
     }
 
@@ -762,6 +795,7 @@ object WeChatChatBackfillVerifier {
         return parseVisiblePrivateChat(
             boxes = nodesToVisibleBoxes(nodes),
             requiredTargetName = requiredTargetName,
+            rawNodes = nodes,
         )
     }
 
@@ -888,7 +922,7 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        if (WeChatInAppAccountDetector.isGroupChatTitle(targetCustomerName) || GROUP_MARKERS.any { targetCustomerName.contains(it) }) {
+        if (isGroupHeaderTitle(targetCustomerName)) {
             return ChatBackfillExtractResult(
                 ok = false,
                 errorCode = "GROUP_CHAT_FORBIDDEN",
@@ -1122,6 +1156,7 @@ object WeChatChatBackfillVerifier {
         boxes: List<VisibleTextBox>,
         requiredTargetName: String?,
         hasUncertainInboundBoundary: Boolean = false,
+        rawNodes: List<UiNodeSummary> = emptyList(),
     ): ParsedPrivateChatScreen {
         val headerCandidates = boxes
             .filter { box ->
@@ -1143,7 +1178,7 @@ object WeChatChatBackfillVerifier {
         }
 
         for (h in headerCandidates) {
-            if (WeChatInAppAccountDetector.isGroupChatTitle(h.text) || GROUP_MARKERS.any { h.text.contains(it) }) {
+            if (isGroupHeaderTitle(h.text) || GROUP_HEADER_SUBTITLE_REGEX.matches(h.text.trim())) {
                 return ParsedPrivateChatScreen(
                     ok = false,
                     errorCode = "GROUP_CHAT_FORBIDDEN",
@@ -1152,6 +1187,15 @@ object WeChatChatBackfillVerifier {
                     isGroupDetected = true,
                 )
             }
+        }
+        detectGroupHeaderFromBoxes(headerCandidates)?.let { groupTitle ->
+            return ParsedPrivateChatScreen(
+                ok = false,
+                errorCode = "GROUP_CHAT_FORBIDDEN",
+                errorReasonZh = "检测到当前为微信群聊，仅支持单个私聊窗口",
+                observedHeaderTitle = groupTitle,
+                isGroupDetected = true,
+            )
         }
 
         val primaryHeader: String
@@ -1199,6 +1243,18 @@ object WeChatChatBackfillVerifier {
             }
             .sortedWith(compareBy<VisibleTextBox> { it.bounds[1] }.thenBy { it.bounds[0] })
 
+        if (detectGroupUiStructureInBoxes(messageCandidates, maxBubbleY) ||
+            hasGroupA11yNodeStructure(rawNodes, maxBubbleY)
+        ) {
+            return ParsedPrivateChatScreen(
+                ok = false,
+                errorCode = "GROUP_CHAT_FORBIDDEN",
+                errorReasonZh = "聊天界面结构发现群聊特征，已中止单聊采集",
+                observedHeaderTitle = primaryHeader,
+                isGroupDetected = true,
+            )
+        }
+
         val parsedItems = mutableListOf<ParsedChatItem>()
         var currentSectionTime = ""
         var hasLowConfidenceInbound = false
@@ -1206,15 +1262,6 @@ object WeChatChatBackfillVerifier {
         for (box in messageCandidates) {
             val txt = box.text.trim()
             if (txt.isEmpty()) continue
-            if (txt in GROUP_MARKERS || GROUP_MARKERS.any { txt.startsWith(it) }) {
-                return ParsedPrivateChatScreen(
-                    ok = false,
-                    errorCode = "GROUP_CHAT_FORBIDDEN",
-                    errorReasonZh = "聊天正文区发现群聊特征，已中止单聊采集",
-                    observedHeaderTitle = primaryHeader,
-                    isGroupDetected = true,
-                )
-            }
 
             if (SYSTEM_NOTICE_PREFIXES.any { txt.contains(it) }) {
                 parsedItems.add(
@@ -1312,11 +1359,13 @@ object WeChatChatBackfillVerifier {
         alreadyCapturedKeys: Set<String>,
         hasUncertainInboundBoundary: Boolean = false,
         conservativeManagerMode: Boolean = false,
+        rawNodes: List<UiNodeSummary> = emptyList(),
     ): ChatBackfillExtractResult {
         val parsed = parseVisiblePrivateChat(
             boxes = boxes,
             requiredTargetName = targetCustomerName,
             hasUncertainInboundBoundary = hasUncertainInboundBoundary,
+            rawNodes = rawNodes,
         )
         if (!parsed.ok) {
             return ChatBackfillExtractResult(
@@ -1414,6 +1463,154 @@ object WeChatChatBackfillVerifier {
             skippedSystemCount = skippedSystem,
             isGroupDetected = false,
         )
+    }
+
+    internal fun isGroupHeaderTitle(title: String?): Boolean {
+        val clean = title?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        if (WeChatInAppAccountDetector.isGroupChatTitle(clean)) return true
+        if (clean in GROUP_HEADER_EXACT) return true
+        if (clean.startsWith("群聊(") || clean.startsWith("群聊（")) return true
+        return false
+    }
+
+    private fun hasGroupA11yNodeStructure(nodes: List<UiNodeSummary>, maxBubbleY: Int): Boolean {
+        if (nodes.isEmpty()) return false
+        return nodes.any { n ->
+            if (n.bounds.size != 4) return@any false
+            val cy = (n.bounds[1] + n.bounds[3]) / 2
+            val inHeader = cy in 25..148 && (
+                n.desc.contains("群聊信息") ||
+                    n.desc.contains("群成员") ||
+                    n.res.contains("chatroom", ignoreCase = true)
+                )
+            val inBody = !n.flags.contains("editable") &&
+                n.bounds[1] in 148..maxBubbleY &&
+                (n.res.contains("chatroom", ignoreCase = true) || n.res.contains("group_notice", ignoreCase = true))
+            inHeader || inBody
+        }
+    }
+
+    internal fun detectGroupChatInA11yNodes(
+        nodes: List<UiNodeSummary>,
+        headerNodes: List<UiNodeSummary>,
+    ): String? {
+        val headerBoxes = headerNodes.map { n ->
+            VisibleTextBox(text = n.text.trim(), cls = n.cls, bounds = n.bounds)
+        }
+        for (h in headerBoxes) {
+            if (isGroupHeaderTitle(h.text) || GROUP_HEADER_SUBTITLE_REGEX.matches(h.text.trim())) {
+                return h.text
+            }
+        }
+        detectGroupHeaderFromBoxes(headerBoxes)?.let { return it }
+        val hasGroupTopNode = nodes.any { n ->
+            if (n.bounds.size != 4) return@any false
+            val cy = (n.bounds[1] + n.bounds[3]) / 2
+            cy in 25..148 && (
+                n.desc.contains("群聊信息") ||
+                    n.desc.contains("群成员") ||
+                    n.res.contains("chatroom", ignoreCase = true)
+                )
+        }
+        if (hasGroupTopNode) {
+            return headerBoxes.firstOrNull()?.text.orEmpty()
+        }
+        val inputTopY = nodes
+            .filter { n ->
+                n.bounds.size == 4 && n.bounds[1] >= 520 &&
+                    (n.flags.contains("editable") || n.text.trim() in setOf("发送", "Send", "按住 说话"))
+            }
+            .minOfOrNull { it.bounds[1] } ?: 870
+        val maxBubbleY = minOf(870, inputTopY - 8)
+        val hasGroupResNode = nodes.any { n ->
+            n.bounds.size == 4 &&
+                !n.flags.contains("editable") &&
+                n.bounds[1] in 148..maxBubbleY &&
+                (n.res.contains("chatroom", ignoreCase = true) || n.res.contains("group_notice", ignoreCase = true))
+        }
+        if (hasGroupResNode) {
+            return headerBoxes.firstOrNull()?.text.orEmpty()
+        }
+        val bodyBoxes = nodesToVisibleBoxes(nodes).filter { b ->
+            b.bounds[1] >= 148 && b.bounds[3] <= maxBubbleY &&
+                b.text !in NON_MESSAGE_CHROME &&
+                !NEW_MSG_PILL_REGEX.matches(b.text)
+        }
+        if (detectGroupUiStructureInBoxes(bodyBoxes, maxBubbleY)) {
+            return headerBoxes.firstOrNull()?.text.orEmpty()
+        }
+        return null
+    }
+
+    private fun detectGroupHeaderFromBoxes(headerBoxes: List<VisibleTextBox>): String? {
+        if (headerBoxes.isEmpty()) return null
+        val rows = mutableListOf<MutableList<VisibleTextBox>>()
+        for (h in headerBoxes.sortedWith(compareBy<VisibleTextBox> { it.bounds[1] }.thenBy { it.bounds[0] })) {
+            val cy = (h.bounds[1] + h.bounds[3]) / 2
+            val targetRow = rows.firstOrNull { row ->
+                val rowCy = (row.first().bounds[1] + row.first().bounds[3]) / 2
+                abs(rowCy - cy) <= 25
+            }
+            if (targetRow != null) {
+                targetRow.add(h)
+            } else {
+                rows.add(mutableListOf(h))
+            }
+        }
+        for (row in rows) {
+            val joined = row.sortedBy { it.bounds[0] }.joinToString("") { it.text.trim() }
+            if (isGroupHeaderTitle(joined)) {
+                return joined
+            }
+        }
+        return null
+    }
+
+    private fun detectGroupUiStructureInBoxes(
+        bodyBoxes: List<VisibleTextBox>,
+        maxBubbleY: Int,
+    ): Boolean {
+        if (bodyBoxes.isEmpty()) return false
+        for (box in bodyBoxes) {
+            val txt = box.text.trim()
+            if (txt.isEmpty()) continue
+            val side = classifySide(box.bounds)
+            if (side == ChatBubbleSide.CENTER_SYSTEM && GROUP_SYSTEM_BANNER_MARKERS.any { txt.contains(it) }) {
+                return true
+            }
+            if (box.bounds[1] in 148..maxBubbleY &&
+                box.bounds[2] >= 900 &&
+                box.bounds[0] >= 560 &&
+                txt in GROUP_MENTION_PILL_TEXTS
+            ) {
+                return true
+            }
+            if (side != ChatBubbleSide.LEFT_INBOUND && side != ChatBubbleSide.RIGHT_SELF) {
+                val isWidePinnedBar = box.bounds[1] in 148..250 && box.bounds[0] <= 180 && box.bounds[2] >= 820
+                if (isWidePinnedBar && GROUP_STRUCTURE_MARKERS.any { txt.contains(it) }) {
+                    return true
+                }
+                if (GROUP_STRUCTURE_MARKERS.any { txt == it || txt.startsWith("$it：") || txt.startsWith("$it:") }) {
+                    return true
+                }
+            }
+        }
+        for (badge in bodyBoxes) {
+            val bTxt = badge.text.trim()
+            if (bTxt !in GROUP_ROLE_BADGES) continue
+            if (badge.bounds[0] !in 120..240 || (badge.bounds[2] - badge.bounds[0]) > 115) continue
+            val bCy = (badge.bounds[1] + badge.bounds[3]) / 2
+            val hasRowPeer = bodyBoxes.any { peer ->
+                if (peer === badge) return@any false
+                val pCy = (peer.bounds[1] + peer.bounds[3]) / 2
+                abs(pCy - bCy) <= 12 &&
+                    peer.bounds[0] >= badge.bounds[2] - 4 &&
+                    peer.bounds[0] <= 620
+            }
+            if (hasRowPeer) return true
+        }
+        return false
     }
 
     private fun normalizeTitle(raw: String): String = raw.trim().replace(Regex("\\s+"), " ").lowercase()

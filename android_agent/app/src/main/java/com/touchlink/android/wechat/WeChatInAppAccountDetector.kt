@@ -42,7 +42,6 @@ object WeChatInAppAccountDetector {
     ) + PROFILE_ACTION_LANDMARKS
     private val WECHAT_ID_LABEL_PREFIX_REGEX = Regex("^(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*(.+)$", RegexOption.IGNORE_CASE)
     private val NICKNAME_LINE_REGEX = Regex("^(?:昵称|Nickname)\\s*[:：]\\s*(.+)$", RegexOption.IGNORE_CASE)
-    private val GROUP_TEXT_MARKERS = listOf("群公告", "群聊", "群成员", "@所有人")
     private val NON_CHAT_HEADER_LABELS = setOf(
         "返回",
         "Navigate up",
@@ -357,30 +356,15 @@ object WeChatInAppAccountDetector {
             )
         }
 
-        for (h in headerCandidates) {
-            val ht = h.text.trim()
-            if (isGroupChatTitle(ht) || GROUP_TEXT_MARKERS.any { ht.contains(it) }) {
-                return PrivateChatAnchorResult(
-                    isPrivateChat = false,
-                    chatTitle = ht,
-                    isGroup = true,
-                    errorCode = "GROUP_CHAT_FORBIDDEN",
-                    reasonZh = "检测到群聊「$ht」，仅支持单人私聊核验",
-                )
-            }
-        }
-
-        val bodyGroupHit = nodes.any { n ->
-            n.bounds.size == 4 && n.bounds[1] in 148..870 &&
-                GROUP_TEXT_MARKERS.any { n.text.contains(it) }
-        }
-        if (bodyGroupHit) {
+        val groupHitTitle = WeChatChatBackfillVerifier.detectGroupChatInA11yNodes(nodes, headerCandidates)
+        if (groupHitTitle != null) {
+            val shown = groupHitTitle.ifBlank { headerCandidates.first().text.trim() }
             return PrivateChatAnchorResult(
                 isPrivateChat = false,
-                chatTitle = headerCandidates.first().text.trim(),
+                chatTitle = shown,
                 isGroup = true,
                 errorCode = "GROUP_CHAT_FORBIDDEN",
-                reasonZh = "聊天内容区包含群聊标识，已拒绝核验",
+                reasonZh = "检测到群聊「$shown」，仅支持单人私聊核验",
             )
         }
 

@@ -922,4 +922,138 @@ class WeChatOcrLiveVerificationTest {
         val cmd1 = liveEngine.peekNextPending()!!
         assertEquals("接管当前客户", cmd1.contentText)
     }
+
+    @Test
+    fun groupChatUsesTitleBarAndStructureNotCustomerTextAcrossOcrAndA11y() {
+        val engine = newGuardEngine()
+        val meOcr = WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+            listOf(
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(240, 220, 690, 265)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            ),
+            expectedWechatId = "wxid_cs_primary",
+        )
+        assertTrue(meOcr.ok)
+        val ocrGuard = engine.verifyPrimaryFromLocalOcr(meOcr.observedWechatId, windowId = 72, nowMs = 60_000L)
+        assertTrue(ocrGuard.allowed)
+
+        val privateChatWithGroupWordBubblesOcr = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("群聊里大家都在问这个怎么买", intArrayOf(150, 220, 680, 265)),
+            OcrLineBlock("群聊", intArrayOf(150, 295, 280, 340)),
+            OcrLineBlock("群公告发我看下", intArrayOf(150, 370, 460, 415)),
+            OcrLineBlock("@所有人 那个活动还在吗", intArrayOf(150, 445, 580, 490)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val ocrAnchor = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(privateChatWithGroupWordBubblesOcr)
+        assertTrue(ocrAnchor.reasonZh, ocrAnchor.isPrivateChat)
+        assertFalse(ocrAnchor.isGroup)
+        assertEquals(
+            listOf("群聊里大家都在问这个怎么买", "群聊", "群公告发我看下", "@所有人 那个活动还在吗"),
+            ocrAnchor.inboundTexts,
+        )
+        val ocrBackfill = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = privateChatWithGroupWordBubblesOcr,
+            targetCustomerName = "林女士",
+            guardDecision = ocrGuard,
+            expectedWechatId = "wxid_cs_primary",
+        )
+        assertTrue(ocrBackfill.errorReasonZh, ocrBackfill.ok)
+        assertEquals(4, ocrBackfill.inboundMessages.size)
+
+        val privateChatWithGroupWordBubblesNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "林女士", "", intArrayOf(380, 55, 620, 110), emptyList()),
+            UiNodeSummary(2, "TextView", "", "群聊里大家都在问这个怎么买", "", intArrayOf(150, 220, 680, 265), emptyList()),
+            UiNodeSummary(3, "TextView", "", "群聊", "", intArrayOf(150, 295, 280, 340), emptyList()),
+            UiNodeSummary(4, "TextView", "", "群公告发我看下", "", intArrayOf(150, 370, 460, 415), emptyList()),
+            UiNodeSummary(5, "TextView", "", "@所有人 那个活动还在吗", "", intArrayOf(150, 445, 580, 490), emptyList()),
+            UiNodeSummary(6, "EditText", "", "", "", intArrayOf(120, 880, 760, 960), listOf("editable"), hint = "输入消息"),
+            UiNodeSummary(7, "Button", "", "发送", "", intArrayOf(800, 880, 960, 960), listOf("clickable")),
+        )
+        val a11yAnchor = WeChatInAppAccountDetector.detectPrivateChatState(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            nodes = privateChatWithGroupWordBubblesNodes,
+        )
+        assertTrue(a11yAnchor.reasonZh, a11yAnchor.isPrivateChat)
+        assertFalse(a11yAnchor.isGroup)
+        assertEquals(
+            listOf("群聊里大家都在问这个怎么买", "群聊", "群公告发我看下", "@所有人 那个活动还在吗"),
+            a11yAnchor.inboundTexts,
+        )
+        val a11yParsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromNodes(
+            nodes = privateChatWithGroupWordBubblesNodes,
+            requiredTargetName = "林女士",
+        )
+        assertTrue(a11yParsed.errorReasonZh, a11yParsed.ok)
+        assertFalse(a11yParsed.isGroupDetected)
+
+        val splitHeaderOcr = listOf(
+            OcrLineBlock("VIP客户群", intArrayOf(300, 55, 540, 110)),
+            OcrLineBlock("(6)", intArrayOf(545, 55, 630, 110)),
+            OcrLineBlock("你好", intArrayOf(150, 230, 320, 280)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val splitHeaderAnchor = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(splitHeaderOcr)
+        assertFalse(splitHeaderAnchor.isPrivateChat)
+        assertTrue(splitHeaderAnchor.isGroup)
+        assertEquals("GROUP_CHAT_FORBIDDEN", splitHeaderAnchor.errorCode)
+
+        val centeredGroupBannerOcr = listOf(
+            OcrLineBlock("项目沟通", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("张三邀请李四加入了群聊", intArrayOf(240, 175, 760, 215)),
+            OcrLineBlock("欢迎进群", intArrayOf(150, 250, 420, 300)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val centeredBannerAnchor = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(centeredGroupBannerOcr)
+        assertFalse(centeredBannerAnchor.isPrivateChat)
+        assertTrue(centeredBannerAnchor.isGroup)
+        assertEquals("GROUP_CHAT_FORBIDDEN", centeredBannerAnchor.errorCode)
+
+        val centeredGroupBannerA11y = WeChatInAppAccountDetector.detectPrivateChatState(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            nodes = listOf(
+                UiNodeSummary(1, "TextView", "", "项目沟通", "", intArrayOf(380, 55, 620, 110), emptyList()),
+                UiNodeSummary(2, "TextView", "", "张三邀请李四加入了群聊", "", intArrayOf(240, 175, 760, 215), emptyList()),
+                UiNodeSummary(3, "TextView", "", "欢迎进群", "", intArrayOf(150, 250, 420, 300), emptyList()),
+                UiNodeSummary(4, "Button", "", "发送", "", intArrayOf(800, 880, 960, 960), listOf("clickable")),
+            ),
+        )
+        assertFalse(centeredGroupBannerA11y.isPrivateChat)
+        assertTrue(centeredGroupBannerA11y.isGroup)
+        assertEquals("GROUP_CHAT_FORBIDDEN", centeredGroupBannerA11y.errorCode)
+
+        val pinnedNoticeAndBadgeOcr = listOf(
+            OcrLineBlock("项目沟通", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("群公告：明天上午十点开会", intArrayOf(80, 160, 920, 215)),
+            OcrLineBlock("群主", intArrayOf(140, 240, 220, 275)),
+            OcrLineBlock("张总", intArrayOf(230, 240, 340, 275)),
+            OcrLineBlock("收到请回复", intArrayOf(150, 290, 420, 340)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val pinnedAnchor = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(pinnedNoticeAndBadgeOcr)
+        assertFalse(pinnedAnchor.isPrivateChat)
+        assertTrue(pinnedAnchor.isGroup)
+        assertEquals("GROUP_CHAT_FORBIDDEN", pinnedAnchor.errorCode)
+
+        val mentionPillNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "项目沟通", "", intArrayOf(380, 55, 620, 110), emptyList()),
+            UiNodeSummary(2, "TextView", "", "[有人@我]", "", intArrayOf(760, 200, 960, 255), emptyList()),
+            UiNodeSummary(3, "TextView", "", "收到", "", intArrayOf(150, 290, 320, 340), emptyList()),
+            UiNodeSummary(4, "Button", "", "发送", "", intArrayOf(800, 880, 960, 960), listOf("clickable")),
+        )
+        val mentionPillA11y = WeChatInAppAccountDetector.detectPrivateChatState(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            nodes = mentionPillNodes,
+        )
+        assertFalse(mentionPillA11y.isPrivateChat)
+        assertTrue(mentionPillA11y.isGroup)
+        assertEquals("GROUP_CHAT_FORBIDDEN", mentionPillA11y.errorCode)
+        val mentionPillParsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromNodes(mentionPillNodes)
+        assertFalse(mentionPillParsed.ok)
+        assertTrue(mentionPillParsed.isGroupDetected)
+        assertEquals("GROUP_CHAT_FORBIDDEN", mentionPillParsed.errorCode)
+    }
 }
