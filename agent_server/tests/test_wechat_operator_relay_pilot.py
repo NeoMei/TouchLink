@@ -1522,3 +1522,207 @@ async def test_operator_history_utf16_pagination_emoji_safety_and_inbound_summar
         assert len(phone.sent_records) == sent_before_too_long
     finally:
         await phone.detach()
+
+
+@pytest.mark.asyncio
+async def test_operator_receipt_redacted_12digit_name_budget_and_history_pagination(relay_env):
+    from app.services.wechat_cs_channel import _utf16_unit_len
+    from app.services.wechat_cs_engine import redact_sensitive_text
+    from app.services.wechat_operator_relay import (
+        _fit_operator_receipt_with_name,
+        _format_history_receipt,
+        build_customer_history_report,
+        forward_customer_inbound_to_operator,
+    )
+
+    sub_id = relay_env["sub_id"]
+    db: DatabaseManager = relay_env["db"]
+    hub = relay_env["ws_hub"]
+    await _enable_simulated_operator(relay_env, allow_sim=True)
+
+    raw_name = "123456789012"
+    masked_name = "1234********9012"
+    long_zh_body = "一二三四五六七八九十" * 30
+    assert len(long_zh_body) == 300
+
+    fitted_boundary = _fit_operator_receipt_with_name("[037] 客户「", raw_name, "」" + ("甲" * 218))
+    assert _utf16_unit_len(redact_sensitive_text(fitted_boundary)) <= 239
+    assert raw_name not in fitted_boundary
+
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        assert sub is not None
+        cust = WeChatCsCustomer(
+            subscription_id=sub_id,
+            user_id=sub.user_id,
+            customer_name=raw_name,
+            customer_key="cust_12digit_budget",
+            human_takeover=True,
+            assigned_owner="human:op_wang",
+        )
+        session.add(cust)
+        await session.flush()
+        session.add(
+            WeChatCsInboundEvent(
+                subscription_id=sub_id,
+                user_id=sub.user_id,
+                tenant_id=sub.tenant_id,
+                seq=601,
+                event_type="inbound_message",
+                customer_id=cust.id,
+                customer_name=raw_name,
+                content_text=long_zh_body,
+                source_msg_id="digit12_in_601",
+                dedupe_key="digit12_in_dk_601",
+                direction="inbound",
+            )
+        )
+        handle = await issue_relay_handle(
+            session,
+            sub=sub,
+            customer_name=raw_name,
+            round_seq_hint=37,
+        )
+        handle.status = "active_takeover"
+        handle.operator_id = "op_wang"
+        handle.takeover_version = int(cust.takeover_version or 0)
+        await session.commit()
+        assert handle.handle_code == "037"
+
+        rep_1 = await build_customer_history_report(
+            session,
+            sub=sub,
+            cust=cust,
+            page=1,
+            handle_code="037",
+        )
+        assert rep_1["customer_name"] == raw_name
+        assert rep_1["total_pages"] >= 2
+        recovered_parts: list[str] = []
+        for p in range(1, rep_1["total_pages"] + 1):
+            rep_p = await build_customer_history_report(
+                session,
+                sub=sub,
+                cust=cust,
+                page=p,
+                handle_code="037",
+            )
+            txt_p = _format_history_receipt("037", rep_p)
+            assert _utf16_unit_len(txt_p) <= 239
+            assert _utf16_unit_len(redact_sensitive_text(txt_p)) <= 239
+            assert masked_name in txt_p
+            assert raw_name not in txt_p
+            for pm in rep_p["page_messages"]:
+                recovered_parts.append(pm["text"])
+        assert "".join(recovered_parts) == long_zh_body
+
+    phone = _RoutingSimulatedAndroidWs(hub, "dev-cs-01")
+    await phone.attach()
+    try:
+        def _op_payload(src_id: str) -> dict[str, Any]:
+            return {
+                "clone_slot": "primary",
+                "sender_wechat_id": "wxid_wang_mgr",
+                "source_msg_id": src_id,
+                "identity_confidence": "simulated",
+            }
+
+        fwd_long = await forward_customer_inbound_to_operator(
+            db,
+            hub,
+            sub_id=sub_id,
+            customer_id=cust.id,
+            customer_name=raw_name,
+            incoming_text=long_zh_body,
+            inbound_seq=602,
+            deliver_to_device=True,
+        )
+        assert fwd_long is not None
+        assert fwd_long["delivery_status"] == "ui_displayed"
+        assert _utf16_unit_len(fwd_long["text"]) <= 239
+        assert masked_name in fwd_long["text"]
+        assert raw_name not in fwd_long["text"]
+
+        boundary_body = "甲" * 206
+        fwd_boundary = await forward_customer_inbound_to_operator(
+            db,
+            hub,
+            sub_id=sub_id,
+            customer_id=cust.id,
+            customer_name=raw_name,
+            incoming_text=boundary_body,
+            inbound_seq=603,
+            deliver_to_device=True,
+        )
+        assert fwd_boundary is not None
+        assert fwd_boundary["delivery_status"] == "ui_displayed"
+        assert _utf16_unit_len(fwd_boundary["text"]) <= 239
+        assert masked_name in fwd_boundary["text"]
+        assert raw_name not in fwd_boundary["text"]
+
+        for p in range(1, rep_1["total_pages"] + 1):
+            before = len(phone.sent_records)
+            cmd_txt = "记录 037" if p == 1 else f"记录 037 {p}"
+            await record_device_notification_event(
+                db,
+                device_id="dev-cs-01",
+                pkg="com.tencent.mm",
+                title="王经理",
+                text=cmd_txt,
+                payload=_op_payload(f"notif_12d_hist_{p}"),
+                ws_hub=hub,
+            )
+            assert len(phone.sent_records) == before + 1
+            sent_target, sent_txt = phone.sent_records[-1]
+            assert sent_target == "王经理"
+            assert _utf16_unit_len(sent_txt) <= 239
+            assert masked_name in sent_txt
+            assert raw_name not in sent_txt
+
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="接管 037",
+            payload=_op_payload("notif_12d_tk"),
+            ws_hub=hub,
+        )
+        assert phone.sent_records[-1][0] == "王经理"
+        assert _utf16_unit_len(phone.sent_records[-1][1]) <= 239
+        assert masked_name in phone.sent_records[-1][1]
+        assert raw_name not in phone.sent_records[-1][1]
+
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="回 037 123456789012你好，订单已安排",
+            payload=_op_payload("notif_12d_rep"),
+            ws_hub=hub,
+        )
+        cust_msgs = [txt for target, txt in phone.sent_records if target == raw_name]
+        assert cust_msgs == ["123456789012你好，订单已安排"]
+
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="交还 037",
+            payload=_op_payload("notif_12d_rel"),
+            ws_hub=hub,
+        )
+        assert phone.sent_records[-1][0] == "王经理"
+        assert _utf16_unit_len(phone.sent_records[-1][1]) <= 239
+        assert masked_name in phone.sent_records[-1][1]
+        assert raw_name not in phone.sent_records[-1][1]
+
+        async with db.session_factory() as session:
+            db_cust = await session.get(WeChatCsCustomer, cust.id)
+            db_handle = await session.get(WeChatCsRelaySession, handle.id)
+            assert db_cust is not None and db_cust.customer_name == raw_name
+            assert db_handle is not None and db_handle.customer_name == raw_name
+    finally:
+        await phone.detach()

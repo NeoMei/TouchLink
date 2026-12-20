@@ -999,9 +999,39 @@ def _take_utf16_prefix_emoji_safe(clusters: list[str], start_idx: int, max_units
     return "".join(clusters[start_idx:end_idx]), end_idx
 
 
+def _redacted_receipt_customer_name(customer_name: str | None) -> str:
+    return redact_sensitive_text(customer_name or "") or "客户"
+
+
+def _fit_redacted_utf16_text(
+    text: str,
+    max_units: int = _OPERATOR_RECEIPT_MAX_UTF16_UNITS,
+    suffix: str = "…",
+) -> str:
+    redacted = redact_sensitive_text(text)
+    limit = max(0, int(max_units))
+    if _utf16_unit_len(redacted) <= limit:
+        return redacted
+    budget = limit
+    while budget >= 0:
+        cand = _truncate_utf16_emoji_safe(redacted, budget, suffix)
+        cand_redacted = redact_sensitive_text(cand)
+        if _utf16_unit_len(cand_redacted) <= limit:
+            return cand_redacted
+        budget -= 1
+    return ""
+
+
 def _fit_operator_receipt_with_name(prefix: str, name: str, suffix: str) -> str:
+    display_name = redact_sensitive_text(name or "")
     avail = max(0, _OPERATOR_RECEIPT_MAX_UTF16_UNITS - _utf16_unit_len(prefix) - _utf16_unit_len(suffix))
-    return f"{prefix}{_truncate_utf16_emoji_safe(name, avail, '…')}{suffix}"
+    while avail >= 0:
+        cand = f"{prefix}{_truncate_utf16_emoji_safe(display_name, avail, '…')}{suffix}"
+        cand_redacted = redact_sensitive_text(cand)
+        if _utf16_unit_len(cand_redacted) <= _OPERATOR_RECEIPT_MAX_UTF16_UNITS:
+            return cand_redacted
+        avail -= 1
+    return _fit_redacted_utf16_text(f"{prefix}{suffix}")
 
 
 def _format_history_gap_line(gaps: list[str]) -> str:
@@ -1047,8 +1077,15 @@ def _build_history_chrome(
         0,
         max_header_units - _utf16_unit_len(header_tpl_prefix) - _utf16_unit_len(header_tpl_suffix),
     )
-    cname_disp = _truncate_utf16_emoji_safe(customer_name or "客户", max_name_units, "…")
-    header = f"{header_tpl_prefix}{cname_disp}{header_tpl_suffix}"
+    display_name = _redacted_receipt_customer_name(customer_name)
+    header = redact_sensitive_text(
+        f"{header_tpl_prefix}{_truncate_utf16_emoji_safe(display_name, max_name_units, '…')}{header_tpl_suffix}"
+    )
+    while max_name_units > 0 and _utf16_unit_len(header) > max_header_units:
+        max_name_units -= 1
+        header = redact_sensitive_text(
+            f"{header_tpl_prefix}{_truncate_utf16_emoji_safe(display_name, max_name_units, '…')}{header_tpl_suffix}"
+        )
     body_budget = max_units - _utf16_unit_len(header) - fixed_non_header
     return header, gap_line, footer, body_budget
 
@@ -1125,7 +1162,15 @@ def _paginate_history_messages(
                 if cur_items and (avail <= 0 or (avail < 12 and _utf16_unit_len("".join(clusters[pos:])) > avail)):
                     _flush_page()
                     continue
-                chunk_text, next_pos = _take_utf16_prefix_emoji_safe(clusters, pos, avail)
+                chunk_budget = avail
+                chunk_text, next_pos = _take_utf16_prefix_emoji_safe(clusters, pos, chunk_budget)
+                while (
+                    chunk_budget > 0
+                    and next_pos > pos
+                    and _utf16_unit_len(redact_sensitive_text(f"{prefix}{chunk_text}")) > prefix_units + avail
+                ):
+                    chunk_budget -= 1
+                    chunk_text, next_pos = _take_utf16_prefix_emoji_safe(clusters, pos, chunk_budget)
                 if next_pos == pos:
                     if cur_items:
                         _flush_page()
@@ -1151,7 +1196,7 @@ def _paginate_history_messages(
                         chunk_text = single_cluster
                         next_pos = pos + 1
                 cur_items.append({**item, "text": chunk_text, "continued": continued})
-                cur_used += sep_units + prefix_units + _utf16_unit_len(chunk_text)
+                cur_used += sep_units + _utf16_unit_len(redact_sensitive_text(f"{prefix}{chunk_text}"))
                 if not started_here:
                     cur_distinct += 1
                 started_here = True
@@ -1359,12 +1404,13 @@ def _format_history_receipt(
             rem = eff_max - used_units - 1 - footer_units
             if rem < _utf16_unit_len(prefix):
                 break
-            if _utf16_unit_len(entry) > rem:
-                entry = _truncate_utf16_emoji_safe(entry, rem, "…")
-                if not entry:
+            entry_redacted = redact_sensitive_text(entry)
+            if _utf16_unit_len(entry_redacted) > rem:
+                entry_redacted = _fit_redacted_utf16_text(entry, rem, "…")
+                if not entry_redacted:
                     break
-            lines.append(entry)
-            used_units += 1 + _utf16_unit_len(entry)
+            lines.append(entry_redacted)
+            used_units += 1 + _utf16_unit_len(entry_redacted)
     if footer:
         lines.append(footer)
     return "\n".join(lines)
@@ -2383,8 +2429,11 @@ def _format_operator_inbound_notice(
     inbound_seq: int,
     incoming_text: str,
 ) -> str:
+    display_name = _redacted_receipt_customer_name(customer_name)
     redacted_body = redact_sensitive_text(incoming_text)
-    full_text = f"[{handle_code}] 客户「{customer_name}」新消息(#{inbound_seq}): {redacted_body}"
+    full_text = redact_sensitive_text(
+        f"[{handle_code}] 客户「{display_name}」新消息(#{inbound_seq}): {redacted_body}"
+    )
     if _utf16_unit_len(full_text) <= _OPERATOR_RECEIPT_MAX_UTF16_UNITS:
         return full_text
     suffix = f"…（超长摘要，发「记录 {handle_code}」查全文）"
@@ -2401,14 +2450,25 @@ def _format_operator_inbound_notice(
             - 24,
         ),
     )
-    cname_disp = _truncate_utf16_emoji_safe(customer_name or "客户", max_name_units, "…")
-    prefix = f"{prefix_a}{cname_disp}{prefix_b}"
+    prefix = redact_sensitive_text(
+        f"{prefix_a}{_truncate_utf16_emoji_safe(display_name, max_name_units, '…')}{prefix_b}"
+    )
+    while max_name_units > 0 and _utf16_unit_len(prefix) > _utf16_unit_len(prefix_a) + _utf16_unit_len(prefix_b) + max_name_units:
+        max_name_units -= 1
+        prefix = redact_sensitive_text(
+            f"{prefix_a}{_truncate_utf16_emoji_safe(display_name, max_name_units, '…')}{prefix_b}"
+        )
     body_budget = max(
         0,
         _OPERATOR_RECEIPT_MAX_UTF16_UNITS - _utf16_unit_len(prefix) - _utf16_unit_len(suffix),
     )
-    preview = _truncate_utf16_emoji_safe(redacted_body, body_budget)
-    return f"{prefix}{preview}{suffix}"
+    while body_budget >= 0:
+        preview = _truncate_utf16_emoji_safe(redacted_body, body_budget)
+        cand = redact_sensitive_text(f"{prefix}{preview}{suffix}")
+        if _utf16_unit_len(cand) <= _OPERATOR_RECEIPT_MAX_UTF16_UNITS:
+            return cand
+        body_budget -= 1
+    return _fit_redacted_utf16_text(f"{prefix}{suffix}")
 
 
 async def forward_customer_inbound_to_operator(
@@ -3418,7 +3478,11 @@ async def handle_operator_message_event(
                 "handle_code": handle_code,
                 "customer_id": target_cust_id,
                 "customer_name": target_cust_name,
-                "response_text": f"[{handle_code}] 已受理经理回复，正在向客户「{target_cust_name}」发送",
+                "response_text": _fit_operator_receipt_with_name(
+                    f"[{handle_code}] 已受理经理回复，正在向客户「",
+                    target_cust_name,
+                    "」发送",
+                ),
             }
         )
 
@@ -3545,7 +3609,7 @@ async def handle_operator_message_event(
         else (
             f"[{handle_code}] 发送结果未知（禁止自动重发，请先核查手机界面）"
             if out_status == "unknown"
-            else _truncate_utf16_emoji_safe(
+            else _fit_redacted_utf16_text(
                 f"[{handle_code}] 发送未完成：{err_code or out_status} {send_res.get('error_detail') or ''}".strip(),
                 _OPERATOR_RECEIPT_MAX_UTF16_UNITS,
                 "…",
