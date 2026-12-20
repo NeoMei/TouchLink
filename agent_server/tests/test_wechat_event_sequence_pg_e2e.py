@@ -349,3 +349,78 @@ async def test_pg_per_subscription_isolation_and_takeover_no_deadlock(pg_seq_env
     errors = [repr(r) for r in results if isinstance(r, Exception)]
     assert not errors, errors
     assert sorted(results) == [2, 3]
+
+
+@pytest.mark.asyncio
+async def test_pg_concurrent_new_customers_flush_then_append_no_deadlock(pg_seq_env):
+    db = pg_seq_env["db"]
+    sub_id = pg_seq_env["sub_id"]
+    user_id = pg_seq_env["user_id"]
+    barrier = asyncio.Barrier(2)
+
+    async def create_and_append(idx: int) -> tuple[int, bool, str]:
+        cust_id = f"cust-concurrent-{idx}"
+        cust_name = f"客户{idx}"
+        async with db.session_factory() as session:
+            sub = await session.get(ServiceSubscription, sub_id)
+            assert sub is not None
+            cust = WeChatCsCustomer(
+                id=cust_id,
+                subscription_id=sub_id,
+                user_id=user_id,
+                customer_name=cust_name,
+                customer_key=f"ck-{idx}",
+                human_takeover=False,
+                takeover_version=0,
+            )
+            session.add(cust)
+            await session.flush()
+            await barrier.wait()
+            ev, created = await append_channel_event(
+                session,
+                sub=sub,
+                event_type="inbound_message",
+                customer_id=cust_id,
+                customer_name=cust_name,
+                direction="inbound",
+                source_msg_id=f"msg-cust-{idx}",
+                dedupe_key=f"key-cust-{idx}",
+                content_text=f"hello from {cust_name}",
+            )
+            await session.commit()
+            return int(ev.seq), bool(created), cust_id
+
+    results = await asyncio.wait_for(
+        asyncio.gather(create_and_append(0), create_and_append(1), return_exceptions=True),
+        timeout=10.0,
+    )
+    errors = [repr(r) for r in results if isinstance(r, Exception)]
+    assert not errors, errors
+    assert sorted(r[0] for r in results) == [1, 2]
+    assert all(r[1] is True for r in results)
+
+    async with db.session_factory() as verify_session:
+        fresh_sub = await verify_session.get(ServiceSubscription, sub_id)
+        assert fresh_sub is not None
+        assert int(fresh_sub.event_seq or 0) == 2
+        customers = list(
+            (
+                await verify_session.execute(
+                    select(WeChatCsCustomer)
+                    .where(WeChatCsCustomer.subscription_id == sub_id)
+                    .order_by(WeChatCsCustomer.id.asc())
+                )
+            ).scalars().all()
+        )
+        assert [c.id for c in customers] == ["cust-concurrent-0", "cust-concurrent-1"]
+        events = list(
+            (
+                await verify_session.execute(
+                    select(WeChatCsInboundEvent)
+                    .where(WeChatCsInboundEvent.subscription_id == sub_id)
+                    .order_by(WeChatCsInboundEvent.seq.asc())
+                )
+            ).scalars().all()
+        )
+        assert [int(e.seq) for e in events] == [1, 2]
+        assert sorted(e.customer_id for e in events) == ["cust-concurrent-0", "cust-concurrent-1"]
