@@ -15,7 +15,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.auth import get_current_user, get_db_session
+from app.core.auth import get_current_user, get_db_session, get_optional_user
 from app.core.security import generate_token, hash_secret
 from app.db.models import (
     AppGroup,
@@ -27,9 +27,24 @@ from app.db.models import (
     User,
     WeChatCsCustomer,
     WeChatCsEventLog,
+    WeChatCsInboundEvent,
+    WeChatCsOutboundMessage,
     new_id,
     resolve_device_type,
     utcnow,
+)
+from app.services.wechat_cs_channel import (
+    RESERVED_CHANNEL_CAPABILITIES,
+    append_channel_event,
+    apply_customer_takeover_or_release,
+    cancel_stale_outbound_for_binding,
+    execute_idempotent_outbound_send,
+    ingest_unread_candidates_from_obs,
+    open_wechat_and_handle_clone,
+    serialize_inbound_event,
+    serialize_outbound_message,
+    smart_open_customer_chat,
+    validate_bound_device_for_sub,
 )
 from app.services.wechat_cs_engine import (
     apply_customer_tags,
@@ -39,17 +54,18 @@ from app.services.wechat_cs_engine import (
     generate_official_agent_reply,
     get_customer_history,
     get_or_create_customer,
+    list_user_wechat_cs_subscriptions,
     match_customer_message,
+    record_audit_log,
+    redact_sensitive_text,
+    resolve_user_wechat_cs_subscription,
     set_customer_takeover,
+    validate_device_and_slot_binding,
 )
 from app.services.wechat_ui_locator import (
     device_exec_lock,
-    find_chat_input_and_send,
-    find_dual_app_choice,
-    find_search_button,
-    find_search_input,
-    find_search_result_row,
-    verify_chat_title,
+    find_unread_candidates_from_a11y,
+    unwrap_observation,
 )
 
 router = APIRouter(tags=["official-services-wechat-cs"])
@@ -262,14 +278,18 @@ WECHAT_CS_MCP_TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "wechat_cs_send_reply",
-        "description": "通过 TouchLink 软硬协同（智能节点定位 + ESP32 物理 HID）校验目标窗口后向指定微信客户发送回复，并自动写入客户状态与接待日志。",
+        "description": "通过 TouchLink 软硬协同（智能节点定位 + ESP32 物理 HID）校验目标窗口、绑定版本与人工接管状态后向指定微信客户发送回复，支持请求幂等与发送后界面气泡核实，并写入脱敏审计日志。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "customer_name": {"type": "string", "description": "客户昵称/备注"},
                 "reply_text": {"type": "string", "description": "要发送给客户的回复内容"},
-                "incoming_text": {"type": "string", "default": "", "description": "可选：对应客户原消息（用于写入审计日志）"},
+                "incoming_text": {"type": "string", "default": "", "description": "可选：对应客户原消息（用于写入脱敏审计日志）"},
                 "matched_rule_name": {"type": "string", "default": "", "description": "可选：命中的规则名称"},
+                "client_request_id": {"type": "string", "default": "", "description": "可选：幂等请求号，防止重发"},
+                "expected_binding_version": {"type": "integer", "description": "可选：期望的账号绑定版本号"},
+                "expected_takeover_version": {"type": "integer", "description": "可选：期望的人工接管版本号"},
+                "expected_last_inbound_seq": {"type": "integer", "description": "可选：期望的最新入站消息游标"},
             },
             "required": ["customer_name", "reply_text"],
             "additionalProperties": False,
@@ -389,11 +409,20 @@ def _serialize_sub(
     now = utcnow()
     exp = _as_utc(sub.expires_at)
     active_valid = sub.status == "active" and (exp is None or exp > now)
+    channel_type = getattr(sub, "channel_type", "device_wechat") or "device_wechat"
     return {
         "id": sub.id,
+        "tenant_id": getattr(sub, "tenant_id", "") or "",
         "service_code": sub.service_code,
+        "account_label": getattr(sub, "account_label", "") or sub.wechat_account_name or "默认客服账号",
+        "channel_type": channel_type,
+        "channel_config": getattr(sub, "channel_config_json", None) or {},
+        "channel_capabilities": RESERVED_CHANNEL_CAPABILITIES.get(
+            channel_type, RESERVED_CHANNEL_CAPABILITIES["device_wechat"]
+        ),
         "plan_id": sub.plan_id,
         "mode": sub.mode,
+        "external_reply_only": bool(getattr(sub, "external_reply_only", False)),
         "status": sub.status,
         "is_active": active_valid,
         "expires_at": sub.expires_at.isoformat() if sub.expires_at else None,
@@ -404,6 +433,13 @@ def _serialize_sub(
         "wechat_account_name": sub.wechat_account_name,
         "wechat_id": sub.wechat_id,
         "wechat_clone_slot": sub.wechat_clone_slot,
+        "binding_version": int(getattr(sub, "binding_version", 1) or 1),
+        "event_seq": int(getattr(sub, "event_seq", 0) or 0),
+        "consumer_cursor_seq": int(getattr(sub, "consumer_cursor_seq", 0) or 0),
+        "needs_unread_reconcile": bool(getattr(sub, "needs_unread_reconcile", False)),
+        "last_notification_at": sub.last_notification_at.isoformat() if getattr(sub, "last_notification_at", None) else None,
+        "last_device_disconnect_at": sub.last_device_disconnect_at.isoformat() if getattr(sub, "last_device_disconnect_at", None) else None,
+        "last_device_reconnect_at": sub.last_device_reconnect_at.isoformat() if getattr(sub, "last_device_reconnect_at", None) else None,
         "mcp_token_prefix": sub.mcp_token_prefix,
         "mcp_endpoint": _resolve_mcp_endpoint(request),
         "agent_persona": sub.agent_persona,
@@ -442,17 +478,22 @@ def _serialize_rule(r: ServiceScriptRule) -> dict[str, Any]:
 def _serialize_log(l: WeChatCsEventLog) -> dict[str, Any]:
     return {
         "id": l.id,
+        "subscription_id": l.subscription_id,
         "device_id": l.device_id,
         "actor": l.actor,
         "customer_name": l.customer_name,
-        "incoming_text": l.incoming_text,
-        "reply_text": l.reply_text,
+        "incoming_text": redact_sensitive_text(l.incoming_text),
+        "reply_text": redact_sensitive_text(l.reply_text),
         "matched_rule_name": l.matched_rule_name,
         "action_taken": l.action_taken,
-        "action_detail": getattr(l, "action_detail", "") or "",
+        "action_detail": redact_sensitive_text(getattr(l, "action_detail", "") or ""),
         "msg_type": getattr(l, "msg_type", "text") or "text",
         "is_group": bool(getattr(l, "is_group", False)),
         "status": l.status,
+        "client_request_id": getattr(l, "client_request_id", "") or "",
+        "outbound_id": getattr(l, "outbound_id", "") or "",
+        "binding_version": int(getattr(l, "binding_version", 1) or 1),
+        "redacted": bool(getattr(l, "redacted", True)),
         "created_at": l.created_at.isoformat() if l.created_at else None,
     }
 
@@ -460,12 +501,18 @@ def _serialize_log(l: WeChatCsEventLog) -> dict[str, Any]:
 def _serialize_customer(c: WeChatCsCustomer) -> dict[str, Any]:
     return {
         "id": c.id,
+        "subscription_id": c.subscription_id,
         "customer_name": c.customer_name,
+        "customer_key": getattr(c, "customer_key", "") or "",
         "is_group": bool(c.is_group),
         "tags": c.tags_json or [],
         "human_takeover": bool(c.human_takeover),
         "takeover_reason": c.takeover_reason or "",
         "takeover_at": c.takeover_at.isoformat() if c.takeover_at else None,
+        "takeover_version": int(getattr(c, "takeover_version", 0) or 0),
+        "assigned_owner": getattr(c, "assigned_owner", "") or "",
+        "last_inbound_seq": int(getattr(c, "last_inbound_seq", 0) or 0),
+        "last_inbound_at": c.last_inbound_at.isoformat() if getattr(c, "last_inbound_at", None) else None,
         "last_incoming_text": c.last_incoming_text or "",
         "last_reply_text": c.last_reply_text or "",
         "last_message_at": c.last_message_at.isoformat() if c.last_message_at else None,
@@ -474,21 +521,126 @@ def _serialize_customer(c: WeChatCsCustomer) -> dict[str, Any]:
     }
 
 
+async def _ensure_sub_for_user(
+    session: AsyncSession,
+    *,
+    user: User,
+    subscription_id: str | None = None,
+) -> tuple[ServiceSubscription, str]:
+    try:
+        return await ensure_wechat_cs_subscription(
+            session,
+            user=user,
+            subscription_id=subscription_id.strip() if subscription_id else None,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="微信客服实例不存在") from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="无权访问该微信客服实例") from exc
+
+
 @router.get("/api/v1/services/catalog")
 async def get_official_services_catalog():
     return {"items": OFFICIAL_SERVICES_CATALOG}
 
 
-@router.get("/api/v1/services/wechat-cs")
-async def get_wechat_cs_workspace(
+class CreateWeChatCsInstanceRequest(BaseModel):
+    account_label: str = Field(default="", max_length=128)
+    wechat_account_name: str = Field(default="", max_length=128)
+    wechat_id: str = Field(default="", max_length=128)
+    wechat_clone_slot: str = Field(default="primary")  # primary | clone
+    bound_device_id: str = Field(default="", max_length=64)
+    mode: str = Field(default="hybrid")  # official_agent | external_mcp | hybrid
+    external_reply_only: bool | None = None
+    channel_type: str = Field(default="device_wechat")
+
+
+@router.get("/api/v1/services/wechat-cs/instances")
+async def list_wechat_cs_instances(
     request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, new_token = await ensure_wechat_cs_subscription(session, user=user)
+    subs = await list_user_wechat_cs_subscriptions(session, user=user)
+    if not subs:
+        sub, _ = await _ensure_sub_for_user(session, user=user)
+        await session.commit()
+        subs = [sub]
+    ws_hub = request.app.state.ws_hub
+    items = []
+    for s in subs:
+        dev = await session.get(Device, s.bound_device_id) if s.bound_device_id else None
+        ws_online = bool(s.bound_device_id and ws_hub.is_connected(s.bound_device_id))
+        items.append(_serialize_sub(s, dev, ws_online, request=request))
+    return {"items": items}
+
+
+@router.post("/api/v1/services/wechat-cs/instances", status_code=201)
+async def create_wechat_cs_instance(
+    req: CreateWeChatCsInstanceRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    if req.channel_type not in ("device_wechat",):
+        raise HTTPException(
+            status_code=400,
+            detail="CHANNEL_NOT_ENABLED: 官方企业微信「微信客服」通道当前仅预留接口边界，暂未启用",
+        )
+    try:
+        sub, new_token = await ensure_wechat_cs_subscription(
+            session,
+            user=user,
+            create_new_instance=True,
+            account_label=req.account_label,
+            bound_device_id=req.bound_device_id,
+            wechat_account_name=req.wechat_account_name,
+            wechat_id=req.wechat_id,
+            wechat_clone_slot=req.wechat_clone_slot,
+            mode=req.mode,
+            channel_type=req.channel_type,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if req.external_reply_only is not None:
+        sub.external_reply_only = bool(req.external_reply_only)
+    record_audit_log(
+        session,
+        sub=sub,
+        actor="system",
+        action_taken="instance_created",
+        action_detail=f"创建独立客服实例「{sub.account_label}」slot={sub.wechat_clone_slot} device={sub.bound_device_id or '未绑定'}",
+        status="replied",
+    )
+    await session.commit()
+    ws_hub = request.app.state.ws_hub
+    dev = await session.get(Device, sub.bound_device_id) if sub.bound_device_id else None
+    return {
+        "subscription": _serialize_sub(
+            sub,
+            dev,
+            bool(sub.bound_device_id and ws_hub.is_connected(sub.bound_device_id)),
+            request=request,
+        ),
+        "new_mcp_token": new_token or None,
+    }
+
+
+@router.get("/api/v1/services/wechat-cs")
+async def get_wechat_cs_workspace(
+    request: Request,
+    subscription_id: str = "",
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+):
+    sub, new_token = await _ensure_sub_for_user(session, user=user, subscription_id=subscription_id)
     await session.commit()
 
     ws_hub = request.app.state.ws_hub
+    all_subs = await list_user_wechat_cs_subscriptions(session, user=user)
     dev = await session.get(Device, sub.bound_device_id) if sub.bound_device_id else None
     ws_online = bool(sub.bound_device_id and ws_hub.is_connected(sub.bound_device_id))
 
@@ -527,8 +679,15 @@ async def get_wechat_cs_workspace(
         if user.role == "admin" or d.owner_user_id in (None, user.id)
     ]
 
+    instances = []
+    for s in all_subs:
+        s_dev = await session.get(Device, s.bound_device_id) if s.bound_device_id else None
+        s_online = bool(s.bound_device_id and ws_hub.is_connected(s.bound_device_id))
+        instances.append(_serialize_sub(s, s_dev, s_online, request=request))
+
     return {
         "subscription": _serialize_sub(sub, dev, ws_online, request=request),
+        "instances": instances,
         "new_mcp_token": new_token or None,
         "rules": [_serialize_rule(r) for r in rules_res.scalars().all()],
         "logs": [_serialize_log(l) for l in logs_res.scalars().all()],
@@ -543,7 +702,10 @@ async def get_wechat_cs_workspace(
 
 
 class WeChatCsConfigUpdate(BaseModel):
+    subscription_id: str | None = None
+    account_label: str | None = None
     mode: str | None = None
+    external_reply_only: bool | None = None
     bound_device_id: str | None = None
     wechat_account_name: str | None = None
     wechat_id: str | None = None
@@ -563,20 +725,57 @@ class WeChatCsConfigUpdate(BaseModel):
 async def update_wechat_cs_config(
     req: WeChatCsConfigUpdate,
     request: Request,
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    eff_sub_id = req.subscription_id or subscription_id
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=eff_sub_id)
+
+    next_dev = req.bound_device_id.strip() if req.bound_device_id is not None else sub.bound_device_id
+    next_slot = req.wechat_clone_slot if req.wechat_clone_slot in ("primary", "clone") else sub.wechat_clone_slot
+    next_name = req.wechat_account_name.strip() if req.wechat_account_name is not None else sub.wechat_account_name
+    next_wid = req.wechat_id.strip() if req.wechat_id is not None else sub.wechat_id
+
+    binding_changed = (
+        next_dev != sub.bound_device_id
+        or next_slot != sub.wechat_clone_slot
+        or next_name != sub.wechat_account_name
+        or next_wid != sub.wechat_id
+    )
+    if binding_changed and next_dev:
+        try:
+            await validate_device_and_slot_binding(
+                session,
+                user=user,
+                device_id=next_dev,
+                clone_slot=next_slot,
+                exclude_sub_id=sub.id,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if req.account_label is not None:
+        sub.account_label = req.account_label.strip()
     if req.mode in ("official_agent", "external_mcp", "hybrid"):
         sub.mode = req.mode
+        if req.external_reply_only is None:
+            if req.mode == "external_mcp":
+                sub.external_reply_only = True
+            else:
+                sub.external_reply_only = False
+    if req.external_reply_only is not None:
+        sub.external_reply_only = bool(req.external_reply_only)
     if req.bound_device_id is not None:
-        sub.bound_device_id = req.bound_device_id.strip()
+        sub.bound_device_id = next_dev
     if req.wechat_account_name is not None:
-        sub.wechat_account_name = req.wechat_account_name.strip()
+        sub.wechat_account_name = next_name
     if req.wechat_id is not None:
-        sub.wechat_id = req.wechat_id.strip()
+        sub.wechat_id = next_wid
     if req.wechat_clone_slot in ("primary", "clone"):
-        sub.wechat_clone_slot = req.wechat_clone_slot
+        sub.wechat_clone_slot = next_slot
     if req.agent_persona is not None:
         sub.agent_persona = req.agent_persona.strip()
     if req.greeting_text is not None:
@@ -616,6 +815,36 @@ async def update_wechat_cs_config(
             gc["bot_mention_names"] = [str(x).strip() for x in req.group_cs["bot_mention_names"] if str(x).strip()]
         sub.group_cs_json = gc
 
+    if binding_changed:
+        sub.binding_version = int(getattr(sub, "binding_version", 1) or 1) + 1
+        sub.needs_unread_reconcile = True
+        cancelled_stale = await cancel_stale_outbound_for_binding(
+            session, subscription_id=sub.id, new_binding_version=sub.binding_version
+        )
+        await append_channel_event(
+            session,
+            sub=sub,
+            event_type="binding_changed",
+            direction="system",
+            content_text=f"账号绑定更新至 v{sub.binding_version}",
+            needs_read_confirm=True,
+            meta_json={
+                "binding_version": sub.binding_version,
+                "bound_device_id": sub.bound_device_id,
+                "wechat_clone_slot": sub.wechat_clone_slot,
+                "wechat_account_name": sub.wechat_account_name,
+                "cancelled_stale_count": cancelled_stale,
+            },
+        )
+        record_audit_log(
+            session,
+            sub=sub,
+            actor="system",
+            action_taken="binding_updated",
+            action_detail=f"binding_version=v{sub.binding_version}; device={sub.bound_device_id}; slot={sub.wechat_clone_slot}; cancelled_stale={cancelled_stale}",
+            status="replied",
+        )
+
     sub.updated_at = utcnow()
     await session.commit()
 
@@ -632,6 +861,7 @@ async def update_wechat_cs_config(
 
 
 class BindWeChatAccountRequest(BaseModel):
+    subscription_id: str | None = None
     wechat_account_name: str = Field(..., min_length=1, max_length=128)
     wechat_id: str = Field(default="", max_length=128)
     wechat_clone_slot: str = Field(default="primary")  # primary | clone
@@ -642,16 +872,61 @@ class BindWeChatAccountRequest(BaseModel):
 async def bind_wechat_cs_account_from_app(
     req: BindWeChatAccountRequest,
     request: Request,
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Called by Android App (or Console) after the user logs into their customer service WeChat account."""
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    eff_sub_id = req.subscription_id or subscription_id
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=eff_sub_id)
+    next_slot = "clone" if req.wechat_clone_slot == "clone" else "primary"
+    next_dev = req.device_id.strip() if req.device_id.strip() else sub.bound_device_id
+    if next_dev:
+        try:
+            await validate_device_and_slot_binding(
+                session,
+                user=user,
+                device_id=next_dev,
+                clone_slot=next_slot,
+                exclude_sub_id=sub.id,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    changed = (
+        sub.wechat_account_name != req.wechat_account_name.strip()
+        or sub.wechat_id != req.wechat_id.strip()
+        or sub.wechat_clone_slot != next_slot
+        or sub.bound_device_id != next_dev
+    )
     sub.wechat_account_name = req.wechat_account_name.strip()
+    if not sub.account_label:
+        sub.account_label = sub.wechat_account_name
     sub.wechat_id = req.wechat_id.strip()
-    sub.wechat_clone_slot = "clone" if req.wechat_clone_slot == "clone" else "primary"
-    if req.device_id.strip():
-        sub.bound_device_id = req.device_id.strip()
+    sub.wechat_clone_slot = next_slot
+    sub.bound_device_id = next_dev
+    if changed:
+        sub.binding_version = int(getattr(sub, "binding_version", 1) or 1) + 1
+        sub.needs_unread_reconcile = True
+        await cancel_stale_outbound_for_binding(
+            session, subscription_id=sub.id, new_binding_version=sub.binding_version
+        )
+        await append_channel_event(
+            session,
+            sub=sub,
+            event_type="binding_changed",
+            direction="system",
+            content_text=f"微信客服绑定更新至 v{sub.binding_version}",
+            needs_read_confirm=True,
+            meta_json={
+                "binding_version": sub.binding_version,
+                "bound_device_id": sub.bound_device_id,
+                "wechat_clone_slot": sub.wechat_clone_slot,
+                "wechat_account_name": sub.wechat_account_name,
+            },
+        )
     sub.updated_at = utcnow()
     await session.commit()
 
@@ -672,10 +947,11 @@ async def bind_wechat_cs_account_from_app(
 @router.post("/api/v1/services/wechat-cs/mcp-token/rotate")
 async def rotate_wechat_cs_mcp_token(
     request: Request,
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=subscription_id)
     prev_agent = sub.active_agent_name
     plaintext = generate_token("tl_mcp")
     sub.mcp_token_hash = hash_secret(plaintext)
@@ -689,9 +965,18 @@ async def rotate_wechat_cs_mcp_token(
             detail=f"重置密钥并自动解绑原 Agent「{prev_agent}」",
             db_sub=sub,
         )
+    record_audit_log(
+        session,
+        sub=sub,
+        actor="system",
+        action_taken="mcp_token_rotated",
+        action_detail=f"重置实例 {sub.id} MCP 密钥" + (f"并解绑 {prev_agent}" if prev_agent else ""),
+        status="replied",
+    )
     sub.updated_at = utcnow()
     await session.commit()
     return {
+        "subscription_id": sub.id,
         "mcp_token": plaintext,
         "mcp_token_prefix": sub.mcp_token_prefix,
         "mcp_endpoint": _resolve_mcp_endpoint(request),
@@ -701,11 +986,12 @@ async def rotate_wechat_cs_mcp_token(
 @router.post("/api/v1/services/wechat-cs/agent/disconnect")
 async def disconnect_wechat_cs_agent(
     request: Request,
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Force-disconnect the currently bound external MCP Agent and free the exclusive 1/1 slot."""
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=subscription_id)
     prev_name = sub.active_agent_name or sub.active_agent_session_id
     _clear_agent_binding(sub)
     if prev_name:
@@ -742,6 +1028,7 @@ async def disconnect_wechat_cs_agent(
 
 
 class ScriptRulePayload(BaseModel):
+    subscription_id: str | None = None
     rule_type: str = "faq_script"  # faq_script | action_rule | quick_reply
     name: str = Field(..., min_length=1, max_length=160)
     trigger_keywords: list[str] = Field(default_factory=list)
@@ -756,10 +1043,11 @@ class ScriptRulePayload(BaseModel):
 @router.post("/api/v1/services/wechat-cs/rules", status_code=201)
 async def create_wechat_cs_rule(
     req: ScriptRulePayload,
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=req.subscription_id or subscription_id)
     match_mode = req.match_mode if req.match_mode in ("any_keyword", "all_keywords", "intent_llm") else "any_keyword"
     rule = ServiceScriptRule(
         subscription_id=sub.id,
@@ -788,7 +1076,7 @@ async def update_wechat_cs_rule(
     session: AsyncSession = Depends(get_db_session),
 ):
     rule = await session.get(ServiceScriptRule, rule_id)
-    if rule is None or rule.user_id != user.id:
+    if rule is None or (rule.user_id != user.id and user.role != "admin"):
         raise HTTPException(status_code=404, detail="规则不存在")
     rule.rule_type = req.rule_type
     rule.name = req.name.strip()
@@ -811,7 +1099,7 @@ async def delete_wechat_cs_rule(
     session: AsyncSession = Depends(get_db_session),
 ):
     rule = await session.get(ServiceScriptRule, rule_id)
-    if rule is None or rule.user_id != user.id:
+    if rule is None or (rule.user_id != user.id and user.role != "admin"):
         raise HTTPException(status_code=404, detail="规则不存在")
     await session.delete(rule)
     await session.commit()
@@ -820,10 +1108,11 @@ async def delete_wechat_cs_rule(
 
 @router.get("/api/v1/services/wechat-cs/rules/export")
 async def export_wechat_cs_rules(
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=subscription_id)
     rules_res = await session.execute(
         select(ServiceScriptRule)
         .where(ServiceScriptRule.subscription_id == sub.id)
@@ -843,10 +1132,11 @@ async def export_wechat_cs_rules(
         }
         for r in rules_res.scalars().all()
     ]
-    return {"version": 1, "exported_at": utcnow().isoformat(), "rules": items}
+    return {"version": 1, "subscription_id": sub.id, "exported_at": utcnow().isoformat(), "rules": items}
 
 
 class ImportRulesRequest(BaseModel):
+    subscription_id: str | None = None
     rules: list[ScriptRulePayload] = Field(default_factory=list)
     replace_existing: bool = False
 
@@ -854,10 +1144,11 @@ class ImportRulesRequest(BaseModel):
 @router.post("/api/v1/services/wechat-cs/rules/import")
 async def import_wechat_cs_rules(
     req: ImportRulesRequest,
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=req.subscription_id or subscription_id)
     if req.replace_existing:
         old_res = await session.execute(
             select(ServiceScriptRule).where(ServiceScriptRule.subscription_id == sub.id)
@@ -895,10 +1186,11 @@ async def import_wechat_cs_rules(
 async def list_wechat_cs_customers(
     only_takeover: bool = False,
     q: str = "",
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=subscription_id)
     stmt = select(WeChatCsCustomer).where(WeChatCsCustomer.subscription_id == sub.id)
     if only_takeover:
         stmt = stmt.where(WeChatCsCustomer.human_takeover.is_(True))
@@ -916,6 +1208,7 @@ async def list_wechat_cs_customers(
 
 
 class CustomerUpsertPayload(BaseModel):
+    subscription_id: str | None = None
     customer_name: str = Field(..., min_length=1, max_length=128)
     is_group: bool = False
     human_takeover: bool = False
@@ -926,17 +1219,21 @@ class CustomerUpsertPayload(BaseModel):
 @router.post("/api/v1/services/wechat-cs/customers", status_code=201)
 async def upsert_wechat_cs_customer(
     req: CustomerUpsertPayload,
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
-    cust = await get_or_create_customer(
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=req.subscription_id or subscription_id)
+    cust, _, _ = await apply_customer_takeover_or_release(
         session,
         sub=sub,
         customer_name=req.customer_name,
+        enabled=req.human_takeover,
+        reason=req.takeover_reason,
+        operator=user.username or user.id,
+        actor="human_operator",
         is_group=req.is_group,
     )
-    set_customer_takeover(cust, enabled=req.human_takeover, reason=req.takeover_reason)
     cust.tags_json = [t.strip() for t in req.tags if t.strip()]
     cust.updated_at = utcnow()
     await session.commit()
@@ -957,14 +1254,27 @@ async def update_wechat_cs_customer(
     session: AsyncSession = Depends(get_db_session),
 ):
     cust = await session.get(WeChatCsCustomer, customer_id)
-    if cust is None or cust.user_id != user.id:
+    if cust is None or (cust.user_id != user.id and user.role != "admin"):
         raise HTTPException(status_code=404, detail="客户记录不存在")
     if req.human_takeover is not None:
-        set_customer_takeover(
-            cust,
-            enabled=req.human_takeover,
-            reason=req.takeover_reason if req.takeover_reason is not None else cust.takeover_reason,
-        )
+        sub = await session.get(ServiceSubscription, cust.subscription_id)
+        if sub is not None:
+            cust, _, _ = await apply_customer_takeover_or_release(
+                session,
+                sub=sub,
+                customer_name=cust.customer_name,
+                enabled=req.human_takeover,
+                reason=req.takeover_reason if req.takeover_reason is not None else cust.takeover_reason,
+                operator=user.username or user.id,
+                actor="human_operator",
+                is_group=bool(cust.is_group),
+            )
+        else:
+            set_customer_takeover(
+                cust,
+                enabled=req.human_takeover,
+                reason=req.takeover_reason if req.takeover_reason is not None else cust.takeover_reason,
+            )
     elif req.takeover_reason is not None:
         cust.takeover_reason = req.takeover_reason.strip()
     if req.tags is not None:
@@ -1014,10 +1324,11 @@ async def list_wechat_cs_logs(
     actor: str = "",
     customer_name: str = "",
     q: str = "",
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=subscription_id)
     conds = _build_logs_filter(sub.id, status=status, actor=actor, customer_name=customer_name, q=q)
     total = int((await session.execute(select(func.count(WeChatCsEventLog.id)).where(*conds))).scalar_one() or 0)
     rows = (
@@ -1043,10 +1354,11 @@ async def export_wechat_cs_logs_csv(
     actor: str = "",
     customer_name: str = "",
     q: str = "",
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=subscription_id)
     conds = _build_logs_filter(sub.id, status=status, actor=actor, customer_name=customer_name, q=q)
     rows = (
         await session.execute(
@@ -1061,21 +1373,22 @@ async def export_wechat_cs_logs_csv(
     buf.write("\ufeff")  # UTF-8 BOM for Excel compatibility
     writer = csv.writer(buf)
     writer.writerow(
-        ["时间", "客户/群名", "是否群聊", "消息类型", "执行来源", "客户消息", "回复内容", "命中规则", "触发动作", "动作详情", "状态"]
+        ["时间", "实例ID", "客户/群名", "是否群聊", "消息类型", "执行来源", "客户消息(脱敏)", "回复内容(脱敏)", "命中规则", "触发动作", "动作详情(脱敏)", "状态"]
     )
     for l in rows:
         writer.writerow(
             [
                 l.created_at.isoformat() if l.created_at else "",
+                l.subscription_id,
                 l.customer_name,
                 "是" if getattr(l, "is_group", False) else "否",
                 getattr(l, "msg_type", "text") or "text",
                 l.actor,
-                l.incoming_text,
-                l.reply_text,
+                redact_sensitive_text(l.incoming_text),
+                redact_sensitive_text(l.reply_text),
                 l.matched_rule_name,
                 l.action_taken,
-                getattr(l, "action_detail", "") or "",
+                redact_sensitive_text(getattr(l, "action_detail", "") or ""),
                 l.status,
             ]
         )
@@ -1090,6 +1403,7 @@ async def export_wechat_cs_logs_csv(
 
 
 class SimulateCsRequest(BaseModel):
+    subscription_id: str | None = None
     customer_name: str = "测试客户"
     message: str = Field(..., min_length=1, max_length=1000)
     is_group: bool = False
@@ -1100,11 +1414,12 @@ class SimulateCsRequest(BaseModel):
 @router.post("/api/v1/services/wechat-cs/simulate")
 async def simulate_wechat_cs_reply(
     req: SimulateCsRequest,
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Live simulator to test rules, working hours, group chat policy, human takeover, and official Agent reply."""
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=req.subscription_id or subscription_id)
     cust_res = await session.execute(
         select(WeChatCsCustomer).where(
             WeChatCsCustomer.subscription_id == sub.id,
@@ -1145,6 +1460,7 @@ async def simulate_wechat_cs_reply(
 
 
 class RunWeChatCsRequest(BaseModel):
+    subscription_id: str | None = None
     dry_run: bool = False
     max_replies: int = Field(default=3, ge=1, le=10)
 
@@ -1153,25 +1469,25 @@ class RunWeChatCsRequest(BaseModel):
 async def run_wechat_cs_now(
     req: RunWeChatCsRequest,
     request: Request,
+    subscription_id: str = "",
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
     """Dispatches an immediate real-device WeChat Customer Service patrol & reply task via official Agent."""
-    sub, _ = await ensure_wechat_cs_subscription(session, user=user)
-    if sub.mode == "external_mcp":
+    sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=req.subscription_id or subscription_id)
+    if sub.mode == "external_mcp" or getattr(sub, "external_reply_only", False):
         raise HTTPException(
             status_code=409,
-            detail="当前运行模式为「仅自有 Agent (MCP)」，已禁用官方托管巡检；请先在配置中切换为「官方全托管」或「混合模式」",
+            detail="当前运行模式为「仅自有 Agent (MCP) / 纯外部模式」，已禁用官方托管自动回复；请先在配置中切换为「官方全托管」或「混合模式」",
         )
 
     ws_hub = request.app.state.ws_hub
+    valid_dev, err_code, err_detail = await validate_bound_device_for_sub(
+        session, ws_hub, sub, require_identity=False
+    )
+    if not valid_dev:
+        raise HTTPException(status_code=409, detail=f"{err_code}: {err_detail}")
     target_dev_id = sub.bound_device_id
-    if not target_dev_id or not ws_hub.is_connected(target_dev_id):
-        online_ids = ws_hub.connected_device_ids()
-        if online_ids:
-            target_dev_id = online_ids[0]
-        else:
-            raise HTTPException(status_code=409, detail="当前没有在线的 Android + ESP32 客服节点，请先在手机 App 开启 Server 托管")
 
     if device_exec_lock.is_locked(target_dev_id):
         raise HTTPException(
@@ -1209,6 +1525,8 @@ async def run_wechat_cs_now(
             "user_id": user.id,
             "wechat_account_name": sub.wechat_account_name,
             "wechat_clone_slot": sub.wechat_clone_slot,
+            "binding_version": int(getattr(sub, "binding_version", 1) or 1),
+            "strict_device_id": target_dev_id,
             "dry_run": req.dry_run,
             "max_replies": req.max_replies,
         },
@@ -1542,95 +1860,6 @@ async def wechat_cs_mcp_endpoint(
     )
 
 
-async def _open_wechat_and_handle_clone(ws_hub, dev_id: str, clone_slot: str) -> dict[str, Any]:
-    """Opens WeChat on the bound device and cleanly resolves dual-app picker if shown."""
-    await ws_hub.rpc_call(
-        dev_id,
-        "action.exec",
-        {"action": {"type": "open_app", "package": "com.tencent.mm"}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
-    )
-    await asyncio.sleep(0.9)
-    obs = await ws_hub.rpc_call(
-        dev_id,
-        "observe.snapshot",
-        {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 100},
-    )
-    dual_tap = find_dual_app_choice(obs, clone_slot=clone_slot)
-    if dual_tap is not None:
-        await ws_hub.rpc_call(
-            dev_id,
-            "action.exec",
-            {"action": {"type": "tap", "x": dual_tap[0], "y": dual_tap[1]}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
-        )
-        await asyncio.sleep(1.0)
-        obs = await ws_hub.rpc_call(
-            dev_id,
-            "observe.snapshot",
-            {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 100},
-        )
-    return obs if isinstance(obs, dict) else {}
-
-
-async def _smart_open_customer_chat(ws_hub, dev_id: str, clone_slot: str, customer_name: str) -> tuple[bool, str, dict[str, Any]]:
-    """
-    Opens WeChat, handles dual-app picker, locates Search via A11y, searches `customer_name`,
-    picks the matching result row, and verifies the opened chat title to prevent mis-sending.
-    """
-    home_obs = await _open_wechat_and_handle_clone(ws_hub, dev_id, clone_slot)
-    sx, sy = find_search_button(home_obs)
-    await ws_hub.rpc_call(
-        dev_id,
-        "action.exec",
-        {"action": {"type": "tap", "x": sx, "y": sy}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
-    )
-    await asyncio.sleep(0.6)
-    search_obs = await ws_hub.rpc_call(
-        dev_id,
-        "observe.snapshot",
-        {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 80},
-    )
-    ix, iy = find_search_input(search_obs)
-    await ws_hub.rpc_call(
-        dev_id,
-        "action.exec",
-        {
-            "action": {"type": "set_text", "x": ix, "y": iy, "text": customer_name, "clear_first": True, "submit": False},
-            "executor": "auto",
-            "fallback": "esp32",
-            "humanize": "stealth",
-        },
-    )
-    await asyncio.sleep(0.8)
-    res_obs = await ws_hub.rpc_call(
-        dev_id,
-        "observe.snapshot",
-        {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
-    )
-    row = find_search_result_row(res_obs, customer_name)
-    if row is None:
-        if isinstance(res_obs, dict) and (res_obs.get("nodes") or []):
-            return False, f"搜索结果中未找到客户「{customer_name}」，已中止以防误发", res_obs
-        rx, ry = 420, 235
-    else:
-        rx, ry = row[0], row[1]
-
-    await ws_hub.rpc_call(
-        dev_id,
-        "action.exec",
-        {"action": {"type": "tap", "x": rx, "y": ry}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
-    )
-    await asyncio.sleep(0.8)
-    chat_obs = await ws_hub.rpc_call(
-        dev_id,
-        "observe.snapshot",
-        {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
-    )
-    verified, detected_title = verify_chat_title(chat_obs, customer_name)
-    if not verified and detected_title:
-        return False, f"打开的聊天窗口标题为「{detected_title}」，与目标客户「{customer_name}」不符，已中止防误发", chat_obs
-    return True, "", chat_obs if isinstance(chat_obs, dict) else {}
-
-
 async def _dispatch_wechat_cs_mcp_tool(
     request: Request,
     sub: ServiceSubscription,
@@ -1719,17 +1948,23 @@ async def _dispatch_wechat_cs_mcp_tool(
             return err_text("customer_name is required")
         async with db.session_factory() as session:
             db_sub = await session.get(ServiceSubscription, sub.id) or sub
-            cust = await get_or_create_customer(session, sub=db_sub, customer_name=cname)
             if "human_takeover" in args and args["human_takeover"] is not None:
-                set_customer_takeover(
-                    cust,
+                cust, cancelled_cnt, _ = await apply_customer_takeover_or_release(
+                    session,
+                    sub=db_sub,
+                    customer_name=cname,
                     enabled=bool(args["human_takeover"]),
                     reason=str(args.get("takeover_reason") or "由外部 MCP Agent 设置"),
+                    operator=db_sub.active_agent_name or "external_mcp",
+                    actor="external_mcp",
                 )
+            else:
+                cust = await get_or_create_customer(session, sub=db_sub, customer_name=cname)
+                cancelled_cnt = 0
             if isinstance(args.get("tags"), list):
                 apply_customer_tags(cust, [str(t) for t in args["tags"]])
             await session.commit()
-            return ok_json({"ok": True, "customer": _serialize_customer(cust)})
+            return ok_json({"ok": True, "cancelled_queued_count": cancelled_cnt, "customer": _serialize_customer(cust)})
 
     if name == "wechat_cs_get_chat_history":
         cname = str(args.get("customer_name") or "").strip()
@@ -1746,8 +1981,15 @@ async def _dispatch_wechat_cs_mcp_tool(
         reason = str(args.get("reason") or "外部 Agent 触发转人工").strip()
         async with db.session_factory() as session:
             db_sub = await session.get(ServiceSubscription, sub.id) or sub
-            cust = await get_or_create_customer(session, sub=db_sub, customer_name=cname)
-            set_customer_takeover(cust, enabled=True, reason=reason)
+            cust, cancelled_cnt, _ = await apply_customer_takeover_or_release(
+                session,
+                sub=db_sub,
+                customer_name=cname,
+                enabled=True,
+                reason=reason,
+                operator=db_sub.active_agent_name or "external_mcp",
+                actor="external_mcp",
+            )
             notify_notes = await dispatch_escalation_notifications(
                 sub=db_sub,
                 customer_name=cname,
@@ -1756,67 +1998,136 @@ async def _dispatch_wechat_cs_mcp_tool(
                 webhooks=webhooks,
             )
             detail = "已开启人工接管静默" + (f"；通知:{','.join(notify_notes)}" if notify_notes else "")
-            session.add(
-                WeChatCsEventLog(
-                    subscription_id=sub.id,
-                    user_id=sub.user_id,
-                    device_id=sub.bound_device_id,
-                    actor="external_mcp",
-                    customer_name=cname,
-                    incoming_text=inc,
-                    reply_text=f"[转人工原因] {reason}",
-                    matched_rule_name="MCP 人工接管",
-                    action_taken="escalate_human",
-                    action_detail=detail,
-                    status="escalated",
-                )
+            record_audit_log(
+                session,
+                sub=db_sub,
+                actor="external_mcp",
+                device_id=db_sub.bound_device_id,
+                customer_name=cname,
+                incoming_text=inc,
+                reply_text=f"[转人工原因] {reason}",
+                matched_rule_name="MCP 人工接管",
+                action_taken="escalate_human",
+                action_detail=detail,
+                status="escalated",
             )
             st = dict(db_sub.stats_json or {})
             st["escalations"] = int(st.get("escalations", 0)) + 1
             db_sub.stats_json = st
             await session.commit()
-        return ok_json({"ok": True, "escalated": True, "human_takeover": True, "customer_name": cname, "reason": reason, "detail": detail})
+        return ok_json(
+            {
+                "ok": True,
+                "escalated": True,
+                "human_takeover": True,
+                "takeover_version": int(cust.takeover_version or 0),
+                "cancelled_queued_count": cancelled_cnt,
+                "customer_name": cname,
+                "reason": reason,
+                "detail": detail,
+            }
+        )
 
-    # Live device actions below require an online bound device & device mutex
-    dev_id = sub.bound_device_id
-    if not dev_id or not ws_hub.is_connected(dev_id):
-        online_ids = ws_hub.connected_device_ids()
-        if online_ids:
-            dev_id = online_ids[0]
-        else:
-            return err_text("绑定的客服手机当前不在线，请先在手机 App 开启 Server 托管并保持蓝牙连接 ESP32")
+    # Live device actions below require deterministic bound device & ownership checks (NO fallback!)
+    async with db.session_factory() as session:
+        fresh_sub = await session.get(ServiceSubscription, sub.id) or sub
+        valid_dev, dev_err_code, dev_err_msg = await validate_bound_device_for_sub(
+            session,
+            ws_hub,
+            fresh_sub,
+            require_identity=(name == "wechat_cs_send_reply"),
+        )
+    if not valid_dev:
+        return err_text(f"{dev_err_code}: {dev_err_msg}")
+    dev_id = fresh_sub.bound_device_id
+
+    if name == "wechat_cs_send_reply":
+        cname = str(args.get("customer_name") or "").strip()
+        reply = str(args.get("reply_text") or "").strip()
+        incoming = str(args.get("incoming_text") or "").strip()
+        rule_name = str(args.get("matched_rule_name") or "外部 Agent 回复").strip()
+        if not cname or not reply:
+            return err_text("customer_name and reply_text are required")
+        client_req_id = str(args.get("client_request_id") or "").strip() or new_id("mcpreq")
+        res_send = await execute_idempotent_outbound_send(
+            db,
+            ws_hub,
+            sub=fresh_sub,
+            customer_name=cname,
+            reply_text=reply,
+            client_request_id=client_req_id,
+            incoming_text=incoming,
+            matched_rule_name=rule_name,
+            actor="external_mcp",
+            expected_binding_version=args.get("expected_binding_version"),
+            expected_takeover_version=args.get("expected_takeover_version"),
+            expected_last_inbound_seq=args.get("expected_last_inbound_seq"),
+            verify_ui=True,
+            dispatcher=getattr(request.app.state, "dispatcher", None),
+            webhooks=webhooks,
+        )
+        out = res_send.get("outbound") or {}
+        if not res_send["ok"]:
+            return err_text(f"{res_send['error_code'] or out.get('status', 'FAILED')}: {res_send['error_detail']}")
+        return ok_json(
+            {
+                "ok": True,
+                "device_id": dev_id,
+                "customer_name": cname,
+                "reply_text": reply,
+                "client_request_id": client_req_id,
+                "outbound_id": out.get("id"),
+                "status": out.get("status"),
+                "delivery_confidence": out.get("delivery_confidence"),
+                "idempotent_replay": res_send["idempotent_replay"],
+                "verification": out.get("verification") or {},
+            }
+        )
 
     # Prevent colliding with an active official patrol task on the same phone
     dispatcher = getattr(request.app.state, "dispatcher", None)
     if dispatcher is not None and dev_id in getattr(dispatcher, "_device_to_task", {}):
-        return err_text(f"设备 {dev_id} 当前正在执行官方托管巡检任务，请几秒后重试")
+        return err_text(f"DEVICE_BUSY: 设备 {dev_id} 当前正在执行官方托管巡检任务，请几秒后重试")
 
     try:
-        async with device_exec_lock.hold(dev_id, f"mcp:{sub.id}"):
+        async with device_exec_lock.serial_hold(dev_id, f"mcp:{fresh_sub.id}"):
             if name == "wechat_cs_check_unread":
                 include_ss = bool(args.get("include_screenshot", True))
-                await _open_wechat_and_handle_clone(ws_hub, dev_id, sub.wechat_clone_slot)
-                obs = await ws_hub.rpc_call(
+                await open_wechat_and_handle_clone(ws_hub, dev_id, fresh_sub.wechat_clone_slot)
+                snap_raw = await ws_hub.call_rpc(
                     dev_id,
                     "observe.snapshot",
                     {"include_tree": True, "include_screenshot": include_ss, "som_overlay": True, "max_nodes": 120},
                 )
+                obs = unwrap_observation(snap_raw)
+                obs_dict = obs if isinstance(obs, dict) else {}
+                async with db.session_factory() as session:
+                    db_sub = await session.get(ServiceSubscription, fresh_sub.id)
+                    ingested = (
+                        await ingest_unread_candidates_from_obs(session, sub=db_sub, obs=obs_dict)
+                        if db_sub is not None
+                        else []
+                    )
+                    await session.commit()
                 content: list[dict[str, Any]] = [
                     {
                         "type": "text",
                         "text": json.dumps(
                             {
                                 "device_id": dev_id,
-                                "wechat_account": sub.wechat_account_name,
-                                "package": obs.get("package"),
-                                "nodes_sample": (obs.get("nodes") or [])[:40],
+                                "wechat_account": fresh_sub.wechat_account_name,
+                                "wechat_clone_slot": fresh_sub.wechat_clone_slot,
+                                "binding_version": int(getattr(fresh_sub, "binding_version", 1) or 1),
+                                "package": obs_dict.get("pkg") or obs_dict.get("package"),
+                                "unread_candidates": ingested,
+                                "nodes_sample": (obs_dict.get("nodes") or [])[:40],
                             },
                             ensure_ascii=False,
                         ),
                     }
                 ]
-                if include_ss and obs.get("screenshot_b64"):
-                    content.append({"type": "image", "data": obs["screenshot_b64"], "mimeType": "image/jpeg"})
+                if include_ss and obs_dict.get("screenshot_b64"):
+                    content.append({"type": "image", "data": obs_dict["screenshot_b64"], "mimeType": "image/jpeg"})
                 return {"content": content, "isError": False}
 
             if name == "wechat_cs_open_and_read_chat":
@@ -1824,94 +2135,478 @@ async def _dispatch_wechat_cs_mcp_tool(
                 if not cname:
                     return err_text("customer_name is required")
                 include_ss = bool(args.get("include_screenshot", True))
-                ok, err_reason, _ = await _smart_open_customer_chat(ws_hub, dev_id, sub.wechat_clone_slot, cname)
+                ok, err_code, err_reason, _ = await smart_open_customer_chat(
+                    ws_hub, dev_id, fresh_sub.wechat_clone_slot, cname
+                )
                 if not ok:
-                    return err_text(err_reason)
-                obs = await ws_hub.rpc_call(
+                    return err_text(f"{err_code}: {err_reason}")
+                snap_raw = await ws_hub.call_rpc(
                     dev_id,
                     "observe.snapshot",
                     {"include_tree": True, "include_screenshot": include_ss, "som_overlay": True, "max_nodes": 120},
                 )
-                content = [{"type": "text", "text": json.dumps({"device_id": dev_id, "customer_name": cname, "nodes": (obs.get("nodes") or [])[:50]}, ensure_ascii=False)}]
-                if include_ss and obs.get("screenshot_b64"):
-                    content.append({"type": "image", "data": obs["screenshot_b64"], "mimeType": "image/jpeg"})
-                return {"content": content, "isError": False}
-
-            if name == "wechat_cs_send_reply":
-                cname = str(args.get("customer_name") or "").strip()
-                reply = str(args.get("reply_text") or "").strip()
-                incoming = str(args.get("incoming_text") or "").strip()
-                rule_name = str(args.get("matched_rule_name") or "外部 Agent 回复").strip()
-                if not cname or not reply:
-                    return err_text("customer_name and reply_text are required")
-
-                ok, err_reason, chat_obs = await _smart_open_customer_chat(ws_hub, dev_id, sub.wechat_clone_slot, cname)
-                if not ok:
-                    return err_text(err_reason)
-                input_pos, send_pos = find_chat_input_and_send(chat_obs)
-                await ws_hub.rpc_call(
-                    dev_id,
-                    "action.exec",
+                obs_dict = unwrap_observation(snap_raw)
+                obs_dict = obs_dict if isinstance(obs_dict, dict) else {}
+                content = [
                     {
-                        "action": {"type": "set_text", "x": input_pos[0], "y": input_pos[1], "text": reply, "clear_first": False, "submit": False},
-                        "executor": "auto",
-                        "fallback": "esp32",
-                        "humanize": "stealth",
-                    },
-                )
-                await asyncio.sleep(0.4)
-                await ws_hub.rpc_call(
-                    dev_id,
-                    "action.exec",
-                    {"action": {"type": "tap", "x": send_pos[0], "y": send_pos[1]}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
-                )
-
-                async with db.session_factory() as session:
-                    db_sub = await session.get(ServiceSubscription, sub.id)
-                    if db_sub:
-                        cust = await get_or_create_customer(session, sub=db_sub, customer_name=cname)
-                        if incoming:
-                            cust.last_incoming_hash = compute_message_hash(cname, incoming)
-                            cust.last_incoming_text = incoming
-                        cust.last_reply_text = reply
-                        cust.last_message_at = utcnow()
-                        cust.message_count = int(cust.message_count or 0) + 1
-                        st = dict(db_sub.stats_json or {})
-                        st["replies_sent"] = int(st.get("replies_sent", 0)) + 1
-                        db_sub.stats_json = st
-                    session.add(
-                        WeChatCsEventLog(
-                            subscription_id=sub.id,
-                            user_id=sub.user_id,
-                            device_id=dev_id,
-                            actor="external_mcp",
-                            customer_name=cname,
-                            incoming_text=incoming,
-                            reply_text=reply,
-                            matched_rule_name=rule_name,
-                            action_taken="reply_text",
-                            status="replied",
-                        )
-                    )
-                    await session.commit()
-                return ok_json({"ok": True, "device_id": dev_id, "customer_name": cname, "reply_text": reply})
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "device_id": dev_id,
+                                "customer_name": cname,
+                                "package": obs_dict.get("pkg") or obs_dict.get("package"),
+                                "nodes": (obs_dict.get("nodes") or [])[:50],
+                            },
+                            ensure_ascii=False,
+                        ),
+                    }
+                ]
+                if include_ss and obs_dict.get("screenshot_b64"):
+                    content.append({"type": "image", "data": obs_dict["screenshot_b64"], "mimeType": "image/jpeg"})
+                return {"content": content, "isError": False}
 
             if name == "wechat_cs_execute_action":
                 action = args.get("action")
                 if not isinstance(action, dict):
                     return err_text("action object is required")
                 humanize = str(args.get("humanize") or "stealth")
-                res = await ws_hub.rpc_call(
+                res = await ws_hub.call_rpc(
                     dev_id,
                     "action.exec",
                     {"action": action, "executor": "auto", "fallback": "esp32", "humanize": humanize},
                 )
+                if not isinstance(res, dict) or res.get("ok") is False:
+                    err_c = (res or {}).get("error_code", "ACTION_FAILED") if isinstance(res, dict) else "ACTION_FAILED"
+                    det = (res or {}).get("detail", "设备动作执行失败") if isinstance(res, dict) else "响应格式无效"
+                    return err_text(f"{err_c}: {det}")
                 return ok_json({"ok": True, "device_id": dev_id, "result": res})
     except RuntimeError as exc:
         if str(exc).startswith("DEVICE_BUSY:"):
-            return err_text(f"设备 {dev_id} 当前正在被另一操作占用，请稍后重试")
+            return err_text(f"DEVICE_BUSY: 设备 {dev_id} 当前正在被另一操作占用，请稍后重试")
         return err_text(f"执行真机工具失败: {exc}")
     except Exception as exc:
         return err_text(f"执行微信客服工具 {name} 失败: {exc}")
 
     return err_text(f"Unknown WeChat CS MCP tool: {name}")
+
+
+# ==================== SuperBots Channel Messaging API (Cursor, Dedupe, Idempotent Send, Takeover) ====================
+
+
+async def _authenticate_channel_sub(
+    request: Request,
+    *,
+    subscription_id: str = "",
+    authorization: str | None = None,
+    x_api_key: str | None = None,
+) -> tuple[ServiceSubscription, str]:
+    """
+    Authenticates SuperBots / Console callers via EITHER:
+    - Per-instance MCP/Channel token (`Authorization: Bearer tl_mcp_...` or `X-API-Key: tl_mcp_...`), OR
+    - TouchLink User JWT (`Authorization: Bearer <jwt>`) + optional `subscription_id`.
+    Returns (ServiceSubscription, caller_actor).
+    """
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    elif x_api_key:
+        token = x_api_key.strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="Missing authentication token")
+
+    db = request.app.state.db
+    if token.startswith("tl_mcp"):
+        token_hash = hash_secret(token)
+        async with db.session_factory() as session:
+            sub = (
+                await session.execute(
+                    select(ServiceSubscription).where(
+                        ServiceSubscription.mcp_token_hash == token_hash,
+                        ServiceSubscription.service_code == "wechat_cs",
+                    )
+                )
+            ).scalar_one_or_none()
+            if sub is None:
+                raise HTTPException(status_code=401, detail="Invalid WeChat CS channel token")
+            if subscription_id and subscription_id.strip() != sub.id:
+                raise HTTPException(status_code=403, detail="Token does not match requested subscription_id")
+            exp = _as_utc(sub.expires_at)
+            if sub.status != "active" or (exp is not None and exp < utcnow()):
+                raise HTTPException(status_code=403, detail="WeChat CS subscription is paused or expired")
+            return sub, "external_agent"
+
+    # Otherwise validate User JWT
+    from app.core.security import verify_session_token
+
+    claims = verify_session_token(token, settings.effective_jwt_secret)
+    if not claims or not claims.get("sub"):
+        raise HTTPException(status_code=401, detail="Invalid or expired session token")
+    async with db.session_factory() as session:
+        user = await session.get(User, str(claims["sub"]))
+        if user is None or user.status != "active":
+            raise HTTPException(status_code=401, detail="User inactive or missing")
+        sub, _ = await _ensure_sub_for_user(session, user=user, subscription_id=subscription_id or None)
+        await session.commit()
+        return sub, user.username or user.id
+
+
+@router.get("/api/v1/services/wechat-cs/channel/status")
+async def get_wechat_cs_channel_status(
+    request: Request,
+    subscription_id: str = "",
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    ws_hub = request.app.state.ws_hub
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id) or sub
+        dev = await session.get(Device, fresh.bound_device_id) if fresh.bound_device_id else None
+        valid_dev, err_code, err_detail = await validate_bound_device_for_sub(session, ws_hub, fresh, require_identity=True)
+    online = bool(fresh.bound_device_id and ws_hub.is_connected(fresh.bound_device_id))
+    return {
+        "subscription": _serialize_sub(fresh, dev, online, request=request),
+        "ready_to_send": valid_dev,
+        "block_reason_code": "" if valid_dev else err_code,
+        "block_reason_detail": "" if valid_dev else err_detail,
+        "reserved_channels": RESERVED_CHANNEL_CAPABILITIES,
+    }
+
+
+@router.get("/api/v1/services/wechat-cs/channel/events")
+async def pull_wechat_cs_channel_events(
+    request: Request,
+    cursor_seq: int | None = Query(default=None, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    include_system: bool = True,
+    subscription_id: str = "",
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    """
+    Incremental cursor-based event feed per WeChat CS account.
+    Defaults to pulling events after `consumer_cursor_seq` when `cursor_seq` is omitted.
+    """
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id) or sub
+        effective_cursor = int(cursor_seq) if cursor_seq is not None else int(fresh.consumer_cursor_seq or 0)
+        stmt = select(WeChatCsInboundEvent).where(
+            WeChatCsInboundEvent.subscription_id == fresh.id,
+            WeChatCsInboundEvent.seq > effective_cursor,
+        )
+        if not include_system:
+            stmt = stmt.where(WeChatCsInboundEvent.direction != "system")
+        rows = list(
+            (await session.execute(stmt.order_by(WeChatCsInboundEvent.seq.asc()).limit(limit + 1))).scalars().all()
+        )
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
+        next_cursor = int(page_rows[-1].seq) if page_rows else effective_cursor
+        reconcile_warning = ""
+        if fresh.needs_unread_reconcile:
+            reconcile_warning = "设备曾断线或收到未区分槽位通知，建议调用 /channel/reconcile 重新核对未读列表"
+        return {
+            "subscription_id": fresh.id,
+            "binding_version": int(fresh.binding_version or 1),
+            "cursor_seq": effective_cursor,
+            "acknowledged_cursor_seq": int(fresh.consumer_cursor_seq or 0),
+            "next_cursor_seq": next_cursor,
+            "latest_seq": int(fresh.event_seq or 0),
+            "has_more": has_more,
+            "needs_unread_reconcile": bool(fresh.needs_unread_reconcile),
+            "reconcile_warning": reconcile_warning,
+            "events": [serialize_inbound_event(ev) for ev in page_rows],
+        }
+
+
+class ChannelAckRequest(BaseModel):
+    subscription_id: str = ""
+    cursor_seq: int = Field(..., ge=0)
+
+
+@router.post("/api/v1/services/wechat-cs/channel/events/ack")
+async def ack_wechat_cs_channel_events(
+    req: ChannelAckRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    """Advances `consumer_cursor_seq` monotonically AFTER SuperBots persists events locally."""
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="Subscription not found")
+        cur = int(fresh.consumer_cursor_seq or 0)
+        latest = int(fresh.event_seq or 0)
+        target = min(int(req.cursor_seq), latest) if latest > 0 else 0
+        if target > cur:
+            fresh.consumer_cursor_seq = target
+            fresh.updated_at = utcnow()
+            await session.commit()
+        return {
+            "ok": True,
+            "subscription_id": fresh.id,
+            "acknowledged_cursor_seq": int(fresh.consumer_cursor_seq or 0),
+            "latest_seq": latest,
+        }
+
+
+class ChannelIngestEventRequest(BaseModel):
+    subscription_id: str = ""
+    event_type: str = "inbound_message"
+    customer_name: str = Field(..., min_length=1, max_length=128)
+    is_group: bool = False
+    source_msg_id: str = ""
+    dedupe_key: str = ""
+    msg_type: str = "text"
+    content_text: str = ""
+    raw_summary: str = ""
+    meta: dict[str, Any] = Field(default_factory=dict)
+
+
+@router.post("/api/v1/services/wechat-cs/channel/events/ingest", status_code=201)
+async def ingest_wechat_cs_channel_event(
+    req: ChannelIngestEventRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    """Persists a verified inbound message event for an account with deduplication."""
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="Subscription not found")
+        eff_dedupe = req.dedupe_key.strip() or (
+            f"src:{fresh.id}:{req.source_msg_id.strip()}" if req.source_msg_id.strip() else ""
+        )
+        ev, created = await append_channel_event(
+            session,
+            sub=fresh,
+            event_type=req.event_type,
+            customer_name=req.customer_name,
+            is_group=req.is_group,
+            source_msg_id=req.source_msg_id,
+            dedupe_key=eff_dedupe,
+            direction="inbound",
+            msg_type=req.msg_type,
+            content_text=req.content_text,
+            raw_summary=req.raw_summary,
+            needs_read_confirm=False,
+            meta_json=req.meta,
+        )
+        await session.commit()
+        return {
+            "ok": True,
+            "created": created,
+            "deduplicated": not created,
+            "event": serialize_inbound_event(ev),
+        }
+
+
+class ChannelReconcileRequest(BaseModel):
+    subscription_id: str = ""
+    include_screenshot: bool = False
+
+
+@router.post("/api/v1/services/wechat-cs/channel/reconcile")
+async def reconcile_wechat_cs_channel_unread(
+    req: ChannelReconcileRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    """Triggers unread list reconciliation on the bound phone after reconnect or notification hint."""
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    ws_hub = request.app.state.ws_hub
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id) or sub
+        valid_dev, err_code, err_detail = await validate_bound_device_for_sub(
+            session, ws_hub, fresh, require_identity=False
+        )
+    if not valid_dev:
+        raise HTTPException(status_code=409, detail=f"{err_code}: {err_detail}")
+
+    dev_id = fresh.bound_device_id
+    async with device_exec_lock.serial_hold(dev_id, f"reconcile:{fresh.id}"):
+        await open_wechat_and_handle_clone(ws_hub, dev_id, fresh.wechat_clone_slot)
+        snap_raw = await ws_hub.call_rpc(
+            dev_id,
+            "observe.snapshot",
+            {"include_tree": True, "include_screenshot": req.include_screenshot, "som_overlay": False, "max_nodes": 120},
+        )
+    obs_dict = unwrap_observation(snap_raw)
+    obs_dict = obs_dict if isinstance(obs_dict, dict) else {}
+    async with request.app.state.db.session_factory() as session:
+        db_sub = await session.get(ServiceSubscription, fresh.id)
+        items = await ingest_unread_candidates_from_obs(session, sub=db_sub, obs=obs_dict) if db_sub else []
+        await session.commit()
+    return {
+        "ok": True,
+        "subscription_id": fresh.id,
+        "device_id": dev_id,
+        "needs_unread_reconcile": False,
+        "unread_candidates": items,
+    }
+
+
+class ChannelSendMessageRequest(BaseModel):
+    subscription_id: str = ""
+    client_request_id: str = Field(..., min_length=1, max_length=128)
+    customer_name: str = Field(..., min_length=1, max_length=128)
+    reply_text: str = Field(..., min_length=1, max_length=4000)
+    incoming_text: str = ""
+    matched_rule_name: str = "SuperBots 回复"
+    expected_binding_version: int | None = None
+    expected_takeover_version: int | None = None
+    expected_last_inbound_seq: int | None = None
+    verify_ui: bool = True
+
+
+@router.post("/api/v1/services/wechat-cs/channel/messages/send")
+async def send_wechat_cs_channel_message(
+    req: ChannelSendMessageRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    sub, actor = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    if sub.mode == "official_agent" and actor == "external_agent":
+        raise HTTPException(
+            status_code=403,
+            detail="MODE_DISABLED: 当前实例处于「官方全托管」模式，禁止外部发送",
+        )
+    res = await execute_idempotent_outbound_send(
+        request.app.state.db,
+        request.app.state.ws_hub,
+        sub=sub,
+        customer_name=req.customer_name,
+        reply_text=req.reply_text,
+        client_request_id=req.client_request_id,
+        incoming_text=req.incoming_text,
+        matched_rule_name=req.matched_rule_name,
+        actor=actor,
+        expected_binding_version=req.expected_binding_version,
+        expected_takeover_version=req.expected_takeover_version,
+        expected_last_inbound_seq=req.expected_last_inbound_seq,
+        verify_ui=req.verify_ui,
+        dispatcher=getattr(request.app.state, "dispatcher", None),
+        webhooks=getattr(request.app.state, "webhooks", None),
+    )
+    return res
+
+
+@router.get("/api/v1/services/wechat-cs/channel/messages/{client_request_id}")
+async def get_wechat_cs_channel_message_status(
+    client_request_id: str,
+    request: Request,
+    subscription_id: str = "",
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        row = (
+            await session.execute(
+                select(WeChatCsOutboundMessage).where(
+                    WeChatCsOutboundMessage.subscription_id == sub.id,
+                    or_(
+                        WeChatCsOutboundMessage.client_request_id == client_request_id,
+                        WeChatCsOutboundMessage.id == client_request_id,
+                    ),
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="发送请求记录不存在")
+        return {"outbound": serialize_outbound_message(row)}
+
+
+class ChannelTakeoverRequest(BaseModel):
+    subscription_id: str = ""
+    reason: str = ""
+    operator: str = ""
+    is_group: bool = False
+
+
+@router.post("/api/v1/services/wechat-cs/channel/customers/{customer_name}/takeover")
+async def takeover_wechat_cs_channel_customer(
+    customer_name: str,
+    req: ChannelTakeoverRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    sub, actor = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="Subscription not found")
+        cust, cancelled_cnt, ev = await apply_customer_takeover_or_release(
+            session,
+            sub=fresh,
+            customer_name=customer_name,
+            enabled=True,
+            reason=req.reason or "人工接管会话",
+            operator=req.operator.strip() or actor,
+            actor="human_operator",
+            is_group=req.is_group,
+        )
+        await session.commit()
+        return {
+            "ok": True,
+            "cancelled_queued_count": cancelled_cnt,
+            "customer": _serialize_customer(cust),
+            "event": serialize_inbound_event(ev),
+        }
+
+
+@router.post("/api/v1/services/wechat-cs/channel/customers/{customer_name}/release")
+async def release_wechat_cs_channel_customer(
+    customer_name: str,
+    req: ChannelTakeoverRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    sub, actor = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    async with request.app.state.db.session_factory() as session:
+        fresh = await session.get(ServiceSubscription, sub.id)
+        if fresh is None:
+            raise HTTPException(status_code=404, detail="Subscription not found")
+        cust, _, ev = await apply_customer_takeover_or_release(
+            session,
+            sub=fresh,
+            customer_name=customer_name,
+            enabled=False,
+            reason="",
+            operator=req.operator.strip() or actor,
+            actor="human_operator",
+            is_group=req.is_group,
+        )
+        await session.commit()
+        return {
+            "ok": True,
+            "customer": _serialize_customer(cust),
+            "event": serialize_inbound_event(ev),
+        }

@@ -124,6 +124,13 @@ async def device_ws_endpoint(
                             dev_row.last_heartbeat_at = utcnow()
                             await db_sess.commit()
 
+                    try:
+                        from app.services.wechat_cs_channel import record_device_connection_change
+
+                        await record_device_connection_change(db, device_id=device_id, connected=True)
+                    except Exception:
+                        logger.warning("Failed to record reconnect event for device %s", device_id)
+
                     ws_hub.mark_registered(
                         device_id,
                         protocol_version=reg.protocol_version,
@@ -249,6 +256,12 @@ async def device_ws_endpoint(
                 if dev_row is not None and dev_row.status != "busy":
                     dev_row.status = "offline"
                     await db_sess.commit()
+            try:
+                from app.services.wechat_cs_channel import record_device_connection_change
+
+                await record_device_connection_change(db, device_id=device_id, connected=False)
+            except Exception:
+                logger.warning("Failed to record disconnect event for device %s", device_id)
 
 
 async def _safe_send_error(ws_hub, device_id: str, req_id, code: int, message: str) -> None:

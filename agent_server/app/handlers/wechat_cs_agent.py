@@ -23,6 +23,7 @@ from app.services.wechat_cs_engine import (
     get_customer_history,
     get_or_create_customer,
     is_duplicate_message,
+    record_audit_log,
 )
 from app.services.wechat_ui_locator import (
     find_back_button,
@@ -35,6 +36,7 @@ from app.services.wechat_ui_locator import (
     find_wechat_home_tab,
     is_wechat_home_list,
     verify_chat_title,
+    verify_message_displayed_in_chat,
 )
 
 logger = logging.getLogger("agent_server.handler.wechat_cs")
@@ -59,7 +61,78 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
     def _session_factory(self):
         return (self._db_override or db_manager).session_factory
 
+    async def _check_subscription_still_valid(self, payload: dict[str, Any], device_id: str) -> tuple[bool, str]:
+        sub_id = str(payload.get("subscription_id") or "").strip()
+        if not sub_id:
+            return True, ""
+        async with self._session_factory()() as session:
+            sub = await session.get(ServiceSubscription, sub_id)
+            if sub is None or sub.status != "active":
+                return False, "客服订阅不存在或已暂停，过时任务已失效"
+            if sub.mode == "external_mcp" or sub.external_reply_only:
+                return False, "当前实例已切换为纯外部 Agent 模式，官方托管任务已停止"
+            expected_bv = payload.get("binding_version")
+            if expected_bv is not None and int(sub.binding_version or 1) != int(expected_bv):
+                return False, f"客服账号绑定版本已变更（任务 v{expected_bv} != 当前 v{sub.binding_version}），过时任务失效"
+            strict_dev = str(payload.get("strict_device_id") or "").strip()
+            if strict_dev and sub.bound_device_id != strict_dev:
+                return False, f"绑定设备已变更（{strict_dev} -> {sub.bound_device_id}），过时任务失效"
+            if device_id and sub.bound_device_id and sub.bound_device_id != device_id:
+                return False, f"执行设备 {device_id} 与当前绑定设备 {sub.bound_device_id} 不一致，已中止"
+            expected_slot = str(payload.get("wechat_clone_slot") or "").strip()
+            if expected_slot and sub.wechat_clone_slot != expected_slot:
+                return False, f"微信槽位已变更（{expected_slot} -> {sub.wechat_clone_slot}），过时任务失效"
+        return True, ""
+
+    async def _finalize_pending_send(
+        self,
+        pending: dict[str, Any] | None,
+        obs: ObservationEnvelope,
+        last_step: RpcExecutionResult,
+    ) -> None:
+        if not pending:
+            return
+        sub_id = str(pending.get("sub_id") or "")
+        log_id = str(pending.get("log_id") or "")
+        reply_text = str(pending.get("reply_text") or "")
+        was_escalated = bool(pending.get("escalated"))
+        if not sub_id or not log_id:
+            return
+
+        if not last_step.ok:
+            new_status = "failed"
+            detail = f"发送步骤失败: {last_step.error_code or ''} {last_step.detail or ''}".strip()
+        else:
+            verdict, v_detail = verify_message_displayed_in_chat(obs, reply_text)
+            if verdict == "ui_displayed":
+                new_status = "escalated" if was_escalated else "ui_displayed"
+                detail = v_detail
+            elif verdict == "failed":
+                new_status = "failed"
+                detail = v_detail
+            else:
+                new_status = "send_unknown"
+                detail = v_detail
+
+        async with self._session_factory()() as session:
+            log_row = await session.get(WeChatCsEventLog, log_id)
+            if log_row is not None:
+                log_row.status = new_status
+                if detail:
+                    log_row.action_detail = (f"{log_row.action_detail}；{detail}" if log_row.action_detail else detail)
+            if new_status in ("ui_displayed", "escalated") and last_step.ok:
+                sub = await session.get(ServiceSubscription, sub_id)
+                if sub is not None:
+                    st = dict(sub.stats_json or {})
+                    st["replies_sent"] = int(st.get("replies_sent", 0)) + 1
+                    sub.stats_json = st
+                    sub.updated_at = utcnow()
+            await session.commit()
+
     async def on_start(self, task: TaskRuntimeContext, group: AppGroupConfig) -> HandlerDecision:
+        valid, reason = await self._check_subscription_still_valid(task.input_payload or {}, task.device_id)
+        if not valid:
+            return HandlerDecision(kind="fail", reason=reason)
         return HandlerDecision(
             kind="exec",
             directive={
@@ -89,8 +162,14 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
         last_step: RpcExecutionResult,
     ) -> HandlerDecision:
         state = dict(task.context_state or {})
+        await self._finalize_pending_send(state.get("pending_send_verify"), obs, last_step)
+
         stage = str(state.get("stage") or "check_wechat_home")
         payload = task.input_payload or {}
+        valid, stale_reason = await self._check_subscription_still_valid(payload, task.device_id)
+        if not valid:
+            return HandlerDecision(kind="fail", reason=stale_reason)
+
         clone_slot = str(payload.get("wechat_clone_slot") or "primary")
         dry_run = bool(payload.get("dry_run", False))
         max_replies = max(1, min(10, int(payload.get("max_replies") or 3)))
@@ -385,13 +464,18 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
             customer_name = str(state.get("active_customer") or "微信客户")
             is_group = bool(state.get("active_is_group", False))
 
-            # Verify we opened the right chat window when top-bar title is readable
+            # Verify we opened the right chat window (strict: missing title also aborts & escalates)
             verified, detected_title = verify_chat_title(obs, customer_name)
-            if not verified and detected_title:
+            if not verified:
+                reason_msg = (
+                    f"顶部标题「{detected_title}」与预期「{customer_name}」不符，防误发已返回列表"
+                    if detected_title
+                    else f"未读取到聊天窗口标题，无法核实是否为「{customer_name}」，已暂停防误发"
+                )
                 logger.warning(
-                    "Chat title mismatch: expected=%s detected=%s, aborting reply to prevent mis-send",
+                    "Chat title check failed: expected=%s detected=%s, aborting reply",
                     customer_name,
-                    detected_title,
+                    detected_title or "<missing>",
                 )
                 return HandlerDecision(
                     kind="exec",
@@ -410,7 +494,7 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
                         "visited_customers": visited_customers,
                         "pending_forwards": pending_forwards,
                     },
-                    reason=f"顶部标题「{detected_title}」与预期「{customer_name}」不符，防误发已返回列表",
+                    reason=reason_msg,
                 )
 
             extracted = await self._extract_latest_incoming(
@@ -435,6 +519,7 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
             }
             action_detail = ""
             skip_send_reason = ""
+            pending_send_verify: dict[str, Any] | None = None
 
             if sub_id:
                 async with self._session_factory()() as session:
@@ -449,43 +534,39 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
                         # Guard 1: Human Takeover Mute Check
                         if cust.human_takeover:
                             skip_send_reason = f"客户处于人工接管静默期（{cust.takeover_reason or '人工跟进中'}）"
-                            session.add(
-                                WeChatCsEventLog(
-                                    subscription_id=sub.id,
-                                    user_id=user_id or sub.user_id,
-                                    device_id=task.device_id,
-                                    actor="official_agent",
-                                    customer_name=customer_name,
-                                    incoming_text=incoming,
-                                    reply_text="",
-                                    matched_rule_name="人工接管静默",
-                                    action_taken="skip",
-                                    action_detail=skip_send_reason,
-                                    msg_type=msg_type,
-                                    is_group=is_group,
-                                    status="skipped_takeover",
-                                )
+                            record_audit_log(
+                                session,
+                                sub=sub,
+                                actor="official_agent",
+                                device_id=task.device_id,
+                                customer_name=customer_name,
+                                incoming_text=incoming,
+                                reply_text="",
+                                matched_rule_name="人工接管静默",
+                                action_taken="skip",
+                                action_detail=skip_send_reason,
+                                msg_type=msg_type,
+                                is_group=is_group,
+                                status="skipped_takeover",
                             )
                             await session.commit()
                         # Guard 2: Duplicate Message Protection
                         elif is_duplicate_message(cust, incoming):
                             skip_send_reason = "近期已回复过相同消息，触发防重复回复保护"
-                            session.add(
-                                WeChatCsEventLog(
-                                    subscription_id=sub.id,
-                                    user_id=user_id or sub.user_id,
-                                    device_id=task.device_id,
-                                    actor="official_agent",
-                                    customer_name=customer_name,
-                                    incoming_text=incoming,
-                                    reply_text="",
-                                    matched_rule_name="防重复回复保护",
-                                    action_taken="skip",
-                                    action_detail=skip_send_reason,
-                                    msg_type=msg_type,
-                                    is_group=is_group,
-                                    status="skipped_duplicate",
-                                )
+                            record_audit_log(
+                                session,
+                                sub=sub,
+                                actor="official_agent",
+                                device_id=task.device_id,
+                                customer_name=customer_name,
+                                incoming_text=incoming,
+                                reply_text="",
+                                matched_rule_name="防重复回复保护",
+                                action_taken="skip",
+                                action_detail=skip_send_reason,
+                                msg_type=msg_type,
+                                is_group=is_group,
+                                status="skipped_duplicate",
                             )
                             await session.commit()
                         else:
@@ -545,9 +626,8 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
                                 cust.message_count = int(cust.message_count or 0) + 1
                                 cust.updated_at = utcnow()
 
-                                # Update stats & rule hit counter
+                                # Update rule hit & escalation counters (replies_sent updated after send verify!)
                                 stats = dict(sub.stats_json or {})
-                                stats["replies_sent"] = int(stats.get("replies_sent", 0)) + 1
                                 if decision.get("matched_rule_id"):
                                     stats["rules_matched"] = int(stats.get("rules_matched", 0)) + 1
                                     r_obj = await session.get(ServiceScriptRule, decision["matched_rule_id"])
@@ -558,23 +638,29 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
                                 sub.stats_json = stats
                                 sub.updated_at = utcnow()
 
-                                session.add(
-                                    WeChatCsEventLog(
-                                        subscription_id=sub.id,
-                                        user_id=user_id or sub.user_id,
-                                        device_id=task.device_id,
-                                        actor="official_agent",
-                                        customer_name=customer_name,
-                                        incoming_text=incoming,
-                                        reply_text=str(decision.get("reply_text") or ""),
-                                        matched_rule_name=str(decision.get("matched_rule_name") or ""),
-                                        action_taken=str(decision.get("action_type") or "reply_text"),
-                                        action_detail=action_detail,
-                                        msg_type=msg_type,
-                                        is_group=is_group,
-                                        status="escalated" if decision.get("escalate") else "replied",
-                                    )
+                                log_row = record_audit_log(
+                                    session,
+                                    sub=sub,
+                                    actor="official_agent",
+                                    device_id=task.device_id,
+                                    customer_name=customer_name,
+                                    incoming_text=incoming,
+                                    reply_text=str(decision.get("reply_text") or ""),
+                                    matched_rule_name=str(decision.get("matched_rule_name") or ""),
+                                    action_taken=str(decision.get("action_type") or "reply_text"),
+                                    action_detail=action_detail,
+                                    msg_type=msg_type,
+                                    is_group=is_group,
+                                    status="accepted" if not dry_run else "replied",
                                 )
+                                await session.flush()
+                                if not dry_run and str(decision.get("reply_text") or "").strip():
+                                    pending_send_verify = {
+                                        "sub_id": sub.id,
+                                        "log_id": log_row.id,
+                                        "reply_text": str(decision.get("reply_text") or "").strip(),
+                                        "escalated": bool(decision.get("escalate")),
+                                    }
                             await session.commit()
 
             if skip_send_reason:
@@ -682,6 +768,7 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
                     "handled": handled,
                     "visited_customers": visited_customers,
                     "pending_forwards": pending_forwards,
+                    "pending_send_verify": pending_send_verify,
                 },
                 reason=f"已向{'群聊' if is_group else '客户'}「{customer_name}」发送客服回复",
             )
