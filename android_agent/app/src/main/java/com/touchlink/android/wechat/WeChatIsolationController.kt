@@ -16,6 +16,21 @@ object WeChatIsolationController {
     val engine = WeChatGuardEngine()
     val liveEngine = WeChatLiveReceptionEngine()
 
+    private val managedLock = Any()
+
+    @Volatile
+    private var activeManagedProfile: WeChatManagedProfileState = WeChatManagedProfileState()
+
+    @Volatile
+    private var lastManualSettings: AgentSettings? = null
+
+    data class ManagedApplyOutcome(
+        val accepted: Boolean,
+        val changed: Boolean,
+        val verificationReset: Boolean,
+        val errorCode: String = "",
+    )
+
     @Volatile
     private var eventForwarder: ((eventType: String, payload: JSONObject) -> Unit)? = null
 
@@ -357,8 +372,159 @@ object WeChatIsolationController {
         liveEngine.onScrollEvent(scrolledUp)
     }
 
-    fun syncSettings(settings: AgentSettings) {
-        engine.updateConfig(
+    fun getActiveManagedProfile(): WeChatManagedProfileState = activeManagedProfile
+
+    fun hasActiveManagedProfile(currentDeviceId: String): Boolean {
+        val cur = activeManagedProfile
+        val cleanId = currentDeviceId.trim()
+        return cur.active && cleanId.isNotEmpty() && cur.deviceId == cleanId
+    }
+
+    fun effectiveBoundWechatId(settings: AgentSettings): String {
+        val cur = activeManagedProfile
+        return if (cur.active && cur.deviceId == settings.deviceId.trim() && settings.deviceToken.isNotBlank()) {
+            cur.wechatId
+        } else {
+            settings.wechatCsBoundId.trim()
+        }
+    }
+
+    fun effectiveBoundAccountName(settings: AgentSettings): String {
+        val cur = activeManagedProfile
+        return if (cur.active && cur.deviceId == settings.deviceId.trim() && settings.deviceToken.isNotBlank()) {
+            cur.wechatAccountName
+        } else {
+            settings.wechatCsBoundName.trim()
+        }
+    }
+
+    fun applyManagedProfile(
+        profile: WeChatManagedProfileState,
+        settings: AgentSettings? = null,
+    ): ManagedApplyOutcome = synchronized(managedLock) {
+        if (settings != null) {
+            lastManualSettings = settings
+        }
+        val effectiveSettings = settings ?: lastManualSettings
+        if (!profile.active ||
+            profile.deviceId.isBlank() ||
+            profile.subscriptionId.isBlank() ||
+            profile.bindingVersion <= 0 ||
+            profile.cloneSlot != "primary" ||
+            profile.wechatId.isBlank()
+        ) {
+            clearManagedProfileLocked("受管主微信配置参数无效，已停止旧核验", effectiveSettings)
+            return@synchronized ManagedApplyOutcome(
+                accepted = false,
+                changed = false,
+                verificationReset = true,
+                errorCode = "INVALID_MANAGED_PROFILE",
+            )
+        }
+        if (effectiveSettings != null &&
+            (effectiveSettings.deviceId.trim() != profile.deviceId || effectiveSettings.deviceToken.isBlank())
+        ) {
+            clearManagedProfileLocked("当前设备与受管配置不匹配，已停止旧核验", effectiveSettings)
+            return@synchronized ManagedApplyOutcome(
+                accepted = false,
+                changed = false,
+                verificationReset = true,
+                errorCode = "DEVICE_MISMATCH",
+            )
+        }
+
+        val prev = activeManagedProfile
+        if (prev.active &&
+            prev.deviceId == profile.deviceId &&
+            prev.subscriptionId == profile.subscriptionId &&
+            prev.bindingVersion == profile.bindingVersion &&
+            prev.cloneSlot == profile.cloneSlot &&
+            prev.wechatId == profile.wechatId &&
+            prev.wechatAccountName == profile.wechatAccountName
+        ) {
+            engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+            refreshSensitiveContextLocked(effectiveSettings)
+            return@synchronized ManagedApplyOutcome(
+                accepted = true,
+                changed = false,
+                verificationReset = false,
+            )
+        }
+
+        stopAndClearVerificationLocked("受管主微信配置已同步更新，请打开主微信「我」页完成核验")
+        val normalized = profile.copy(
+            active = true,
+            syncStatus = ManagedProfileSyncStatus.SYNCED_PENDING_VERIFY,
+        )
+        activeManagedProfile = normalized
+        AgentRuntime.setWechatManagedProfile(normalized)
+        engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+        refreshSensitiveContextLocked(effectiveSettings)
+        ManagedApplyOutcome(
+            accepted = true,
+            changed = true,
+            verificationReset = true,
+        )
+    }
+
+    fun clearManagedProfile(
+        reasonZh: String = "受管主微信状态已清除，请重新核验",
+        settings: AgentSettings? = null,
+    ): Boolean = synchronized(managedLock) {
+        if (settings != null) {
+            lastManualSettings = settings
+        }
+        clearManagedProfileLocked(reasonZh, settings ?: lastManualSettings)
+    }
+
+    private fun clearManagedProfileLocked(
+        reasonZh: String,
+        effectiveSettings: AgentSettings?,
+    ): Boolean {
+        val wasActive = activeManagedProfile.active
+        activeManagedProfile = WeChatManagedProfileState()
+        AgentRuntime.setWechatManagedProfile(activeManagedProfile)
+        if (wasActive) {
+            stopAndClearVerificationLocked(reasonZh)
+        }
+        engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+        refreshSensitiveContextLocked(effectiveSettings)
+        return wasActive
+    }
+
+    private fun stopAndClearVerificationLocked(reasonZh: String) {
+        engine.resetAllVerificationForManagedChange()
+        val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
+        liveEngine.resetSession(reasonZh)
+        AgentRuntime.setWechatVerification(false, "")
+        AgentRuntime.setWechatContactVerification(false, "", "", false, "")
+        AgentRuntime.setWechatContactVerifyStatus(reasonZh)
+        if (!wasLiveIdle) {
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+    }
+
+    private fun effectiveConfigLocked(settings: AgentSettings?): WeChatIsolationConfig {
+        val managed = activeManagedProfile
+        val managedValidForSettings = managed.active && (
+            settings == null ||
+                (settings.deviceId.trim() == managed.deviceId && settings.deviceToken.isNotBlank())
+            )
+        if (managedValidForSettings) {
+            return WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                csSlot = "primary",
+                managerSlot = "clone",
+                boundAccountName = managed.wechatAccountName,
+                boundWechatId = managed.wechatId,
+                managerDisplayName = settings?.wechatManagerDisplayName.orEmpty(),
+                subscriptionId = managed.subscriptionId,
+                bindingVersion = managed.bindingVersion.takeIf { it > 0 },
+            )
+        }
+        return if (settings != null) {
             WeChatIsolationConfig(
                 sameDeviceDualMode = settings.wechatDualModeSameDevice,
                 csSlot = settings.wechatCsCloneSlot,
@@ -369,7 +535,36 @@ object WeChatIsolationController {
                 subscriptionId = settings.wechatCsSubscriptionId,
                 bindingVersion = settings.wechatCsBindingVersion.takeIf { it > 0 },
             )
+        } else {
+            WeChatIsolationConfig()
+        }
+    }
+
+    private fun refreshSensitiveContextLocked(settings: AgentSettings?) {
+        val managed = activeManagedProfile
+        AgentRuntime.updateSensitiveContext(
+            settings?.deviceToken.orEmpty(),
+            settings?.sessionJwt.orEmpty(),
+            settings?.unihubAccessToken.orEmpty(),
+            settings?.userDisplayName.orEmpty(),
+            settings?.wechatCsBoundId.orEmpty(),
+            settings?.wechatCsBoundName.orEmpty(),
+            managed.wechatId,
+            managed.wechatAccountName,
         )
+    }
+
+    fun syncSettings(settings: AgentSettings) = synchronized(managedLock) {
+        lastManualSettings = settings
+        val managed = activeManagedProfile
+        if (managed.active &&
+            (settings.deviceId.trim() != managed.deviceId || settings.deviceToken.isBlank())
+        ) {
+            clearManagedProfileLocked("设备已更换或认证已失效，已清除受管配置并停止旧核验", settings)
+            return@synchronized
+        }
+        engine.updateConfig(effectiveConfigLocked(settings))
+        refreshSensitiveContextLocked(settings)
     }
 
     fun refreshSystemProbe(context: Context): ProfileProbeSnapshot {
