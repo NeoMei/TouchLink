@@ -317,6 +317,24 @@ data class ContactVerificationResult(
     val eventPayload: JSONObject? = null,
 )
 
+enum class ManagedProfileSyncStatus(val labelZh: String) {
+    NONE("未同步受管配置"),
+    SYNCED_PENDING_VERIFY("已同步待核实"),
+}
+
+data class WeChatManagedProfileState(
+    val active: Boolean = false,
+    val syncStatus: ManagedProfileSyncStatus = ManagedProfileSyncStatus.NONE,
+    val deviceId: String = "",
+    val subscriptionId: String = "",
+    val bindingVersion: Int = 0,
+    val cloneSlot: String = "",
+    val wechatId: String = "",
+    val wechatAccountName: String = "",
+    val syncedAtMs: Long = 0L,
+    val noticeZh: String = "",
+)
+
 data class WeChatCapabilityReport(
     val capabilities: List<String>,
     val dualWeChatPresent: Boolean,

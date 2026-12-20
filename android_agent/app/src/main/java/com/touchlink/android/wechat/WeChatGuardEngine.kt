@@ -78,6 +78,14 @@ class WeChatGuardEngine(
 
     fun getConfig(): WeChatIsolationConfig = synchronized(lock) { config }
 
+    fun resetAllVerificationForManagedChange() = synchronized(lock) {
+        pendingOcrConsentSnapshot = null
+        clearPrimaryVerificationLocked()
+        pendingVerificationFlow = null
+        inAppAccountSwitched = false
+        switchedObservedWechatId = ""
+    }
+
     fun updateProfileProbe(probe: ProfileProbeSnapshot) = synchronized(lock) {
         profileProbe = probe
     }

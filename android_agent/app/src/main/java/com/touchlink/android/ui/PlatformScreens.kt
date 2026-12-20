@@ -721,6 +721,7 @@ fun WalletAndAccountCard(
     userRole: String,
     wallet: WalletSummary,
     hasUniHubToken: Boolean,
+    isAuthExpired: Boolean = false,
     onOpenLogin: () -> Unit,
     onLogout: () -> Unit,
     onClaimRewards: () -> Unit,
@@ -756,17 +757,32 @@ fun WalletAndAccountCard(
                             color = Color.White,
                         )
                         Text(
-                            text = if (isSignedIn) {
-                                if (hasUniHubToken) "UniHub 统一账号 · 余额实时同步" else "本地体验模式 ($userRole)"
-                            } else "登录后自动绑定手机、抢悬赏领赏金",
+                            text = when {
+                                isSignedIn && isAuthExpired -> "个人平台登录已过期 · 请重新登录"
+                                isSignedIn -> {
+                                    if (hasUniHubToken) "UniHub 统一账号 · 余额实时同步" else "本地体验模式 ($userRole)"
+                                }
+                                else -> "登录后自动绑定手机、抢悬赏领赏金"
+                            },
                             fontSize = 11.sp,
-                            color = Color(0xFFA7F3D0),
+                            color = if (isSignedIn && isAuthExpired) Color(0xFFFCD34D) else Color(0xFFA7F3D0),
                         )
                     }
                 }
                 if (isSignedIn) {
-                    TextButton(onClick = onLogout) {
-                        Text("退出", fontSize = 12.sp, color = Color.White.copy(alpha = 0.75f))
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (isAuthExpired) {
+                            Button(
+                                onClick = onOpenLogin,
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                            ) {
+                                Text("重新登录", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        TextButton(onClick = onLogout) {
+                            Text("退出", fontSize = 12.sp, color = Color.White.copy(alpha = 0.75f))
+                        }
                     }
                 } else {
                     Button(

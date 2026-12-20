@@ -29,12 +29,17 @@ static const char *TAG = "ws_direct";
 
 typedef struct {
     char *json_text;
+    uint32_t session_gen;
 } ws_rpc_msg_t;
 
 static volatile ws_direct_mode_t s_mode = WS_DIRECT_OFFLINE;
 static volatile bool s_cfg_dirty = false;
+static volatile bool s_stopped = false;
 static volatile bool s_ws_connected = false;
 static volatile bool s_registered = false;
+static volatile bool s_client_closed = false;
+static volatile uint32_t s_session_gen = 0;
+static volatile uint32_t s_reg_seq = 0;
 
 static SemaphoreHandle_t s_ws_mux = NULL;
 static esp_websocket_client_handle_t s_client = NULL;
@@ -43,6 +48,28 @@ static char s_rx_buf[WS_RX_BUF_SIZE];
 static size_t s_rx_len = 0;
 static char s_reg_req_id[24] = "reg_esp_01";
 static int64_t s_last_hb_us = 0;
+static int64_t s_reg_ok_us = 0;
+static int64_t s_next_reconnect_us = 0;
+static uint8_t s_close_streak = 0;
+
+static const int s_close_backoff_ms[] = { 2000, 4000, 8000, 15000, 30000 };
+
+static void reset_close_backoff(void)
+{
+    s_close_streak = 0;
+    s_next_reconnect_us = 0;
+}
+
+static void schedule_close_backoff(void)
+{
+    size_t max_idx = (sizeof(s_close_backoff_ms) / sizeof(s_close_backoff_ms[0])) - 1;
+    size_t idx = s_close_streak <= max_idx ? s_close_streak : max_idx;
+    int delay_ms = s_close_backoff_ms[idx];
+    if (s_close_streak < max_idx) {
+        s_close_streak++;
+    }
+    s_next_reconnect_us = esp_timer_get_time() + (int64_t)delay_ms * 1000LL;
+}
 
 static void ws_send_str(const char *str)
 {
@@ -91,6 +118,9 @@ static const char *reset_reason_name(esp_reset_reason_t r)
 
 static void send_device_register(void)
 {
+    uint32_t seq = ++s_reg_seq;
+    snprintf(s_reg_req_id, sizeof(s_reg_req_id), "reg_esp_%lu", (unsigned long)seq);
+
     touchlink_server_cfg_t cfg = wifi_mgr_get_server_cfg();
     board_battery_t bat = board_get_battery();
     const esp_app_desc_t *app = esp_app_get_description();
@@ -311,8 +341,9 @@ static cJSON *build_minimal_obs(void)
     return obs;
 }
 
-static void handle_rpc_frame(const char *json_str)
+static void handle_rpc_frame(const char *json_str, uint32_t msg_gen)
 {
+    if (msg_gen != s_session_gen || s_stopped || !s_ws_connected) return;
     cJSON *root = cJSON_Parse(json_str);
     if (!root) return;
 
@@ -324,11 +355,14 @@ static void handle_rpc_frame(const char *json_str)
     if (!cJSON_IsString(jmethod)) {
         if (id_str && strcmp(id_str, s_reg_req_id) == 0) {
             if (!cJSON_GetObjectItemCaseSensitive(root, "error")) {
-                s_registered = true;
-                s_mode = WS_DIRECT_REGISTERED;
-                s_last_hb_us = esp_timer_get_time();
-                ui_app_post_cmd_log("Direct Server: ONLINE");
-                ESP_LOGI(TAG, "Direct WS registered with TouchLink Server!");
+                if (msg_gen == s_session_gen && s_ws_connected && !s_stopped) {
+                    s_registered = true;
+                    s_mode = WS_DIRECT_REGISTERED;
+                    s_reg_ok_us = esp_timer_get_time();
+                    s_last_hb_us = s_reg_ok_us;
+                    ui_app_post_cmd_log("Direct Server: ONLINE");
+                    ESP_LOGI(TAG, "Direct WS registered with TouchLink Server!");
+                }
             } else {
                 ui_app_post_cmd_log("Server auth failed");
                 ESP_LOGE(TAG, "Direct WS register rejected");
@@ -436,7 +470,7 @@ static void handle_rpc_frame(const char *json_str)
         cJSON_AddStringToObject(err, "message", "Method not supported on standalone ESP32");
     }
 
-    if (id_str) {
+    if (id_str && msg_gen == s_session_gen && s_ws_connected && !s_stopped) {
         ws_send_json(reply);
     }
     cJSON_Delete(reply);
@@ -450,7 +484,10 @@ static void ws_rpc_worker_task(void *arg)
     while (1) {
         if (xQueueReceive(s_rpc_queue, &msg, portMAX_DELAY) == pdTRUE) {
             if (msg.json_text) {
-                handle_rpc_frame(msg.json_text);
+                if (msg.session_gen == s_session_gen && !s_stopped && s_ws_connected &&
+                    !ble_agent_is_app_connected()) {
+                    handle_rpc_frame(msg.json_text, msg.session_gen);
+                }
                 free(msg.json_text);
             }
         }
@@ -462,13 +499,19 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
     (void)arg;
     (void)base;
     esp_websocket_event_data_t *data = (esp_websocket_event_data_t *)event_data;
+    if (!data || !s_client || data->client != s_client) {
+        return;
+    }
 
     switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED:
         s_ws_connected = true;
         s_registered = false;
+        s_client_closed = false;
         s_rx_len = 0;
-        s_mode = WS_DIRECT_CONNECTING;
+        if (!s_stopped && s_mode != WS_DIRECT_YIELDED_APP) {
+            s_mode = WS_DIRECT_CONNECTING;
+        }
         ESP_LOGI(TAG, "Direct WS connected, sending device.register...");
         send_device_register();
         break;
@@ -479,11 +522,17 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
         s_ws_connected = false;
         s_registered = false;
         s_rx_len = 0;
+        s_session_gen++;
+        if (event_id == WEBSOCKET_EVENT_CLOSED) {
+            s_client_closed = true;
+        }
         /* Dead-man safety: abort any in-flight HID action only if an active WS session dropped */
         if (was_connected) {
             cmd_engine_emergency_stop();
         }
-        if (s_mode != WS_DIRECT_YIELDED_APP) {
+        if (s_stopped) {
+            s_mode = WS_DIRECT_OFFLINE;
+        } else if (s_mode != WS_DIRECT_YIELDED_APP) {
             s_mode = wifi_mgr_is_connected() ? WS_DIRECT_CONNECTING : WS_DIRECT_OFFLINE;
         }
         break;
@@ -507,7 +556,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
             char *copy = strdup(s_rx_buf);
             s_rx_len = 0;
             if (copy) {
-                ws_rpc_msg_t msg = {.json_text = copy};
+                ws_rpc_msg_t msg = {.json_text = copy, .session_gen = s_session_gen};
                 if (xQueueSend(s_rpc_queue, &msg, 0) != pdTRUE) {
                     ESP_LOGW(TAG, "WS RPC queue full, dropping frame");
                     free(copy);
@@ -525,22 +574,36 @@ static void stop_ws_client(void)
 {
     if (!s_ws_mux) return;
     esp_websocket_client_handle_t old = NULL;
-    if (xSemaphoreTake(s_ws_mux, pdMS_TO_TICKS(2000)) == pdTRUE) {
+    bool was_connected = false;
+    bool was_closed = false;
+    if (xSemaphoreTake(s_ws_mux, portMAX_DELAY) == pdTRUE) {
         old = s_client;
+        was_connected = s_ws_connected;
+        was_closed = s_client_closed;
         s_client = NULL;
+        s_client_closed = false;
+        s_ws_connected = false;
+        s_registered = false;
+        s_rx_len = 0;
+        s_session_gen++;
         xSemaphoreGive(s_ws_mux);
     }
     if (old) {
-        cmd_engine_emergency_stop();
-        esp_websocket_client_stop(old);
+        if (was_connected) {
+            cmd_engine_emergency_stop();
+        }
+        if (!was_closed) {
+            esp_websocket_client_stop(old);
+        }
         esp_websocket_client_destroy(old);
     }
-    s_ws_connected = false;
-    s_registered = false;
 }
 
 static void start_ws_client(void)
 {
+    if (s_stopped || ble_agent_is_app_connected() || !wifi_mgr_is_connected()) {
+        return;
+    }
     touchlink_server_cfg_t cfg = wifi_mgr_get_server_cfg();
     if (cfg.ws_url[0] == '\0' || cfg.device_id[0] == '\0') {
         return;
@@ -566,14 +629,41 @@ static void start_ws_client(void)
     esp_websocket_client_handle_t cli = esp_websocket_client_init(&ws_cfg);
     if (!cli) {
         ESP_LOGE(TAG, "esp_websocket_client_init failed");
+        schedule_close_backoff();
         return;
     }
-    if (xSemaphoreTake(s_ws_mux, pdMS_TO_TICKS(1000)) == pdTRUE) {
-        s_client = cli;
+    bool armed = false;
+    if (xSemaphoreTake(s_ws_mux, portMAX_DELAY) == pdTRUE) {
+        if (!s_client && !s_stopped && !ble_agent_is_app_connected() && wifi_mgr_is_connected()) {
+            s_client = cli;
+            s_client_closed = false;
+            s_ws_connected = false;
+            s_registered = false;
+            s_rx_len = 0;
+            s_session_gen++;
+            armed = true;
+        }
         xSemaphoreGive(s_ws_mux);
     }
+    if (!armed) {
+        esp_websocket_client_destroy(cli);
+        return;
+    }
     esp_websocket_register_events(cli, WEBSOCKET_EVENT_ANY, ws_event_handler, NULL);
-    esp_websocket_client_start(cli);
+    esp_err_t rc = esp_websocket_client_start(cli);
+    if (rc != ESP_OK) {
+        ESP_LOGE(TAG, "esp_websocket_client_start failed (%d)", rc);
+        if (xSemaphoreTake(s_ws_mux, portMAX_DELAY) == pdTRUE) {
+            if (s_client == cli) {
+                s_client = NULL;
+                s_session_gen++;
+            }
+            xSemaphoreGive(s_ws_mux);
+        }
+        esp_websocket_client_destroy(cli);
+        schedule_close_backoff();
+        return;
+    }
     ESP_LOGI(TAG, "Starting direct WS -> %s", full_uri);
 }
 
@@ -588,6 +678,16 @@ static void ws_supervisor_task(void *arg)
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(500));
 
+        if (s_stopped) {
+            if (s_client) {
+                stop_ws_client();
+            }
+            s_cfg_dirty = false;
+            reset_close_backoff();
+            s_mode = WS_DIRECT_OFFLINE;
+            continue;
+        }
+
         bool app_on = ble_agent_is_app_connected();
         bool wifi_on = wifi_mgr_is_connected();
 
@@ -597,6 +697,8 @@ static void ws_supervisor_task(void *arg)
                 ui_app_post_cmd_log("Mode: App Bridge");
                 stop_ws_client();
             }
+            s_cfg_dirty = false;
+            reset_close_backoff();
             s_mode = WS_DIRECT_YIELDED_APP;
             continue;
         }
@@ -605,22 +707,43 @@ static void ws_supervisor_task(void *arg)
             if (s_client) {
                 stop_ws_client();
             }
+            s_cfg_dirty = false;
+            reset_close_backoff();
             s_mode = WS_DIRECT_OFFLINE;
             continue;
         }
 
         /* Standalone mode: Wi-Fi connected & no Mobile App -> direct Server WS! */
-        if (s_cfg_dirty && s_client) {
+        if (s_cfg_dirty) {
             s_cfg_dirty = false;
+            if (s_client) {
+                stop_ws_client();
+            }
+            reset_close_backoff();
+        }
+
+        if (s_client && s_client_closed) {
+            ESP_LOGI(TAG, "Direct WS closed by server, recycling handle for backoff reconnect");
             stop_ws_client();
+            schedule_close_backoff();
         }
 
         if (!s_client) {
+            touchlink_server_cfg_t cfg = wifi_mgr_get_server_cfg();
+            if (cfg.ws_url[0] == '\0' || cfg.device_id[0] == '\0') {
+                s_mode = WS_DIRECT_OFFLINE;
+                continue;
+            }
             s_mode = WS_DIRECT_CONNECTING;
-            start_ws_client();
+            if (esp_timer_get_time() >= s_next_reconnect_us) {
+                start_ws_client();
+            }
         } else if (s_registered) {
             s_mode = WS_DIRECT_REGISTERED;
             int64_t now_us = esp_timer_get_time();
+            if (s_close_streak > 0 && now_us - s_reg_ok_us >= 10000000LL) {
+                s_close_streak = 0;
+            }
             if (now_us - s_last_hb_us >= 15000000LL) {
                 s_last_hb_us = now_us;
                 send_device_heartbeat();
@@ -631,6 +754,8 @@ static void ws_supervisor_task(void *arg)
 
 esp_err_t ws_direct_init(void)
 {
+    s_stopped = false;
+    reset_close_backoff();
     s_ws_mux = xSemaphoreCreateMutex();
     s_rpc_queue = xQueueCreate(WS_RPC_QUEUE_DEPTH, sizeof(ws_rpc_msg_t));
     if (!s_ws_mux || !s_rpc_queue) return ESP_ERR_NO_MEM;
@@ -638,6 +763,20 @@ esp_err_t ws_direct_init(void)
     xTaskCreateWithCaps(ws_rpc_worker_task, "ws_rpc_work", 6144, NULL, 4, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     xTaskCreateWithCaps(ws_supervisor_task, "ws_super", 4096, NULL, 3, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     return ESP_OK;
+}
+
+void ws_direct_stop(void)
+{
+    s_stopped = true;
+    reset_close_backoff();
+    stop_ws_client();
+    s_mode = WS_DIRECT_OFFLINE;
+}
+
+void ws_direct_start(void)
+{
+    reset_close_backoff();
+    s_stopped = false;
 }
 
 ws_direct_mode_t ws_direct_get_mode(void)

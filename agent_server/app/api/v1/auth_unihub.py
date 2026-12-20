@@ -3,7 +3,7 @@ from __future__ import annotations
 import secrets
 import time
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
@@ -179,6 +179,25 @@ async def get_unihub_public_config(request: Request):
     }
 
 
+def _sanitize_return_to(raw: str) -> str:
+    candidate = (raw or "").strip()
+    if not candidate.startswith("/") or candidate.startswith("//") or candidate.startswith("/\\"):
+        return "/console"
+    if any(ord(ch) < 32 for ch in candidate):
+        return "/console"
+    parsed = urlsplit(candidate)
+    if parsed.scheme or parsed.netloc or not parsed.path.startswith("/"):
+        return "/console"
+    blocked_keys = {"token", "access_token", "device_code", "channel_token", "mcp_token", "api_key", "secret"}
+    secret_prefixes = ("tl_sb_", "tl_sbd_", "tl_mcp_", "devtok_")
+    filtered_q = [
+        (k, v)
+        for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in blocked_keys and not v.startswith(secret_prefixes)
+    ]
+    return urlunsplit(("", "", parsed.path, urlencode(filtered_q), ""))
+
+
 @router.get("/unihub/login-url")
 async def get_unihub_web_login_url(
     request: Request,
@@ -194,7 +213,7 @@ async def get_unihub_web_login_url(
         )
     _prune_states()
     state = secrets.token_urlsafe(24)
-    safe_return = return_to if return_to.startswith("/") else "/console"
+    safe_return = _sanitize_return_to(return_to)
     _OAUTH_STATES[state] = (time.time() + 600, safe_return)
     login_url = client.build_web_login_url(state=state, intent=intent, ref=ref)
     return {"login_url": login_url, "state": state}

@@ -94,6 +94,7 @@ import com.touchlink.android.model.WalletSummary
 import com.touchlink.android.model.WsConnState
 import com.touchlink.android.net.PlatformApiClient
 import com.touchlink.android.net.PlatformAuthConfig
+import com.touchlink.android.net.PlatformAuthExpiredException
 import com.touchlink.android.ui.EspWifiProvisionDialog
 import com.touchlink.android.ui.MyTasksAndPublishTab
 import com.touchlink.android.ui.QrProvisionPayload
@@ -435,6 +436,8 @@ private fun MainScreen(
     val wechatLiveStatusText by AgentRuntime.wechatLiveStatusText.collectAsState()
     val wechatLiveDeliveredCount by AgentRuntime.wechatLiveDeliveredCount.collectAsState()
     val wechatLivePendingCount by AgentRuntime.wechatLivePendingCount.collectAsState()
+    val wechatManagedProfile by AgentRuntime.wechatManagedProfile.collectAsState()
+    val personalJwtExpired by AgentRuntime.personalJwtExpired.collectAsState()
 
     var currentSettings by remember { mutableStateOf(settingsStore.load()) }
     fun syncUsage() {
@@ -507,6 +510,36 @@ private fun MainScreen(
         savePairedDevice(updated)
     }
 
+    fun clearPersonalWeChatBinding(
+        reasonZh: String = "个人平台登录已过期或退出，已清除原个人账号与核验身份",
+        errorCode: String = "PERSONAL_AUTH_INVALID",
+    ) {
+        val cleared = WeChatIsolationController.clearPersonalBindingOnAuthFailure(
+            previous = settingsStore.load(),
+            reasonZh = reasonZh,
+            errorCode = errorCode,
+        )
+        savePairedDevice(cleared)
+        csWechatName = cleared.wechatCsBoundName
+        csWechatId = cleared.wechatCsBoundId
+        csCloneSlot = cleared.wechatCsCloneSlot
+    }
+
+    fun handlePlatformError(prefix: String, err: Throwable) {
+        if (err is PlatformAuthExpiredException) {
+            AgentRuntime.setPersonalJwtExpired(true)
+            clearPersonalWeChatBinding(
+                reasonZh = "灵指个人平台登录已过期，已清除原个人账号与核验身份",
+                errorCode = "PERSONAL_AUTH_EXPIRED",
+            )
+            bannerMsg = "灵指个人平台登录已过期，已清除原个人账号，请重新登录（不影响受管设备主微信配置）"
+            AgentRuntime.log("API", "个人平台登录已过期 (HTTP 401)")
+        } else {
+            val safeMsg = WeChatPrivacySanitizer.safeErrorSummary(err)
+            bannerMsg = "$prefix: $safeMsg"
+        }
+    }
+
     fun refreshPlatform(targetScope: String = bountyScope) {
         val st = settingsStore.load()
         currentSettings = st
@@ -518,6 +551,7 @@ private fun MainScreen(
                 blueprints = apiClient.listBlueprints()
                 executions = apiClient.listMyExecutions()
                 wallet = apiClient.getWallet()
+                AgentRuntime.setPersonalJwtExpired(false)
                 runCatching {
                     apiClient.getWeChatCsBinding()
                 }.onSuccess { info ->
@@ -529,20 +563,31 @@ private fun MainScreen(
                     csWechatName = synced.wechatCsBoundName
                     csWechatId = synced.wechatCsBoundId
                     csCloneSlot = synced.wechatCsCloneSlot
-                }.onFailure {
-                    val cleared = WeChatIsolationController.syncPrimaryBindingFromPlatform(
-                        previous = settingsStore.load(),
-                        synced = null,
-                    )
-                    savePairedDevice(cleared)
-                    csWechatName = ""
-                    csWechatId = ""
-                    csCloneSlot = "primary"
-                    AgentRuntime.log("API", "同步本设备主微信客服实例失败，已清空本地缓存与核验身份")
+                }.onFailure { err ->
+                    if (err is PlatformAuthExpiredException) {
+                        AgentRuntime.setPersonalJwtExpired(true)
+                        clearPersonalWeChatBinding(
+                            reasonZh = "灵指个人平台登录已过期，已清除原个人账号与核验身份",
+                            errorCode = "PERSONAL_AUTH_EXPIRED",
+                        )
+                        AgentRuntime.log("API", "个人平台登录已过期，已清除原个人账号（受管设备通道配置保持独立）")
+                    } else {
+                        val cleared = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                            previous = settingsStore.load(),
+                            synced = null,
+                        )
+                        savePairedDevice(cleared)
+                        csWechatName = ""
+                        csWechatId = ""
+                        csCloneSlot = "primary"
+                        AgentRuntime.log("API", "同步本设备主微信客服实例失败，已清空本地缓存与核验身份")
+                    }
                 }
-            }.onFailure {
-                bannerMsg = "同步平台数据失败，请检查网络连接或登录后重试"
-                AgentRuntime.log("API", "同步平台数据失败")
+            }.onFailure { err ->
+                handlePlatformError("同步平台数据失败", err)
+                if (err !is PlatformAuthExpiredException) {
+                    AgentRuntime.log("API", "同步平台数据失败")
+                }
             }
             loadingPlatform = false
         }
@@ -578,7 +623,14 @@ private fun MainScreen(
                             )
                             Column {
                                 Text("灵指 · TouchLink", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TouchLinkColors.InkPrimary)
-                                if (currentSettings.userDisplayName.isNotBlank()) {
+                                if (personalJwtExpired) {
+                                    Text(
+                                        text = "个人登录已过期 · 请重新登录",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = TouchLinkColors.GoldText,
+                                    )
+                                } else if (currentSettings.userDisplayName.isNotBlank()) {
                                     Text(
                                         text = "${currentSettings.userDisplayName} · ${fmtYuan(wallet.availableCents)}",
                                         fontSize = 11.sp,
@@ -599,9 +651,14 @@ private fun MainScreen(
                         if (!canOverlay) {
                             TextButton(onClick = onRequestOverlay) { Text("悬浮球", fontSize = 12.sp) }
                         }
-                        if (currentSettings.sessionJwt.isBlank()) {
+                        if (currentSettings.sessionJwt.isBlank() || personalJwtExpired) {
                             TextButton(onClick = { showLoginDialog = true }) {
-                                Text("登录", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TouchLinkColors.BrandDark)
+                                Text(
+                                    text = if (personalJwtExpired) "重新登录" else "登录",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (personalJwtExpired) TouchLinkColors.GoldText else TouchLinkColors.BrandDark,
+                                )
                             }
                         }
                         TextButton(onClick = { showSettings = true }) {
@@ -651,6 +708,136 @@ private fun MainScreen(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (personalJwtExpired) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = TouchLinkColors.GoldBg),
+                    border = BorderStroke(1.dp, TouchLinkColors.GoldBorder),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "灵指个人平台登录已过期",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = TouchLinkColors.GoldText,
+                            )
+                            Text(
+                                text = if (wechatManagedProfile.active) {
+                                    "受管设备通道仍独立运行，管理员指派的本机主微信配置不受影响"
+                                } else {
+                                    "请重新登录灵指账号以恢复任务广场与个人配置同步"
+                                },
+                                fontSize = 11.sp,
+                                color = TouchLinkColors.InkSecondary,
+                            )
+                        }
+                        Button(
+                            onClick = { showLoginDialog = true },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                        ) {
+                            Text("重新登录", fontSize = 11.5.sp)
+                        }
+                    }
+                }
+            }
+
+            if (wechatManagedProfile.active) {
+                val managedTitle = when {
+                    !wechatPrimaryVerified -> "受管主微信配置 · 已同步待核实"
+                    !wechatContactVerified -> "受管主微信配置 · 主微信已核实，待核验联系人"
+                    else -> "受管主微信配置 · 已核实"
+                }
+                val managedNextStep = when {
+                    !a11yConnected -> "下一步：请先开启「无障碍服务」，再打开主微信「我」页完成核验"
+                    !canOverlay -> "下一步：请先授予「悬浮窗」权限，再打开主微信「我」页完成核验"
+                    !wechatPrimaryVerified -> "下一步：请打开主微信「我」页点击悬浮条「核验」（受管配置未核实前不可采集）"
+                    !wechatContactVerified -> "下一步：进入主微信目标私聊并打开对方资料页，点击悬浮条「核验」"
+                    else -> "下一步：返回已核验私聊点击悬浮条「接待」或前往微信面板管理"
+                }
+                val managedBtnLabel = when {
+                    !a11yConnected -> "开启无障碍"
+                    !canOverlay -> "开启悬浮窗"
+                    !wechatPrimaryVerified -> "去核验"
+                    else -> "微信面板"
+                }
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (wechatPrimaryVerified) TouchLinkColors.MintSoftBg else TouchLinkColors.CyanSoftBg
+                    ),
+                    border = BorderStroke(
+                        1.dp,
+                        if (wechatPrimaryVerified) TouchLinkColors.MintSoftBorder else TouchLinkColors.CardBorder
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = managedTitle,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = if (wechatPrimaryVerified) TouchLinkColors.BrandDark else TouchLinkColors.CyanText,
+                            )
+                            Text(
+                                text = buildString {
+                                    append("实例 ${wechatManagedProfile.subscriptionId} · v${wechatManagedProfile.bindingVersion} · 仅主微信 (${wechatManagedProfile.cloneSlot})")
+                                    if (wechatManagedProfile.wechatAccountName.isNotBlank()) {
+                                        append(" · ${wechatManagedProfile.wechatAccountName}")
+                                    }
+                                },
+                                fontSize = 11.sp,
+                                color = TouchLinkColors.InkSecondary,
+                            )
+                            Text(
+                                text = managedNextStep,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = TouchLinkColors.InkPrimary,
+                            )
+                        }
+                        Button(
+                            onClick = {
+                                when {
+                                    !a11yConnected -> onOpenA11ySettings()
+                                    !canOverlay -> onRequestOverlay()
+                                    !wechatPrimaryVerified -> {
+                                        val svc = Intent(context, AgentForegroundService::class.java).apply {
+                                            action = AgentForegroundService.ACTION_START_CONTACT_VERIFY
+                                            putExtra(AgentForegroundService.EXTRA_VERIFY_ROLE, verifyContactRole)
+                                            putExtra(AgentForegroundService.EXTRA_VERIFY_TARGET, backfillTargetCustomer.trim())
+                                            putExtra(AgentForegroundService.EXTRA_VERIFY_PAIRING_CODE, verifyPairingCode.trim())
+                                        }
+                                        ContextCompat.startForegroundService(context, svc)
+                                        bannerMsg = "已启动核验悬浮条：请切到主微信「我」页点击「核验」完成受管配置核实"
+                                    }
+                                    else -> selectedTab = 3
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                        ) {
+                            Text(managedBtnLabel, fontSize = 11.5.sp)
+                        }
+                    }
+                }
+            }
+
             if (bannerMsg.isNotBlank()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -693,7 +880,7 @@ private fun MainScreen(
                                 refreshPlatform()
                                 selectedTab = 2
                             }.onFailure { err ->
-                                bannerMsg = "领取失败: ${err.message}"
+                                handlePlatformError("领取失败", err)
                             }
                         }
                     },
@@ -716,7 +903,7 @@ private fun MainScreen(
                                 refreshPlatform()
                                 selectedTab = 2
                             }.onFailure { err ->
-                                bannerMsg = "上传失败: ${err.message}"
+                                handlePlatformError("上传失败", err)
                             }
                             uploadingRec = false
                         }
@@ -736,7 +923,7 @@ private fun MainScreen(
                                 apiClient.startExecution(ex.id)
                                 bannerMsg = "已触发本机执行任务 ${ex.id}"
                                 refreshPlatform()
-                            }.onFailure { err -> bannerMsg = "启动失败: ${err.message}" }
+                            }.onFailure { err -> handlePlatformError("启动失败", err) }
                         }
                     },
                     onSubmitFeedback = { ex, note ->
@@ -751,7 +938,7 @@ private fun MainScreen(
                                     "反馈已提交，当前审核状态: $rev"
                                 }
                                 refreshPlatform()
-                            }.onFailure { err -> bannerMsg = "提交反馈失败: ${err.message}" }
+                            }.onFailure { err -> handlePlatformError("提交反馈失败", err) }
                         }
                     },
                     onAbandonExecution = { ex ->
@@ -760,7 +947,7 @@ private fun MainScreen(
                                 apiClient.abandonExecution(ex.id)
                                 bannerMsg = "已放弃任务并释放名额"
                                 refreshPlatform()
-                            }.onFailure { err -> bannerMsg = "操作失败: ${err.message}" }
+                            }.onFailure { err -> handlePlatformError("操作失败", err) }
                         }
                     },
                     onCreateBounty = { bpId, title, vis, quota, rewardCents, hwBonusCents ->
@@ -778,7 +965,7 @@ private fun MainScreen(
                                 bannerMsg = "悬赏发布成功 ($bid)！已上架任务广场"
                                 refreshPlatform()
                                 selectedTab = 0
-                            }.onFailure { err -> bannerMsg = "发布悬赏失败: ${err.message}" }
+                            }.onFailure { err -> handlePlatformError("发布悬赏失败", err) }
                         }
                     },
                 )
@@ -797,10 +984,16 @@ private fun MainScreen(
                         userRole = currentSettings.userRole,
                         wallet = wallet,
                         hasUniHubToken = currentSettings.unihubAccessToken.isNotBlank(),
+                        isAuthExpired = personalJwtExpired,
                         onOpenLogin = { showLoginDialog = true },
                         onLogout = {
                             appUsage.reset()
+                            AgentRuntime.setPersonalJwtExpired(false)
                             settingsStore.clearSession()
+                            clearPersonalWeChatBinding(
+                                reasonZh = "已退出个人账号，已清除原个人账号与核验身份",
+                                errorCode = "PERSONAL_LOGOUT",
+                            )
                             currentSettings = settingsStore.load()
                             bounties = emptyList()
                             executions = emptyList()
@@ -813,7 +1006,7 @@ private fun MainScreen(
                                     val (cnt, total) = apiClient.claimRewards()
                                     bannerMsg = "已领取 $cnt 笔奖励金，共 ${fmtYuan(total)} 入账可用余额！"
                                     refreshPlatform()
-                                }.onFailure { err -> bannerMsg = "领取失败: ${err.message}" }
+                                }.onFailure { err -> handlePlatformError("领取失败", err) }
                             }
                         },
                         onOpenStore = { cat -> storeDialogCategory = cat },
@@ -963,11 +1156,13 @@ private fun MainScreen(
             }
 
             // 1.5 Official WeChat Customer Service Account Binding & Dual-WeChat Isolation Card
+            val effectiveCsWechatId = if (wechatManagedProfile.active) wechatManagedProfile.wechatId else csWechatId
             val wechatCapReport = remember(
                 a11yConnected,
                 notifListenerConnected,
                 currentSettings.wechatDualModeSameDevice,
                 currentSettings.wechatCsBoundId,
+                wechatManagedProfile,
                 logs.size,
             ) {
                 WeChatIsolationController.evaluateCapabilities(context, a11yConnected)
@@ -987,17 +1182,56 @@ private fun MainScreen(
                         Column(Modifier.weight(1f)) {
                             Text("微信实时接待与安全隔离", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TouchLinkColors.InkPrimary)
                             Text(
-                                text = if (csWechatName.isNotBlank() || csWechatId.isNotBlank()) {
-                                    "当前配置：${csWechatName.ifBlank { csWechatId }} · 仅主微信接待（分身禁止读取）"
-                                } else {
-                                    "请先填写主微信客服昵称与微信号（仅昵称不可用于核验）"
+                                text = when {
+                                    wechatManagedProfile.active -> {
+                                        val namePart = wechatManagedProfile.wechatAccountName.ifBlank { "主微信" }
+                                        val verifyPart = if (wechatPrimaryVerified) "已核实" else "已同步待核实"
+                                        "受管指派：$namePart · $verifyPart（v${wechatManagedProfile.bindingVersion} · 仅主微信）"
+                                    }
+                                    csWechatName.isNotBlank() || csWechatId.isNotBlank() ->
+                                        "当前配置：${csWechatName.ifBlank { csWechatId }} · 仅主微信接待（分身禁止读取）"
+                                    else ->
+                                        "请先填写主微信客服昵称与微信号（仅昵称不可用于核验）"
                                 },
                                 fontSize = 11.5.sp,
-                                color = if (csWechatId.isNotBlank()) TouchLinkColors.BrandDark else TouchLinkColors.InkMuted,
+                                color = if (effectiveCsWechatId.isNotBlank()) TouchLinkColors.BrandDark else TouchLinkColors.InkMuted,
                             )
                         }
                         TextButton(onClick = { storeDialogCategory = "service_sub" }) {
                             Text("订阅服务", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TouchLinkColors.BrandDark)
+                        }
+                    }
+                    if (wechatManagedProfile.active) {
+                        Surface(
+                            color = if (wechatPrimaryVerified) TouchLinkColors.MintSoftBg else TouchLinkColors.CyanSoftBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (wechatPrimaryVerified) TouchLinkColors.MintSoftBorder else TouchLinkColors.CardBorder
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = if (wechatPrimaryVerified) {
+                                        "受管状态：已核实主微信身份 (v${wechatManagedProfile.bindingVersion})"
+                                    } else {
+                                        "受管状态：已同步待核实（不直接视作已核实身份）"
+                                    },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (wechatPrimaryVerified) TouchLinkColors.BrandDark else TouchLinkColors.CyanText,
+                                )
+                                Text(
+                                    text = if (wechatPrimaryVerified) {
+                                        "下一步：在主微信进入目标私聊并打开对方资料页点击「核验」；下方手动配置与个人登录保持独立。"
+                                    } else {
+                                        "下一步：点击下方「步骤 2：启动联系人核验悬浮条」，打开主微信「我」页完成核验；下方手动配置保持独立。"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = TouchLinkColors.InkSecondary,
+                                )
+                            }
                         }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -1041,7 +1275,7 @@ private fun MainScreen(
                             Text("本地保存", fontSize = 12.sp)
                         }
                         OutlinedButton(
-                            enabled = !csBindingBusy && currentSettings.sessionJwt.isNotBlank(),
+                            enabled = !csBindingBusy && currentSettings.sessionJwt.isNotBlank() && !personalJwtExpired,
                             onClick = {
                                 scope.launch {
                                     csBindingBusy = true
@@ -1061,17 +1295,26 @@ private fun MainScreen(
                                         } else {
                                             "已同步本设备主号实例，服务端暂未绑定微信号（已清空本地缓存）"
                                         }
-                                    }.onFailure {
-                                        val cleared = WeChatIsolationController.syncPrimaryBindingFromPlatform(
-                                            previous = settingsStore.load(),
-                                            synced = null,
-                                        )
-                                        savePairedDevice(cleared)
-                                        csWechatName = ""
-                                        csWechatId = ""
-                                        csCloneSlot = "primary"
-                                        bannerMsg = "同步服务端主号失败，已清空本地缓存与核验身份，请检查网络或绑定状态"
-                                        AgentRuntime.log("API", "同步服务端主号失败，已清空本地缓存与核验身份")
+                                    }.onFailure { err ->
+                                        if (err is PlatformAuthExpiredException) {
+                                            AgentRuntime.setPersonalJwtExpired(true)
+                                            clearPersonalWeChatBinding(
+                                                reasonZh = "灵指个人平台登录已过期，已清除原个人账号与核验身份",
+                                                errorCode = "PERSONAL_AUTH_EXPIRED",
+                                            )
+                                            bannerMsg = "灵指个人平台登录已过期，已清除原个人账号，请重新登录（不影响受管设备主微信配置）"
+                                        } else {
+                                            val cleared = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                                                previous = settingsStore.load(),
+                                                synced = null,
+                                            )
+                                            savePairedDevice(cleared)
+                                            csWechatName = ""
+                                            csWechatId = ""
+                                            csCloneSlot = "primary"
+                                            bannerMsg = "同步服务端主号失败，已清空本地缓存与核验身份，请检查网络或绑定状态"
+                                            AgentRuntime.log("API", "同步服务端主号失败，已清空本地缓存与核验身份")
+                                        }
                                     }
                                     csBindingBusy = false
                                 }
@@ -1081,11 +1324,10 @@ private fun MainScreen(
                             Text("同步主号", fontSize = 12.sp)
                         }
                         Button(
-                            enabled = !csBindingBusy && csWechatName.isNotBlank() && currentSettings.sessionJwt.isNotBlank(),
+                            enabled = !csBindingBusy && csWechatName.isNotBlank() && currentSettings.sessionJwt.isNotBlank() && !personalJwtExpired,
                             onClick = {
                                 scope.launch {
                                     csBindingBusy = true
-                                    persistWeChatConfig()
                                     runCatching {
                                         apiClient.bindWeChatCsAccount(csWechatName, csWechatId, csCloneSlot)
                                     }.onSuccess { bindRes ->
@@ -1100,9 +1342,18 @@ private fun MainScreen(
                                             bindingVersion = bindRes.bindingVersion ?: 0,
                                         )
                                         bannerMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(bindRes.message)
-                                    }.onFailure {
-                                        bannerMsg = "绑定客服微信号失败，请先同步服务端主号或检查绑定状态"
-                                        AgentRuntime.log("API", "绑定客服微信号失败")
+                                    }.onFailure { err ->
+                                        if (err is PlatformAuthExpiredException) {
+                                            AgentRuntime.setPersonalJwtExpired(true)
+                                            clearPersonalWeChatBinding(
+                                                reasonZh = "灵指个人平台登录已过期，已清除原个人账号与核验身份",
+                                                errorCode = "PERSONAL_AUTH_EXPIRED",
+                                            )
+                                            bannerMsg = "灵指个人平台登录已过期，已清除原个人账号，请重新登录（不影响受管设备主微信配置）"
+                                        } else {
+                                            bannerMsg = "绑定客服微信号失败: ${WeChatPrivacySanitizer.safeErrorSummary(err)}"
+                                            AgentRuntime.log("API", "绑定客服微信号失败")
+                                        }
                                     }
                                     csBindingBusy = false
                                 }
@@ -1116,7 +1367,13 @@ private fun MainScreen(
                     Text(
                         text = buildString {
                             append("步骤 1 · 主微信核验：")
-                            append(if (wechatPrimaryVerified) "已核验" else "未核验（请先打开主微信「我」页）")
+                            append(
+                                when {
+                                    wechatPrimaryVerified -> "已核验"
+                                    wechatManagedProfile.active -> "已同步待核实（请先打开主微信「我」页）"
+                                    else -> "未核验（请先打开主微信「我」页）"
+                                }
+                            )
                             append(" | 通知过滤：")
                             append(if (notifListenerConnected) "已开启" else "未开启")
                         },
@@ -1169,7 +1426,7 @@ private fun MainScreen(
                             ContextCompat.startForegroundService(context, svc)
                             bannerMsg = "已开启核验悬浮条：1.打开主微信「我」页点「核验」 2.进入目标单聊点「核验」 3.点对方头像进资料页再点「核验」 4.返回私聊点「接待」建基线（无障碍节点为空时将逐次请求单次本机识字授权）"
                         },
-                        enabled = csWechatId.isNotBlank() && a11yConnected,
+                        enabled = effectiveCsWechatId.isNotBlank() && a11yConnected,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
@@ -1272,7 +1529,7 @@ private fun MainScreen(
                                     "已开启悬浮条：请先打开主微信「我」页核验，再进入目标单聊点击「补收」或「识字」"
                                 }
                             },
-                            enabled = backfillTargetCustomer.isNotBlank() && csWechatId.isNotBlank(),
+                            enabled = backfillTargetCustomer.isNotBlank() && effectiveCsWechatId.isNotBlank(),
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandDark),
@@ -1290,7 +1547,7 @@ private fun MainScreen(
                                     )
                                 )
                             },
-                            enabled = csWechatId.isNotBlank(),
+                            enabled = effectiveCsWechatId.isNotBlank(),
                             shape = RoundedCornerShape(10.dp),
                         ) {
                             Text("识字核验我页", fontSize = 12.sp)
@@ -1585,6 +1842,7 @@ private fun MainScreen(
                             deviceToken = res.deviceToken,
                         )
                         savePairedDevice(updated)
+                        AgentRuntime.setPersonalJwtExpired(false)
                         wallet = res.wallet
                         showLoginDialog = false
                         bannerMsg = "UniHub 登录成功！已自动绑定本机 (${res.deviceId})"
@@ -1609,6 +1867,7 @@ private fun MainScreen(
                             deviceToken = res.deviceToken,
                         )
                         savePairedDevice(updated)
+                        AgentRuntime.setPersonalJwtExpired(false)
                         wallet = res.wallet
                         showLoginDialog = false
                         bannerMsg = "已登录 ${res.displayName}，自动绑定设备 ${res.deviceId}"

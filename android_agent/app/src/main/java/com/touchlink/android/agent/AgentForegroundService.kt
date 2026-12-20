@@ -253,7 +253,8 @@ class AgentForegroundService : Service() {
         )
         AgentRuntime.setRemoteActive(true)
         AgentRuntime.setStatus("远程托管中 (${settings.deviceId})")
-        val hasTarget = settings.wechatBackfillTargetCustomer.isNotBlank() || settings.wechatCsBoundId.isNotBlank()
+        val hasTarget = settings.wechatBackfillTargetCustomer.isNotBlank() ||
+            WeChatIsolationController.effectiveBoundWechatId(settings).isNotBlank()
         floatingBall.show(
             title = "TouchLink · 灵指 · 托管",
             subtitle = if (hasTarget && settings.wechatBackfillTargetCustomer.isNotBlank()) {
@@ -294,7 +295,7 @@ class AgentForegroundService : Service() {
         val settings = SettingsStore(this).load()
         WeChatIsolationController.syncSettings(settings)
         val targetCustomer = explicitTarget.trim().ifBlank { settings.wechatBackfillTargetCustomer.trim() }
-        val expectedWechatId = settings.wechatCsBoundId.trim()
+        val expectedWechatId = WeChatIsolationController.effectiveBoundWechatId(settings)
 
         scope.launch {
             val svc = AgentAccessibilityService.instance
@@ -391,7 +392,7 @@ class AgentForegroundService : Service() {
         WeChatIsolationController.syncSettings(settings)
         val targetCustomer = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_TARGET_CUSTOMER).orEmpty()
             .trim().ifBlank { settings.wechatBackfillTargetCustomer.trim() }
-        val expectedWechatId = settings.wechatCsBoundId.trim()
+        val expectedWechatId = WeChatIsolationController.effectiveBoundWechatId(settings)
 
         // Android 14+ requires FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION before getMediaProjection()
         startInForeground("单次屏幕识字处理中...", withMediaProjection = true)
@@ -694,7 +695,7 @@ class AgentForegroundService : Service() {
                 reportVerifyOverlay(safe)
                 return@launch
             }
-            if (settings.wechatCsBoundId.isBlank()) {
+            if (WeChatIsolationController.effectiveBoundWechatId(settings).isBlank()) {
                 val msg = "请先在灵指填写并绑定主微信客服微信号"
                 AgentRuntime.setWechatContactVerifyStatus(msg)
                 reportVerifyOverlay(msg)
@@ -736,7 +737,9 @@ class AgentForegroundService : Service() {
                 reportVerifyOverlay(eval.reasonZh)
                 return@launch
             }
-            if (eval.subscriptionId.isNotBlank() || (eval.bindingVersion != null && eval.bindingVersion > 0)) {
+            if (!WeChatIsolationController.hasActiveManagedProfile(SettingsStore(this@AgentForegroundService).load().deviceId) &&
+                (eval.subscriptionId.isNotBlank() || (eval.bindingVersion != null && eval.bindingVersion > 0))
+            ) {
                 val store = SettingsStore(this@AgentForegroundService)
                 val cur = store.load()
                 val nextSub = eval.subscriptionId.ifBlank { cur.wechatCsSubscriptionId }

@@ -10,6 +10,7 @@ import com.touchlink.android.model.WsConnState
 import com.touchlink.android.wechat.LiveReceptionStatus
 import com.touchlink.android.wechat.LiveReceptionStepResult
 import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WeChatManagedProfileState
 import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -76,6 +77,15 @@ object AgentRuntime {
     private val _wechatLivePendingCount = MutableStateFlow(0)
     val wechatLivePendingCount: StateFlow<Int> = _wechatLivePendingCount.asStateFlow()
 
+    private val _wechatManagedProfile = MutableStateFlow(WeChatManagedProfileState())
+    val wechatManagedProfile: StateFlow<WeChatManagedProfileState> = _wechatManagedProfile.asStateFlow()
+
+    private val _personalJwtExpired = MutableStateFlow(false)
+    val personalJwtExpired: StateFlow<Boolean> = _personalJwtExpired.asStateFlow()
+
+    @Volatile
+    private var sensitiveValuesSnapshot: Set<String> = emptySet()
+
     private val _activeTaskId = MutableStateFlow<String?>(null)
     val activeTaskId: StateFlow<String?> = _activeTaskId.asStateFlow()
 
@@ -137,6 +147,21 @@ object AgentRuntime {
 
     fun setWechatBackfillStatus(msg: String) {
         _wechatBackfillStatus.value = msg
+    }
+
+    fun setWechatManagedProfile(state: WeChatManagedProfileState) {
+        _wechatManagedProfile.value = state
+    }
+
+    fun setPersonalJwtExpired(expired: Boolean) {
+        _personalJwtExpired.value = expired
+    }
+
+    fun updateSensitiveContext(vararg values: String) {
+        sensitiveValuesSnapshot = values
+            .map { it.trim() }
+            .filter { it.length >= 3 }
+            .toSet()
     }
 
     fun ble(context: Context): EspAgentBleClient {
@@ -220,7 +245,7 @@ object AgentRuntime {
     }
 
     fun log(tag: String, message: String) {
-        val safeMsg = WeChatPrivacySanitizer.redact(message)
+        val safeMsg = WeChatPrivacySanitizer.redact(message, sensitiveValuesSnapshot)
         runCatching { android.util.Log.i("TouchLink", "[$tag] $safeMsg") }
         val entry = LogLine(
             time = timeFmt.get()!!.format(Date()),

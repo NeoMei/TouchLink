@@ -9,6 +9,7 @@ import com.touchlink.android.model.RecordedActionItem
 import com.touchlink.android.model.StoreCheckoutResult
 import com.touchlink.android.model.StoreSkuItem
 import com.touchlink.android.model.WalletSummary
+import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -21,6 +22,11 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+
+class PlatformAuthExpiredException(
+    val statusCode: Int = 401,
+    message: String = "灵指个人平台登录已过期，请重新登录",
+) : IllegalStateException(message)
 
 data class PlatformAuthConfig(
     val unihubEnabled: Boolean,
@@ -104,10 +110,13 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
                 }
             }.getOrDefault(JSONObject())
             if (!resp.isSuccessful) {
+                if (resp.code == 401) {
+                    throw PlatformAuthExpiredException(resp.code)
+                }
                 val msg = obj.optString("detail").ifBlank {
                     obj.optString("message").ifBlank { obj.optString("error", "HTTP ${resp.code}") }
                 }
-                throw IllegalStateException(msg)
+                throw IllegalStateException(WeChatPrivacySanitizer.redactStrictWeChatMessage(msg))
             }
             obj
         }
@@ -680,7 +689,7 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
         val idConflict = existingId.isNotBlank() && existingId != cleanWechatId
         if (!confirmRebind && (nameConflict || idConflict)) {
             throw IllegalStateException(
-                "服务端本设备主号已存在绑定，禁止隐式改绑；请同步服务端已绑定主号或先在控制台解绑"
+                "服务端本设备主号已存在绑定配置，禁止隐式改绑；请同步服务端已绑定主号或先在控制台解绑"
             )
         }
         val prevVer = if (target.has("binding_version") && !target.isNull("binding_version")) {
