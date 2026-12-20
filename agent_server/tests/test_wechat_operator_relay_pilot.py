@@ -87,6 +87,7 @@ class _SimulatedAndroidWs:
         self.tap_count = 0
         self.stage = "home"
         self.last_typed = ""
+        self.chat_inputs: dict[str, str] = {}
         self.session = None
 
     async def attach(self):
@@ -116,6 +117,8 @@ class _SimulatedAndroidWs:
                 self.last_typed = txt
                 if self.stage == "chat":
                     self.typed_texts.append(txt)
+                    prev = "" if act.get("clear_first") else self.chat_inputs.get(self.chat_title, "")
+                    self.chat_inputs[self.chat_title] = f"{prev}{txt}"
                 elif self.stage == "search":
                     self.stage = "search_results"
                 self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "a11y"}})
@@ -135,16 +138,20 @@ class _SimulatedAndroidWs:
                     if self.drop_after_tap:
                         await self.detach()
                         return
-                    obs = _make_obs(
-                        "com.tencent.mm",
+                    sent_text = self.chat_inputs.pop(self.chat_title, "")
+                    obs_nodes = [
+                        _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
+                        _node(text=self.chat_title, bounds=[300, 40, 700, 110]),
+                    ]
+                    if sent_text:
+                        obs_nodes.append(_node(text=sent_text, bounds=[400, 600, 950, 700]))
+                    obs_nodes.extend(
                         [
-                            _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
-                            _node(text=self.chat_title, bounds=[300, 40, 700, 110]),
-                            _node(text=self.last_typed, bounds=[400, 600, 950, 700]),
                             _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
                             _node(text="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960]),
-                        ],
+                        ]
                     )
+                    obs = _make_obs("com.tencent.mm", obs_nodes)
                     self.hub.resolve_response(
                         self.device_id,
                         {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "a11y", "observation": obs}},
@@ -184,12 +191,13 @@ class _SimulatedAndroidWs:
                         ],
                     )
             else:
+                cur_input = self.chat_inputs.get(self.chat_title, "")
                 obs = _make_obs(
                     "com.tencent.mm",
                     [
                         _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
                         _node(text=self.chat_title, bounds=[300, 40, 700, 110]),
-                        _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
+                        _node(text=cur_input, hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
                         _node(text="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960]),
                     ],
                 )

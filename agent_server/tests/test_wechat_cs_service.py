@@ -242,6 +242,7 @@ async def test_wechat_cs_working_hours_group_policy_and_ui_locator():
         find_chat_input_and_send,
         find_dual_app_choice,
         find_search_result_row,
+        inspect_chat_input_state,
         verify_chat_title,
     )
 
@@ -345,6 +346,31 @@ async def test_wechat_cs_working_hours_group_policy_and_ui_locator():
     assert verify_chat_title(chat_obs, "李四")[0] is False
     inp_pos, send_pos = find_chat_input_and_send(chat_obs)
     assert inp_pos[1] > 900 and send_pos[0] > 800
+
+    def _input_obs(text: str, *, hint: str = "输入消息", flags: list[str] | None = None, btn_text: str = "发送") -> ObservationEnvelope:
+        return ObservationEnvelope(
+            screen_w=1080,
+            screen_h=2400,
+            nodes=[
+                UiNode(cls="android.widget.EditText", text=text, hint=hint, flags=flags or [], bounds=[150, 2200, 820, 2340]),
+                UiNode(cls="android.widget.Button", text=btn_text, bounds=[860, 2200, 1040, 2340]),
+            ],
+        )
+
+    assert inspect_chat_input_state(_input_obs("测" * 239 + " ", btn_text=" 发送 "))["input_text"] == "测" * 239 + " "
+    assert inspect_chat_input_state(_input_obs(" 发送 ", btn_text=" 发送 "))["send_pos"] is not None
+    assert inspect_chat_input_state(_input_obs(" \n "))["has_draft"] is True
+    assert inspect_chat_input_state(_input_obs(" \n "))["input_text"] == " \n "
+    assert inspect_chat_input_state(_input_obs("输入消息 "))["has_draft"] is True
+    assert inspect_chat_input_state(_input_obs("输入消息", hint=""))["has_draft"] is True
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息"))["has_draft"] is True
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息"))["input_text"] == "输入消息"
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息", flags=["hint"]))["has_draft"] is True
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息", flags=["hint"]))["input_text"] == "输入消息"
+    assert inspect_chat_input_state(_input_obs("", flags=["showing_hint"]))["has_draft"] is False
+    assert inspect_chat_input_state(_input_obs("", flags=["showing_hint"]))["input_text"] == ""
+    assert inspect_chat_input_state(_input_obs("输入消息", hint="输入消息", flags=["showing_hint"]))["has_draft"] is False
+    assert inspect_chat_input_state(_input_obs("可按住 转文字", flags=["showing_hint"]))["has_draft"] is False
 
 
 @pytest.mark.asyncio

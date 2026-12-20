@@ -121,6 +121,24 @@ object UiTreeExtractor {
     private const val MAX_RAW_CANDIDATES = 1400
     private val snapshotSeq = AtomicLong(1L)
 
+    internal fun extractNodeRawText(
+        rawNodeText: CharSequence?,
+        isEditable: Boolean,
+    ): String {
+        val raw = rawNodeText?.toString().orEmpty()
+        return if (isEditable) raw else raw.trim()
+    }
+
+    internal fun shouldReportShowingHint(
+        pkg: String?,
+        isEditable: Boolean,
+        isShowingHintText: Boolean,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): Boolean = sdkInt >= Build.VERSION_CODES.O &&
+        isEditable &&
+        isShowingHintText &&
+        WeChatInAppAccountDetector.isWeChatPackage(pkg)
+
     internal fun boundNodeText(
         rawText: String,
         isPassword: Boolean,
@@ -291,6 +309,7 @@ object UiTreeExtractor {
         val upperModalNormRects = ArrayList<IntArray>()
 
         for (entry in windows) {
+            val entryPkg = entry.pkg.ifBlank { entry.root.packageName?.toString().orEmpty() }.trim()
             val winBoundsNorm = rectToNorm(entry.bounds, safeW, safeH)
             val isUpperModal = entry.zOrder == 0 && entry.label == "dialog"
 
@@ -317,7 +336,7 @@ object UiTreeExtractor {
                 val res = rawRes.substringAfter(":id/", rawRes)
 
                 val isPassword = node.isPassword
-                val rawText = node.text?.toString()?.trim().orEmpty()
+                val rawText = extractNodeRawText(node.text, node.isEditable)
                 val text = boundNodeText(rawText, isPassword, maskPasswords, preserveFullText)
                 val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
                 val desc = boundNodeDesc(rawDesc, preserveFullText)
@@ -339,6 +358,11 @@ object UiTreeExtractor {
                 if (node.isFocused) flags.add("focused")
                 if (isPassword) flags.add("password")
                 if (!node.isEnabled) flags.add("disabled")
+                val effectiveNodePkg = nodePkg.ifBlank { entryPkg }
+                val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+                if (shouldReportShowingHint(effectiveNodePkg, node.isEditable, isShowingHint)) {
+                    flags.add("showing_hint")
+                }
 
                 val canScroll = ArrayList<String>(2)
                 if (node.isScrollable) {
