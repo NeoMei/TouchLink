@@ -135,12 +135,10 @@ class AgentForegroundService : Service() {
             },
             onTapOcrBackfill = {
                 val cur = SettingsStore(this).load()
-                val mode = when {
-                    WeChatIsolationController.liveEngine.isActive() -> "live_increment"
-                    !AgentRuntime.wechatPrimaryVerified.value -> "me_tab"
-                    WeChatIsolationController.engine.hasPendingContactVerification() -> "verify_step"
-                    else -> "chat"
-                }
+                WeChatIsolationController.syncSettings(cur)
+                val mode = WeChatIsolationController.resolveOcrTapMode(
+                    primaryVerified = AgentRuntime.wechatPrimaryVerified.value,
+                )
                 launchUserConsentedOneShotOcr(
                     ocrMode = mode,
                     targetCustomer = cur.wechatBackfillTargetCustomer,
@@ -351,12 +349,17 @@ class AgentForegroundService : Service() {
             }
             val (windowInput, decision) = svc.captureRawWeChatTreeForUserBackfill()
             val dedupKeys = WeChatIsolationController.engine.snapshotBackfillDedupKeys()
+            val verifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(
+                customerName = targetCustomer,
+                nowMs = windowInput.nowMs,
+            )
             val extract = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
                 input = windowInput,
                 targetCustomerName = targetCustomer,
                 guardDecision = decision,
                 expectedWechatId = expectedWechatId,
                 alreadyCapturedKeys = dedupKeys,
+                verifiedContact = verifiedContact,
             )
             if (!extract.ok) {
                 val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(extract.errorReasonZh)
@@ -364,7 +367,12 @@ class AgentForegroundService : Service() {
                 return@launch
             }
             val (_, winId) = svc.getActiveWeChatWindowMeta()
-            submitVerifiedBackfill(extract, captureConsentMode = "a11y_visible", windowId = winId)
+            submitVerifiedBackfill(
+                extract = extract,
+                captureConsentMode = "a11y_visible",
+                windowId = winId,
+                verifiedContact = verifiedContact,
+            )
         }
     }
 
@@ -583,6 +591,7 @@ class AgentForegroundService : Service() {
                 }
 
                 val decision = WeChatIsolationController.engine.checkScreenshotAllowed()
+                val verifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(targetCustomer)
                 val extract = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
                     ocrBlocks = blocks,
                     targetCustomerName = targetCustomer,
@@ -591,13 +600,19 @@ class AgentForegroundService : Service() {
                     pkgHint = fgPkg,
                     windowTitleHint = winTitle,
                     alreadyCapturedKeys = WeChatIsolationController.engine.snapshotBackfillDedupKeys(),
+                    verifiedContact = verifiedContact,
                 )
                 if (!extract.ok) {
                     val safeErr = WeChatPrivacySanitizer.redactStrictWeChatMessage(extract.errorReasonZh)
                     reportBackfillOutcome("${extract.errorCode}: $safeErr", isError = true)
                     return@launch
                 }
-                submitVerifiedBackfill(extract, captureConsentMode = "explicit_one_time_user_consent", windowId = winId)
+                submitVerifiedBackfill(
+                    extract = extract,
+                    captureConsentMode = "explicit_one_time_user_consent",
+                    windowId = winId,
+                    verifiedContact = verifiedContact,
+                )
             } catch (ce: CancellationException) {
                 WeChatIsolationController.cancelOcrConsentSuspension()
                 throw ce
@@ -622,13 +637,15 @@ class AgentForegroundService : Service() {
         extract: com.touchlink.android.wechat.ChatBackfillExtractResult,
         captureConsentMode: String,
         windowId: Int,
+        verifiedContact: com.touchlink.android.wechat.VerifiedContactSession? = null,
     ) {
-        val verifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(extract.observedHeaderTitle)
+        val resolvedContact = verifiedContact
+            ?: WeChatIsolationController.engine.getVerifiedContactForCustomer(extract.observedHeaderTitle)
         val payload = extract.toWirePayload(
             androidUserId = 0,
             captureConsentMode = captureConsentMode,
             windowId = windowId,
-            verifiedContact = verifiedContact,
+            verifiedContact = resolvedContact,
         )
         var ackObj: JSONObject? = null
         var errObj: Throwable? = null

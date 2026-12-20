@@ -233,6 +233,26 @@ object WeChatIsolationController {
         return eval
     }
 
+    fun resolveOcrTapMode(
+        guardEngine: WeChatGuardEngine = engine,
+        liveReceptionEngine: WeChatLiveReceptionEngine = liveEngine,
+        primaryVerified: Boolean = AgentRuntime.wechatPrimaryVerified.value,
+        nowMs: Long = System.currentTimeMillis(),
+    ): String {
+        val guardDecision = guardEngine.checkScreenshotAllowed(nowMs)
+        val contactSession = guardEngine.getActiveVerifiedContact(nowMs)
+        if (primaryVerified && liveReceptionEngine.canResumeOcrIncrement(guardDecision = guardDecision, contactSession = contactSession)) {
+            return "live_increment"
+        }
+        if (!primaryVerified || !guardDecision.allowed || !guardDecision.inAppAccountVerified) {
+            return "me_tab"
+        }
+        if (guardEngine.hasPendingContactVerification()) {
+            return "verify_step"
+        }
+        return "chat"
+    }
+
     fun enableLiveReception(
         windowInput: WindowObservationInput,
         guardDecision: GuardDecision,

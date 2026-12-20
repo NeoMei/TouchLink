@@ -1234,4 +1234,338 @@ class WeChatIsolationAndIdentityTest {
         assertEquals("14:20", ocrRes.inboundMessages[0].sectionTimeHint)
         assertEquals("14:20", ocrRes.inboundMessages[1].sectionTimeHint)
     }
+
+    @Test
+    fun backfillPreservesShortChromeTextInValidBubblesWhileFilteringNavigationControls() {
+        val engine = newEngine()
+        val meDecision = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 44,
+                nodeCount = 6,
+                nodes = meTabNodes("wxid_demo_cs_a"),
+                nowMs = 95_000L,
+            )
+        )
+        assertTrue(meDecision.allowed)
+
+        val a11yNodes = listOf(
+            node(1, text = "返回", desc = "返回", cls = "ImageButton", bounds = intArrayOf(20, 45, 110, 115)),
+            node(2, text = "林女士", bounds = intArrayOf(280, 50, 720, 110)),
+            node(3, text = "聊天信息", desc = "聊天信息", cls = "ImageButton", bounds = intArrayOf(880, 45, 970, 115)),
+            node(4, text = "搜索", cls = "Button", bounds = intArrayOf(145, 160, 260, 210), flags = listOf("clickable")),
+            node(5, text = "我", bounds = intArrayOf(145, 240, 220, 300)),
+            node(6, text = "搜索", bounds = intArrayOf(145, 320, 250, 380)),
+            node(7, text = "微信", bounds = intArrayOf(145, 400, 250, 460)),
+            node(8, text = "我", bounds = intArrayOf(760, 480, 855, 540)),
+            node(9, text = "发送", bounds = intArrayOf(145, 560, 250, 620)),
+            node(10, text = "", hint = "输入消息", cls = "EditText", bounds = intArrayOf(120, 880, 760, 960), flags = listOf("editable")),
+            node(11, text = "发送", cls = "Button", bounds = intArrayOf(800, 880, 960, 960), flags = listOf("clickable")),
+        )
+        val a11yRes = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 44,
+                nodeCount = a11yNodes.size,
+                nodes = a11yNodes,
+                nowMs = 95_100L,
+            ),
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertTrue(a11yRes.errorReasonZh, a11yRes.ok)
+        assertEquals(listOf("我", "搜索", "微信", "发送"), a11yRes.inboundMessages.map { it.text })
+        assertEquals(1, a11yRes.skippedSelfCount)
+
+        val ocrRes = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("返回", intArrayOf(20, 45, 110, 115)),
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("我", intArrayOf(150, 230, 210, 275)),
+                OcrLineBlock("搜索", intArrayOf(150, 300, 240, 345)),
+                OcrLineBlock(
+                    "微信",
+                    intArrayOf(150, 370, 240, 410),
+                    bubbleId = "b_short_1",
+                    bubbleBoundsNorm = intArrayOf(132, 358, 380, 468),
+                    hasBubbleContainerProof = true,
+                ),
+                OcrLineBlock(
+                    "怎么打开",
+                    intArrayOf(150, 416, 340, 456),
+                    bubbleId = "b_short_1",
+                    bubbleBoundsNorm = intArrayOf(132, 358, 380, 468),
+                    hasBubbleContainerProof = true,
+                ),
+                OcrLineBlock("搜索", intArrayOf(760, 490, 855, 535)),
+                OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+            ),
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertTrue(ocrRes.errorReasonZh, ocrRes.ok)
+        assertEquals(listOf("我", "搜索", "微信 怎么打开"), ocrRes.inboundMessages.map { it.text })
+        assertEquals(1, ocrRes.skippedSelfCount)
+    }
+
+    @Test
+    fun privateChatMentioningWeChatDualAppIsNotMisclassifiedAsChooserWhileRealChooserAndCloneRemainBlocked() {
+        val engine = newEngine()
+        val meDecision = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 45,
+                nodeCount = 6,
+                nodes = meTabNodes("wxid_demo_cs_a"),
+                nowMs = 96_000L,
+            )
+        )
+        assertTrue(meDecision.allowed)
+        assertTrue(meDecision.inAppAccountVerified)
+
+        val chatNodes = listOf(
+            node(1, text = "林女士", bounds = intArrayOf(300, 60, 700, 120)),
+            node(2, text = "微信分身怎么设置", bounds = intArrayOf(145, 240, 560, 310)),
+            node(3, text = "微信", bounds = intArrayOf(145, 340, 250, 405)),
+            node(4, text = "", hint = "输入消息", cls = "EditText", bounds = intArrayOf(120, 880, 760, 960), flags = listOf("editable")),
+            node(5, text = "发送", cls = "Button", bounds = intArrayOf(800, 880, 960, 960), flags = listOf("clickable")),
+        )
+        assertFalse(WeChatInAppAccountDetector.isDualAppChooser(chatNodes))
+        assertFalse(WeChatInAppAccountDetector.isDualAppChooser(listOf(node(1, text = "微信分身怎么设置"))))
+
+        val chatDecision = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 45,
+                nodeCount = chatNodes.size,
+                nodes = chatNodes,
+                nowMs = 96_100L,
+            )
+        )
+        assertTrue(chatDecision.reasonZh, chatDecision.allowed)
+        assertEquals(WeChatWindowSource.PRIMARY_VERIFIED, chatDecision.source)
+        assertTrue(chatDecision.inAppAccountVerified)
+        assertEquals("wxid_demo_cs_a", chatDecision.observedWechatId)
+
+        val a11yRes = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 45,
+                nodeCount = chatNodes.size,
+                nodes = chatNodes,
+                nowMs = 96_150L,
+            ),
+            targetCustomerName = "林女士",
+            guardDecision = chatDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertTrue(a11yRes.errorReasonZh, a11yRes.ok)
+        assertEquals(listOf("微信分身怎么设置", "微信"), a11yRes.inboundMessages.map { it.text })
+
+        val ocrChatBlocks = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("微信分身怎么设置", intArrayOf(150, 240, 560, 300)),
+            OcrLineBlock("微信", intArrayOf(150, 330, 250, 385)),
+            OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+        )
+        assertNull(WeChatChatBackfillVerifier.detectOcrContextBlock(ocrChatBlocks))
+        val ocrRes = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = ocrChatBlocks,
+            targetCustomerName = "林女士",
+            guardDecision = chatDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertTrue(ocrRes.errorReasonZh, ocrRes.ok)
+        assertEquals(listOf("微信分身怎么设置", "微信"), ocrRes.inboundMessages.map { it.text })
+
+        val realChooserNodes = listOf(
+            node(1, text = "选择要打开的应用", bounds = intArrayOf(200, 500, 800, 560)),
+            node(2, text = "微信", bounds = intArrayOf(200, 620, 460, 740), flags = listOf("clickable")),
+            node(3, text = "微信(分身)", bounds = intArrayOf(540, 620, 800, 740), flags = listOf("clickable")),
+        )
+        assertTrue(WeChatInAppAccountDetector.isDualAppChooser(realChooserNodes))
+        val chooserNoPrompt = listOf(
+            node(1, text = "微信", bounds = intArrayOf(200, 620, 460, 740), flags = listOf("clickable")),
+            node(2, text = "微信(分身)", bounds = intArrayOf(540, 620, 800, 740), flags = listOf("clickable")),
+        )
+        assertTrue(WeChatInAppAccountDetector.isDualAppChooser(chooserNoPrompt))
+        val realChooserOcr = listOf(
+            OcrLineBlock("选择要打开的应用", intArrayOf(200, 500, 800, 560)),
+            OcrLineBlock("微信", intArrayOf(200, 620, 460, 740)),
+            OcrLineBlock("微信(分身)", intArrayOf(540, 620, 800, 740)),
+        )
+        assertEquals("DUAL_APP_CHOOSER_ACTIVE", WeChatChatBackfillVerifier.detectOcrContextBlock(realChooserOcr)?.first)
+
+        val cloneRes = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信(分身)",
+                windowId = 46,
+                nodeCount = chatNodes.size,
+                nodes = chatNodes,
+                nowMs = 96_200L,
+            )
+        )
+        assertFalse(cloneRes.allowed)
+        assertEquals(WeChatWindowSource.CLONE_B, cloneRes.source)
+        assertEquals("CLONE_WINDOW_FORBIDDEN", cloneRes.errorCode)
+    }
+
+    @Test
+    fun backfillDedupeKeysIncludeVerifiedStableContactIdPreventSameNameCollisionAndAvoidUnverifiedMisattribution() {
+        val engine = newEngine()
+        val meDecision = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 47,
+                nodeCount = 6,
+                nodes = meTabNodes("wxid_demo_cs_a"),
+                nowMs = 97_000L,
+            )
+        )
+        assertTrue(meDecision.allowed)
+
+        val sameNameNodes = listOf(
+            node(1, text = "林女士", bounds = intArrayOf(300, 60, 700, 120)),
+            node(2, text = "14:20", bounds = intArrayOf(430, 175, 570, 215)),
+            node(3, text = "你好", bounds = intArrayOf(145, 240, 320, 310)),
+            node(4, text = "", hint = "输入消息", cls = "EditText", bounds = intArrayOf(120, 880, 760, 960), flags = listOf("editable")),
+            node(5, text = "发送", cls = "Button", bounds = intArrayOf(800, 880, 960, 960), flags = listOf("clickable")),
+        )
+        val input = WindowObservationInput(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            windowId = 47,
+            nodeCount = sameNameNodes.size,
+            nodes = sameNameNodes,
+            nowMs = 97_100L,
+        )
+
+        val legacyExtract = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = input,
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertTrue(legacyExtract.ok)
+        val legacyMsg = legacyExtract.inboundMessages.single()
+        assertFalse(legacyMsg.dedupeKey.contains(":cid:"))
+        assertFalse(legacyMsg.sourceMsgId.contains("_cid_"))
+        val legacyWire = legacyExtract.toWirePayload(androidUserId = 0, captureConsentMode = "a11y_visible", windowId = 47)
+        assertFalse(legacyWire.getBoolean("stable_contact_id_verified"))
+        assertEquals("", legacyWire.getString("stable_contact_id"))
+        assertEquals("unverified", legacyWire.getString("identity_confidence"))
+
+        engine.recordBackfillDedupKeys(listOf(legacyMsg.dedupeKey))
+        val legacyRepeat = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = input,
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+            alreadyCapturedKeys = engine.snapshotBackfillDedupKeys(),
+        )
+        assertFalse(legacyRepeat.ok)
+        assertEquals("NO_INBOUND_MESSAGES", legacyRepeat.errorCode)
+
+        val contactA = VerifiedContactSession(
+            verificationId = "v_a",
+            role = ContactVerificationRole.CUSTOMER,
+            stableContactId = "wxid_lin_a",
+            displayTitle = "林女士",
+            primaryWechatId = "wxid_demo_cs_a",
+            chatWindowTitle = "林女士",
+        )
+        val contactB = VerifiedContactSession(
+            verificationId = "v_b",
+            role = ContactVerificationRole.CUSTOMER,
+            stableContactId = "wxid_lin_b",
+            displayTitle = "林女士",
+            primaryWechatId = "wxid_demo_cs_a",
+            chatWindowTitle = "林女士",
+        )
+
+        val extractA = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = input,
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+            alreadyCapturedKeys = engine.snapshotBackfillDedupKeys(),
+            verifiedContact = contactA,
+        )
+        assertTrue(extractA.errorReasonZh, extractA.ok)
+        val msgA = extractA.inboundMessages.single()
+        assertTrue(msgA.dedupeKey.contains(":cid:"))
+        assertTrue(msgA.sourceMsgId.contains("_cid_"))
+        val wireA = extractA.toWirePayload(
+            androidUserId = 0,
+            captureConsentMode = "a11y_visible",
+            windowId = 47,
+            verifiedContact = contactA,
+        )
+        assertTrue(wireA.getBoolean("stable_contact_id_verified"))
+        assertEquals("wxid_lin_a", wireA.getString("stable_contact_id"))
+        assertEquals(msgA.dedupeKey, wireA.getJSONArray("messages").getJSONObject(0).getString("dedupe_key"))
+        assertEquals(msgA.sourceMsgId, wireA.getJSONArray("messages").getJSONObject(0).getString("source_msg_id"))
+
+        engine.recordBackfillDedupKeys(listOf(msgA.dedupeKey))
+        val repeatA = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = input,
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+            alreadyCapturedKeys = engine.snapshotBackfillDedupKeys(),
+            verifiedContact = contactA,
+        )
+        assertFalse(repeatA.ok)
+        assertEquals("NO_INBOUND_MESSAGES", repeatA.errorCode)
+
+        val extractB = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = input,
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+            alreadyCapturedKeys = engine.snapshotBackfillDedupKeys(),
+            verifiedContact = contactB,
+        )
+        assertTrue(extractB.errorReasonZh, extractB.ok)
+        val msgB = extractB.inboundMessages.single()
+        assertTrue(msgB.dedupeKey.contains(":cid:"))
+        assertTrue(msgA.dedupeKey != msgB.dedupeKey)
+        assertTrue(msgA.sourceMsgId != msgB.sourceMsgId)
+
+        val mismatchedContact = contactA.copy(displayTitle = "王女士", chatWindowTitle = "王女士")
+        val misattributionExtract = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("14:20", intArrayOf(430, 175, 570, 215)),
+                OcrLineBlock("你好", intArrayOf(150, 240, 320, 300)),
+                OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+            ),
+            targetCustomerName = "林女士",
+            guardDecision = meDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+            verifiedContact = mismatchedContact,
+        )
+        assertTrue(misattributionExtract.ok)
+        val misMsg = misattributionExtract.inboundMessages.single()
+        assertFalse(misMsg.dedupeKey.contains(":cid:"))
+        assertTrue(msgA.dedupeKey != misMsg.dedupeKey)
+        val misWire = misattributionExtract.toWirePayload(
+            androidUserId = 0,
+            captureConsentMode = "explicit_one_time_user_consent",
+            windowId = 47,
+            verifiedContact = mismatchedContact,
+        )
+        assertFalse(misWire.getBoolean("stable_contact_id_verified"))
+        assertEquals("", misWire.getString("stable_contact_id"))
+        assertEquals("unverified", misWire.getString("identity_confidence"))
+    }
 }

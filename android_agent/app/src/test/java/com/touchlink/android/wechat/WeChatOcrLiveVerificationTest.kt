@@ -1056,4 +1056,183 @@ class WeChatOcrLiveVerificationTest {
         assertTrue(mentionPillParsed.isGroupDetected)
         assertEquals("GROUP_CHAT_FORBIDDEN", mentionPillParsed.errorCode)
     }
+
+    @Test
+    fun pausedOcrManagerReceptionResumesViaNewExplicitIncrementalCaptureAndBlocksAfterSwitchOrStop() {
+        val engine = newGuardEngine()
+        val liveEngine = WeChatLiveReceptionEngine()
+        engine.startContactVerificationFlow(
+            role = ContactVerificationRole.MANAGER,
+            targetDisplayName = "王经理",
+            pairingCode = "CD34EF",
+            nowMs = 70_000L,
+        )
+        engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("客服主号", intArrayOf(240, 150, 520, 205)),
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(240, 220, 690, 265)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 70_100L),
+        )
+        val anchorRes = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 CD34EF", intArrayOf(150, 230, 420, 270), bubbleId = "b0", hasBubbleContainerProof = true),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 70_200L),
+        )
+        assertEquals("need_contact_profile", anchorRes.step)
+        val profileRes = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(280, 150, 520, 200)),
+                OcrLineBlock("微信号：wxid_wang_mgr", intArrayOf(280, 220, 720, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 70_300L),
+        )
+        assertTrue(profileRes.ok)
+        engine.confirmServerContactVerification(profileRes.session!!.verificationId, "cv_mgr_resume_1", "sub_primary_1", 2)
+
+        val baseline = liveEngine.enableFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 CD34EF", intArrayOf(150, 230, 420, 270), bubbleId = "b1", hasBubbleContainerProof = true),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 70_400L),
+            guardDecision = engine.checkScreenshotAllowed(70_400L),
+            contactSession = engine.getActiveVerifiedContact(70_400L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 70_400L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, baseline.status)
+        engine.markActiveContactChatEnteredFromOcr(70_400L)
+        engine.setLiveReceptionContinuity(true)
+
+        val lowConfPause = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 CD34EF", intArrayOf(150, 230, 420, 270), bubbleId = "b1", hasBubbleContainerProof = true),
+                OcrLineBlock("暂停自动回复", intArrayOf(150, 300, 480, 345), confidence = 0.42f, bubbleId = "b2", hasBubbleContainerProof = true),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 70_500L),
+            guardDecision = engine.checkScreenshotAllowed(70_500L),
+            contactSession = engine.getActiveVerifiedContact(70_500L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 70_500L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, lowConfPause.status)
+        assertEquals("OCR_LOW_CONFIDENCE", lowConfPause.errorCode)
+        assertFalse(lowConfPause.contactSessionInvalidated)
+        engine.setLiveReceptionContinuity(false)
+
+        assertEquals(
+            "live_increment",
+            WeChatIsolationController.resolveOcrTapMode(
+                guardEngine = engine,
+                liveReceptionEngine = liveEngine,
+                primaryVerified = true,
+                nowMs = 70_600L,
+            ),
+        )
+
+        val resumedAfterLowConf = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 CD34EF", intArrayOf(150, 230, 420, 270), bubbleId = "b1", hasBubbleContainerProof = true),
+                OcrLineBlock("暂停自动回复", intArrayOf(150, 300, 480, 345), confidence = 0.96f, bubbleId = "b2", hasBubbleContainerProof = true),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 70_700L),
+            guardDecision = engine.checkScreenshotAllowed(70_700L),
+            contactSession = engine.getActiveVerifiedContact(70_700L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 70_700L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, resumedAfterLowConf.status)
+        assertEquals(1, resumedAfterLowConf.newlyQueuedCount)
+        val liveMsg = liveEngine.peekNextPending()!!
+        assertEquals("暂停自动回复", liveMsg.contentText)
+        assertEquals("explicit_one_time_user_consent", liveMsg.toWirePayload().getString("capture_consent_mode"))
+
+        val boundaryPause = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("王经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 CD34EF", intArrayOf(150, 230, 420, 270)),
+                OcrLineBlock("暂停自动回复", intArrayOf(150, 278, 480, 318)),
+                OcrLineBlock("接管当前客户", intArrayOf(150, 324, 480, 364)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 70_800L),
+            guardDecision = engine.checkScreenshotAllowed(70_800L),
+            contactSession = engine.getActiveVerifiedContact(70_800L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 70_800L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, boundaryPause.status)
+        assertEquals("OCR_BUBBLE_BOUNDARY_UNCERTAIN", boundaryPause.errorCode)
+        assertFalse(boundaryPause.contactSessionInvalidated)
+
+        assertEquals(
+            "live_increment",
+            WeChatIsolationController.resolveOcrTapMode(
+                guardEngine = engine,
+                liveReceptionEngine = liveEngine,
+                primaryVerified = true,
+                nowMs = 70_900L,
+            ),
+        )
+
+        val switchedGuard = engine.verifyPrimaryFromLocalOcr("wxid_other_account", windowId = 88, nowMs = 71_000L)
+        assertFalse(switchedGuard.allowed)
+        assertEquals("IN_APP_ACCOUNT_SWITCHED", switchedGuard.errorCode)
+        assertEquals(
+            "me_tab",
+            WeChatIsolationController.resolveOcrTapMode(
+                guardEngine = engine,
+                liveReceptionEngine = liveEngine,
+                primaryVerified = false,
+                nowMs = 71_050L,
+            ),
+        )
+        assertFalse(
+            liveEngine.canResumeOcrIncrement(
+                guardDecision = engine.checkScreenshotAllowed(71_050L),
+                contactSession = engine.getActiveVerifiedContact(71_050L),
+            )
+        )
+
+        val restoredPrimary = engine.verifyPrimaryFromLocalOcr("wxid_cs_primary", windowId = 88, nowMs = 71_080L)
+        assertTrue(restoredPrimary.allowed)
+        liveEngine.resetSession("已手动停止接待当前会话")
+        assertEquals(
+            "chat",
+            WeChatIsolationController.resolveOcrTapMode(
+                guardEngine = engine,
+                liveReceptionEngine = liveEngine,
+                primaryVerified = true,
+                nowMs = 71_100L,
+            ),
+        )
+        assertFalse(
+            liveEngine.canResumeOcrIncrement(
+                guardDecision = engine.checkScreenshotAllowed(71_100L),
+                contactSession = engine.getActiveVerifiedContact(71_100L),
+            )
+        )
+    }
 }

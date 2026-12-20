@@ -547,7 +547,7 @@ class WeChatGuardEngine(
         for (k in keys) {
             if (k.isBlank()) continue
             localBackfillDedupKeys.add(k)
-            while (localBackfillDedupKeys.size > 256) {
+            while (localBackfillDedupKeys.size > 1024) {
                 val it = localBackfillDedupKeys.iterator()
                 if (it.hasNext()) {
                     it.next()

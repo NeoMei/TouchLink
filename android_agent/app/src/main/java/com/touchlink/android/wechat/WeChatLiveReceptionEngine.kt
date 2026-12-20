@@ -83,6 +83,54 @@ class WeChatLiveReceptionEngine {
 
     fun isOcrMode(): Boolean = synchronized(lock) { status != LiveReceptionStatus.IDLE && activeOcrMode }
 
+    fun canResumeOcrIncrement(
+        guardDecision: GuardDecision? = null,
+        contactSession: VerifiedContactSession? = null,
+    ): Boolean = synchronized(lock) {
+        if (status == LiveReceptionStatus.IDLE || activeSessionToken <= 0L) {
+            return@synchronized false
+        }
+        val recoverableStatus = status == LiveReceptionStatus.ACTIVE || (
+            status == LiveReceptionStatus.PAUSED &&
+                activeOcrMode &&
+                (lastErrorCode in RECOVERABLE_OCR_PAUSE_CODES || lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES)
+            )
+        if (!recoverableStatus) {
+            return@synchronized false
+        }
+        if (guardDecision != null) {
+            if (!guardDecision.allowed ||
+                guardDecision.source != WeChatWindowSource.PRIMARY_VERIFIED ||
+                !guardDecision.inAppAccountVerified ||
+                guardDecision.observedWechatId.isBlank() ||
+                guardDecision.observedWechatId != activePrimaryWechatId
+            ) {
+                return@synchronized false
+            }
+            if (contactSession == null ||
+                contactSession.stableContactId.isBlank() ||
+                contactSession.serverVerificationId.isBlank() ||
+                contactSession.primaryWechatId != activePrimaryWechatId ||
+                contactSession.stableContactId != activeStableContactId ||
+                contactSession.serverVerificationId != activeServerVerificationId ||
+                contactSession.role.liveWire() != activeRoleWire
+            ) {
+                return@synchronized false
+            }
+        } else if (contactSession != null) {
+            if (contactSession.stableContactId.isBlank() ||
+                contactSession.serverVerificationId.isBlank() ||
+                contactSession.primaryWechatId != activePrimaryWechatId ||
+                contactSession.stableContactId != activeStableContactId ||
+                contactSession.serverVerificationId != activeServerVerificationId ||
+                contactSession.role.liveWire() != activeRoleWire
+            ) {
+                return@synchronized false
+            }
+        }
+        true
+    }
+
     fun currentSessionToken(): Long = synchronized(lock) { activeSessionToken }
 
     fun beginOcrConsentSuspension(
@@ -528,6 +576,7 @@ class WeChatLiveReceptionEngine {
                 errorCode = lastErrorCode,
                 messageZh = statusMessageZh,
                 contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
             )
         }
 
@@ -670,6 +719,7 @@ class WeChatLiveReceptionEngine {
                 errorCode = lastErrorCode,
                 messageZh = statusMessageZh,
                 contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
             )
         }
         if (!wsOnline) {
@@ -683,6 +733,7 @@ class WeChatLiveReceptionEngine {
                 errorCode = lastErrorCode,
                 messageZh = statusMessageZh,
                 contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
             )
         }
         if (status == LiveReceptionStatus.PAUSED) {
@@ -1156,6 +1207,11 @@ class WeChatLiveReceptionEngine {
     }
 
     companion object {
+        private val RECOVERABLE_OCR_PAUSE_CODES = setOf(
+            "OCR_LOW_CONFIDENCE",
+            "OCR_BUBBLE_BOUNDARY_UNCERTAIN",
+        )
+
         private val RECOVERABLE_CONNECTION_PAUSE_CODES = setOf(
             "WS_OFFLINE",
             "ACK_RETRY_WAIT",

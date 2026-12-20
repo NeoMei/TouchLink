@@ -47,6 +47,7 @@ data class ChatBackfillExtractResult(
     val skippedSelfCount: Int = 0,
     val skippedSystemCount: Int = 0,
     val isGroupDetected: Boolean = false,
+    val verifiedStableContactId: String = "",
 ) {
     fun toWirePayload(
         androidUserId: Int = 0,
@@ -54,7 +55,7 @@ data class ChatBackfillExtractResult(
         windowId: Int = -1,
         verifiedContact: VerifiedContactSession? = null,
     ): JSONObject = JSONObject().apply {
-        val contactVerified = verifiedContact != null &&
+        val contactVerifiedFromSession = verifiedContact != null &&
             verifiedContact.cloneSlot == WeChatSlot.PRIMARY.wire &&
             verifiedContact.primaryWechatId == verifiedWechatId &&
             verifiedContact.stableContactId.isNotBlank() &&
@@ -64,6 +65,12 @@ data class ChatBackfillExtractResult(
                     (verifiedContact.profileNickname.isNotBlank() &&
                         WeChatInAppAccountDetector.titlesMatch(verifiedContact.profileNickname, observedHeaderTitle))
                 )
+        val resolvedStableContactId = when {
+            contactVerifiedFromSession -> verifiedContact!!.stableContactId.trim()
+            verifiedContact == null && verifiedStableContactId.isNotBlank() -> verifiedStableContactId.trim()
+            else -> ""
+        }
+        val contactVerified = resolvedStableContactId.isNotBlank()
         put("pkg", WECHAT_PACKAGE)
         put("clone_slot", WeChatSlot.PRIMARY.wire)
         put("wechat_clone_slot", WeChatSlot.PRIMARY.wire)
@@ -83,7 +90,7 @@ data class ChatBackfillExtractResult(
         put("history_only", true)
         put("auto_reply_allowed", false)
         put("stable_contact_id_verified", contactVerified)
-        put("stable_contact_id", if (contactVerified) verifiedContact!!.stableContactId else "")
+        put("stable_contact_id", resolvedStableContactId)
         put("identity_confidence", if (contactVerified) "verified_device" else "unverified")
         put("skipped_self_count", skippedSelfCount)
         put("skipped_system_count", skippedSystemCount)
@@ -269,6 +276,11 @@ object WeChatChatBackfillVerifier {
         "最常使用",
         "聊天记录",
     )
+    private val CLONE_APP_OPTION_REGEX = Regex(
+        "^(?:(?:微信|WeChat)\\s*[·•\\-\\(（\\[]?\\s*(?:分身|双开|应用分身|clone|dual|multiapp)\\s*[\\)）\\]]?(?:\\s*\\d+)?|(?:分身|双开|应用分身|clone|dual|multiapp)\\s*[·•\\-\\(（]?\\s*(?:微信|WeChat)?\\s*[\\)）]?)$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CHOOSER_EXPLICIT_PROMPTS = listOf("选择要打开的应用", "选择打开方式", "使用以下应用打开")
     private val CLONE_OCR_KEYWORDS = listOf("分身", "双开", "应用分身", "(clone)", "clone", "dual", "multiapp")
     private val SWITCH_OR_LOGIN_OCR_KEYWORDS = listOf("轻触头像", "当前使用", "切换微信号", "微信号/QQ号/邮箱登录", "手机号登录", "登录微信")
 
@@ -303,25 +315,39 @@ object WeChatChatBackfillVerifier {
 
     fun detectOcrContextBlock(blocks: List<OcrLineBlock>): Pair<String, String>? {
         if (blocks.isEmpty()) return null
-        var hasWeChat = false
-        var hasClone = false
-        for (b in blocks) {
+        val hasChatInputChrome = blocks.any { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 700 && b.text.trim() in CHAT_INPUT_OCR_CHROME
+        }
+        val hasMeExclusive = blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS }
+        var hasExplicitPrompt = false
+        var hasChooserPromptWithWeChatContext = false
+        var primaryAppIdx = -1
+        var cloneAppIdx = -1
+        for ((idx, b) in blocks.withIndex()) {
             val txt = b.text.trim()
             if (txt.isEmpty()) continue
-            if (txt.contains("选择要打开")) {
-                return "DUAL_APP_CHOOSER_ACTIVE" to "本机识字检测到系统双开选择弹窗，已禁止读取"
-            }
-            if (txt.contains("微信") || txt.contains("WeChat", ignoreCase = true)) {
-                hasWeChat = true
-            }
-            if (CLONE_OCR_KEYWORDS.any { txt.contains(it, ignoreCase = true) }) {
-                hasClone = true
-            }
             if (SWITCH_OR_LOGIN_OCR_KEYWORDS.any { txt.contains(it, ignoreCase = true) }) {
                 return "IN_APP_ACCOUNT_SWITCH_UI" to "本机识字检测到微信切号或登录界面，已清除历史核验并阻断"
             }
+            if (CHOOSER_EXPLICIT_PROMPTS.any { txt.contains(it) }) {
+                hasExplicitPrompt = true
+            } else if (txt.contains("选择要打开") && (!hasChatInputChrome && !hasMeExclusive)) {
+                hasChooserPromptWithWeChatContext = true
+            }
+            if (primaryAppIdx < 0 && (txt.equals("微信", ignoreCase = true) || txt.equals("WeChat", ignoreCase = true))) {
+                primaryAppIdx = idx
+            }
+            if (cloneAppIdx < 0 && CLONE_APP_OPTION_REGEX.matches(txt)) {
+                cloneAppIdx = idx
+            }
         }
-        if (hasWeChat && hasClone) {
+        if (hasExplicitPrompt) {
+            return "DUAL_APP_CHOOSER_ACTIVE" to "本机识字检测到系统双开选择弹窗，已禁止读取"
+        }
+        if (hasChooserPromptWithWeChatContext && (primaryAppIdx >= 0 || cloneAppIdx >= 0)) {
+            return "DUAL_APP_CHOOSER_ACTIVE" to "本机识字检测到系统双开选择弹窗，已禁止读取"
+        }
+        if (!hasChatInputChrome && !hasMeExclusive && primaryAppIdx >= 0 && cloneAppIdx >= 0 && primaryAppIdx != cloneAppIdx) {
             return "DUAL_APP_CHOOSER_ACTIVE" to "本机识字检测到系统分身选择界面，已禁止读取分身或未核验槽位"
         }
         return null
@@ -750,6 +776,7 @@ object WeChatChatBackfillVerifier {
         guardDecision: GuardDecision,
         expectedWechatId: String,
         alreadyCapturedKeys: Set<String> = emptySet(),
+        verifiedContact: VerifiedContactSession? = null,
     ): ChatBackfillExtractResult {
         val target = targetCustomerName.trim()
         val preErr = checkCommonPreconditions(
@@ -785,6 +812,7 @@ object WeChatChatBackfillVerifier {
             sourceMode = "real_device_a11y",
             alreadyCapturedKeys = alreadyCapturedKeys,
             rawNodes = input.nodes,
+            verifiedContact = verifiedContact,
         )
     }
 
@@ -819,6 +847,8 @@ object WeChatChatBackfillVerifier {
                 cls = n.cls,
                 bounds = n.bounds,
                 fromEditable = n.flags.contains("editable"),
+                res = n.res,
+                win = n.win,
             )
         }
     }
@@ -833,6 +863,7 @@ object WeChatChatBackfillVerifier {
         osWindowUserMatchPrimary: Boolean? = null,
         alreadyCapturedKeys: Set<String> = emptySet(),
         conservativeManagerMode: Boolean = false,
+        verifiedContact: VerifiedContactSession? = null,
     ): ChatBackfillExtractResult {
         val target = targetCustomerName.trim()
         val preErr = checkCommonPreconditions(
@@ -888,6 +919,7 @@ object WeChatChatBackfillVerifier {
             alreadyCapturedKeys = alreadyCapturedKeys,
             hasUncertainInboundBoundary = clustered.hasUncertainInboundBoundary,
             conservativeManagerMode = conservativeManagerMode,
+            verifiedContact = verifiedContact,
         )
     }
 
@@ -1007,6 +1039,8 @@ object WeChatChatBackfillVerifier {
         val bubbleId: String = "",
         val bubbleBoundsNorm: IntArray? = null,
         val hasBubbleContainerProof: Boolean = false,
+        val res: String = "",
+        val win: String = "app",
     )
 
     private data class OcrClusterResult(
@@ -1014,14 +1048,85 @@ object WeChatChatBackfillVerifier {
         val hasUncertainInboundBoundary: Boolean = false,
     )
 
-    private fun isMergeableChatText(text: String): Boolean {
-        val clean = text.trim()
+    private fun isNavigationControlBox(box: VisibleTextBox): Boolean {
+        val clean = box.text.trim()
+        if (clean !in NON_MESSAGE_CHROME) return false
+        if (box.fromEditable) return true
+        if (box.win.isNotEmpty() && box.win != "app") return true
+        val clsLower = box.cls.lowercase()
+        if (clsLower.endsWith("button") ||
+            clsLower.endsWith("imagebutton") ||
+            clsLower.endsWith("imageview") ||
+            clsLower.endsWith("edittext") ||
+            clsLower.contains("tab") ||
+            clsLower.contains("toolbar") ||
+            clsLower.contains("navigation") ||
+            clsLower.contains("actionbar")
+        ) {
+            return true
+        }
+        val resLower = box.res.lowercase()
+        if (resLower.contains("tab") ||
+            resLower.contains("nav") ||
+            resLower.contains("toolbar") ||
+            resLower.contains("action_bar") ||
+            resLower.contains("actionbar") ||
+            resLower.contains("search") ||
+            resLower.contains("back") ||
+            resLower.contains("send") ||
+            resLower.contains("voice") ||
+            resLower.contains("emoji") ||
+            resLower.contains("footer") ||
+            resLower.contains("bottom")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isNavigationChromeBox(box: VisibleTextBox, maxBubbleY: Int = 870): Boolean {
+        val clean = box.text.trim()
+        if (clean !in NON_MESSAGE_CHROME) return false
+        if (box.bounds.size != 4) return true
+        if (box.bounds[1] < 148 || box.bounds[3] > maxBubbleY || box.bounds[1] >= 860) return true
+        if (isNavigationControlBox(box)) return true
+        if (box.hasBubbleContainerProof) return false
+        val side = classifySide(box.bounds)
+        return side != ChatBubbleSide.LEFT_INBOUND && side != ChatBubbleSide.RIGHT_SELF
+    }
+
+    private fun isInputChromeAnchorBox(box: VisibleTextBox): Boolean {
+        if (box.bounds.size != 4 || box.bounds[1] < 520) return false
+        if (box.fromEditable) return true
+        val clean = box.text.trim()
+        if (clean !in setOf("发送", "Send", "按住 说话")) return false
+        if (isNavigationControlBox(box) || box.bounds[1] >= 850) return true
+        val side = classifySide(box.bounds)
+        return side != ChatBubbleSide.LEFT_INBOUND && side != ChatBubbleSide.RIGHT_SELF
+    }
+
+    private fun isMergeableChatText(box: VisibleTextBox): Boolean {
+        val clean = box.text.trim()
         if (clean.isEmpty()) return false
-        if (clean in NON_MESSAGE_CHROME) return false
+        if (isNavigationChromeBox(box)) return false
         if (TIME_BAR_REGEX.matches(clean)) return false
         if (NEW_MSG_PILL_REGEX.matches(clean)) return false
         if (SYSTEM_NOTICE_PREFIXES.any { clean.contains(it) }) return false
         return true
+    }
+
+    private fun isMergeableChatLine(blk: OcrLineBlock): Boolean {
+        return isMergeableChatText(
+            VisibleTextBox(
+                text = blk.text.trim(),
+                cls = "OcrLine",
+                bounds = blk.boundsNorm,
+                confidence = blk.confidence,
+                bubbleId = blk.bubbleId,
+                bubbleBoundsNorm = blk.bubbleBoundsNorm,
+                hasBubbleContainerProof = blk.hasBubbleContainerProof,
+            )
+        )
     }
 
     private fun hasMatchingBubbleContainer(prev: VisibleTextBox, blk: OcrLineBlock): Boolean {
@@ -1072,7 +1177,7 @@ object WeChatChatBackfillVerifier {
             if (inMessageBand && prev != null && (side == ChatBubbleSide.LEFT_INBOUND || side == ChatBubbleSide.RIGHT_SELF)) {
                 val prevCy = (prev.bounds[1] + prev.bounds[3]) / 2
                 val prevSide = classifySide(prev.bounds)
-                if (prevCy in 145..865 && prevSide == side && isMergeableChatText(prev.text) && isMergeableChatText(txt)) {
+                if (prevCy in 145..865 && prevSide == side && isMergeableChatText(prev) && isMergeableChatLine(blk)) {
                     val gapY = b[1] - prev.bounds[3]
                     val prevH = (prev.bounds[3] - prev.bounds[1]).coerceAtLeast(1)
                     val curH = (b[3] - b[1]).coerceAtLeast(1)
@@ -1228,16 +1333,14 @@ object WeChatChatBackfillVerifier {
         }
 
         val inputTopY = boxes
-            .filter { b ->
-                b.bounds[1] >= 520 && (b.fromEditable || b.text in setOf("发送", "Send", "按住 说话"))
-            }
+            .filter { b -> isInputChromeAnchorBox(b) }
             .minOfOrNull { it.bounds[1] } ?: 870
         val maxBubbleY = minOf(870, inputTopY - 8)
 
         val messageCandidates = boxes
             .filter { b ->
                 b.bounds[1] >= 148 && b.bounds[3] <= maxBubbleY &&
-                    b.text !in NON_MESSAGE_CHROME &&
+                    !isNavigationChromeBox(b, maxBubbleY) &&
                     !NEW_MSG_PILL_REGEX.matches(b.text) &&
                     !b.fromEditable
             }
@@ -1351,6 +1454,23 @@ object WeChatChatBackfillVerifier {
         )
     }
 
+    private fun resolveVerifiedStableContactId(
+        verifiedContact: VerifiedContactSession?,
+        verifiedWechatId: String,
+        observedHeaderTitle: String,
+    ): String {
+        if (verifiedContact == null) return ""
+        if (verifiedContact.cloneSlot != WeChatSlot.PRIMARY.wire) return ""
+        if (verifiedContact.primaryWechatId != verifiedWechatId) return ""
+        val stableId = verifiedContact.stableContactId.trim()
+        if (stableId.isEmpty()) return ""
+        val titleMatches = WeChatInAppAccountDetector.titlesMatch(verifiedContact.displayTitle, observedHeaderTitle) ||
+            WeChatInAppAccountDetector.titlesMatch(verifiedContact.chatWindowTitle, observedHeaderTitle) ||
+            (verifiedContact.profileNickname.isNotBlank() &&
+                WeChatInAppAccountDetector.titlesMatch(verifiedContact.profileNickname, observedHeaderTitle))
+        return if (titleMatches) stableId else ""
+    }
+
     private fun extractVerifiedInbound(
         boxes: List<VisibleTextBox>,
         targetCustomerName: String,
@@ -1360,6 +1480,7 @@ object WeChatChatBackfillVerifier {
         hasUncertainInboundBoundary: Boolean = false,
         conservativeManagerMode: Boolean = false,
         rawNodes: List<UiNodeSummary> = emptyList(),
+        verifiedContact: VerifiedContactSession? = null,
     ): ChatBackfillExtractResult {
         val parsed = parseVisiblePrivateChat(
             boxes = boxes,
@@ -1391,6 +1512,17 @@ object WeChatChatBackfillVerifier {
             )
         }
 
+        val resolvedStableContactId = resolveVerifiedStableContactId(
+            verifiedContact = verifiedContact,
+            verifiedWechatId = verifiedWechatId,
+            observedHeaderTitle = parsed.observedHeaderTitle,
+        )
+        val contactHash = if (resolvedStableContactId.isNotEmpty()) {
+            sha256Hex(resolvedStableContactId).take(12)
+        } else {
+            ""
+        }
+
         val inbound = mutableListOf<ChatBackfillMessage>()
         var skippedSelf = 0
         var skippedSystem = 0
@@ -1412,8 +1544,16 @@ object WeChatChatBackfillVerifier {
                     perMessageOccurrences[occKey] = occIdx + 1
 
                     val contentHash = sha256Hex(occKey).take(16)
-                    val sourceMsgId = "bkf_${accountHash}_${targetHash}_${contentHash}_$occIdx"
-                    val dedupeKey = "bkf:primary:$accountHash:$targetHash:$contentHash:$occIdx"
+                    val sourceMsgId = if (contactHash.isNotEmpty()) {
+                        "bkf_${accountHash}_cid_${contactHash}_${contentHash}_$occIdx"
+                    } else {
+                        "bkf_${accountHash}_${targetHash}_${contentHash}_$occIdx"
+                    }
+                    val dedupeKey = if (contactHash.isNotEmpty()) {
+                        "bkf:primary:$accountHash:cid:$contactHash:$contentHash:$occIdx"
+                    } else {
+                        "bkf:primary:$accountHash:$targetHash:$contentHash:$occIdx"
+                    }
                     if (dedupeKey in alreadyCapturedKeys) {
                         continue
                     }
@@ -1449,6 +1589,7 @@ object WeChatChatBackfillVerifier {
                 verifiedWechatId = verifiedWechatId,
                 skippedSelfCount = skippedSelf,
                 skippedSystemCount = skippedSystem,
+                verifiedStableContactId = resolvedStableContactId,
             )
         }
 
@@ -1462,6 +1603,7 @@ object WeChatChatBackfillVerifier {
             skippedSelfCount = skippedSelf,
             skippedSystemCount = skippedSystem,
             isGroupDetected = false,
+            verifiedStableContactId = resolvedStableContactId,
         )
     }
 
@@ -1518,8 +1660,19 @@ object WeChatChatBackfillVerifier {
         }
         val inputTopY = nodes
             .filter { n ->
-                n.bounds.size == 4 && n.bounds[1] >= 520 &&
-                    (n.flags.contains("editable") || n.text.trim() in setOf("发送", "Send", "按住 说话"))
+                n.bounds.size == 4 && n.bounds[1] >= 520 && (
+                    n.flags.contains("editable") ||
+                        isInputChromeAnchorBox(
+                            VisibleTextBox(
+                                text = n.text.trim(),
+                                cls = n.cls,
+                                bounds = n.bounds,
+                                fromEditable = false,
+                                res = n.res,
+                                win = n.win,
+                            )
+                        )
+                    )
             }
             .minOfOrNull { it.bounds[1] } ?: 870
         val maxBubbleY = minOf(870, inputTopY - 8)
@@ -1534,7 +1687,7 @@ object WeChatChatBackfillVerifier {
         }
         val bodyBoxes = nodesToVisibleBoxes(nodes).filter { b ->
             b.bounds[1] >= 148 && b.bounds[3] <= maxBubbleY &&
-                b.text !in NON_MESSAGE_CHROME &&
+                !isNavigationChromeBox(b, maxBubbleY) &&
                 !NEW_MSG_PILL_REGEX.matches(b.text)
         }
         if (detectGroupUiStructureInBoxes(bodyBoxes, maxBubbleY)) {

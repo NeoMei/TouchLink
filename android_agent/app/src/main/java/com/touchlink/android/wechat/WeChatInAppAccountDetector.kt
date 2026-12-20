@@ -9,6 +9,11 @@ object WeChatInAppAccountDetector {
     private val WECHAT_ID_VALUE_REGEX = Regex("^[A-Za-z][A-Za-z0-9_-]{3,63}$")
     private val GROUP_COUNT_REGEX = Regex(".+[\\(（]\\d+[\\)）]$")
 
+    private val CLONE_APP_OPTION_REGEX = Regex(
+        "^(?:(?:微信|WeChat)\\s*[·•\\-\\(（\\[]?\\s*(?:分身|双开|应用分身|clone|dual|multiapp)\\s*[\\)）\\]]?(?:\\s*\\d+)?|(?:分身|双开|应用分身|clone|dual|multiapp)\\s*[·•\\-\\(（]?\\s*(?:微信|WeChat)?\\s*[\\)）]?)$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val CHOOSER_EXPLICIT_PROMPTS = listOf("选择要打开的应用", "选择打开方式", "使用以下应用打开")
     private val CLONE_TITLE_KEYWORDS = listOf("分身", "双开", "应用分身", "(clone)", "clone", "dual", "multiapp")
     private val ME_TAB_LANDMARKS = setOf("服务", "支付", "收藏", "朋友圈", "卡包", "表情", "设置", "Services", "Pay", "Favorites", "Moments", "Settings")
     private val ME_TAB_EXCLUSIVE_LANDMARKS = setOf("服务", "支付", "卡包", "表情", "设置", "Services", "Pay", "Settings")
@@ -80,20 +85,58 @@ object WeChatInAppAccountDetector {
         return CLONE_TITLE_KEYWORDS.any { clean.contains(it, ignoreCase = true) }
     }
 
+    private fun isPrimaryWeChatOptionLabel(raw: String): Boolean {
+        val clean = raw.trim()
+        return clean.equals("微信", ignoreCase = true) || clean.equals("WeChat", ignoreCase = true)
+    }
+
+    private fun isCloneWeChatOptionLabel(raw: String): Boolean {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return false
+        return CLONE_APP_OPTION_REGEX.matches(clean)
+    }
+
     fun isDualAppChooser(nodes: List<UiNodeSummary>): Boolean {
         if (nodes.isEmpty()) return false
-        var hasWeChat = false
-        var hasCloneOption = false
-        for (n in nodes) {
-            val combined = "${n.text} ${n.desc}".trim()
-            if (combined.contains("微信") || combined.contains("WeChat", ignoreCase = true)) {
-                hasWeChat = true
-            }
-            if (CLONE_TITLE_KEYWORDS.any { combined.contains(it, ignoreCase = true) } || combined.contains("选择要打开")) {
-                hasCloneOption = true
+        val hasChatUi = nodes.any { n ->
+            val label = "${n.text} ${n.desc} ${n.hint}".trim()
+            (n.flags.contains("editable") && n.bounds.size == 4 && n.bounds[1] >= 520) ||
+                CHAT_INPUT_HINTS.any { label == it || label.contains("按住 说话") || label.contains("更多功能按钮") }
+        }
+        val hasMeExclusive = nodes.any { n ->
+            n.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS || n.desc.trim() in ME_TAB_EXCLUSIVE_LANDMARKS
+        }
+        var hasExplicitChooserPrompt = false
+        var hasDialogChooserPrompt = false
+        var primaryAppNodeIdx = -1
+        var cloneAppNodeIdx = -1
+        for ((idx, n) in nodes.withIndex()) {
+            val candidates = listOf(n.text.trim(), n.desc.trim()).filter { it.isNotEmpty() }
+            if (candidates.isEmpty()) continue
+            val isDialogOrPrompt = n.win == "dialog" || (!hasChatUi && !hasMeExclusive)
+            for (c in candidates) {
+                if (CHOOSER_EXPLICIT_PROMPTS.any { c.contains(it) }) {
+                    hasExplicitChooserPrompt = true
+                    if (n.win == "dialog") hasDialogChooserPrompt = true
+                } else if (c.contains("选择要打开") && isDialogOrPrompt) {
+                    hasExplicitChooserPrompt = true
+                    if (n.win == "dialog") hasDialogChooserPrompt = true
+                }
+                if (primaryAppNodeIdx < 0 && isPrimaryWeChatOptionLabel(c)) {
+                    primaryAppNodeIdx = idx
+                }
+                if (cloneAppNodeIdx < 0 && isCloneWeChatOptionLabel(c)) {
+                    cloneAppNodeIdx = idx
+                }
             }
         }
-        return hasWeChat && hasCloneOption
+        if (hasChatUi && !hasDialogChooserPrompt && !(hasExplicitChooserPrompt && cloneAppNodeIdx >= 0)) {
+            return false
+        }
+        if (hasExplicitChooserPrompt && (primaryAppNodeIdx >= 0 || cloneAppNodeIdx >= 0)) {
+            return true
+        }
+        return primaryAppNodeIdx >= 0 && cloneAppNodeIdx >= 0 && primaryAppNodeIdx != cloneAppNodeIdx
     }
 
     fun isSwitchAccountOrLoginScreen(activity: String, nodes: List<UiNodeSummary>): Boolean {
@@ -384,7 +427,16 @@ object WeChatInAppAccountDetector {
             val isLeftInbound = marginLeft <= 235 && marginRight >= marginLeft + 45 && x2 <= 855
             if (!isLeftInbound) continue
             val txt = n.text.trim()
-            if (txt.isEmpty() || txt in NON_CHAT_HEADER_LABELS) continue
+            if (txt.isEmpty()) continue
+            val clsLower = n.cls.lowercase()
+            val isControl = n.flags.contains("editable") ||
+                clsLower.endsWith("button") ||
+                clsLower.endsWith("imagebutton") ||
+                clsLower.endsWith("imageview") ||
+                clsLower.endsWith("edittext") ||
+                clsLower.contains("tab") ||
+                clsLower.contains("toolbar")
+            if (isControl && txt in NON_CHAT_HEADER_LABELS) continue
             inboundTexts.add(txt)
             val code = parsePairingCode(txt)
             if (code != null) {
