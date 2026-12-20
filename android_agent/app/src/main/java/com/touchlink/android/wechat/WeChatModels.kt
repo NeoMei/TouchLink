@@ -44,6 +44,8 @@ data class WeChatIsolationConfig(
     val boundWechatId: String = "",
     val managerDisplayName: String = "",
     val meTabProofTtlMs: Long = 120_000L,
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
 ) {
     val isActive: Boolean
         get() = sameDeviceDualMode || boundAccountName.isNotBlank() || boundWechatId.isNotBlank()
@@ -153,7 +155,9 @@ data class FilteredObservationResult(
 
 enum class ContactVerificationRole(val wire: String) {
     MANAGER("manager"),
-    CUSTOMER("customer"),
+    CUSTOMER("customer");
+
+    fun liveWire(): String = if (this == MANAGER) "operator" else "customer"
 }
 
 data class ContactProfileCheckResult(
@@ -213,6 +217,83 @@ data class VerifiedContactSession(
     val verifiedAtMs: Long = System.currentTimeMillis(),
     val expiresAtMs: Long = System.currentTimeMillis() + 300_000L,
     val dedupeKey: String = "",
+    val serverVerificationId: String = "",
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+    val chatEntered: Boolean = false,
+)
+
+enum class LiveReceptionStatus(val labelZh: String) {
+    IDLE("未开启"),
+    ACTIVE("接待中"),
+    PAUSED("已暂停"),
+}
+
+data class LiveInboundMessage(
+    val sourceMsgId: String,
+    val dedupeKey: String,
+    val contentText: String,
+    val occurredAtIso: String,
+    val occurredAtMs: Long,
+    val observedHeaderTitle: String,
+    val verifiedWechatId: String,
+    val stableContactId: String,
+    val roleWire: String,
+    val subscriptionId: String,
+    val bindingVersion: Int?,
+    val contactVerificationId: String,
+    val delivered: Boolean = false,
+) {
+    fun toWirePayload(): JSONObject = JSONObject().apply {
+        if (subscriptionId.isNotBlank()) {
+            put("subscription_id", subscriptionId)
+        }
+        if (bindingVersion != null && bindingVersion > 0) {
+            put("binding_version", bindingVersion)
+        }
+        put("verified_wechat_id", verifiedWechatId)
+        put("wechat_clone_slot", WeChatSlot.PRIMARY.wire)
+        put("android_user_id", 0)
+        put("stable_contact_id_verified", true)
+        put("identity_confidence", "verified_device")
+        put("stable_contact_id", stableContactId)
+        put("role", roleWire)
+        put("observed_header_title", observedHeaderTitle)
+        put("source_proof", "a11y_verified_live_chat")
+        put("source_msg_id", sourceMsgId)
+        put("content_text", contentText)
+        put("occurred_at", occurredAtIso)
+        put("direction", "inbound")
+        put("is_group", false)
+        put("dedupe_key", dedupeKey)
+        put("contact_verification_id", contactVerificationId)
+    }
+}
+
+data class LiveAckEvaluation(
+    val accepted: Boolean,
+    val errorCode: String = "",
+    val recoverableHintZh: String = "",
+    val shouldInvalidateContactSession: Boolean = false,
+)
+
+data class ContactVerifyAckEvaluation(
+    val ok: Boolean,
+    val contactVerificationId: String = "",
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+    val errorCode: String = "",
+    val reasonZh: String = "",
+)
+
+data class LiveReceptionStepResult(
+    val status: LiveReceptionStatus,
+    val newlyQueuedCount: Int = 0,
+    val pendingCount: Int = 0,
+    val deliveredCount: Int = 0,
+    val errorCode: String = "",
+    val messageZh: String = "",
+    val contactSessionInvalidated: Boolean = false,
 )
 
 data class ContactVerificationResult(

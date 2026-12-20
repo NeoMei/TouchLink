@@ -54,6 +54,8 @@ data class AgentSettings(
     val wechatCsBoundId: String = "",
     val wechatManagerDisplayName: String = "",
     val wechatBackfillTargetCustomer: String = "",
+    val wechatCsSubscriptionId: String = "",
+    val wechatCsBindingVersion: Int = 0,
 ) {
     fun serverHttpBase(): String {
         val raw = serverWsUrl.trim()

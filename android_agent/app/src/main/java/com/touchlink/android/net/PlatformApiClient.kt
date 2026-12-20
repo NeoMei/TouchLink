@@ -44,6 +44,20 @@ data class UniHubTopupResult(
     val status: String,
 )
 
+data class WeChatCsBindingInfo(
+    val accountName: String,
+    val wechatId: String,
+    val cloneSlot: String,
+    val subscriptionId: String,
+    val bindingVersion: Int?,
+)
+
+data class WeChatCsBindResult(
+    val message: String,
+    val subscriptionId: String,
+    val bindingVersion: Int?,
+)
+
 /**
  * Unified HTTP client for TouchLink Server platform APIs + UniHub Native Device Auth & Top-Up APIs.
  */
@@ -536,18 +550,25 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
         return res.optBoolean("paid", false)
     }
 
-    suspend fun getWeChatCsBinding(): Triple<String, String, String> {
+    suspend fun getWeChatCsBinding(): WeChatCsBindingInfo {
         val cur = settingsProvider()
         val res = callJson("${baseUrl()}/api/v1/services/wechat-cs", bearer = cur.sessionJwt)
         val sub = res.optJSONObject("subscription") ?: JSONObject()
-        return Triple(
-            sub.optString("wechat_account_name", ""),
-            sub.optString("wechat_id", ""),
-            sub.optString("wechat_clone_slot", "primary"),
+        val rawVer = if (sub.has("binding_version") && !sub.isNull("binding_version")) {
+            sub.optInt("binding_version", 0).takeIf { it > 0 }
+        } else {
+            null
+        }
+        return WeChatCsBindingInfo(
+            accountName = sub.optString("wechat_account_name", ""),
+            wechatId = sub.optString("wechat_id", ""),
+            cloneSlot = sub.optString("wechat_clone_slot", "primary"),
+            subscriptionId = sub.optString("id", "").trim(),
+            bindingVersion = rawVer,
         )
     }
 
-    suspend fun bindWeChatCsAccount(accountName: String, wechatId: String, cloneSlot: String): String {
+    suspend fun bindWeChatCsAccount(accountName: String, wechatId: String, cloneSlot: String): WeChatCsBindResult {
         val cur = settingsProvider()
         val res = callJson(
             url = "${baseUrl()}/api/v1/services/wechat-cs/bind-account",
@@ -559,7 +580,17 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
                 .put("wechat_clone_slot", cloneSlot)
                 .put("device_id", cur.deviceId),
         )
-        return res.optString("message", "已绑定微信客服账号")
+        val sub = res.optJSONObject("subscription") ?: JSONObject()
+        val rawVer = if (sub.has("binding_version") && !sub.isNull("binding_version")) {
+            sub.optInt("binding_version", 0).takeIf { it > 0 }
+        } else {
+            null
+        }
+        return WeChatCsBindResult(
+            message = res.optString("message", "已绑定微信客服账号"),
+            subscriptionId = sub.optString("id", "").trim(),
+            bindingVersion = rawVer,
+        )
     }
 
     suspend fun claimRewards(): Pair<Int, Int> {

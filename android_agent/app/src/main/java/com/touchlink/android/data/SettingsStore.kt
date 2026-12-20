@@ -70,6 +70,8 @@ class SettingsStore(context: Context) {
             wechatCsBoundId = prefs.getString("wechat_cs_bound_id", "") ?: "",
             wechatManagerDisplayName = prefs.getString("wechat_manager_display_name", "") ?: "",
             wechatBackfillTargetCustomer = prefs.getString("wechat_backfill_target_customer", "") ?: "",
+            wechatCsSubscriptionId = prefs.getString("wechat_cs_subscription_id", "") ?: "",
+            wechatCsBindingVersion = prefs.getInt("wechat_cs_binding_version", 0).coerceAtLeast(0),
         )
     }
 
@@ -100,6 +102,8 @@ class SettingsStore(context: Context) {
             .putString("wechat_cs_bound_id", settings.wechatCsBoundId.trim())
             .putString("wechat_manager_display_name", settings.wechatManagerDisplayName.trim())
             .putString("wechat_backfill_target_customer", settings.wechatBackfillTargetCustomer.trim())
+            .putString("wechat_cs_subscription_id", settings.wechatCsSubscriptionId.trim())
+            .putInt("wechat_cs_binding_version", settings.wechatCsBindingVersion.coerceAtLeast(0))
             .apply()
     }
 

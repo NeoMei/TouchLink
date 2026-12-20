@@ -167,7 +167,33 @@ object WeChatChatBackfillVerifier {
 
     private val GROUP_MARKERS = listOf("群公告", "群聊", "群成员", "@所有人")
     private val ME_TAB_WXID_REGEX = Regex("(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*([A-Za-z][A-Za-z0-9_-]{3,63})", RegexOption.IGNORE_CASE)
+    private val NEW_MSG_PILL_REGEX = Regex("^\\d+\\s*条新消息$")
     private val NON_TEXT_PLACEHOLDERS = setOf("[图片]", "[语音]", "[视频]", "[文件]", "[动画表情]", "[位置]", "[名片]", "[链接]")
+
+    enum class ChatBubbleSide {
+        LEFT_INBOUND,
+        RIGHT_SELF,
+        CENTER_SYSTEM,
+        AMBIGUOUS,
+    }
+
+    data class ParsedChatItem(
+        val text: String,
+        val side: ChatBubbleSide,
+        val msgType: String,
+        val sectionTimeHint: String,
+        val bounds: IntArray,
+        val isSystemNotice: Boolean = false,
+    )
+
+    data class ParsedPrivateChatScreen(
+        val ok: Boolean,
+        val errorCode: String = "",
+        val errorReasonZh: String = "",
+        val observedHeaderTitle: String = "",
+        val isGroupDetected: Boolean = false,
+        val items: List<ParsedChatItem> = emptyList(),
+    )
 
     fun verifyMeTabFromOcr(
         blocks: List<OcrLineBlock>,
@@ -243,18 +269,7 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        val chatElements = input.nodes.mapNotNull { n ->
-            val rawText = n.text.trim().ifBlank { n.desc.trim() }
-            if (rawText.isEmpty() || n.bounds.size != 4) return@mapNotNull null
-            if (n.flags.contains("editable")) return@mapNotNull null
-            if (n.bounds[2] <= n.bounds[0] || n.bounds[3] <= n.bounds[1]) return@mapNotNull null
-            VisibleTextBox(
-                text = rawText,
-                cls = n.cls,
-                bounds = n.bounds,
-                fromEditable = n.flags.contains("editable"),
-            )
-        }
+        val chatElements = nodesToVisibleBoxes(input.nodes)
 
         return extractVerifiedInbound(
             boxes = chatElements,
@@ -263,6 +278,40 @@ object WeChatChatBackfillVerifier {
             sourceMode = "real_device_a11y",
             alreadyCapturedKeys = alreadyCapturedKeys,
         )
+    }
+
+    fun parseVisiblePrivateChatFromNodes(
+        nodes: List<UiNodeSummary>,
+        requiredTargetName: String? = null,
+    ): ParsedPrivateChatScreen {
+        return parseVisiblePrivateChat(
+            boxes = nodesToVisibleBoxes(nodes),
+            requiredTargetName = requiredTargetName,
+        )
+    }
+
+    private fun nodesToVisibleBoxes(nodes: List<UiNodeSummary>): List<VisibleTextBox> {
+        return nodes.mapNotNull { n ->
+            val rawText = n.text.trim().ifBlank { n.desc.trim() }
+            if (rawText.isEmpty() || n.bounds.size != 4) return@mapNotNull null
+            if (n.flags.contains("editable")) return@mapNotNull null
+            if (n.bounds[2] <= n.bounds[0] || n.bounds[3] <= n.bounds[1]) return@mapNotNull null
+            val isAvatarImage = n.cls.endsWith("ImageView") &&
+                n.text.isBlank() &&
+                (
+                    rawText == "头像" ||
+                        rawText.endsWith("头像") ||
+                        rawText.equals("avatar", ignoreCase = true) ||
+                        (n.bounds[2] <= 140 && (n.bounds[2] - n.bounds[0]) <= 130)
+                    )
+            if (isAvatarImage) return@mapNotNull null
+            VisibleTextBox(
+                text = rawText,
+                cls = n.cls,
+                bounds = n.bounds,
+                fromEditable = n.flags.contains("editable"),
+            )
+        }
     }
 
     fun verifyAndExtractFromOcr(
@@ -441,10 +490,10 @@ object WeChatChatBackfillVerifier {
             val inMessageBand = cy in 145..865
             val side = classifySide(b)
             val prev = clustered.lastOrNull()
-            if (inMessageBand && prev != null && (side == BubbleSide.LEFT_INBOUND || side == BubbleSide.RIGHT_SELF)) {
+            if (inMessageBand && prev != null && (side == ChatBubbleSide.LEFT_INBOUND || side == ChatBubbleSide.RIGHT_SELF)) {
                 val prevSide = classifySide(prev.bounds)
                 val gapY = b[1] - prev.bounds[3]
-                val alignDiff = if (side == BubbleSide.LEFT_INBOUND) {
+                val alignDiff = if (side == ChatBubbleSide.LEFT_INBOUND) {
                     abs(b[0] - prev.bounds[0])
                 } else {
                     abs(b[2] - prev.bounds[2])
@@ -463,14 +512,7 @@ object WeChatChatBackfillVerifier {
         return clustered
     }
 
-    private enum class BubbleSide {
-        LEFT_INBOUND,
-        RIGHT_SELF,
-        CENTER_SYSTEM,
-        AMBIGUOUS,
-    }
-
-    private fun classifySide(bounds: IntArray): BubbleSide {
+    private fun classifySide(bounds: IntArray): ChatBubbleSide {
         val x1 = bounds[0].coerceIn(0, 1000)
         val x2 = bounds[2].coerceIn(0, 1000)
         val cx = (x1 + x2) / 2
@@ -479,27 +521,23 @@ object WeChatChatBackfillVerifier {
 
         // Centered banners / timestamps
         if (abs(marginLeft - marginRight) <= 45 && cx in 310..690) {
-            return BubbleSide.CENTER_SYSTEM
+            return ChatBubbleSide.CENTER_SYSTEM
         }
         // Clear left-aligned inbound bubble (customer avatar on left ~25..135, text starts ~135..220)
         if (marginLeft <= 235 && marginRight >= marginLeft + 45 && x2 <= 855) {
-            return BubbleSide.LEFT_INBOUND
+            return ChatBubbleSide.LEFT_INBOUND
         }
         // Clear right-aligned outbound bubble (self avatar on right ~865..975, bubble ends ~765..865)
         if (marginRight <= 235 && marginLeft >= marginRight + 45 && x1 >= 145) {
-            return BubbleSide.RIGHT_SELF
+            return ChatBubbleSide.RIGHT_SELF
         }
-        return BubbleSide.AMBIGUOUS
+        return ChatBubbleSide.AMBIGUOUS
     }
 
-    private fun extractVerifiedInbound(
+    private fun parseVisiblePrivateChat(
         boxes: List<VisibleTextBox>,
-        targetCustomerName: String,
-        verifiedWechatId: String,
-        sourceMode: String,
-        alreadyCapturedKeys: Set<String>,
-    ): ChatBackfillExtractResult {
-        // 1. Extract top-bar header candidates (y in 25..148, x in 100..875)
+        requiredTargetName: String?,
+    ): ParsedPrivateChatScreen {
         val headerCandidates = boxes
             .filter { box ->
                 val cy = (box.bounds[1] + box.bounds[3]) / 2
@@ -511,67 +549,54 @@ object WeChatChatBackfillVerifier {
             .sortedBy { it.bounds[1] }
 
         if (headerCandidates.isEmpty()) {
-            return ChatBackfillExtractResult(
+            return ParsedPrivateChatScreen(
                 ok = false,
                 errorCode = "CHAT_HEADER_MISSING",
                 errorReasonZh = "未读取到聊天窗口顶部对方标题，无法确认当前单聊对象",
-                targetCustomerName = targetCustomerName,
-                sourceMode = sourceMode,
-                verifiedWechatId = verifiedWechatId,
             )
         }
 
-        // Reject if ANY visible group chat indicators appear in header or top banners
         for (h in headerCandidates) {
             if (WeChatInAppAccountDetector.isGroupChatTitle(h.text) || GROUP_MARKERS.any { h.text.contains(it) }) {
-                return ChatBackfillExtractResult(
+                return ParsedPrivateChatScreen(
                     ok = false,
                     errorCode = "GROUP_CHAT_FORBIDDEN",
-                    errorReasonZh = "检测到当前为微信群聊（「${h.text}」），本通道严格仅限单个客户私聊，已阻断采集",
-                    targetCustomerName = targetCustomerName,
+                    errorReasonZh = "检测到当前为微信群聊，仅支持单个私聊窗口",
                     observedHeaderTitle = h.text,
-                    sourceMode = sourceMode,
-                    verifiedWechatId = verifiedWechatId,
                     isGroupDetected = true,
                 )
             }
         }
 
-        val normTarget = normalizeTitle(targetCustomerName)
-        val matchedHeader = headerCandidates.firstOrNull { h ->
-            val nh = normalizeTitle(h.text)
-            nh == normTarget
-        }
-        val primaryHeader = matchedHeader?.text ?: headerCandidates.first().text
-        if (matchedHeader == null) {
-            return ChatBackfillExtractResult(
-                ok = false,
-                errorCode = "CHAT_TITLE_MISMATCH",
-                errorReasonZh = "当前单聊顶部标题「$primaryHeader」与指定客户「$targetCustomerName」不一致，已阻断采集",
-                targetCustomerName = targetCustomerName,
-                observedHeaderTitle = primaryHeader,
-                sourceMode = sourceMode,
-                verifiedWechatId = verifiedWechatId,
-            )
+        val primaryHeader: String
+        if (requiredTargetName != null) {
+            val normTarget = normalizeTitle(requiredTargetName)
+            val matchedHeader = headerCandidates.firstOrNull { normalizeTitle(it.text) == normTarget }
+            primaryHeader = matchedHeader?.text ?: headerCandidates.first().text
+            if (matchedHeader == null) {
+                return ParsedPrivateChatScreen(
+                    ok = false,
+                    errorCode = "CHAT_TITLE_MISMATCH",
+                    errorReasonZh = "当前单聊顶部标题「$primaryHeader」与指定对象「$requiredTargetName」不一致，已阻断采集",
+                    observedHeaderTitle = primaryHeader,
+                )
+            }
+        } else {
+            primaryHeader = headerCandidates.first().text.trim()
         }
 
-        // Detect WeChat home/contact tabs accidentally open
         val bottomTabCount = boxes.count { b ->
             b.bounds[1] >= 860 && b.text in setOf("微信", "通讯录", "发现", "我")
         }
         if (bottomTabCount >= 2) {
-            return ChatBackfillExtractResult(
+            return ParsedPrivateChatScreen(
                 ok = false,
                 errorCode = "NOT_IN_PRIVATE_CHAT",
-                errorReasonZh = "当前位于微信主页/底栏页面而非客户私聊详情页，请点击进入「$targetCustomerName」的私聊页后再补收",
-                targetCustomerName = targetCustomerName,
+                errorReasonZh = "当前位于微信主页而非私聊页，请进入目标私聊窗口",
                 observedHeaderTitle = primaryHeader,
-                sourceMode = sourceMode,
-                verifiedWechatId = verifiedWechatId,
             )
         }
 
-        // 2. Determine bottom chat viewport cutoff (above input EditText / Send button)
         val inputTopY = boxes
             .filter { b ->
                 b.bounds[1] >= 520 && (b.fromEditable || b.text in setOf("发送", "Send", "按住 说话"))
@@ -579,89 +604,175 @@ object WeChatChatBackfillVerifier {
             .minOfOrNull { it.bounds[1] } ?: 870
         val maxBubbleY = minOf(870, inputTopY - 8)
 
-        // 3. Scan message region chronologically top -> bottom
         val messageCandidates = boxes
             .filter { b ->
                 b.bounds[1] >= 148 && b.bounds[3] <= maxBubbleY &&
                     b.text !in NON_MESSAGE_CHROME &&
+                    !NEW_MSG_PILL_REGEX.matches(b.text) &&
                     !b.fromEditable
             }
             .sortedWith(compareBy<VisibleTextBox> { it.bounds[1] }.thenBy { it.bounds[0] })
 
-        val inbound = mutableListOf<ChatBackfillMessage>()
-        var skippedSelf = 0
-        var skippedSystem = 0
+        val parsedItems = mutableListOf<ParsedChatItem>()
         var currentSectionTime = ""
-        val perMessageOccurrences = HashMap<String, Int>()
-        val targetHash = sha256Hex(targetCustomerName).take(12)
-        val accountHash = sha256Hex(verifiedWechatId).take(12)
 
         for (box in messageCandidates) {
             val txt = box.text.trim()
             if (txt.isEmpty()) continue
             if (txt in GROUP_MARKERS || GROUP_MARKERS.any { txt.startsWith(it) }) {
-                return ChatBackfillExtractResult(
+                return ParsedPrivateChatScreen(
                     ok = false,
                     errorCode = "GROUP_CHAT_FORBIDDEN",
-                    errorReasonZh = "聊天正文区发现群聊特征「$txt」，已中止单聊采集",
-                    targetCustomerName = targetCustomerName,
+                    errorReasonZh = "聊天正文区发现群聊特征，已中止单聊采集",
                     observedHeaderTitle = primaryHeader,
-                    sourceMode = sourceMode,
-                    verifiedWechatId = verifiedWechatId,
                     isGroupDetected = true,
                 )
             }
 
             if (SYSTEM_NOTICE_PREFIXES.any { txt.contains(it) }) {
-                skippedSystem++
+                parsedItems.add(
+                    ParsedChatItem(
+                        text = txt,
+                        side = ChatBubbleSide.CENTER_SYSTEM,
+                        msgType = "system",
+                        sectionTimeHint = currentSectionTime,
+                        bounds = box.bounds.copyOf(),
+                        isSystemNotice = true,
+                    )
+                )
                 continue
             }
 
             val side = classifySide(box.bounds)
-            if (side == BubbleSide.CENTER_SYSTEM || TIME_OR_SYSTEM_REGEX.matches(txt)) {
+            if (side == ChatBubbleSide.CENTER_SYSTEM || TIME_OR_SYSTEM_REGEX.matches(txt)) {
                 if (TIME_OR_SYSTEM_REGEX.matches(txt) && !txt.endsWith("%")) {
                     currentSectionTime = txt
                 }
-                skippedSystem++
+                parsedItems.add(
+                    ParsedChatItem(
+                        text = txt,
+                        side = ChatBubbleSide.CENTER_SYSTEM,
+                        msgType = "system",
+                        sectionTimeHint = currentSectionTime,
+                        bounds = box.bounds.copyOf(),
+                        isSystemNotice = false,
+                    )
+                )
                 continue
             }
 
-            if (side == BubbleSide.RIGHT_SELF) {
-                skippedSelf++
+            if (side == ChatBubbleSide.RIGHT_SELF) {
+                val normText = txt.replace(Regex("\\s+"), " ").trim()
+                if (normText.isNotEmpty()) {
+                    parsedItems.add(
+                        ParsedChatItem(
+                            text = normText,
+                            side = ChatBubbleSide.RIGHT_SELF,
+                            msgType = if (normText in NON_TEXT_PLACEHOLDERS) "non_text" else "text",
+                            sectionTimeHint = currentSectionTime,
+                            bounds = box.bounds.copyOf(),
+                        )
+                    )
+                }
                 continue
             }
 
-            if (side != BubbleSide.LEFT_INBOUND) {
-                // Ambiguous alignment: skip rather than risking attributing self-sent text to customer
-                skippedSystem++
+            if (side != ChatBubbleSide.LEFT_INBOUND) {
+                parsedItems.add(
+                    ParsedChatItem(
+                        text = txt.replace(Regex("\\s+"), " ").trim(),
+                        side = ChatBubbleSide.AMBIGUOUS,
+                        msgType = "ambiguous",
+                        sectionTimeHint = currentSectionTime,
+                        bounds = box.bounds.copyOf(),
+                    )
+                )
                 continue
             }
 
             val normText = txt.replace(Regex("\\s+"), " ").trim()
             if (normText.isEmpty()) continue
-            val occKey = "$currentSectionTime|$normText"
-            val occIdx = perMessageOccurrences.getOrDefault(occKey, 0)
-            perMessageOccurrences[occKey] = occIdx + 1
-
-            val contentHash = sha256Hex("$currentSectionTime|$normText").take(16)
-            val sourceMsgId = "bkf_${accountHash}_${targetHash}_${contentHash}_$occIdx"
-            val dedupeKey = "bkf:primary:$accountHash:$targetHash:$contentHash:$occIdx"
-            if (dedupeKey in alreadyCapturedKeys) {
-                continue
-            }
-
             val msgType = if (normText in NON_TEXT_PLACEHOLDERS) "non_text" else "text"
-            inbound.add(
-                ChatBackfillMessage(
+            parsedItems.add(
+                ParsedChatItem(
                     text = normText,
-                    direction = "inbound",
+                    side = ChatBubbleSide.LEFT_INBOUND,
                     msgType = msgType,
-                    sourceMsgId = sourceMsgId,
-                    dedupeKey = dedupeKey,
                     sectionTimeHint = currentSectionTime,
                     bounds = box.bounds.copyOf(),
                 )
             )
+        }
+
+        return ParsedPrivateChatScreen(
+            ok = true,
+            observedHeaderTitle = primaryHeader,
+            isGroupDetected = false,
+            items = parsedItems,
+        )
+    }
+
+    private fun extractVerifiedInbound(
+        boxes: List<VisibleTextBox>,
+        targetCustomerName: String,
+        verifiedWechatId: String,
+        sourceMode: String,
+        alreadyCapturedKeys: Set<String>,
+    ): ChatBackfillExtractResult {
+        val parsed = parseVisiblePrivateChat(boxes = boxes, requiredTargetName = targetCustomerName)
+        if (!parsed.ok) {
+            return ChatBackfillExtractResult(
+                ok = false,
+                errorCode = parsed.errorCode,
+                errorReasonZh = parsed.errorReasonZh,
+                targetCustomerName = targetCustomerName,
+                observedHeaderTitle = parsed.observedHeaderTitle,
+                sourceMode = sourceMode,
+                verifiedWechatId = verifiedWechatId,
+                isGroupDetected = parsed.isGroupDetected,
+            )
+        }
+
+        val inbound = mutableListOf<ChatBackfillMessage>()
+        var skippedSelf = 0
+        var skippedSystem = 0
+        val perMessageOccurrences = HashMap<String, Int>()
+        val targetHash = sha256Hex(targetCustomerName).take(12)
+        val accountHash = sha256Hex(verifiedWechatId).take(12)
+
+        for (item in parsed.items) {
+            when {
+                item.isSystemNotice || item.side == ChatBubbleSide.CENTER_SYSTEM || item.side == ChatBubbleSide.AMBIGUOUS -> {
+                    skippedSystem++
+                }
+                item.side == ChatBubbleSide.RIGHT_SELF -> {
+                    skippedSelf++
+                }
+                item.side == ChatBubbleSide.LEFT_INBOUND -> {
+                    val occKey = "${item.sectionTimeHint}|${item.text}"
+                    val occIdx = perMessageOccurrences.getOrDefault(occKey, 0)
+                    perMessageOccurrences[occKey] = occIdx + 1
+
+                    val contentHash = sha256Hex(occKey).take(16)
+                    val sourceMsgId = "bkf_${accountHash}_${targetHash}_${contentHash}_$occIdx"
+                    val dedupeKey = "bkf:primary:$accountHash:$targetHash:$contentHash:$occIdx"
+                    if (dedupeKey in alreadyCapturedKeys) {
+                        continue
+                    }
+
+                    inbound.add(
+                        ChatBackfillMessage(
+                            text = item.text,
+                            direction = "inbound",
+                            msgType = item.msgType,
+                            sourceMsgId = sourceMsgId,
+                            dedupeKey = dedupeKey,
+                            sectionTimeHint = item.sectionTimeHint,
+                            bounds = item.bounds.copyOf(),
+                        )
+                    )
+                }
+            }
         }
 
         if (inbound.isEmpty()) {
@@ -675,7 +786,7 @@ object WeChatChatBackfillVerifier {
                 errorCode = "NO_INBOUND_MESSAGES",
                 errorReasonZh = detail,
                 targetCustomerName = targetCustomerName,
-                observedHeaderTitle = primaryHeader,
+                observedHeaderTitle = parsed.observedHeaderTitle,
                 sourceMode = sourceMode,
                 verifiedWechatId = verifiedWechatId,
                 skippedSelfCount = skippedSelf,
@@ -686,7 +797,7 @@ object WeChatChatBackfillVerifier {
         return ChatBackfillExtractResult(
             ok = true,
             targetCustomerName = targetCustomerName,
-            observedHeaderTitle = primaryHeader,
+            observedHeaderTitle = parsed.observedHeaderTitle,
             sourceMode = sourceMode,
             verifiedWechatId = verifiedWechatId,
             inboundMessages = inbound,

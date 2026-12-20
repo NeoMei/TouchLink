@@ -36,6 +36,7 @@ class WeChatGuardEngine(
     private val recentPrimaryNotifications = ArrayDeque<WeChatNotificationSignal>()
     private val uploadedVerificationDedupeKeys = LinkedHashSet<String>()
 
+    private var liveReceptionContinuityActive: Boolean = false
     private var lastWeChatInputAtMs: Long = 0L
     private var lastWeChatInputSource: WeChatWindowSource = WeChatWindowSource.NON_WECHAT
     private var currentImeVisible: Boolean = false
@@ -44,7 +45,9 @@ class WeChatGuardEngine(
     fun updateConfig(newConfig: WeChatIsolationConfig) = synchronized(lock) {
         if (newConfig.boundWechatId != config.boundWechatId ||
             newConfig.sameDeviceDualMode != config.sameDeviceDualMode ||
-            newConfig.csSlot != config.csSlot
+            newConfig.csSlot != config.csSlot ||
+            newConfig.subscriptionId != config.subscriptionId ||
+            newConfig.bindingVersion != config.bindingVersion
         ) {
             clearPrimaryVerificationLocked()
             pendingVerificationFlow = null
@@ -65,6 +68,42 @@ class WeChatGuardEngine(
     }
 
     fun isNotificationListenerConnected(): Boolean = synchronized(lock) { notificationListenerConnected }
+
+    fun setLiveReceptionContinuity(active: Boolean) = synchronized(lock) {
+        liveReceptionContinuityActive = active
+    }
+
+    fun onScreenLockedOrOff() = synchronized(lock) {
+        clearPrimaryVerificationLocked()
+        if (WeChatInAppAccountDetector.isWeChatPackage(currentPkg)) {
+            currentSource = WeChatWindowSource.UNKNOWN
+        }
+    }
+
+    fun confirmServerContactVerification(
+        localVerificationId: String,
+        serverVerificationId: String,
+        subscriptionId: String = "",
+        bindingVersion: Int? = null,
+    ): VerifiedContactSession? = synchronized(lock) {
+        val cleanServerId = serverVerificationId.trim()
+        val sess = verifiedContactSession ?: return@synchronized null
+        if (cleanServerId.isEmpty() || sess.verificationId != localVerificationId) {
+            return@synchronized null
+        }
+        if (inAppAccountSwitched || currentSource != WeChatWindowSource.PRIMARY_VERIFIED) {
+            return@synchronized null
+        }
+        val updated = sess.copy(
+            serverVerificationId = cleanServerId,
+            subscriptionId = subscriptionId.trim().ifBlank { sess.subscriptionId },
+            bindingVersion = bindingVersion?.takeIf { it > 0 } ?: sess.bindingVersion,
+        )
+        verifiedContactSession = updated
+        verifiedContactsByStableId.clear()
+        verifiedContactsByStableId[updated.stableContactId] = updated
+        updated
+    }
 
     fun setOsWindowUserIsolationSupported(supported: Boolean) = synchronized(lock) {
         osWindowUserIsolationSupported = supported
@@ -272,6 +311,7 @@ class WeChatGuardEngine(
                 )
             }
             currentSource = WeChatWindowSource.PRIMARY_VERIFIED
+            validateActiveContactContinuityLocked(input.nodes, input.nowMs)
             return GuardDecision(
                 allowed = true,
                 source = WeChatWindowSource.PRIMARY_VERIFIED,
@@ -285,6 +325,7 @@ class WeChatGuardEngine(
         // 5. Same-window continuity ONLY when Me-tab verified the exact same unbroken windowId and never left WeChat
         if (hasFreshMeTabProofLocked(input.nowMs, input.windowId) && !inAppAccountSwitched) {
             currentSource = WeChatWindowSource.PRIMARY_VERIFIED
+            validateActiveContactContinuityLocked(input.nodes, input.nowMs)
             return GuardDecision(
                 allowed = true,
                 source = WeChatWindowSource.PRIMARY_VERIFIED,
@@ -555,6 +596,7 @@ class WeChatGuardEngine(
         }
         val cleanTarget = targetDisplayName.trim()
         val cleanCode = pairingCode.trim().uppercase()
+        clearContactVerificationLocked()
         val flowId = "vf_${nowMs}_${role.wire}"
         pendingVerificationFlow = PendingVerificationFlow(
             flowId = flowId,
@@ -694,12 +736,16 @@ class WeChatGuardEngine(
                 observedPairingCode = resolvedCode,
             )
             val existing = activeVerifiedContactForWindowLocked(input.nowMs, input.windowId, input.nodes)
-            if (existing != null && existing.role == flow.role && existing.primaryWechatId == decision.observedWechatId) {
+            if (existing != null &&
+                existing.role == flow.role &&
+                existing.primaryWechatId == decision.observedWechatId &&
+                existing.serverVerificationId.isNotBlank()
+            ) {
                 pendingVerificationFlow = null
                 return ContactVerificationResult(
                     ok = true,
                     step = "verified",
-                    reasonZh = "已核验同一主微信(u0)私聊联系人「${existing.displayTitle}」(${existing.stableContactId})",
+                    reasonZh = "已核验同一主微信私聊联系人",
                     session = existing,
                 )
             }
@@ -818,8 +864,12 @@ class WeChatGuardEngine(
             verifiedAtMs = input.nowMs,
             expiresAtMs = input.nowMs + 300_000L,
             dedupeKey = dedupeKey,
+            subscriptionId = config.subscriptionId,
+            bindingVersion = config.bindingVersion,
+            chatEntered = false,
         )
         verifiedContactSession = session
+        verifiedContactsByStableId.clear()
         verifiedContactsByStableId[session.stableContactId] = session
         verifiedStableContactIdAvailable = true
         pendingVerificationFlow = null
@@ -1315,12 +1365,69 @@ class WeChatGuardEngine(
         verifiedContactSession = null
         verifiedContactsByStableId.clear()
         verifiedStableContactIdAvailable = false
+        liveReceptionContinuityActive = false
         pendingVerificationFlow = pendingVerificationFlow?.copy(
             primaryWechatId = "",
             windowId = -1,
             chatAnchorTitle = "",
             chatInboundConfirmed = false,
         )
+    }
+
+    private fun matchesSessionTitle(title: String, session: VerifiedContactSession): Boolean {
+        return WeChatInAppAccountDetector.titlesMatch(title, session.displayTitle) ||
+            WeChatInAppAccountDetector.titlesMatch(title, session.chatWindowTitle) ||
+            (session.profileNickname.isNotBlank() && WeChatInAppAccountDetector.titlesMatch(title, session.profileNickname))
+    }
+
+    private fun validateActiveContactContinuityLocked(nodes: List<UiNodeSummary>, nowMs: Long) {
+        val session = verifiedContactSession ?: return
+        if (pendingVerificationFlow != null) return
+        if (nodes.isEmpty() || nowMs < session.verifiedAtMs || nowMs > session.expiresAtMs || session.primaryWechatId != verifiedPrimaryWechatId) {
+            clearContactVerificationLocked()
+            return
+        }
+        val chat = WeChatInAppAccountDetector.detectPrivateChatState(currentPkg, currentActivity, nodes)
+        if (chat.isGroup) {
+            clearContactVerificationLocked()
+            return
+        }
+        if (chat.isPrivateChat) {
+            if (matchesSessionTitle(chat.chatTitle, session)) {
+                val refreshedExpires = if (liveReceptionContinuityActive) nowMs + 300_000L else session.expiresAtMs
+                if (liveReceptionContinuityActive) {
+                    verifiedPrimaryAtMs = nowMs
+                }
+                verifiedContactSession = session.copy(
+                    chatEntered = true,
+                    expiresAtMs = refreshedExpires,
+                )
+            } else {
+                clearContactVerificationLocked()
+            }
+            return
+        }
+        val profile = WeChatInAppAccountDetector.detectContactProfilePage(currentPkg, currentActivity, nodes, config.boundWechatId)
+        if (profile.found) {
+            if (session.chatEntered || profile.wechatId != session.stableContactId) {
+                clearContactVerificationLocked()
+            }
+            return
+        }
+        if (session.chatEntered) {
+            clearContactVerificationLocked()
+            return
+        }
+        val bottomTabCount = nodes.count { n ->
+            n.bounds.size == 4 && n.bounds[1] >= 860 && n.text.trim() in setOf("微信", "通讯录", "发现", "我")
+        }
+        val isSearchScreen = nodes.any { n ->
+            (n.flags.contains("editable") && n.bounds.size == 4 && n.bounds[1] <= 180) ||
+                n.text.trim() in setOf("联系人", "最常使用", "聊天记录", "通讯录")
+        }
+        if (bottomTabCount >= 2 || isSearchScreen) {
+            clearContactVerificationLocked()
+        }
     }
 
     private fun hasValidContactVerificationLocked(nowMs: Long, windowId: Int): VerifiedContactSession? {
@@ -1343,20 +1450,10 @@ class WeChatGuardEngine(
         val chat = WeChatInAppAccountDetector.detectPrivateChatState(currentPkg, currentActivity, nodes)
         if (chat.isGroup) return null
         if (chat.isPrivateChat) {
-            val candidates = listOf(base) + verifiedContactsByStableId.values.filter { it.verificationId != base.verificationId }
-            return candidates.firstOrNull { cand ->
-                cand.primaryWechatId == verifiedPrimaryWechatId &&
-                    (windowId <= 0 || cand.windowId <= 0 || cand.windowId == windowId) &&
-                    nowMs in cand.verifiedAtMs..cand.expiresAtMs &&
-                    (
-                        WeChatInAppAccountDetector.titlesMatch(chat.chatTitle, cand.displayTitle) ||
-                            WeChatInAppAccountDetector.titlesMatch(chat.chatTitle, cand.chatWindowTitle) ||
-                            (cand.profileNickname.isNotBlank() && WeChatInAppAccountDetector.titlesMatch(chat.chatTitle, cand.profileNickname))
-                        )
-            }
+            return if (matchesSessionTitle(chat.chatTitle, base)) base else null
         }
         val profile = WeChatInAppAccountDetector.detectContactProfilePage(currentPkg, currentActivity, nodes, config.boundWechatId)
-        if (profile.found && profile.wechatId == base.stableContactId) {
+        if (profile.found && profile.wechatId == base.stableContactId && !base.chatEntered) {
             return base
         }
         return null

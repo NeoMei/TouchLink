@@ -2,11 +2,13 @@ package com.touchlink.android.a11y
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
+import android.os.PowerManager
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.Display
@@ -17,8 +19,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.exec.TouchPoint
+import com.touchlink.android.model.WsConnState
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WindowObservationInput
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -170,16 +174,21 @@ class AgentAccessibilityService : AccessibilityService() {
                     }
                 }
                 if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
-                    maybeRunPassiveWeChatProbe(now)
+                    maybeRunPassiveWeChatProbe(now, force = true)
                 } else {
-                    WeChatIsolationController.updateRuntimeVerification(fgDecision)
+                    WeChatIsolationController.onWeChatWindowEvaluated(
+                        windowInput = WindowObservationInput(pkg = pkg, activity = cls, windowId = event.windowId, nowMs = now),
+                        decision = fgDecision,
+                        wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED,
+                        screenUnlocked = isDeviceInteractiveAndUnlocked(),
+                    )
                 }
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                 lastEventTimeMs = now
                 if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
-                    maybeRunPassiveWeChatProbe(now)
+                    maybeRunPassiveWeChatProbe(now, force = false)
                 }
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
@@ -201,6 +210,15 @@ class AgentAccessibilityService : AccessibilityService() {
                     "(${event.fromIndex}-${event.toIndex}/${event.itemCount})"
                 }
                 recordActionEvent(now, "VIEW_SCROLLED$delta")
+                if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
+                    val scrolledUp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        event.scrollDeltaY < 0
+                    } else {
+                        false
+                    }
+                    WeChatIsolationController.onWeChatScroll(scrolledUp)
+                    maybeRunPassiveWeChatProbe(now, force = false)
+                }
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
                 lastEventTimeMs = now
@@ -512,8 +530,22 @@ class AgentAccessibilityService : AccessibilityService() {
         return true
     }
 
-    private fun maybeRunPassiveWeChatProbe(nowMs: Long) {
-        if (nowMs - lastPassiveWeChatProbeMs < 650L) return
+    fun isDeviceInteractiveAndUnlocked(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val interactive = pm?.isInteractive ?: true
+        val locked = km?.isKeyguardLocked ?: false
+        return interactive && !locked
+    }
+
+    fun pollCurrentWeChatForLiveReception() {
+        val pkg = _currentPackage.value
+        if (!WeChatInAppAccountDetector.isWeChatPackage(pkg)) return
+        maybeRunPassiveWeChatProbe(System.currentTimeMillis(), force = true)
+    }
+
+    private fun maybeRunPassiveWeChatProbe(nowMs: Long, force: Boolean = false) {
+        if (!force && nowMs - lastPassiveWeChatProbeMs < 650L) return
         lastPassiveWeChatProbeMs = nowMs
         val (w, h) = getScreenSize()
         val rot = getDisplayRotationDegrees()
@@ -525,7 +557,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 screenH = h,
                 fallbackPkg = _currentPackage.value,
                 activity = _currentActivity.value,
-                maxNodes = 80,
+                maxNodes = 180,
                 maskPasswords = true,
                 imeVisible = collected.imeVisible,
                 imeBounds = collected.imeBoundsNorm,
@@ -541,10 +573,12 @@ class AgentAccessibilityService : AccessibilityService() {
                 hasFocusedEditable = hasFocusedEditableInput(),
             )
             val decision = WeChatIsolationController.engine.onWindowObservation(windowInput)
-            WeChatIsolationController.updateRuntimeVerification(decision)
-            if (WeChatIsolationController.engine.hasPendingContactVerification()) {
-                WeChatIsolationController.onPassiveContactVerificationStep(windowInput)
-            }
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = windowInput,
+                decision = decision,
+                wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED,
+                screenUnlocked = isDeviceInteractiveAndUnlocked(),
+            )
         } finally {
             for (win in collected.appWindows) {
                 @Suppress("DEPRECATION")
