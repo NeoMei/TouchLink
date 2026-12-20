@@ -626,6 +626,22 @@ async def cancel_device_authorization(session: AsyncSession, *, raw_device_code:
         raise HTTPException(status_code=400, detail="device_code is required")
 
     code_hash = hash_secret(code)
+    now = utcnow()
+    res = await session.execute(
+        update(WeChatCsDeviceAuthorization)
+        .where(
+            WeChatCsDeviceAuthorization.device_code_hash == code_hash,
+            WeChatCsDeviceAuthorization.status.in_(("pending", "approved")),
+            WeChatCsDeviceAuthorization.claimed_at.is_(None),
+        )
+        .values(status="cancelled", updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if res.rowcount == 1:
+        await session.commit()
+        return {"ok": True, "status": "cancelled"}
+
+    await session.rollback()
     auth = (
         await session.execute(
             select(WeChatCsDeviceAuthorization).where(
@@ -639,11 +655,6 @@ async def cancel_device_authorization(session: AsyncSession, *, raw_device_code:
     if auth.claimed_at is not None or auth.status in ("consumed", "consuming"):
         raise HTTPException(status_code=409, detail="授权已被领取，无法放弃")
 
-    now = utcnow()
-    if auth.status in ("pending", "approved"):
-        auth.status = "cancelled"
-        auth.updated_at = now
-        await session.commit()
     return {"ok": True, "status": auth.status}
 
 
