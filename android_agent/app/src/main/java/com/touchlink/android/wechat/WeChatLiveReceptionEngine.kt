@@ -5,12 +5,25 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.UUID
+import kotlin.math.abs
 
 class WeChatLiveReceptionEngine {
     private data class AnchorToken(
         val side: WeChatChatBackfillVerifier.ChatBubbleSide,
         val text: String,
     )
+
+    private data class ObservedAnchorItem(
+        val token: AnchorToken,
+        val bounds: IntArray,
+    )
+
+    private enum class AnchorMotion {
+        STATIONARY,
+        UNIFORM_UP,
+        AMBIGUOUS_OR_DOWN,
+        UNKNOWN,
+    }
 
     private val lock = Any()
 
@@ -27,6 +40,7 @@ class WeChatLiveReceptionEngine {
     private var activeWindowId: Int = -1
 
     private val anchorHistory = ArrayList<AnchorToken>()
+    private val lastObservedAnchors = ArrayList<ObservedAnchorItem>()
     private val occurrenceCounts = HashMap<String, Int>()
     private val pendingQueue = ArrayDeque<LiveInboundMessage>()
     private val assignedDedupeKeys = LinkedHashSet<String>()
@@ -67,6 +81,7 @@ class WeChatLiveReceptionEngine {
         val activeSourceProof: String,
         val activeOcrMode: Boolean,
         val anchorHistory: List<AnchorToken>,
+        val lastObservedAnchors: List<ObservedAnchorItem>,
         val occurrenceCounts: Map<String, Int>,
         val pendingQueue: List<LiveInboundMessage>,
         val assignedDedupeKeys: Set<String>,
@@ -165,6 +180,7 @@ class WeChatLiveReceptionEngine {
             activeSourceProof = activeSourceProof,
             activeOcrMode = activeOcrMode,
             anchorHistory = anchorHistory.toList(),
+            lastObservedAnchors = lastObservedAnchors.map { it.copy(bounds = it.bounds.copyOf()) },
             occurrenceCounts = HashMap(occurrenceCounts),
             pendingQueue = pendingQueue.toList(),
             assignedDedupeKeys = LinkedHashSet(assignedDedupeKeys),
@@ -279,6 +295,8 @@ class WeChatLiveReceptionEngine {
         activeOcrMode = snap.activeOcrMode
         anchorHistory.clear()
         anchorHistory.addAll(snap.anchorHistory)
+        lastObservedAnchors.clear()
+        snap.lastObservedAnchors.forEach { lastObservedAnchors.add(it.copy(bounds = it.bounds.copyOf())) }
         occurrenceCounts.clear()
         occurrenceCounts.putAll(snap.occurrenceCounts)
         pendingQueue.clear()
@@ -966,9 +984,11 @@ class WeChatLiveReceptionEngine {
     }
 
     private fun recordBaselineItemsLocked(items: List<WeChatChatBackfillVerifier.ParsedChatItem>) {
+        lastObservedAnchors.clear()
         for (item in items) {
             val token = toAnchorToken(item) ?: continue
             appendAnchorLocked(token)
+            lastObservedAnchors.add(ObservedAnchorItem(token, item.bounds.copyOf()))
             if (token.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
                 val occKey = "${item.sectionTimeHint}|${item.text}"
                 occurrenceCounts[occKey] = occurrenceCounts.getOrDefault(occKey, 0) + 1
@@ -1084,6 +1104,11 @@ class WeChatLiveReceptionEngine {
                 )
             )
             newlyQueued++
+        }
+
+        lastObservedAnchors.clear()
+        for ((token, item) in visiblePairs) {
+            lastObservedAnchors.add(ObservedAnchorItem(token, item.bounds.copyOf()))
         }
 
         if (newlyQueued > 0) {
@@ -1284,33 +1309,145 @@ class WeChatLiveReceptionEngine {
                     matchPositions.add(p)
                 }
             }
-            if (matchPositions.isNotEmpty()) {
-                val chosenPos = if (k == 1 && anchorHistory.size == 1 && visibleTokens.size > 1 && !recentlyScrolledUp) {
-                    matchPositions.first()
-                } else {
-                    matchPositions.last()
-                }
-                val startIdx = chosenPos + k
-                if (recentlyScrolledUp && startIdx < visibleTokens.size) {
+            if (matchPositions.isEmpty()) continue
+
+            val chosenPos: Int
+            if (matchPositions.size == 1) {
+                chosenPos = matchPositions[0]
+            } else {
+                if (recentlyScrolledUp) {
                     return AnchorResolution.Lost(
                         errorCode = "LIVE_ANCHOR_LOST",
-                        reasonZh = "检测到上滑历史且尾锚点存在同文或位移风险，实时接待已暂停，请回到底部重新核对或手动补收历史",
+                        reasonZh = "检测到上滑历史且尾锚点存在重复消息歧义，无法唯一判定新旧消息位置，实时接待已暂停，请回到底部重新核对或手动补收历史",
                     )
                 }
-                if (startIdx >= visiblePairs.size) {
-                    if (k >= 2 || anchorHistory.size == 1) {
-                        pendingScrollUpWarning = false
-                    }
-                    return AnchorResolution.Matched(emptyList())
+                val firstPos = matchPositions.first()
+                val lastPos = matchPositions.last()
+                val firstMotion = classifyCandidateMotionLocked(k, firstPos, visiblePairs)
+                val lastMotion = classifyCandidateMotionLocked(k, lastPos, visiblePairs)
+                val lastPrevBottom = lastObservedAnchors.lastOrNull()?.bounds?.getOrNull(3)
+                val nextItemTop = visiblePairs.getOrNull(firstPos + k)?.second?.bounds?.getOrNull(1)
+                val appendedBelowPrev = lastPrevBottom != null &&
+                    nextItemTop != null &&
+                    nextItemTop >= lastPrevBottom - ANCHOR_BOUNDS_JITTER_TOLERANCE
+                if (firstPos == 0 &&
+                    firstMotion == AnchorMotion.STATIONARY &&
+                    lastMotion == AnchorMotion.AMBIGUOUS_OR_DOWN &&
+                    appendedBelowPrev
+                ) {
+                    chosenPos = firstPos
+                } else {
+                    return AnchorResolution.Lost(
+                        errorCode = "LIVE_ANCHOR_LOST",
+                        reasonZh = "连续重复消息存在多种对齐方式，无法唯一判定是否产生新消息，实时接待已暂停，请回到最新消息处核对",
+                    )
                 }
-                pendingScrollUpWarning = false
-                return AnchorResolution.Matched(visiblePairs.subList(startIdx, visiblePairs.size))
             }
+
+            if (chosenPos > 0) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "检测到基线前出现更早消息，可能已向上滚动历史，实时接待已暂停，请回到底部核对",
+                )
+            }
+
+            val startIdx = chosenPos + k
+            if (recentlyScrolledUp && startIdx < visibleTokens.size) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "检测到上滑历史且尾锚点存在同文或位移风险，实时接待已暂停，请回到底部重新核对或手动补收历史",
+                )
+            }
+            if (startIdx >= visiblePairs.size) {
+                if (k >= 2 || anchorHistory.size == 1) {
+                    pendingScrollUpWarning = false
+                }
+                return AnchorResolution.Matched(emptyList())
+            }
+
+            val motion = classifyCandidateMotionLocked(k, chosenPos, visiblePairs)
+            if (motion == AnchorMotion.AMBIGUOUS_OR_DOWN) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "画面消息位置发生异常下移或错位，无法唯一判定连续性，实时接待已暂停，请回到底部核对",
+                )
+            }
+            if (k == 1 && anchorHistory.size >= 2 && motion != AnchorMotion.STATIONARY) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "仅剩单条尾锚点且画面已发生位移，无法确认是否发生上滑历史，实时接待已暂停，请回到底部核对",
+                )
+            }
+            if (appearsEarlierInAnchorHistoryLocked(visibleTokens)) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "当前画面与历史已收消息片段完全重合，无法唯一判定是否上滑回顾，实时接待已暂停，请回到底部核对",
+                )
+            }
+
+            pendingScrollUpWarning = false
+            return AnchorResolution.Matched(visiblePairs.subList(startIdx, visiblePairs.size))
         }
         return AnchorResolution.Lost(
             errorCode = "LIVE_ANCHOR_LOST",
             reasonZh = "当前画面未找到连续基线锚点，实时接待已暂停，请回到最新消息处重新核对或手动补收历史",
         )
+    }
+
+    private fun hasValidBounds(bounds: IntArray): Boolean =
+        bounds.size == 4 && bounds[2] > bounds[0] && bounds[3] > bounds[1]
+
+    private fun classifyCandidateMotionLocked(
+        k: Int,
+        p: Int,
+        visiblePairs: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>,
+    ): AnchorMotion {
+        if (lastObservedAnchors.isEmpty()) return AnchorMotion.UNKNOWN
+        val overlapLen = minOf(k, lastObservedAnchors.size)
+        val prevStart = lastObservedAnchors.size - overlapLen
+        val currStart = p + k - overlapLen
+        var maxAbsDy = 0
+        var minDy = Int.MAX_VALUE
+        var maxDy = Int.MIN_VALUE
+        for (i in 0 until overlapLen) {
+            val prev = lastObservedAnchors[prevStart + i]
+            val curr = visiblePairs[currStart + i]
+            if (prev.token != curr.first) return AnchorMotion.UNKNOWN
+            if (!hasValidBounds(prev.bounds) || !hasValidBounds(curr.second.bounds)) {
+                return AnchorMotion.UNKNOWN
+            }
+            val dyTop = curr.second.bounds[1] - prev.bounds[1]
+            val dyBottom = curr.second.bounds[3] - prev.bounds[3]
+            maxAbsDy = maxOf(maxAbsDy, abs(dyTop), abs(dyBottom))
+            minDy = minOf(minDy, dyTop, dyBottom)
+            maxDy = maxOf(maxDy, dyTop, dyBottom)
+        }
+        if (maxAbsDy <= ANCHOR_BOUNDS_JITTER_TOLERANCE) {
+            return AnchorMotion.STATIONARY
+        }
+        if (maxDy <= ANCHOR_BOUNDS_JITTER_TOLERANCE &&
+            minDy < -ANCHOR_BOUNDS_JITTER_TOLERANCE &&
+            (maxDy - minDy) <= ANCHOR_UNIFORM_SHIFT_SPREAD_TOLERANCE
+        ) {
+            return AnchorMotion.UNIFORM_UP
+        }
+        return AnchorMotion.AMBIGUOUS_OR_DOWN
+    }
+
+    private fun appearsEarlierInAnchorHistoryLocked(visibleTokens: List<AnchorToken>): Boolean {
+        if (visibleTokens.size < 2 || visibleTokens.size >= anchorHistory.size) return false
+        val maxStart = anchorHistory.size - visibleTokens.size - 1
+        for (start in 0..maxStart) {
+            var matches = true
+            for (i in visibleTokens.indices) {
+                if (anchorHistory[start + i] != visibleTokens[i]) {
+                    matches = false
+                    break
+                }
+            }
+            if (matches) return true
+        }
+        return false
     }
 
     private fun toAnchorToken(item: WeChatChatBackfillVerifier.ParsedChatItem): AnchorToken? {
@@ -1349,6 +1486,7 @@ class WeChatLiveReceptionEngine {
             activeHeaderTitle = ""
             activeWindowId = -1
             anchorHistory.clear()
+            lastObservedAnchors.clear()
             occurrenceCounts.clear()
             pendingQueue.clear()
         }
@@ -1381,6 +1519,7 @@ class WeChatLiveReceptionEngine {
         activeSourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT
         activeOcrMode = false
         anchorHistory.clear()
+        lastObservedAnchors.clear()
         occurrenceCounts.clear()
         pendingQueue.clear()
         assignedDedupeKeys.clear()
@@ -1411,6 +1550,9 @@ class WeChatLiveReceptionEngine {
     }
 
     companion object {
+        private const val ANCHOR_BOUNDS_JITTER_TOLERANCE = 18
+        private const val ANCHOR_UNIFORM_SHIFT_SPREAD_TOLERANCE = 48
+
         private val RECOVERABLE_OCR_PAUSE_CODES = setOf(
             "OCR_LOW_CONFIDENCE",
             "OCR_BUBBLE_BOUNDARY_UNCERTAIN",
