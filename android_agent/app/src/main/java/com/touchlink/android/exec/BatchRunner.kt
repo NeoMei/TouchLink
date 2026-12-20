@@ -66,8 +66,8 @@ class BatchRunner(
 
             if (!res.ok) {
                 allOk = false
-                AgentRuntime.log("BAT", "Batch 第 ${i + 1} 步失败: ${res.detail}")
-                if (onFail == "abort") break
+                AgentRuntime.log("BAT", "Batch 第 ${i + 1} 步失败: ${res.errorCode ?: "ERROR"}")
+                if (ActionIsolationGuard.isBlockedResult(res) || onFail == "abort") break
             } else if (waitAfterMs > 0) {
                 delay(waitAfterMs)
             }

@@ -14,6 +14,8 @@ import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.VerifiedContactSession
+import com.touchlink.android.wechat.WeChatActionKind
 import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
@@ -137,6 +139,253 @@ internal object ObservationGuardHelper {
             )
         }
         return current
+    }
+}
+
+internal data class ActionExecutionBaseline(
+    val action: JSONObject,
+    val kind: WeChatActionKind,
+    val requireUnlocked: Boolean,
+    val initialPkg: String,
+    val initialWindowId: Int,
+    val initialSource: WeChatWindowSource,
+    val initialActiveCloneSlot: String,
+    val initialObservedWechatId: String,
+    val initialInAppAccountVerified: Boolean,
+    val initialBoundWechatId: String,
+    val initialSubscriptionId: String,
+    val initialBindingVersion: Int?,
+    val initialCsSlot: String,
+    val initialSameDeviceDualMode: Boolean,
+    val initialContact: VerifiedContactSession?,
+)
+
+internal class ActionIsolationGuard(
+    private val engineProvider: () -> WeChatGuardEngine = { WeChatIsolationController.engine },
+    private val currentPkgProvider: () -> String = { AgentAccessibilityService.currentPackage.value },
+    private val currentWindowTitleProvider: () -> String = {
+        AgentAccessibilityService.instance?.getForegroundAppWindowMeta()?.second.orEmpty()
+    },
+    private val currentWindowIdProvider: () -> Int = {
+        AgentAccessibilityService.instance?.getForegroundAppWindowMeta()?.third ?: -1
+    },
+    private val screenLockedProvider: () -> Boolean = { defaultScreenLocked() },
+    private val nowMsProvider: () -> Long = { System.currentTimeMillis() },
+) {
+    fun begin(action: JSONObject): Pair<ActionExecutionBaseline?, ExecResult?> {
+        val blocked = verify(action, baseline = null)
+        if (blocked != null) {
+            return null to blocked
+        }
+        val nowMs = nowMsProvider()
+        val engine = engineProvider()
+        val type = action.optString("type", "").lowercase()
+        val cfg = engine.getConfig()
+        val windowDecision = engine.checkScreenshotAllowed(nowMs)
+        val baseline = ActionExecutionBaseline(
+            action = action,
+            kind = engine.classifyActionKind(action),
+            requireUnlocked = type !in LOCK_EXEMPT_TYPES,
+            initialPkg = currentPkgProvider().trim(),
+            initialWindowId = currentWindowIdProvider(),
+            initialSource = windowDecision.source,
+            initialActiveCloneSlot = windowDecision.activeCloneSlot,
+            initialObservedWechatId = windowDecision.observedWechatId.trim(),
+            initialInAppAccountVerified = windowDecision.inAppAccountVerified,
+            initialBoundWechatId = cfg.boundWechatId.trim(),
+            initialSubscriptionId = cfg.subscriptionId.trim(),
+            initialBindingVersion = cfg.bindingVersion,
+            initialCsSlot = cfg.normalizedCsSlot(),
+            initialSameDeviceDualMode = cfg.sameDeviceDualMode,
+            initialContact = engine.getActiveVerifiedContact(nowMs),
+        )
+        return baseline to null
+    }
+
+    fun verify(action: JSONObject, baseline: ActionExecutionBaseline? = null): ExecResult? {
+        val nowMs = nowMsProvider()
+        val engine = engineProvider()
+        val type = action.optString("type", "").lowercase()
+        val kind = engine.classifyActionKind(action)
+        val actionDecision = engine.checkActionAllowed(action, nowMs)
+        if (!actionDecision.allowed) {
+            return blockedResult(
+                errorCode = actionDecision.errorCode.ifBlank { "WECHAT_ISOLATION_BLOCKED" },
+                detail = actionDecision.reasonZh.ifBlank { "已拦截未核验动作" },
+            )
+        }
+        val requireUnlocked = baseline?.requireUnlocked ?: (type !in LOCK_EXEMPT_TYPES)
+        if (requireUnlocked && screenLockedProvider()) {
+            return blockedResult(
+                errorCode = "SCREEN_LOCKED",
+                detail = "Device keyguard is locked; wake/unlock required",
+            )
+        }
+        if (kind == WeChatActionKind.SAFE_READONLY) {
+            return null
+        }
+
+        val livePkg = currentPkgProvider().trim()
+        val liveWinTitle = currentWindowTitleProvider().trim()
+        val liveWinId = currentWindowIdProvider()
+        val windowDecision = engine.checkScreenshotAllowed(nowMs)
+
+        if (livePkg.isNotBlank() && WeChatInAppAccountDetector.isWeChatPackage(livePkg)) {
+            if (WeChatInAppAccountDetector.hasCloneTitleMarker(liveWinTitle)) {
+                return blockedResult(
+                    errorCode = "CLONE_WINDOW_FORBIDDEN",
+                    detail = "当前前台为分身微信 B（仅由经理操作），已拒绝执行",
+                )
+            }
+            if (windowDecision.source == WeChatWindowSource.NON_WECHAT) {
+                return blockedResult(
+                    errorCode = "WECHAT_SOURCE_UNKNOWN",
+                    detail = "当前前台已切入微信但缺少主微信 A 来源证明，已安全拒绝",
+                )
+            }
+        }
+
+        if (baseline != null) {
+            val cfg = engine.getConfig()
+            if (cfg.boundWechatId.trim() != baseline.initialBoundWechatId ||
+                cfg.subscriptionId.trim() != baseline.initialSubscriptionId ||
+                cfg.bindingVersion != baseline.initialBindingVersion ||
+                cfg.normalizedCsSlot() != baseline.initialCsSlot ||
+                cfg.sameDeviceDualMode != baseline.initialSameDeviceDualMode
+            ) {
+                return blockedResult(
+                    errorCode = "WECHAT_CONFIG_CHANGED",
+                    detail = "执行期间微信账号或分身绑定配置已变更，已安全拒绝",
+                )
+            }
+            if (windowDecision.source != baseline.initialSource) {
+                val code = if (!windowDecision.allowed && windowDecision.errorCode.isNotBlank()) {
+                    windowDecision.errorCode
+                } else {
+                    "WECHAT_WINDOW_CONTEXT_CHANGED"
+                }
+                val detail = if (!windowDecision.allowed && windowDecision.reasonZh.isNotBlank()) {
+                    windowDecision.reasonZh
+                } else {
+                    "执行期间窗口来源已变化，已安全拒绝"
+                }
+                return blockedResult(code, detail)
+            }
+            if (baseline.initialActiveCloneSlot.isNotBlank() &&
+                windowDecision.activeCloneSlot != baseline.initialActiveCloneSlot
+            ) {
+                return blockedResult(
+                    errorCode = "CLONE_SLOT_CHANGED",
+                    detail = "执行期间微信分身槽位状态已变化，已安全拒绝",
+                )
+            }
+            if (baseline.initialPkg.isNotBlank() && livePkg.isNotBlank() && livePkg != baseline.initialPkg) {
+                return blockedResult(
+                    errorCode = "WINDOW_CONTEXT_CHANGED",
+                    detail = "执行期间前台应用已切换，已安全拒绝",
+                )
+            }
+            if (baseline.initialWindowId > 0 && liveWinId > 0 && liveWinId != baseline.initialWindowId) {
+                return blockedResult(
+                    errorCode = "WINDOW_CONTEXT_CHANGED",
+                    detail = "执行期间前台窗口已切换，已安全拒绝",
+                )
+            }
+            if (baseline.initialSource == WeChatWindowSource.PRIMARY_VERIFIED) {
+                if (baseline.initialObservedWechatId.isNotBlank() &&
+                    windowDecision.observedWechatId.trim() != baseline.initialObservedWechatId
+                ) {
+                    return blockedResult(
+                        errorCode = "IN_APP_ACCOUNT_SWITCHED",
+                        detail = "执行期间主微信登录账号已变更，已安全拒绝",
+                    )
+                }
+                if (baseline.initialInAppAccountVerified && !windowDecision.inAppAccountVerified) {
+                    return blockedResult(
+                        errorCode = "WECHAT_PRIMARY_UNVERIFIED",
+                        detail = "执行期间主微信核验状态已失效，已安全拒绝",
+                    )
+                }
+                val currentContact = engine.getActiveVerifiedContact(nowMs)
+                if (baseline.initialContact != null) {
+                    if (currentContact == null) {
+                        return blockedResult(
+                            errorCode = "STABLE_CONTACT_UNVERIFIED",
+                            detail = "执行期间目标联系人核验已失效，已安全拒绝",
+                        )
+                    }
+                    if (currentContact.stableContactId != baseline.initialContact.stableContactId ||
+                        currentContact.verificationId != baseline.initialContact.verificationId ||
+                        currentContact.primaryWechatId != baseline.initialContact.primaryWechatId ||
+                        currentContact.windowId != baseline.initialContact.windowId ||
+                        currentContact.role != baseline.initialContact.role
+                    ) {
+                        return blockedResult(
+                            errorCode = "STABLE_CONTACT_MISMATCH",
+                            detail = "执行期间目标联系人或身份核验已变更，已安全拒绝",
+                        )
+                    }
+                } else if (currentContact != null) {
+                    return blockedResult(
+                        errorCode = "STABLE_CONTACT_MISMATCH",
+                        detail = "执行期间当前聊天联系人状态已变化，已安全拒绝",
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    private fun blockedResult(errorCode: String, detail: String): ExecResult = ExecResult(
+        ok = false,
+        executorActual = "local",
+        errorCode = errorCode,
+        detail = detail,
+    )
+
+    companion object {
+        private val LOCK_EXEMPT_TYPES = setOf(
+            "wake_screen",
+            "wait",
+            "list_packages",
+            "clipboard_set",
+            "clipboard_get",
+        )
+
+        private val BLOCKED_ERROR_CODES = setOf(
+            "SCREEN_LOCKED",
+            "CLONE_CONTROL_FORBIDDEN",
+            "CLONE_WINDOW_FORBIDDEN",
+            "MANAGER_CLONE_INPUT_ACTIVE",
+            "WECHAT_SOURCE_UNKNOWN",
+            "MANAGER_INPUT_SOURCE_UNKNOWN",
+            "IN_APP_ACCOUNT_SWITCHED",
+            "IN_APP_ACCOUNT_SWITCH_UI",
+            "DUAL_APP_CHOOSER_ACTIVE",
+            "AMBIGUOUS_CONTACT_NAME",
+            "STABLE_CONTACT_UNVERIFIED",
+            "STABLE_CONTACT_MISMATCH",
+            "WECHAT_ID_UNCONFIGURED",
+            "WECHAT_PRIMARY_UNVERIFIED",
+            "WECHAT_CONFIG_CHANGED",
+            "WECHAT_WINDOW_CONTEXT_CHANGED",
+            "CLONE_SLOT_CHANGED",
+            "WINDOW_CONTEXT_CHANGED",
+            "WECHAT_ISOLATION_BLOCKED",
+        )
+
+        fun isBlockedResult(res: ExecResult): Boolean {
+            if (res.ok) return false
+            val code = res.errorCode?.trim().orEmpty()
+            if (code in BLOCKED_ERROR_CODES) return true
+            return res.executorActual == "local" && code.isNotEmpty()
+        }
+
+        fun defaultScreenLocked(): Boolean {
+            val ctx = AgentAccessibilityService.instance ?: return false
+            val km = ctx.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return false
+            return km.isKeyguardLocked
+        }
     }
 }
 

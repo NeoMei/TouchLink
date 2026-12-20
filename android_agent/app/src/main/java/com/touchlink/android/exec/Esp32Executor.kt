@@ -16,26 +16,112 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-class Esp32Executor(private val context: Context) {
+internal interface Esp32Bridge {
+    fun isReady(): Boolean
+    fun isDisconnected(): Boolean
+    fun connectOrScan()
+    fun maxPayloadBytes(): Int
+    suspend fun sendCommandAndWait(cmd: String, timeoutMs: Long = 2500L): String?
+    fun sendEmergencyStopWithRetry()
+    fun getDisplayRotationDegrees(): Int
+    fun hasA11yService(): Boolean
+    suspend fun dispatchA11yNormTap(normX: Int, normY: Int, durationMs: Long, slipPxX: Float, slipPxY: Float): Boolean
+    suspend fun setPrimaryClip(text: String): Boolean
+    suspend fun clearPrimaryClip()
+}
 
-    fun isReady(): Boolean = AgentRuntime.ble(context).state.value == BleConnState.READY
+private class DefaultEsp32Bridge(private val context: Context) : Esp32Bridge {
+    override fun isReady(): Boolean = AgentRuntime.ble(context).state.value == BleConnState.READY
+
+    override fun isDisconnected(): Boolean = AgentRuntime.ble(context).state.value == BleConnState.DISCONNECTED
+
+    override fun connectOrScan() {
+        AgentRuntime.ble(context).connectOrScan()
+    }
+
+    override fun maxPayloadBytes(): Int = AgentRuntime.ble(context).maxPayloadBytes()
+
+    override suspend fun sendCommandAndWait(cmd: String, timeoutMs: Long): String? =
+        AgentRuntime.ble(context).sendCommandAndWait(cmd, timeoutMs)
+
+    override fun sendEmergencyStopWithRetry() {
+        AgentRuntime.ble(context).sendEmergencyStopWithRetry()
+    }
+
+    override fun getDisplayRotationDegrees(): Int =
+        AgentAccessibilityService.instance?.getDisplayRotationDegrees() ?: 0
+
+    override fun hasA11yService(): Boolean = AgentAccessibilityService.instance != null
+
+    override suspend fun dispatchA11yNormTap(
+        normX: Int,
+        normY: Int,
+        durationMs: Long,
+        slipPxX: Float,
+        slipPxY: Float,
+    ): Boolean = AgentAccessibilityService.instance?.dispatchNormTap(normX, normY, durationMs, slipPxX, slipPxY) ?: false
+
+    override suspend fun setPrimaryClip(text: String): Boolean {
+        return try {
+            withContext(Dispatchers.Main) {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val clip = ClipData.newPlainText("touchlink", text)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    clip.description.extras = PersistableBundle().apply {
+                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                }
+                cm.setPrimaryClip(clip)
+            }
+            true
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    override suspend fun clearPrimaryClip() {
+        try {
+            withContext(Dispatchers.Main) {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    cm.clearPrimaryClip()
+                } else {
+                    cm.setPrimaryClip(ClipData.newPlainText("touchlink", ""))
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+        }
+    }
+}
+
+class Esp32Executor internal constructor(
+    private val guard: ActionIsolationGuard,
+    private val bridge: Esp32Bridge,
+    private val ensureReadyPollDelayMs: Long = 200L,
+) {
+    constructor(context: Context) : this(ActionIsolationGuard(), DefaultEsp32Bridge(context))
+
+    fun isReady(): Boolean = bridge.isReady()
 
     suspend fun ensureReady(): Boolean {
-        val ble = AgentRuntime.ble(context)
-        if (ble.state.value == BleConnState.READY) return true
-        if (ble.state.value == BleConnState.DISCONNECTED) {
-            ble.connectOrScan()
+        if (bridge.isReady()) return true
+        if (bridge.isDisconnected()) {
+            bridge.connectOrScan()
         }
         repeat(12) {
-            delay(200)
-            if (ble.state.value == BleConnState.READY) return true
+            delay(ensureReadyPollDelayMs)
+            if (bridge.isReady()) return true
         }
         return false
     }
 
     /** Transforms logical viewport 0..1000 coordinates into physical panel 0..1000 HID digitizer coordinates. */
     private fun mapForRotation(x: Int, y: Int): Pair<Int, Int> {
-        val rot = AgentAccessibilityService.instance?.getDisplayRotationDegrees() ?: 0
+        val rot = bridge.getDisplayRotationDegrees()
         val cx = x.coerceIn(0, 1000)
         val cy = y.coerceIn(0, 1000)
         return when (rot) {
@@ -59,8 +145,18 @@ class Esp32Executor(private val context: Context) {
         overrideCenter: Pair<Int, Int>? = null,
         fallbackReason: String? = null,
         humanize: HumanizeMode = HumanizeMode.NATURAL,
+    ): ExecResult = executeWithGuard(action, overrideCenter, fallbackReason, humanize, null)
+
+    internal suspend fun executeWithGuard(
+        action: JSONObject,
+        overrideCenter: Pair<Int, Int>? = null,
+        fallbackReason: String? = null,
+        humanize: HumanizeMode = HumanizeMode.NATURAL,
+        guardCheck: (() -> ExecResult?)? = null,
     ): ExecResult {
         val t0 = System.currentTimeMillis()
+        val verifyGuard: () -> ExecResult? = { guardCheck?.invoke() ?: guard.verify(action) }
+        verifyGuard()?.let { return it }
         if (!ensureReady()) {
             return ExecResult(
                 ok = false,
@@ -70,8 +166,8 @@ class Esp32Executor(private val context: Context) {
                 latencyMs = System.currentTimeMillis() - t0,
             )
         }
+        verifyGuard()?.let { return it }
 
-        val ble = AgentRuntime.ble(context)
         val type = action.optString("type", "").lowercase()
 
         fun jitterPt(rx: Int, ry: Int): Pair<Int, Int> =
@@ -84,7 +180,8 @@ class Esp32Executor(private val context: Context) {
                 val (jx, jy) = if (overrideCenter != null) rawX to rawY else jitterPt(rawX, rawY)
                 val (x, y) = mapForRotation(jx, jy)
                 val cmd = JSONObject().put("cmd", "tap_abs").put("x", x).put("y", y).toString()
-                val ack = ble.sendCommandAndWait(cmd)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd)
                 val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 tap($x,$y) ok=$ok")
                 ExecResult(ok, "esp32", fallbackReason, "esp_tap($x,$y)", System.currentTimeMillis() - t0, jx to jy)
@@ -93,7 +190,8 @@ class Esp32Executor(private val context: Context) {
                 val (jx, jy) = jitterPt(overrideCenter?.first ?: action.optInt("x", 500), overrideCenter?.second ?: action.optInt("y", 500))
                 val (x, y) = mapForRotation(jx, jy)
                 val cmd = JSONObject().put("cmd", "double_tap").put("x", x).put("y", y).toString()
-                val ack = ble.sendCommandAndWait(cmd)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd)
                 val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_double_tap($x,$y)", System.currentTimeMillis() - t0, jx to jy)
             }
@@ -103,7 +201,8 @@ class Esp32Executor(private val context: Context) {
                 val rawMs = action.optInt("ms", 680).coerceIn(300, 2000)
                 val ms = if (humanize == HumanizeMode.OFF) rawMs else Humanizer.gaussianInt(rawMs.toDouble(), 70.0, 480, 1400)
                 val cmd = JSONObject().put("cmd", "long_press").put("x", x).put("y", y).put("ms", ms).toString()
-                val ack = ble.sendCommandAndWait(cmd, timeoutMs = ms + 2000L)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd, timeoutMs = ms + 2000L)
                 val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_long_press($x,$y)", System.currentTimeMillis() - t0, jx to jy)
             }
@@ -127,7 +226,6 @@ class Esp32Executor(private val context: Context) {
                 val reqMs = action.optLong("ms", defaultMs)
                 val precise = action.optBoolean("precise", false)
 
-                // Try unified minimum-jerk touch_stream if it fits within MTU; fallback cleanly to firmware swipe
                 val pts = Humanizer.synthesizeSwipeTrajectory(
                     rx1, ry1, rx2, ry2, reqMs, humanize, segments = 8, preciseEndStop = precise,
                 )
@@ -142,11 +240,13 @@ class Esp32Executor(private val context: Context) {
                 val streamCmd = JSONObject().put("cmd", "touch_stream").put("pts", ptsJson).toString()
                 var ack: String? = null
                 var ok = false
-                if (streamCmd.toByteArray(Charsets.UTF_8).size <= ble.maxPayloadBytes() - 12) {
-                    ack = ble.sendCommandAndWait(streamCmd, timeoutMs = prevT + 2200L)
+                if (streamCmd.toByteArray(Charsets.UTF_8).size <= bridge.maxPayloadBytes() - 12) {
+                    verifyGuard()?.let { return it }
+                    ack = bridge.sendCommandAndWait(streamCmd, timeoutMs = prevT + 2200L)
                     ok = parseAckOk(ack)
                 }
                 if (!ok) {
+                    verifyGuard()?.let { return it }
                     val prof = Humanizer.buildSwipeProfile(rx1, ry1, rx2, ry2, reqMs, humanize)
                     val (mx1, my1) = mapForRotation(prof.x1, prof.y1)
                     val (mx2, my2) = mapForRotation(prof.x2, prof.y2)
@@ -158,7 +258,7 @@ class Esp32Executor(private val context: Context) {
                         .put("y2", my2)
                         .put("ms", prof.durationMs.toInt().coerceIn(120, 1800))
                         .toString()
-                    ack = ble.sendCommandAndWait(cmd, timeoutMs = prof.durationMs + 2200L)
+                    ack = bridge.sendCommandAndWait(cmd, timeoutMs = prof.durationMs + 2200L)
                     ok = parseAckOk(ack)
                 }
                 AgentRuntime.log("L3", "ESP32 ${if (type == "drag") "drag" else "swipe"} ok=$ok")
@@ -167,7 +267,8 @@ class Esp32Executor(private val context: Context) {
             "esp_scroll" -> {
                 val v = action.optInt("v", -3)
                 val cmd = JSONObject().put("cmd", "scroll").put("v", v).toString()
-                val ack = ble.sendCommandAndWait(cmd)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd)
                 val ok = parseAckOk(ack)
                 ExecResult(ok, "esp32", fallbackReason, "esp_scroll($v)", System.currentTimeMillis() - t0)
             }
@@ -188,7 +289,8 @@ class Esp32Executor(private val context: Context) {
                     .put("ms", ms)
                     .put("angle", action.optInt("angle", 45))
                     .toString()
-                val ack = ble.sendCommandAndWait(cmd, timeoutMs = ms + 2200L)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd, timeoutMs = ms + 2200L)
                 val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 pinch($dir, $cx,$cy, ${ms}ms) ok=$ok")
                 ExecResult(ok, "esp32", fallbackReason, "esp_pinch($dir)", System.currentTimeMillis() - t0)
@@ -208,7 +310,8 @@ class Esp32Executor(private val context: Context) {
                     .put("deg", deg)
                     .put("ms", ms)
                     .toString()
-                val ack = ble.sendCommandAndWait(cmd, timeoutMs = ms + 2200L)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd, timeoutMs = ms + 2200L)
                 val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 rotate(${deg}deg, $cx,$cy, ${ms}ms) ok=$ok")
                 ExecResult(ok, "esp32", fallbackReason, "esp_rotate($deg)", System.currentTimeMillis() - t0)
@@ -218,20 +321,20 @@ class Esp32Executor(private val context: Context) {
                 val focusY = overrideCenter?.second ?: if (action.has("y")) action.optInt("y") else null
                 if (focusX != null && focusY != null) {
                     val (fx, fy) = jitterPt(focusX, focusY)
-                    val a11ySvc = AgentAccessibilityService.instance
-                    if (type == "set_text" && humanize != HumanizeMode.STEALTH && a11ySvc != null) {
-                        // Pixel-exact humanized A11y tap to focus input box before ESP32 HID keyboard paste
+                    verifyGuard()?.let { return it }
+                    if (type == "set_text" && humanize != HumanizeMode.STEALTH && bridge.hasA11yService()) {
                         val (sx, sy) = Humanizer.tapMicroSlipPx(humanize)
-                        a11ySvc.dispatchNormTap(fx, fy, Humanizer.tapDwellMs(humanize), sx, sy)
+                        bridge.dispatchA11yNormTap(fx, fy, Humanizer.tapDwellMs(humanize), sx, sy)
                     } else {
                         val tapCmd = JSONObject()
                             .put("cmd", "tap_abs")
                             .put("x", fx)
                             .put("y", fy)
                             .toString()
-                        ble.sendCommandAndWait(tapCmd)
+                        bridge.sendCommandAndWait(tapCmd)
                     }
                     delay(Humanizer.focusToPasteDelayMs(humanize))
+                    verifyGuard()?.let { return it }
                 }
                 val text = action.optString("text", "")
                 val clearFirst = action.optBoolean("clear_first", false)
@@ -239,55 +342,36 @@ class Esp32Executor(private val context: Context) {
                 val isPureAscii = text.all { it.code in 32..126 }
 
                 if (clearFirst) {
-                    ble.sendCommandAndWait(JSONObject().put("cmd", "key").put("mod", 1).put("code", 4).toString())
+                    verifyGuard()?.let { return it }
+                    bridge.sendCommandAndWait(JSONObject().put("cmd", "key").put("mod", 1).put("code", 4).toString())
                     delay(Humanizer.keyCadenceDelayMs(humanize))
-                    ble.sendCommandAndWait(JSONObject().put("cmd", "key").put("mod", 0).put("code", 42).toString())
+                    verifyGuard()?.let { return it }
+                    bridge.sendCommandAndWait(JSONObject().put("cmd", "key").put("mod", 0).put("code", 42).toString())
                     delay(Humanizer.keyCadenceDelayMs(humanize))
+                    verifyGuard()?.let { return it }
                 }
 
                 val ack: String? = if (isPureAscii && text.length <= 48 && (action.optBoolean("direct_type", false) || humanize == HumanizeMode.STEALTH)) {
-                    ble.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
+                    verifyGuard()?.let { return it }
+                    bridge.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
                 } else {
-                    val clipOk = try {
-                        withContext(Dispatchers.Main) {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = ClipData.newPlainText("touchlink", text)
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                clip.description.extras = PersistableBundle().apply {
-                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                                }
-                            }
-                            cm.setPrimaryClip(clip)
-                        }
-                        true
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        false
-                    }
-
+                    verifyGuard()?.let { return it }
+                    val clipOk = bridge.setPrimaryClip(text)
                     if (clipOk) {
                         delay(Humanizer.keyCadenceDelayMs(humanize))
-                        val pasteCmd = JSONObject().put("cmd", "key").put("mod", 1).put("code", 25).toString()
-                        val pasteAck = ble.sendCommandAndWait(pasteCmd)
-                        // Best-effort clipboard hygiene after paste
-                        delay(80L)
-                        try {
-                            withContext(Dispatchers.Main) {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                                    cm.clearPrimaryClip()
-                                } else {
-                                    cm.setPrimaryClip(ClipData.newPlainText("touchlink", ""))
-                                }
-                            }
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (_: Throwable) {
+                        val blockedBeforePaste = verifyGuard()
+                        if (blockedBeforePaste != null) {
+                            bridge.clearPrimaryClip()
+                            return blockedBeforePaste
                         }
+                        val pasteCmd = JSONObject().put("cmd", "key").put("mod", 1).put("code", 25).toString()
+                        val pasteAck = bridge.sendCommandAndWait(pasteCmd)
+                        delay(80L)
+                        bridge.clearPrimaryClip()
                         pasteAck
                     } else if (isPureAscii && text.length <= 64) {
-                        ble.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
+                        verifyGuard()?.let { return it }
+                        bridge.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
                     } else {
                         null
                     }
@@ -295,8 +379,9 @@ class Esp32Executor(private val context: Context) {
 
                 if (submit) {
                     delay(Humanizer.keyCadenceDelayMs(humanize) + 90L)
+                    verifyGuard()?.let { return it }
                     val enterCmd = JSONObject().put("cmd", "key").put("mod", 0).put("code", 40).toString()
-                    ble.sendCommandAndWait(enterCmd)
+                    bridge.sendCommandAndWait(enterCmd)
                 }
                 val ok = parseAckOk(ack)
                 AgentRuntime.log("L3", "ESP32 paste_text(len=${text.length}, clear=$clearFirst) ok=$ok")
@@ -305,15 +390,17 @@ class Esp32Executor(private val context: Context) {
             "esp_text" -> {
                 val s = action.optString("text", action.optString("s", ""))
                 val cmd = JSONObject().put("cmd", "text").put("s", s).toString()
-                val ack = ble.sendCommandAndWait(cmd, timeoutMs = 6000L)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd, timeoutMs = 6000L)
                 val ok = ack != null && !ack.contains("\"ok\":false")
-                ExecResult(ok, "esp32", fallbackReason, "esp_text(${s.take(12)})", System.currentTimeMillis() - t0)
+                ExecResult(ok, "esp32", fallbackReason, "esp_text(len=${s.length})", System.currentTimeMillis() - t0)
             }
             "esp_key" -> {
                 val mod = action.optInt("mod", 0)
                 val code = action.optInt("code", 0)
                 val cmd = JSONObject().put("cmd", "key").put("mod", mod).put("code", code).toString()
-                val ack = ble.sendCommandAndWait(cmd)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_key($mod,$code)", System.currentTimeMillis() - t0)
             }
@@ -327,14 +414,16 @@ class Esp32Executor(private val context: Context) {
                     "home" -> JSONObject().put("cmd", "media").put("act", "home").toString()
                     else -> JSONObject().put("cmd", "key").put("mod", 0).put("code", 40).toString()
                 }
-                val ack = ble.sendCommandAndWait(cmd)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_press_key($key)", System.currentTimeMillis() - t0)
             }
             "esp_media", "global_action" -> {
                 val act = action.optString("act", "back")
                 val cmd = JSONObject().put("cmd", "media").put("act", act).toString()
-                val ack = ble.sendCommandAndWait(cmd)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_media($act)", System.currentTimeMillis() - t0)
             }
@@ -349,6 +438,6 @@ class Esp32Executor(private val context: Context) {
     }
 
     fun emergencyStop() {
-        AgentRuntime.ble(context).sendEmergencyStopWithRetry()
+        bridge.sendEmergencyStopWithRetry()
     }
 }
