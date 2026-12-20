@@ -903,6 +903,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 imeVisible = collected.imeVisible,
                 imeBounds = collected.imeBoundsNorm,
                 rotation = rot,
+                preserveFullText = true,
             )
             val (winTitle, winId) = getActiveWeChatWindowMeta()
             val windowInput = WeChatIsolationController.toWindowInput(
@@ -953,6 +954,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 imeVisible = collected.imeVisible,
                 imeBounds = collected.imeBoundsNorm,
                 rotation = rot,
+                preserveFullText = true,
             )
             val (winTitle, winId) = getActiveWeChatWindowMeta()
             val hasEditableFocus = hasFocusedEditableInput()

@@ -21,6 +21,7 @@ import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.model.WsConnState
 import com.touchlink.android.wechat.ManagedProfileSyncStatus
+import com.touchlink.android.wechat.WECHAT_MAX_EVENT_FRAME_BYTES
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatManagedProfileState
@@ -47,6 +48,8 @@ import kotlin.math.min
 import kotlin.random.Random
 
 object WsEventAckProtocol {
+    const val MAX_EVENT_FRAME_BYTES = WECHAT_MAX_EVENT_FRAME_BYTES
+
     fun buildEventPushFrame(
         reqId: String,
         eventType: String,
@@ -55,7 +58,7 @@ object WsEventAckProtocol {
     ): JSONObject {
         return JSONObject().apply {
             put("jsonrpc", "2.0")
-            put("id", reqId)
+            if (reqId.isNotBlank()) put("id", reqId)
             put("method", "event.push")
             put(
                 "params",
@@ -65,6 +68,21 @@ object WsEventAckProtocol {
                     .put("payload", payload)
             )
         }
+    }
+
+    fun buildValidatedEventPushFrameText(
+        reqId: String,
+        eventType: String,
+        payload: JSONObject,
+        tsMs: Long = System.currentTimeMillis(),
+        maxFrameBytes: Int = MAX_EVENT_FRAME_BYTES,
+    ): String {
+        val text = buildEventPushFrame(reqId, eventType, payload, tsMs).toString()
+        val byteLen = text.toByteArray(Charsets.UTF_8).size
+        if (byteLen > maxFrameBytes) {
+            throw IllegalStateException("EVENT_PAYLOAD_TOO_LARGE: 上传事件超出服务端单帧上限 ($byteLen > $maxFrameBytes bytes)，已拒绝截断上传")
+        }
+        return text
     }
 
     fun extractEventPushResult(response: JSONObject): JSONObject {
@@ -645,18 +663,10 @@ class ServerWsClient(
     fun pushEvent(eventType: String, payload: JSONObject) {
         val activeWs = ws ?: return
         if (AgentRuntime.wsState.value != WsConnState.REGISTERED) return
-        val frame = JSONObject().apply {
-            put("jsonrpc", "2.0")
-            put("method", "event.push")
-            put(
-                "params",
-                JSONObject()
-                    .put("type", eventType)
-                    .put("ts_ms", System.currentTimeMillis())
-                    .put("payload", payload)
-            )
-        }
-        activeWs.send(frame.toString())
+        val frameText = runCatching {
+            WsEventAckProtocol.buildValidatedEventPushFrameText("", eventType, payload)
+        }.getOrElse { return }
+        activeWs.send(frameText)
     }
 
     suspend fun pushEventWithAck(
@@ -669,12 +679,12 @@ class ServerWsClient(
             throw IllegalStateException("WS_NOT_REGISTERED: 设备尚未完成 Server 注册，无法上传补收记录")
         }
         val reqId = "evt_" + UUID.randomUUID().toString().take(10)
-        val frame = WsEventAckProtocol.buildEventPushFrame(reqId, eventType, payload)
+        val frameText = WsEventAckProtocol.buildValidatedEventPushFrameText(reqId, eventType, payload)
         return WsEventAckProtocol.awaitAck(
             pendingMap = pendingPushAcks,
             reqId = reqId,
             timeoutMs = timeoutMs,
-            sendFrame = { activeWs.send(frame.toString()) },
+            sendFrame = { activeWs.send(frameText) },
         )
     }
 

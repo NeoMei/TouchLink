@@ -7,7 +7,9 @@ import java.time.Instant
 import java.util.UUID
 import kotlin.math.abs
 
-class WeChatLiveReceptionEngine {
+class WeChatLiveReceptionEngine(
+    private val maxWireFrameBytes: Int = WECHAT_MAX_EVENT_FRAME_BYTES,
+) {
     private data class AnchorToken(
         val side: WeChatChatBackfillVerifier.ChatBubbleSide,
         val text: String,
@@ -1062,43 +1064,75 @@ class WeChatLiveReceptionEngine {
         } else {
             ""
         }
+        val stagedMessages = ArrayList<LiveInboundMessage>(newItems.size)
+        val stagedTokens = ArrayList<Pair<AnchorToken, String>>(newItems.size)
+        val stagedOccKeys = HashMap<String, Int>()
         for ((token, item) in newItems) {
-            appendAnchorLocked(token)
             if (token.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
+                stagedTokens.add(token to "")
                 continue
             }
             val occKey = "${item.sectionTimeHint}|${item.text}"
-            val occIdx = occurrenceCounts.getOrDefault(occKey, 0)
-            occurrenceCounts[occKey] = occIdx + 1
+            val baseOcc = stagedOccKeys[occKey] ?: occurrenceCounts.getOrDefault(occKey, 0)
+            stagedOccKeys[occKey] = baseOcc + 1
 
             val contentHash = sha256Hex(occKey).take(16)
-            val sourceMsgId = "live_${accountHash}_${contactHash}_${verifyHash}_${receptionId}_${contentHash}_$occIdx"
-            val dedupeKey = "live:primary:$accountHash:$contactHash:$verifyHash:$receptionId:$contentHash:$occIdx"
+            val sourceMsgId = "live_${accountHash}_${contactHash}_${verifyHash}_${receptionId}_${contentHash}_$baseOcc"
+            val dedupeKey = "live:primary:$accountHash:$contactHash:$verifyHash:$receptionId:$contentHash:$baseOcc"
             if (dedupeKey in assignedDedupeKeys || dedupeKey in deliveredDedupeKeys) {
+                stagedTokens.add(token to "")
                 continue
             }
-            assignedDedupeKeys.add(dedupeKey)
-            trimKeySet(assignedDedupeKeys, 512)
-
-            pendingQueue.addLast(
-                LiveInboundMessage(
-                    sourceMsgId = sourceMsgId,
-                    dedupeKey = dedupeKey,
-                    contentText = item.text,
-                    occurredAtIso = occurredAtIso,
-                    occurredAtMs = nowMs,
-                    observedHeaderTitle = parsed.observedHeaderTitle,
-                    verifiedWechatId = sess.primaryWechatId,
-                    stableContactId = sess.stableContactId,
-                    roleWire = sess.role.liveWire(),
-                    subscriptionId = sess.subscriptionId,
-                    bindingVersion = sess.bindingVersion,
-                    contactVerificationId = sess.serverVerificationId,
-                    delivered = false,
-                    sourceProof = sourceProof,
-                    captureConsentMode = resolvedConsentMode,
-                )
+            val liveMsg = LiveInboundMessage(
+                sourceMsgId = sourceMsgId,
+                dedupeKey = dedupeKey,
+                contentText = item.text,
+                occurredAtIso = occurredAtIso,
+                occurredAtMs = nowMs,
+                observedHeaderTitle = parsed.observedHeaderTitle,
+                verifiedWechatId = sess.primaryWechatId,
+                stableContactId = sess.stableContactId,
+                roleWire = sess.role.liveWire(),
+                subscriptionId = sess.subscriptionId,
+                bindingVersion = sess.bindingVersion,
+                contactVerificationId = sess.serverVerificationId,
+                delivered = false,
+                sourceProof = sourceProof,
+                captureConsentMode = resolvedConsentMode,
             )
+            val wireErr = validateWeChatWireLimits(
+                eventType = "WECHAT_CHAT_LIVE",
+                payload = liveMsg.toWirePayload(),
+                maxFrameBytes = maxWireFrameBytes,
+            )
+            if (wireErr != null) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = wireErr.first
+                statusMessageZh = wireErr.second
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                )
+            }
+            stagedMessages.add(liveMsg)
+            stagedTokens.add(token to occKey)
+        }
+        for ((token, occKey) in stagedTokens) {
+            appendAnchorLocked(token)
+            if (occKey.isNotEmpty()) {
+                occurrenceCounts[occKey] = occurrenceCounts.getOrDefault(occKey, 0) + 1
+            }
+        }
+        for (liveMsg in stagedMessages) {
+            assignedDedupeKeys.add(liveMsg.dedupeKey)
+            trimKeySet(assignedDedupeKeys, 512)
+            pendingQueue.addLast(liveMsg)
             newlyQueued++
         }
 
@@ -1227,6 +1261,10 @@ class WeChatLiveReceptionEngine {
                     invalidateSession = true,
                 )
             }
+        } else if (eval.errorCode == "EVENT_PAYLOAD_TOO_LARGE" && status != LiveReceptionStatus.IDLE) {
+            status = LiveReceptionStatus.PAUSED
+            lastErrorCode = eval.errorCode
+            statusMessageZh = eval.recoverableHintZh
         } else if (status == LiveReceptionStatus.ACTIVE) {
             lastErrorCode = eval.errorCode
             statusMessageZh = eval.recoverableHintZh
@@ -1584,6 +1622,10 @@ class WeChatLiveReceptionEngine {
             }
         }
 
+        private fun isPayloadTooLargeError(error: Throwable): Boolean =
+            error.message.orEmpty().contains("EVENT_PAYLOAD_TOO_LARGE") ||
+                error.message.orEmpty().contains("PAYLOAD_TOO_LARGE")
+
         fun evaluateContactVerifyAck(ack: JSONObject?, error: Throwable?): ContactVerifyAckEvaluation {
             if (error != null) {
                 return when (classifyAckError(error)) {
@@ -1651,6 +1693,14 @@ class WeChatLiveReceptionEngine {
 
         fun evaluateLiveAck(ack: JSONObject?, error: Throwable?): LiveAckEvaluation {
             if (error != null) {
+                if (isPayloadTooLargeError(error)) {
+                    return LiveAckEvaluation(
+                        accepted = false,
+                        errorCode = "EVENT_PAYLOAD_TOO_LARGE",
+                        recoverableHintZh = "实时消息超出服务端单帧上限，已拒绝截断上传",
+                        shouldInvalidateContactSession = false,
+                    )
+                }
                 return when (classifyAckError(error)) {
                     AckFailureKind.TIMEOUT -> LiveAckEvaluation(
                         accepted = false,
@@ -1714,6 +1764,13 @@ class WeChatLiveReceptionEngine {
             fallbackIngestedCount: Int,
         ): BackfillAckEvaluation {
             if (error != null) {
+                if (isPayloadTooLargeError(error)) {
+                    return BackfillAckEvaluation(
+                        ok = false,
+                        errorCode = "EVENT_PAYLOAD_TOO_LARGE",
+                        reasonZh = "上传内容超出服务端单帧上限，已拒绝截断上传",
+                    )
+                }
                 return when (classifyAckError(error)) {
                     AckFailureKind.TIMEOUT -> BackfillAckEvaluation(
                         ok = false,

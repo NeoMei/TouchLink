@@ -9,6 +9,58 @@ const val SOURCE_PROOF_A11Y_CONTACT_PROFILE = "a11y_contact_profile"
 const val SOURCE_PROOF_OCR_CONTACT_PROFILE = "media_projection_contact_profile"
 const val SOURCE_PROOF_A11Y_LIVE_CHAT = "a11y_verified_live_chat"
 const val SOURCE_PROOF_OCR_LIVE_CHAT = "media_projection_verified_live_chat"
+const val WECHAT_MAX_CUSTOMER_NAME_CHARS = 128
+const val WECHAT_MAX_SOURCE_MSG_ID_CHARS = 128
+const val WECHAT_MAX_DEDUPE_KEY_CHARS = 160
+const val WECHAT_MAX_EVENT_FRAME_BYTES = 8 * 1024 * 1024
+
+internal fun validateWeChatWireLimits(
+    eventType: String,
+    payload: JSONObject,
+    maxFrameBytes: Int = WECHAT_MAX_EVENT_FRAME_BYTES,
+): Pair<String, String>? {
+    val headerTitle = payload.optString("observed_header_title", "")
+    val targetName = payload.optString("target_customer_name", "")
+    if (headerTitle.length > WECHAT_MAX_CUSTOMER_NAME_CHARS || targetName.length > WECHAT_MAX_CUSTOMER_NAME_CHARS) {
+        return "EVENT_PAYLOAD_TOO_LARGE" to "客户名称或会话标题超出服务端 128 字符上限，已拒绝截断上传"
+    }
+    if (eventType == "WECHAT_CHAT_LIVE") {
+        if (payload.optString("source_msg_id", "").length > WECHAT_MAX_SOURCE_MSG_ID_CHARS ||
+            payload.optString("dedupe_key", "").length > WECHAT_MAX_DEDUPE_KEY_CHARS
+        ) {
+            return "EVENT_PAYLOAD_TOO_LARGE" to "消息标识超出服务端字段上限，已拒绝截断上传"
+        }
+    } else if (eventType == "WECHAT_CHAT_BACKFILL") {
+        val msgs = payload.optJSONArray("messages")
+        if (msgs != null) {
+            for (i in 0 until msgs.length()) {
+                val item = msgs.optJSONObject(i) ?: continue
+                if (item.optString("source_msg_id", "").length > WECHAT_MAX_SOURCE_MSG_ID_CHARS ||
+                    item.optString("dedupe_key", "").length > WECHAT_MAX_DEDUPE_KEY_CHARS
+                ) {
+                    return "EVENT_PAYLOAD_TOO_LARGE" to "补收消息标识超出服务端字段上限，已拒绝截断上传"
+                }
+            }
+        }
+    }
+    val frame = JSONObject().apply {
+        put("jsonrpc", "2.0")
+        put("id", "evt_0000000000")
+        put("method", "event.push")
+        put(
+            "params",
+            JSONObject()
+                .put("type", eventType)
+                .put("ts_ms", 0L)
+                .put("payload", payload),
+        )
+    }
+    val frameBytes = frame.toString().toByteArray(Charsets.UTF_8).size
+    if (frameBytes > maxFrameBytes) {
+        return "EVENT_PAYLOAD_TOO_LARGE" to "上传内容超出服务端单帧上限 (${frameBytes} > $maxFrameBytes bytes)，已拒绝截断上传"
+    }
+    return null
+}
 
 enum class WeChatSlot(val wire: String) {
     PRIMARY("primary"),

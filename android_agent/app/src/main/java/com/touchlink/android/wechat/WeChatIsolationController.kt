@@ -235,9 +235,12 @@ object WeChatIsolationController {
         localVerificationId: String,
         ack: JSONObject?,
         error: Throwable?,
-    ): ContactVerifyAckEvaluation {
+        loadSettings: (() -> AgentSettings)? = null,
+        saveSettings: ((AgentSettings) -> Unit)? = null,
+        nowMs: Long? = null,
+    ): ContactVerifyAckEvaluation = synchronized(managedLock) {
         if (!engine.isCurrentContactSession(localVerificationId)) {
-            return ContactVerifyAckEvaluation(
+            return@synchronized ContactVerifyAckEvaluation(
                 ok = false,
                 errorCode = "STALE_SESSION_IGNORED",
                 staleSessionIgnored = true,
@@ -246,34 +249,157 @@ object WeChatIsolationController {
         val eval = WeChatLiveReceptionEngine.evaluateContactVerifyAck(ack, error)
         if (!eval.ok) {
             if (!engine.isCurrentContactSession(localVerificationId)) {
-                return ContactVerifyAckEvaluation(
+                return@synchronized ContactVerifyAckEvaluation(
                     ok = false,
                     errorCode = "STALE_SESSION_IGNORED",
                     staleSessionIgnored = true,
                 )
             }
-            return eval
+            return@synchronized eval
         }
-        val updated = engine.confirmServerContactVerification(
+
+        val curSettings = loadSettings?.invoke()
+        val managed = activeManagedProfile
+        if (managed.active) {
+            if (curSettings != null &&
+                (curSettings.deviceId.trim() != managed.deviceId || curSettings.deviceToken.isBlank())
+            ) {
+                clearManagedProfileLocked("设备已更换或认证已失效，已清除受管配置并停止旧核验", curSettings)
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "DEVICE_MISMATCH",
+                    reasonZh = "设备或认证状态已变更，已使本次核验失效",
+                )
+            }
+            if ((eval.subscriptionId.isNotBlank() && eval.subscriptionId != managed.subscriptionId.trim()) ||
+                (eval.bindingVersion != null && eval.bindingVersion != managed.bindingVersion)
+            ) {
+                engine.invalidateCurrentContactSessionIfMatches(localVerificationId)
+                invalidateActiveLiveOnContactFailureLocked(
+                    "服务端回执与当前受管实例绑定冲突，已使本次核验失效",
+                    "CONTACT_BINDING_CONFLICT",
+                )
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "CONTACT_BINDING_CONFLICT",
+                    reasonZh = "服务端回执与当前受管实例绑定冲突，已使本次核验失效",
+                )
+            }
+        } else if (curSettings != null) {
+            val cfg = engine.getConfig()
+            val curBound = curSettings.wechatCsBoundId.trim()
+            val curSlot = curSettings.wechatCsCloneSlot.trim().ifEmpty { "primary" }
+            val cfgSlot = cfg.csSlot.trim().ifEmpty { "primary" }
+            if (curBound.isBlank() ||
+                curBound != cfg.boundWechatId.trim() ||
+                curSettings.wechatDualModeSameDevice != cfg.sameDeviceDualMode ||
+                curSlot != cfgSlot
+            ) {
+                engine.invalidateCurrentContactSessionIfMatches(localVerificationId, clearPrimary = true)
+                invalidateActiveLiveOnContactFailureLocked(
+                    "本地微信绑定账号或配置已变更，已使本次核验失效",
+                    "WECHAT_ACCOUNT_CHANGED",
+                )
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "WECHAT_ACCOUNT_CHANGED",
+                    reasonZh = "本地微信绑定账号或配置已变更，已使本次核验失效",
+                )
+            }
+            val curSub = curSettings.wechatCsSubscriptionId.trim()
+            val cfgSub = cfg.subscriptionId.trim()
+            val curVer = curSettings.wechatCsBindingVersion.takeIf { it > 0 }
+            val cfgVer = cfg.bindingVersion?.takeIf { it > 0 }
+            if (curSub != cfgSub || curVer != cfgVer) {
+                engine.invalidateCurrentContactSessionIfMatches(localVerificationId)
+                invalidateActiveLiveOnContactFailureLocked(
+                    "本地实例绑定配置已变更，已使本次核验失效",
+                    "CONTACT_BINDING_CONFLICT",
+                )
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "CONTACT_BINDING_CONFLICT",
+                    reasonZh = "本地实例绑定配置已变更，已使本次核验失效",
+                )
+            }
+            if ((curSub.isNotEmpty() && eval.subscriptionId.isNotBlank() && eval.subscriptionId != curSub) ||
+                (curVer != null && eval.bindingVersion != null && eval.bindingVersion != curVer)
+            ) {
+                engine.invalidateCurrentContactSessionIfMatches(localVerificationId)
+                invalidateActiveLiveOnContactFailureLocked(
+                    "服务端返回的实例绑定信息与当前已知配置冲突，已使本次核验失效",
+                    "CONTACT_BINDING_CONFLICT",
+                )
+                return@synchronized ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "CONTACT_BINDING_CONFLICT",
+                    reasonZh = "服务端返回的实例绑定信息与当前已知配置冲突，已使本次核验失效",
+                )
+            }
+        }
+
+        val outcome = engine.confirmServerContactVerificationDetailed(
             localVerificationId = localVerificationId,
             serverVerificationId = eval.contactVerificationId,
             subscriptionId = eval.subscriptionId,
             bindingVersion = eval.bindingVersion,
+            nowMs = nowMs,
+            fillMissingConfigBinding = !managed.active && saveSettings == null,
         )
-        if (updated == null) {
-            if (!engine.isCurrentContactSession(localVerificationId)) {
-                return ContactVerifyAckEvaluation(
-                    ok = false,
-                    errorCode = "STALE_SESSION_IGNORED",
-                    staleSessionIgnored = true,
-                )
-            }
-            return ContactVerifyAckEvaluation(
+        if (outcome.staleSessionIgnored) {
+            return@synchronized ContactVerifyAckEvaluation(
                 ok = false,
-                errorCode = "CONTACT_SESSION_EXPIRED",
-                reasonZh = "联系人本地核验会话已失效，请重新核验联系人资料页",
+                errorCode = "STALE_SESSION_IGNORED",
+                staleSessionIgnored = true,
             )
         }
+        val updated = outcome.session
+        if (updated == null) {
+            if (outcome.invalidated) {
+                invalidateActiveLiveOnContactFailureLocked(outcome.reasonZh, outcome.errorCode)
+            }
+            return@synchronized ContactVerifyAckEvaluation(
+                ok = false,
+                errorCode = outcome.errorCode.ifBlank { "CONTACT_SESSION_EXPIRED" },
+                reasonZh = outcome.reasonZh.ifBlank { "联系人本地核验会话已失效，请重新核验联系人资料页" },
+            )
+        }
+
+        if (!managed.active && curSettings != null && saveSettings != null) {
+            val nextSub = curSettings.wechatCsSubscriptionId.trim().ifBlank { updated.subscriptionId.trim() }
+            val nextVer = curSettings.wechatCsBindingVersion.takeIf { it > 0 } ?: updated.bindingVersion ?: 0
+            val settingsChanged = nextSub != curSettings.wechatCsSubscriptionId.trim() ||
+                nextVer != curSettings.wechatCsBindingVersion
+            val updatedSettings = if (settingsChanged) {
+                curSettings.copy(wechatCsSubscriptionId = nextSub, wechatCsBindingVersion = nextVer)
+            } else {
+                curSettings
+            }
+            if (settingsChanged) {
+                try {
+                    saveSettings.invoke(updatedSettings)
+                } catch (t: Throwable) {
+                    engine.invalidateCurrentContactSessionIfMatches(localVerificationId)
+                    invalidateActiveLiveOnContactFailureLocked(
+                        "保存实例绑定配置失败，已安全失效本次核验",
+                        "SETTINGS_PERSIST_FAILED",
+                    )
+                    return@synchronized ContactVerifyAckEvaluation(
+                        ok = false,
+                        errorCode = "SETTINGS_PERSIST_FAILED",
+                        reasonZh = "保存实例绑定配置失败，已安全失效本次核验",
+                    )
+                }
+            }
+            lastManualSettings = updatedSettings
+            engine.fillMissingConfigBindingForConfirmedSession(
+                localVerificationId = localVerificationId,
+                subscriptionId = updated.subscriptionId,
+                bindingVersion = updated.bindingVersion,
+            )
+            refreshSensitiveContextLocked(updatedSettings)
+        }
+
         AgentRuntime.setWechatContactVerification(
             verified = true,
             stableId = updated.stableContactId,
@@ -281,7 +407,18 @@ object WeChatIsolationController {
             serverConfirmed = true,
             roleWire = updated.role.liveWire(),
         )
-        return eval
+        eval
+    }
+
+    private fun invalidateActiveLiveOnContactFailureLocked(reasonZh: String, errorCode: String) {
+        if (liveEngine.getStatus() != LiveReceptionStatus.IDLE) {
+            liveEngine.onSessionInvalidated(reasonZh, errorCode)
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+        updateRuntimeVerification(engine.checkScreenshotAllowed())
+        AgentRuntime.setWechatContactVerifyStatus(WeChatPrivacySanitizer.redactStrictWeChatMessage(reasonZh))
     }
 
     fun resolveOcrTapMode(

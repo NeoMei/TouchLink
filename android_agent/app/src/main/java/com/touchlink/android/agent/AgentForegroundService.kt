@@ -670,6 +670,10 @@ class AgentForegroundService : Service() {
             windowId = windowId,
             verifiedContact = resolvedContact,
         )
+        com.touchlink.android.wechat.validateWeChatWireLimits("WECHAT_CHAT_BACKFILL", payload)?.let { (code, reason) ->
+            reportBackfillOutcome("$code: $reason", isError = true)
+            return
+        }
         var ackObj: JSONObject? = null
         var errObj: Throwable? = null
         try {
@@ -827,6 +831,9 @@ class AgentForegroundService : Service() {
                 localVerificationId = sess.verificationId,
                 ack = ackObj,
                 error = errObj,
+                loadSettings = { SettingsStore(this@AgentForegroundService).load() },
+                saveSettings = { updated -> SettingsStore(this@AgentForegroundService).save(updated) },
+                nowMs = System.currentTimeMillis(),
             )
             if (eval.staleSessionIgnored) {
                 return@launch
@@ -836,20 +843,6 @@ class AgentForegroundService : Service() {
                 AgentRuntime.log("VFY", "联系人核验未获服务端确认 code=${eval.errorCode}")
                 reportVerifyOverlay(eval.reasonZh)
                 return@launch
-            }
-            if (!WeChatIsolationController.engine.isCurrentContactSession(sess.verificationId)) {
-                return@launch
-            }
-            if (!WeChatIsolationController.hasActiveManagedProfile(SettingsStore(this@AgentForegroundService).load().deviceId) &&
-                (eval.subscriptionId.isNotBlank() || (eval.bindingVersion != null && eval.bindingVersion > 0))
-            ) {
-                val store = SettingsStore(this@AgentForegroundService)
-                val cur = store.load()
-                val nextSub = eval.subscriptionId.ifBlank { cur.wechatCsSubscriptionId }
-                val nextVer = eval.bindingVersion ?: cur.wechatCsBindingVersion
-                if (nextSub != cur.wechatCsSubscriptionId || nextVer != cur.wechatCsBindingVersion) {
-                    store.save(cur.copy(wechatCsSubscriptionId = nextSub, wechatCsBindingVersion = nextVer))
-                }
             }
             val okMsg = "联系人已核验并获服务端确认，下一步返回私聊后点「接待」"
             AgentRuntime.setWechatContactVerifyStatus(okMsg)

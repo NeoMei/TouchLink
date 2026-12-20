@@ -1,7 +1,9 @@
 package com.touchlink.android.wechat
 
 import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.a11y.UiTreeExtractor
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.net.WsEventAckProtocol
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -2847,5 +2849,276 @@ class WeChatLiveReceptionTest {
         assertEquals(LiveReceptionStatus.ACTIVE, ocrThird.status)
         assertEquals(1, ocrThird.newlyQueuedCount)
         assertEquals("好的", live.peekNextPending()!!.contentText)
+    }
+
+    @Test
+    fun unmanagedFirstContactAckAtomicallySyncsGuardAndSettingsWhileConflictsExpireSwitchAndStaleFailSafely() {
+        var stored = AgentSettings(
+            deviceId = "dev_u1",
+            deviceToken = "tok_u1",
+            wechatDualModeSameDevice = true,
+            wechatCsCloneSlot = "primary",
+            wechatCsBoundName = "客服",
+            wechatCsBoundId = "wxid_cs_primary_01",
+            wechatCsSubscriptionId = "",
+            wechatCsBindingVersion = 0,
+        )
+        fun resetController(settings: AgentSettings = stored) {
+            WeChatIsolationController.clearManagedProfile(settings = settings)
+            WeChatIsolationController.disableLiveReception()
+            WeChatIsolationController.syncSettings(settings)
+        }
+        fun verifyContact(nowMs: Long, title: String = "林女士", wxid: String = "wxid_lin_1"): VerifiedContactSession {
+            val res = verifyThroughContinuousFlow(
+                guard = WeChatIsolationController.engine,
+                role = ContactVerificationRole.CUSTOMER,
+                primaryWechatId = "wxid_cs_primary_01",
+                chatTitle = title,
+                contactWechatId = wxid,
+                initialBody = listOf(node(10, text = "你好", bounds = intArrayOf(145, 240, 420, 300))),
+                baseTimeMs = nowMs,
+            )
+            assertTrue(res.reasonZh, res.ok)
+            return res.session!!
+        }
+
+        try {
+            resetController()
+            val s1 = verifyContact(10_000L)
+            val ack1 = JSONObject().put("ok", true).put("contact_verification_id", "cv_u1").put("subscription_id", "sub_u1").put("binding_version", 1)
+            val eval1 = WeChatIsolationController.confirmContactVerificationFromServer(
+                localVerificationId = s1.verificationId,
+                ack = ack1,
+                error = null,
+                loadSettings = { stored },
+                saveSettings = { stored = it },
+                nowMs = 10_500L,
+            )
+            assertTrue(eval1.reasonZh, eval1.ok)
+            assertEquals("sub_u1", stored.wechatCsSubscriptionId)
+            assertEquals(1, stored.wechatCsBindingVersion)
+            assertEquals("sub_u1", WeChatIsolationController.engine.getConfig().subscriptionId)
+            assertEquals(1, WeChatIsolationController.engine.getConfig().bindingVersion)
+
+            WeChatIsolationController.syncSettings(stored)
+            val returnChat = chatScreen("林女士", listOf(node(10, text = "你好", bounds = intArrayOf(145, 240, 420, 300))), nowMs = 10_600L)
+            val returnDec = WeChatIsolationController.engine.onWindowObservation(returnChat)
+            val liveRes = WeChatIsolationController.enableLiveReception(returnChat, returnDec, wsOnline = true, screenUnlocked = true)
+            assertEquals("${liveRes.errorCode}: ${liveRes.messageZh}", LiveReceptionStatus.ACTIVE, liveRes.status)
+
+            val sConflict = verifyContact(20_000L, title = "王女士", wxid = "wxid_wang_1")
+            val conflictAck = JSONObject().put("ok", true).put("contact_verification_id", "cv_c").put("subscription_id", "sub_other").put("binding_version", 2)
+            val conflictEval = WeChatIsolationController.confirmContactVerificationFromServer(
+                sConflict.verificationId, conflictAck, null, { stored }, { stored = it }, nowMs = 20_500L,
+            )
+            assertFalse(conflictEval.ok)
+            assertEquals("CONTACT_BINDING_CONFLICT", conflictEval.errorCode)
+            assertNull(WeChatIsolationController.engine.getActiveVerifiedContact(20_510L))
+            assertEquals("sub_u1", stored.wechatCsSubscriptionId)
+            assertEquals(1, stored.wechatCsBindingVersion)
+
+            val sExpired = verifyContact(30_000L, title = "周女士", wxid = "wxid_zhou_1")
+            val expiredEval = WeChatIsolationController.confirmContactVerificationFromServer(
+                sExpired.verificationId, ack1, null, { stored }, { stored = it }, nowMs = 30_000L + 400_000L,
+            )
+            assertFalse(expiredEval.ok)
+            assertEquals("CONTACT_SESSION_EXPIRED", expiredEval.errorCode)
+            assertNull(WeChatIsolationController.engine.getActiveVerifiedContact(30_400L))
+
+            val sSwitch = verifyContact(40_000L, title = "赵女士", wxid = "wxid_zhao_1")
+            stored = stored.copy(wechatCsBoundId = "wxid_other_cs")
+            val switchEval = WeChatIsolationController.confirmContactVerificationFromServer(
+                sSwitch.verificationId, ack1, null, { stored }, { stored = it }, nowMs = 40_500L,
+            )
+            assertFalse(switchEval.ok)
+            assertEquals("WECHAT_ACCOUNT_CHANGED", switchEval.errorCode)
+            assertEquals("sub_u1", stored.wechatCsSubscriptionId)
+            stored = stored.copy(wechatCsBoundId = "wxid_cs_primary_01")
+
+            resetController(stored)
+            val sOld = verifyContact(50_000L, title = "陈女士", wxid = "wxid_chen_1")
+            val sNew = verifyContact(51_000L, title = "刘女士", wxid = "wxid_liu_1")
+            val staleEval = WeChatIsolationController.confirmContactVerificationFromServer(
+                sOld.verificationId,
+                JSONObject().put("ok", true).put("contact_verification_id", "cv_old").put("subscription_id", "sub_stale").put("binding_version", 9),
+                null,
+                { stored },
+                { stored = it },
+                nowMs = 51_500L,
+            )
+            assertTrue(staleEval.staleSessionIgnored)
+            assertFalse(staleEval.ok)
+            assertTrue(WeChatIsolationController.engine.isCurrentContactSession(sNew.verificationId))
+            assertEquals("sub_u1", stored.wechatCsSubscriptionId)
+
+            val managedBefore = stored.copy(wechatCsSubscriptionId = "sub_unmanaged_keep", wechatCsBindingVersion = 3)
+            stored = managedBefore
+            WeChatIsolationController.applyManagedProfile(
+                WeChatManagedProfileState(
+                    active = true,
+                    deviceId = "dev_u1",
+                    subscriptionId = "sub_managed_9",
+                    bindingVersion = 9,
+                    cloneSlot = "primary",
+                    wechatId = "wxid_cs_primary_01",
+                    wechatAccountName = "受管客服",
+                ),
+                settings = stored,
+            )
+            val sManaged = verifyContact(60_000L, title = "吴女士", wxid = "wxid_wu_1")
+            val badManagedEval = WeChatIsolationController.confirmContactVerificationFromServer(
+                sManaged.verificationId,
+                JSONObject().put("ok", true).put("contact_verification_id", "cv_m_bad").put("subscription_id", "sub_evil").put("binding_version", 1),
+                null,
+                { stored },
+                { stored = it },
+                nowMs = 60_500L,
+            )
+            assertFalse(badManagedEval.ok)
+            assertEquals("CONTACT_BINDING_CONFLICT", badManagedEval.errorCode)
+            assertEquals(managedBefore, stored)
+            assertEquals("sub_managed_9", WeChatIsolationController.getActiveManagedProfile().subscriptionId)
+        } finally {
+            WeChatIsolationController.disableLiveReception()
+            WeChatIsolationController.clearManagedProfile()
+        }
+    }
+
+    @Test
+    fun localRawTextPreservesLongTailsForDedupAndRejectsOversizedPayloadsWithoutTruncation() {
+        val prefix = "A".repeat(250)
+        val longA = "${prefix}_TAIL_ALPHA"
+        val longB = "${prefix}_TAIL_BETA"
+        assertEquals(240, UiTreeExtractor.boundNodeText(longA, isPassword = false, maskPasswords = true, preserveFullText = false).length)
+        assertEquals("***", UiTreeExtractor.boundNodeText(longA, isPassword = true, maskPasswords = true, preserveFullText = true))
+        assertEquals(longA, UiTreeExtractor.boundNodeText(longA, isPassword = false, maskPasswords = true, preserveFullText = true))
+        assertEquals(200, UiTreeExtractor.boundNodeDesc(longB, preserveFullText = false).length)
+        assertEquals(longB, UiTreeExtractor.boundNodeDesc(longB, preserveFullText = true))
+
+        val guard = WeChatGuardEngine(WeChatIsolationConfig(sameDeviceDualMode = true, boundWechatId = "wxid_cs_primary_01"))
+        val meNodes = meTabNodes("wxid_cs_primary_01")
+        val meDec = guard.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 101,
+                nodeCount = meNodes.size,
+                nodes = meNodes,
+                nowMs = 80_000L,
+            )
+        )
+        assertTrue(meDec.allowed)
+
+        val backfillInput = WindowObservationInput(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            windowId = 101,
+            nodeCount = 5,
+            nodes = listOf(
+                node(1, text = "长文客户", bounds = intArrayOf(300, 60, 700, 120)),
+                node(2, text = longA, bounds = intArrayOf(145, 210, 780, 320)),
+                UiNodeSummary(3, "TextView", "", "", longB, intArrayOf(145, 350, 780, 460), emptyList()),
+                node(4, text = "", hint = "输入消息", cls = "EditText", bounds = intArrayOf(120, 880, 760, 960), flags = listOf("editable")),
+                node(5, text = "发送", cls = "Button", bounds = intArrayOf(800, 880, 960, 960), flags = listOf("clickable")),
+            ),
+            nowMs = 80_100L,
+        )
+        val backfillRes = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = backfillInput,
+            targetCustomerName = "长文客户",
+            guardDecision = guard.onWindowObservation(backfillInput),
+            expectedWechatId = "wxid_cs_primary_01",
+        )
+        assertTrue(backfillRes.errorReasonZh, backfillRes.ok)
+        assertEquals(2, backfillRes.inboundMessages.size)
+        assertEquals(longA, backfillRes.inboundMessages[0].text)
+        assertEquals(longB, backfillRes.inboundMessages[1].text)
+        assertNotEquals(backfillRes.inboundMessages[0].dedupeKey, backfillRes.inboundMessages[1].dedupeKey)
+        assertNotEquals(backfillRes.inboundMessages[0].sourceMsgId, backfillRes.inboundMessages[1].sourceMsgId)
+        val bkfWire = backfillRes.toWirePayload()
+        assertEquals(longA, bkfWire.getJSONArray("messages").getJSONObject(0).getString("content_text"))
+        assertEquals(longB, bkfWire.getJSONArray("messages").getJSONObject(1).getString("content_text"))
+
+        val oversizedBackfill = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = backfillInput,
+            targetCustomerName = "长文客户",
+            guardDecision = guard.onWindowObservation(backfillInput),
+            expectedWechatId = "wxid_cs_primary_01",
+            maxWireFrameBytes = 512,
+        )
+        assertFalse(oversizedBackfill.ok)
+        assertEquals("EVENT_PAYLOAD_TOO_LARGE", oversizedBackfill.errorCode)
+        assertTrue(oversizedBackfill.inboundMessages.isEmpty())
+
+        val v = verifyThroughContinuousFlow(
+            guard = guard,
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_primary_01",
+            chatTitle = "长文客户",
+            contactWechatId = "wxid_long_cust",
+            initialBody = listOf(node(10, text = longA, bounds = intArrayOf(145, 220, 780, 320))),
+            baseTimeMs = 90_000L,
+        )
+        assertTrue(v.ok)
+        assertNotNull(guard.confirmServerContactVerification(v.session!!.verificationId, "cv_long_1", "sub_long", 1))
+        val live = WeChatLiveReceptionEngine()
+        val enterScreen = chatScreen("长文客户", listOf(node(10, text = longA, bounds = intArrayOf(145, 220, 780, 320))), nowMs = 90_500L)
+        assertEquals(
+            LiveReceptionStatus.ACTIVE,
+            live.enable(enterScreen, guard.onWindowObservation(enterScreen), guard.getActiveVerifiedContact(enterScreen.nowMs), true, true).status,
+        )
+        val stepLong = live.step(
+            chatScreen(
+                "长文客户",
+                listOf(
+                    node(10, text = longA, bounds = intArrayOf(145, 220, 780, 320)),
+                    node(11, text = longB, bounds = intArrayOf(145, 350, 780, 450)),
+                ),
+                nowMs = 90_800L,
+            ),
+            guard.onWindowObservation(enterScreen.copy(nowMs = 90_800L)),
+            guard.getActiveVerifiedContact(90_800L),
+            true,
+            true,
+        )
+        assertEquals(1, stepLong.newlyQueuedCount)
+        assertEquals(longB, live.peekNextPending()!!.contentText)
+
+        val cappedLive = WeChatLiveReceptionEngine(maxWireFrameBytes = 512)
+        assertEquals(
+            LiveReceptionStatus.ACTIVE,
+            cappedLive.enable(enterScreen, guard.onWindowObservation(enterScreen), guard.getActiveVerifiedContact(enterScreen.nowMs), true, true).status,
+        )
+        val rejectedStep = cappedLive.step(
+            chatScreen(
+                "长文客户",
+                listOf(
+                    node(10, text = longA, bounds = intArrayOf(145, 220, 780, 320)),
+                    node(11, text = longB, bounds = intArrayOf(145, 350, 780, 450)),
+                ),
+                nowMs = 91_000L,
+            ),
+            guard.onWindowObservation(enterScreen.copy(nowMs = 91_000L)),
+            guard.getActiveVerifiedContact(91_000L),
+            true,
+            true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, rejectedStep.status)
+        assertEquals("EVENT_PAYLOAD_TOO_LARGE", rejectedStep.errorCode)
+        assertEquals(0, rejectedStep.newlyQueuedCount)
+        assertEquals(0, cappedLive.getPendingCount())
+
+        var threwFrameLimit = false
+        try {
+            WsEventAckProtocol.buildValidatedEventPushFrameText(
+                reqId = "evt_oversize",
+                eventType = "WECHAT_CHAT_LIVE",
+                payload = JSONObject().put("content_text", longB),
+                maxFrameBytes = 256,
+            )
+        } catch (e: IllegalStateException) {
+            threwFrameLimit = e.message.orEmpty().contains("EVENT_PAYLOAD_TOO_LARGE")
+        }
+        assertTrue(threwFrameLimit)
     }
 }

@@ -244,29 +244,172 @@ class WeChatGuardEngine(
         verifiedContactsByStableId[updated.stableContactId] = updated
     }
 
+    internal data class ServerContactConfirmOutcome(
+        val session: VerifiedContactSession? = null,
+        val staleSessionIgnored: Boolean = false,
+        val invalidated: Boolean = false,
+        val errorCode: String = "",
+        val reasonZh: String = "",
+    )
+
     fun confirmServerContactVerification(
         localVerificationId: String,
         serverVerificationId: String,
         subscriptionId: String = "",
         bindingVersion: Int? = null,
-    ): VerifiedContactSession? = synchronized(lock) {
+        nowMs: Long? = null,
+    ): VerifiedContactSession? = confirmServerContactVerificationDetailed(
+        localVerificationId = localVerificationId,
+        serverVerificationId = serverVerificationId,
+        subscriptionId = subscriptionId,
+        bindingVersion = bindingVersion,
+        nowMs = nowMs,
+        fillMissingConfigBinding = false,
+    ).session
+
+    internal fun confirmServerContactVerificationDetailed(
+        localVerificationId: String,
+        serverVerificationId: String,
+        subscriptionId: String = "",
+        bindingVersion: Int? = null,
+        nowMs: Long? = null,
+        fillMissingConfigBinding: Boolean = false,
+    ): ServerContactConfirmOutcome = synchronized(lock) {
         val cleanServerId = serverVerificationId.trim()
-        val sess = verifiedContactSession ?: return@synchronized null
-        if (cleanServerId.isEmpty() || sess.verificationId != localVerificationId) {
-            return@synchronized null
+        val cleanSub = subscriptionId.trim()
+        val cleanVer = bindingVersion?.takeIf { it > 0 }
+        val sess = verifiedContactSession
+        if (sess == null || localVerificationId.isBlank() || sess.verificationId != localVerificationId) {
+            return@synchronized ServerContactConfirmOutcome(
+                staleSessionIgnored = true,
+                errorCode = "STALE_SESSION_IGNORED",
+            )
         }
-        if (inAppAccountSwitched || currentSource != WeChatWindowSource.PRIMARY_VERIFIED) {
-            return@synchronized null
+        if (cleanServerId.isEmpty()) {
+            return@synchronized ServerContactConfirmOutcome(
+                errorCode = "CONTACT_VERIFICATION_ID_MISSING",
+            )
         }
+        val expectedBoundId = config.boundWechatId.trim()
+        if (inAppAccountSwitched ||
+            currentSource != WeChatWindowSource.PRIMARY_VERIFIED ||
+            verifiedPrimaryWechatId.isBlank() ||
+            expectedBoundId.isBlank() ||
+            sess.primaryWechatId != verifiedPrimaryWechatId ||
+            verifiedPrimaryWechatId != expectedBoundId
+        ) {
+            val accountSwitched = inAppAccountSwitched ||
+                verifiedPrimaryWechatId != expectedBoundId ||
+                sess.primaryWechatId != expectedBoundId
+            if (accountSwitched) {
+                clearPrimaryVerificationLocked()
+            } else {
+                clearContactVerificationLocked()
+            }
+            return@synchronized ServerContactConfirmOutcome(
+                invalidated = true,
+                errorCode = if (accountSwitched) "WECHAT_ACCOUNT_CHANGED" else "WECHAT_PRIMARY_UNVERIFIED",
+                reasonZh = "主微信账号或核验状态已变更，已使本次联系人回执失效，请重新核验",
+            )
+        }
+        if (nowMs != null) {
+            val proofWinId = verifiedPrimaryWindowId ?: sess.windowId
+            val freshMe = hasFreshMeTabProofLocked(nowMs, proofWinId)
+            if (!freshMe || nowMs < sess.verifiedAtMs || nowMs > sess.expiresAtMs) {
+                if (!freshMe) {
+                    clearPrimaryVerificationLocked()
+                } else {
+                    clearContactVerificationLocked()
+                }
+                return@synchronized ServerContactConfirmOutcome(
+                    invalidated = true,
+                    errorCode = "CONTACT_SESSION_EXPIRED",
+                    reasonZh = "联系人本地核验会话已过期，请重新核验联系人资料页",
+                )
+            }
+        }
+        val cfgSub = config.subscriptionId.trim()
+        val sessSub = sess.subscriptionId.trim()
+        val cfgVer = config.bindingVersion?.takeIf { it > 0 }
+        val sessVer = sess.bindingVersion?.takeIf { it > 0 }
+        if ((cfgSub.isNotEmpty() && cleanSub.isNotEmpty() && cleanSub != cfgSub) ||
+            (sessSub.isNotEmpty() && cleanSub.isNotEmpty() && cleanSub != sessSub) ||
+            (cfgVer != null && cleanVer != null && cleanVer != cfgVer) ||
+            (sessVer != null && cleanVer != null && cleanVer != sessVer)
+        ) {
+            clearContactVerificationLocked()
+            return@synchronized ServerContactConfirmOutcome(
+                invalidated = true,
+                errorCode = "CONTACT_BINDING_CONFLICT",
+                reasonZh = "服务端返回的实例绑定信息与当前已知配置冲突，已使本次核验失效，请重新同步并核验",
+            )
+        }
+        val nextSub = cfgSub.ifBlank { sessSub.ifBlank { cleanSub } }
+        val nextVer = cfgVer ?: sessVer ?: cleanVer
         val updated = sess.copy(
             serverVerificationId = cleanServerId,
-            subscriptionId = subscriptionId.trim().ifBlank { sess.subscriptionId },
-            bindingVersion = bindingVersion?.takeIf { it > 0 } ?: sess.bindingVersion,
+            subscriptionId = nextSub,
+            bindingVersion = nextVer,
         )
         verifiedContactSession = updated
         verifiedContactsByStableId.clear()
         verifiedContactsByStableId[updated.stableContactId] = updated
-        updated
+        if (fillMissingConfigBinding) {
+            val mergedCfgSub = cfgSub.ifBlank { nextSub }
+            val mergedCfgVer = cfgVer ?: nextVer
+            if (mergedCfgSub != cfgSub || mergedCfgVer != cfgVer) {
+                config = config.copy(
+                    subscriptionId = mergedCfgSub,
+                    bindingVersion = mergedCfgVer,
+                )
+            }
+        }
+        ServerContactConfirmOutcome(session = updated)
+    }
+
+    internal fun invalidateCurrentContactSessionIfMatches(
+        localVerificationId: String,
+        clearPrimary: Boolean = false,
+    ): Boolean = synchronized(lock) {
+        val sess = verifiedContactSession ?: return@synchronized false
+        if (localVerificationId.isBlank() || sess.verificationId != localVerificationId) {
+            return@synchronized false
+        }
+        if (clearPrimary) {
+            clearPrimaryVerificationLocked()
+        } else {
+            clearContactVerificationLocked()
+        }
+        true
+    }
+
+    internal fun fillMissingConfigBindingForConfirmedSession(
+        localVerificationId: String,
+        subscriptionId: String,
+        bindingVersion: Int?,
+    ): Boolean = synchronized(lock) {
+        val sess = verifiedContactSession ?: return@synchronized false
+        if (localVerificationId.isBlank() || sess.verificationId != localVerificationId || sess.serverVerificationId.isBlank()) {
+            return@synchronized false
+        }
+        val cfgSub = config.subscriptionId.trim()
+        val cfgVer = config.bindingVersion?.takeIf { it > 0 }
+        val cleanSub = subscriptionId.trim()
+        val cleanVer = bindingVersion?.takeIf { it > 0 }
+        if ((cfgSub.isNotEmpty() && cleanSub.isNotEmpty() && cleanSub != cfgSub) ||
+            (cfgVer != null && cleanVer != null && cleanVer != cfgVer)
+        ) {
+            return@synchronized false
+        }
+        val mergedSub = cfgSub.ifBlank { cleanSub }
+        val mergedVer = cfgVer ?: cleanVer
+        if (mergedSub != cfgSub || mergedVer != cfgVer) {
+            config = config.copy(
+                subscriptionId = mergedSub,
+                bindingVersion = mergedVer,
+            )
+        }
+        true
     }
 
     fun setOsWindowUserIsolationSupported(supported: Boolean) = synchronized(lock) {

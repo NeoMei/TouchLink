@@ -121,6 +121,22 @@ object UiTreeExtractor {
     private const val MAX_RAW_CANDIDATES = 1400
     private val snapshotSeq = AtomicLong(1L)
 
+    internal fun boundNodeText(
+        rawText: String,
+        isPassword: Boolean,
+        maskPasswords: Boolean,
+        preserveFullText: Boolean,
+    ): String = when {
+        isPassword && maskPasswords && rawText.isNotEmpty() -> "***"
+        !preserveFullText && rawText.length > 240 -> rawText.take(240)
+        else -> rawText
+    }
+
+    internal fun boundNodeDesc(
+        rawDesc: String,
+        preserveFullText: Boolean,
+    ): String = if (!preserveFullText && rawDesc.length > 200) rawDesc.take(200) else rawDesc
+
     fun nextSnapshotId(): String = "snap_${snapshotSeq.getAndIncrement()}"
 
     /**
@@ -214,6 +230,7 @@ object UiTreeExtractor {
         imeVisible: Boolean = false,
         imeBounds: IntArray? = null,
         rotation: Int = 0,
+        preserveFullText: Boolean = false,
     ): UiTreeSnapshot {
         val safeW = max(1, screenW)
         val safeH = max(1, screenH)
@@ -301,13 +318,9 @@ object UiTreeExtractor {
 
                 val isPassword = node.isPassword
                 val rawText = node.text?.toString()?.trim().orEmpty()
-                val text = when {
-                    isPassword && maskPasswords && rawText.isNotEmpty() -> "***"
-                    rawText.length > 240 -> rawText.take(240)
-                    else -> rawText
-                }
+                val text = boundNodeText(rawText, isPassword, maskPasswords, preserveFullText)
                 val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
-                val desc = if (rawDesc.length > 200) rawDesc.take(200) else rawDesc
+                val desc = boundNodeDesc(rawDesc, preserveFullText)
                 val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     node.hintText?.toString()?.trim().orEmpty().take(64)
                 } else ""

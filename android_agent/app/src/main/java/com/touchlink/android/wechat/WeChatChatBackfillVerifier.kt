@@ -885,6 +885,7 @@ object WeChatChatBackfillVerifier {
         alreadyCapturedKeys: Set<String> = emptySet(),
         verifiedContact: VerifiedContactSession? = null,
         priorViewportsByScope: Map<String, List<List<BackfillContextItem>>> = emptyMap(),
+        maxWireFrameBytes: Int = WECHAT_MAX_EVENT_FRAME_BYTES,
     ): ChatBackfillExtractResult {
         val target = targetCustomerName.trim()
         val preErr = checkCommonPreconditions(
@@ -923,6 +924,7 @@ object WeChatChatBackfillVerifier {
             rawNodes = input.nodes,
             verifiedContact = verifiedContact,
             priorViewportsByScope = priorViewportsByScope,
+            maxWireFrameBytes = maxWireFrameBytes,
         )
     }
 
@@ -1862,6 +1864,7 @@ object WeChatChatBackfillVerifier {
         rawNodes: List<UiNodeSummary> = emptyList(),
         verifiedContact: VerifiedContactSession? = null,
         priorViewportsByScope: Map<String, List<List<BackfillContextItem>>> = emptyMap(),
+        maxWireFrameBytes: Int = WECHAT_MAX_EVENT_FRAME_BYTES,
     ): ChatBackfillExtractResult {
         val parsed = parseVisiblePrivateChat(
             boxes = boxes,
@@ -2071,7 +2074,7 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        return ChatBackfillExtractResult(
+        val result = ChatBackfillExtractResult(
             ok = true,
             targetCustomerName = targetCustomerName,
             observedHeaderTitle = parsed.observedHeaderTitle,
@@ -2085,6 +2088,27 @@ object WeChatChatBackfillVerifier {
             scopeKey = scopeKey,
             viewportItems = viewportContextItems,
         )
+        val wireErr = validateWeChatWireLimits(
+            eventType = "WECHAT_CHAT_BACKFILL",
+            payload = result.toWirePayload(verifiedContact = verifiedContact),
+            maxFrameBytes = maxWireFrameBytes,
+        )
+        if (wireErr != null) {
+            return ChatBackfillExtractResult(
+                ok = false,
+                errorCode = wireErr.first,
+                errorReasonZh = wireErr.second,
+                targetCustomerName = targetCustomerName,
+                observedHeaderTitle = parsed.observedHeaderTitle,
+                sourceMode = sourceMode,
+                verifiedWechatId = verifiedWechatId,
+                skippedSelfCount = skippedSelf,
+                skippedSystemCount = skippedSystem,
+                verifiedStableContactId = resolvedStableContactId,
+                scopeKey = scopeKey,
+            )
+        }
+        return result
     }
 
     internal fun isGroupHeaderTitle(title: String?): Boolean {
