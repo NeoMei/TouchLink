@@ -530,13 +530,15 @@ class WeChatCsCustomer(Base):
     """Per-customer state for WeChat CS: human takeover muting, tags, and duplicate-reply protection."""
 
     __tablename__ = "wechat_cs_customers"
-    __table_args__ = (UniqueConstraint("subscription_id", "customer_name", name="uq_wechat_cs_sub_customer"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("csc"))
     subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
     customer_name: Mapped[str] = mapped_column(String(128), index=True)
     customer_key: Mapped[str] = mapped_column(String(128), default="", index=True)
+    stable_contact_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    stable_contact_verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    stable_contact_binding_version: Mapped[int] = mapped_column(Integer, default=0)
     is_group: Mapped[bool] = mapped_column(Boolean, default=False)
     tags_json: Mapped[list[str]] = mapped_column(JSON, default=list)
     human_takeover: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
@@ -691,6 +693,7 @@ class WeChatCsRelaySession(Base):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
     round_seq: Mapped[int] = mapped_column(Integer, index=True)
     handle_code: Mapped[str] = mapped_column(String(16), index=True)
+    client_request_id: Mapped[str] = mapped_column(String(128), default="", index=True)
     customer_id: Mapped[str] = mapped_column(String(36), index=True)
     customer_name: Mapped[str] = mapped_column(String(128), index=True)
     operator_id: Mapped[str] = mapped_column(String(64), default="")
@@ -761,3 +764,34 @@ class WeChatCsOperatorMessage(Base):
     # recorded | ui_displayed | failed | unknown | queued_local_pilot
     meta_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class WeChatCsOperatorPairing(Base):
+    """Time-limited, single-use operator pairing record backed by device-side contact verification."""
+
+    __tablename__ = "wechat_cs_operator_pairings"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("opair"))
+    subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    code_hash: Mapped[str] = mapped_column(String(128), index=True)
+    pairing_code_masked: Mapped[str] = mapped_column(String(32), default="")
+    binding_version: Mapped[int] = mapped_column(Integer, default=1)
+    expected_operator_display_name: Mapped[str] = mapped_column(String(128), default="")
+    expected_operator_wechat_id: Mapped[str] = mapped_column(String(128), default="")
+    status: Mapped[str] = mapped_column(String(32), default="pending", index=True)
+    # pending | device_verified | blocked_unverified | confirmed | expired | invalidated
+    observed_sender_name: Mapped[str] = mapped_column(String(128), default="")
+    observed_sender_wechat_id: Mapped[str] = mapped_column(String(128), default="")
+    observed_stable_contact_key: Mapped[str] = mapped_column(String(160), default="")
+    observed_device_id: Mapped[str] = mapped_column(String(64), default="")
+    observed_clone_slot: Mapped[str] = mapped_column(String(24), default="")
+    observed_identity_confidence: Mapped[str] = mapped_column(String(32), default="unverified")
+    verification_gap: Mapped[str] = mapped_column(Text, default="")
+    test_notice_id: Mapped[str] = mapped_column(String(36), default="")
+    test_notice_status: Mapped[str] = mapped_column(String(32), default="none")
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

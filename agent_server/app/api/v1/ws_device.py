@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import time
+from typing import Any
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
@@ -16,6 +17,17 @@ from app.db.models import Device, infer_device_type, utcnow
 logger = logging.getLogger("agent_server.ws_device")
 
 router = APIRouter(tags=["device-ws"])
+_bg_event_tasks: set[asyncio.Task[Any]] = set()
+
+
+def _on_bg_event_task_done(task: asyncio.Task[Any]) -> None:
+    _bg_event_tasks.discard(task)
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    if exc is not None:
+        logger.warning("Background device event task failed: %s", exc)
 
 
 @router.websocket("/ws/v1/device")
@@ -135,6 +147,7 @@ async def device_ws_endpoint(
                         device_id,
                         protocol_version=reg.protocol_version,
                         supported_methods=reg.supported_methods,
+                        capabilities=reg.capabilities,
                         firmware_version=reg.firmware_version,
                         reset_reason=reg.reset_reason,
                         min_free_heap=reg.min_free_heap,
@@ -176,6 +189,8 @@ async def device_ws_endpoint(
                     session_obj.uptime_s = hb.uptime_s
                     session_obj.min_free_heap = hb.min_free_heap
                     session_obj.rssi = hb.rssi
+                    if hb.capabilities:
+                        session_obj.capabilities = list(hb.capabilities)
                     if hb.firmware_version:
                         session_obj.firmware_version = hb.firmware_version
 
@@ -220,9 +235,76 @@ async def device_ws_endpoint(
                         if resumed_from_pause:
                             dispatcher.request_dispatch()
 
-                elif method == "event.push":
+                elif method in ("event.push", "event.pushEventWithAck"):
                     evt = DeviceEventPush.model_validate(params)
-                    await dispatcher.handle_device_event(device_id, evt.type, evt.payload)
+                    if evt.type == "WECHAT_CHAT_LIVE":
+                        acked = False
+
+                        async def _send_live_ack(res_payload: dict[str, Any]) -> None:
+                            nonlocal acked
+                            if req_id and not acked:
+                                acked = True
+                                await ws_hub.send_raw(
+                                    device_id,
+                                    {"jsonrpc": "2.0", "id": req_id, "result": res_payload},
+                                )
+
+                        async def _run_live_event() -> None:
+                            try:
+                                evt_res = await dispatcher.handle_device_event(
+                                    device_id,
+                                    evt.type,
+                                    evt.payload,
+                                    ack_sender=_send_live_ack,
+                                )
+                                if req_id and not acked:
+                                    await _send_live_ack(
+                                        evt_res
+                                        if isinstance(evt_res, dict)
+                                        else {
+                                            "ok": False,
+                                            "accepted": False,
+                                            "error_code": "LIVE_CHAT_UNHANDLED",
+                                            "error_detail": "实时消息未能受理，请重试",
+                                            "recovery_hint": "实时消息未能受理，请重试",
+                                        }
+                                    )
+                            except Exception as exc:
+                                logger.warning("Ordered WECHAT_CHAT_LIVE handler failed for device %s: %s", device_id, exc)
+                                if req_id and not acked:
+                                    await _send_live_ack(
+                                        {
+                                            "ok": False,
+                                            "accepted": False,
+                                            "error_code": "LIVE_CHAT_SERVER_ERROR",
+                                            "error_detail": f"服务端处理实时消息异常，请稍后重试 ({exc})",
+                                            "recovery_hint": "请稍后重试或重新核验当前联系人",
+                                        }
+                                    )
+
+                        if not ws_hub.enqueue_session_job(device_id, session_obj, _run_live_event):
+                            await _safe_send_error(ws_hub, device_id, req_id, -32010, "Session disconnected")
+                    elif evt.type in ("NOTIFICATION_RECEIVED", "WECHAT_OPERATOR_COMMAND"):
+                        # Offload so notification-triggered RPC sends back to this device never deadlock the WS receive loop.
+                        task = asyncio.create_task(dispatcher.handle_device_event(device_id, evt.type, evt.payload))
+                        _bg_event_tasks.add(task)
+                        task.add_done_callback(_on_bg_event_task_done)
+                        if req_id:
+                            await ws_hub.send_raw(
+                                device_id,
+                                {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "queued": True}},
+                            )
+                    else:
+                        evt_res = await dispatcher.handle_device_event(device_id, evt.type, evt.payload)
+                        if req_id:
+                            await ws_hub.send_raw(
+                                device_id,
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "result": evt_res if isinstance(evt_res, dict) else {"ok": True},
+                                },
+                            )
 
                 elif method == "device.ping":
                     if req_id:

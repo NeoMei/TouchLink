@@ -11,7 +11,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import aiosmtplib
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.callbacks.webhook import WebhookDispatcher
@@ -482,34 +482,170 @@ async def generate_official_agent_reply(
 # ==================== Customer CRM State, History & Anti-Duplicate ====================
 
 
+_WECHAT_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{3,63}$")
+
+
+class AmbiguousCustomerError(ValueError):
+    pass
+
+
+class CustomerIdentityConflictError(ValueError):
+    pass
+
+
+def is_valid_wechat_id(raw: str) -> bool:
+    clean = (raw or "").strip()
+    if not clean or "*" in clean or "..." in clean or "…" in clean:
+        return False
+    return bool(_WECHAT_ID_RE.match(clean))
+
+
+def parse_customer_ref(customer_ref: str) -> str:
+    raw = (customer_ref or "").strip()
+    if not raw:
+        return ""
+    if not raw.startswith("stable:"):
+        raise CustomerIdentityConflictError("INVALID_CUSTOMER_REF: customer_ref 必须以 stable: 开头并携带完整微信号")
+    stable_id = raw[len("stable:"):].strip()
+    if not is_valid_wechat_id(stable_id):
+        raise CustomerIdentityConflictError("INVALID_CUSTOMER_REF: customer_ref 中的微信号无效")
+    return stable_id
+
+
 async def get_or_create_customer(
     session: AsyncSession,
     *,
     sub: ServiceSubscription,
-    customer_name: str,
+    customer_name: str = "",
+    customer_id: str = "",
+    stable_contact_id: str = "",
+    customer_ref: str = "",
     is_group: bool = False,
+    allow_create: bool = True,
+    verified_stable_contact: bool = False,
 ) -> WeChatCsCustomer:
-    cname = (customer_name or "微信客户").strip() or "微信客户"
-    res = await session.execute(
-        select(WeChatCsCustomer).where(
-            WeChatCsCustomer.subscription_id == sub.id,
-            WeChatCsCustomer.customer_name == cname,
+    ref_stable = parse_customer_ref(customer_ref)
+    target_stable = (stable_contact_id or "").strip()
+    if ref_stable:
+        if target_stable and target_stable != ref_stable:
+            raise CustomerIdentityConflictError("CUSTOMER_REF_MISMATCH: customer_ref 与 stable_contact_id 不一致")
+        target_stable = ref_stable
+    cname = (customer_name or "").strip()
+    cid = (customer_id or "").strip()
+    if cid:
+        cust = await session.get(WeChatCsCustomer, cid)
+        if cust is not None and cust.subscription_id == sub.id:
+            existing_stable = (cust.stable_contact_id or "").strip()
+            if target_stable and existing_stable and existing_stable != target_stable:
+                raise CustomerIdentityConflictError("STABLE_CONTACT_CONFLICT: 客户稳定微信号冲突，禁止覆盖")
+            if cname and not verified_stable_contact and cust.customer_name.strip().lower() != cname.lower():
+                raise CustomerIdentityConflictError("CUSTOMER_TARGET_MISMATCH: 目标客户名称与指定记录不符")
+            if is_group and not cust.is_group:
+                cust.is_group = True
+            return cust
+        if not allow_create:
+            raise LookupError("CUSTOMER_NOT_FOUND")
+    if target_stable:
+        rows = list(
+            (
+                await session.execute(
+                    select(WeChatCsCustomer).where(
+                        WeChatCsCustomer.subscription_id == sub.id,
+                        WeChatCsCustomer.stable_contact_id == target_stable,
+                    )
+                )
+            ).scalars().all()
         )
-    )
-    cust = res.scalar_one_or_none()
-    if cust is None:
+        if len(rows) > 1:
+            raise AmbiguousCustomerError(f"AMBIGUOUS_CUSTOMER: 存在多条微信号为 {target_stable} 的客户记录")
+        if len(rows) == 1:
+            cust = rows[0]
+            if cname:
+                if verified_stable_contact:
+                    cust.customer_name = cname
+                elif cust.customer_name.strip().lower() != cname.lower():
+                    raise CustomerIdentityConflictError(
+                        f"CUSTOMER_TARGET_MISMATCH: 目标名称「{cname}」与微信号 {target_stable} 已核实客户「{cust.customer_name}」不符"
+                    )
+            if is_group and not cust.is_group:
+                cust.is_group = True
+            return cust
+        if not allow_create:
+            raise LookupError("CUSTOMER_NOT_FOUND")
+        eff_cname = cname or target_stable
+        if cname:
+            same_name_rows = list(
+                (
+                    await session.execute(
+                        select(WeChatCsCustomer).where(
+                            WeChatCsCustomer.subscription_id == sub.id,
+                            func.lower(WeChatCsCustomer.customer_name) == cname.lower(),
+                        )
+                    )
+                ).scalars().all()
+            )
+            if len(same_name_rows) == 1:
+                cand = same_name_rows[0]
+                if not (cand.stable_contact_id or "").strip() and not cand.stable_contact_verified and verified_stable_contact:
+                    cand.customer_name = eff_cname
+                    cand.stable_contact_id = target_stable
+                    cand.stable_contact_verified = True
+                    cand.stable_contact_binding_version = int(getattr(sub, "binding_version", 1) or 1)
+                    cand.customer_key = f"wxid:{target_stable}"
+                    if is_group and not cand.is_group:
+                        cand.is_group = True
+                    await session.flush()
+                    return cand
+        cur_bv = int(getattr(sub, "binding_version", 1) or 1)
         cust = WeChatCsCustomer(
             subscription_id=sub.id,
             user_id=sub.user_id,
-            customer_name=cname,
+            customer_name=eff_cname,
+            customer_key=f"wxid:{target_stable}" if verified_stable_contact else "",
+            stable_contact_id=target_stable if verified_stable_contact else "",
+            stable_contact_verified=bool(verified_stable_contact),
+            stable_contact_binding_version=cur_bv if verified_stable_contact else 0,
             is_group=bool(is_group),
             tags_json=[],
             human_takeover=False,
         )
         session.add(cust)
         await session.flush()
-    elif is_group and not cust.is_group:
-        cust.is_group = True
+        return cust
+    eff_cname = cname or ("微信客户" if allow_create else "")
+    if not eff_cname:
+        raise ValueError("CUSTOMER_NAME_REQUIRED: 缺少客户名称或 customer_ref")
+    matches = list(
+        (
+            await session.execute(
+                select(WeChatCsCustomer).where(
+                    WeChatCsCustomer.subscription_id == sub.id,
+                    func.lower(WeChatCsCustomer.customer_name) == eff_cname.lower(),
+                )
+            )
+        ).scalars().all()
+    )
+    if len(matches) > 1:
+        raise AmbiguousCustomerError(
+            f"AMBIGUOUS_CUSTOMER: 存在 {len(matches)} 位同名客户「{eff_cname}」，禁止按昵称匹配，请使用 customer_ref='stable:'+微信号"
+        )
+    if len(matches) == 1:
+        cust = matches[0]
+        if is_group and not cust.is_group:
+            cust.is_group = True
+        return cust
+    if not allow_create:
+        raise LookupError("CUSTOMER_NOT_FOUND")
+    cust = WeChatCsCustomer(
+        subscription_id=sub.id,
+        user_id=sub.user_id,
+        customer_name=eff_cname,
+        is_group=bool(is_group),
+        tags_json=[],
+        human_takeover=False,
+    )
+    session.add(cust)
+    await session.flush()
     return cust
 
 

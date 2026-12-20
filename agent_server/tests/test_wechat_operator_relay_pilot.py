@@ -943,3 +943,350 @@ async def test_operator_relay_ambiguous_offline_unknown_and_rebind_invalidates(r
     ).json()
     assert stale_after_rebind["ok"] is False
     assert stale_after_rebind["error_code"] == "STALE_HANDLE"
+
+
+class _RoutingSimulatedAndroidWs(_SimulatedAndroidWs):
+    """Simulated Android phone tracking exact chat target selected via search."""
+
+    def __init__(self, hub: Any, device_id: str) -> None:
+        super().__init__(hub, device_id, chat_title="")
+        self.sent_records: list[tuple[str, str]] = []
+        self.current_target = ""
+
+    async def send_json(self, payload: dict[str, Any]) -> None:
+        method = payload.get("method", "")
+        params = payload.get("params") or {}
+        if method == "action.exec":
+            act = params.get("action") or {}
+            atype = act.get("type")
+            if atype == "set_text":
+                txt = str(act.get("text") or "")
+                if self.stage == "search":
+                    self.current_target = txt
+                    self.chat_title = txt
+                elif self.stage == "chat":
+                    self.sent_records.append((self.current_target, txt))
+        await super().send_json(payload)
+
+
+@pytest.mark.asyncio
+async def test_notification_operator_receipt_pagination_gap_and_guards(relay_env):
+    from app.services.wechat_operator_relay import (
+        _format_history_receipt,
+        build_customer_history_report,
+        send_operator_receipt,
+    )
+
+    sub_id = relay_env["sub_id"]
+    db: DatabaseManager = relay_env["db"]
+    hub = relay_env["ws_hub"]
+
+    await _enable_simulated_operator(relay_env, allow_sim=True)
+
+    # Seed 10 history events for fictional inventory inquiry customer 林小姐 + handle 002
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        assert sub is not None
+        cust = WeChatCsCustomer(
+            subscription_id=sub_id,
+            user_id=sub.user_id,
+            customer_name="林小姐",
+            customer_key="cust_lin_inv",
+            human_takeover=False,
+        )
+        session.add(cust)
+        await session.flush()
+
+        for idx in range(1, 11):
+            is_cust = idx % 2 == 1
+            body = (
+                "请问A12型号黑色风衣现在还有库存吗？"
+                if idx == 1
+                else (f"库存追问第{idx}条：M码今天能发吗？" if is_cust else f"客服同步第{idx}条：正在核实A12仓库库存。")
+            )
+            session.add(
+                WeChatCsInboundEvent(
+                    subscription_id=sub_id,
+                    user_id=sub.user_id,
+                    tenant_id=sub.tenant_id,
+                    seq=100 + idx,
+                    event_type="inbound_message" if is_cust else "outbound_status",
+                    customer_id="cust_lin_inv",
+                    customer_name="林小姐",
+                    content_text=body,
+                    source_msg_id=f"inv_hist_{idx}",
+                    dedupe_key=f"inv_hist_dk_{idx}",
+                    direction="inbound" if is_cust else "outbound",
+                )
+            )
+
+        handle = await issue_relay_handle(
+            session,
+            sub=sub,
+            customer_name="林小姐",
+            round_seq_hint=2,
+        )
+        assert handle.handle_code == "002"
+        await session.commit()
+
+        # Verify bounded window gap note when total events exceed read window
+        bounded = await build_customer_history_report(
+            session,
+            sub=sub,
+            cust=cust,
+            limit=4,
+            page=1,
+            page_size=2,
+        )
+        assert "older_events_beyond_window" in bounded["gaps"]
+        bounded_text = _format_history_receipt("002", bounded)
+        assert "缺口说明" in bounded_text
+        assert "第 1/2 页" in bounded_text
+
+    phone = _RoutingSimulatedAndroidWs(hub, "dev-cs-01")
+    await phone.attach()
+    try:
+        def _op_payload(src_id: str, *, confidence: str = "simulated", wxid: str = "wxid_wang_mgr") -> dict[str, Any]:
+            return {
+                "clone_slot": "primary",
+                "sender_wechat_id": wxid,
+                "source_msg_id": src_id,
+                "identity_confidence": confidence,
+            }
+
+        # 1. Manager sends "接管 002" via device notification pipeline -> delivered to 王经理
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="接管 002",
+            payload=_op_payload("notif_tk_002"),
+            ws_hub=hub,
+        )
+        assert len(phone.sent_records) == 1
+        assert phone.sent_records[0][0] == "王经理"
+        assert "002" in phone.sent_records[0][1]
+        assert "林小姐" in phone.sent_records[0][1]
+
+        # 2. Replay same notification -> idempotent, ZERO extra sends to phone
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="接管 002",
+            payload=_op_payload("notif_tk_002"),
+            ws_hub=hub,
+        )
+        assert len(phone.sent_records) == 1
+
+        # 3. Manager sends "记录 002" -> page 1/2 delivered to 王经理 (earliest 6 chronological msgs)
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="记录 002",
+            payload=_op_payload("notif_hist_p1"),
+            ws_hub=hub,
+        )
+        assert len(phone.sent_records) == 2
+        assert phone.sent_records[1][0] == "王经理"
+        assert "第 1/2 页" in phone.sent_records[1][1]
+        assert "记录 002 2" in phone.sent_records[1][1]
+        assert "请问A12型号黑色风衣现在还有库存吗？" in phone.sent_records[1][1]
+
+        # 4. Manager sends "记录 002 2" -> page 2/2 delivered to 王经理 (latest 4 msgs)
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="记录 002 2",
+            payload=_op_payload("notif_hist_p2"),
+            ws_hub=hub,
+        )
+        assert len(phone.sent_records) == 3
+        assert phone.sent_records[2][0] == "王经理"
+        assert "第 2/2 页" in phone.sent_records[2][1]
+        assert "库存追问第9条" in phone.sent_records[2][1]
+
+        # 5. Manager replies "回 002 ..." -> customer gets pure body AND 王经理 gets confirmation receipt
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="回 002 仓库刚核实A12黑色还有12件现货。",
+            payload=_op_payload("notif_rep_002"),
+            ws_hub=hub,
+        )
+        assert len(phone.sent_records) == 5
+        assert phone.sent_records[3] == ("林小姐", "仓库刚核实A12黑色还有12件现货。")
+        assert phone.sent_records[4][0] == "王经理"
+        assert "002" in phone.sent_records[4][1]
+        assert "已在客服微信界面显示" in phone.sent_records[4][1]
+
+        # 6. Manager releases "交还 002" -> 王经理 receives release receipt
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="交还 002",
+            payload=_op_payload("notif_rel_002"),
+            ws_hub=hub,
+        )
+        assert len(phone.sent_records) == 6
+        assert phone.sent_records[5][0] == "王经理"
+        assert "交还" in phone.sent_records[5][1]
+
+        # 7. Unverified/spoofed operator identity MUST NOT trigger receipt delivery or handle action
+        await record_device_notification_event(
+            db,
+            device_id="dev-cs-01",
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="记录 002",
+            payload=_op_payload("notif_spoof_002", confidence="unverified", wxid=""),
+            ws_hub=hub,
+        )
+        assert len(phone.sent_records) == 6
+
+        # 8. Stale binding_version in send_operator_receipt MUST fail closed and send nothing
+        async with db.session_factory() as session:
+            sub = await session.get(ServiceSubscription, sub_id)
+            assert sub is not None
+        stale_rcpt = await send_operator_receipt(
+            db,
+            hub,
+            sub=sub,
+            operator_id="op_wang",
+            handle_code="002",
+            text="不应发出的陈旧版本回执",
+            deliver_to_device=True,
+            receipt_source_msg_id="rcpt_stale_guard_1",
+            expected_binding_version=int(sub.binding_version or 1) + 99,
+        )
+        assert stale_rcpt["delivery_status"] == "failed"
+        assert stale_rcpt["error_code"] == "BINDING_VERSION_MISMATCH"
+        assert len(phone.sent_records) == 6
+
+        # 9. Customer chat NEVER received any internal commands or operator receipts
+        cust_texts = [txt for target, txt in phone.sent_records if target == "林小姐"]
+        assert cust_texts == ["仓库刚核实A12黑色还有12件现货。"]
+    finally:
+        await phone.detach()
+
+
+@pytest.mark.asyncio
+async def test_real_device_ws_backfill_contract_in_relay_pilot(relay_env):
+    import websockets
+    from app.core.security import hash_secret
+
+    db: DatabaseManager = relay_env["db"]
+    sub_id = relay_env["sub_id"]
+    c = relay_env["client"]
+    hdr = relay_env["hdr"]
+    mcp_hdr = relay_env["mcp_hdr"]
+    base_url = str(c.base_url).replace("http://", "ws://")
+
+    # Configure cs wechat_id matching real-device primary account & assign dev token
+    dev_tok = "tok_op16_relay"
+    async with db.session_factory() as session:
+        dev = await session.get(Device, "dev-cs-01")
+        assert dev is not None
+        dev.token_hash = hash_secret(dev_tok)
+        sub = await session.get(ServiceSubscription, sub_id)
+        assert sub is not None
+        sub.wechat_id = "wxid_cs_north"
+        await session.commit()
+
+    async with websockets.connect(
+        f"{base_url}/ws/v1/device?device_id=dev-cs-01",
+        additional_headers={"Authorization": f"Bearer {dev_tok}"},
+    ) as ws:
+        await ws.send(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "reg_bkf",
+                    "method": "device.register",
+                    "params": {
+                        "device_id": "dev-cs-01",
+                        "device_type": "phone",
+                        "model": "OnePlus PJD110",
+                        "android_api": 36,
+                        "capabilities": ["intent", "a11y", "wechat_a11y_chat_backfill", "wechat_local_ocr_backfill"],
+                    },
+                }
+            )
+        )
+        reg_ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+        assert reg_ack["result"]["ok"] is True
+
+        await ws.send(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": "evt_bkf_8",
+                    "method": "event.push",
+                    "params": {
+                        "type": "WECHAT_CHAT_BACKFILL",
+                        "payload": {
+                            "clone_slot": "primary",
+                            "android_user_id": 0,
+                            "is_clone": False,
+                            "is_group": False,
+                            "target_customer_name": "周小姐",
+                            "observed_header_title": "周小姐",
+                            "verified_wechat_id": "wxid_cs_north",
+                            "source_mode": "real_device_a11y",
+                            "source_proof": "a11y_chat_visible",
+                            "capture_consent_mode": "a11y_visible",
+                            "history_only": True,
+                            "auto_reply_allowed": False,
+                            "stable_contact_id_verified": False,
+                            "messages": [
+                                {
+                                    "direction": "inbound",
+                                    "content_text": "请问之前那单A12黑色还有货吗？",
+                                    "msg_type": "text",
+                                    "source_msg_id": "bkf_zhou_1",
+                                    "dedupe_key": "bkf:primary:zhou:1",
+                                },
+                                {
+                                    "direction": "outbound",
+                                    "content_text": "己方发送不能入库",
+                                    "msg_type": "text",
+                                },
+                            ],
+                        },
+                    },
+                }
+            )
+        )
+        bkf_ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+        assert bkf_ack["result"]["ok"] is True
+        assert bkf_ack["result"]["ingested_count"] == 1
+        assert bkf_ack["result"]["skipped_outbound_count"] == 1
+        assert bkf_ack["result"]["history_only"] is True
+        assert bkf_ack["result"]["auto_reply_triggered"] is False
+
+    ev_resp = (await c.get("/api/v1/services/wechat-cs/channel/events?cursor_seq=0", headers=mcp_hdr)).json()
+    inbounds = [e for e in ev_resp["events"] if e["event_type"] == "inbound_message" and e["customer_name"] == "周小姐"]
+    assert len(inbounds) == 1
+    assert inbounds[0]["meta"]["history_backfill"] is True
+    assert inbounds[0]["meta"]["auto_reply_allowed"] is False
+    assert inbounds[0]["meta"]["real_device"] is True
+    assert inbounds[0]["meta"]["source_mode"] == "real_device_a11y"
+
+    # Also check channel/status reflects capabilities without faking stable_contact_id
+    st = (await c.get("/api/v1/services/wechat-cs/channel/status", headers=mcp_hdr)).json()
+    assert st["device_verification_capability"]["supports_stable_contact_id"] is False
+    async with db.session_factory() as session:
+        dev_after = await session.get(Device, "dev-cs-01")
+        assert dev_after is not None
+        assert "wechat_a11y_chat_backfill" in (dev_after.capabilities or [])
+        assert "wechat_local_ocr_backfill" in (dev_after.capabilities or [])

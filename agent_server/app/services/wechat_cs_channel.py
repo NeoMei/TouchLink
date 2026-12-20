@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -19,9 +20,13 @@ from app.db.models import (
 )
 from app.gateway.ws_hub import RpcCallError
 from app.services.wechat_cs_engine import (
+    AmbiguousCustomerError,
+    CustomerIdentityConflictError,
     compute_message_hash,
     dispatch_escalation_notifications,
     get_or_create_customer,
+    is_valid_wechat_id,
+    parse_customer_ref,
     record_audit_log,
     set_customer_takeover,
 )
@@ -31,6 +36,7 @@ from app.services.wechat_ui_locator import (
     find_dual_app_choice,
     find_search_button,
     find_search_input,
+    find_search_result_by_wechat_id,
     find_search_result_matches,
     find_unread_candidates_from_a11y,
     unwrap_observation,
@@ -59,6 +65,22 @@ RESERVED_CHANNEL_CAPABILITIES: dict[str, dict[str, Any]] = {
         "supports_send": False,
     },
 }
+
+
+def is_simulated_device(dev: Device | None, ws_hub, device_id: str) -> bool:
+    sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
+    raw_caps = list(sess.capabilities or []) if (sess is not None and sess.capabilities) else (
+        list(dev.capabilities or []) if (dev is not None and dev.capabilities) else []
+    )
+    return "simulated_test_device" in {str(c) for c in raw_caps}
+
+
+def device_has_contact_profile_capability(dev: Device | None, ws_hub, device_id: str) -> bool:
+    sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
+    raw_caps = list(sess.capabilities or []) if (sess is not None and sess.capabilities) else (
+        list(dev.capabilities or []) if (dev is not None and dev.capabilities) else []
+    )
+    return "wechat_contact_profile_verify" in {str(c) for c in raw_caps}
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -131,6 +153,9 @@ async def append_channel_event(
     event_type: str,
     customer_name: str = "",
     customer_id: str = "",
+    stable_contact_id: str = "",
+    customer_ref: str = "",
+    verified_stable_contact: bool = False,
     is_group: bool = False,
     source_msg_id: str = "",
     dedupe_key: str = "",
@@ -163,9 +188,37 @@ async def append_channel_event(
     cname = (customer_name or "").strip()
     eff_cust_id = customer_id.strip()
     cust: WeChatCsCustomer | None = None
-    if cname:
-        cust = await get_or_create_customer(session, sub=sub, customer_name=cname, is_group=is_group)
-        eff_cust_id = cust.id
+    eff_needs_confirm = bool(needs_read_confirm)
+    eff_warning = reconcile_warning
+    if eff_cust_id:
+        cust = await session.get(WeChatCsCustomer, eff_cust_id)
+        if cust is not None and cust.subscription_id == sub.id:
+            if not cname:
+                cname = cust.customer_name
+        else:
+            cust = None
+    elif cname or stable_contact_id.strip() or customer_ref.strip():
+        try:
+            cust = await get_or_create_customer(
+                session,
+                sub=sub,
+                customer_name=cname,
+                stable_contact_id=stable_contact_id,
+                customer_ref=customer_ref,
+                is_group=is_group,
+                verified_stable_contact=verified_stable_contact,
+            )
+            eff_cust_id = cust.id
+            if not cname:
+                cname = cust.customer_name
+        except AmbiguousCustomerError:
+            if event_type in ("notification_hint", "unread_detected"):
+                eff_cust_id = ""
+                eff_needs_confirm = True
+                if not eff_warning:
+                    eff_warning = "存在重名联系人，请核验微信号以区分目标客户"
+            else:
+                raise
 
     next_seq = int(sub.event_seq or 0) + 1
     sub.event_seq = next_seq
@@ -189,8 +242,8 @@ async def append_channel_event(
         msg_type=msg_type,
         content_text=content_text,
         raw_summary=raw_summary,
-        needs_read_confirm=bool(needs_read_confirm),
-        reconcile_warning=reconcile_warning,
+        needs_read_confirm=eff_needs_confirm,
+        reconcile_warning=eff_warning,
         meta_json=meta_json or {},
         occurred_at=occ,
     )
@@ -212,18 +265,42 @@ async def cancel_pending_outbound_for_customer(
     session: AsyncSession,
     *,
     subscription_id: str,
-    customer_name: str,
+    customer_name: str = "",
+    customer_id: str = "",
     new_status: str = "cancelled_takeover",
     error_code: str = "HUMAN_TAKEOVER",
     error_detail: str = "人工接管已取消待发 AI 回复",
 ) -> int:
-    res = await session.execute(
-        select(WeChatCsOutboundMessage).where(
-            WeChatCsOutboundMessage.subscription_id == subscription_id,
-            WeChatCsOutboundMessage.customer_name == customer_name,
-            WeChatCsOutboundMessage.status == "queued",
-        )
+    from sqlalchemy import and_, or_
+    from app.services.wechat_operator_relay import check_duplicate_customer_name
+
+    stmt = select(WeChatCsOutboundMessage).where(
+        WeChatCsOutboundMessage.subscription_id == subscription_id,
+        WeChatCsOutboundMessage.status == "queued",
     )
+    cid = (customer_id or "").strip()
+    cname = (customer_name or "").strip()
+    if cid:
+        dup_cust = False
+        if cname:
+            dup_cust, _ = await check_duplicate_customer_name(
+                session, subscription_id=subscription_id, customer_name=cname
+            )
+        if dup_cust or not cname:
+            stmt = stmt.where(WeChatCsOutboundMessage.customer_id == cid)
+        else:
+            stmt = stmt.where(
+                or_(
+                    WeChatCsOutboundMessage.customer_id == cid,
+                    and_(
+                        WeChatCsOutboundMessage.customer_id == "",
+                        WeChatCsOutboundMessage.customer_name == cname,
+                    ),
+                )
+            )
+    else:
+        stmt = stmt.where(WeChatCsOutboundMessage.customer_name == cname)
+    res = await session.execute(stmt)
     rows = list(res.scalars().all())
     now = utcnow()
     for row in rows:
@@ -272,14 +349,25 @@ async def apply_customer_takeover_or_release(
     session: AsyncSession,
     *,
     sub: ServiceSubscription,
-    customer_name: str,
+    customer_name: str = "",
+    customer_id: str = "",
+    stable_contact_id: str = "",
+    customer_ref: str = "",
     enabled: bool,
     reason: str = "",
     operator: str = "human",
     actor: str = "human_operator",
     is_group: bool = False,
 ) -> tuple[WeChatCsCustomer, int, WeChatCsInboundEvent]:
-    cust = await get_or_create_customer(session, sub=sub, customer_name=customer_name, is_group=is_group)
+    cust = await get_or_create_customer(
+        session,
+        sub=sub,
+        customer_name=customer_name,
+        customer_id=customer_id,
+        stable_contact_id=stable_contact_id,
+        customer_ref=customer_ref,
+        is_group=is_group,
+    )
     eff_owner = f"human:{operator}" if enabled else ("external_agent" if sub.mode == "external_mcp" else "ai")
     set_customer_takeover(
         cust,
@@ -293,6 +381,7 @@ async def apply_customer_takeover_or_release(
             session,
             subscription_id=sub.id,
             customer_name=cust.customer_name,
+            customer_id=cust.id,
         )
 
     ev, _ = await append_channel_event(
@@ -339,6 +428,7 @@ async def record_device_notification_event(
     text: str,
     ts_ms: int = 0,
     payload: dict[str, Any] | None = None,
+    ws_hub=None,
 ) -> list[str]:
     """
     Handles Android `NOTIFICATION_RECEIVED` events for WeChat.
@@ -351,6 +441,15 @@ async def record_device_notification_event(
 
     raw_payload = payload or {}
     hint_slot = str(raw_payload.get("clone_slot") or raw_payload.get("wechat_clone_slot") or "").strip()
+    if not hint_slot:
+        try:
+            android_uid = raw_payload.get("android_user_id") if "android_user_id" in raw_payload else raw_payload.get("user_id")
+            if bool(raw_payload.get("is_clone")):
+                hint_slot = "clone"
+            elif android_uid is not None and str(android_uid).strip().isdigit() and int(str(android_uid).strip()) > 0:
+                hint_slot = "clone"
+        except Exception:
+            pass
     wake_sub_ids: list[str] = []
 
     async with db.session_factory() as session:
@@ -368,36 +467,68 @@ async def record_device_notification_event(
         if not subs:
             return []
 
-        matched_subs = [s for s in subs if not hint_slot or s.wechat_clone_slot == hint_slot]
-        ambiguous_multi = len(subs) > 1 and not hint_slot
+        dev_row = await session.get(Device, device_id)
+        dev_caps = set(str(x) for x in (dev_row.capabilities or [])) if dev_row is not None else set()
+        dual_on_device = "dual_wechat_present" in dev_caps or len(subs) > 1
+
+        # Strictly isolate by WeChat slot! A notification from `clone` (e.g. manager's system clone)
+        # MUST NEVER enter `primary` CS subscription A's queue or mark it dirty.
+        if hint_slot:
+            matched_subs = [s for s in subs if (s.wechat_clone_slot or "primary") == hint_slot]
+            ambiguous_multi = False
+        elif dual_on_device:
+            matched_subs = []
+            ambiguous_multi = True
+        else:
+            matched_subs = subs
+            ambiguous_multi = False
 
         now = utcnow()
         occ = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc) if ts_ms and ts_ms > 1_000_000_000_000 else now
         digest = hashlib.sha256(f"{title.strip()}|{text.strip()}".encode("utf-8")).hexdigest()[:16]
         operator_diverts: list[dict[str, Any]] = []
 
-        from app.services.wechat_operator_relay import is_operator_private_chat
+        from app.services.wechat_operator_relay import is_operator_private_chat, parse_pairing_code
+
+        if ambiguous_multi and not matched_subs and len(subs) > 1:
+            # Device-wide multi-subscription ambiguity when OS omits slot tag
+            for s in subs:
+                s.needs_unread_reconcile = True
+            await session.commit()
+            return []
 
         for sub in matched_subs:
             sender_wxid = str(raw_payload.get("sender_wechat_id") or "").strip()
             clean_title = title.strip()
-            if is_operator_private_chat(sub, sender_name=clean_title, sender_wechat_id=sender_wxid):
-                # Divert internal operator private-chat lane away from customer queue, LLM, and patrol wake-up!
+            raw_text = str(raw_payload.get("full_text") or text or "").strip()
+            pairing_code = parse_pairing_code(raw_text)
+            raw_conf = str(raw_payload.get("identity_confidence") or "unverified").strip()
+            safe_notif_conf = "simulated" if raw_conf == "simulated" else "unverified"
+            if pairing_code is not None or is_operator_private_chat(sub, sender_name=clean_title, sender_wechat_id=sender_wxid):
                 if not ambiguous_multi:
+                    can_deliver_receipt = bool(
+                        (sub.channel_type or "device_wechat") == "device_wechat"
+                        and sub.status == "active"
+                        and (sub.bound_device_id or "").strip() == device_id
+                    )
                     operator_diverts.append(
                         {
                             "sub_id": sub.id,
-                            "text": str(raw_payload.get("full_text") or text or "").strip(),
+                            "text": raw_text,
                             "sender_display_name": clean_title,
-                            "sender_wechat_id": sender_wxid,
+                            "sender_wechat_id": sender_wxid if safe_notif_conf == "simulated" else "",
                             "device_id": device_id,
                             "clone_slot": hint_slot,
                             "source_msg_id": str(raw_payload.get("source_msg_id") or ""),
-                            "identity_confidence": str(raw_payload.get("identity_confidence") or "unverified"),
+                            "stable_contact_id": str(raw_payload.get("stable_contact_id") or "") if safe_notif_conf == "simulated" else "",
+                            "stable_contact_id_verified": False,
+                            "identity_confidence": safe_notif_conf,
+                            "from_authenticated_device_ws": True,
                             "is_self_echo": bool(raw_payload.get("is_self_echo", False)),
                             "is_quote_reply": bool(raw_payload.get("is_quote_reply", False)),
                             "quoted_msg_id": str(raw_payload.get("quoted_msg_id") or ""),
                             "quoted_sender_account": str(raw_payload.get("quoted_sender_account") or ""),
+                            "deliver_receipt_to_device": can_deliver_receipt,
                         }
                     )
                 continue
@@ -424,7 +555,21 @@ async def record_device_notification_event(
                     if ambiguous_multi
                     else ""
                 ),
-                meta_json={"pkg": clean_pkg or WECHAT_PACKAGE, "title": clean_title, "ts_ms": ts_ms},
+                meta_json={
+                    "pkg": clean_pkg or WECHAT_PACKAGE,
+                    "title": clean_title,
+                    "ts_ms": ts_ms,
+                    "clone_slot": hint_slot or sub.wechat_clone_slot or "primary",
+                    "wechat_clone_slot": hint_slot or sub.wechat_clone_slot or "primary",
+                    "binding_version": int(sub.binding_version or 1),
+                    "android_user_id": int(raw_payload.get("android_user_id") or 0),
+                    "is_group": bool(raw_payload.get("is_group", False)),
+                    "source_proof": str(raw_payload.get("source_proof") or ""),
+                    "stable_contact_id": "",
+                    "stable_contact_id_verified": False,
+                    "identity_confidence": "unverified",
+                    "real_device": str(raw_payload.get("source_proof") or "") == "notification_listener_user_handle",
+                },
                 occurred_at=occ,
             )
             if (
@@ -443,7 +588,7 @@ async def record_device_notification_event(
 
         for divert in operator_diverts:
             try:
-                await handle_operator_message_event(db, None, **divert)
+                await handle_operator_message_event(db, ws_hub, **divert)
             except Exception:
                 logger.warning("Failed to handle diverted operator relay notification for sub %s", divert["sub_id"])
     return wake_sub_ids
@@ -533,6 +678,108 @@ async def record_device_connection_change(
         await session.commit()
 
 
+def evaluate_subscription_wechat_login_state(
+    dev: Device | None,
+    ws_hub,
+    sub: ServiceSubscription,
+) -> dict[str, Any]:
+    now = utcnow()
+    exp = _as_utc(sub.expires_at)
+    active_sub = sub.status == "active" and (exp is None or exp > now)
+    channel_ok = (sub.channel_type or "device_wechat").strip() == "device_wechat"
+    slot_ok = (sub.wechat_clone_slot or "primary").strip() == "primary"
+    dev_id = (sub.bound_device_id or "").strip()
+    wxid = (sub.wechat_id or "").strip()
+    bv = int(getattr(sub, "binding_version", 1) or 1)
+    ws_online = bool(ws_hub is not None and dev_id and ws_hub.is_connected(dev_id))
+    simulated = is_simulated_device(dev, ws_hub, dev_id) if dev_id else False
+
+    login_rec = None
+    active_cnt = 0
+    if active_sub and channel_ok and slot_ok and dev_id and wxid and ws_online and not simulated:
+        login_rec = ws_hub.get_wechat_login_verification(
+            dev_id,
+            sub.id,
+            binding_version=bv,
+            wechat_id=wxid,
+            clone_slot="primary",
+        )
+        active_cnt = ws_hub.count_active_contact_verifications(
+            dev_id,
+            sub.id,
+            binding_version=bv,
+            wechat_id=wxid,
+        )
+
+    is_logged_in = login_rec is not None
+    return {
+        "wechat_login_state": "logged_in" if is_logged_in else "unknown",
+        "verified_wechat_id": login_rec["verified_wechat_id"] if is_logged_in else "",
+        "device_id": dev_id if is_logged_in else "",
+        "ws_session_id": login_rec["ws_session_id"] if is_logged_in else "",
+        "verified_at": login_rec["verified_at"].isoformat() if (is_logged_in and login_rec.get("verified_at")) else None,
+        "expires_at": login_rec["expires_at"].isoformat() if (is_logged_in and login_rec.get("expires_at")) else None,
+        "active_contact_verification_count": active_cnt,
+    }
+
+
+def evaluate_device_verification_capability(
+    dev: Device | None,
+    ws_hub,
+    sub: ServiceSubscription,
+) -> dict[str, Any]:
+    """
+    Computes what verification capabilities the bound device actually provides.
+    Never infers real-device trust from self-reported HTTP fields or pairing codes alone.
+    """
+    dev_id = (sub.bound_device_id or "").strip()
+    sess = ws_hub.get_session(dev_id) if (ws_hub is not None and dev_id) else None
+    online = bool(sess is not None and sess.registered)
+    raw_caps = list(sess.capabilities or []) if (sess is not None and sess.capabilities) else (
+        list(dev.capabilities or []) if (dev is not None and dev.capabilities) else []
+    )
+    cap_set = set(str(c) for c in raw_caps)
+
+    supports_clone_slot_isolation = "wechat_clone_isolation" in cap_set
+    supports_in_app_account_check = "wechat_in_app_account_check" in cap_set
+    supports_stable_contact_id = "wechat_stable_contact_id" in cap_set
+    supports_contact_profile_verify = "wechat_contact_profile_verify" in cap_set
+    dual_wechat_detected = "dual_wechat_present" in cap_set
+    is_simulated_device = "simulated_test_device" in cap_set
+
+    gaps: list[str] = []
+    if not dev_id:
+        gaps.append("未绑定专属手机设备")
+    elif not online:
+        gaps.append("绑定手机当前离线，无法获取设备侧实时核验能力")
+    if not supports_clone_slot_isolation:
+        gaps.append("设备未上报主微信/系统分身槽位隔离能力（wechat_clone_isolation）")
+    if not supports_in_app_account_check:
+        gaps.append("设备未上报应用内切换微信账号识别能力（wechat_in_app_account_check）")
+    if not supports_stable_contact_id:
+        gaps.append("设备仅支持显示名/昵称，缺少可持续核验联系人真实 ID 的能力（wechat_stable_contact_id）")
+
+    from app.config import settings
+
+    if is_simulated_device and settings.is_prod:
+        gaps.append("生产环境严禁模拟测试设备伪装真机核验")
+
+    return {
+        "device_id": dev_id,
+        "device_online": online,
+        "bound_clone_slot": (sub.wechat_clone_slot or "primary").strip(),
+        "bound_wechat_id": (sub.wechat_id or "").strip(),
+        "supports_clone_slot_isolation": supports_clone_slot_isolation,
+        "supports_in_app_account_check": supports_in_app_account_check,
+        "supports_stable_contact_id": supports_stable_contact_id,
+        "supports_contact_profile_verify": supports_contact_profile_verify,
+        "dual_wechat_detected": dual_wechat_detected,
+        "is_simulated_device": is_simulated_device,
+        "ready_for_operator_binding_verification": online and supports_clone_slot_isolation and supports_stable_contact_id and not (is_simulated_device and settings.is_prod),
+        "gaps": gaps,
+    }
+
+
 async def validate_bound_device_for_sub(
     session: AsyncSession,
     ws_hub,
@@ -582,12 +829,52 @@ def _assert_action_ok(rpc_res: dict[str, Any] | None, step_label: str) -> dict[s
     return rpc_res
 
 
-async def open_wechat_and_handle_clone(ws_hub, dev_id: str, clone_slot: str) -> dict[str, Any]:
-    """Opens WeChat on the bound device via `call_rpc`, checks action result, and unwraps `observation`."""
+def _assert_obs_matches_bound_wechat(
+    obs_dict: dict[str, Any],
+    *,
+    expected_clone_slot: str,
+    expected_wechat_id: str = "",
+    expected_wechat_account_name: str = "",
+) -> None:
+    """Distinguishes OS clone slots from in-app account switches and blocks any mismatch."""
+    raw_slot = str(obs_dict.get("active_clone_slot") or obs_dict.get("clone_slot") or "").strip()
+    if not raw_slot and "android_user_id" in obs_dict:
+        try:
+            raw_slot = "clone" if int(obs_dict["android_user_id"]) > 0 else "primary"
+        except Exception:
+            raw_slot = ""
+    if raw_slot and raw_slot != expected_clone_slot:
+        raise RuntimeError(
+            f"CLONE_SLOT_MISMATCH: 当前处于「{raw_slot}」分身槽位，与客服绑定槽位「{expected_clone_slot}」不符，禁止跨分身操控"
+        )
+
+    obs_wxid = str(obs_dict.get("logged_in_wechat_id") or "").strip()
+    obs_wxname = str(obs_dict.get("logged_in_wechat_account_name") or "").strip()
+    exp_wxid = (expected_wechat_id or "").strip()
+    exp_name = (expected_wechat_account_name or "").strip()
+    if obs_wxid and exp_wxid and obs_wxid != exp_wxid:
+        raise RuntimeError(
+            f"IN_APP_ACCOUNT_SWITCHED: 检测到应用内已切换微信账号（当前={obs_wxid}，绑定={exp_wxid}），已阻断发信"
+        )
+    if obs_wxname and exp_name and obs_wxname != exp_name:
+        raise RuntimeError(
+            f"IN_APP_ACCOUNT_SWITCHED: 检测到应用内当前登录微信号昵称（{obs_wxname}）与绑定客服（{exp_name}）不符，已阻断发信"
+        )
+
+
+async def open_wechat_and_handle_clone(
+    ws_hub,
+    dev_id: str,
+    clone_slot: str,
+    *,
+    expected_wechat_id: str = "",
+    expected_wechat_account_name: str = "",
+) -> dict[str, Any]:
+    """Opens WeChat on the bound device via `call_rpc`, verifies slot & in-app account isolation, and unwraps `observation`."""
     open_res = await ws_hub.call_rpc(
         dev_id,
         "action.exec",
-        {"action": {"type": "open_app", "package": WECHAT_PACKAGE}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
+        {"action": {"type": "open_app", "package": WECHAT_PACKAGE, "clone_slot": clone_slot}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
     )
     _assert_action_ok(open_res, "open_app")
     await asyncio.sleep(0.9)
@@ -614,6 +901,17 @@ async def open_wechat_and_handle_clone(ws_hub, dev_id: str, clone_slot: str) -> 
         )
         obs = unwrap_observation(snap_raw)
         obs_dict = obs if isinstance(obs, dict) else {}
+    try:
+        _assert_obs_matches_bound_wechat(
+            obs_dict,
+            expected_clone_slot=clone_slot or "primary",
+            expected_wechat_id=expected_wechat_id,
+            expected_wechat_account_name=expected_wechat_account_name,
+        )
+    except RuntimeError as exc:
+        if ws_hub is not None and (str(exc).startswith("IN_APP_ACCOUNT_SWITCHED:") or str(exc).startswith("CLONE_SLOT_MISMATCH:")):
+            ws_hub.clear_wechat_verifications(dev_id)
+        raise
     return obs_dict
 
 
@@ -622,13 +920,35 @@ async def smart_open_customer_chat(
     dev_id: str,
     clone_slot: str,
     customer_name: str,
+    *,
+    expected_wechat_id: str = "",
+    expected_wechat_account_name: str = "",
+    expected_stable_contact_id: str = "",
+    require_verified_stable_contact: bool = False,
 ) -> tuple[bool, str, str, dict[str, Any]]:
-    """
-    Deterministically opens customer chat and guards against missing results,
-    duplicate/ambiguous names, missing title, and title mismatches.
-    Returns (ok, error_code, error_reason, unwrapped_chat_obs).
-    """
-    home_obs = await open_wechat_and_handle_clone(ws_hub, dev_id, clone_slot)
+    clean_stable = (expected_stable_contact_id or "").strip()
+    if require_verified_stable_contact and not clean_stable:
+        return (
+            False,
+            "STABLE_CONTACT_ID_UNKNOWN",
+            f"目标「{customer_name}」缺少已核验微信号，未知状态已阻止打开聊天并发送",
+            {},
+        )
+
+    home_obs = await open_wechat_and_handle_clone(
+        ws_hub,
+        dev_id,
+        clone_slot,
+        expected_wechat_id=expected_wechat_id,
+        expected_wechat_account_name=expected_wechat_account_name,
+    )
+    if require_verified_stable_contact:
+        home_verified = home_obs.get("stable_contact_id_verified") is True
+        home_stable_id = str(home_obs.get("verified_stable_contact_id") or "").strip()
+        title_ok, _ = verify_chat_title(home_obs, customer_name, exact_only=True)
+        if home_verified and home_stable_id == clean_stable and title_ok:
+            return True, "", "", home_obs
+
     sx, sy = find_search_button(home_obs)
     tap_search = await ws_hub.call_rpc(
         dev_id,
@@ -645,11 +965,12 @@ async def smart_open_customer_chat(
     )
     search_obs = unwrap_observation(search_raw)
     ix, iy = find_search_input(search_obs if isinstance(search_obs, dict) else {})
+    search_query = clean_stable if require_verified_stable_contact else customer_name
     set_res = await ws_hub.call_rpc(
         dev_id,
         "action.exec",
         {
-            "action": {"type": "set_text", "x": ix, "y": iy, "text": customer_name, "clear_first": True, "submit": False},
+            "action": {"type": "set_text", "x": ix, "y": iy, "text": search_query, "clear_first": True, "submit": False},
             "executor": "auto",
             "fallback": "esp32",
             "humanize": "stealth",
@@ -665,28 +986,58 @@ async def smart_open_customer_chat(
     )
     res_obs = unwrap_observation(res_raw)
     res_obs_dict = res_obs if isinstance(res_obs, dict) else {}
-    match_info = find_search_result_matches(res_obs_dict, customer_name)
-    if match_info["ambiguous"]:
-        cands = "、".join(match_info["candidates"][:4])
-        return (
-            False,
-            "AMBIGUOUS_CUSTOMER",
-            f"搜索客户「{customer_name}」存在重名/多候选结果（{cands}），已暂停并转人工核实以防误发",
-            res_obs_dict,
-        )
-    row = match_info["match"]
-    if row is None:
-        return (
-            False,
-            "CUSTOMER_NOT_FOUND",
-            f"搜索结果中未精准匹配到客户「{customer_name}」，已中止并暂停以防误发",
-            res_obs_dict,
-        )
+    if require_verified_stable_contact:
+        match_info = find_search_result_by_wechat_id(res_obs_dict, clean_stable, customer_name)
+        if match_info.get("ambiguous"):
+            return (
+                False,
+                "AMBIGUOUS_CUSTOMER",
+                f"按微信号 {clean_stable} 搜索存在多条候选结果，已阻断发送",
+                res_obs_dict,
+            )
+        if match_info.get("title_mismatch"):
+            return (
+                False,
+                "TITLE_MISMATCH",
+                f"微信号 {clean_stable} 对应联系人标题为「{match_info['title_mismatch']}」，与目标「{customer_name}」不符",
+                res_obs_dict,
+            )
+        row = match_info.get("match")
+        if row is None:
+            return (
+                False,
+                "STABLE_CONTACT_SEARCH_UNVERIFIED",
+                f"按微信号 {clean_stable} 未匹配到唯一联系人且当前未停留在已核验私聊，严禁仅按昵称搜索发出",
+                res_obs_dict,
+            )
+    else:
+        match_info = find_search_result_matches(res_obs_dict, customer_name)
+        if match_info["ambiguous"]:
+            cands = "、".join(match_info["candidates"][:4])
+            return (
+                False,
+                "AMBIGUOUS_CUSTOMER",
+                f"搜索客户「{customer_name}」存在重名/多候选结果（{cands}），已暂停并转人工核实以防误发",
+                res_obs_dict,
+            )
+        row = match_info["match"]
+        if row is None:
+            return (
+                False,
+                "CUSTOMER_NOT_FOUND",
+                f"搜索结果中未精准匹配到客户「{customer_name}」，已中止并暂停以防误发",
+                res_obs_dict,
+            )
 
+    tap_action: dict[str, Any] = {"type": "tap", "x": row[0], "y": row[1]}
+    if clean_stable:
+        tap_action["expected_stable_contact_id"] = clean_stable
+    if require_verified_stable_contact:
+        tap_action["require_verified_stable_contact"] = True
     tap_row = await ws_hub.call_rpc(
         dev_id,
         "action.exec",
-        {"action": {"type": "tap", "x": row[0], "y": row[1]}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
+        {"action": tap_action, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
     )
     _assert_action_ok(tap_row, "tap_search_result")
     await asyncio.sleep(0.8)
@@ -698,7 +1049,7 @@ async def smart_open_customer_chat(
     )
     chat_obs = unwrap_observation(chat_raw)
     chat_obs_dict = chat_obs if isinstance(chat_obs, dict) else {}
-    verified, detected_title = verify_chat_title(chat_obs_dict, customer_name)
+    verified, detected_title = verify_chat_title(chat_obs_dict, customer_name, exact_only=require_verified_stable_contact)
     if not verified:
         if not detected_title:
             return (
@@ -713,6 +1064,23 @@ async def smart_open_customer_chat(
             f"打开的聊天窗口标题为「{detected_title}」，与目标客户「{customer_name}」不符，已中止防误发",
             chat_obs_dict,
         )
+    if require_verified_stable_contact:
+        obs_verified = chat_obs_dict.get("stable_contact_id_verified") is True
+        obs_stable = str(chat_obs_dict.get("verified_stable_contact_id") or "").strip()
+        if not obs_verified or not obs_stable:
+            return (
+                False,
+                "STABLE_CONTACT_UNVERIFIED",
+                f"打开「{customer_name}」私聊后未取得设备侧已核验微信号凭证，未知状态阻止发出",
+                chat_obs_dict,
+            )
+        if obs_stable != clean_stable:
+            return (
+                False,
+                "STABLE_CONTACT_MISMATCH",
+                f"当前聊天窗口核验微信号({obs_stable})与目标({clean_stable})不一致，已阻断发送",
+                chat_obs_dict,
+            )
     return True, "", "", chat_obs_dict
 
 
@@ -721,6 +1089,7 @@ async def _escalate_safety_pause(
     *,
     sub_id: str,
     customer_name: str,
+    customer_id: str = "",
     incoming_text: str,
     error_code: str,
     reason: str,
@@ -731,8 +1100,18 @@ async def _escalate_safety_pause(
         sub = await session.get(ServiceSubscription, sub_id)
         if sub is None:
             return
-        cust = await get_or_create_customer(session, sub=sub, customer_name=customer_name)
-        set_customer_takeover(cust, enabled=True, reason=reason, owner="human:safety_pause")
+        try:
+            cust = await get_or_create_customer(
+                session,
+                sub=sub,
+                customer_name=customer_name,
+                customer_id=customer_id,
+                allow_create=not bool(customer_id),
+            )
+        except (AmbiguousCustomerError, CustomerIdentityConflictError, LookupError):
+            cust = None
+        if cust is not None:
+            set_customer_takeover(cust, enabled=True, reason=reason, owner="human:safety_pause")
         await dispatch_escalation_notifications(
             sub=sub,
             customer_name=customer_name,
@@ -744,17 +1123,21 @@ async def _escalate_safety_pause(
             session,
             sub=sub,
             event_type="escalation",
-            customer_name=customer_name,
-            customer_id=cust.id,
+            customer_name=cust.customer_name if cust is not None else customer_name,
+            customer_id=cust.id if cust is not None else "",
             direction="system",
             content_text=reason,
-            meta_json={"error_code": error_code, "human_takeover": True, "takeover_version": cust.takeover_version},
+            meta_json={
+                "error_code": error_code,
+                "human_takeover": True if cust is not None else False,
+                "takeover_version": int(cust.takeover_version or 0) if cust is not None else 0,
+            },
         )
         record_audit_log(
             session,
             sub=sub,
             actor=actor,
-            customer_name=customer_name,
+            customer_name=cust.customer_name if cust is not None else customer_name,
             incoming_text=incoming_text,
             matched_rule_name=error_code,
             action_taken="safety_pause_escalate",
@@ -769,7 +1152,10 @@ async def execute_idempotent_outbound_send(
     ws_hub,
     *,
     sub: ServiceSubscription,
-    customer_name: str,
+    customer_name: str = "",
+    customer_ref: str = "",
+    stable_contact_id: str = "",
+    customer_id: str = "",
     reply_text: str,
     client_request_id: str,
     incoming_text: str = "",
@@ -790,14 +1176,17 @@ async def execute_idempotent_outbound_send(
     blindly retries when status is `unknown`.
     """
     cname = (customer_name or "").strip()
+    clean_ref = (customer_ref or "").strip()
+    clean_stable_arg = (stable_contact_id or "").strip()
+    clean_cid_arg = (customer_id or "").strip()
     reply = (reply_text or "").strip()
     req_id = (client_request_id or "").strip()
-    if not cname or not reply or not req_id:
+    if (not cname and not clean_ref and not clean_stable_arg and not clean_cid_arg) or not reply or not req_id:
         return {
             "ok": False,
             "idempotent_replay": False,
             "error_code": "INVALID_PARAMS",
-            "error_detail": "customer_name, reply_text and client_request_id are required",
+            "error_detail": "customer_name or customer_ref, reply_text and client_request_id are required",
             "outbound": None,
         }
 
@@ -830,19 +1219,67 @@ async def execute_idempotent_outbound_send(
                 "outbound": None,
             }
 
-        cust = await get_or_create_customer(session, sub=db_sub, customer_name=cname)
+        from app.config import settings
+
+        dev_row = await session.get(Device, db_sub.bound_device_id) if db_sub.bound_device_id else None
+        cfg_strict = bool((db_sub.channel_config_json or {}).get("strict_stable_contact_outbound"))
+        relay_verified = bool(
+            relay_authorization is not None and str(relay_authorization.get("identity_confidence") or "") == "verified_device"
+        )
+        dev_contact_cap = device_has_contact_profile_capability(dev_row, ws_hub, db_sub.bound_device_id or "")
+        strict_without_cust = cfg_strict or relay_verified or dev_contact_cap or settings.is_prod
+
         cur_binding_ver = int(db_sub.binding_version or 1)
-        cur_takeover_ver = int(cust.takeover_version or 0)
-        cur_inbound_seq = int(cust.last_inbound_seq or 0)
+        cust: WeChatCsCustomer | None = None
+        resolve_err_code = ""
+        resolve_err_detail = ""
+        try:
+            ref_stable = parse_customer_ref(clean_ref)
+            if ref_stable and clean_stable_arg and ref_stable != clean_stable_arg:
+                raise CustomerIdentityConflictError("CUSTOMER_REF_MISMATCH: customer_ref 与 stable_contact_id 不一致")
+            eff_target_stable = ref_stable or clean_stable_arg
+            allow_unverified_create = not (eff_target_stable or clean_cid_arg or strict_without_cust)
+            cust = await get_or_create_customer(
+                session,
+                sub=db_sub,
+                customer_name=cname,
+                customer_id=clean_cid_arg,
+                stable_contact_id=eff_target_stable,
+                customer_ref=clean_ref,
+                allow_create=allow_unverified_create,
+            )
+        except AmbiguousCustomerError as exc:
+            resolve_err_code = "AMBIGUOUS_CUSTOMER"
+            resolve_err_detail = str(exc)
+        except CustomerIdentityConflictError as exc:
+            raw_msg = str(exc)
+            if ":" in raw_msg:
+                resolve_err_code, resolve_err_detail = raw_msg.split(":", 1)
+                resolve_err_detail = resolve_err_detail.strip()
+            else:
+                resolve_err_code = "CUSTOMER_TARGET_MISMATCH"
+                resolve_err_detail = raw_msg
+        except LookupError:
+            resolve_err_code = "STABLE_CONTACT_UNVERIFIED"
+            resolve_err_detail = f"目标客户「{cname or clean_ref or clean_stable_arg}」尚未完成当前绑定的主微信联系人微信号核验，未知状态阻止发出"
+        except ValueError as exc:
+            resolve_err_code = "INVALID_PARAMS"
+            resolve_err_detail = str(exc)
+
+        if cust is not None:
+            cname = cust.customer_name
+        cur_takeover_ver = int(cust.takeover_version or 0) if cust is not None else 0
+        cur_inbound_seq = int(cust.last_inbound_seq or 0) if cust is not None else 0
 
         def _make_rejected_row(status: str, err_code: str, err_detail: str) -> WeChatCsOutboundMessage:
             now = utcnow()
+            disp_name = cname or clean_ref or clean_stable_arg or clean_cid_arg
             row = WeChatCsOutboundMessage(
                 subscription_id=db_sub.id,
                 user_id=db_sub.user_id,
                 client_request_id=req_id,
-                customer_id=cust.id,
-                customer_name=cname,
+                customer_id=cust.id if cust is not None else "",
+                customer_name=disp_name,
                 channel_type=db_sub.channel_type or "device_wechat",
                 device_id=db_sub.bound_device_id or "",
                 wechat_clone_slot=db_sub.wechat_clone_slot or "primary",
@@ -856,7 +1293,11 @@ async def execute_idempotent_outbound_send(
                 delivery_confidence="failed",
                 error_code=err_code,
                 error_detail=err_detail,
-                verification_json={"pre_send_ok": False, "reason": err_code},
+                verification_json={
+                    "pre_send_ok": False,
+                    "reason": err_code,
+                    **({"customer_ref": clean_ref} if clean_ref else {}),
+                },
                 completed_at=now,
             )
             session.add(row)
@@ -864,7 +1305,7 @@ async def execute_idempotent_outbound_send(
                 session,
                 sub=db_sub,
                 actor=actor,
-                customer_name=cname,
+                customer_name=disp_name,
                 incoming_text=incoming_text,
                 reply_text=reply,
                 matched_rule_name=matched_rule_name,
@@ -887,6 +1328,17 @@ async def execute_idempotent_outbound_send(
                 "idempotent_replay": False,
                 "error_code": dev_err_code,
                 "error_detail": dev_err_msg,
+                "outbound": serialize_outbound_message(row),
+            }
+
+        if cust is None or resolve_err_code:
+            row = _make_rejected_row("failed", resolve_err_code or "STABLE_CONTACT_UNVERIFIED", resolve_err_detail or "目标客户未核实")
+            await session.commit()
+            return {
+                "ok": False,
+                "idempotent_replay": False,
+                "error_code": row.error_code,
+                "error_detail": row.error_detail,
                 "outbound": serialize_outbound_message(row),
             }
 
@@ -971,9 +1423,30 @@ async def execute_idempotent_outbound_send(
                 "outbound": serialize_outbound_message(row),
             }
 
-        # Passed pre-send validation -> persist `accepted` state before touching device
+        cust_has_verified = bool(cust.stable_contact_verified and (cust.stable_contact_id or "").strip())
+        require_verified_contact = strict_without_cust or cust_has_verified
+        expected_cust_stable_id = (cust.stable_contact_id or "").strip()
+        if require_verified_contact:
+            if (
+                not cust.stable_contact_verified
+                or not expected_cust_stable_id
+                or int(cust.stable_contact_binding_version or 0) != cur_binding_ver
+            ):
+                msg = f"客户「{cname}」尚未完成当前绑定的主微信联系人微信号核验，未知状态阻止发出"
+                row = _make_rejected_row("failed", "STABLE_CONTACT_UNVERIFIED", msg)
+                await session.commit()
+                return {
+                    "ok": False,
+                    "idempotent_replay": False,
+                    "error_code": "STABLE_CONTACT_UNVERIFIED",
+                    "error_detail": msg,
+                    "outbound": serialize_outbound_message(row),
+                }
+
+        cust_id = cust.id
         dev_id = db_sub.bound_device_id
         clone_slot = db_sub.wechat_clone_slot or "primary"
+        eff_customer_ref = f"stable:{expected_cust_stable_id}" if (require_verified_contact and expected_cust_stable_id) else ""
         outbound = WeChatCsOutboundMessage(
             subscription_id=db_sub.id,
             user_id=db_sub.user_id,
@@ -997,6 +1470,9 @@ async def execute_idempotent_outbound_send(
                     "takeover_version": cur_takeover_ver,
                     "device_id": dev_id,
                     "clone_slot": clone_slot,
+                    "require_verified_stable_contact": require_verified_contact,
+                    "expected_stable_contact_id": expected_cust_stable_id if require_verified_contact else "",
+                    "customer_ref": eff_customer_ref,
                 }
             },
         )
@@ -1050,7 +1526,14 @@ async def execute_idempotent_outbound_send(
     try:
         async with device_exec_lock.serial_hold(dev_id, f"send:{sub.id}:{req_id}"):
             ok_open, open_code, open_reason, chat_obs = await smart_open_customer_chat(
-                ws_hub, dev_id, clone_slot, cname
+                ws_hub,
+                dev_id,
+                clone_slot,
+                cname,
+                expected_wechat_id=db_sub.wechat_id or "",
+                expected_wechat_account_name=db_sub.wechat_account_name or "",
+                expected_stable_contact_id=expected_cust_stable_id,
+                require_verified_stable_contact=require_verified_contact,
             )
             if not ok_open:
                 err_code = open_code
@@ -1060,16 +1543,27 @@ async def execute_idempotent_outbound_send(
                     safety_pause_needed = True
             else:
                 verification["chat_title_verified"] = True
-                # Final pre-tap re-check in DB before typing/tapping Send!
+                if require_verified_contact:
+                    verification["stable_contact_verified"] = True
+                    verification["stable_contact_id"] = expected_cust_stable_id
                 async with db.session_factory() as session:
                     fresh_sub = await session.get(ServiceSubscription, sub.id)
-                    fresh_cust = await get_or_create_customer(session, sub=fresh_sub or sub, customer_name=cname)
+                    fresh_cust = await session.get(WeChatCsCustomer, cust_id)
                     pre_tap_ok = True
-                    if fresh_sub is None or int(fresh_sub.binding_version or 1) != cur_binding_ver:
+                    if fresh_sub is None or fresh_cust is None or int(fresh_sub.binding_version or 1) != cur_binding_ver:
                         pre_tap_ok = False
                         final_status = "cancelled_stale"
                         err_code = "BINDING_VERSION_MISMATCH"
                         err_detail = "执行发送前检测到账号绑定版本已变更，已中止发送"
+                    elif require_verified_contact and (
+                        not fresh_cust.stable_contact_verified
+                        or (fresh_cust.stable_contact_id or "").strip() != expected_cust_stable_id
+                        or int(fresh_cust.stable_contact_binding_version or 0) != cur_binding_ver
+                    ):
+                        pre_tap_ok = False
+                        final_status = "cancelled_stale"
+                        err_code = "STABLE_CONTACT_UNVERIFIED"
+                        err_detail = "执行发送前检测到联系人稳定微信号未核验或已变更，已中止发送"
                     elif relay_authorization is not None:
                         from app.services.wechat_operator_relay import verify_operator_relay_send_guard
 
@@ -1093,18 +1587,22 @@ async def execute_idempotent_outbound_send(
                         err_detail = "执行发送前检测到客户发来新消息，已中止发送"
                     if pre_tap_ok:
                         input_pos, send_pos = find_chat_input_and_send(chat_obs)
+                        set_action: dict[str, Any] = {
+                            "type": "set_text",
+                            "x": input_pos[0],
+                            "y": input_pos[1],
+                            "text": reply,
+                            "clear_first": False,
+                            "submit": False,
+                        }
+                        if require_verified_contact and expected_cust_stable_id:
+                            set_action["expected_stable_contact_id"] = expected_cust_stable_id
+                            set_action["require_verified_stable_contact"] = True
                         set_res = await ws_hub.call_rpc(
                             dev_id,
                             "action.exec",
                             {
-                                "action": {
-                                    "type": "set_text",
-                                    "x": input_pos[0],
-                                    "y": input_pos[1],
-                                    "text": reply,
-                                    "clear_first": False,
-                                    "submit": False,
-                                },
+                                "action": set_action,
                                 "executor": "auto",
                                 "fallback": "esp32",
                                 "humanize": "stealth",
@@ -1115,12 +1613,16 @@ async def execute_idempotent_outbound_send(
                         await asyncio.sleep(0.4)
 
                         tap_sent = True
+                        tap_send_action: dict[str, Any] = {"type": "tap", "x": send_pos[0], "y": send_pos[1]}
+                        if require_verified_contact and expected_cust_stable_id:
+                            tap_send_action["expected_stable_contact_id"] = expected_cust_stable_id
+                            tap_send_action["require_verified_stable_contact"] = True
                         try:
                             tap_res = await ws_hub.call_rpc(
                                 dev_id,
                                 "action.exec",
                                 {
-                                    "action": {"type": "tap", "x": send_pos[0], "y": send_pos[1]},
+                                    "action": tap_send_action,
                                     "executor": "auto",
                                     "fallback": "esp32",
                                     "humanize": "stealth",
@@ -1223,6 +1725,7 @@ async def execute_idempotent_outbound_send(
             db,
             sub_id=sub.id,
             customer_name=cname,
+            customer_id=cust_id,
             incoming_text=incoming_text,
             error_code=err_code,
             reason=err_detail,
@@ -1245,8 +1748,8 @@ async def execute_idempotent_outbound_send(
             row.completed_at = now
 
         if db_sub is not None:
-            cust = await get_or_create_customer(session, sub=db_sub, customer_name=cname)
-            if final_status == "ui_displayed":
+            cust = await session.get(WeChatCsCustomer, cust_id)
+            if final_status == "ui_displayed" and cust is not None:
                 if incoming_text:
                     cust.last_incoming_hash = compute_message_hash(cname, incoming_text)
                     cust.last_incoming_text = incoming_text
@@ -1282,15 +1785,34 @@ async def execute_idempotent_outbound_send(
                 sub=db_sub,
                 event_type="outbound_status",
                 customer_name=cname,
-                customer_id=cust.id,
+                customer_id=cust.id if cust is not None else cust_id,
                 direction="outbound",
                 content_text=reply if final_status == "ui_displayed" else "",
                 meta_json={
                     "outbound_id": outbound_id,
                     "client_request_id": req_id,
+                    "actor": actor,
                     "status": final_status,
                     "delivery_confidence": final_conf,
                     "error_code": err_code,
+                    "wechat_clone_slot": db_sub.wechat_clone_slot or "primary",
+                    "binding_version": int(db_sub.binding_version or 1),
+                    "stable_contact_id": expected_cust_stable_id if require_verified_contact else "",
+                    "customer_ref": f"stable:{expected_cust_stable_id}" if (require_verified_contact and expected_cust_stable_id) else "",
+                    "stable_contact_id_verified": bool(require_verified_contact and verification.get("stable_contact_verified")),
+                    "identity_confidence": "verified_device" if (require_verified_contact and verification.get("stable_contact_verified")) else "unverified",
+                    **(
+                        {
+                            "handle_code": str(relay_authorization.get("handle_code") or ""),
+                            "operator_id": str(relay_authorization.get("operator_id") or ""),
+                            "binding_version": int(relay_authorization.get("binding_version") or cur_binding_ver),
+                            "relay_binding_version": int(relay_authorization.get("relay_binding_version") or 1),
+                            "takeover_version": int(relay_authorization.get("takeover_version") or cur_takeover_ver),
+                            "identity_confidence": str(relay_authorization.get("identity_confidence") or "unverified"),
+                        }
+                        if relay_authorization is not None
+                        else {}
+                    ),
                 },
             )
         await session.commit()
@@ -1338,3 +1860,1063 @@ async def ingest_unread_candidates_from_obs(
     sub.needs_unread_reconcile = False
     await session.flush()
     return recorded
+
+
+async def record_device_chat_backfill_event(
+    db,
+    *,
+    device_id: str,
+    payload: dict[str, Any],
+    ws_hub=None,
+) -> dict[str, Any]:
+    """
+    Persists verified, user-initiated single private-chat inbound messages from Main WeChat (u0).
+
+    Strict invariants:
+    - Rejects clone slots (`clone`, `android_user_id > 0`, `is_clone=True`) and group chats.
+    - Requires verified real-device source mode (`real_device_a11y` | `real_device_ocr`) and verified WeChat ID.
+    - Accepts ONLY `direction == "inbound"` messages (excludes self-sent outbound messages).
+    - Never promotes display nickname to `stable_contact_id`.
+    - Marks persisted `inbound_message` events with `history_backfill=True, is_history=True, auto_reply_allowed=False`
+      and NEVER triggers auto-reply or auto-patrol.
+    """
+    import re
+
+    clone_slot = str(payload.get("clone_slot") or payload.get("wechat_clone_slot") or "").strip().lower()
+    raw_uid = payload.get("android_user_id")
+    android_uid = int(raw_uid) if isinstance(raw_uid, (int, float)) or (isinstance(raw_uid, str) and raw_uid.strip().isdigit()) else 0
+    is_clone = bool(payload.get("is_clone", False))
+    if clone_slot != "primary" or android_uid > 0 or is_clone:
+        return {
+            "ok": False,
+            "error_code": "CLONE_SLOT_FORBIDDEN",
+            "error_detail": "分身或非主用户槽位(u999)严禁补收或采集入库",
+        }
+
+    source_mode = str(payload.get("source_mode") or "").strip()
+    if source_mode not in ("real_device_a11y", "real_device_ocr"):
+        return {
+            "ok": False,
+            "error_code": "INVALID_SOURCE_MODE",
+            "error_detail": f"不支持或非真机采集来源 ({source_mode or 'unknown'})",
+        }
+
+    if bool(payload.get("is_group", False)):
+        return {
+            "ok": False,
+            "error_code": "GROUP_CHAT_FORBIDDEN",
+            "error_detail": "严禁补收群聊消息，仅限单个客户私聊",
+        }
+
+    cname = str(payload.get("target_customer_name") or "").strip()
+    header_title = str(payload.get("observed_header_title") or cname).strip()
+    if not cname or cname in ("微信", "WeChat") or re.search(r"[\(（]\d+[\)）]$", cname) or re.search(r"[\(（]\d+[\)）]$", header_title):
+        return {
+            "ok": False,
+            "error_code": "GROUP_CHAT_FORBIDDEN" if re.search(r"[\(（]\d+[\)）]$", cname or header_title) else "TARGET_CUSTOMER_REQUIRED",
+            "error_detail": "目标单聊客户名无效或包含群聊人数标记",
+        }
+    if header_title and header_title != cname:
+        return {
+            "ok": False,
+            "error_code": "CHAT_TITLE_MISMATCH",
+            "error_detail": f"顶部标题「{header_title}」与指定私聊「{cname}」不匹配",
+        }
+
+    verified_wxid = str(payload.get("verified_wechat_id") or "").strip()
+    if not verified_wxid:
+        return {
+            "ok": False,
+            "error_code": "WECHAT_PRIMARY_UNVERIFIED",
+            "error_detail": "缺少主微信(u0)「我」页微信号核验凭证",
+        }
+
+    raw_msgs = payload.get("messages")
+    if not isinstance(raw_msgs, list) or not raw_msgs:
+        return {
+            "ok": False,
+            "error_code": "NO_INBOUND_MESSAGES",
+            "error_detail": "补收消息列表为空",
+        }
+
+    source_proof = str(payload.get("source_proof") or ("media_projection_local_ocr" if source_mode == "real_device_ocr" else "a11y_chat_visible")).strip()
+    consent_mode = str(payload.get("capture_consent_mode") or ("explicit_one_time_user_consent" if source_mode == "real_device_ocr" else "a11y_visible")).strip()
+    cust_hash = hashlib.sha256(cname.encode("utf-8")).hexdigest()[:12]
+
+    async with db.session_factory() as session:
+        subs = list(
+            (
+                await session.execute(
+                    select(ServiceSubscription).where(
+                        ServiceSubscription.service_code == "wechat_cs",
+                        ServiceSubscription.status == "active",
+                        ServiceSubscription.channel_type == "device_wechat",
+                        ServiceSubscription.bound_device_id == device_id,
+                    )
+                )
+            ).scalars().all()
+        )
+        matched = [s for s in subs if (s.wechat_clone_slot or "primary") == "primary"]
+        if not matched:
+            return {
+                "ok": False,
+                "error_code": "DEVICE_SUBSCRIPTION_NOT_FOUND",
+                "error_detail": f"未找到绑定设备 {device_id} (primary) 的有效客服订阅",
+            }
+        sub = matched[0]
+        exp_wxid = (sub.wechat_id or "").strip()
+        if exp_wxid and exp_wxid != verified_wxid:
+            if ws_hub is not None:
+                ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
+            return {
+                "ok": False,
+                "error_code": "IN_APP_ACCOUNT_SWITCHED",
+                "error_detail": f"设备核验微信号「{verified_wxid}」与绑定客服微信号「{exp_wxid}」不符",
+            }
+
+        dev_row = await session.get(Device, device_id)
+        simulated = is_simulated_device(dev_row, ws_hub, device_id)
+        req_stable_id = str(payload.get("stable_contact_id") or "").strip()
+        req_stable_verified = bool(payload.get("stable_contact_id_verified", False))
+        req_is_verified_cand = (
+            not simulated
+            and req_stable_verified
+            and is_valid_wechat_id(req_stable_id)
+            and req_stable_id != verified_wxid
+            and req_stable_id != cname
+            and str(payload.get("identity_confidence") or "") == "verified_device"
+        )
+        try:
+            cust = await get_or_create_customer(
+                session,
+                sub=sub,
+                customer_name=cname,
+                stable_contact_id=req_stable_id if req_is_verified_cand else "",
+                verified_stable_contact=req_is_verified_cand,
+            )
+        except AmbiguousCustomerError as exc:
+            return {"ok": False, "error_code": "AMBIGUOUS_CUSTOMER", "error_detail": str(exc)}
+        except CustomerIdentityConflictError as exc:
+            return {"ok": False, "error_code": "STABLE_CONTACT_COLLISION", "error_detail": str(exc)}
+        cur_bv = int(sub.binding_version or 1)
+        contact_verified = (
+            not simulated
+            and req_stable_verified
+            and is_valid_wechat_id(req_stable_id)
+            and req_stable_id != verified_wxid
+            and req_stable_id != cname
+            and bool(
+                (cust.stable_contact_verified and cust.stable_contact_id == req_stable_id and int(cust.stable_contact_binding_version or 0) == cur_bv)
+                or (not cust.stable_contact_verified and str(payload.get("identity_confidence") or "") == "verified_device")
+            )
+        )
+        eff_stable_id = req_stable_id if contact_verified else ""
+        eff_conf = "verified_device" if contact_verified else "unverified"
+        if contact_verified and not cust.stable_contact_verified and not (cust.stable_contact_id or "").strip():
+            cust.stable_contact_id = eff_stable_id
+            cust.stable_contact_verified = True
+            cust.stable_contact_binding_version = cur_bv
+            cust.customer_key = f"wxid:{eff_stable_id}"
+
+        now = utcnow()
+        ingested = 0
+        deduped = 0
+        skipped_outbound = 0
+        seq_list: list[int] = []
+        sample_text = ""
+
+        for idx, item in enumerate(raw_msgs):
+            if not isinstance(item, dict):
+                continue
+            direction = str(item.get("direction") or "").strip().lower()
+            if direction != "inbound":
+                skipped_outbound += 1
+                continue
+            msg_text = str(item.get("content_text") or "").strip()
+            if not msg_text:
+                continue
+            msg_type = str(item.get("msg_type") or "text").strip() or "text"
+            sec_time = str(item.get("section_time") or "").strip()
+            raw_src_id = str(item.get("source_msg_id") or "").strip()
+            raw_dedupe = str(item.get("dedupe_key") or "").strip()
+            if raw_dedupe:
+                dedupe_key = f"{sub.id}:{raw_dedupe}" if not raw_dedupe.startswith(sub.id) else raw_dedupe
+            else:
+                digest = hashlib.sha256(f"{sec_time}|{msg_text}".encode("utf-8")).hexdigest()[:16]
+                dedupe_key = f"bkf:{sub.id}:primary:{cust_hash}:{digest}:{idx}"
+            if not raw_src_id:
+                raw_src_id = f"bkf_{cust_hash}_{hashlib.sha256(msg_text.encode('utf-8')).hexdigest()[:12]}_{idx}"
+
+            ev, created = await append_channel_event(
+                session,
+                sub=sub,
+                event_type="inbound_message",
+                customer_name=cname,
+                customer_id=cust.id,
+                is_group=False,
+                source_msg_id=raw_src_id,
+                dedupe_key=dedupe_key,
+                direction="inbound",
+                msg_type=msg_type,
+                content_text=msg_text,
+                raw_summary=msg_text[:300],
+                needs_read_confirm=False,
+                meta_json={
+                    "history_backfill": True,
+                    "is_history": True,
+                    "auto_reply_allowed": False,
+                    "capture_kind": "user_single_chat_backfill",
+                    "real_device": not simulated,
+                    "source_mode": source_mode,
+                    "source_proof": source_proof,
+                    "capture_consent_mode": consent_mode,
+                    "verified_wechat_id": verified_wxid,
+                    "observed_header_title": header_title,
+                    "android_user_id": 0,
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": sub.wechat_clone_slot or "primary",
+                    "binding_version": cur_bv,
+                    "stable_contact_id": eff_stable_id,
+                    "stable_contact_id_verified": contact_verified,
+                    "identity_confidence": eff_conf,
+                    "section_time": sec_time,
+                },
+                occurred_at=now,
+            )
+            seq_list.append(int(ev.seq))
+            if created:
+                ingested += 1
+                if not sample_text:
+                    sample_text = msg_text[:120]
+            else:
+                deduped += 1
+
+        record_audit_log(
+            session,
+            sub=sub,
+            actor="device_user_backfill",
+            device_id=device_id,
+            customer_name=cname,
+            incoming_text=sample_text,
+            action_taken="chat_history_backfill",
+            action_detail=(
+                f"source_mode={source_mode}; consent={consent_mode}; wxid={verified_wxid}; "
+                f"ingested={ingested}; deduped={deduped}; skipped_outbound={skipped_outbound}"
+            ),
+            status="recorded_history_only",
+        )
+        await session.commit()
+
+        return {
+            "ok": True,
+            "subscription_id": sub.id,
+            "customer_name": cname,
+            "source_mode": source_mode,
+            "capture_consent_mode": consent_mode,
+            "ingested_count": ingested,
+            "deduplicated_count": deduped,
+            "skipped_outbound_count": skipped_outbound,
+            "seqs": seq_list,
+            "latest_seq": int(sub.event_seq or 0),
+            "history_only": True,
+            "auto_reply_triggered": False,
+        }
+
+
+async def record_device_contact_verified_event(
+    db,
+    ws_hub,
+    *,
+    device_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    from app.core.security import constant_time_equals, hash_secret
+    from app.db.models import WeChatCsOperatorPairing
+    from app.services.wechat_operator_relay import get_operator_relay_config, serialize_operator_pairing
+
+    clone_slot = str(payload.get("clone_slot") or payload.get("wechat_clone_slot") or "").strip().lower()
+    raw_uid = payload.get("android_user_id")
+    android_uid = int(raw_uid) if isinstance(raw_uid, (int, float)) or (isinstance(raw_uid, str) and raw_uid.strip().isdigit()) else 0
+    is_clone = bool(payload.get("is_clone", False))
+    if clone_slot != "primary" or android_uid > 0 or is_clone:
+        return {
+            "ok": False,
+            "error_code": "CLONE_SLOT_FORBIDDEN",
+            "error_detail": "分身或非主用户槽位(u999)禁止提交联系人核验证据",
+        }
+
+    role = str(payload.get("role") or "customer").strip().lower()
+    if role not in ("customer", "manager", "operator"):
+        return {
+            "ok": False,
+            "error_code": "INVALID_CONTACT_ROLE",
+            "error_detail": f"不支持的核验角色 ({role})",
+        }
+    live_role = "operator" if role in ("manager", "operator") else "customer"
+
+    source_proof = str(payload.get("source_proof") or "").strip()
+    if source_proof != "a11y_contact_profile":
+        return {
+            "ok": False,
+            "error_code": "INVALID_SOURCE_PROOF",
+            "error_detail": "联系人核验必须来自主微信公开无障碍个人资料页实证 (a11y_contact_profile)",
+        }
+
+    if payload.get("stable_contact_id_verified") is not True:
+        return {
+            "ok": False,
+            "error_code": "STABLE_CONTACT_UNVERIFIED",
+            "error_detail": "缺少 stable_contact_id_verified=true 实证标志",
+        }
+
+    verified_wxid = str(payload.get("verified_wechat_id") or "").strip()
+    if not verified_wxid:
+        return {
+            "ok": False,
+            "error_code": "WECHAT_PRIMARY_UNVERIFIED",
+            "error_detail": "缺少主微信(u0)「我」页微信号核验凭证",
+        }
+
+    display_name = str(payload.get("contact_display_name") or "").strip()
+    if not display_name or display_name in ("微信", "WeChat") or re.search(r"[\(（]\d+[\)）]$", display_name):
+        return {
+            "ok": False,
+            "error_code": "INVALID_CONTACT_DISPLAY_NAME",
+            "error_detail": "私聊联系人显示名无效或疑似群聊",
+        }
+
+    pairing_code = str(payload.get("pairing_code") or "").strip().upper()
+    stable_id = str(payload.get("stable_contact_id") or "").strip()
+    if not is_valid_wechat_id(stable_id):
+        return {
+            "ok": False,
+            "error_code": "STABLE_CONTACT_EVIDENCE_MISSING",
+            "error_detail": "缺少完整合法的联系人微信号（禁止使用遮挡号、昵称或空值）",
+        }
+    if stable_id == verified_wxid:
+        return {
+            "ok": False,
+            "error_code": "CONTACT_IS_SELF_ACCOUNT",
+            "error_detail": "对方微信号与客服自身微信号相同，禁止自核验",
+        }
+    if pairing_code and stable_id.lower() == pairing_code.lower():
+        return {
+            "ok": False,
+            "error_code": "STABLE_CONTACT_EVIDENCE_INVALID",
+            "error_detail": "严禁用配对码代替稳定联系人微信号",
+        }
+
+    sess = ws_hub.get_session(device_id) if ws_hub is not None else None
+    if sess is None or not sess.registered:
+        return {
+            "ok": False,
+            "error_code": "DEVICE_OFFLINE",
+            "error_detail": "设备未通过已认证 WebSocket 在线注册，拒绝核验证据",
+        }
+
+    async with db.session_factory() as session:
+        dev_row = await session.get(Device, device_id)
+        if is_simulated_device(dev_row, ws_hub, device_id):
+            return {
+                "ok": False,
+                "error_code": "SIMULATED_IDENTITY_FORBIDDEN",
+                "error_detail": "模拟测试设备严禁升级为真机已核验身份 (verified_device)",
+            }
+
+        subs = list(
+            (
+                await session.execute(
+                    select(ServiceSubscription).where(
+                        ServiceSubscription.service_code == "wechat_cs",
+                        ServiceSubscription.status == "active",
+                        ServiceSubscription.channel_type == "device_wechat",
+                        ServiceSubscription.bound_device_id == device_id,
+                    )
+                )
+            ).scalars().all()
+        )
+        matched = [s for s in subs if (s.wechat_clone_slot or "primary") == "primary"]
+        if not matched:
+            return {
+                "ok": False,
+                "error_code": "DEVICE_SUBSCRIPTION_NOT_FOUND",
+                "error_detail": f"未找到绑定设备 {device_id} (primary) 的有效客服订阅",
+            }
+        sub = matched[0]
+        exp_wxid = (sub.wechat_id or "").strip()
+        if not exp_wxid:
+            return {
+                "ok": False,
+                "error_code": "WECHAT_ID_UNCONFIGURED",
+                "error_detail": "客服订阅尚未绑定主微信号(wechat_id)，无法校验同号一致性",
+            }
+        if exp_wxid != verified_wxid:
+            ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
+            return {
+                "ok": False,
+                "error_code": "IN_APP_ACCOUNT_SWITCHED",
+                "error_detail": f"设备核验微信号「{verified_wxid}」与当前绑定客服微信号「{exp_wxid}」不符",
+            }
+
+        cur_bv = int(sub.binding_version or 1)
+        cur_slot = sub.wechat_clone_slot or "primary"
+        raw_dedupe = str(payload.get("dedupe_key") or "").strip()
+        dedupe_key = (
+            f"ctv:{sub.id}:v{cur_bv}:{raw_dedupe}"
+            if raw_dedupe
+            else f"ctv:{sub.id}:v{cur_bv}:{role}:{stable_id}:{pairing_code or display_name}"
+        )
+        existing_ev = (
+            await session.execute(
+                select(WeChatCsInboundEvent).where(
+                    WeChatCsInboundEvent.subscription_id == sub.id,
+                    WeChatCsInboundEvent.dedupe_key == dedupe_key,
+                ).limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_ev is not None:
+            ctv_rec = ws_hub.record_wechat_contact_verification(
+                device_id,
+                subscription_id=sub.id,
+                binding_version=cur_bv,
+                verified_wechat_id=verified_wxid,
+                wechat_clone_slot=cur_slot,
+                stable_contact_id=stable_id,
+                contact_display_name=display_name,
+                live_role=live_role,
+                source_proof=source_proof,
+                dedupe_key=dedupe_key,
+                reuse_on_same_dedupe=True,
+            )
+            return {
+                "ok": True,
+                "deduplicated": True,
+                "subscription_id": sub.id,
+                "role": role,
+                "live_role": live_role,
+                "stable_contact_id": stable_id,
+                "stable_contact_id_verified": True,
+                "identity_confidence": "verified_device",
+                "wechat_clone_slot": cur_slot,
+                "binding_version": cur_bv,
+                "contact_verification_id": ctv_rec["contact_verification_id"] if ctv_rec else "",
+                "contact_verification_expires_at": ctv_rec["expires_at"].isoformat() if (ctv_rec and ctv_rec.get("expires_at")) else None,
+                "event": serialize_inbound_event(existing_ev),
+            }
+        now = utcnow()
+        pairing_out: dict[str, Any] | None = None
+        cust_id_for_ev = ""
+        ev_customer_name = ""
+
+        if live_role == "customer":
+            cfg = get_operator_relay_config(sub)
+            if cfg["enabled"] and cfg["binding_state"] == "bound" and cfg["operator_wechat_id"] == stable_id:
+                return {
+                    "ok": False,
+                    "error_code": "OPERATOR_ROLE_CONFLICT",
+                    "error_detail": "该微信号已绑定为当前客服的经理微信，不能作为客户核验",
+                }
+            collision = (
+                await session.execute(
+                    select(WeChatCsCustomer).where(
+                        WeChatCsCustomer.subscription_id == sub.id,
+                        WeChatCsCustomer.stable_contact_id == stable_id,
+                        WeChatCsCustomer.customer_name != display_name,
+                    ).limit(1)
+                )
+            ).scalar_one_or_none()
+            if collision is not None:
+                return {
+                    "ok": False,
+                    "error_code": "STABLE_CONTACT_COLLISION",
+                    "error_detail": f"微信号 {stable_id} 已绑定给客户「{collision.customer_name}」，与「{display_name}」冲突",
+                }
+            cust = await get_or_create_customer(
+                session,
+                sub=sub,
+                customer_name=display_name,
+                stable_contact_id=stable_id,
+                verified_stable_contact=True,
+            )
+            cust.customer_name = display_name
+            cust.stable_contact_id = stable_id
+            cust.stable_contact_verified = True
+            cust.stable_contact_binding_version = cur_bv
+            cust.customer_key = f"wxid:{stable_id}"
+            cust.updated_at = now
+            cust_id_for_ev = cust.id
+            ev_customer_name = cust.customer_name
+        else:
+            cfg = get_operator_relay_config(sub)
+            if not cfg["enabled"]:
+                return {
+                    "ok": False,
+                    "error_code": "OPERATOR_RELAY_DISABLED",
+                    "error_detail": "人工微信中继功能默认关闭，禁止经理核验升级",
+                }
+            already_bound_verified = (
+                cfg["binding_state"] == "bound"
+                and cfg["identity_confidence"] == "verified_device"
+                and bool(cfg["stable_contact_id_verified"])
+            )
+            if not pairing_code:
+                if not already_bound_verified:
+                    return {
+                        "ok": False,
+                        "error_code": "PAIRING_CODE_MISSING",
+                        "error_detail": "经理配对核验必须在同一主微信私聊中核实有效一次性配对码",
+                    }
+                if cfg["operator_wechat_id"] != stable_id:
+                    return {
+                        "ok": False,
+                        "error_code": "OPERATOR_IDENTITY_MISMATCH",
+                        "error_detail": "设备实证微信号与当前已绑定经理微信号不一致",
+                    }
+            else:
+                cand_rows = list(
+                    (
+                        await session.execute(
+                            select(WeChatCsOperatorPairing)
+                            .where(
+                                WeChatCsOperatorPairing.subscription_id == sub.id,
+                                WeChatCsOperatorPairing.status.in_(("pending", "blocked_unverified")),
+                            )
+                            .order_by(WeChatCsOperatorPairing.created_at.desc())
+                        )
+                    ).scalars().all()
+                )
+                code_digest = hash_secret(pairing_code)
+                matched_pair: WeChatCsOperatorPairing | None = None
+                for cand in cand_rows:
+                    exp_at = _as_utc(cand.expires_at)
+                    if exp_at is not None and exp_at < now:
+                        cand.status = "expired"
+                        cand.updated_at = now
+                        continue
+                    if constant_time_equals(cand.code_hash, code_digest):
+                        matched_pair = cand
+                        break
+                if matched_pair is None:
+                    await session.commit()
+                    return {
+                        "ok": False,
+                        "error_code": "PAIRING_CODE_INVALID",
+                        "error_detail": "一次性配对码无效或已过期",
+                    }
+                if int(matched_pair.binding_version or 1) != cur_bv:
+                    return {
+                        "ok": False,
+                        "error_code": "BINDING_VERSION_CHANGED",
+                        "error_detail": "绑定版本已变更，请重新签发经理配对码",
+                    }
+                if matched_pair.expected_operator_wechat_id and matched_pair.expected_operator_wechat_id != stable_id:
+                    matched_pair.status = "blocked_unverified"
+                    matched_pair.verification_gap = "实证微信号与预设经理微信号不匹配"
+                    matched_pair.updated_at = now
+                    await session.commit()
+                    return {
+                        "ok": False,
+                        "error_code": "OPERATOR_IDENTITY_MISMATCH",
+                        "error_detail": "设备实证微信号与管理员预设经理微信号不一致",
+                    }
+                matched_pair.observed_sender_name = display_name
+                matched_pair.observed_sender_wechat_id = stable_id
+                matched_pair.observed_stable_contact_key = stable_id
+                matched_pair.observed_device_id = device_id
+                matched_pair.observed_clone_slot = cur_slot
+                matched_pair.observed_identity_confidence = "verified_device"
+                matched_pair.status = "device_verified"
+                matched_pair.verification_gap = ""
+                matched_pair.verified_at = now
+                matched_pair.updated_at = now
+                pairing_out = serialize_operator_pairing(matched_pair)
+
+        ev, created = await append_channel_event(
+            session,
+            sub=sub,
+            event_type="contact_verified",
+            customer_name=ev_customer_name,
+            customer_id=cust_id_for_ev,
+            is_group=False,
+            source_msg_id=str(payload.get("verification_id") or ""),
+            dedupe_key=dedupe_key,
+            direction="system",
+            msg_type="system",
+            content_text=f"已完成主微信(u0){'经理' if live_role == 'operator' else '客户'}联系人微信号核验",
+            needs_read_confirm=False,
+            meta_json={
+                "role": role,
+                "live_role": live_role,
+                "identity_confidence": "verified_device",
+                "stable_contact_id_verified": True,
+                "stable_contact_id": stable_id,
+                "wechat_clone_slot": cur_slot,
+                "binding_version": cur_bv,
+                "verified_wechat_id": verified_wxid,
+                "contact_display_name": display_name,
+                "source_proof": source_proof,
+                "android_user_id": 0,
+                "real_device": True,
+                **({"pairing_id": pairing_out["id"]} if pairing_out else {}),
+            },
+            occurred_at=now,
+        )
+        record_audit_log(
+            session,
+            sub=sub,
+            actor="device_contact_verify",
+            device_id=device_id,
+            customer_name=display_name,
+            action_taken=f"contact_verified:{role}",
+            action_detail=f"stable_contact_id={stable_id}; slot={cur_slot}; bv={cur_bv}; proof={source_proof}",
+            status="verified_device",
+        )
+        await session.commit()
+        ctv_rec = ws_hub.record_wechat_contact_verification(
+            device_id,
+            subscription_id=sub.id,
+            binding_version=cur_bv,
+            verified_wechat_id=verified_wxid,
+            wechat_clone_slot=cur_slot,
+            stable_contact_id=stable_id,
+            contact_display_name=display_name,
+            live_role=live_role,
+            source_proof=source_proof,
+            dedupe_key=dedupe_key,
+            reuse_on_same_dedupe=False,
+        )
+        return {
+            "ok": True,
+            "deduplicated": not created,
+            "subscription_id": sub.id,
+            "role": role,
+            "live_role": live_role,
+            "stable_contact_id": stable_id,
+            "stable_contact_id_verified": True,
+            "identity_confidence": "verified_device",
+            "wechat_clone_slot": cur_slot,
+            "binding_version": cur_bv,
+            "contact_verification_id": ctv_rec["contact_verification_id"] if ctv_rec else "",
+            "contact_verification_expires_at": ctv_rec["expires_at"].isoformat() if (ctv_rec and ctv_rec.get("expires_at")) else None,
+            "event": serialize_inbound_event(ev),
+            **({"pairing": pairing_out} if pairing_out else {}),
+        }
+
+
+def _live_chat_reject(error_code: str, error_detail: str, recovery_hint: str = "") -> dict[str, Any]:
+    hint = recovery_hint or error_detail
+    return {
+        "ok": False,
+        "accepted": False,
+        "error_code": error_code,
+        "error_detail": error_detail,
+        "recovery_hint": hint,
+    }
+
+
+def _parse_utc_iso8601(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def _format_live_operator_ack(
+    res: dict[str, Any],
+    *,
+    sub_id: str,
+    binding_version: int,
+) -> dict[str, Any]:
+    is_ok = bool(res.get("ok"))
+    detail = str(res.get("detail") or res.get("response_text") or "").strip()
+    out: dict[str, Any] = {
+        "ok": is_ok,
+        "accepted": is_ok,
+        "deduplicated": bool(res.get("deduplicated", False)),
+        "subscription_id": sub_id,
+        "binding_version": binding_version,
+        "role": "operator",
+        "command_kind": str(res.get("command_kind") or ""),
+        "status": str(res.get("status") or ""),
+        "response_text": str(res.get("response_text") or ""),
+    }
+    for extra_k in ("handle", "command", "history", "cancelled_queued_count", "handle_code", "customer_id", "customer_name", "outbound"):
+        if extra_k in res:
+            out[extra_k] = res[extra_k]
+    if not is_ok:
+        err_c = str(res.get("error_code") or "OPERATOR_COMMAND_REJECTED")
+        err_d = detail or "经理指令未受理，请检查短号、接管状态及账号绑定后重试"
+        out["error_code"] = err_c
+        out["error_detail"] = err_d
+        out["recovery_hint"] = err_d
+    return out
+
+
+async def record_device_chat_live_event(
+    db,
+    ws_hub,
+    *,
+    device_id: str,
+    payload: dict[str, Any],
+    dispatcher=None,
+    webhooks=None,
+    ack_sender=None,
+) -> dict[str, Any]:
+    from sqlalchemy import and_, or_
+    from app.services.wechat_operator_relay import (
+        forward_customer_inbound_to_operator,
+        get_operator_relay_config,
+        handle_operator_message_event,
+    )
+
+    async def _finish_reject(code: str, detail: str, recovery_hint: str = "") -> dict[str, Any]:
+        res = _live_chat_reject(code, detail, recovery_hint)
+        if ack_sender is not None:
+            await ack_sender(res)
+        return res
+
+    sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
+    if sess is None or not sess.registered:
+        return await _finish_reject("DEVICE_OFFLINE", "设备未通过已认证 WebSocket 在线注册，请重连后重试")
+
+    slot_val = str(payload.get("wechat_clone_slot") or "").strip().lower()
+    alt_slot = str(payload.get("clone_slot") or "").strip().lower()
+    raw_uid = payload.get("android_user_id")
+    is_clone = bool(payload.get("is_clone", False))
+    if slot_val != "primary" or (alt_slot and alt_slot != "primary") or type(raw_uid) is not int or raw_uid != 0 or is_clone:
+        return await _finish_reject(
+            "CLONE_SLOT_FORBIDDEN",
+            "仅允许主微信(primary, android_user_id=0)上报实时消息，分身槽位已阻断",
+            "请切换回系统主微信(u0)后重新核验并推送",
+        )
+
+    if str(payload.get("source_proof") or "").strip() != "a11y_verified_live_chat":
+        return await _finish_reject(
+            "INVALID_SOURCE_PROOF",
+            "实时消息缺少有效无障碍实时聊天实证 (a11y_verified_live_chat)",
+            "请升级并使用已开启实时聊天核验能力的客户端通道",
+        )
+
+    if str(payload.get("direction") or "").strip().lower() != "inbound":
+        return await _finish_reject("INVALID_DIRECTION", "实时入口仅接受 direction=inbound 的入站消息")
+
+    if payload.get("is_group") is not False:
+        return await _finish_reject("GROUP_CHAT_FORBIDDEN", "实时入口仅支持已核实单聊，严禁群聊入站")
+
+    if payload.get("stable_contact_id_verified") is not True or str(payload.get("identity_confidence") or "").strip() != "verified_device":
+        return await _finish_reject(
+            "STABLE_CONTACT_UNVERIFIED",
+            "缺少已核实稳定联系人标志 (stable_contact_id_verified=true, identity_confidence=verified_device)",
+            "请先进入对方微信资料页完成 WECHAT_CONTACT_VERIFIED 核验",
+        )
+
+    role = str(payload.get("role") or "").strip().lower()
+    if role not in ("customer", "operator"):
+        return await _finish_reject("INVALID_CONTACT_ROLE", "实时消息 role 必须为 customer 或 operator")
+
+    verified_wxid = str(payload.get("verified_wechat_id") or "").strip()
+    if not verified_wxid:
+        return await _finish_reject("WECHAT_PRIMARY_UNVERIFIED", "缺少主微信核验账号 verified_wechat_id，请先核验「我」页面微信号")
+
+    sub_id = str(payload.get("subscription_id") or "").strip()
+    if not sub_id:
+        return await _finish_reject("SUBSCRIPTION_ID_REQUIRED", "缺少 subscription_id，请先使用 WECHAT_CONTACT_VERIFIED 回执中的订阅号")
+
+    raw_bv = payload.get("binding_version")
+    if type(raw_bv) is not int or raw_bv <= 0:
+        return await _finish_reject(
+            "BINDING_VERSION_REQUIRED",
+            "缺少有效 binding_version，禁止伪造版本号，请使用 WECHAT_CONTACT_VERIFIED 成功回执",
+            "请先完成联系人核验并使用回执中的 binding_version",
+        )
+
+    stable_id = str(payload.get("stable_contact_id") or "").strip()
+    if not is_valid_wechat_id(stable_id):
+        return await _finish_reject("STABLE_CONTACT_EVIDENCE_MISSING", "缺少完整合法的 stable_contact_id 微信号")
+    if stable_id == verified_wxid:
+        return await _finish_reject("CONTACT_IS_SELF_ACCOUNT", "对方微信号与当前主微信号相同，拒绝处理")
+
+    header_title = str(payload.get("observed_header_title") or "").strip()
+    if not header_title or header_title in ("微信", "WeChat") or re.search(r"[\(（]\d+[\)）]$", header_title):
+        return await _finish_reject("INVALID_CHAT_HEADER", "聊天顶部标题无效或疑似群聊，请确认当前处于单聊窗口")
+
+    source_msg_id = str(payload.get("source_msg_id") or "").strip()
+    raw_dedupe = str(payload.get("dedupe_key") or "").strip()
+    content_text = str(payload.get("content_text") or "").strip()
+    if not source_msg_id or not raw_dedupe or not content_text:
+        return await _finish_reject("INVALID_LIVE_CHAT_PAYLOAD", "缺少 source_msg_id、dedupe_key 或 content_text")
+
+    occurred_at = _parse_utc_iso8601(payload.get("occurred_at"))
+    if occurred_at is None:
+        return await _finish_reject("INVALID_OCCURRED_AT", "occurred_at 必须为带时区的 UTC ISO8601 时间字符串")
+
+    ctv_id = str(payload.get("contact_verification_id") or "").strip()
+    if not ctv_id:
+        return await _finish_reject(
+            "CONTACT_VERIFICATION_REQUIRED",
+            "缺少 contact_verification_id，请先通过 WECHAT_CONTACT_VERIFIED 获取核验会话凭证",
+        )
+
+    cv = ws_hub.get_wechat_contact_verification(device_id, ctv_id)
+    if cv is None or cv.get("ws_session_id") != sess.ws_session_id or cv.get("device_id") != device_id:
+        return await _finish_reject(
+            "CONTACT_VERIFICATION_INVALID",
+            "联系人核验会话不存在、已过期或连接已重置，请重新进入对方资料页完成核验",
+        )
+    if cv.get("verified_wechat_id") != verified_wxid:
+        ws_hub.clear_wechat_verifications(device_id, subscription_id=sub_id)
+        return await _finish_reject(
+            "IN_APP_ACCOUNT_SWITCHED",
+            "检测到主微信账号已切换，原核验会话已清除，请重新核验主微信号与联系人",
+        )
+    if (
+        cv.get("subscription_id") != sub_id
+        or int(cv.get("binding_version") or 0) != raw_bv
+        or cv.get("wechat_clone_slot") != "primary"
+        or cv.get("stable_contact_id") != stable_id
+        or cv.get("contact_display_name") != header_title
+        or cv.get("live_role") != role
+    ):
+        return await _finish_reject(
+            "CONTACT_VERIFICATION_MISMATCH",
+            "实时消息上下文与当前 contact_verification_id 绑定对象、角色或版本不匹配，请重新核验当前私聊联系人",
+        )
+
+    async with db.session_factory() as session:
+        dev_row = await session.get(Device, device_id)
+        if is_simulated_device(dev_row, ws_hub, device_id):
+            ws_hub.clear_wechat_verifications(device_id)
+            return await _finish_reject("SIMULATED_IDENTITY_FORBIDDEN", "模拟测试设备禁止推送真机已核验实时消息")
+
+        sub = await session.get(ServiceSubscription, sub_id)
+        now = utcnow()
+        exp = _as_utc(sub.expires_at) if sub is not None else None
+        if (
+            sub is None
+            or sub.service_code != "wechat_cs"
+            or sub.status != "active"
+            or (exp is not None and exp < now)
+            or (sub.channel_type or "device_wechat") != "device_wechat"
+            or (sub.bound_device_id or "").strip() != device_id
+            or (sub.wechat_clone_slot or "primary") != "primary"
+        ):
+            ws_hub.clear_wechat_verifications(device_id, subscription_id=sub_id)
+            return await _finish_reject(
+                "DEVICE_SUBSCRIPTION_NOT_FOUND",
+                "当前绑定设备或订阅已变更或停用，核验会话已清除，请刷新状态后重试",
+            )
+
+        exp_wxid = (sub.wechat_id or "").strip()
+        if not exp_wxid or exp_wxid != verified_wxid:
+            ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
+            return await _finish_reject(
+                "IN_APP_ACCOUNT_SWITCHED",
+                f"当前主微信号（{verified_wxid}）与订阅绑定主微信号（{exp_wxid or '未配置'}）不符，登录状态已重置，请重新核验",
+            )
+
+        cur_bv = int(sub.binding_version or 1)
+        if cur_bv != raw_bv:
+            ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
+            return await _finish_reject(
+                "BINDING_VERSION_MISMATCH",
+                f"账号绑定版本已更新为 v{cur_bv}（消息为 v{raw_bv}），请重新核验联系人后再推送",
+            )
+
+        cfg = get_operator_relay_config(sub)
+        if role == "customer":
+            if cfg["enabled"] and cfg["binding_state"] == "bound" and cfg["operator_wechat_id"] == stable_id:
+                ws_hub.invalidate_wechat_contact_verification(device_id, ctv_id)
+                return await _finish_reject("OPERATOR_ROLE_CONFLICT", "当前联系人已绑定为经理微信号，不可按客户入站")
+
+            try:
+                cust = await get_or_create_customer(
+                    session,
+                    sub=sub,
+                    customer_name=header_title,
+                    stable_contact_id=stable_id,
+                    allow_create=False,
+                )
+            except (AmbiguousCustomerError, CustomerIdentityConflictError, LookupError):
+                ws_hub.invalidate_wechat_contact_verification(device_id, ctv_id)
+                return await _finish_reject(
+                    "STABLE_CONTACT_UNVERIFIED",
+                    "当前客户核验记录不存在或名称已变更，请重新打开对方资料页完成核验",
+                )
+
+            if (
+                not cust.stable_contact_verified
+                or (cust.stable_contact_id or "").strip() != stable_id
+                or int(cust.stable_contact_binding_version or 0) != cur_bv
+                or cust.customer_name != header_title
+            ):
+                ws_hub.invalidate_wechat_contact_verification(device_id, ctv_id)
+                return await _finish_reject(
+                    "STABLE_CONTACT_UNVERIFIED",
+                    "客户稳定微信号核验已失效，请重新完成联系人资料页核验",
+                )
+
+            scoped_dedupe = raw_dedupe if raw_dedupe.startswith(f"live:{sub.id}:") else f"live:{sub.id}:{raw_dedupe}"
+            existing = (
+                await session.execute(
+                    select(WeChatCsInboundEvent).where(
+                        WeChatCsInboundEvent.subscription_id == sub.id,
+                        or_(
+                            WeChatCsInboundEvent.dedupe_key == scoped_dedupe,
+                            and_(
+                                WeChatCsInboundEvent.event_type == "inbound_message",
+                                WeChatCsInboundEvent.customer_id == cust.id,
+                                WeChatCsInboundEvent.source_msg_id == source_msg_id,
+                            ),
+                        ),
+                    ).limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                ws_hub.refresh_wechat_login_verification(device_id, sub.id)
+                ack_res = {
+                    "ok": True,
+                    "accepted": True,
+                    "deduplicated": True,
+                    "subscription_id": sub.id,
+                    "binding_version": cur_bv,
+                    "role": "customer",
+                    "customer_id": cust.id,
+                    "customer_ref": f"stable:{stable_id}",
+                    "seq": int(existing.seq),
+                    "event": serialize_inbound_event(existing),
+                }
+                if ack_sender is not None:
+                    await ack_sender(ack_res)
+                return ack_res
+
+            ev, created = await append_channel_event(
+                session,
+                sub=sub,
+                event_type="inbound_message",
+                customer_name=cust.customer_name,
+                customer_id=cust.id,
+                is_group=False,
+                source_msg_id=source_msg_id,
+                dedupe_key=scoped_dedupe,
+                direction="inbound",
+                msg_type=str(payload.get("msg_type") or "text").strip() or "text",
+                content_text=content_text,
+                raw_summary=content_text[:300],
+                needs_read_confirm=False,
+                meta_json={
+                    "history_backfill": False,
+                    "is_history": False,
+                    "auto_reply_allowed": True,
+                    "live_chat": True,
+                    "capture_kind": "verified_live_chat",
+                    "real_device": True,
+                    "source_mode": "real_device_a11y",
+                    "source_proof": "a11y_verified_live_chat",
+                    "verified_wechat_id": verified_wxid,
+                    "observed_header_title": header_title,
+                    "android_user_id": 0,
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "binding_version": cur_bv,
+                    "stable_contact_id": stable_id,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "customer_ref": f"stable:{stable_id}",
+                    "contact_verification_id": ctv_id,
+                    "role": "customer",
+                },
+                occurred_at=occurred_at,
+            )
+            sub.last_notification_at = now
+            await session.commit()
+            ws_hub.refresh_wechat_login_verification(device_id, sub.id)
+            should_forward = bool(created and cust.human_takeover)
+            ack_res = {
+                "ok": True,
+                "accepted": True,
+                "deduplicated": not created,
+                "subscription_id": sub.id,
+                "binding_version": cur_bv,
+                "role": "customer",
+                "customer_id": cust.id,
+                "customer_ref": f"stable:{stable_id}",
+                "seq": int(ev.seq),
+                "event": serialize_inbound_event(ev),
+            }
+            if ack_sender is not None:
+                await ack_sender(ack_res)
+            if should_forward:
+                await forward_customer_inbound_to_operator(
+                    db,
+                    ws_hub,
+                    sub_id=sub.id,
+                    customer_id=cust.id,
+                    customer_name=cust.customer_name,
+                    incoming_text=content_text,
+                    inbound_seq=int(ev.seq),
+                    deliver_to_device=True,
+                )
+            return ack_res
+
+        if (
+            not cfg["enabled"]
+            or cfg["binding_state"] != "bound"
+            or cfg["identity_confidence"] != "verified_device"
+            or not cfg["stable_contact_id_verified"]
+            or cfg["operator_wechat_id"] != stable_id
+        ):
+            ws_hub.invalidate_wechat_contact_verification(device_id, ctv_id)
+            return await _finish_reject(
+                "OPERATOR_IDENTITY_UNVERIFIED",
+                "当前经理微信绑定已失效或不匹配，请重新配对核验后再发送指令",
+            )
+
+    op_acked = False
+
+    async def _op_ack_cb(pre_res: dict[str, Any]) -> None:
+        nonlocal op_acked
+        if ack_sender is not None and not op_acked:
+            op_acked = True
+            await ack_sender(_format_live_operator_ack(pre_res, sub_id=sub_id, binding_version=raw_bv))
+
+    op_dedupe = raw_dedupe if raw_dedupe.startswith(f"liveop:{sub_id}:") else f"liveop:{sub_id}:{raw_dedupe}"
+    op_res = await handle_operator_message_event(
+        db,
+        ws_hub,
+        sub_id=sub_id,
+        text=content_text,
+        sender_display_name=header_title,
+        sender_wechat_id=stable_id,
+        device_id=device_id,
+        clone_slot="primary",
+        source_msg_id=source_msg_id,
+        dedupe_key=op_dedupe,
+        stable_contact_id=stable_id,
+        stable_contact_id_verified=True,
+        identity_confidence="verified_device",
+        from_authenticated_device_ws=True,
+        is_self_echo=bool(payload.get("is_self_echo", False)),
+        is_quote_reply=bool(payload.get("is_quote_reply", False)),
+        quoted_msg_id=str(payload.get("quoted_msg_id") or ""),
+        quoted_sender_account=str(payload.get("quoted_sender_account") or ""),
+        deliver_receipt_to_device=bool(payload.get("deliver_receipt_to_device", True)),
+        dispatcher=dispatcher,
+        webhooks=webhooks,
+        ack_callback=_op_ack_cb,
+    )
+    ws_hub.refresh_wechat_login_verification(device_id, sub_id)
+    final_ack = _format_live_operator_ack(op_res, sub_id=sub_id, binding_version=raw_bv)
+    if ack_sender is not None and not op_acked:
+        op_acked = True
+        await ack_sender(final_ack)
+    return final_ack
