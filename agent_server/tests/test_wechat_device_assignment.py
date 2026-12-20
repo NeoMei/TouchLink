@@ -167,7 +167,7 @@ async def _create_device(
                 token_hash=hash_secret(tok),
                 model_name=model_name,
                 android_api=34 if device_type == "phone" else 0,
-                capabilities=capabilities if capabilities is not None else (["intent", "a11y"] if device_type == "phone" else ["standalone_hw"]),
+                capabilities=capabilities if capabilities is not None else (["intent", "a11y", "wechat_managed_profile_v1"] if device_type == "phone" else ["standalone_hw"]),
                 status="idle",
             )
         )
@@ -488,6 +488,42 @@ async def test_pg_http_ws_managed_device_assignment_e2e_and_invalidation(live_pg
                 assert mp_leg["result"]["wechat_managed_profile"] == {"enabled": False}
             finally:
                 await ws_legacy.close()
+
+            st_legacy = (
+                await client.get(
+                    f"/api/v1/services/wechat-cs/managed-device/status?subscription_id={sub_a['id']}",
+                    headers=hdr_a,
+                )
+            ).json()
+            assert st_legacy["eligible"] is False
+            assert any(
+                b["code"] == "DEVICE_CAPABILITY_UNSUPPORTED"
+                and "更新" in b["message"]
+                and "重新接入" in b["message"]
+                for b in st_legacy["blockers"]
+            )
+            en_legacy = await client.post(
+                "/api/v1/services/wechat-cs/managed-device/enable",
+                headers=hdr_a,
+                json={"subscription_id": sub_a["id"], "confirm_primary_only": True},
+            )
+            assert en_legacy.status_code == 409
+            assert "更新" in en_legacy.json()["detail"]
+            assert "重新接入" in en_legacy.json()["detail"]
+
+            dis_legacy = await client.post(
+                "/api/v1/services/wechat-cs/managed-device/disable",
+                headers=hdr_a,
+                json={"subscription_id": sub_a["id"]},
+            )
+            assert dis_legacy.status_code == 200
+            assert dis_legacy.json()["enabled"] is False
+
+            ws_upgraded, reg_upgraded = await _ws_register(ws_url, "phone-assign-a1", tok_a)
+            try:
+                assert reg_upgraded["result"]["ok"] is True
+            finally:
+                await ws_upgraded.close()
 
             assert (
                 await client.post(
@@ -993,5 +1029,161 @@ async def test_pg_ws_reconnect_isolation_and_token_rotation_guard(live_pg_server
             finally:
                 await ws_old.close()
                 await ws_new.close()
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_pg_old_vs_new_device_capability_eligibility_and_disable(live_pg_server):
+    base_url = live_pg_server["base_url"]
+    ws_url = live_pg_server["ws_url"]
+    db = DatabaseManager(live_pg_server["pg_url"])
+    try:
+        await _reset_pg_tables(db)
+
+        async with httpx.AsyncClient(base_url=base_url) as client:
+            hdr, user_id = await _login_user(client, "cap_owner", role="tenant_ops")
+
+            tok_old = await _create_device(
+                db,
+                "phone-cap-old",
+                owner_user_id=user_id,
+                capabilities=["intent", "a11y"],
+            )
+            tok_new = await _create_device(
+                db,
+                "phone-cap-new",
+                owner_user_id=user_id,
+                capabilities=["intent", "a11y", "wechat_managed_profile_v1"],
+            )
+
+            sub_old = await _create_cs_instance(
+                client,
+                hdr,
+                account_label="旧设备实例",
+                wechat_id="wx_cap_old_01",
+                bound_device_id="phone-cap-old",
+            )
+            await _grant_superbots(client, hdr, sub_old["id"])
+
+            st_old = (
+                await client.get(
+                    f"/api/v1/services/wechat-cs/managed-device/status?subscription_id={sub_old['id']}",
+                    headers=hdr,
+                )
+            ).json()
+            assert st_old["eligible"] is False
+            assert st_old["enabled"] is False
+            assert [b["code"] for b in st_old["blockers"]] == ["DEVICE_CAPABILITY_UNSUPPORTED"]
+            assert "更新" in st_old["blockers"][0]["message"]
+            assert "重新接入" in st_old["blockers"][0]["message"]
+
+            en_old = await client.post(
+                "/api/v1/services/wechat-cs/managed-device/enable",
+                headers=hdr,
+                json={"subscription_id": sub_old["id"], "confirm_primary_only": True},
+            )
+            assert en_old.status_code == 409
+            assert "更新" in en_old.json()["detail"]
+            assert "重新接入" in en_old.json()["detail"]
+
+            sub_new = await _create_cs_instance(
+                client,
+                hdr,
+                account_label="新设备实例",
+                wechat_id="wx_cap_new_01",
+                bound_device_id="phone-cap-new",
+            )
+            await _grant_superbots(client, hdr, sub_new["id"])
+
+            st_new = (
+                await client.get(
+                    f"/api/v1/services/wechat-cs/managed-device/status?subscription_id={sub_new['id']}",
+                    headers=hdr,
+                )
+            ).json()
+            assert st_new["eligible"] is True
+            assert st_new["blockers"] == []
+
+            en_new = await client.post(
+                "/api/v1/services/wechat-cs/managed-device/enable",
+                headers=hdr,
+                json={"subscription_id": sub_new["id"], "confirm_primary_only": True},
+            )
+            assert en_new.status_code == 200
+            assert en_new.json()["enabled"] is True
+
+            ws_new, reg_new = await _ws_register(ws_url, "phone-cap-new", tok_new)
+            try:
+                assert reg_new["result"]["wechat_managed_profile"]["wechat_id"] == "wx_cap_new_01"
+            finally:
+                await ws_new.close()
+
+            async with db.session_factory() as session:
+                await session.execute(
+                    update(Device)
+                    .where(Device.id == "phone-cap-new")
+                    .values(capabilities=["intent", "a11y"])
+                )
+                await session.commit()
+
+            dis_downgraded = await client.post(
+                "/api/v1/services/wechat-cs/managed-device/disable",
+                headers=hdr,
+                json={"subscription_id": sub_new["id"]},
+            )
+            assert dis_downgraded.status_code == 200
+            dis_body = dis_downgraded.json()
+            assert dis_body["enabled"] is False
+            assert dis_body["eligible"] is False
+            assert dis_body["assignment"]["disabled_reason"] == "admin_disabled"
+            assert [b["code"] for b in dis_body["blockers"]] == ["DEVICE_CAPABILITY_UNSUPPORTED"]
+
+            en_downgraded = await client.post(
+                "/api/v1/services/wechat-cs/managed-device/enable",
+                headers=hdr,
+                json={"subscription_id": sub_new["id"], "confirm_primary_only": True},
+            )
+            assert en_downgraded.status_code == 409
+
+            ws_old_upgraded, reg_old_upgraded = await _ws_register(
+                ws_url,
+                "phone-cap-old",
+                tok_old,
+                capabilities=["intent", "a11y", "wechat_managed_profile_v1"],
+            )
+            try:
+                assert reg_old_upgraded["result"]["ok"] is True
+                assert reg_old_upgraded["result"]["wechat_managed_profile"] == {"enabled": False}
+            finally:
+                await ws_old_upgraded.close()
+
+            st_old_upgraded = (
+                await client.get(
+                    f"/api/v1/services/wechat-cs/managed-device/status?subscription_id={sub_old['id']}",
+                    headers=hdr,
+                )
+            ).json()
+            assert st_old_upgraded["eligible"] is True
+            assert st_old_upgraded["blockers"] == []
+
+            en_old_upgraded = await client.post(
+                "/api/v1/services/wechat-cs/managed-device/enable",
+                headers=hdr,
+                json={"subscription_id": sub_old["id"], "confirm_primary_only": True},
+            )
+            assert en_old_upgraded.status_code == 200
+            assert en_old_upgraded.json()["enabled"] is True
+
+            ws_old_enabled, reg_old_enabled = await _ws_register(
+                ws_url,
+                "phone-cap-old",
+                tok_old,
+                capabilities=["intent", "a11y", "wechat_managed_profile_v1"],
+            )
+            try:
+                assert reg_old_enabled["result"]["wechat_managed_profile"]["wechat_id"] == "wx_cap_old_01"
+            finally:
+                await ws_old_enabled.close()
     finally:
         await db.close()

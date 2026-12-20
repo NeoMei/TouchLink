@@ -63,6 +63,17 @@ def _validate_assignment_device(
     if dev_tenant and dev_tenant != eff_tenant:
         return "DEVICE_TENANT_MISMATCH", "手机设备所属团队与当前账号不一致，无法确认归属"
 
+    caps = (
+        {str(c).strip() for c in dev.capabilities if str(c).strip()}
+        if isinstance(dev.capabilities, (list, tuple, set))
+        else set()
+    )
+    if MANAGED_PROFILE_CAPABILITY not in caps:
+        return (
+            "DEVICE_CAPABILITY_UNSUPPORTED",
+            "当前手机端未声明主微信同步能力，请先更新手机端 App 并重新接入后再启用",
+        )
+
     return "", ""
 
 
@@ -106,7 +117,7 @@ async def evaluate_device_assignment_eligibility(
     if not dev_id:
         blockers.append({"code": "MISSING_BOUND_DEVICE", "field": "device", "message": "请先为该客服实例绑定一台本人名下的受管手机"})
     else:
-        dev = await session.get(Device, dev_id)
+        dev = await session.get(Device, dev_id, populate_existing=True)
         dev_err_code, dev_err_msg = _validate_assignment_device(user=user, sub=sub, dev=dev)
         if dev_err_code:
             blockers.append({"code": dev_err_code, "field": "device", "message": dev_err_msg})
