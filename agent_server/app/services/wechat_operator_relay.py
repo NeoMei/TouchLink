@@ -6,6 +6,7 @@ import hashlib
 import logging
 import re
 import secrets
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -29,6 +30,12 @@ from app.db.models import (
     utcnow,
 )
 from app.gateway.ws_hub import RpcCallError
+from app.services.wechat_cs_channel import (
+    _UI_TREE_MAX_UTF16_UNITS,
+    _assert_obs_matches_bound_wechat,
+    _utf16_unit_len,
+    WECHAT_PACKAGE,
+)
 from app.services.wechat_cs_engine import (
     AmbiguousCustomerError,
     CustomerIdentityConflictError,
@@ -38,14 +45,16 @@ from app.services.wechat_cs_engine import (
 )
 from app.services.wechat_ui_locator import (
     device_exec_lock,
-    find_chat_input_and_send,
-    has_unsent_chat_draft as _has_unsent_chat_draft,
+    inspect_chat_input_state,
     unwrap_observation,
+    verify_chat_title,
     verify_message_displayed_in_chat,
 )
 from app.services.wechat_verified_chat_prepare import (
     prepare_verified_private_chat,
     should_prepare_operator_chat,
+    verify_hub_contact_credential,
+    verify_prepared_chat_snapshot,
 )
 
 logger = logging.getLogger("agent_server.wechat_operator_relay")
@@ -70,6 +79,16 @@ _CMD_RELEASE_RE = re.compile(r"^\s*交还[\s\u3000]+(\d{1,6})\s*$")
 _CMD_REPLY_RE = re.compile(r"^\s*回[\s\u3000]+(\d{1,6})[\s\u3000]+(.+?)\s*$", re.DOTALL)
 _CMD_PAIRING_RE = re.compile(r"^\s*绑定[\s\u3000]+([A-Za-z0-9]{4,16})\s*$")
 _LOOP_SUPPRESSION_WINDOW_SEC = 300
+_OPERATOR_RECEIPT_MAX_UTF16_UNITS = _UI_TREE_MAX_UTF16_UNITS - 1
+_GROUP_TITLE_SUFFIX_RE = re.compile(r"[\(（]\d+[\)）]$")
+_HISTORY_GAP_LABELS: dict[str, str] = {
+    "pre_binding_history_unavailable": "绑定前",
+    "device_offline_gap": "离线",
+    "notification_truncated_160": "通知截断",
+    "non_text_media_omitted": "非文本",
+    "no_persisted_inbound_events": "无持久化",
+    "older_events_beyond_window": "超窗旧记录",
+}
 _RECEIPT_LOCKS: dict[str, asyncio.Lock] = {}
 _ISSUE_HANDLE_LOCKS: dict[str, asyncio.Lock] = {}
 
@@ -887,6 +906,312 @@ async def verify_operator_relay_send_guard(
     return True, "", "", handle
 
 
+def _is_regional_indicator(cp: int) -> bool:
+    return 0x1F1E6 <= cp <= 0x1F1FF
+
+
+def _is_cluster_extender(ch: str) -> bool:
+    cp = ord(ch)
+    if 0xFE00 <= cp <= 0xFE0F or 0xE0100 <= cp <= 0xE01EF:
+        return True
+    if 0x1F3FB <= cp <= 0x1F3FF or cp == 0x20E3:
+        return True
+    if 0xE0020 <= cp <= 0xE007F:
+        return True
+    return unicodedata.category(ch) in ("Mn", "Mc", "Me")
+
+
+def _split_grapheme_clusters(text: str) -> list[str]:
+    if not text:
+        return []
+    clusters: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\r" and i + 1 < n and text[i + 1] == "\n":
+            clusters.append("\r\n")
+            i += 2
+            continue
+        buf = [ch]
+        i += 1
+        if _is_regional_indicator(ord(ch)):
+            if i < n and _is_regional_indicator(ord(text[i])):
+                buf.append(text[i])
+                i += 1
+            while i < n and _is_cluster_extender(text[i]):
+                buf.append(text[i])
+                i += 1
+            clusters.append("".join(buf))
+            continue
+        while i < n:
+            nxt = text[i]
+            if nxt == "\u200d":
+                buf.append(nxt)
+                i += 1
+                if i < n:
+                    buf.append(text[i])
+                    i += 1
+                    while i < n and _is_cluster_extender(text[i]):
+                        buf.append(text[i])
+                        i += 1
+                continue
+            if _is_cluster_extender(nxt):
+                buf.append(nxt)
+                i += 1
+                continue
+            break
+        clusters.append("".join(buf))
+    return clusters
+
+
+def _truncate_utf16_emoji_safe(text: str, max_units: int, suffix: str = "") -> str:
+    if max_units <= 0:
+        return ""
+    if _utf16_unit_len(text) <= max_units:
+        return text
+    suf_units = _utf16_unit_len(suffix)
+    if suf_units > max_units:
+        return ""
+    limit = max_units - suf_units
+    kept: list[str] = []
+    used = 0
+    for cl in _split_grapheme_clusters(text):
+        cl_units = _utf16_unit_len(cl)
+        if used + cl_units > limit:
+            break
+        kept.append(cl)
+        used += cl_units
+    return f"{''.join(kept)}{suffix}"
+
+
+def _take_utf16_prefix_emoji_safe(clusters: list[str], start_idx: int, max_units: int) -> tuple[str, int]:
+    if max_units <= 0 or start_idx >= len(clusters):
+        return "", start_idx
+    used = 0
+    end_idx = start_idx
+    while end_idx < len(clusters):
+        cl_units = _utf16_unit_len(clusters[end_idx])
+        if used + cl_units > max_units:
+            break
+        used += cl_units
+        end_idx += 1
+    return "".join(clusters[start_idx:end_idx]), end_idx
+
+
+def _redacted_receipt_customer_name(customer_name: str | None) -> str:
+    return redact_sensitive_text(customer_name or "") or "客户"
+
+
+def _fit_redacted_utf16_text(
+    text: str,
+    max_units: int = _OPERATOR_RECEIPT_MAX_UTF16_UNITS,
+    suffix: str = "…",
+) -> str:
+    redacted = redact_sensitive_text(text)
+    limit = max(0, int(max_units))
+    if _utf16_unit_len(redacted) <= limit:
+        return redacted
+    budget = limit
+    while budget >= 0:
+        cand = _truncate_utf16_emoji_safe(redacted, budget, suffix)
+        cand_redacted = redact_sensitive_text(cand)
+        if _utf16_unit_len(cand_redacted) <= limit:
+            return cand_redacted
+        budget -= 1
+    return ""
+
+
+def _fit_operator_receipt_with_name(prefix: str, name: str, suffix: str) -> str:
+    display_name = redact_sensitive_text(name or "")
+    avail = max(0, _OPERATOR_RECEIPT_MAX_UTF16_UNITS - _utf16_unit_len(prefix) - _utf16_unit_len(suffix))
+    while avail >= 0:
+        cand = f"{prefix}{_truncate_utf16_emoji_safe(display_name, avail, '…')}{suffix}"
+        cand_redacted = redact_sensitive_text(cand)
+        if _utf16_unit_len(cand_redacted) <= _OPERATOR_RECEIPT_MAX_UTF16_UNITS:
+            return cand_redacted
+        avail -= 1
+    return _fit_redacted_utf16_text(f"{prefix}{suffix}")
+
+
+def _format_history_gap_line(gaps: list[str]) -> str:
+    labels: list[str] = []
+    for g in gaps:
+        lbl = _HISTORY_GAP_LABELS.get(g, g)
+        if lbl and lbl not in labels:
+            labels.append(lbl)
+    summary = "/".join(labels) if labels else "非全量"
+    return _truncate_utf16_emoji_safe(
+        f"缺口说明: 仅已收录脱敏记录(不含{summary})",
+        64,
+        "…",
+    )
+
+
+def _build_history_chrome(
+    handle_code: str,
+    customer_name: str,
+    gaps: list[str],
+    *,
+    page: int,
+    total_pages: int,
+    total_messages: int,
+    max_units: int = _OPERATOR_RECEIPT_MAX_UTF16_UNITS,
+) -> tuple[str, str, str, int]:
+    gap_line = _format_history_gap_line(gaps)
+    footer = f"发送「记录 {handle_code} {page + 1}」查看下一页" if page < total_pages else ""
+    fixed_non_header = (
+        1
+        + _utf16_unit_len(gap_line)
+        + 1
+        + ((1 + _utf16_unit_len(footer)) if footer else 0)
+    )
+    header_tpl_prefix = f"[{handle_code}] 「"
+    header_tpl_suffix = f"」记录（第 {page}/{total_pages} 页，共 {total_messages} 条）"
+    min_body_units = min(96, max(48, max_units // 2))
+    max_header_units = max(
+        _utf16_unit_len(header_tpl_prefix) + _utf16_unit_len(header_tpl_suffix) + 4,
+        max_units - fixed_non_header - min_body_units,
+    )
+    max_name_units = max(
+        0,
+        max_header_units - _utf16_unit_len(header_tpl_prefix) - _utf16_unit_len(header_tpl_suffix),
+    )
+    display_name = _redacted_receipt_customer_name(customer_name)
+    header = redact_sensitive_text(
+        f"{header_tpl_prefix}{_truncate_utf16_emoji_safe(display_name, max_name_units, '…')}{header_tpl_suffix}"
+    )
+    while max_name_units > 0 and _utf16_unit_len(header) > max_header_units:
+        max_name_units -= 1
+        header = redact_sensitive_text(
+            f"{header_tpl_prefix}{_truncate_utf16_emoji_safe(display_name, max_name_units, '…')}{header_tpl_suffix}"
+        )
+    body_budget = max_units - _utf16_unit_len(header) - fixed_non_header
+    return header, gap_line, footer, body_budget
+
+
+def _paginate_history_messages(
+    messages: list[dict[str, Any]],
+    *,
+    handle_code: str,
+    customer_name: str,
+    gaps: list[str],
+    eff_page_size: int,
+    max_units: int = _OPERATOR_RECEIPT_MAX_UTF16_UNITS,
+) -> list[list[dict[str, Any]]]:
+    if not messages:
+        return [[]]
+    total_messages = len(messages)
+    est_total_pages = 1
+    pages: list[list[dict[str, Any]]] = []
+    for _ in range(8):
+        pages = []
+        page_num = 1
+        cur_items: list[dict[str, Any]] = []
+        cur_used = 0
+        cur_distinct = 0
+        _, _, _, cur_budget = _build_history_chrome(
+            handle_code,
+            customer_name,
+            gaps,
+            page=page_num,
+            total_pages=max(page_num, est_total_pages),
+            total_messages=total_messages,
+            max_units=max_units,
+        )
+
+        def _flush_page() -> None:
+            nonlocal page_num, cur_items, cur_used, cur_distinct, cur_budget
+            pages.append(cur_items)
+            page_num += 1
+            cur_items = []
+            cur_used = 0
+            cur_distinct = 0
+            _, _, _, cur_budget = _build_history_chrome(
+                handle_code,
+                customer_name,
+                gaps,
+                page=page_num,
+                total_pages=max(page_num, est_total_pages),
+                total_messages=total_messages,
+                max_units=max_units,
+            )
+
+        for item in messages:
+            tag = "客户" if "inbound" in str(item.get("direction") or "") else ("客服" if item.get("direction") == "outbound" else "可见")
+            raw_txt = str(item.get("text") or "")
+            clusters = _split_grapheme_clusters(raw_txt)
+            pos = 0
+            started_here = False
+            if cur_distinct >= eff_page_size and cur_items:
+                _flush_page()
+            while True:
+                continued = started_here
+                prefix = f"- {tag}(续): " if continued else f"- {tag}: "
+                prefix_units = _utf16_unit_len(prefix)
+                sep_units = 1 if cur_items else 0
+                avail = cur_budget - cur_used - sep_units - prefix_units
+                if not clusters:
+                    if avail < 0 and cur_items:
+                        _flush_page()
+                        continue
+                    cur_items.append({**item, "text": "", "continued": continued})
+                    cur_used += sep_units + prefix_units
+                    cur_distinct += 1
+                    break
+                if cur_items and (avail <= 0 or (avail < 12 and _utf16_unit_len("".join(clusters[pos:])) > avail)):
+                    _flush_page()
+                    continue
+                chunk_budget = avail
+                chunk_text, next_pos = _take_utf16_prefix_emoji_safe(clusters, pos, chunk_budget)
+                while (
+                    chunk_budget > 0
+                    and next_pos > pos
+                    and _utf16_unit_len(redact_sensitive_text(f"{prefix}{chunk_text}")) > prefix_units + avail
+                ):
+                    chunk_budget -= 1
+                    chunk_text, next_pos = _take_utf16_prefix_emoji_safe(clusters, pos, chunk_budget)
+                if next_pos == pos:
+                    if cur_items:
+                        _flush_page()
+                        continue
+                    single_cluster = clusters[pos]
+                    if avail > 0 and _utf16_unit_len(single_cluster) > avail:
+                        cp_parts: list[str] = []
+                        cp_used = 0
+                        for ch in single_cluster:
+                            cu = _utf16_unit_len(ch)
+                            if cp_parts and cp_used + cu > avail:
+                                break
+                            cp_parts.append(ch)
+                            cp_used += cu
+                        chunk_text = "".join(cp_parts)
+                        rem_cluster = single_cluster[len(chunk_text) :]
+                        if rem_cluster:
+                            clusters = clusters[:pos] + [rem_cluster] + clusters[pos + 1 :]
+                            next_pos = pos
+                        else:
+                            next_pos = pos + 1
+                    else:
+                        chunk_text = single_cluster
+                        next_pos = pos + 1
+                cur_items.append({**item, "text": chunk_text, "continued": continued})
+                cur_used += sep_units + _utf16_unit_len(redact_sensitive_text(f"{prefix}{chunk_text}"))
+                if not started_here:
+                    cur_distinct += 1
+                started_here = True
+                pos = next_pos
+                if pos >= len(clusters):
+                    break
+                _flush_page()
+        if cur_items:
+            pages.append(cur_items)
+        if len(pages) == est_total_pages:
+            break
+        est_total_pages = len(pages)
+    return pages
+
+
 async def build_customer_history_report(
     session: AsyncSession,
     *,
@@ -896,6 +1221,8 @@ async def build_customer_history_report(
     limit: int = 100,
     page: int = 1,
     page_size: int = 6,
+    handle_code: str = "",
+    max_utf16_units: int = _OPERATOR_RECEIPT_MAX_UTF16_UNITS,
 ) -> dict[str, Any]:
     """
     Returns an honest, source-annotated, safely paginated customer history summary.
@@ -1000,11 +1327,20 @@ async def build_customer_history_report(
         gaps.append("older_events_beyond_window")
 
     eff_page_size = max(1, min(int(page_size), 10))
+    eff_max_units = min(int(max_utf16_units), _OPERATOR_RECEIPT_MAX_UTF16_UNITS)
+    eff_handle = (handle_code or "").strip() or "000000"
+    pages = _paginate_history_messages(
+        messages,
+        handle_code=eff_handle,
+        customer_name=cust.customer_name,
+        gaps=gaps,
+        eff_page_size=eff_page_size,
+        max_units=eff_max_units,
+    )
     total_messages = len(messages)
-    total_pages = max(1, (total_messages + eff_page_size - 1) // eff_page_size)
+    total_pages = max(1, len(pages))
     safe_page = max(1, min(int(page), total_pages))
-    start_idx = (safe_page - 1) * eff_page_size
-    page_messages = messages[start_idx : start_idx + eff_page_size]
+    page_messages = pages[safe_page - 1]
 
     coverage_note = (
         "仅反映 TouchLink 已采集/持久化或当前可见窗口内的脱敏记录，不保证覆盖微信端全部历史消息；"
@@ -1029,37 +1365,52 @@ async def build_customer_history_report(
     }
 
 
-def _format_history_receipt(handle_code: str, report: dict[str, Any], *, max_chars: int = 900) -> str:
+def _format_history_receipt(
+    handle_code: str,
+    report: dict[str, Any],
+    *,
+    max_chars: int = _OPERATOR_RECEIPT_MAX_UTF16_UNITS,
+) -> str:
+    eff_max = min(int(max_chars), _OPERATOR_RECEIPT_MAX_UTF16_UNITS)
     page = int(report.get("page") or 1)
     total_pages = int(report.get("total_pages") or 1)
     total_messages = int(report.get("total_messages") or len(report.get("messages") or []))
     items = report.get("page_messages")
     if items is None:
-        items = (report.get("messages") or [])[-8:]
+        items = (report.get("messages") or [])[-6:]
 
-    header = (
-        f"[{handle_code}] 客户「{report['customer_name']}」记录"
-        f"（第 {page}/{total_pages} 页，共 {total_messages} 条，来源: {'/'.join(report['source'])}，覆盖: {report['coverage']}）"
+    header, gap_line, footer, _ = _build_history_chrome(
+        handle_code,
+        str(report.get("customer_name") or ""),
+        list(report.get("gaps") or []),
+        page=page,
+        total_pages=total_pages,
+        total_messages=total_messages,
+        max_units=eff_max,
     )
-    gap_line = f"缺口说明: 仅含已采集记录，不保证含绑定前/离线/非文本历史（{', '.join(report['gaps'])}）"
-    footer = f"发送「记录 {handle_code} {page + 1}」查看下一页" if page < total_pages else ""
 
     lines = [header, gap_line]
-    budget = max(200, max_chars - len(header) - len(gap_line) - (len(footer) + 2 if footer else 0) - 40)
+    footer_units = (_utf16_unit_len(footer) + 1) if footer else 0
+    used_units = _utf16_unit_len(header) + 1 + _utf16_unit_len(gap_line)
     if not items:
-        lines.append("（暂无已持久化消息）")
+        empty_line = "（暂无已持久化消息）"
+        if used_units + 1 + _utf16_unit_len(empty_line) + footer_units <= eff_max:
+            lines.append(empty_line)
     else:
-        used = 0
-        shown = 0
         for item in items:
-            tag = "客户" if "inbound" in item["direction"] else ("客服" if item["direction"] == "outbound" else "可见")
-            entry = f"- {tag}: {str(item['text'])[:140]}"
-            if shown > 0 and used + len(entry) + 1 > budget:
-                lines.append(f"…（本页其余 {len(items) - shown} 条受长度上限省略，请结合分页或工作台核对）")
+            tag = "客户" if "inbound" in str(item.get("direction") or "") else ("客服" if item.get("direction") == "outbound" else "可见")
+            prefix = f"- {tag}(续): " if item.get("continued") else f"- {tag}: "
+            entry = f"{prefix}{str(item.get('text') or '')}"
+            rem = eff_max - used_units - 1 - footer_units
+            if rem < _utf16_unit_len(prefix):
                 break
-            lines.append(entry)
-            used += len(entry) + 1
-            shown += 1
+            entry_redacted = redact_sensitive_text(entry)
+            if _utf16_unit_len(entry_redacted) > rem:
+                entry_redacted = _fit_redacted_utf16_text(entry, rem, "…")
+                if not entry_redacted:
+                    break
+            lines.append(entry_redacted)
+            used_units += 1 + _utf16_unit_len(entry_redacted)
     if footer:
         lines.append(footer)
     return "\n".join(lines)
@@ -1558,6 +1909,105 @@ async def _check_operator_receipt_guard(
     }
 
 
+def _verify_operator_pre_tap_snapshot(
+    pre_tap_dict: dict[str, Any],
+    *,
+    ws_hub,
+    device_id: str,
+    subscription_id: str,
+    binding_version: int,
+    clone_slot: str,
+    exp_wxid: str,
+    exp_wxname: str,
+    op_chat_name: str,
+    op_stable_id: str,
+    require_verified_op: bool,
+    used_verified_prepare: bool,
+    contact_verification_id: str = "",
+    expected_ws_session_id: str = "",
+) -> str:
+    if not pre_tap_dict or not isinstance(pre_tap_dict.get("nodes"), list) or not pre_tap_dict.get("nodes"):
+        return "PRE_SEND_TARGET_MISMATCH"
+    if used_verified_prepare:
+        hub_ok, hub_code, _, _ = verify_hub_contact_credential(
+            ws_hub,
+            device_id=device_id,
+            expected_ws_session_id=expected_ws_session_id,
+            contact_verification_id=contact_verification_id,
+            subscription_id=subscription_id,
+            binding_version=binding_version,
+            verified_wechat_id=exp_wxid,
+            stable_contact_id=op_stable_id,
+            display_name=op_chat_name,
+            role="operator",
+        )
+        if not hub_ok:
+            return hub_code
+        snap_ok, snap_code, _ = verify_prepared_chat_snapshot(
+            pre_tap_dict,
+            ws_hub=ws_hub,
+            device_id=device_id,
+            subscription_id=subscription_id,
+            binding_version=binding_version,
+            verified_wechat_id=exp_wxid,
+            expected_wechat_account_name=exp_wxname,
+            stable_contact_id=op_stable_id,
+            display_name=op_chat_name,
+            role="operator",
+            contact_verification_id=contact_verification_id,
+            expected_ws_session_id=expected_ws_session_id,
+        )
+        if not snap_ok:
+            return snap_code
+        return ""
+
+    pre_pkg = str(pre_tap_dict.get("pkg") or pre_tap_dict.get("package") or "").strip()
+    if pre_pkg != WECHAT_PACKAGE:
+        return "PRE_SEND_TARGET_MISMATCH"
+    if pre_tap_dict.get("is_group") is True:
+        return "GROUP_CHAT_FORBIDDEN"
+    try:
+        _assert_obs_matches_bound_wechat(
+            pre_tap_dict,
+            expected_clone_slot=clone_slot,
+            expected_wechat_id=exp_wxid,
+            expected_wechat_account_name=exp_wxname,
+        )
+    except RuntimeError as acc_exc:
+        acc_msg = str(acc_exc)
+        if ws_hub is not None and (
+            acc_msg.startswith("IN_APP_ACCOUNT_SWITCHED:") or acc_msg.startswith("CLONE_SLOT_MISMATCH:")
+        ):
+            ws_hub.clear_wechat_verifications(device_id)
+        if ":" in acc_msg:
+            return acc_msg.split(":", 1)[0].strip() or "PRE_SEND_TARGET_MISMATCH"
+        return "PRE_SEND_TARGET_MISMATCH"
+
+    raw_roles = [
+        str(pre_tap_dict.get(k) or "").strip().lower()
+        for k in ("role", "live_role", "contact_role", "chat_role")
+        if str(pre_tap_dict.get(k) or "").strip()
+    ]
+    norm_roles = {"operator" if r in ("manager", "operator") else r for r in raw_roles}
+    if len(norm_roles) > 1 or (norm_roles and norm_roles != {"operator"}):
+        return "CONTACT_ROLE_MISMATCH"
+
+    pre_title_ok, detected_title = verify_chat_title(
+        pre_tap_dict, op_chat_name, exact_only=require_verified_op
+    )
+    if not pre_title_ok:
+        return "PRE_SEND_TARGET_MISMATCH"
+    if _GROUP_TITLE_SUFFIX_RE.search(detected_title or ""):
+        return "GROUP_CHAT_FORBIDDEN"
+
+    if require_verified_op:
+        pre_obs_verified = pre_tap_dict.get("stable_contact_id_verified") is True
+        pre_obs_stable = str(pre_tap_dict.get("verified_stable_contact_id") or "").strip()
+        if not pre_obs_verified or pre_obs_stable != op_stable_id:
+            return "STABLE_CONTACT_MISMATCH" if pre_obs_stable else "STABLE_CONTACT_UNVERIFIED"
+    return ""
+
+
 async def send_operator_receipt(
     db,
     ws_hub,
@@ -1621,6 +2071,7 @@ async def send_operator_receipt(
         exp_wxname = ""
         op_stable_id = ""
         require_verified_op = False
+        receipt_verification: dict[str, Any] = {}
 
         if deliver_to_device:
             from app.services.wechat_cs_channel import smart_open_customer_chat
@@ -1640,6 +2091,9 @@ async def send_operator_receipt(
             if guard_err:
                 delivery_status = "failed"
                 error_code = guard_err
+            elif _utf16_unit_len(redacted) >= _UI_TREE_MAX_UTF16_UNITS:
+                delivery_status = "failed"
+                error_code = "OP_RECEIPT_TOO_LONG_UNVERIFIABLE"
             else:
                 op_tap_sent = False
                 op_outcome_verified = False
@@ -1691,6 +2145,9 @@ async def send_operator_receipt(
                             clone_slot = pre_open_ctx["clone_slot"]
                             exp_wxid = pre_open_ctx["exp_wxid"]
                             exp_wxname = pre_open_ctx["exp_wxname"]
+                            used_verified_prepare = False
+                            prep_meta: dict[str, Any] = {}
+                            prep_ws_session_id = ""
                             if not allow_device_verified_pairing and await should_prepare_operator_chat(
                                 db,
                                 ws_hub,
@@ -1698,6 +2155,7 @@ async def send_operator_receipt(
                                 device_id=dev_id,
                                 allow_device_verified_pairing=allow_device_verified_pairing,
                             ):
+                                used_verified_prepare = True
                                 ok_open, open_code, _, chat_obs = await prepare_verified_private_chat(
                                     ws_hub,
                                     device_id=dev_id,
@@ -1708,7 +2166,10 @@ async def send_operator_receipt(
                                     stable_contact_id=op_stable_id,
                                     display_name=op_chat_name,
                                     role="operator",
+                                    meta_out=prep_meta,
                                 )
+                                cur_sess = ws_hub.get_session(dev_id) if ws_hub is not None else None
+                                prep_ws_session_id = getattr(cur_sess, "ws_session_id", "") if cur_sess is not None else ""
                             else:
                                 ok_open, open_code, _, chat_obs = await smart_open_customer_chat(
                                     ws_hub,
@@ -1730,80 +2191,161 @@ async def send_operator_receipt(
                                     delivery_status = "failed"
                                     error_code = pre_tap_err
                                     op_outcome_verified = True
-                                elif _has_unsent_chat_draft(chat_obs):
-                                    delivery_status = "needs_review"
-                                    error_code = "OPERATOR_INPUT_DRAFT_PRESENT"
+                                elif isinstance(chat_obs, dict) and chat_obs.get("is_group") is True:
+                                    delivery_status = "failed"
+                                    error_code = "GROUP_CHAT_FORBIDDEN"
                                     op_outcome_verified = True
                                 else:
-                                    op_stable_id = pre_tap_ctx["op_stable_id"]
-                                    require_verified_op = pre_tap_ctx["require_verified_op"]
-                                    input_pos, send_pos = find_chat_input_and_send(chat_obs)
-                                    set_act: dict[str, Any] = {
-                                        "type": "set_text",
-                                        "x": input_pos[0],
-                                        "y": input_pos[1],
-                                        "text": redacted,
-                                        "clear_first": False,
-                                        "submit": False,
-                                    }
-                                    if require_verified_op and op_stable_id:
-                                        set_act["expected_stable_contact_id"] = op_stable_id
-                                        set_act["require_verified_stable_contact"] = True
-                                    set_res = await ws_hub.call_rpc(
-                                        dev_id,
-                                        "action.exec",
-                                        {
-                                            "action": set_act,
-                                            "executor": "auto",
-                                            "fallback": "esp32",
-                                            "humanize": "stealth",
-                                        },
-                                    )
-                                    if set_res.get("ok") is not True:
+                                    pre_input_state = inspect_chat_input_state(chat_obs)
+                                    if pre_input_state["has_draft"]:
+                                        delivery_status = "needs_review"
+                                        error_code = "OPERATOR_INPUT_DRAFT_PRESENT"
+                                        op_outcome_verified = True
+                                    elif pre_input_state["input_count"] != 1 or pre_input_state["input_pos"] is None:
                                         delivery_status = "failed"
-                                        error_code = str(set_res.get("error_code") or "OP_RECEIPT_SET_TEXT_FAILED")
+                                        error_code = "CHAT_INPUT_TARGET_UNCONFIRMED"
+                                        receipt_verification["input_target_verified"] = False
                                         op_outcome_verified = True
                                     else:
-                                        tap_guard_err, tap_guard_ctx = await _recheck_receipt_guard()
-                                        if tap_guard_err:
+                                        op_stable_id = pre_tap_ctx["op_stable_id"]
+                                        require_verified_op = pre_tap_ctx["require_verified_op"]
+                                        input_pos = pre_input_state["input_pos"]
+                                        receipt_verification["input_target_verified"] = True
+                                        set_act: dict[str, Any] = {
+                                            "type": "set_text",
+                                            "x": input_pos[0],
+                                            "y": input_pos[1],
+                                            "text": redacted,
+                                            "clear_first": False,
+                                            "submit": False,
+                                        }
+                                        if require_verified_op and op_stable_id:
+                                            set_act["expected_stable_contact_id"] = op_stable_id
+                                            set_act["require_verified_stable_contact"] = True
+                                        set_res = await ws_hub.call_rpc(
+                                            dev_id,
+                                            "action.exec",
+                                            {
+                                                "action": set_act,
+                                                "executor": "auto",
+                                                "fallback": "esp32",
+                                                "humanize": "stealth",
+                                            },
+                                        )
+                                        if set_res.get("ok") is not True:
                                             delivery_status = "failed"
-                                            error_code = tap_guard_err
+                                            error_code = str(set_res.get("error_code") or "OP_RECEIPT_SET_TEXT_FAILED")
                                             op_outcome_verified = True
                                         else:
-                                            op_stable_id = tap_guard_ctx["op_stable_id"]
-                                            require_verified_op = tap_guard_ctx["require_verified_op"]
-                                            op_tap_sent = True
-                                            tap_act: dict[str, Any] = {"type": "tap", "x": send_pos[0], "y": send_pos[1]}
-                                            if require_verified_op and op_stable_id:
-                                                tap_act["expected_stable_contact_id"] = op_stable_id
-                                                tap_act["require_verified_stable_contact"] = True
-                                            try:
-                                                tap_res = await ws_hub.call_rpc(
-                                                    dev_id,
-                                                    "action.exec",
-                                                    {
-                                                        "action": tap_act,
-                                                        "executor": "auto",
-                                                        "fallback": "esp32",
-                                                        "humanize": "stealth",
-                                                        "return_observe": True,
-                                                    },
-                                                )
-                                            except RpcCallError:
-                                                delivery_status = "unknown"
-                                                error_code = "OP_RECEIPT_SEND_UNKNOWN"
+                                            await asyncio.sleep(0.4)
+                                            tap_guard_err, tap_guard_ctx = await _recheck_receipt_guard()
+                                            if tap_guard_err:
+                                                delivery_status = "failed"
+                                                error_code = tap_guard_err
+                                                op_outcome_verified = True
                                             else:
-                                                if tap_res.get("ok") is not True:
-                                                    delivery_status = "failed"
-                                                    error_code = str(tap_res.get("error_code") or "OP_RECEIPT_TAP_FAILED")
-                                                else:
-                                                    post_obs = unwrap_observation(tap_res)
-                                                    verdict, _ = verify_message_displayed_in_chat(
-                                                        post_obs if isinstance(post_obs, dict) else {}, redacted
+                                                pre_tap_raw = await ws_hub.call_rpc(
+                                                    dev_id,
+                                                    "observe.snapshot",
+                                                    {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
+                                                )
+                                                pre_tap_obs = unwrap_observation(pre_tap_raw)
+                                                pre_tap_dict = pre_tap_obs if isinstance(pre_tap_obs, dict) else {}
+                                                op_chat_name = tap_guard_ctx["op_chat_name"]
+                                                op_stable_id = tap_guard_ctx["op_stable_id"]
+                                                require_verified_op = tap_guard_ctx["require_verified_op"]
+                                                clone_slot = tap_guard_ctx["clone_slot"]
+                                                exp_wxid = tap_guard_ctx["exp_wxid"]
+                                                exp_wxname = tap_guard_ctx["exp_wxname"]
+                                                pre_tap_err_code = (
+                                                    "PRE_SEND_TARGET_MISMATCH"
+                                                    if isinstance(pre_tap_raw, dict) and pre_tap_raw.get("ok") is False
+                                                    else _verify_operator_pre_tap_snapshot(
+                                                        pre_tap_dict,
+                                                        ws_hub=ws_hub,
+                                                        device_id=dev_id,
+                                                        subscription_id=sub.id,
+                                                        binding_version=int(tap_guard_ctx["binding_version"]),
+                                                        clone_slot=clone_slot,
+                                                        exp_wxid=exp_wxid,
+                                                        exp_wxname=exp_wxname,
+                                                        op_chat_name=op_chat_name,
+                                                        op_stable_id=op_stable_id,
+                                                        require_verified_op=require_verified_op,
+                                                        used_verified_prepare=used_verified_prepare,
+                                                        contact_verification_id=str(prep_meta.get("contact_verification_id") or ""),
+                                                        expected_ws_session_id=prep_ws_session_id,
                                                     )
-                                                    delivery_status = "ui_displayed" if verdict == "ui_displayed" else ("failed" if verdict == "failed" else "unknown")
-                                                    if delivery_status == "unknown":
-                                                        error_code = "OP_RECEIPT_VERIFY_INCONCLUSIVE"
+                                                )
+                                                if pre_tap_err_code:
+                                                    delivery_status = "failed"
+                                                    error_code = pre_tap_err_code
+                                                    receipt_verification["pre_tap_target_verified"] = False
+                                                    op_outcome_verified = True
+                                                else:
+                                                    pre_tap_state = inspect_chat_input_state(pre_tap_dict)
+                                                    if pre_tap_state["input_count"] != 1 or pre_tap_state["send_count"] != 1 or pre_tap_state["send_pos"] is None:
+                                                        delivery_status = "failed"
+                                                        error_code = "PRE_SEND_TARGET_UNCONFIRMED"
+                                                        receipt_verification["pre_tap_target_verified"] = False
+                                                        op_outcome_verified = True
+                                                    else:
+                                                        actual_input_text = pre_tap_state["input_text"]
+                                                        text_matches = (
+                                                            _utf16_unit_len(redacted) < _UI_TREE_MAX_UTF16_UNITS
+                                                            and _utf16_unit_len(actual_input_text) < _UI_TREE_MAX_UTF16_UNITS
+                                                            and actual_input_text == redacted
+                                                        )
+                                                        if not text_matches:
+                                                            delivery_status = "failed"
+                                                            error_code = "PRE_SEND_INPUT_TEXT_MISMATCH"
+                                                            receipt_verification["pre_tap_target_verified"] = True
+                                                            receipt_verification["pre_tap_text_verified"] = False
+                                                            op_outcome_verified = True
+                                                        else:
+                                                            final_guard_err, final_guard_ctx = await _recheck_receipt_guard()
+                                                            if final_guard_err:
+                                                                delivery_status = "failed"
+                                                                error_code = final_guard_err
+                                                                op_outcome_verified = True
+                                                            else:
+                                                                op_stable_id = final_guard_ctx["op_stable_id"]
+                                                                require_verified_op = final_guard_ctx["require_verified_op"]
+                                                                send_pos = pre_tap_state["send_pos"]
+                                                                receipt_verification["pre_tap_target_verified"] = True
+                                                                receipt_verification["pre_tap_text_verified"] = True
+                                                                op_tap_sent = True
+                                                                tap_act: dict[str, Any] = {"type": "tap", "x": send_pos[0], "y": send_pos[1]}
+                                                                if require_verified_op and op_stable_id:
+                                                                    tap_act["expected_stable_contact_id"] = op_stable_id
+                                                                    tap_act["require_verified_stable_contact"] = True
+                                                                try:
+                                                                    tap_res = await ws_hub.call_rpc(
+                                                                        dev_id,
+                                                                        "action.exec",
+                                                                        {
+                                                                            "action": tap_act,
+                                                                            "executor": "auto",
+                                                                            "fallback": "esp32",
+                                                                            "humanize": "stealth",
+                                                                            "return_observe": True,
+                                                                        },
+                                                                    )
+                                                                except RpcCallError:
+                                                                    delivery_status = "unknown"
+                                                                    error_code = "OP_RECEIPT_SEND_UNKNOWN"
+                                                                else:
+                                                                    if tap_res.get("ok") is not True:
+                                                                        delivery_status = "failed"
+                                                                        error_code = str(tap_res.get("error_code") or "OP_RECEIPT_TAP_FAILED")
+                                                                    else:
+                                                                        post_obs = unwrap_observation(tap_res)
+                                                                        verdict, _ = verify_message_displayed_in_chat(
+                                                                            post_obs if isinstance(post_obs, dict) else {}, redacted
+                                                                        )
+                                                                        delivery_status = "ui_displayed" if verdict == "ui_displayed" else ("failed" if verdict == "failed" else "unknown")
+                                                                        if delivery_status == "unknown":
+                                                                            error_code = "OP_RECEIPT_VERIFY_INCONCLUSIVE"
                             op_outcome_verified = True
                 except asyncio.CancelledError:
                     if not op_outcome_verified:
@@ -1827,7 +2369,7 @@ async def send_operator_receipt(
                                     message_digest=digest,
                                     content_text=redacted,
                                     delivery_status=delivery_status,
-                                    meta_json={"error_code": error_code, "deliver_to_device": deliver_to_device},
+                                    meta_json={"error_code": error_code, "deliver_to_device": deliver_to_device, **receipt_verification},
                                 )
                             )
                             await session.commit()
@@ -1849,6 +2391,7 @@ async def send_operator_receipt(
         meta_payload: dict[str, Any] = {
             "error_code": error_code,
             "deliver_to_device": deliver_to_device,
+            **receipt_verification,
         }
         if delivery_status == "needs_review":
             meta_payload["needs_review"] = True
@@ -1880,6 +2423,54 @@ async def send_operator_receipt(
             }
 
 
+def _format_operator_inbound_notice(
+    handle_code: str,
+    customer_name: str,
+    inbound_seq: int,
+    incoming_text: str,
+) -> str:
+    display_name = _redacted_receipt_customer_name(customer_name)
+    redacted_body = redact_sensitive_text(incoming_text)
+    full_text = redact_sensitive_text(
+        f"[{handle_code}] 客户「{display_name}」新消息(#{inbound_seq}): {redacted_body}"
+    )
+    if _utf16_unit_len(full_text) <= _OPERATOR_RECEIPT_MAX_UTF16_UNITS:
+        return full_text
+    suffix = f"…（超长摘要，发「记录 {handle_code}」查全文）"
+    prefix_a = f"[{handle_code}] 客户「"
+    prefix_b = f"」新消息摘要(#{inbound_seq}): "
+    max_name_units = max(
+        4,
+        min(
+            24,
+            _OPERATOR_RECEIPT_MAX_UTF16_UNITS
+            - _utf16_unit_len(prefix_a)
+            - _utf16_unit_len(prefix_b)
+            - _utf16_unit_len(suffix)
+            - 24,
+        ),
+    )
+    prefix = redact_sensitive_text(
+        f"{prefix_a}{_truncate_utf16_emoji_safe(display_name, max_name_units, '…')}{prefix_b}"
+    )
+    while max_name_units > 0 and _utf16_unit_len(prefix) > _utf16_unit_len(prefix_a) + _utf16_unit_len(prefix_b) + max_name_units:
+        max_name_units -= 1
+        prefix = redact_sensitive_text(
+            f"{prefix_a}{_truncate_utf16_emoji_safe(display_name, max_name_units, '…')}{prefix_b}"
+        )
+    body_budget = max(
+        0,
+        _OPERATOR_RECEIPT_MAX_UTF16_UNITS - _utf16_unit_len(prefix) - _utf16_unit_len(suffix),
+    )
+    while body_budget >= 0:
+        preview = _truncate_utf16_emoji_safe(redacted_body, body_budget)
+        cand = redact_sensitive_text(f"{prefix}{preview}{suffix}")
+        if _utf16_unit_len(cand) <= _OPERATOR_RECEIPT_MAX_UTF16_UNITS:
+            return cand
+        body_budget -= 1
+    return _fit_redacted_utf16_text(f"{prefix}{suffix}")
+
+
 async def forward_customer_inbound_to_operator(
     db,
     ws_hub,
@@ -1902,7 +2493,12 @@ async def forward_customer_inbound_to_operator(
         handle = await find_active_relay_handle_for_customer(session, sub=sub, customer_id=customer_id)
         if handle is None:
             return None
-        relay_text = f"[{handle.handle_code}] 客户「{customer_name}」新消息(#{inbound_seq}): {redact_sensitive_text(incoming_text)}"
+        relay_text = _format_operator_inbound_notice(
+            handle.handle_code,
+            customer_name,
+            inbound_seq,
+            incoming_text,
+        )
         op_id = handle.operator_id
         h_code = handle.handle_code
         exp_bv = int(sub.binding_version or 1)
@@ -2530,7 +3126,11 @@ async def handle_operator_message_event(
         # 7. Execute specific short-code command
         if kind == "takeover":
             if handle.status == "active_takeover" and cust.human_takeover and cust.assigned_owner == f"human:{cfg['operator_id']}":
-                resp = f"[{handle_code}] 客户「{cust.customer_name}」已处于您的人工接管中（v{cust.takeover_version}）"
+                resp = _fit_operator_receipt_with_name(
+                    f"[{handle_code}] 客户「",
+                    cust.customer_name,
+                    f"」已处于您的人工接管中（v{cust.takeover_version}）",
+                )
                 cmd_row = await _save_cmd(
                     command_kind="takeover",
                     status="executed",
@@ -2612,9 +3212,10 @@ async def handle_operator_message_event(
                     "stable_contact_id_verified": bool(eff_conf == "verified_device" and stable_contact_id_verified),
                 },
             )
-            resp = (
-                f"[{handle_code}] 已接管客户「{cust.customer_name}」（已取消排队AI回复 {cancelled_cnt} 条）。"
-                f"发送「记录 {handle_code}」查摘要，「回 {handle_code} 正文」直发，「交还 {handle_code}」交回。"
+            resp = _fit_operator_receipt_with_name(
+                f"[{handle_code}] 已接管客户「",
+                cust.customer_name,
+                f"」（已取消排队AI回复 {cancelled_cnt} 条）。发送「记录 {handle_code}」查摘要，「回 {handle_code} 正文」直发，「交还 {handle_code}」交回。",
             )
             cmd_row = await _save_cmd(
                 command_kind="takeover",
@@ -2661,7 +3262,9 @@ async def handle_operator_message_event(
 
         if kind == "history":
             req_page = int(parsed.get("page") or 1)
-            report = await build_customer_history_report(session, sub=sub, cust=cust, page=req_page)
+            report = await build_customer_history_report(
+                session, sub=sub, cust=cust, page=req_page, handle_code=handle_code
+            )
             resp = _format_history_receipt(handle_code, report)
             cmd_row = await _save_cmd(
                 command_kind="history",
@@ -2769,7 +3372,11 @@ async def handle_operator_message_event(
                     "stable_contact_id_verified": bool(eff_conf == "verified_device" and stable_contact_id_verified),
                 },
             )
-            resp = f"[{handle_code}] 已交还客户「{cust.customer_name}」，短号 {handle_code} 已作废，智能体可恢复接待。"
+            resp = _fit_operator_receipt_with_name(
+                f"[{handle_code}] 已交还客户「",
+                cust.customer_name,
+                f"」，短号 {handle_code} 已作废，智能体可恢复接待。",
+            )
             cmd_row = await _save_cmd(
                 command_kind="release",
                 status="executed",
@@ -2871,7 +3478,11 @@ async def handle_operator_message_event(
                 "handle_code": handle_code,
                 "customer_id": target_cust_id,
                 "customer_name": target_cust_name,
-                "response_text": f"[{handle_code}] 已受理经理回复，正在向客户「{target_cust_name}」发送",
+                "response_text": _fit_operator_receipt_with_name(
+                    f"[{handle_code}] 已受理经理回复，正在向客户「",
+                    target_cust_name,
+                    "」发送",
+                ),
             }
         )
 
@@ -2998,7 +3609,11 @@ async def handle_operator_message_event(
         else (
             f"[{handle_code}] 发送结果未知（禁止自动重发，请先核查手机界面）"
             if out_status == "unknown"
-            else f"[{handle_code}] 发送未完成：{err_code or out_status} {send_res.get('error_detail') or ''}".strip()
+            else _fit_redacted_utf16_text(
+                f"[{handle_code}] 发送未完成：{err_code or out_status} {send_res.get('error_detail') or ''}".strip(),
+                _OPERATOR_RECEIPT_MAX_UTF16_UNITS,
+                "…",
+            )
         )
     )
 
