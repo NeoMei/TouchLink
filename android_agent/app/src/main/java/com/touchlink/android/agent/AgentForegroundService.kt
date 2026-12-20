@@ -596,23 +596,25 @@ class AgentForegroundService : Service() {
             windowId = windowId,
             verifiedContact = verifiedContact,
         )
-        runCatching {
-            wsClient.pushEventWithAck("WECHAT_CHAT_BACKFILL", payload, timeoutMs = 10_000L)
-        }.onSuccess { ack ->
-            if (!ack.optBoolean("ok", false)) {
-                val code = ack.optString("error_code", "SERVER_REJECTED")
-                val detail = ack.optString("error_detail", "服务端未确认历史补收")
-                reportBackfillOutcome("$code: $detail", isError = true)
-                return
-            }
-            WeChatIsolationController.engine.recordBackfillDedupKeys(extract.inboundMessages.map { it.dedupeKey })
-            val ingested = ack.optInt("ingested_count", extract.inboundMessages.size)
-            val deduped = ack.optInt("deduplicated_count", 0)
-            val msg = "历史补收成功：入库 $ingested 条，去重 $deduped 条，已排除己方 ${extract.skippedSelfCount} 条（仅只读归档）"
-            reportBackfillOutcome(msg, isError = false)
-        }.onFailure { err ->
-            reportBackfillOutcome("历史补收上传未获确认，请检查网络连接后重试", isError = true)
+        var ackObj: JSONObject? = null
+        var errObj: Throwable? = null
+        try {
+            ackObj = wsClient.pushEventWithAck("WECHAT_CHAT_BACKFILL", payload, timeoutMs = 10_000L)
+        } catch (t: Throwable) {
+            errObj = t
         }
+        val eval = com.touchlink.android.wechat.WeChatLiveReceptionEngine.evaluateBackfillAck(
+            ack = ackObj,
+            error = errObj,
+            fallbackIngestedCount = extract.inboundMessages.size,
+        )
+        if (!eval.ok) {
+            reportBackfillOutcome("${eval.errorCode}: ${eval.reasonZh}", isError = true)
+            return
+        }
+        WeChatIsolationController.engine.recordBackfillDedupKeys(extract.inboundMessages.map { it.dedupeKey })
+        val msg = "历史补收成功：入库 ${eval.ingestedCount} 条，去重 ${eval.deduplicatedCount} 条，已排除己方 ${extract.skippedSelfCount} 条（仅只读归档）"
+        reportBackfillOutcome(msg, isError = false)
     }
 
     private fun reportBackfillOutcome(msg: String, isError: Boolean) {

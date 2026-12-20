@@ -31,7 +31,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -69,11 +69,41 @@ object WsEventAckProtocol {
 
     fun extractEventPushResult(response: JSONObject): JSONObject {
         if (response.has("error") && !response.isNull("error")) {
-            val msg = response.optJSONObject("error")?.optString("message", "Server rejected event") ?: "Server error"
-            throw IllegalStateException(WeChatPrivacySanitizer.redactStrictWeChatMessage(msg))
+            val errObj = response.optJSONObject("error")
+            val code = errObj?.optInt("code", 0) ?: 0
+            val msg = errObj?.optString("message", "Server rejected event") ?: "Server error"
+            val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(msg)
+            if (code == -32601 || msg.contains("Method not found", ignoreCase = true)) {
+                throw IllegalStateException("SERVER_ACK_UNSUPPORTED: 服务端不支持事件回执 ($safeMsg)")
+            }
+            throw IllegalStateException(safeMsg)
         }
         return response.optJSONObject("result")
-            ?: throw IllegalStateException("SERVER_ACK_MISSING: 服务端未返回有效回执结果")
+            ?: throw IllegalStateException("SERVER_ACK_MISSING: 服务端未返回有效回执结果（服务端可能暂不支持 event.push 回执）")
+    }
+
+    suspend fun awaitAck(
+        pendingMap: MutableMap<String, CompletableDeferred<JSONObject>>,
+        reqId: String,
+        timeoutMs: Long,
+        sendFrame: () -> Boolean,
+    ): JSONObject {
+        val deferred = CompletableDeferred<JSONObject>()
+        pendingMap[reqId] = deferred
+        if (!sendFrame()) {
+            pendingMap.remove(reqId)
+            throw IllegalStateException("WS_SEND_FAILED: WebSocket 发送事件失败")
+        }
+        return try {
+            val res = withTimeoutOrNull(timeoutMs) {
+                deferred.await()
+            } ?: throw IllegalStateException(
+                "SERVER_ACK_TIMEOUT: 等待服务端事件回执超时（服务端可能暂不支持 event.push 回执或网络异常），不可视作成功"
+            )
+            extractEventPushResult(res)
+        } finally {
+            pendingMap.remove(reqId)
+        }
     }
 }
 
@@ -639,21 +669,13 @@ class ServerWsClient(
             throw IllegalStateException("WS_NOT_REGISTERED: 设备尚未完成 Server 注册，无法上传补收记录")
         }
         val reqId = "evt_" + UUID.randomUUID().toString().take(10)
-        val deferred = CompletableDeferred<JSONObject>()
-        pendingPushAcks[reqId] = deferred
         val frame = WsEventAckProtocol.buildEventPushFrame(reqId, eventType, payload)
-        if (!activeWs.send(frame.toString())) {
-            pendingPushAcks.remove(reqId)
-            throw IllegalStateException("WS_SEND_FAILED: WebSocket 发送事件失败")
-        }
-        return try {
-            withTimeout(timeoutMs) {
-                val res = deferred.await()
-                WsEventAckProtocol.extractEventPushResult(res)
-            }
-        } finally {
-            pendingPushAcks.remove(reqId)
-        }
+        return WsEventAckProtocol.awaitAck(
+            pendingMap = pendingPushAcks,
+            reqId = reqId,
+            timeoutMs = timeoutMs,
+            sendFrame = { activeWs.send(frame.toString()) },
+        )
     }
 
     private fun failPendingPushAcks(reason: String) {

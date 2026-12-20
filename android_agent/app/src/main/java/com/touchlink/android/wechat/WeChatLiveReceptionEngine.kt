@@ -1,5 +1,6 @@
 package com.touchlink.android.wechat
 
+import kotlinx.coroutines.TimeoutCancellationException
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.time.Instant
@@ -1017,19 +1018,50 @@ class WeChatLiveReceptionEngine {
     }
 
     companion object {
+        private enum class AckFailureKind {
+            TIMEOUT,
+            UNSUPPORTED,
+            NETWORK_OR_OTHER,
+        }
+
+        private fun classifyAckError(error: Throwable): AckFailureKind {
+            val msg = error.message.orEmpty()
+            return when {
+                error is TimeoutCancellationException ||
+                    msg.contains("SERVER_ACK_TIMEOUT") ||
+                    msg.contains("timeout", ignoreCase = true) ||
+                    msg.contains("Timed out", ignoreCase = true) -> AckFailureKind.TIMEOUT
+                msg.contains("SERVER_ACK_MISSING") ||
+                    msg.contains("SERVER_ACK_UNSUPPORTED") -> AckFailureKind.UNSUPPORTED
+                else -> AckFailureKind.NETWORK_OR_OTHER
+            }
+        }
+
         fun evaluateContactVerifyAck(ack: JSONObject?, error: Throwable?): ContactVerifyAckEvaluation {
             if (error != null) {
-                return ContactVerifyAckEvaluation(
-                    ok = false,
-                    errorCode = "CONTACT_VERIFY_ACK_ERROR",
-                    reasonZh = "联系人核验上传未获服务端确认，请检查网络后重新核验",
-                )
+                return when (classifyAckError(error)) {
+                    AckFailureKind.TIMEOUT -> ContactVerifyAckEvaluation(
+                        ok = false,
+                        errorCode = "SERVER_ACK_TIMEOUT",
+                        reasonZh = "等待服务端联系人核验回执超时（服务端可能暂不支持 event.push 回执），不可开启实时接待",
+                    )
+                    AckFailureKind.UNSUPPORTED -> ContactVerifyAckEvaluation(
+                        ok = false,
+                        errorCode = "SERVER_ACK_UNSUPPORTED",
+                        reasonZh = "服务端暂不支持 event.push 核验回执，未确认联系会话，不可开启实时接待",
+                    )
+                    AckFailureKind.NETWORK_OR_OTHER -> ContactVerifyAckEvaluation(
+                        ok = false,
+                        errorCode = "CONTACT_VERIFY_ACK_ERROR",
+                        reasonZh = "联系人核验上传未获服务端确认，请检查网络或服务端版本后重新核验",
+                    )
+                }
             }
             if (ack == null) {
                 return ContactVerifyAckEvaluation(
                     ok = false,
                     errorCode = "SERVER_ACK_MISSING",
-                    reasonZh = "服务端未返回联系人核验回执，无法开启实时接待",
+                    reasonZh = "服务端未返回联系人核验回执（服务端可能暂不支持 event.push 回执），无法开启实时接待",
                 )
             }
             val ok = ack.optBoolean("ok", false)
@@ -1043,7 +1075,7 @@ class WeChatLiveReceptionEngine {
                     reasonZh = if (serverDetail.isNotBlank()) {
                         "服务端未确认联系人核验：$serverDetail"
                     } else {
-                        "服务端未确认联系人核验（旧版服务端或核验未通过），请更新或重试"
+                        "服务端未确认联系人核验（旧版服务端暂不支持或核验未通过），请更新或重试"
                     },
                 )
             }
@@ -1052,7 +1084,7 @@ class WeChatLiveReceptionEngine {
                 return ContactVerifyAckEvaluation(
                     ok = false,
                     errorCode = "CONTACT_VERIFICATION_ID_MISSING",
-                    reasonZh = "服务端未返回联系会话核验编号（旧版服务端未处理），不可开启实时接待",
+                    reasonZh = "服务端未返回联系会话核验编号（旧版服务端暂不支持 event.push 回执），不可开启实时接待",
                 )
             }
             val subId = ack.optString("subscription_id", "").trim()
@@ -1072,24 +1104,32 @@ class WeChatLiveReceptionEngine {
 
         fun evaluateLiveAck(ack: JSONObject?, error: Throwable?): LiveAckEvaluation {
             if (error != null) {
-                val msg = error.message.orEmpty()
-                val hint = if (msg.contains("timeout", ignoreCase = true) || msg.contains("Timeout")) {
-                    "等待服务端确认超时，已保留原消息等待重试"
-                } else {
-                    "网络异常未能送达服务端，已保留原消息等待重试"
+                return when (classifyAckError(error)) {
+                    AckFailureKind.TIMEOUT -> LiveAckEvaluation(
+                        accepted = false,
+                        errorCode = "SERVER_ACK_TIMEOUT",
+                        recoverableHintZh = "等待服务端回执超时（服务端可能暂不支持 event.push 回执），已保留原消息等待重试",
+                        shouldInvalidateContactSession = false,
+                    )
+                    AckFailureKind.UNSUPPORTED -> LiveAckEvaluation(
+                        accepted = false,
+                        errorCode = "SERVER_ACK_UNSUPPORTED",
+                        recoverableHintZh = "服务端暂不支持 event.push 回执，未确认接收，已保留原消息等待重试",
+                        shouldInvalidateContactSession = false,
+                    )
+                    AckFailureKind.NETWORK_OR_OTHER -> LiveAckEvaluation(
+                        accepted = false,
+                        errorCode = "ACK_RETRY_WAIT",
+                        recoverableHintZh = "网络异常未能送达服务端，已保留原消息等待重试",
+                        shouldInvalidateContactSession = false,
+                    )
                 }
-                return LiveAckEvaluation(
-                    accepted = false,
-                    errorCode = "ACK_RETRY_WAIT",
-                    recoverableHintZh = hint,
-                    shouldInvalidateContactSession = false,
-                )
             }
             if (ack == null) {
                 return LiveAckEvaluation(
                     accepted = false,
                     errorCode = "SERVER_ACK_MISSING",
-                    recoverableHintZh = "服务端未返回确认回执，已保留原消息等待重试",
+                    recoverableHintZh = "服务端未返回确认回执（服务端可能暂不支持 event.push 回执），已保留原消息等待重试",
                     shouldInvalidateContactSession = false,
                 )
             }
@@ -1118,6 +1158,63 @@ class WeChatLiveReceptionEngine {
                 errorCode = code.ifBlank { if (ok) "SERVER_NOT_ACCEPTED" else "SERVER_REJECTED" },
                 recoverableHintZh = hint,
                 shouldInvalidateContactSession = invalidate,
+            )
+        }
+
+        fun evaluateBackfillAck(
+            ack: JSONObject?,
+            error: Throwable?,
+            fallbackIngestedCount: Int,
+        ): BackfillAckEvaluation {
+            if (error != null) {
+                return when (classifyAckError(error)) {
+                    AckFailureKind.TIMEOUT -> BackfillAckEvaluation(
+                        ok = false,
+                        errorCode = "SERVER_ACK_TIMEOUT",
+                        reasonZh = "等待服务端历史补收回执超时（服务端可能暂不支持 event.push 回执），不可视作成功",
+                    )
+                    AckFailureKind.UNSUPPORTED -> BackfillAckEvaluation(
+                        ok = false,
+                        errorCode = "SERVER_ACK_UNSUPPORTED",
+                        reasonZh = "服务端暂不支持 event.push 回执，历史补收未获确认",
+                    )
+                    AckFailureKind.NETWORK_OR_OTHER -> BackfillAckEvaluation(
+                        ok = false,
+                        errorCode = "BACKFILL_ACK_ERROR",
+                        reasonZh = "历史补收上传未获服务端确认，请检查网络连接后重试",
+                    )
+                }
+            }
+            if (ack == null) {
+                return BackfillAckEvaluation(
+                    ok = false,
+                    errorCode = "SERVER_ACK_MISSING",
+                    reasonZh = "服务端未返回历史补收回执（服务端可能暂不支持 event.push 回执），不可视作成功",
+                )
+            }
+            val ok = ack.optBoolean("ok", false)
+            val acceptedOk = !ack.has("accepted") || ack.optBoolean("accepted", false)
+            if (!ok || !acceptedOk) {
+                val code = ack.optString("error_code", "").trim().ifBlank {
+                    if (ok && !acceptedOk) "SERVER_NOT_ACCEPTED" else "SERVER_REJECTED"
+                }
+                val detail = ack.optString("error_detail", ack.optString("message", "")).trim().ifBlank {
+                    if (ok && !acceptedOk) {
+                        "服务端未确认接收历史补收（可能为旧版服务端暂不支持 event.push 回执）"
+                    } else {
+                        "服务端未确认历史补收"
+                    }
+                }
+                return BackfillAckEvaluation(
+                    ok = false,
+                    errorCode = code,
+                    reasonZh = detail,
+                )
+            }
+            return BackfillAckEvaluation(
+                ok = true,
+                ingestedCount = ack.optInt("ingested_count", fallbackIngestedCount),
+                deduplicatedCount = ack.optInt("deduplicated_count", 0),
             )
         }
     }

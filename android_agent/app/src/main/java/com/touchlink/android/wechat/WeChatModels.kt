@@ -298,6 +298,14 @@ data class ContactVerifyAckEvaluation(
     val reasonZh: String = "",
 )
 
+data class BackfillAckEvaluation(
+    val ok: Boolean,
+    val ingestedCount: Int = 0,
+    val deduplicatedCount: Int = 0,
+    val errorCode: String = "",
+    val reasonZh: String = "",
+)
+
 data class LiveReceptionStepResult(
     val status: LiveReceptionStatus,
     val newlyQueuedCount: Int = 0,

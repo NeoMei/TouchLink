@@ -280,17 +280,13 @@ class WeChatLiveReceptionTest {
             timeoutMs: Long = 3_000L,
         ): JSONObject {
             val active = ws ?: throw IllegalStateException("WS disconnected")
-            val def = CompletableDeferred<JSONObject>()
-            pending[reqId] = def
             val frame = WsEventAckProtocol.buildEventPushFrame(reqId, eventType, payload)
-            assertTrue(active.send(frame.toString()))
-            return try {
-                withTimeout(timeoutMs) {
-                    WsEventAckProtocol.extractEventPushResult(def.await())
-                }
-            } finally {
-                pending.remove(reqId)
-            }
+            return WsEventAckProtocol.awaitAck(
+                pendingMap = pending,
+                reqId = reqId,
+                timeoutMs = timeoutMs,
+                sendFrame = { active.send(frame.toString()) },
+            )
         }
 
         override fun close() {
@@ -1042,5 +1038,111 @@ class WeChatLiveReceptionTest {
         assertFalse(logged.contains("AB12CD"))
         assertFalse(logged.contains("tok_secret_abc"))
         assertFalse(logged.contains("sk-secret12345678"))
+    }
+
+    @Test
+    fun unsupportedOrTimedOutEventPushAckNeverTreatsTimeoutAsSuccessAndShowsChineseHint() = runBlocking {
+        var serverMode = "silent_no_ack"
+        val server = SimulatedDeviceWsServer(expectedToken = "tok_ack_contract") { _, _ ->
+            when (serverMode) {
+                "silent_no_ack" -> false to null
+                "missing_result" -> true to null
+                else -> true to JSONObject().put("ok", true).put("accepted", true).put("ingested_count", 2)
+            }
+        }
+        server.start()
+        val transport = TestWsTransport(server.port, "dev_ack_1", "tok_ack_contract")
+        try {
+            transport.connectAndRegister()
+            val guard = WeChatGuardEngine(WeChatIsolationConfig(sameDeviceDualMode = true, boundWechatId = "wxid_cs_primary_01"))
+            val live = WeChatLiveReceptionEngine()
+            val initial = listOf(node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 310)))
+            val vRes = verifyThroughContinuousFlow(
+                guard = guard,
+                role = ContactVerificationRole.CUSTOMER,
+                primaryWechatId = "wxid_cs_primary_01",
+                chatTitle = "陈先生",
+                contactWechatId = "wxid_chen_1",
+                initialBody = initial,
+            )
+            assertTrue(vRes.ok)
+
+            val timeoutErr = runCatching {
+                transport.pushEventWithAck("req_timeout_1", "WECHAT_CONTACT_VERIFIED", vRes.eventPayload!!, timeoutMs = 250L)
+            }.exceptionOrNull()
+            assertNotNull(timeoutErr)
+            assertTrue(timeoutErr!!.message.orEmpty().contains("SERVER_ACK_TIMEOUT"))
+            assertTrue(timeoutErr.message.orEmpty().contains("超时"))
+
+            val verifyTimeoutEval = WeChatLiveReceptionEngine.evaluateContactVerifyAck(null, timeoutErr)
+            assertFalse(verifyTimeoutEval.ok)
+            assertEquals("SERVER_ACK_TIMEOUT", verifyTimeoutEval.errorCode)
+            assertTrue(verifyTimeoutEval.reasonZh.contains("超时"))
+            assertTrue(verifyTimeoutEval.reasonZh.contains("event.push"))
+            assertNull(guard.getActiveVerifiedContact())
+
+            val backfillTimeoutEval = WeChatLiveReceptionEngine.evaluateBackfillAck(null, timeoutErr, fallbackIngestedCount = 3)
+            assertFalse(backfillTimeoutEval.ok)
+            assertEquals("SERVER_ACK_TIMEOUT", backfillTimeoutEval.errorCode)
+            assertTrue(backfillTimeoutEval.reasonZh.contains("超时"))
+            assertTrue(backfillTimeoutEval.reasonZh.contains("event.push"))
+
+            val methodNotFoundErr = runCatching {
+                WsEventAckProtocol.extractEventPushResult(
+                    JSONObject()
+                        .put("jsonrpc", "2.0")
+                        .put("id", "req_old")
+                        .put("error", JSONObject().put("code", -32601).put("message", "Method not found"))
+                )
+            }.exceptionOrNull()
+            val unsupportedVerify = WeChatLiveReceptionEngine.evaluateContactVerifyAck(null, methodNotFoundErr)
+            assertFalse(unsupportedVerify.ok)
+            assertEquals("SERVER_ACK_UNSUPPORTED", unsupportedVerify.errorCode)
+            assertTrue(unsupportedVerify.reasonZh.contains("暂不支持"))
+
+            val unsupportedLive = WeChatLiveReceptionEngine.evaluateLiveAck(null, methodNotFoundErr)
+            assertFalse(unsupportedLive.accepted)
+            assertEquals("SERVER_ACK_UNSUPPORTED", unsupportedLive.errorCode)
+            assertTrue(unsupportedLive.recoverableHintZh.contains("暂不支持"))
+
+            serverMode = "missing_result"
+            val missingResultErr = runCatching {
+                transport.pushEventWithAck("req_missing_1", "WECHAT_CHAT_BACKFILL", JSONObject().put("messages", emptyList<Any>()), timeoutMs = 1_000L)
+            }.exceptionOrNull()
+            val missingBackfillEval = WeChatLiveReceptionEngine.evaluateBackfillAck(null, missingResultErr, fallbackIngestedCount = 1)
+            assertFalse(missingBackfillEval.ok)
+            assertEquals("SERVER_ACK_UNSUPPORTED", missingBackfillEval.errorCode)
+            assertTrue(missingBackfillEval.reasonZh.contains("暂不支持"))
+
+            serverMode = "ok"
+            val okBackfillAck = transport.pushEventWithAck("req_ok_bf", "WECHAT_CHAT_BACKFILL", JSONObject(), timeoutMs = 1_000L)
+            val okBackfillEval = WeChatLiveReceptionEngine.evaluateBackfillAck(okBackfillAck, null, fallbackIngestedCount = 1)
+            assertTrue(okBackfillEval.ok)
+            assertEquals(2, okBackfillEval.ingestedCount)
+
+            guard.confirmServerContactVerification(vRes.session!!.verificationId, "cv_ack_1", "sub_1", 1)
+            val enter = chatScreen("陈先生", initial, nowMs = 1_766_220_000_500L)
+            live.enable(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true, true)
+            val next = chatScreen(
+                "陈先生",
+                initial + listOf(node(11, text = "咨询价格", bounds = intArrayOf(145, 340, 480, 410))),
+                nowMs = 1_766_220_002_000L,
+            )
+            live.step(next, guard.onWindowObservation(next), guard.getActiveVerifiedContact(next.nowMs), true, true)
+            val pendingMsg = live.peekNextPending()!!
+            serverMode = "silent_no_ack"
+            val liveTimeoutErr = runCatching {
+                transport.pushEventWithAck("req_live_timeout", "WECHAT_CHAT_LIVE", pendingMsg.toWirePayload(), timeoutMs = 250L)
+            }.exceptionOrNull()
+            val liveTimeoutOutcome = live.onLivePushOutcome(pendingMsg.dedupeKey, null, liveTimeoutErr)
+            assertFalse(liveTimeoutOutcome.accepted)
+            assertEquals("SERVER_ACK_TIMEOUT", liveTimeoutOutcome.errorCode)
+            assertTrue(liveTimeoutOutcome.recoverableHintZh.contains("超时"))
+            assertEquals(1, live.getPendingCount())
+            assertEquals(0, live.getDeliveredCount())
+        } finally {
+            transport.close()
+            server.close()
+        }
     }
 }
