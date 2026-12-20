@@ -10,6 +10,7 @@ import android.provider.Settings
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.AgentSettings
+import com.touchlink.android.net.WeChatCsBindingInfo
 import org.json.JSONObject
 
 object WeChatIsolationController {
@@ -139,7 +140,9 @@ object WeChatIsolationController {
                 serverConfirmed = sess.serverVerificationId.isNotBlank(),
                 roleWire = sess.role.liveWire(),
             )
-            AgentRuntime.setWechatContactVerifyStatus(res.reasonZh)
+            AgentRuntime.setWechatContactVerifyStatus(
+                WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh)
+            )
         } else {
             val active = engine.getActiveVerifiedContact()
             AgentRuntime.setWechatContactVerification(
@@ -363,8 +366,66 @@ object WeChatIsolationController {
         liveEngine.onScrollEvent(scrolledUp)
     }
 
+    fun invalidateIssuedWeChatIdentity(
+        reasonZh: String = "主微信核验身份已失效，请重新核验",
+        errorCode: String = "WECHAT_PRIMARY_UNVERIFIED",
+    ) {
+        engine.onScreenLockedOrOff()
+        val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
+        liveEngine.onSessionInvalidated(reasonZh, errorCode)
+        updateRuntimeVerification(engine.checkScreenshotAllowed())
+        AgentRuntime.setWechatContactVerifyStatus(WeChatPrivacySanitizer.redactStrictWeChatMessage(reasonZh))
+        if (!wasLiveIdle) {
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+    }
+
+    fun syncPrimaryBindingFromPlatform(
+        previous: AgentSettings,
+        synced: WeChatCsBindingInfo?,
+    ): AgentSettings {
+        if (synced == null) {
+            val cleared = previous.copy(
+                wechatCsCloneSlot = "primary",
+                wechatCsBoundName = "",
+                wechatCsBoundId = "",
+                wechatCsSubscriptionId = "",
+                wechatCsBindingVersion = 0,
+            )
+            invalidateIssuedWeChatIdentity("同步服务端主号失败，已清空本地缓存与核验身份", "PRIMARY_SYNC_FAILED")
+            syncSettings(cleared)
+            return cleared
+        }
+        val cleanName = synced.accountName.trim()
+        val cleanId = synced.wechatId.trim()
+        val cleanSub = synced.subscriptionId.trim()
+        val cleanVer = synced.bindingVersion?.takeIf { it > 0 } ?: 0
+        val updated = previous.copy(
+            wechatCsCloneSlot = "primary",
+            wechatCsBoundName = cleanName,
+            wechatCsBoundId = cleanId,
+            wechatCsSubscriptionId = cleanSub,
+            wechatCsBindingVersion = cleanVer,
+        )
+        val missingIdentity = cleanId.isEmpty() || cleanSub.isEmpty() || cleanVer <= 0
+        val changed = cleanName != previous.wechatCsBoundName.trim() ||
+            cleanId != previous.wechatCsBoundId.trim() ||
+            cleanSub != previous.wechatCsSubscriptionId.trim() ||
+            cleanVer != previous.wechatCsBindingVersion
+        if (missingIdentity || changed) {
+            invalidateIssuedWeChatIdentity(
+                if (missingIdentity) "服务端主号字段为空，已清空本地缓存与核验身份" else "服务端主号配置已更新，请重新核验当前微信身份",
+                if (missingIdentity) "PRIMARY_BINDING_EMPTY" else "WECHAT_CONFIG_CHANGED",
+            )
+        }
+        syncSettings(updated)
+        return updated
+    }
+
     fun syncSettings(settings: AgentSettings) {
-        engine.updateConfig(
+        val invalidated = engine.updateConfig(
             WeChatIsolationConfig(
                 sameDeviceDualMode = settings.wechatDualModeSameDevice,
                 csSlot = settings.wechatCsCloneSlot,
@@ -376,6 +437,16 @@ object WeChatIsolationController {
                 bindingVersion = settings.wechatCsBindingVersion.takeIf { it > 0 },
             )
         )
+        if (invalidated) {
+            val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
+            liveEngine.onSessionInvalidated("主微信配置已变更，实时接待已暂停，请重新核验", "WECHAT_CONFIG_CHANGED")
+            updateRuntimeVerification(engine.checkScreenshotAllowed())
+            if (!wasLiveIdle) {
+                val res = liveEngine.snapshotState()
+                AgentRuntime.setWechatLiveState(res)
+                liveStateListener?.invoke(res)
+            }
+        }
     }
 
     fun refreshSystemProbe(context: Context): ProfileProbeSnapshot {

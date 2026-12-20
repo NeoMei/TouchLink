@@ -60,19 +60,20 @@ class WeChatGuardEngine(
     private var currentImeVisible: Boolean = false
     private var currentFocusedEditable: Boolean = false
 
-    fun updateConfig(newConfig: WeChatIsolationConfig) = synchronized(lock) {
-        if (newConfig.boundWechatId != config.boundWechatId ||
+    fun updateConfig(newConfig: WeChatIsolationConfig): Boolean = synchronized(lock) {
+        val changed = newConfig.boundWechatId != config.boundWechatId ||
             newConfig.sameDeviceDualMode != config.sameDeviceDualMode ||
             newConfig.csSlot != config.csSlot ||
             newConfig.subscriptionId != config.subscriptionId ||
             newConfig.bindingVersion != config.bindingVersion
-        ) {
+        if (changed) {
             clearPrimaryVerificationLocked()
             pendingVerificationFlow = null
             inAppAccountSwitched = false
             switchedObservedWechatId = ""
         }
         config = newConfig
+        changed
     }
 
     fun getConfig(): WeChatIsolationConfig = synchronized(lock) { config }

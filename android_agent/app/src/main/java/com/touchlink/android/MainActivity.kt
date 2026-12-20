@@ -110,6 +110,7 @@ import com.touchlink.android.wechat.LiveReceptionStatus
 import com.touchlink.android.wechat.OneShotOcrConsentActivity
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatNotificationListenerService
+import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -518,28 +519,30 @@ private fun MainScreen(
                 executions = apiClient.listMyExecutions()
                 wallet = apiClient.getWallet()
                 runCatching {
-                    val info = apiClient.getWeChatCsBinding()
-                    if (info.accountName.isNotBlank()) csWechatName = info.accountName
-                    if (info.wechatId.isNotBlank()) csWechatId = info.wechatId
+                    apiClient.getWeChatCsBinding()
+                }.onSuccess { info ->
+                    val synced = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                        previous = settingsStore.load(),
+                        synced = info,
+                    )
+                    savePairedDevice(synced)
+                    csWechatName = synced.wechatCsBoundName
+                    csWechatId = synced.wechatCsBoundId
+                    csCloneSlot = synced.wechatCsCloneSlot
+                }.onFailure {
+                    val cleared = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                        previous = settingsStore.load(),
+                        synced = null,
+                    )
+                    savePairedDevice(cleared)
+                    csWechatName = ""
+                    csWechatId = ""
                     csCloneSlot = "primary"
-                    persistWeChatConfig(
-                        name = csWechatName,
-                        id = csWechatId,
-                        slot = "primary",
-                        dualSameDevice = csDualSameDevice,
-                        subscriptionId = info.subscriptionId,
-                        bindingVersion = info.bindingVersion,
-                    )
-                }.onFailure { err ->
-                    persistWeChatConfig(
-                        subscriptionId = "",
-                        bindingVersion = 0,
-                    )
-                    AgentRuntime.log("API", "同步本设备主微信客服实例失败: ${err.message}")
+                    AgentRuntime.log("API", "同步本设备主微信客服实例失败，已清空本地缓存与核验身份")
                 }
-            }.onFailure { err ->
-                bannerMsg = "同步平台数据失败: ${err.message}"
-                AgentRuntime.log("API", bannerMsg)
+            }.onFailure {
+                bannerMsg = "同步平台数据失败，请检查网络连接或登录后重试"
+                AgentRuntime.log("API", "同步平台数据失败")
             }
             loadingPlatform = false
         }
@@ -1045,25 +1048,30 @@ private fun MainScreen(
                                     runCatching {
                                         apiClient.getWeChatCsBinding()
                                     }.onSuccess { info ->
-                                        if (info.accountName.isNotBlank()) csWechatName = info.accountName
-                                        if (info.wechatId.isNotBlank()) csWechatId = info.wechatId
-                                        csCloneSlot = "primary"
-                                        persistWeChatConfig(
-                                            name = csWechatName,
-                                            id = csWechatId,
-                                            slot = "primary",
-                                            dualSameDevice = csDualSameDevice,
-                                            subscriptionId = info.subscriptionId,
-                                            bindingVersion = info.bindingVersion,
+                                        val synced = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                                            previous = settingsStore.load(),
+                                            synced = info,
                                         )
-                                        bannerMsg = if (info.accountName.isNotBlank() || info.wechatId.isNotBlank()) {
-                                            "已同步服务端主号：${info.accountName.ifBlank { info.wechatId }} (v${info.bindingVersion ?: 1})"
+                                        savePairedDevice(synced)
+                                        csWechatName = synced.wechatCsBoundName
+                                        csWechatId = synced.wechatCsBoundId
+                                        csCloneSlot = synced.wechatCsCloneSlot
+                                        bannerMsg = if (synced.wechatCsBoundId.isNotBlank() && synced.wechatCsBindingVersion > 0) {
+                                            "已同步服务端主号实例 (v${synced.wechatCsBindingVersion})"
                                         } else {
-                                            "已同步本设备主号实例，服务端暂未绑定微信号"
+                                            "已同步本设备主号实例，服务端暂未绑定微信号（已清空本地缓存）"
                                         }
-                                    }.onFailure { err ->
-                                        persistWeChatConfig(subscriptionId = "", bindingVersion = 0)
-                                        bannerMsg = "同步服务端主号失败: ${err.message}"
+                                    }.onFailure {
+                                        val cleared = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                                            previous = settingsStore.load(),
+                                            synced = null,
+                                        )
+                                        savePairedDevice(cleared)
+                                        csWechatName = ""
+                                        csWechatId = ""
+                                        csCloneSlot = "primary"
+                                        bannerMsg = "同步服务端主号失败，已清空本地缓存与核验身份，请检查网络或绑定状态"
+                                        AgentRuntime.log("API", "同步服务端主号失败，已清空本地缓存与核验身份")
                                     }
                                     csBindingBusy = false
                                 }
@@ -1081,19 +1089,20 @@ private fun MainScreen(
                                     runCatching {
                                         apiClient.bindWeChatCsAccount(csWechatName, csWechatId, csCloneSlot)
                                     }.onSuccess { bindRes ->
-                                        if (bindRes.accountName.isNotBlank()) csWechatName = bindRes.accountName
-                                        if (bindRes.wechatId.isNotBlank()) csWechatId = bindRes.wechatId
+                                        csWechatName = bindRes.accountName
+                                        csWechatId = bindRes.wechatId
                                         csCloneSlot = bindRes.cloneSlot
                                         persistWeChatConfig(
                                             name = csWechatName,
                                             id = csWechatId,
                                             slot = bindRes.cloneSlot,
                                             subscriptionId = bindRes.subscriptionId,
-                                            bindingVersion = bindRes.bindingVersion,
+                                            bindingVersion = bindRes.bindingVersion ?: 0,
                                         )
-                                        bannerMsg = bindRes.message
-                                    }.onFailure { err ->
-                                        bannerMsg = "绑定客服微信号失败: ${err.message}"
+                                        bannerMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(bindRes.message)
+                                    }.onFailure {
+                                        bannerMsg = "绑定客服微信号失败，请先同步服务端主号或检查绑定状态"
+                                        AgentRuntime.log("API", "绑定客服微信号失败")
                                     }
                                     csBindingBusy = false
                                 }
