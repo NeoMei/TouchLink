@@ -37,11 +37,9 @@ from app.services.wechat_cs_engine import (
     redact_sensitive_text,
 )
 from app.services.wechat_ui_locator import (
-    _iter_nodes,
-    _node_norm_center,
-    _uses_raw_pixel_bounds,
     device_exec_lock,
     find_chat_input_and_send,
+    has_unsent_chat_draft as _has_unsent_chat_draft,
     unwrap_observation,
     verify_message_displayed_in_chat,
 )
@@ -1554,30 +1552,6 @@ async def _check_operator_receipt_guard(
         "operator_id": fresh_cfg["operator_id"],
         "pairing_id": pairing_id_out,
     }
-
-
-def _has_unsent_chat_draft(obs: dict[str, Any] | None) -> bool:
-    inner = unwrap_observation(obs)
-    nodes, sw, sh = _iter_nodes(inner)
-    raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
-    for n in nodes:
-        cls = str(n.get("cls") or "")
-        if "EditText" not in cls:
-            continue
-        c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
-        if c is None or c[1] < 500:
-            continue
-        txt = str(n.get("text") or "").strip()
-        if not txt:
-            continue
-        hint = str(n.get("hint") or "").strip()
-        flags = {str(f).strip().lower() for f in (n.get("flags") or [])}
-        if hint and txt == hint:
-            continue
-        if "showing_hint" in flags or "hint" in flags:
-            continue
-        return True
-    return False
 
 
 async def send_operator_receipt(

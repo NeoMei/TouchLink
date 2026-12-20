@@ -30,12 +30,18 @@ from app.db.models import (
     ServiceSubscription,
     WeChatCsCustomer,
     WeChatCsInboundEvent,
+    WeChatCsOperatorCommand,
     WeChatCsOperatorMessage,
     WeChatCsOperatorPairing,
     WeChatCsOutboundMessage,
 )
 from app.main import create_app
-from app.services.wechat_operator_relay import build_customer_history_report, issue_relay_handle, send_operator_receipt
+from app.services.wechat_operator_relay import (
+    build_customer_history_report,
+    issue_relay_handle,
+    record_device_operator_command_event,
+    send_operator_receipt,
+)
 
 
 def _resolve_pg_bin_pair() -> tuple[str, str]:
@@ -85,6 +91,9 @@ class _SimDraftAwarePhone:
         self.active_verified_stable_id = ""
         self.contacts: dict[str, tuple[str, str]] = {}
         self.chat_drafts: dict[str, str] = {}
+        self.chat_input_hints: dict[str, str] = {}
+        self.chat_input_flags: dict[str, list[str]] = {}
+        self.hide_chat_input = False
         self.sent_records: list[tuple[str, str, str]] = []
         self.on_set_text_hook = None
 
@@ -156,12 +165,14 @@ class _SimDraftAwarePhone:
                     self.stage = "search_results"
                     self._pending_search_query = txt
                 else:
+                    prev = "" if act.get("clear_first") else self.chat_drafts.get(self.active_chat_title, "")
+                    self.chat_drafts[self.active_chat_title] = f"{prev}{txt}"
+                    self.chat_input_hints.pop(self.active_chat_title, None)
+                    self.chat_input_flags.pop(self.active_chat_title, None)
                     if self.on_set_text_hook is not None:
                         res = self.on_set_text_hook(frame)
                         if asyncio.iscoroutine(res):
                             await res
-                    prev = "" if act.get("clear_first") else self.chat_drafts.get(self.active_chat_title, "")
-                    self.chat_drafts[self.active_chat_title] = f"{prev}{txt}"
                 await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
             elif atype == "tap":
                 x, y = int(act.get("x") or 0), int(act.get("y") or 0)
@@ -211,12 +222,23 @@ class _SimDraftAwarePhone:
                     nodes = [{"cls": "android.widget.TextView", "text": "联系人", "bounds": [60, 180, 300, 230]}]
             else:
                 cur_draft = self.chat_drafts.get(self.active_chat_title, "")
+                shown_text = cur_draft or self.chat_input_hints.get(self.active_chat_title, "")
+                input_flags = list(self.chat_input_flags.get(self.active_chat_title, []))
                 nodes = [
                     {"cls": "android.widget.TextView", "text": "返回", "desc": "返回", "bounds": [20, 40, 120, 110]},
                     {"cls": "android.widget.TextView", "text": self.active_chat_title, "bounds": [300, 40, 700, 110]},
-                    {"cls": "android.widget.EditText", "text": cur_draft, "hint": "输入消息", "bounds": [120, 880, 760, 960]},
-                    {"cls": "android.widget.Button", "text": "发送", "bounds": [800, 880, 960, 960]},
                 ]
+                if not self.hide_chat_input:
+                    nodes.append(
+                        {
+                            "cls": "android.widget.EditText",
+                            "text": shown_text,
+                            "hint": "输入消息",
+                            "flags": input_flags,
+                            "bounds": [120, 880, 760, 960],
+                        }
+                    )
+                nodes.append({"cls": "android.widget.Button", "text": "发送", "bounds": [800, 880, 960, 960]})
             await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "observation": self._obs(nodes)}}))
 
     async def _recv_loop(self) -> None:
@@ -1068,5 +1090,429 @@ async def test_operator_receipt_unsent_draft_aborts_conservatively_with_identity
         assert set_rpcs
         assert all(((r.get("params") or {}).get("action") or {}).get("expected_stable_contact_id") == "wxid_mgr_flow" for r in set_rpcs)
         assert all(((r.get("params") or {}).get("action") or {}).get("require_verified_stable_contact") is True for r in set_rpcs)
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_customer_outbound_send_preserves_draft_and_verifies_pre_tap_consistency_pg(pg_isolated_flow_env):
+    c: httpx.AsyncClient = pg_isolated_flow_env["client"]
+    hdr = pg_isolated_flow_env["hdr"]
+    mcp_hdr = pg_isolated_flow_env["mcp_hdr"]
+    sub_id = pg_isolated_flow_env["sub_id"]
+    db = pg_isolated_flow_env["db"]
+
+    phone = _SimDraftAwarePhone(
+        pg_isolated_flow_env["ws_url"],
+        pg_isolated_flow_env["device_id"],
+        pg_isolated_flow_env["real_tok"],
+        _real_caps(),
+        pg_isolated_flow_env["wechat_id"],
+    )
+    phone.contacts["wxid_mgr_cust"] = ("王经理", "wxid_mgr_cust")
+    phone.contacts["wxid_cust_a"] = ("陈女士", "wxid_cust_a")
+    await phone.connect()
+    try:
+        assert (
+            await c.put(
+                "/api/v1/services/wechat-cs/operator-relay/config",
+                headers=hdr,
+                json={"subscription_id": sub_id, "enabled": True},
+            )
+        ).status_code == 200
+        pair_resp = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/pairings",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "expected_operator_display_name": "王经理",
+                    "expected_operator_wechat_id": "wxid_mgr_cust",
+                    "ttl_sec": 600,
+                },
+            )
+        ).json()
+        assert (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "operator",
+                    "pairing_code": pair_resp["pairing_code"],
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_flow",
+                    "stable_contact_id": "wxid_mgr_cust",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "王经理",
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_mgr_cust_1",
+                },
+                req_id="ctv_mgr_cust_1",
+            )
+        )["result"]["ok"] is True
+        assert (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/notices",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "kind": "binding_test_notice",
+                    "text": "TouchLink测试提醒：确认回执通道",
+                    "client_request_id": "notice_cust_test_ok_1",
+                    "deliver_to_device": True,
+                },
+            )
+        ).json()["delivery_status"] == "ui_displayed"
+        assert (
+            await c.post(
+                f"/api/v1/services/wechat-cs/operator-relay/pairings/{pair_resp['pairing']['id']}/confirm",
+                headers=hdr,
+                json={"subscription_id": sub_id, "admin_confirmed_receipt": True},
+            )
+        ).status_code == 200
+        assert (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "customer",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_flow",
+                    "stable_contact_id": "wxid_cust_a",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "陈女士",
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_cust_a_1",
+                },
+                req_id="ctv_cust_a_1",
+            )
+        )["result"]["ok"] is True
+
+        def _chat_set_and_tap_rpcs(start_idx: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            slice_rpcs = phone.received_rpcs[start_idx:]
+            sets = [
+                r
+                for r in slice_rpcs
+                if r.get("method") == "action.exec"
+                and ((r.get("params") or {}).get("action") or {}).get("type") == "set_text"
+                and int(((r.get("params") or {}).get("action") or {}).get("y") or 0) >= 500
+            ]
+            taps = [
+                r
+                for r in slice_rpcs
+                if r.get("method") == "action.exec"
+                and ((r.get("params") or {}).get("action") or {}).get("type") == "tap"
+                and int(((r.get("params") or {}).get("action") or {}).get("y") or 0) >= 850
+            ]
+            return sets, taps
+
+        res_clean = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": "您好，现货充足",
+                    "client_request_id": "cust_clean_1",
+                },
+            )
+        ).json()
+        assert res_clean["ok"] is True
+        assert res_clean["outbound"]["status"] == "ui_displayed"
+        assert res_clean["outbound"]["verification"]["input_target_verified"] is True
+        assert res_clean["outbound"]["verification"]["pre_tap_target_verified"] is True
+        assert res_clean["outbound"]["verification"]["pre_tap_text_verified"] is True
+
+        phone.chat_input_hints["陈女士"] = "输入消息"
+        res_hint = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": "支持当天顺丰发出",
+                    "client_request_id": "cust_hint_1",
+                },
+            )
+        ).json()
+        assert res_hint["ok"] is True
+        assert res_hint["outbound"]["status"] == "ui_displayed"
+
+        phone.chat_input_hints["陈女士"] = "可按住 转文字"
+        phone.chat_input_flags["陈女士"] = ["showing_hint"]
+        res_hint_flag = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": "请确认收货地址",
+                    "client_request_id": "cust_hint_flag_1",
+                },
+            )
+        ).json()
+        assert res_hint_flag["ok"] is True
+        assert res_hint_flag["outbound"]["status"] == "ui_displayed"
+
+        phone.hide_chat_input = True
+        rpc_idx = len(phone.received_rpcs)
+        sent_before = len(phone.sent_records)
+        res_no_input = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": "无输入框不应盲点",
+                    "client_request_id": "cust_no_input_1",
+                },
+            )
+        ).json()
+        assert res_no_input["ok"] is False
+        assert res_no_input["error_code"] == "CHAT_INPUT_TARGET_UNCONFIRMED"
+        assert "未安全确认" in res_no_input["error_detail"]
+        assert _chat_set_and_tap_rpcs(rpc_idx) == ([], [])
+        assert len(phone.sent_records) == sent_before
+        phone.hide_chat_input = False
+
+        def _switch_target_before_tap(_frame: dict[str, Any]) -> None:
+            phone.active_chat_title = "误切客户"
+
+        phone.on_set_text_hook = _switch_target_before_tap
+        rpc_idx = len(phone.received_rpcs)
+        sent_before = len(phone.sent_records)
+        res_target_mismatch = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": "切窗后不应盲点发送",
+                    "client_request_id": "cust_target_mismatch_1",
+                },
+            )
+        ).json()
+        phone.on_set_text_hook = None
+        phone.active_chat_title = ""
+        phone.chat_drafts["陈女士"] = ""
+        assert res_target_mismatch["ok"] is False
+        assert res_target_mismatch["error_code"] == "PRE_SEND_TARGET_MISMATCH"
+        assert "目标客户聊天窗口" in res_target_mismatch["error_detail"]
+        assert _chat_set_and_tap_rpcs(rpc_idx)[1] == []
+        assert len(phone.sent_records) == sent_before
+
+        secret_draft = "手工草稿_仅内部核对报价9800"
+        phone.chat_drafts["陈女士"] = secret_draft
+        rpc_idx = len(phone.received_rpcs)
+        sent_before = len(phone.sent_records)
+        res_draft = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": "模型自动回复不应覆盖草稿",
+                    "client_request_id": "cust_draft_block_1",
+                },
+            )
+        ).json()
+        assert res_draft["ok"] is False
+        assert res_draft["outbound"]["status"] == "failed"
+        assert res_draft["error_code"] == "CUSTOMER_INPUT_DRAFT_PRESENT"
+        assert "草稿" in res_draft["error_detail"]
+        assert res_draft["outbound"]["verification"]["draft_detected"] is True
+        assert secret_draft not in str(res_draft)
+        assert phone.chat_drafts["陈女士"] == secret_draft
+        assert _chat_set_and_tap_rpcs(rpc_idx) == ([], [])
+        assert len(phone.sent_records) == sent_before
+
+        logs_res = (await c.get(f"/api/v1/services/wechat-cs/logs?subscription_id={sub_id}", headers=hdr)).json()
+        assert secret_draft not in str(logs_res)
+
+        phone.chat_drafts["陈女士"] = ""
+        rpc_replay_idx = len(phone.received_rpcs)
+        res_draft_replay = (
+            await c.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "customer_ref": "stable:wxid_cust_a",
+                    "reply_text": "模型自动回复不应覆盖草稿",
+                    "client_request_id": "cust_draft_block_1",
+                },
+            )
+        ).json()
+        assert res_draft_replay["ok"] is False
+        assert res_draft_replay["idempotent_replay"] is True
+        assert res_draft_replay["error_code"] == "CUSTOMER_INPUT_DRAFT_PRESENT"
+        assert phone.received_rpcs[rpc_replay_idx:] == []
+        assert len(phone.sent_records) == sent_before
+
+        async with db.session_factory() as session:
+            sub_row = await session.get(ServiceSubscription, sub_id)
+            assert sub_row is not None
+            await issue_relay_handle(session, sub=sub_row, customer_name="陈女士", round_seq_hint=52)
+            await session.commit()
+
+        ws_hub = pg_isolated_flow_env["ws_hub"]
+        async def _wait_op_cmd(src_id: str) -> WeChatCsOperatorCommand:
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                async with db.session_factory() as s:
+                    row = (
+                        await s.execute(
+                            select(WeChatCsOperatorCommand)
+                            .where(
+                                WeChatCsOperatorCommand.subscription_id == sub_id,
+                                WeChatCsOperatorCommand.source_msg_id == src_id,
+                            )
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if row is not None:
+                        return row
+            raise AssertionError(f"timeout waiting for operator command {src_id}")
+
+        await phone.push_event(
+            "WECHAT_OPERATOR_COMMAND",
+            {
+                "text": "接管 052",
+                "clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "verified_wechat_id": "wxid_cs_flow",
+                "stable_contact_id": "wxid_mgr_cust",
+                "stable_contact_id_verified": True,
+                "contact_display_name": "王经理",
+                "source_proof": "a11y_contact_profile",
+                "source_msg_id": "op_tk_052",
+                "deliver_receipt_to_device": False,
+            },
+            req_id="op_tk_052",
+        )
+        tk_cmd = await _wait_op_cmd("op_tk_052")
+        assert tk_cmd.status == "executed"
+
+        phone.chat_drafts["陈女士"] = secret_draft
+        rpc_idx = len(phone.received_rpcs)
+        sent_before = len(phone.sent_records)
+        await phone.push_event(
+            "WECHAT_OPERATOR_COMMAND",
+            {
+                "text": "回 052 经理确认可以加急处理",
+                "clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "verified_wechat_id": "wxid_cs_flow",
+                "stable_contact_id": "wxid_mgr_cust",
+                "stable_contact_id_verified": True,
+                "contact_display_name": "王经理",
+                "source_proof": "a11y_contact_profile",
+                "source_msg_id": "op_reply_052_blk",
+                "deliver_receipt_to_device": False,
+            },
+            req_id="op_reply_052_blk",
+        )
+        relay_blk_cmd = await _wait_op_cmd("op_reply_052_blk")
+        assert relay_blk_cmd.status == "failed"
+        assert relay_blk_cmd.error_code == "CUSTOMER_INPUT_DRAFT_PRESENT"
+        assert "草稿" in relay_blk_cmd.response_text
+        assert secret_draft not in relay_blk_cmd.response_text
+        assert phone.chat_drafts["陈女士"] == secret_draft
+        assert _chat_set_and_tap_rpcs(rpc_idx) == ([], [])
+        assert len(phone.sent_records) == sent_before
+
+        phone.chat_drafts["陈女士"] = ""
+        rpc_idx = len(phone.received_rpcs)
+        relay_dup = await record_device_operator_command_event(
+            db,
+            ws_hub,
+            device_id=pg_isolated_flow_env["device_id"],
+            payload={
+                "text": "回 052 经理确认可以加急处理",
+                "clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "verified_wechat_id": "wxid_cs_flow",
+                "stable_contact_id": "wxid_mgr_cust",
+                "stable_contact_id_verified": True,
+                "contact_display_name": "王经理",
+                "source_proof": "a11y_contact_profile",
+                "source_msg_id": "op_reply_052_blk",
+                "deliver_receipt_to_device": False,
+            },
+        )
+        assert relay_dup["ok"] is False
+        assert relay_dup["deduplicated"] is True
+        assert relay_dup["error_code"] == "CUSTOMER_INPUT_DRAFT_PRESENT"
+        assert phone.received_rpcs[rpc_idx:] == []
+
+        altered_secret = "临点前被人为改写的敏感尾句"
+        def _mutate_before_tap(_frame: dict[str, Any]) -> None:
+            phone.chat_drafts["陈女士"] = altered_secret
+
+        phone.on_set_text_hook = _mutate_before_tap
+        rpc_idx = len(phone.received_rpcs)
+        sent_before = len(phone.sent_records)
+        await phone.push_event(
+            "WECHAT_OPERATOR_COMMAND",
+            {
+                "text": "回 052 经理二次确认今天发出",
+                "clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "verified_wechat_id": "wxid_cs_flow",
+                "stable_contact_id": "wxid_mgr_cust",
+                "stable_contact_id_verified": True,
+                "contact_display_name": "王经理",
+                "source_proof": "a11y_contact_profile",
+                "source_msg_id": "op_reply_052_altered",
+                "deliver_receipt_to_device": False,
+            },
+            req_id="op_reply_052_altered",
+        )
+        relay_altered_cmd = await _wait_op_cmd("op_reply_052_altered")
+        phone.on_set_text_hook = None
+        assert relay_altered_cmd.status == "failed"
+        assert relay_altered_cmd.error_code == "PRE_SEND_INPUT_TEXT_MISMATCH"
+        assert "不一致" in relay_altered_cmd.response_text
+        assert altered_secret not in relay_altered_cmd.response_text
+        assert _chat_set_and_tap_rpcs(rpc_idx)[1] == []
+        assert len(phone.sent_records) == sent_before
+
+        phone.chat_drafts["陈女士"] = ""
+        await phone.push_event(
+            "WECHAT_OPERATOR_COMMAND",
+            {
+                "text": "回 052 经理确认今天发出",
+                "clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "verified_wechat_id": "wxid_cs_flow",
+                "stable_contact_id": "wxid_mgr_cust",
+                "stable_contact_id_verified": True,
+                "contact_display_name": "王经理",
+                "source_proof": "a11y_contact_profile",
+                "source_msg_id": "op_reply_052_ok",
+                "deliver_receipt_to_device": False,
+            },
+            req_id="op_reply_052_ok",
+        )
+        relay_ok_cmd = await _wait_op_cmd("op_reply_052_ok")
+        assert relay_ok_cmd.status == "ui_displayed"
+        assert phone.sent_records[-1] == ("陈女士", "wxid_cust_a", "经理确认今天发出")
     finally:
         await phone.close()
