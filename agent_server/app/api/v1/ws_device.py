@@ -13,21 +13,11 @@ from app.config import settings
 from app.core.protocol import DeviceEventPush, DeviceHeartbeatParams, DeviceRegisterParams
 from app.core.security import constant_time_equals, hash_secret
 from app.db.models import Device, infer_device_type, utcnow
+from app.gateway.ws_hub import RpcCallError
 
 logger = logging.getLogger("agent_server.ws_device")
 
 router = APIRouter(tags=["device-ws"])
-_bg_event_tasks: set[asyncio.Task[Any]] = set()
-
-
-def _on_bg_event_task_done(task: asyncio.Task[Any]) -> None:
-    _bg_event_tasks.discard(task)
-    try:
-        exc = task.exception()
-    except asyncio.CancelledError:
-        return
-    if exc is not None:
-        logger.warning("Background device event task failed (error_code=BG_EVENT_TASK_ERROR, exc_type=%s)", type(exc).__name__)
 
 
 @router.websocket("/ws/v1/device")
@@ -79,7 +69,7 @@ async def device_ws_endpoint(
                 frame = json.loads(raw_text)
             except json.JSONDecodeError:
                 ws_hub.frames_rejected += 1
-                await _safe_send_error(ws_hub, device_id, None, -32700, "Parse error: invalid JSON")
+                await _safe_send_error(ws_hub, device_id, None, -32700, "Parse error: invalid JSON", session=session_obj)
                 continue
 
             if not isinstance(frame, dict):
@@ -98,7 +88,7 @@ async def device_ws_endpoint(
             params = frame.get("params") or {}
             if not isinstance(params, dict):
                 ws_hub.frames_rejected += 1
-                await _safe_send_error(ws_hub, device_id, req_id, -32602, "Invalid params: expected object")
+                await _safe_send_error(ws_hub, device_id, req_id, -32602, "Invalid params: expected object", session=session_obj)
                 continue
 
             try:
@@ -165,6 +155,7 @@ async def device_ws_endpoint(
                                     "heartbeat_interval_sec": 15,
                                 },
                             },
+                            session=session_obj,
                         )
                     # Non-blocking wake-up so WS receive loop never stalls waiting on DB/scheduler
                     dispatcher.request_dispatch()
@@ -247,17 +238,35 @@ async def device_ws_endpoint(
                             event_type=evt.type,
                             payload=evt.payload,
                         ):
-                            await _safe_send_error(ws_hub, device_id, req_id, -32010, "Session disconnected")
+                            await _safe_send_error(ws_hub, device_id, req_id, -32010, "Session disconnected", session=session_obj)
                     elif evt.type in ("NOTIFICATION_RECEIVED", "WECHAT_OPERATOR_COMMAND"):
-                        # Offload so notification-triggered RPC sends back to this device never deadlock the WS receive loop.
-                        task = asyncio.create_task(dispatcher.handle_device_event(device_id, evt.type, evt.payload))
-                        _bg_event_tasks.add(task)
-                        task.add_done_callback(_on_bg_event_task_done)
-                        if req_id:
-                            await ws_hub.send_raw(
-                                device_id,
-                                {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "queued": True}},
-                            )
+                        if _enqueue_queued_event(
+                            ws_hub=ws_hub,
+                            dispatcher=dispatcher,
+                            device_id=device_id,
+                            session_obj=session_obj,
+                            event_type=evt.type,
+                            payload=evt.payload,
+                        ):
+                            if req_id:
+                                await ws_hub.send_raw(
+                                    device_id,
+                                    {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "queued": True}},
+                                    session=session_obj,
+                                )
+                        else:
+                            await _safe_send_error(ws_hub, device_id, req_id, -32010, "Session disconnected", session=session_obj)
+                    elif evt.type in ("WECHAT_CHAT_BACKFILL", "WECHAT_CONTACT_VERIFIED"):
+                        if not _enqueue_rpc_event(
+                            ws_hub=ws_hub,
+                            dispatcher=dispatcher,
+                            device_id=device_id,
+                            session_obj=session_obj,
+                            req_id=req_id,
+                            event_type=evt.type,
+                            payload=evt.payload,
+                        ):
+                            await _safe_send_error(ws_hub, device_id, req_id, -32010, "Session disconnected", session=session_obj)
                     else:
                         evt_res = await dispatcher.handle_device_event(device_id, evt.type, evt.payload)
                         if req_id:
@@ -268,6 +277,7 @@ async def device_ws_endpoint(
                                     "id": req_id,
                                     "result": evt_res if isinstance(evt_res, dict) else {"ok": True},
                                 },
+                                session=session_obj,
                             )
 
                 elif method == "device.ping":
@@ -275,11 +285,12 @@ async def device_ws_endpoint(
                         await ws_hub.send_raw(
                             device_id,
                             {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "ts_ms": int(time.time() * 1000)}},
+                            session=session_obj,
                         )
 
                 else:
                     ws_hub.frames_rejected += 1
-                    await _safe_send_error(ws_hub, device_id, req_id, -32601, f"Unknown method: {method}")
+                    await _safe_send_error(ws_hub, device_id, req_id, -32601, f"Unknown method: {method}", session=session_obj)
 
             except ValidationError as exc:
                 ws_hub.frames_rejected += 1
@@ -290,7 +301,7 @@ async def device_ws_endpoint(
                     method,
                     err_type,
                 )
-                await _safe_send_error(ws_hub, device_id, req_id, -32602, f"Invalid params for {method}")
+                await _safe_send_error(ws_hub, device_id, req_id, -32602, f"Invalid params for {method}", session=session_obj)
             except Exception as exc:
                 logger.warning(
                     "Device %s frame handler error for %s (error_code=WS_FRAME_HANDLER_ERROR, exc_type=%s)",
@@ -298,7 +309,7 @@ async def device_ws_endpoint(
                     method,
                     type(exc).__name__,
                 )
-                await _safe_send_error(ws_hub, device_id, req_id, -32000, "WS_FRAME_HANDLER_ERROR")
+                await _safe_send_error(ws_hub, device_id, req_id, -32000, "WS_FRAME_HANDLER_ERROR", session=session_obj)
 
     except WebSocketDisconnect:
         logger.info("Device %s disconnected", device_id)
@@ -321,6 +332,62 @@ async def device_ws_endpoint(
                 logger.warning("Failed to record disconnect event for device %s", device_id)
 
 
+def _enqueue_queued_event(
+    *,
+    ws_hub,
+    dispatcher,
+    device_id: str,
+    session_obj,
+    event_type: str,
+    payload: dict[str, Any],
+) -> bool:
+    async def _run_queued_event() -> None:
+        if session_obj.closed or ws_hub.get_session(device_id) is not session_obj:
+            return
+        await dispatcher.handle_device_event(device_id, event_type, payload)
+
+    return ws_hub.enqueue_session_job(device_id, session_obj, _run_queued_event)
+
+
+def _enqueue_rpc_event(
+    *,
+    ws_hub,
+    dispatcher,
+    device_id: str,
+    session_obj,
+    req_id: Any,
+    event_type: str,
+    payload: dict[str, Any],
+) -> bool:
+    async def _send_res(res_payload: dict[str, Any]) -> None:
+        if req_id and not session_obj.closed and ws_hub.get_session(device_id) is session_obj:
+            try:
+                await ws_hub.send_raw(
+                    device_id,
+                    {"jsonrpc": "2.0", "id": req_id, "result": res_payload},
+                    session=session_obj,
+                )
+            except RpcCallError:
+                pass
+
+    async def _run_rpc_event() -> None:
+        if session_obj.closed or ws_hub.get_session(device_id) is not session_obj:
+            return
+        try:
+            evt_res = await dispatcher.handle_device_event(device_id, event_type, payload)
+            await _send_res(evt_res if isinstance(evt_res, dict) else {"ok": True})
+        except Exception as exc:
+            logger.warning(
+                "Ordered %s handler failed for device %s (error_code=DEVICE_EVENT_SERVER_ERROR, exc_type=%s)",
+                event_type,
+                device_id,
+                type(exc).__name__,
+            )
+            await _send_res({"ok": False, "error_code": "DEVICE_EVENT_SERVER_ERROR"})
+
+    return ws_hub.enqueue_session_job(device_id, session_obj, _run_rpc_event)
+
+
 def _enqueue_live_chat_event(
     *,
     ws_hub,
@@ -337,12 +404,20 @@ def _enqueue_live_chat_event(
         nonlocal acked
         if req_id and not acked:
             acked = True
-            await ws_hub.send_raw(
-                device_id,
-                {"jsonrpc": "2.0", "id": req_id, "result": res_payload},
-            )
+            if session_obj.closed or ws_hub.get_session(device_id) is not session_obj:
+                return
+            try:
+                await ws_hub.send_raw(
+                    device_id,
+                    {"jsonrpc": "2.0", "id": req_id, "result": res_payload},
+                    session=session_obj,
+                )
+            except RpcCallError:
+                pass
 
     async def _run_live_event() -> None:
+        if session_obj.closed or ws_hub.get_session(device_id) is not session_obj:
+            return
         try:
             evt_res = await dispatcher.handle_device_event(
                 device_id,
@@ -382,13 +457,14 @@ def _enqueue_live_chat_event(
     return ws_hub.enqueue_session_job(device_id, session_obj, _run_live_event)
 
 
-async def _safe_send_error(ws_hub, device_id: str, req_id, code: int, message: str) -> None:
+async def _safe_send_error(ws_hub, device_id: str, req_id, code: int, message: str, *, session=None) -> None:
     if req_id is None:
         return
     try:
         await ws_hub.send_raw(
             device_id,
             {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}},
+            session=session,
         )
     except Exception:
         pass

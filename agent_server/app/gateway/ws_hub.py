@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
 import uuid
@@ -52,6 +53,12 @@ class DeviceSession:
     wechat_contact_verifications: dict[str, dict[str, Any]] = field(default_factory=dict)
     event_queue: asyncio.Queue[Callable[[], Awaitable[None]]] | None = None
     event_worker_task: asyncio.Task[None] | None = None
+    closed: bool = False
+
+
+_ACTIVE_WS_WORKER_SESSION: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "active_ws_worker_session", default=None
+)
 
 
 DEFAULT_CONTACT_VERIFICATION_TTL_SEC = 900
@@ -186,10 +193,37 @@ class DeviceWsHub:
 
     @staticmethod
     def _stop_session_worker(sess: DeviceSession) -> None:
+        sess.closed = True
+        q = sess.event_queue
+        if q is not None:
+            while not q.empty():
+                try:
+                    q.get_nowait()
+                    q.task_done()
+                except asyncio.QueueEmpty:
+                    break
         task = sess.event_worker_task
         sess.event_worker_task = None
         if task is not None and not task.done():
             task.cancel()
+
+    def _resolve_active_session(
+        self,
+        device_id: str,
+        session: DeviceSession | None = None,
+    ) -> DeviceSession | None:
+        current = self._sessions.get(device_id)
+        if session is not None:
+            if session.closed or current is not session:
+                return None
+            return session
+        worker_ctx = _ACTIVE_WS_WORKER_SESSION.get()
+        if worker_ctx is not None and worker_ctx[0] == device_id:
+            if current is None or current.closed or current.ws_session_id != worker_ctx[1]:
+                return None
+        if current is None or current.closed:
+            return None
+        return current
 
     def enqueue_session_job(
         self,
@@ -197,7 +231,7 @@ class DeviceWsHub:
         session: DeviceSession,
         job_factory: Callable[[], Awaitable[None]],
     ) -> bool:
-        if self._sessions.get(device_id) is not session:
+        if session.closed or self._sessions.get(device_id) is not session:
             return False
         if session.event_queue is None:
             session.event_queue = asyncio.Queue()
@@ -207,6 +241,10 @@ class DeviceWsHub:
             async def _worker() -> None:
                 while True:
                     fn = await q.get()
+                    if session.closed or self._sessions.get(device_id) is not session:
+                        q.task_done()
+                        break
+                    token = _ACTIVE_WS_WORKER_SESSION.set((device_id, session.ws_session_id))
                     try:
                         await fn()
                     except asyncio.CancelledError:
@@ -218,6 +256,7 @@ class DeviceWsHub:
                             type(exc).__name__,
                         )
                     finally:
+                        _ACTIVE_WS_WORKER_SESSION.reset(token)
                         q.task_done()
 
             session.event_worker_task = asyncio.create_task(_worker(), name=f"ws-ordered-{device_id}")
@@ -425,13 +464,22 @@ class DeviceWsHub:
             and item.get("ws_session_id") == sess.ws_session_id
         )
 
-    async def send_raw(self, device_id: str, payload: dict[str, Any], timeout: float | None = None) -> None:
-        sess = self._sessions.get(device_id)
+    async def send_raw(
+        self,
+        device_id: str,
+        payload: dict[str, Any],
+        timeout: float | None = None,
+        *,
+        session: DeviceSession | None = None,
+    ) -> None:
+        sess = self._resolve_active_session(device_id, session)
         if sess is None:
             raise RpcCallError(f"Device {device_id} not connected", code=-32010)
         send_timeout = timeout if timeout is not None else settings.ws_send_timeout_sec
         try:
             async with sess.send_lock:
+                if sess.closed or self._sessions.get(device_id) is not sess:
+                    raise RpcCallError(f"Device {device_id} session disconnected", code=-32010)
                 await asyncio.wait_for(sess.websocket.send_json(payload), timeout=send_timeout)
         except asyncio.TimeoutError as exc:
             self.rpc_timeouts += 1
@@ -448,8 +496,10 @@ class DeviceWsHub:
         method: str,
         params: dict[str, Any] | None = None,
         timeout: float = 35.0,
+        *,
+        session: DeviceSession | None = None,
     ) -> dict[str, Any]:
-        sess = self._sessions.get(device_id)
+        sess = self._resolve_active_session(device_id, session)
         if sess is None or not sess.registered:
             self.rpc_errors += 1
             raise RpcCallError(f"Device {device_id} is offline", code=-32010)
@@ -468,6 +518,8 @@ class DeviceWsHub:
         }
         try:
             async with sess.send_lock:
+                if sess.closed or self._sessions.get(device_id) is not sess:
+                    raise RpcCallError(f"Device {device_id} session disconnected", code=-32010)
                 await asyncio.wait_for(
                     sess.websocket.send_json(frame),
                     timeout=min(timeout, settings.ws_send_timeout_sec),

@@ -1,0 +1,464 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+for _raw_path in os.environ.get("TOUCHLINK_TEST_EXTRA_PYTHONPATH", "").split(os.pathsep):
+    _candidate = Path(_raw_path.strip()) if _raw_path.strip() else None
+    if _candidate is not None and _candidate.exists() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+import httpx
+import pytest
+import uvicorn
+import websockets
+from sqlalchemy import select
+
+from app.config import settings
+from app.core.security import hash_secret
+from app.db.models import (
+    Device,
+    ServiceSubscription,
+    WeChatCsCustomer,
+    WeChatCsInboundEvent,
+    WeChatCsOperatorCommand,
+    WeChatCsOperatorPairing,
+    WeChatCsOutboundMessage,
+)
+from app.gateway.ws_hub import RpcCallError
+from app.main import create_app
+
+
+def _resolve_pg_bin_pair() -> tuple[str, str]:
+    raw_dir = os.environ.get("TOUCHLINK_TEST_PG_BIN_DIR", "").strip()
+    if raw_dir:
+        base = Path(raw_dir)
+        initdb_bin = base / "initdb"
+        pg_ctl_bin = base / "pg_ctl"
+        if initdb_bin.exists() and pg_ctl_bin.exists():
+            return str(initdb_bin), str(pg_ctl_bin)
+    return shutil.which("initdb") or "", shutil.which("pg_ctl") or ""
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _real_caps() -> list[str]:
+    return [
+        "intent",
+        "a11y",
+        "wechat_clone_isolation",
+        "wechat_in_app_account_check",
+        "wechat_stable_contact_id",
+        "wechat_contact_profile_verify",
+        "wechat_a11y_chat_backfill",
+        "wechat_local_ocr_backfill",
+    ]
+
+
+class _SimRelayPhone:
+    def __init__(self, ws_url: str, device_id: str, token: str, capabilities: list[str]) -> None:
+        self.ws_url = ws_url
+        self.device_id = device_id
+        self.token = token
+        self.capabilities = capabilities
+        self.ws = None
+        self._task: asyncio.Task[None] | None = None
+        self._pending_acks: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self.received_rpcs: list[dict[str, Any]] = []
+        self.stage = "home"
+        self.logged_in_wechat_id = "wxid_cs_pg"
+        self.active_clone_slot = "primary"
+        self.active_chat_title = ""
+        self.active_verified_stable_id = ""
+        self.contacts: dict[str, tuple[str, str]] = {}
+        self.last_typed = ""
+        self.sent_records: list[tuple[str, str, str]] = []
+        self.on_tap_send_hook = None
+        self.on_rpc_hook = None
+
+    async def connect(self) -> dict[str, Any]:
+        self.ws = await websockets.connect(
+            f"{self.ws_url}?device_id={self.device_id}",
+            additional_headers={"Authorization": f"Bearer {self.token}"},
+        )
+        self._task = asyncio.create_task(self._recv_loop())
+        return await self._call(
+            "device.register",
+            {
+                "device_id": self.device_id,
+                "device_type": "phone",
+                "model": "OnePlus PJD110",
+                "android_api": 36,
+                "capabilities": self.capabilities,
+                "supported_methods": ["action.exec", "observe.snapshot"],
+            },
+        )
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        if self.ws is not None:
+            await self.ws.close()
+
+    async def _call(self, method: str, params: dict[str, Any], req_id: str | None = None) -> dict[str, Any]:
+        rid = req_id or f"req_{len(self._pending_acks) + 1}_{method}"
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending_acks[rid] = fut
+        await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}))
+        return await asyncio.wait_for(fut, timeout=15.0)
+
+    async def push_event(self, event_type: str, payload: dict[str, Any], req_id: str, *, method: str = "event.push") -> dict[str, Any]:
+        return await self._call(method, {"type": event_type, "payload": payload}, req_id=req_id)
+
+    async def send_event_no_wait(self, event_type: str, payload: dict[str, Any], req_id: str, *, method: str = "event.push") -> asyncio.Future[dict[str, Any]]:
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending_acks[req_id] = fut
+        await self.ws.send(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": method,
+                    "params": {"type": event_type, "payload": payload},
+                }
+            )
+        )
+        return fut
+
+    def _obs(self, nodes: list[dict[str, Any]]) -> dict[str, Any]:
+        return {
+            "pkg": "com.tencent.mm",
+            "activity": ".ui.LauncherUI",
+            "screen_w": 1080,
+            "screen_h": 2400,
+            "node_count": len(nodes),
+            "active_clone_slot": self.active_clone_slot,
+            "logged_in_wechat_id": self.logged_in_wechat_id,
+            "stable_contact_id_verified": bool(self.active_verified_stable_id),
+            "verified_stable_contact_id": self.active_verified_stable_id,
+            "nodes": nodes,
+        }
+
+    async def _handle_rpc(self, frame: dict[str, Any]) -> None:
+        self.received_rpcs.append(frame)
+        rid = frame.get("id")
+        method = frame.get("method")
+        if self.on_rpc_hook is not None:
+            res = self.on_rpc_hook(frame)
+            if asyncio.iscoroutine(res):
+                await res
+        if method == "action.exec":
+            act = (frame.get("params") or {}).get("action") or {}
+            atype = act.get("type")
+            if atype == "open_app":
+                self.stage = "home"
+                await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
+            elif atype == "set_text":
+                txt = str(act.get("text") or "")
+                self.last_typed = txt
+                if self.stage == "search":
+                    self.stage = "search_results"
+                    self._pending_search_query = txt
+                await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
+            elif atype == "tap":
+                x, y = int(act.get("x") or 0), int(act.get("y") or 0)
+                if self.stage == "home" and x >= 700 and y <= 200:
+                    self.stage = "search"
+                    await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
+                elif self.stage == "search_results":
+                    q = getattr(self, "_pending_search_query", "")
+                    if q in self.contacts:
+                        self.active_chat_title, self.active_verified_stable_id = self.contacts[q]
+                    self.stage = "chat"
+                    await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
+                elif self.stage == "chat" and x >= 750 and y >= 850:
+                    if self.on_tap_send_hook is not None:
+                        hook_res = self.on_tap_send_hook(frame)
+                        if asyncio.iscoroutine(hook_res):
+                            await hook_res
+                    self.sent_records.append((self.active_chat_title, self.active_verified_stable_id, self.last_typed))
+                    obs = self._obs(
+                        [
+                            {"cls": "android.widget.TextView", "text": "返回", "desc": "返回", "bounds": [20, 40, 120, 110]},
+                            {"cls": "android.widget.TextView", "text": self.active_chat_title, "bounds": [300, 40, 700, 110]},
+                            {"cls": "android.widget.TextView", "text": self.last_typed, "bounds": [400, 600, 950, 700]},
+                            {"cls": "android.widget.EditText", "text": "", "hint": "输入消息", "bounds": [120, 880, 760, 960]},
+                            {"cls": "android.widget.Button", "text": "发送", "bounds": [800, 880, 960, 960]},
+                        ]
+                    )
+                    await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "observation": obs}}))
+                else:
+                    await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
+        elif method == "observe.snapshot":
+            if self.stage == "home":
+                nodes = [
+                    {"cls": "android.widget.TextView", "text": "搜索", "desc": "搜索", "bounds": [860, 40, 960, 110]},
+                    {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                    {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                ]
+            elif self.stage == "search":
+                nodes = [{"cls": "android.widget.EditText", "hint": "搜索", "text": "", "bounds": [120, 60, 850, 130]}]
+            elif self.stage == "search_results":
+                q = getattr(self, "_pending_search_query", "")
+                if q in self.contacts:
+                    cname, wxid = self.contacts[q]
+                    nodes = [
+                        {"cls": "android.widget.TextView", "text": "联系人", "bounds": [60, 180, 300, 230]},
+                        {"cls": "android.widget.TextView", "text": cname, "bounds": [140, 250, 760, 300]},
+                        {"cls": "android.widget.TextView", "text": f"微信号：{wxid}", "bounds": [140, 305, 760, 345]},
+                    ]
+                else:
+                    nodes = [{"cls": "android.widget.TextView", "text": "联系人", "bounds": [60, 180, 300, 230]}]
+            else:
+                nodes = [
+                    {"cls": "android.widget.TextView", "text": "返回", "desc": "返回", "bounds": [20, 40, 120, 110]},
+                    {"cls": "android.widget.TextView", "text": self.active_chat_title, "bounds": [300, 40, 700, 110]},
+                    {"cls": "android.widget.EditText", "text": "", "hint": "输入消息", "bounds": [120, 880, 760, 960]},
+                    {"cls": "android.widget.Button", "text": "发送", "bounds": [800, 880, 960, 960]},
+                ]
+            await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "observation": self._obs(nodes)}}))
+
+    async def _recv_loop(self) -> None:
+        assert self.ws is not None
+        rpc_tasks: set[asyncio.Task[None]] = set()
+        try:
+            async for raw in self.ws:
+                frame = json.loads(raw)
+                rid = frame.get("id")
+                method = frame.get("method")
+                if not method and rid and rid in self._pending_acks:
+                    fut = self._pending_acks.pop(rid)
+                    if not fut.done():
+                        fut.set_result(frame)
+                    continue
+                if method in ("action.exec", "observe.snapshot"):
+                    t = asyncio.create_task(self._handle_rpc(frame))
+                    rpc_tasks.add(t)
+                    t.add_done_callback(rpc_tasks.discard)
+        finally:
+            for t in list(rpc_tasks):
+                t.cancel()
+
+
+@pytest.fixture
+async def pg_reg_env():
+    pytest.importorskip("asyncpg")
+    initdb_bin, pg_ctl_bin = _resolve_pg_bin_pair()
+    if not initdb_bin or not pg_ctl_bin:
+        pytest.skip("PostgreSQL binaries not configured (set TOUCHLINK_TEST_PG_BIN_DIR or add initdb/pg_ctl to PATH)")
+
+    tmpdir = Path(tempfile.mkdtemp(prefix="tl-pg-reg-"))
+    pgdata = tmpdir / "pgdata"
+    pwfile = tmpdir / "pw.txt"
+    pwfile.write_text("tl_test_pw\n", encoding="utf-8")
+    pg_port = _free_port()
+
+    subprocess.run(
+        [
+            initdb_bin,
+            "-D",
+            str(pgdata),
+            "-U",
+            "touchlink",
+            f"--pwfile={pwfile}",
+            "-A",
+            "scram-sha-256",
+            "-E",
+            "UTF8",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        [
+            pg_ctl_bin,
+            "-D",
+            str(pgdata),
+            "-o",
+            f"-p {pg_port} -k {tmpdir}",
+            "-l",
+            str(tmpdir / "pg.log"),
+            "start",
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    orig_db_url = settings.database_url
+    orig_boot = settings.bootstrap_demo_data
+    orig_llm = settings.llm_api_key
+    db_url = f"postgresql+asyncpg://touchlink:tl_test_pw@127.0.0.1:{pg_port}/postgres"
+    app = create_app(
+        database_url=db_url,
+        redis_url="",
+        bootstrap_demo=True,
+        start_background_loops=False,
+    )
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    srv_task = asyncio.create_task(server.serve())
+
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+        assert server.started
+
+        base_url = f"http://127.0.0.1:{port}"
+        ws_url = f"ws://127.0.0.1:{port}/ws/v1/device"
+        async with httpx.AsyncClient(base_url=base_url, timeout=15.0) as client:
+            login = await client.post("/api/v1/auth/dev-login", json={"username": "reg_pg_ops", "role": "admin"})
+            hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            ws0 = (await client.get("/api/v1/services/wechat-cs", headers=hdr)).json()
+            sub_id = ws0["subscription"]["id"]
+            real_tok = "devtok_pg_reg_real_01"
+            async with app.state.db.session_factory() as session:
+                session.add(
+                    Device(
+                        id="dev-pg-reg-01",
+                        pool_name="standard",
+                        device_type="phone",
+                        token_hash=hash_secret(real_tok),
+                        capabilities=_real_caps(),
+                        status="offline",
+                    )
+                )
+                await session.commit()
+            await client.put(
+                "/api/v1/services/wechat-cs/config",
+                headers=hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "mode": "external_mcp",
+                    "external_reply_only": True,
+                    "auto_reply_enabled": False,
+                    "bound_device_id": "dev-pg-reg-01",
+                    "wechat_account_name": "PG客服主号",
+                    "wechat_id": "wxid_cs_pg",
+                    "wechat_clone_slot": "primary",
+                },
+            )
+            mcp_tok = (
+                await client.post(f"/api/v1/services/wechat-cs/mcp-token/rotate?subscription_id={sub_id}", headers=hdr)
+            ).json()["mcp_token"]
+            yield {
+                "app": app,
+                "db": app.state.db,
+                "ws_hub": app.state.ws_hub,
+                "client": client,
+                "hdr": hdr,
+                "mcp_hdr": {"Authorization": f"Bearer {mcp_tok}"},
+                "sub_id": sub_id,
+                "ws_url": ws_url,
+                "real_tok": real_tok,
+            }
+    finally:
+        server.should_exit = True
+        await srv_task
+        settings.database_url = orig_db_url
+        settings.bootstrap_demo_data = orig_boot
+        settings.llm_api_key = orig_llm
+        subprocess.run([pg_ctl_bin, "-D", str(pgdata), "stop", "-m", "immediate"], capture_output=True)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_ws_overlapping_notifications_ordered_no_seq_collision_and_old_session_isolation_pg(pg_reg_env):
+    sub_id = pg_reg_env["sub_id"]
+    db = pg_reg_env["db"]
+    ws_hub = pg_reg_env["ws_hub"]
+    phone = _SimRelayPhone(pg_reg_env["ws_url"], "dev-pg-reg-01", pg_reg_env["real_tok"], _real_caps())
+    await phone.connect()
+    try:
+        old_sess = ws_hub.get_session("dev-pg-reg-01")
+        assert old_sess is not None
+
+        futs = []
+        for idx in range(12):
+            futs.append(
+                await phone.send_event_no_wait(
+                    "NOTIFICATION_RECEIVED",
+                    {
+                        "pkg": "com.tencent.mm",
+                        "title": f"客户{idx}",
+                        "text": f"客户{idx}: 并发通知消息{idx}",
+                        "ts_ms": 1766250000000 + idx,
+                        "clone_slot": "primary",
+                        "android_user_id": 0,
+                        "source_proof": "notification_listener_user_handle",
+                        "source_msg_id": f"burst_notif_{idx}",
+                    },
+                    req_id=f"notif_burst_{idx}",
+                )
+            )
+        ping_ack = await phone._call("device.ping", {}, req_id="ping_mid_burst")
+        assert ping_ack["result"]["ok"] is True
+
+        acks = await asyncio.gather(*futs)
+        assert all(a["result"]["ok"] is True and a["result"]["queued"] is True for a in acks)
+
+        evs = []
+        for _ in range(80):
+            await asyncio.sleep(0.05)
+            async with db.session_factory() as session:
+                evs = list(
+                    (
+                        await session.execute(
+                            select(WeChatCsInboundEvent)
+                            .where(
+                                WeChatCsInboundEvent.subscription_id == sub_id,
+                                WeChatCsInboundEvent.event_type == "notification_hint",
+                            )
+                            .order_by(WeChatCsInboundEvent.seq.asc())
+                        )
+                    ).scalars().all()
+                )
+            if len(evs) == 12:
+                break
+        assert len(evs) == 12
+        seqs = [int(e.seq) for e in evs]
+        assert seqs == sorted(set(seqs))
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _slow_job() -> None:
+            started.set()
+            await release.wait()
+            await ws_hub.call_rpc("dev-pg-reg-01", "observe.snapshot", {"include_tree": False})
+
+        assert ws_hub.enqueue_session_job("dev-pg-reg-01", old_sess, _slow_job) is True
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+
+        new_phone = _SimRelayPhone(pg_reg_env["ws_url"], "dev-pg-reg-01", pg_reg_env["real_tok"], _real_caps())
+        await new_phone.connect()
+        try:
+            release.set()
+            await asyncio.sleep(0.15)
+            assert new_phone.received_rpcs == []
+            with pytest.raises(RpcCallError):
+                await ws_hub.send_raw("dev-pg-reg-01", {"jsonrpc": "2.0", "method": "stale.old"}, session=old_sess)
+            assert new_phone.received_rpcs == []
+        finally:
+            await new_phone.close()
+    finally:
+        await phone.close()
