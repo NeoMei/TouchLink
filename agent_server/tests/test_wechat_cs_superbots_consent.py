@@ -16,6 +16,7 @@ from sqlalchemy import select, text, update
 from app.core.security import hash_secret
 from app.db.models import (
     Base,
+    Device,
     ServiceSubscription,
     WeChatCsChannelGrant,
     WeChatCsDeviceAuthorization,
@@ -214,11 +215,60 @@ class _SimPhoneWs:
     _draft: str = ""
 
 
-async def _setup_eligible_sub(client: AsyncClient, username: str = "sb_owner", device_id: str = "phone-sb-01"):
+async def _register_test_device(
+    app,
+    device_id: str,
+    *,
+    owner_user_id: str | None,
+    tenant_id: str | None,
+    model_name: str = "TestPhone",
+) -> None:
+    async with app.state.db.session_factory() as session:
+        dev = await session.get(Device, device_id)
+        if dev is None:
+            session.add(
+                Device(
+                    id=device_id,
+                    owner_user_id=owner_user_id,
+                    tenant_id=tenant_id,
+                    pool_name="standard",
+                    token_hash=hash_secret(f"devtok_{device_id}"),
+                    model_name=model_name,
+                    status="idle",
+                )
+            )
+        else:
+            dev.owner_user_id = owner_user_id
+            dev.tenant_id = tenant_id
+            dev.model_name = model_name
+        await session.commit()
+
+
+async def _setup_eligible_sub(
+    app,
+    client: AsyncClient,
+    username: str = "sb_owner",
+    device_id: str = "phone-sb-01",
+    *,
+    wechat_id: str = "wx_sb_01",
+    model_name: str = "TestPhone",
+):
     login = await client.post("/api/v1/auth/dev-login", json={"username": username, "role": "user"})
     assert login.status_code == 200
-    hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
-    user_id = login.json()["user"]["id"]
+    login_body = login.json()
+    hdr = {"Authorization": f"Bearer {login_body['access_token']}"}
+    user_info = login_body["user"]
+    user_id = user_info["id"]
+    tenant_id = user_info["tenant_id"]
+    assert tenant_id
+
+    await _register_test_device(
+        app,
+        device_id,
+        owner_user_id=user_id,
+        tenant_id=tenant_id,
+        model_name=model_name,
+    )
 
     inst = await client.post(
         "/api/v1/services/wechat-cs/instances",
@@ -226,7 +276,7 @@ async def _setup_eligible_sub(client: AsyncClient, username: str = "sb_owner", d
         json={
             "account_label": "SuperBots 专属客服",
             "wechat_account_name": "小灵外部客服",
-            "wechat_id": "wx_sb_01",
+            "wechat_id": wechat_id,
             "wechat_clone_slot": "primary",
             "bound_device_id": device_id,
             "mode": "external_mcp",
@@ -236,7 +286,7 @@ async def _setup_eligible_sub(client: AsyncClient, username: str = "sb_owner", d
     assert inst.status_code == 201
     sub = inst.json()["subscription"]
     mcp_token = inst.json()["new_mcp_token"]
-    return hdr, user_id, sub, mcp_token
+    return hdr, user_id, tenant_id, sub, mcp_token
 
 
 @pytest.mark.parametrize("backend", ["postgres", "sqlite"])
@@ -246,7 +296,13 @@ async def test_superbots_device_consent_end_to_end_and_concurrency(backend: str,
     async with app.router.lifespan_context(app):
         await _reset_pg_tables(app)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
-            hdr, user_id, sub, old_mcp_token = await _setup_eligible_sub(client, "pg_owner", "phone-e2e-1")
+            hdr, user_id, _, sub, old_mcp_token = await _setup_eligible_sub(
+                app,
+                client,
+                "pg_owner",
+                "phone-e2e-1",
+                model_name="Pixel 8 Pro",
+            )
             sub_id = sub["id"]
 
             dev_res = await client.post("/api/v1/services/wechat-cs/superbots/device", json={})
@@ -277,9 +333,17 @@ async def test_superbots_device_consent_end_to_end_and_concurrency(backend: str,
             assert consent.status_code == 200
             c_body = consent.json()
             assert c_body["found"] is True
+            assert c_body["user_code"] == user_code
             assert c_body["status"] == "pending"
+            assert c_body["expires_in"] > 0
             assert len(c_body["permissions"]) >= 3
-            assert any(i["id"] == sub_id and i["eligible"] is True for i in c_body["instances"])
+            assert len(c_body["excluded_permissions"]) >= 3
+            inst_entry = next(i for i in c_body["instances"] if i["id"] == sub_id)
+            assert inst_entry["eligible"] is True
+            assert inst_entry["blockers"] == []
+            assert inst_entry["missing_fields"] == []
+            assert inst_entry["bound_device_model"] == "Pixel 8 Pro"
+            assert inst_entry["bound_device_online"] is False
 
             approve = await client.post(
                 "/api/v1/services/wechat-cs/superbots/consent/approve",
@@ -290,7 +354,16 @@ async def test_superbots_device_consent_end_to_end_and_concurrency(backend: str,
             ap_body = approve.json()
             assert ap_body["ok"] is True
             assert ap_body["status"] == "approved"
+            assert ap_body["user_code"] == user_code
+            assert ap_body["subscription_id"] == sub_id
+            assert ap_body["account_label"] == "SuperBots 专属客服"
+            assert ap_body["wechat_account_name"] == "小灵外部客服"
             assert "channel_token" not in ap_body
+
+            st_pending = await client.get(f"/api/v1/services/wechat-cs/superbots/status?subscription_id={sub_id}", headers=hdr)
+            assert st_pending.status_code == 200
+            assert st_pending.json()["authorized"] is False
+            assert st_pending.json()["pending_claim"] is True
 
             poll_results = await asyncio.gather(
                 *[
@@ -333,6 +406,12 @@ async def test_superbots_device_consent_end_to_end_and_concurrency(backend: str,
                 for l in logs:
                     assert channel_token not in (l.action_detail or "")
                     assert device_code not in (l.action_detail or "")
+
+            st_claimed = await client.get(f"/api/v1/services/wechat-cs/superbots/status?subscription_id={sub_id}", headers=hdr)
+            assert st_claimed.status_code == 200
+            assert st_claimed.json()["authorized"] is True
+            assert st_claimed.json()["pending_claim"] is False
+            assert st_claimed.json()["grant"]["bound_device_id"] == "phone-e2e-1"
 
             sb_hdr = {"Authorization": f"Bearer {channel_token}"}
 
@@ -403,6 +482,12 @@ async def test_superbots_device_consent_end_to_end_and_concurrency(backend: str,
             assert rev.status_code == 200
             assert rev.json()["revoked_count"] >= 1
 
+            st_after_rev = await client.get(f"/api/v1/services/wechat-cs/superbots/status?subscription_id={sub_id}", headers=hdr)
+            assert st_after_rev.status_code == 200
+            assert st_after_rev.json()["authorized"] is False
+            assert st_after_rev.json()["pending_claim"] is False
+            assert st_after_rev.json()["eligible"] is True
+
             st_revoked = await client.get("/api/v1/services/wechat-cs/channel/status", headers=sb_hdr)
             assert st_revoked.status_code == 401
 
@@ -420,10 +505,71 @@ async def test_superbots_token_scope_isolation_and_privilege_blocks(tmp_path: Pa
     async with app.router.lifespan_context(app):
         await _reset_pg_tables(app)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
-            hdr_a, _, sub_a, _ = await _setup_eligible_sub(client, "user_scope_a", "phone-scope-a")
-            hdr_b, _, sub_b, _ = await _setup_eligible_sub(client, "user_scope_b", "phone-scope-b")
+            hdr_a, user_a, tenant_a, sub_a, _ = await _setup_eligible_sub(
+                app,
+                client,
+                "user_scope_a",
+                "phone-scope-a",
+                wechat_id="wx_sb_scope_a",
+                model_name="PhoneScopeA",
+            )
+            hdr_b, user_b, tenant_b, sub_b, _ = await _setup_eligible_sub(
+                app,
+                client,
+                "user_scope_b",
+                "phone-scope-b",
+                wechat_id="wx_sb_scope_b",
+                model_name="PhoneScopeB",
+            )
+            assert user_a != user_b
+            assert tenant_a == tenant_b
+
+            slot_conflict = await client.post(
+                "/api/v1/services/wechat-cs/instances",
+                headers=hdr_b,
+                json={
+                    "account_label": "抢占他人主微信槽位",
+                    "wechat_account_name": "抢占槽位",
+                    "wechat_id": "wx_slot_conflict",
+                    "wechat_clone_slot": "primary",
+                    "bound_device_id": "phone-scope-a",
+                    "mode": "external_mcp",
+                    "external_reply_only": True,
+                },
+            )
+            assert slot_conflict.status_code == 409
+
+            cross_dev_res = await client.post(
+                "/api/v1/services/wechat-cs/instances",
+                headers=hdr_b,
+                json={
+                    "account_label": "绑定他人设备分身",
+                    "wechat_account_name": "跨归属测试",
+                    "wechat_id": "wx_cross_dev",
+                    "wechat_clone_slot": "clone",
+                    "bound_device_id": "phone-scope-a",
+                    "mode": "external_mcp",
+                    "external_reply_only": True,
+                },
+            )
+            assert cross_dev_res.status_code == 201
+            sub_b_cross = cross_dev_res.json()["subscription"]
 
             d = (await client.post("/api/v1/services/wechat-cs/superbots/device", json={})).json()
+            c_b = (await client.get(f"/api/v1/services/wechat-cs/superbots/consent?user_code={d['user_code']}", headers=hdr_b)).json()
+            c_b_by_id = {i["id"]: i for i in c_b["instances"]}
+            assert c_b_by_id[sub_b["id"]]["eligible"] is True
+            assert c_b_by_id[sub_b["id"]]["bound_device_model"] == "PhoneScopeB"
+            assert c_b_by_id[sub_b_cross["id"]]["eligible"] is False
+            assert any(b["code"] == "DEVICE_OWNERSHIP_MISMATCH" for b in c_b_by_id[sub_b_cross["id"]]["blockers"])
+
+            cross_dev_ap = await client.post(
+                "/api/v1/services/wechat-cs/superbots/consent/approve",
+                headers=hdr_b,
+                json={"user_code": d["user_code"], "subscription_id": sub_b_cross["id"]},
+            )
+            assert cross_dev_ap.status_code == 409
+
             cross_approve = await client.post(
                 "/api/v1/services/wechat-cs/superbots/consent/approve",
                 headers=hdr_b,
@@ -437,8 +583,80 @@ async def test_superbots_token_scope_isolation_and_privilege_blocks(tmp_path: Pa
                 json={"user_code": d["user_code"], "subscription_id": sub_a["id"]},
             )
             assert ok_ap.status_code == 200
+
+            other_user_lookup = (
+                await client.get(f"/api/v1/services/wechat-cs/superbots/consent?user_code={d['user_code']}", headers=hdr_b)
+            ).json()
+            assert other_user_lookup["found"] is False
+            assert other_user_lookup["status"] == "not_found"
+
+            d_dup_pending = (await client.post("/api/v1/services/wechat-cs/superbots/device", json={})).json()
+            c_a_pending = (
+                await client.get(
+                    f"/api/v1/services/wechat-cs/superbots/consent?user_code={d_dup_pending['user_code']}",
+                    headers=hdr_a,
+                )
+            ).json()
+            inst_a_pending = next(i for i in c_a_pending["instances"] if i["id"] == sub_a["id"])
+            assert inst_a_pending["eligible"] is False
+            assert any(b["code"] == "PENDING_APPROVAL_EXISTS" for b in inst_a_pending["blockers"])
+            ap_dup_pending = await client.post(
+                "/api/v1/services/wechat-cs/superbots/consent/approve",
+                headers=hdr_a,
+                json={"user_code": d_dup_pending["user_code"], "subscription_id": sub_a["id"]},
+            )
+            assert ap_dup_pending.status_code == 409
+
             token = (await client.post("/api/v1/services/wechat-cs/superbots/poll", json={"device_code": d["device_code"]})).json()["channel_token"]
             sb_hdr = {"Authorization": f"Bearer {token}"}
+
+            d_dup_active = (await client.post("/api/v1/services/wechat-cs/superbots/device", json={})).json()
+            c_a_active = (
+                await client.get(
+                    f"/api/v1/services/wechat-cs/superbots/consent?user_code={d_dup_active['user_code']}",
+                    headers=hdr_a,
+                )
+            ).json()
+            inst_a_active = next(i for i in c_a_active["instances"] if i["id"] == sub_a["id"])
+            assert inst_a_active["eligible"] is False
+            assert any(b["code"] == "OCCUPIED_BY_SUPERBOTS" for b in inst_a_active["blockers"])
+            ap_dup_active = await client.post(
+                "/api/v1/services/wechat-cs/superbots/consent/approve",
+                headers=hdr_a,
+                json={"user_code": d_dup_active["user_code"], "subscription_id": sub_a["id"]},
+            )
+            assert ap_dup_active.status_code == 409
+
+            d_b = (await client.post("/api/v1/services/wechat-cs/superbots/device", json={})).json()
+            assert (
+                await client.post(
+                    "/api/v1/services/wechat-cs/superbots/consent/approve",
+                    headers=hdr_b,
+                    json={"user_code": d_b["user_code"], "subscription_id": sub_b["id"]},
+                )
+            ).status_code == 200
+            token_b = (
+                await client.post("/api/v1/services/wechat-cs/superbots/poll", json={"device_code": d_b["device_code"]})
+            ).json()["channel_token"]
+            assert (
+                await client.get(
+                    f"/api/v1/services/wechat-cs/channel/status?subscription_id={sub_a['id']}",
+                    headers={"Authorization": f"Bearer {token_b}"},
+                )
+            ).status_code == 403
+            assert (
+                await client.get(
+                    f"/api/v1/services/wechat-cs/superbots/status?subscription_id={sub_a['id']}",
+                    headers=hdr_b,
+                )
+            ).status_code == 403
+            assert (
+                await client.post(
+                    "/api/v1/services/wechat-cs/superbots/revoke",
+                    headers=hdr_b,
+                    json={"subscription_id": sub_a["id"]},
+                )
+            ).status_code == 403
 
             assert (await client.post("/mcp/wechat-cs", headers=sb_hdr, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})).status_code == 403
             assert (await client.delete("/mcp/wechat-cs", headers=sb_hdr)).status_code == 403
@@ -474,7 +692,27 @@ async def test_superbots_eligibility_blockers_deny_cancel_and_invalidation(tmp_p
         await _reset_pg_tables(app)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
             login = await client.post("/api/v1/auth/dev-login", json={"username": "elig_user", "role": "user"})
-            hdr = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            assert login.status_code == 200
+            login_body = login.json()
+            hdr = {"Authorization": f"Bearer {login_body['access_token']}"}
+            elig_user_id = login_body["user"]["id"]
+            elig_tenant_id = login_body["user"]["tenant_id"]
+            assert elig_tenant_id
+
+            await _register_test_device(
+                app,
+                "phone-occ-1",
+                owner_user_id=elig_user_id,
+                tenant_id=elig_tenant_id,
+                model_name="TestPhone-Occ1",
+            )
+            await _register_test_device(
+                app,
+                "phone-occ-2",
+                owner_user_id=elig_user_id,
+                tenant_id=elig_tenant_id,
+                model_name="TestPhone-Occ2",
+            )
 
             incomplete_inst = (
                 await client.post(
@@ -492,6 +730,8 @@ async def test_superbots_eligibility_blockers_deny_cancel_and_invalidation(tmp_p
             c1 = (await client.get(f"/api/v1/services/wechat-cs/superbots/consent?user_code={d1['user_code']}", headers=hdr)).json()
             inst_info = next(i for i in c1["instances"] if i["id"] == incomplete_inst["id"])
             assert inst_info["eligible"] is False
+            blocker_codes = {b["code"] for b in inst_info["blockers"]}
+            assert {"MISSING_WECHAT_ID", "MISSING_BOUND_DEVICE", "NOT_EXTERNAL_ONLY"}.issubset(blocker_codes)
             joined_missing = "；".join(inst_info["missing_fields"])
             assert "微信号" in joined_missing
             assert "手机设备" in joined_missing
@@ -626,7 +866,7 @@ async def test_superbots_expiry_cleanup_precheck_ratelimit_and_sso_redirect(tmp_
     async with app.router.lifespan_context(app):
         await _reset_pg_tables(app)
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
-            hdr, _, sub, _ = await _setup_eligible_sub(client, "clean_user", "phone-clean-1")
+            hdr, _, _, sub, _ = await _setup_eligible_sub(app, client, "clean_user", "phone-clean-1")
             sub_id = sub["id"]
 
             d_exp = (await client.post("/api/v1/services/wechat-cs/superbots/device", json={})).json()
