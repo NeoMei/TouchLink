@@ -33,6 +33,7 @@ from app.db.models import (
     WeChatCsOperatorMessage,
     WeChatCsOutboundMessage,
 )
+from app.gateway.ws_hub import DeviceWsHub
 from app.main import create_app
 from app.services.wechat_cs_channel import execute_idempotent_outbound_send
 from app.services.wechat_operator_relay import issue_relay_handle, send_operator_receipt
@@ -40,6 +41,7 @@ from app.services.wechat_ui_locator import device_exec_lock
 from app.services.wechat_verified_chat_prepare import (
     VERIFIED_CHAT_PREPARE_CAPABILITY,
     prepare_verified_private_chat,
+    verify_prepared_chat_snapshot,
 )
 
 
@@ -1538,3 +1540,240 @@ async def test_legacy_device_and_unverified_isolation_pg(pg_verified_prepare_env
         assert unverified_send["error_code"] == "STABLE_CONTACT_UNVERIFIED"
     finally:
         await old_phone.close()
+
+
+class _DummyWs:
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_prepare_clears_stale_verifications_scoped_to_session_and_binding():
+    hub = DeviceWsHub()
+    dev_id = "dev-unit-clear-01"
+    await hub.attach(dev_id, _DummyWs())
+    hub.mark_registered(dev_id, capabilities=[VERIFIED_CHAT_PREPARE_CAPABILITY])
+
+    def _seed_verifications() -> tuple[str, str, str]:
+        rec_a = hub.record_wechat_contact_verification(
+            dev_id,
+            subscription_id="sub_1",
+            binding_version=1,
+            verified_wechat_id="wxid_main",
+            wechat_clone_slot="primary",
+            stable_contact_id="wxid_cust_a",
+            contact_display_name="客户A",
+            live_role="customer",
+            source_proof="a11y_contact_profile",
+            dedupe_key="seed_a",
+        )
+        rec_b = hub.record_wechat_contact_verification(
+            dev_id,
+            subscription_id="sub_1",
+            binding_version=1,
+            verified_wechat_id="wxid_main",
+            wechat_clone_slot="primary",
+            stable_contact_id="wxid_cust_b",
+            contact_display_name="客户B",
+            live_role="customer",
+            source_proof="a11y_contact_profile",
+            dedupe_key="seed_b",
+        )
+        rec_other = hub.record_wechat_contact_verification(
+            dev_id,
+            subscription_id="sub_2",
+            binding_version=1,
+            verified_wechat_id="wxid_other_sub",
+            wechat_clone_slot="primary",
+            stable_contact_id="wxid_cust_other",
+            contact_display_name="客户Other",
+            live_role="customer",
+            source_proof="a11y_contact_profile",
+            dedupe_key="seed_other",
+        )
+        assert rec_a is not None and rec_b is not None and rec_other is not None
+        return rec_a["contact_verification_id"], rec_b["contact_verification_id"], rec_other["contact_verification_id"]
+
+    ctv_a, ctv_b, _ = _seed_verifications()
+    rpc_plan: dict[str, Any] = {}
+
+    async def _fake_call_rpc(device_id: str, method: str, params: dict[str, Any] | None = None, timeout: float = 35.0, *, session=None):
+        handler = rpc_plan[method]
+        res = handler(params or {}, session)
+        if asyncio.iscoroutine(res):
+            return await res
+        return res
+
+    hub.call_rpc = _fake_call_rpc
+
+    rpc_plan["wechat.preparePrivateChat"] = lambda _p, _s: {"ok": False, "error_code": "TITLE_MISMATCH"}
+    ok, code, _, _ = await prepare_verified_private_chat(
+        hub,
+        device_id=dev_id,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        stable_contact_id="wxid_cust_a",
+        display_name="客户A",
+        role="customer",
+    )
+    assert ok is False and code == "TITLE_MISMATCH"
+    assert hub.get_wechat_login_verification(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") is not None
+    assert hub.get_wechat_contact_verification(dev_id, ctv_b) is not None
+
+    rpc_plan["wechat.preparePrivateChat"] = lambda _p, _s: {"ok": True, "contact_verification_id": ctv_b}
+    ok, code, _, _ = await prepare_verified_private_chat(
+        hub,
+        device_id=dev_id,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        stable_contact_id="wxid_cust_a",
+        display_name="客户A",
+        role="customer",
+    )
+    assert ok is False and code == "STABLE_CONTACT_MISMATCH"
+    assert hub.get_wechat_login_verification(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") is not None
+    assert hub.get_wechat_contact_verification(dev_id, ctv_b) is not None
+
+    rpc_plan["wechat.preparePrivateChat"] = lambda _p, _s: {"ok": True, "contact_verification_id": ctv_a}
+    rpc_plan["observe.snapshot"] = lambda _p, _s: {
+        "observation": {
+            "pkg": "com.tencent.mm",
+            "active_clone_slot": "primary",
+            "logged_in_wechat_id": "wxid_main",
+            "stable_contact_id_verified": True,
+            "verified_stable_contact_id": "wxid_cust_a",
+            "role": "customer",
+            "nodes": [_node(text="错误标题", bounds=[300, 40, 700, 110])],
+        }
+    }
+    ok, code, _, _ = await prepare_verified_private_chat(
+        hub,
+        device_id=dev_id,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        stable_contact_id="wxid_cust_a",
+        display_name="客户A",
+        role="customer",
+    )
+    assert ok is False and code == "TITLE_MISMATCH"
+    assert hub.get_wechat_login_verification(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") is not None
+    assert hub.get_wechat_contact_verification(dev_id, ctv_b) is not None
+    assert hub.get_wechat_contact_verification(dev_id, ctv_a) is None
+
+    for reject_code in ("IN_APP_ACCOUNT_SWITCHED", "CLONE_SLOT_MISMATCH", "WECHAT_LOGGED_OUT"):
+        _seed_verifications()
+        rpc_plan["wechat.preparePrivateChat"] = lambda _p, _s, c=reject_code: {"ok": False, "error_code": c}
+        ok, code, _, _ = await prepare_verified_private_chat(
+            hub,
+            device_id=dev_id,
+            subscription_id="sub_1",
+            binding_version=1,
+            verified_wechat_id="wxid_main",
+            stable_contact_id="wxid_cust_a",
+            display_name="客户A",
+            role="customer",
+        )
+        assert ok is False and code == reject_code
+        assert hub.get_wechat_login_verification(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") is None
+        assert hub.count_active_contact_verifications(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") == 0
+        assert hub.get_wechat_login_verification(dev_id, "sub_2", binding_version=1, wechat_id="wxid_other_sub") is not None
+
+    for snap_payload, exp_code in (
+        (
+            {
+                "pkg": "com.tencent.mm",
+                "logged_in_wechat_id": "wxid_main",
+                "stable_contact_id_verified": True,
+                "verified_stable_contact_id": "wxid_cust_a",
+                "role": "customer",
+                "nodes": [_node(text="客户A", bounds=[300, 40, 700, 110])],
+            },
+            "ACCOUNT_SLOT_MISSING",
+        ),
+        (
+            {
+                "pkg": "com.tencent.mm",
+                "active_clone_slot": "primary",
+                "logged_in_wechat_id": "",
+                "stable_contact_id_verified": True,
+                "verified_stable_contact_id": "wxid_cust_a",
+                "role": "customer",
+                "nodes": [_node(text="客户A", bounds=[300, 40, 700, 110])],
+            },
+            "WECHAT_PRIMARY_UNVERIFIED",
+        ),
+    ):
+        ctv_a, _, _ = _seed_verifications()
+        rpc_plan["wechat.preparePrivateChat"] = lambda _p, _s, cid=ctv_a: {"ok": True, "contact_verification_id": cid}
+        rpc_plan["observe.snapshot"] = lambda _p, _s, snap=snap_payload: {"observation": snap}
+        ok, code, _, _ = await prepare_verified_private_chat(
+            hub,
+            device_id=dev_id,
+            subscription_id="sub_1",
+            binding_version=1,
+            verified_wechat_id="wxid_main",
+            stable_contact_id="wxid_cust_a",
+            display_name="客户A",
+            role="customer",
+        )
+        assert ok is False and code == exp_code
+        assert hub.get_wechat_login_verification(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") is None
+        assert hub.count_active_contact_verifications(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") == 0
+        assert hub.get_wechat_login_verification(dev_id, "sub_2", binding_version=1, wechat_id="wxid_other_sub") is not None
+
+    old_sess = hub.get_session(dev_id)
+    assert old_sess is not None
+    old_ws_id = old_sess.ws_session_id
+    new_ctv_holder: dict[str, str] = {}
+
+    async def _reconnect_during_prepare(_params: dict[str, Any], _session) -> dict[str, Any]:
+        await hub.attach(dev_id, _DummyWs())
+        hub.mark_registered(dev_id, capabilities=[VERIFIED_CHAT_PREPARE_CAPABILITY])
+        new_ctv_a, _, _ = _seed_verifications()
+        new_ctv_holder["id"] = new_ctv_a
+        return {"ok": False, "error_code": "IN_APP_ACCOUNT_SWITCHED"}
+
+    rpc_plan["wechat.preparePrivateChat"] = _reconnect_during_prepare
+    ok, code, _, _ = await prepare_verified_private_chat(
+        hub,
+        device_id=dev_id,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        stable_contact_id="wxid_cust_a",
+        display_name="客户A",
+        role="customer",
+    )
+    assert ok is False and code == "IN_APP_ACCOUNT_SWITCHED"
+    assert hub.get_wechat_login_verification(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") is not None
+    assert hub.get_wechat_contact_verification(dev_id, new_ctv_holder["id"]) is not None
+
+    snap_ok, snap_code, _ = verify_prepared_chat_snapshot(
+        {
+            "pkg": "com.tencent.mm",
+            "active_clone_slot": "primary",
+            "logged_in_wechat_id": "wxid_switched",
+            "stable_contact_id_verified": True,
+            "verified_stable_contact_id": "wxid_cust_a",
+            "role": "customer",
+            "nodes": [_node(text="客户A", bounds=[300, 40, 700, 110])],
+        },
+        ws_hub=hub,
+        device_id=dev_id,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        expected_wechat_account_name="",
+        stable_contact_id="wxid_cust_a",
+        display_name="客户A",
+        role="customer",
+        contact_verification_id=new_ctv_holder["id"],
+        expected_ws_session_id=old_ws_id,
+        expected_session=old_sess,
+    )
+    assert snap_ok is False and snap_code == "IN_APP_ACCOUNT_SWITCHED"
+    assert hub.get_wechat_login_verification(dev_id, "sub_1", binding_version=1, wechat_id="wxid_main") is not None
+    assert hub.get_wechat_contact_verification(dev_id, new_ctv_holder["id"]) is not None

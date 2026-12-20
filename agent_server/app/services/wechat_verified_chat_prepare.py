@@ -24,6 +24,125 @@ VALID_CONTACT_PROFILE_PROOFS = {
 }
 _SAFE_ERROR_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 _GROUP_TITLE_SUFFIX_RE = re.compile(r"[\(（]\d+[\)）]$")
+_IDENTITY_OR_SLOT_INVALID_ERROR_CODES = frozenset(
+    {
+        "IN_APP_ACCOUNT_SWITCHED",
+        "WECHAT_ACCOUNT_SWITCHED",
+        "WECHAT_ACCOUNT_MISMATCH",
+        "WECHAT_PRIMARY_UNVERIFIED",
+        "WECHAT_LOGGED_OUT",
+        "WECHAT_NOT_LOGGED_IN",
+        "WECHAT_LOGIN_REQUIRED",
+        "WECHAT_LOGIN_EXPIRED",
+        "WECHAT_LOGIN_INVALID",
+        "NOT_LOGGED_IN",
+        "LOGGED_OUT",
+        "LOGIN_REQUIRED",
+        "LOGIN_EXPIRED",
+        "ACCOUNT_LOGGED_OUT",
+        "IDENTITY_UNKNOWN",
+        "WECHAT_ID_UNCONFIGURED",
+        "CLONE_SLOT_MISMATCH",
+        "CLONE_SLOT_FORBIDDEN",
+        "ACCOUNT_SLOT_MISSING",
+        "ACCOUNT_SLOT_MISMATCH",
+        "BINDING_VERSION_MISMATCH",
+        "SUBSCRIPTION_MISMATCH",
+        "DEVICE_SUBSCRIPTION_NOT_FOUND",
+        "SUBSCRIPTION_INACTIVE",
+        "SIMULATED_IDENTITY_FORBIDDEN",
+    }
+)
+
+
+def _is_same_active_session(
+    ws_hub,
+    device_id: str,
+    *,
+    expected_ws_session_id: str = "",
+    expected_session: Any = None,
+) -> bool:
+    if ws_hub is None or not device_id:
+        return False
+    cur_sess = ws_hub.get_session(device_id)
+    if cur_sess is None or getattr(cur_sess, "closed", False):
+        return False
+    if expected_session is not None and cur_sess is not expected_session:
+        return False
+    if expected_ws_session_id and getattr(cur_sess, "ws_session_id", "") != expected_ws_session_id:
+        return False
+    return True
+
+
+def _clear_bound_verifications(
+    ws_hub,
+    device_id: str,
+    *,
+    subscription_id: str,
+    expected_ws_session_id: str = "",
+    expected_session: Any = None,
+    expected_binding_version: int = 0,
+) -> None:
+    if not subscription_id or not _is_same_active_session(
+        ws_hub,
+        device_id,
+        expected_ws_session_id=expected_ws_session_id,
+        expected_session=expected_session,
+    ):
+        return
+    cur_sess = ws_hub.get_session(device_id)
+    login_map = getattr(cur_sess, "wechat_login_verifications", None)
+    if expected_binding_version > 0 and isinstance(login_map, dict):
+        login_rec = login_map.get(subscription_id)
+        if isinstance(login_rec, dict) and int(login_rec.get("binding_version") or 0) > expected_binding_version:
+            return
+    ws_hub.clear_wechat_verifications(device_id, subscription_id=subscription_id)
+
+
+def _invalidate_contact_verification_for_session(
+    ws_hub,
+    device_id: str,
+    contact_verification_id: str,
+    *,
+    expected_ws_session_id: str = "",
+    expected_session: Any = None,
+) -> None:
+    if not contact_verification_id or not _is_same_active_session(
+        ws_hub,
+        device_id,
+        expected_ws_session_id=expected_ws_session_id,
+        expected_session=expected_session,
+    ):
+        return
+    ws_hub.invalidate_wechat_contact_verification(device_id, contact_verification_id)
+
+
+def _prep_response_invalidates_identity(
+    prep_res: dict[str, Any],
+    err_code: str,
+    *,
+    verified_wechat_id: str,
+    expected_wechat_account_name: str,
+) -> bool:
+    if err_code in _IDENTITY_OR_SLOT_INVALID_ERROR_CODES:
+        return True
+    raw_slot = str(prep_res.get("active_clone_slot") or prep_res.get("clone_slot") or "").strip().lower()
+    raw_uid = prep_res.get("android_user_id")
+    android_uid = int(raw_uid) if isinstance(raw_uid, (int, float)) or (isinstance(raw_uid, str) and raw_uid.strip().isdigit()) else 0
+    if bool(prep_res.get("is_clone", False)) or android_uid > 0 or (raw_slot and raw_slot != "primary"):
+        return True
+    obs_v_wxid = str(prep_res.get("verified_wechat_id") or "").strip()
+    obs_logged_wxid = str(prep_res.get("logged_in_wechat_id") or "").strip()
+    if (obs_v_wxid and obs_v_wxid != verified_wechat_id) or (obs_logged_wxid and obs_logged_wxid != verified_wechat_id):
+        return True
+    obs_wxname = str(prep_res.get("logged_in_wechat_account_name") or "").strip()
+    exp_wxname = (expected_wechat_account_name or "").strip()
+    if obs_wxname and exp_wxname and obs_wxname != exp_wxname:
+        return True
+    login_state = str(prep_res.get("wechat_login_state") or "").strip().lower()
+    if login_state in ("unknown", "logged_out", "unverified", "invalid") or prep_res.get("logged_in") is False:
+        return True
+    return False
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -242,24 +361,44 @@ def verify_hub_contact_credential(
         return False, "CONTACT_VERIFICATION_INVALID", "联系人核验凭证不存在、已过期或连接已重置", {}
 
     exp_at = _as_utc(cv.get("expires_at")) if isinstance(cv.get("expires_at"), datetime) else None
+    sess_ws_id = expected_ws_session_id or getattr(sess, "ws_session_id", "")
+
+    def _clear_bound() -> None:
+        _clear_bound_verifications(
+            ws_hub,
+            device_id,
+            subscription_id=subscription_id,
+            expected_ws_session_id=sess_ws_id,
+            expected_session=sess,
+            expected_binding_version=int(binding_version),
+        )
+
     if exp_at is None or exp_at <= datetime.now(timezone.utc):
-        ws_hub.invalidate_wechat_contact_verification(device_id, ctv_id)
+        _invalidate_contact_verification_for_session(
+            ws_hub,
+            device_id,
+            ctv_id,
+            expected_ws_session_id=sess_ws_id,
+            expected_session=sess,
+        )
         return False, "CONTACT_VERIFICATION_EXPIRED", "联系人核验凭证已过期，已阻断发送", {}
 
     if cv.get("ws_session_id") != getattr(sess, "ws_session_id", "") or cv.get("device_id") != device_id:
         return False, "CONTACT_VERIFICATION_INVALID", "联系人核验凭证与当前连接或设备不匹配", {}
 
     if cv.get("wechat_clone_slot") != "primary":
+        _clear_bound()
         return False, "CLONE_SLOT_FORBIDDEN", "联系人核验凭证非主微信槽位", {}
 
     if cv.get("subscription_id") != subscription_id:
         return False, "CONTACT_VERIFICATION_MISMATCH", "联系人核验凭证与当前客服实例不匹配", {}
 
     if cv.get("verified_wechat_id") != verified_wechat_id:
-        ws_hub.clear_wechat_verifications(device_id, subscription_id=subscription_id)
+        _clear_bound()
         return False, "IN_APP_ACCOUNT_SWITCHED", "核验凭证主微信号与绑定主号不符，已清除会话核验", {}
 
     if int(cv.get("binding_version") or 0) != int(binding_version):
+        _clear_bound()
         return False, "BINDING_VERSION_MISMATCH", "核验凭证绑定版本与当前版本不匹配", {}
 
     if cv.get("live_role") != role:
@@ -290,7 +429,28 @@ def verify_prepared_chat_snapshot(
     display_name: str,
     role: str,
     contact_verification_id: str,
+    expected_ws_session_id: str = "",
+    expected_session: Any = None,
 ) -> tuple[bool, str, str]:
+    def _clear_bound() -> None:
+        _clear_bound_verifications(
+            ws_hub,
+            device_id,
+            subscription_id=subscription_id,
+            expected_ws_session_id=expected_ws_session_id,
+            expected_session=expected_session,
+            expected_binding_version=int(binding_version),
+        )
+
+    def _invalidate_contact() -> None:
+        _invalidate_contact_verification_for_session(
+            ws_hub,
+            device_id,
+            contact_verification_id,
+            expected_ws_session_id=expected_ws_session_id,
+            expected_session=expected_session,
+        )
+
     if not isinstance(obs_dict, dict) or not isinstance(obs_dict.get("nodes"), list) or not obs_dict.get("nodes"):
         return False, "TITLE_MISSING", "切窗后未获取到有效界面节点，已阻断发送"
 
@@ -299,8 +459,7 @@ def verify_prepared_chat_snapshot(
         return False, "WRONG_APP", "切窗后当前前台应用不是微信主程序，已阻断发送"
 
     if obs_dict.get("is_group") is True:
-        if ws_hub is not None:
-            ws_hub.invalidate_wechat_contact_verification(device_id, contact_verification_id)
+        _invalidate_contact()
         return False, "GROUP_CHAT_FORBIDDEN", "切窗后窗口为群聊，已阻断私聊发送"
 
     raw_slot = str(obs_dict.get("active_clone_slot") or obs_dict.get("clone_slot") or "").strip().lower()
@@ -308,34 +467,40 @@ def verify_prepared_chat_snapshot(
     android_uid = int(raw_uid) if isinstance(raw_uid, (int, float)) or (isinstance(raw_uid, str) and raw_uid.strip().isdigit()) else 0
     is_clone = bool(obs_dict.get("is_clone", False))
     if is_clone or android_uid > 0 or (raw_slot and raw_slot != "primary"):
-        if ws_hub is not None:
-            ws_hub.clear_wechat_verifications(device_id, subscription_id=subscription_id)
+        _clear_bound()
         return False, "CLONE_SLOT_MISMATCH", "切窗后处于非主微信槽位，已阻断发送"
     if not raw_slot and "android_user_id" not in obs_dict:
+        _clear_bound()
         return False, "ACCOUNT_SLOT_MISSING", "切窗后快照缺少主微信槽位标识，已阻断发送"
 
     obs_v_wxid = str(obs_dict.get("verified_wechat_id") or "").strip()
     obs_logged_wxid = str(obs_dict.get("logged_in_wechat_id") or "").strip()
     if (obs_v_wxid and obs_v_wxid != verified_wechat_id) or (obs_logged_wxid and obs_logged_wxid != verified_wechat_id):
-        if ws_hub is not None:
-            ws_hub.clear_wechat_verifications(device_id, subscription_id=subscription_id)
+        _clear_bound()
         return False, "IN_APP_ACCOUNT_SWITCHED", "切窗后检测到主微信号已切换，已阻断发送"
-    if obs_v_wxid != verified_wechat_id and obs_logged_wxid != verified_wechat_id:
+    obs_login_state = str(obs_dict.get("wechat_login_state") or "").strip().lower()
+    if (
+        obs_login_state in ("unknown", "logged_out", "unverified", "invalid")
+        or obs_dict.get("logged_in") is False
+        or (obs_v_wxid != verified_wechat_id and obs_logged_wxid != verified_wechat_id)
+    ):
+        _clear_bound()
         return False, "WECHAT_PRIMARY_UNVERIFIED", "切窗后快照缺少匹配的主微信账号实证，已阻断发送"
 
     obs_wxname = str(obs_dict.get("logged_in_wechat_account_name") or "").strip()
     exp_wxname = (expected_wechat_account_name or "").strip()
     if obs_wxname and exp_wxname and obs_wxname != exp_wxname:
-        if ws_hub is not None:
-            ws_hub.clear_wechat_verifications(device_id, subscription_id=subscription_id)
+        _clear_bound()
         return False, "IN_APP_ACCOUNT_SWITCHED", "切窗后检测到主微信昵称与绑定客服不符，已阻断发送"
 
     obs_sub = str(obs_dict.get("subscription_id") or "").strip()
     if obs_sub and obs_sub != subscription_id:
+        _clear_bound()
         return False, "SUBSCRIPTION_MISMATCH", "切窗后快照订阅号与当前客服实例不一致"
 
     obs_bv = obs_dict.get("binding_version")
     if obs_bv is not None and int(obs_bv) != int(binding_version):
+        _clear_bound()
         return False, "BINDING_VERSION_MISMATCH", "切窗后快照绑定版本与当前版本不一致"
 
     obs_ctv = str(obs_dict.get("contact_verification_id") or "").strip()
@@ -343,24 +508,20 @@ def verify_prepared_chat_snapshot(
         return False, "CONTACT_VERIFICATION_MISMATCH", "切窗后快照核验凭证与当前切换凭证不一致"
 
     if obs_dict.get("stable_contact_id_verified") is not True:
-        if ws_hub is not None:
-            ws_hub.invalidate_wechat_contact_verification(device_id, contact_verification_id)
+        _invalidate_contact()
         return False, "STABLE_CONTACT_UNVERIFIED", "切窗后快照未确认联系人稳定微信号"
 
     obs_v_stable = str(obs_dict.get("verified_stable_contact_id") or "").strip()
     obs_s_stable = str(obs_dict.get("stable_contact_id") or "").strip()
     if obs_v_stable and obs_s_stable and obs_v_stable != obs_s_stable:
-        if ws_hub is not None:
-            ws_hub.invalidate_wechat_contact_verification(device_id, contact_verification_id)
+        _invalidate_contact()
         return False, "STABLE_CONTACT_MISMATCH", "切窗后快照联系人稳定微信号冲突"
     obs_stable = obs_v_stable or obs_s_stable
     if not obs_stable:
-        if ws_hub is not None:
-            ws_hub.invalidate_wechat_contact_verification(device_id, contact_verification_id)
+        _invalidate_contact()
         return False, "STABLE_CONTACT_UNVERIFIED", "切窗后快照缺少联系人稳定微信号"
     if obs_stable != stable_contact_id:
-        if ws_hub is not None:
-            ws_hub.invalidate_wechat_contact_verification(device_id, contact_verification_id)
+        _invalidate_contact()
         return False, "STABLE_CONTACT_MISMATCH", "切窗后联系人稳定微信号与目标不一致，已阻断发送"
 
     raw_roles = [
@@ -370,20 +531,17 @@ def verify_prepared_chat_snapshot(
     ]
     norm_roles = {"operator" if r in ("manager", "operator") else r for r in raw_roles}
     if len(norm_roles) > 1 or (norm_roles and norm_roles != {role}):
-        if ws_hub is not None:
-            ws_hub.invalidate_wechat_contact_verification(device_id, contact_verification_id)
+        _invalidate_contact()
         return False, "CONTACT_ROLE_MISMATCH", "切窗后快照角色与目标角色不一致，已阻断发送"
 
     verified_title, detected_title = verify_chat_title(obs_dict, display_name, exact_only=True)
     if not verified_title:
-        if ws_hub is not None:
-            ws_hub.invalidate_wechat_contact_verification(device_id, contact_verification_id)
+        _invalidate_contact()
         if not detected_title:
             return False, "TITLE_MISSING", "切窗后未读取到私聊顶部标题，已阻断发送"
         return False, "TITLE_MISMATCH", "切窗后私聊顶部标题与目标不一致，已阻断发送"
     if _GROUP_TITLE_SUFFIX_RE.search(detected_title):
-        if ws_hub is not None:
-            ws_hub.invalidate_wechat_contact_verification(device_id, contact_verification_id)
+        _invalidate_contact()
         return False, "GROUP_CHAT_FORBIDDEN", "切窗后标题疑似群聊，已阻断发送"
 
     return True, "", ""
@@ -457,6 +615,20 @@ async def prepare_verified_private_chat(
         if prep_res.get("ok") is not True:
             raw_code = str(prep_res.get("error_code") or "").strip()
             err_code = raw_code if _SAFE_ERROR_CODE_RE.match(raw_code) else "PREPARE_PRIVATE_CHAT_FAILED"
+            if _prep_response_invalidates_identity(
+                prep_res,
+                err_code,
+                verified_wechat_id=clean_wxid,
+                expected_wechat_account_name=expected_wechat_account_name,
+            ):
+                _clear_bound_verifications(
+                    ws_hub,
+                    device_id,
+                    subscription_id=clean_sub,
+                    expected_ws_session_id=expected_ws_session_id,
+                    expected_session=sess,
+                    expected_binding_version=bv,
+                )
             logger.warning(
                 "wechat.preparePrivateChat rejected device=%s sub=%s role=%s error_code=%s",
                 device_id,
@@ -536,6 +708,8 @@ async def prepare_verified_private_chat(
             display_name=clean_name,
             role=clean_role,
             contact_verification_id=ctv_id,
+            expected_ws_session_id=expected_ws_session_id,
+            expected_session=sess,
         )
         if not snap_ok:
             logger.warning(
