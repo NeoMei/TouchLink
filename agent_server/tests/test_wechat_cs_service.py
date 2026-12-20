@@ -740,38 +740,106 @@ async def test_wechat_cs_mcp_device_tools_use_android_supported_rpc_methods(tmp_
             }
             calls: list[dict[str, str]] = []
 
-            class _FakeDeviceWsHub:
-                """Stands in for app.state.ws_hub: records every RPC method name sent to the phone."""
+            class _SimulatedAndroidWs:
+                """Attached to the REAL DeviceWsHub; speaks Android RpcDispatcher JSON-RPC with nested observation."""
 
-                def __init__(self, dev_id: str) -> None:
+                def __init__(self, hub, dev_id: str) -> None:
+                    self._hub = hub
                     self._dev = dev_id
+                    self._screen = "home"
+                    self._search_text = ""
+                    self._draft_text = ""
+                    self._sent_bubbles: list[str] = []
 
-                def is_connected(self, device_id: str) -> bool:
-                    return device_id == self._dev
+                def _current_obs(self) -> dict:
+                    base = {
+                        "ts_ms": 1766200000000,
+                        "snapshot_id": "snap_1",
+                        "pkg": "com.tencent.mm",
+                        "screen_w": 1080,
+                        "screen_h": 2400,
+                        "screenshot_b64": "",
+                    }
+                    if self._screen == "home":
+                        base["nodes"] = [
+                            {"cls": "android.widget.TextView", "text": "搜索", "bounds": [780, 40, 860, 100]},
+                            {"cls": "android.widget.TextView", "text": "张老板 未读 什么时候发货？", "bounds": [80, 200, 920, 280]},
+                            {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                            {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                        ]
+                    elif self._screen == "search":
+                        nodes = [
+                            {"cls": "android.widget.EditText", "text": self._search_text or "搜索", "bounds": [120, 50, 880, 110]},
+                        ]
+                        if self._search_text == "张老板":
+                            nodes.append({"cls": "android.widget.TextView", "text": "张老板", "bounds": [160, 220, 620, 280]})
+                        base["nodes"] = nodes
+                    elif self._screen == "chat":
+                        nodes = [
+                            {"cls": "android.widget.TextView", "text": "张老板", "bounds": [180, 50, 480, 105]},
+                            {"cls": "android.widget.TextView", "text": "什么时候发货？", "bounds": [120, 260, 620, 320]},
+                        ]
+                        for idx, msg in enumerate(self._sent_bubbles):
+                            y = 380 + idx * 80
+                            nodes.append({"cls": "android.widget.TextView", "text": msg, "bounds": [340, y, 920, y + 60]})
+                        nodes.extend([
+                            {"cls": "android.widget.EditText", "text": self._draft_text, "bounds": [140, 910, 780, 980]},
+                            {"cls": "android.widget.Button", "text": "发送", "bounds": [840, 910, 980, 980]},
+                        ])
+                        base["nodes"] = nodes
+                    else:
+                        base["nodes"] = []
+                    return base
 
-                def connected_device_ids(self) -> list[str]:
-                    return [self._dev]
-
-                async def rpc_call(self, device_id, method, params=None, timeout=35.0):
-                    assert device_id == self._dev
+                async def send_json(self, frame: dict) -> None:
+                    method = frame.get("method", "")
+                    params = frame.get("params") or {}
                     assert method in DEVICE_RPC_METHODS, (
                         f"RPC method '{method}' is not supported by android RpcDispatcher "
                         f"(supported: {sorted(DEVICE_RPC_METHODS)})"
                     )
-                    action = (params or {}).get("action") or {}
-                    calls.append({"device_id": device_id, "method": method, "action_type": str(action.get("type") or "")})
-                    # Empty-node observation: dual-app picker not shown, no title mismatch,
-                    # locators fall back to their safe defaults (wechat_ui_locator).
-                    return {
-                        "ok": True,
-                        "package": "com.tencent.mm",
-                        "screen_w": 1080,
-                        "screen_h": 2400,
-                        "nodes": [],
-                        "screenshot_b64": "",
-                    }
+                    action = params.get("action") or {}
+                    act_type = str(action.get("type") or "")
+                    calls.append({"device_id": self._dev, "method": method, "action_type": act_type})
 
-            app.state.ws_hub = _FakeDeviceWsHub("touchlink-demo-01")
+                    if method == "observe.snapshot":
+                        result = {"ok": True, "observation": self._current_obs()}
+                    elif method == "action.exec":
+                        if act_type == "open_app":
+                            self._screen = "home"
+                        elif act_type == "tap":
+                            x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                            if self._screen == "home" and y < 160 and x > 700:
+                                self._screen = "search"
+                                self._search_text = ""
+                            elif self._screen == "search" and 180 <= y <= 320:
+                                self._screen = "chat"
+                            elif self._screen == "chat" and y >= 880 and x >= 800:
+                                if self._draft_text:
+                                    self._sent_bubbles.append(self._draft_text)
+                                    self._draft_text = ""
+                        elif act_type == "set_text":
+                            txt = str(action.get("text") or "")
+                            if self._screen == "search":
+                                self._search_text = txt
+                            elif self._screen == "chat":
+                                self._draft_text = txt
+                        elif act_type == "press_back":
+                            self._screen = "home"
+                        result = {"ok": True, "executor_actual": "esp32", "latency_ms": 18}
+                        if params.get("return_observe"):
+                            result["observation"] = self._current_obs()
+                    else:
+                        result = {"ok": True}
+
+                    self._hub.resolve_response(self._dev, {"jsonrpc": "2.0", "id": frame["id"], "result": result})
+
+                async def close(self, code: int = 1000, reason: str = "") -> None:
+                    return None
+
+            hub = app.state.ws_hub
+            await hub.attach("touchlink-demo-01", _SimulatedAndroidWs(hub, "touchlink-demo-01"))
+            hub.mark_registered("touchlink-demo-01", supported_methods=sorted(DEVICE_RPC_METHODS))
 
             async def call_tool(name: str, arguments: dict) -> dict:
                 res = await client.post(
@@ -793,12 +861,15 @@ async def test_wechat_cs_mcp_device_tools_use_android_supported_rpc_methods(tmp_
             prof = await call_tool("wechat_cs_check_unread", {"include_screenshot": False})
             assert prof["device_id"] == "touchlink-demo-01"
             assert prof["wechat_account"] == "灵指官方客服-小灵"
+            assert prof["package"] == "com.tencent.mm"
+            assert len(prof["nodes_sample"]) >= 3
 
             # 2. wechat_cs_open_and_read_chat: search chain + title verification, then observe chat
             chat = await call_tool("wechat_cs_open_and_read_chat", {"customer_name": "张老板", "include_screenshot": False})
             assert chat["customer_name"] == "张老板"
+            assert any(n.get("text") == "张老板" for n in chat["nodes"])
 
-            # 3. wechat_cs_send_reply: open chat, set_text + tap send, persist reply state
+            # 3. wechat_cs_send_reply: open chat, set_text + tap send, verify UI bubble & persist reply state
             sent = await call_tool(
                 "wechat_cs_send_reply",
                 {
@@ -806,9 +877,12 @@ async def test_wechat_cs_mcp_device_tools_use_android_supported_rpc_methods(tmp_
                     "reply_text": "现货 24 小时内顺丰发出！",
                     "incoming_text": "什么时候发货？",
                     "matched_rule_name": "发货时效说明",
+                    "client_request_id": "req-demo-001",
                 },
             )
             assert sent["ok"] is True and sent["reply_text"] == "现货 24 小时内顺丰发出！"
+            assert sent["status"] == "ui_displayed"
+            assert sent["delivery_confidence"] == "ui_verified"
 
             # 4. wechat_cs_execute_action: single passthrough device action
             act = await call_tool("wechat_cs_execute_action", {"action": {"type": "press_back"}, "humanize": "stealth"})
@@ -825,9 +899,12 @@ async def test_wechat_cs_mcp_device_tools_use_android_supported_rpc_methods(tmp_
             assert observe_calls and all(c["action_type"] == "" for c in observe_calls)
             assert {c["action_type"] for c in action_calls} >= {"open_app", "set_text", "tap", "press_back"}
 
-            # Reply was audited with the MCP actor, so the device loop is wired end-to-end
+            # Reply was audited with the MCP actor and verified status
             logs = (await client.get("/api/v1/services/wechat-cs/logs?page=1&page_size=10", headers=hdr)).json()
             assert any(
-                item["actor"] == "external_mcp" and item["action_taken"] == "reply_text" and item["customer_name"] == "张老板"
+                item["actor"] == "external_mcp"
+                and item["action_taken"] == "reply_text"
+                and item["customer_name"] == "张老板"
+                and item["status"] == "ui_displayed"
                 for item in logs["items"]
             )
