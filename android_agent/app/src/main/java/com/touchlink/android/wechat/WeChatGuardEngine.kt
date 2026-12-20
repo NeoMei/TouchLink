@@ -59,6 +59,7 @@ class WeChatGuardEngine(
     private var lastWeChatInputSource: WeChatWindowSource = WeChatWindowSource.NON_WECHAT
     private var currentImeVisible: Boolean = false
     private var currentFocusedEditable: Boolean = false
+    private var verificationFlowSeq: Long = 0L
 
     fun updateConfig(newConfig: WeChatIsolationConfig): Boolean = synchronized(lock) {
         val changed = newConfig.boundWechatId != config.boundWechatId ||
@@ -67,6 +68,7 @@ class WeChatGuardEngine(
             newConfig.subscriptionId != config.subscriptionId ||
             newConfig.bindingVersion != config.bindingVersion
         if (changed) {
+            pendingOcrConsentSnapshot = null
             clearPrimaryVerificationLocked()
             pendingVerificationFlow = null
             inAppAccountSwitched = false
@@ -354,6 +356,7 @@ class WeChatGuardEngine(
         )
         when (acct.status) {
             InAppAccountStatus.SWITCH_UI_ACTIVE -> {
+                pendingOcrConsentSnapshot = null
                 clearPrimaryVerificationLocked()
                 currentSource = WeChatWindowSource.UNKNOWN
                 return GuardDecision(
@@ -365,6 +368,7 @@ class WeChatGuardEngine(
                 )
             }
             InAppAccountStatus.SWITCHED -> {
+                pendingOcrConsentSnapshot = null
                 clearPrimaryVerificationLocked()
                 inAppAccountSwitched = true
                 switchedObservedWechatId = acct.observedWechatId
@@ -731,7 +735,7 @@ class WeChatGuardEngine(
         val cleanTarget = targetDisplayName.trim()
         val cleanCode = pairingCode.trim().uppercase()
         clearContactVerificationLocked()
-        val flowId = "vf_${nowMs}_${role.wire}"
+        val flowId = "vf_${nowMs}_${++verificationFlowSeq}_${role.wire}"
         pendingVerificationFlow = PendingVerificationFlow(
             flowId = flowId,
             role = role,
@@ -762,6 +766,10 @@ class WeChatGuardEngine(
 
     fun cancelContactVerificationFlow() = synchronized(lock) {
         pendingVerificationFlow = null
+    }
+
+    fun isCurrentContactSession(localVerificationId: String): Boolean = synchronized(lock) {
+        localVerificationId.isNotBlank() && verifiedContactSession?.verificationId == localVerificationId
     }
 
     fun getActiveVerifiedContact(nowMs: Long = System.currentTimeMillis()): VerifiedContactSession? = synchronized(lock) {

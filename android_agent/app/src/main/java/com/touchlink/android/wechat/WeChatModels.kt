@@ -287,6 +287,7 @@ data class LiveAckEvaluation(
     val errorCode: String = "",
     val recoverableHintZh: String = "",
     val shouldInvalidateContactSession: Boolean = false,
+    val staleSessionIgnored: Boolean = false,
 )
 
 data class ContactVerifyAckEvaluation(
@@ -296,6 +297,7 @@ data class ContactVerifyAckEvaluation(
     val bindingVersion: Int? = null,
     val errorCode: String = "",
     val reasonZh: String = "",
+    val staleSessionIgnored: Boolean = false,
 )
 
 data class BackfillAckEvaluation(
@@ -314,6 +316,7 @@ data class LiveReceptionStepResult(
     val errorCode: String = "",
     val messageZh: String = "",
     val contactSessionInvalidated: Boolean = false,
+    val sessionToken: Long = 0L,
 )
 
 data class ContactVerificationResult(

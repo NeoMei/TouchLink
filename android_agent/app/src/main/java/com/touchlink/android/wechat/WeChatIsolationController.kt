@@ -185,8 +185,22 @@ object WeChatIsolationController {
         ack: JSONObject?,
         error: Throwable?,
     ): ContactVerifyAckEvaluation {
+        if (!engine.isCurrentContactSession(localVerificationId)) {
+            return ContactVerifyAckEvaluation(
+                ok = false,
+                errorCode = "STALE_SESSION_IGNORED",
+                staleSessionIgnored = true,
+            )
+        }
         val eval = WeChatLiveReceptionEngine.evaluateContactVerifyAck(ack, error)
         if (!eval.ok) {
+            if (!engine.isCurrentContactSession(localVerificationId)) {
+                return ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "STALE_SESSION_IGNORED",
+                    staleSessionIgnored = true,
+                )
+            }
             return eval
         }
         val updated = engine.confirmServerContactVerification(
@@ -196,6 +210,13 @@ object WeChatIsolationController {
             bindingVersion = eval.bindingVersion,
         )
         if (updated == null) {
+            if (!engine.isCurrentContactSession(localVerificationId)) {
+                return ContactVerifyAckEvaluation(
+                    ok = false,
+                    errorCode = "STALE_SESSION_IGNORED",
+                    staleSessionIgnored = true,
+                )
+            }
             return ContactVerifyAckEvaluation(
                 ok = false,
                 errorCode = "CONTACT_SESSION_EXPIRED",
@@ -355,10 +376,12 @@ object WeChatIsolationController {
         }
     }
 
-    fun onConnectionStateChanged(wsOnline: Boolean) {
-        val wasIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
-        liveEngine.onConnectionStateChanged(wsOnline)
-        if (!wasIdle) {
+    fun onConnectionStateChanged(
+        wsOnline: Boolean,
+        expectedSessionToken: Long? = null,
+    ) {
+        val applied = liveEngine.onConnectionStateChanged(wsOnline, expectedSessionToken)
+        if (applied) {
             val res = liveEngine.snapshotState()
             AgentRuntime.setWechatLiveState(res)
             liveStateListener?.invoke(res)

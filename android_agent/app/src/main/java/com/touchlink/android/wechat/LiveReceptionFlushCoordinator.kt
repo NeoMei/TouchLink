@@ -1,0 +1,142 @@
+package com.touchlink.android.wechat
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+
+class LiveReceptionFlushCoordinator(
+    private val liveEngine: WeChatLiveReceptionEngine,
+    private val isWsOnline: () -> Boolean,
+    private val pushLiveEvent: suspend (LiveInboundMessage) -> JSONObject,
+    private val onStateSnapshot: (LiveReceptionStepResult) -> Unit,
+    private val onSessionInvalidatedByServer: (LiveAckEvaluation) -> Unit,
+    private val onConnectionDropped: (Long) -> Unit,
+    private val onLog: (String, String) -> Unit = { _, _ -> },
+    private val retryDelayMs: Long = 1500L,
+) {
+    private val stateLock = Any()
+    private val sessionMutexes = LinkedHashMap<Long, Mutex>()
+    private val activeJobs = LinkedHashMap<Long, Job>()
+
+    private fun mutexForSession(token: Long): Mutex = synchronized(stateLock) {
+        val existing = sessionMutexes[token]
+        if (existing != null) return@synchronized existing
+        val created = Mutex()
+        sessionMutexes[token] = created
+        while (sessionMutexes.size > 12) {
+            val oldestKey = sessionMutexes.keys.firstOrNull { it != token } ?: break
+            sessionMutexes.remove(oldestKey)
+        }
+        created
+    }
+
+    fun launchFlush(
+        scope: CoroutineScope,
+        expectedSessionToken: Long = liveEngine.currentSessionToken(),
+    ): Job? {
+        if (expectedSessionToken <= 0L || expectedSessionToken != liveEngine.currentSessionToken()) {
+            return null
+        }
+        return synchronized(stateLock) {
+            val existing = activeJobs[expectedSessionToken]
+            if (existing != null && existing.isActive) {
+                return@synchronized existing
+            }
+            val staleTokens = activeJobs.keys.filter { it != expectedSessionToken }
+            for (stale in staleTokens) {
+                activeJobs.remove(stale)?.cancel()
+            }
+            val job = scope.launch {
+                try {
+                    flushSession(expectedSessionToken)
+                } finally {
+                    synchronized(stateLock) {
+                        if (activeJobs[expectedSessionToken] === coroutineContext[Job]) {
+                            activeJobs.remove(expectedSessionToken)
+                        }
+                    }
+                }
+            }
+            activeJobs[expectedSessionToken] = job
+            job
+        }
+    }
+
+    fun cancelActiveFlushes() {
+        val toCancel = synchronized(stateLock) {
+            val list = activeJobs.values.toList()
+            activeJobs.clear()
+            list
+        }
+        for (job in toCancel) {
+            job.cancel()
+        }
+    }
+
+    suspend fun flushSession(expectedSessionToken: Long) {
+        if (expectedSessionToken <= 0L || expectedSessionToken != liveEngine.currentSessionToken()) {
+            return
+        }
+        val mutex = mutexForSession(expectedSessionToken)
+        mutex.withLock {
+            while (currentCoroutineContext().isActive &&
+                liveEngine.currentSessionToken() == expectedSessionToken &&
+                liveEngine.isActive()
+            ) {
+                if (!isWsOnline()) {
+                    if (liveEngine.currentSessionToken() == expectedSessionToken) {
+                        onConnectionDropped(expectedSessionToken)
+                    }
+                    break
+                }
+                val peeked = liveEngine.peekNextPendingWithToken() ?: break
+                if (peeked.first != expectedSessionToken) {
+                    break
+                }
+                val next = peeked.second
+                var ackObj: JSONObject? = null
+                var errObj: Throwable? = null
+                try {
+                    ackObj = pushLiveEvent(next)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    errObj = t
+                }
+                val eval = liveEngine.onLivePushOutcome(
+                    dedupeKey = next.dedupeKey,
+                    ack = ackObj,
+                    error = errObj,
+                    expectedSessionToken = expectedSessionToken,
+                )
+                if (eval.staleSessionIgnored || liveEngine.currentSessionToken() != expectedSessionToken) {
+                    break
+                }
+                val snap = liveEngine.snapshotState()
+                onStateSnapshot(snap)
+                if (!eval.accepted) {
+                    if (eval.shouldInvalidateContactSession) {
+                        onLog("LIVE", "服务端校验会话失效，已销毁核验凭证 code=${eval.errorCode}")
+                        onSessionInvalidatedByServer(eval)
+                    } else if (!isWsOnline()) {
+                        onConnectionDropped(expectedSessionToken)
+                    } else {
+                        onLog("LIVE", "实时消息待重试未丢弃 code=${eval.errorCode}")
+                        if (retryDelayMs > 0L) {
+                            delay(retryDelayMs)
+                        }
+                    }
+                    break
+                }
+                onLog("LIVE", "实时消息已确认入库 role=${next.roleWire} count=${snap.deliveredCount}")
+            }
+        }
+    }
+}
