@@ -95,6 +95,7 @@ class _DualWeChatSimulatedPhone:
         self.typed_texts: list[str] = []
         self.stage = "home"
         self.last_typed = ""
+        self.chat_inputs: dict[str, str] = {}
         self.session = None
 
     async def attach(self):
@@ -123,9 +124,12 @@ class _DualWeChatSimulatedPhone:
                 self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
                 return
             if atype == "set_text":
-                self.last_typed = str(act.get("text") or "")
+                txt = str(act.get("text") or "")
+                self.last_typed = txt
                 if self.stage == "chat":
-                    self.typed_texts.append(self.last_typed)
+                    self.typed_texts.append(txt)
+                    prev = "" if act.get("clear_first") else self.chat_inputs.get(self.chat_title, "")
+                    self.chat_inputs[self.chat_title] = f"{prev}{txt}"
                 elif self.stage == "search":
                     self.stage = "search_results"
                 self.hub.resolve_response(self.device_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
@@ -138,12 +142,13 @@ class _DualWeChatSimulatedPhone:
                     self.stage = "chat"
                 elif self.stage == "chat" and x >= 750 and y >= 850:
                     self.tap_count += 1
+                    sent_txt = self.chat_inputs.pop(self.chat_title, "") or self.last_typed
                     obs = _make_obs(
                         "com.tencent.mm",
                         [
                             _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
                             _node(text=self.chat_title, bounds=[300, 40, 700, 110]),
-                            _node(text=self.last_typed, bounds=[400, 600, 950, 700]),
+                            _node(text=sent_txt, bounds=[400, 600, 950, 700]),
                             _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
                             _node(text="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960]),
                         ],
@@ -164,10 +169,11 @@ class _DualWeChatSimulatedPhone:
             elif self.stage == "search_results":
                 nodes = [_node(text="联系人", bounds=[60, 180, 300, 230]), _node(text=self.chat_title, bounds=[140, 260, 760, 330])]
             else:
+                cur_input = self.chat_inputs.get(self.chat_title, "")
                 nodes = [
                     _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
                     _node(text=self.chat_title, bounds=[300, 40, 700, 110]),
-                    _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
+                    _node(text=cur_input, hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
                     _node(text="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960]),
                 ]
             obs = _make_obs(

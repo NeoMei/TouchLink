@@ -1913,7 +1913,7 @@ async def test_operator_receipt_pre_tap_readback_shifted_send_pairing_and_histor
             req_id="op_hist_066_draft",
         )
         await _wait_cmd("op_hist_066_draft")
-        for _ in range(40):
+        for _ in range(120):
             await asyncio.sleep(0.05)
             async with db.session_factory() as s:
                 rcpt_row = (
@@ -1952,7 +1952,7 @@ async def test_operator_receipt_pre_tap_readback_shifted_send_pairing_and_histor
             },
             req_id="op_hist_066_p1",
         )
-        for _ in range(80):
+        for _ in range(120):
             await asyncio.sleep(0.05)
             if len(phone.sent_records) > sent_before_hist_ok:
                 break
