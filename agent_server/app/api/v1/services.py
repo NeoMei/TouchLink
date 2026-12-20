@@ -62,6 +62,11 @@ from app.services.wechat_cs_engine import (
     set_customer_takeover,
     validate_device_and_slot_binding,
 )
+from app.services.wechat_cs_superbots import (
+    authenticate_superbots_channel_token,
+    has_active_superbots_grant,
+    invalidate_superbots_grants_for_sub,
+)
 from app.services.wechat_ui_locator import (
     device_exec_lock,
     find_unread_candidates_from_a11y,
@@ -845,6 +850,13 @@ async def update_wechat_cs_config(
             status="replied",
         )
 
+    if binding_changed or sub.mode == "official_agent" or not sub.external_reply_only:
+        await invalidate_superbots_grants_for_sub(
+            session,
+            sub,
+            reason="binding_changed" if binding_changed else "mode_changed",
+        )
+
     sub.updated_at = utcnow()
     await session.commit()
 
@@ -927,6 +939,7 @@ async def bind_wechat_cs_account_from_app(
                 "wechat_account_name": sub.wechat_account_name,
             },
         )
+        await invalidate_superbots_grants_for_sub(session, sub, reason="binding_changed")
     sub.updated_at = utcnow()
     await session.commit()
 
@@ -1561,6 +1574,8 @@ async def _authenticate_wechat_cs_mcp(
         token = x_api_key.strip()
     if not token:
         raise HTTPException(status_code=401, detail="Missing WeChat CS MCP token (use Authorization: Bearer tl_mcp_...)")
+    if token.startswith("tl_sb_"):
+        raise HTTPException(status_code=403, detail="SuperBots channel token cannot be used on MCP endpoint")
 
     token_hash = hash_secret(token)
     db = request.app.state.db
@@ -1631,6 +1646,20 @@ async def _acquire_or_verify_agent_slot(
 
         # 1. Slot is completely free -> bind this Agent exclusively
         if not db_sub.active_agent_session_id:
+            if await has_active_superbots_grant(session, db_sub.id):
+                st = dict(db_sub.stats_json or {})
+                st["rejected_agent_attempts"] = int(st.get("rejected_agent_attempts", 0)) + 1
+                db_sub.stats_json = st
+                await session.commit()
+                return "", {
+                    "code": -32009,
+                    "message": "该订阅当前已授权给 SuperBots 使用，使用中禁止被其他外部 Agent 抢占。请先在 TouchLink 控制台撤销 SuperBots 授权。",
+                    "data": {
+                        "error_code": "AGENT_SLOT_OCCUPIED",
+                        "slot_limit": 1,
+                        "active_agent_name": "SuperBots",
+                    },
+                }
             sid = new_id("ags")
             db_sub.active_agent_session_id = sid
             db_sub.active_agent_name = agent_name
@@ -2199,6 +2228,7 @@ async def _authenticate_channel_sub(
     subscription_id: str = "",
     authorization: str | None = None,
     x_api_key: str | None = None,
+    allow_superbots_token: bool = True,
 ) -> tuple[ServiceSubscription, str]:
     """
     Authenticates SuperBots / Console callers via EITHER:
@@ -2215,6 +2245,11 @@ async def _authenticate_channel_sub(
         raise HTTPException(status_code=401, detail="Missing authentication token")
 
     db = request.app.state.db
+    if token.startswith("tl_sb_"):
+        if not allow_superbots_token:
+            raise HTTPException(status_code=403, detail="SuperBots channel token is not permitted on this endpoint")
+        return await authenticate_superbots_channel_token(db, token=token, subscription_id=subscription_id)
+
     if token.startswith("tl_mcp"):
         token_hash = hash_secret(token)
         async with db.session_factory() as session:
@@ -2338,7 +2373,10 @@ async def ack_wechat_cs_channel_events(
 ):
     """Advances `consumer_cursor_seq` monotonically AFTER SuperBots persists events locally."""
     sub, _ = await _authenticate_channel_sub(
-        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+        request,
+        subscription_id=req.subscription_id,
+        authorization=authorization,
+        x_api_key=x_api_key,
     )
     async with request.app.state.db.session_factory() as session:
         fresh = await session.get(ServiceSubscription, sub.id)
@@ -2381,7 +2419,11 @@ async def ingest_wechat_cs_channel_event(
 ):
     """Persists a verified inbound message event for an account with deduplication."""
     sub, _ = await _authenticate_channel_sub(
-        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+        request,
+        subscription_id=req.subscription_id,
+        authorization=authorization,
+        x_api_key=x_api_key,
+        allow_superbots_token=False,
     )
     async with request.app.state.db.session_factory() as session:
         fresh = await session.get(ServiceSubscription, sub.id)
@@ -2428,7 +2470,11 @@ async def reconcile_wechat_cs_channel_unread(
 ):
     """Triggers unread list reconciliation on the bound phone after reconnect or notification hint."""
     sub, _ = await _authenticate_channel_sub(
-        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+        request,
+        subscription_id=req.subscription_id,
+        authorization=authorization,
+        x_api_key=x_api_key,
+        allow_superbots_token=False,
     )
     ws_hub = request.app.state.ws_hub
     async with request.app.state.db.session_factory() as session:
