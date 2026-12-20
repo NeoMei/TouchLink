@@ -69,6 +69,10 @@ class LiveReceptionFlushCoordinator(
         }
     }
 
+    fun isFlushing(): Boolean = synchronized(stateLock) {
+        activeJobs.values.any { it.isActive }
+    }
+
     fun cancelActiveFlushes() {
         val toCancel = synchronized(stateLock) {
             val list = activeJobs.values.toList()

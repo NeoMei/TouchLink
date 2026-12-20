@@ -267,6 +267,7 @@ data class PendingVerificationFlow(
     val chatInboundConfirmed: Boolean = false,
     val observedPairingCode: String = "",
     val startedAtMs: Long = System.currentTimeMillis(),
+    val expectedStableContactId: String = "",
 )
 
 data class VerifiedContactSession(
@@ -420,6 +421,7 @@ data class WeChatCapabilityReport(
     val supportsInAppAccountCheck: Boolean,
     val supportsStableContactId: Boolean,
     val supportsContactProfileVerification: Boolean = false,
+    val supportsVerifiedChatPrepare: Boolean = false,
     val blockers: List<String>,
     val lowestRiskWorkflow: List<String>,
 ) {
@@ -432,6 +434,7 @@ data class WeChatCapabilityReport(
         put("supports_in_app_account_check", supportsInAppAccountCheck)
         put("supports_stable_contact_id", supportsStableContactId)
         put("supports_contact_profile_verification", supportsContactProfileVerification)
+        put("supports_verified_chat_prepare", supportsVerifiedChatPrepare)
         put("pairing_state", if (supportsStableContactId && supportsCloneIsolation) "verifiable" else "unbound_blocked")
         put("blockers", JSONArray(blockers))
         put("lowest_risk_verifiable_flow", JSONArray(lowestRiskWorkflow))

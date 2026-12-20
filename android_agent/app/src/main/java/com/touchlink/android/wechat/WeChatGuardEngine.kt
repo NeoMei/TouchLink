@@ -513,6 +513,19 @@ class WeChatGuardEngine(
         }
     }
 
+    fun hasRecentUserInput(
+        nowMs: Long = System.currentTimeMillis(),
+        windowMs: Long = 3_000L,
+    ): Boolean = synchronized(lock) {
+        currentImeVisible || currentFocusedEditable ||
+            (lastWeChatInputAtMs > 0L && (nowMs - lastWeChatInputAtMs) in 0L..windowMs)
+    }
+
+    fun clearContactVerificationForPrepare() = synchronized(lock) {
+        clearContactVerificationLocked()
+        pendingVerificationFlow = null
+    }
+
     fun onUnverifiedA11yWeChatNotification(nowMs: Long = System.currentTimeMillis()): NotificationFilterResult {
         return NotificationFilterResult(
             allowed = false,
@@ -1032,6 +1045,7 @@ class WeChatGuardEngine(
         targetDisplayName: String = "",
         pairingCode: String = "",
         nowMs: Long = System.currentTimeMillis(),
+        expectedStableContactId: String = "",
     ): ContactVerificationResult = synchronized(lock) {
         val boundId = config.boundWechatId.trim()
         if (boundId.isEmpty()) {
@@ -1044,6 +1058,7 @@ class WeChatGuardEngine(
         }
         val cleanTarget = targetDisplayName.trim()
         val cleanCode = pairingCode.trim().uppercase()
+        val cleanExpectedContactId = expectedStableContactId.trim()
         clearContactVerificationLocked()
         val flowId = "vf_${nowMs}_${++verificationFlowSeq}_${role.wire}"
         pendingVerificationFlow = PendingVerificationFlow(
@@ -1054,6 +1069,7 @@ class WeChatGuardEngine(
             primaryWechatId = if (hasFreshMeTabProofLocked(nowMs, currentWindowId)) verifiedPrimaryWechatId else "",
             windowId = currentWindowId,
             startedAtMs = nowMs,
+            expectedStableContactId = cleanExpectedContactId,
         )
         if (!hasFreshMeTabProofLocked(nowMs, currentWindowId) || currentSource != WeChatWindowSource.PRIMARY_VERIFIED) {
             return ContactVerificationResult(
@@ -1509,6 +1525,14 @@ class WeChatGuardEngine(
                 reasonZh = "主微信登录账号前后不一致，已中止核验",
             )
         }
+        if (flow.expectedStableContactId.isNotBlank() && profile.wechatId != flow.expectedStableContactId) {
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "CONTACT_WECHAT_ID_MISMATCH",
+                reasonZh = "资料页微信号与目标不一致，已阻断",
+            )
+        }
         val titleMatchesChat = WeChatInAppAccountDetector.titlesMatch(profile.displayTitle, flow.chatAnchorTitle) ||
             (profile.nickname.isNotBlank() && WeChatInAppAccountDetector.titlesMatch(profile.nickname, flow.chatAnchorTitle))
         if (!titleMatchesChat) {
@@ -1915,6 +1939,10 @@ class WeChatGuardEngine(
     fun evaluateCapabilities(
         a11yEnabled: Boolean,
         nowMs: Long = System.currentTimeMillis(),
+        managedProfileActive: Boolean = false,
+        liveReceptionActive: Boolean = false,
+        devicePaused: Boolean = false,
+        screenUnlocked: Boolean = true,
     ): WeChatCapabilityReport = synchronized(lock) {
         val dualPresent = dualWeChatPresentLocked()
         val supportsNotifIsolation = notificationListenerConnected
@@ -1933,6 +1961,23 @@ class WeChatGuardEngine(
 
         val supportsA11yBackfill = a11yEnabled && config.boundWechatId.isNotBlank()
         val supportsLocalOcrBackfill = config.boundWechatId.isNotBlank()
+        val hasReadableNodes = lastObservedNodes.isNotEmpty() &&
+            WeChatInAppAccountDetector.hasReadableUiNodes(lastObservedNodes)
+        val supportsVerifiedChatPrepare = a11yEnabled &&
+            !devicePaused &&
+            screenUnlocked &&
+            managedProfileActive &&
+            config.subscriptionId.isNotBlank() &&
+            (config.bindingVersion ?: 0) > 0 &&
+            config.normalizedCsSlot() == "primary" &&
+            config.boundWechatId.isNotBlank() &&
+            !inAppAccountSwitched &&
+            currentSource == WeChatWindowSource.PRIMARY_VERIFIED &&
+            hasFreshMeTabProofLocked(nowMs, currentWindowId) &&
+            verifiedPrimaryWechatId == config.boundWechatId.trim() &&
+            !verifiedPrimaryByOcr &&
+            liveReceptionActive &&
+            hasReadableNodes
 
         val caps = buildList {
             if (dualPresent) add("dual_wechat_present")
@@ -1942,6 +1987,7 @@ class WeChatGuardEngine(
             if (supportsStableContact) add("wechat_stable_contact_id")
             if (supportsA11yBackfill) add("wechat_a11y_chat_backfill")
             if (supportsLocalOcrBackfill) add("wechat_local_ocr_backfill")
+            if (supportsVerifiedChatPrepare) add("wechat_verified_chat_prepare_v1")
         }
 
         val blockers = buildList {
@@ -1970,6 +2016,7 @@ class WeChatGuardEngine(
             supportsInAppAccountCheck = supportsInAppCheck,
             supportsStableContactId = supportsStableContact,
             supportsContactProfileVerification = supportsContactProfileVerify,
+            supportsVerifiedChatPrepare = supportsVerifiedChatPrepare,
             blockers = blockers,
             lowestRiskWorkflow = defaultLowestRiskWorkflow(),
         )

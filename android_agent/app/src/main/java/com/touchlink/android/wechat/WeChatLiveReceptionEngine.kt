@@ -309,6 +309,32 @@ class WeChatLiveReceptionEngine(
         true
     }
 
+    data class LiveReceptionIdentity(
+        val status: LiveReceptionStatus,
+        val sessionToken: Long,
+        val primaryWechatId: String,
+        val stableContactId: String,
+        val serverVerificationId: String,
+        val roleWire: String,
+        val headerTitle: String,
+        val subscriptionId: String,
+        val bindingVersion: Int?,
+    )
+
+    fun snapshotIdentity(): LiveReceptionIdentity = synchronized(lock) {
+        LiveReceptionIdentity(
+            status = status,
+            sessionToken = activeSessionToken,
+            primaryWechatId = activePrimaryWechatId,
+            stableContactId = activeStableContactId,
+            serverVerificationId = activeServerVerificationId,
+            roleWire = activeRoleWire,
+            headerTitle = activeHeaderTitle,
+            subscriptionId = activeSubscriptionId,
+            bindingVersion = activeBindingVersion,
+        )
+    }
+
     fun getStatus(): LiveReceptionStatus = synchronized(lock) { status }
 
     fun getStatusMessageZh(): String = synchronized(lock) { statusMessageZh }

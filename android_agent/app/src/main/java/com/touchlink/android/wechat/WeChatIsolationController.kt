@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Process
 import android.os.UserManager
 import android.provider.Settings
+import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.AgentSettings
@@ -40,6 +41,24 @@ object WeChatIsolationController {
 
     @Volatile
     private var liveStateListener: ((LiveReceptionStepResult) -> Unit)? = null
+
+    @Volatile
+    private var prepareFlowActive: Boolean = false
+
+    fun setPrepareFlowActive(active: Boolean) {
+        prepareFlowActive = active
+    }
+
+    fun clearContactVerificationForPrepare() = synchronized(managedLock) {
+        engine.clearContactVerificationForPrepare()
+        updateRuntimeVerification(engine.checkScreenshotAllowed())
+    }
+
+    fun stepContactVerificationForPrepare(windowInput: WindowObservationInput): ContactVerificationResult {
+        val res = engine.stepContactVerification(windowInput)
+        updateContactRuntimeState(res)
+        return res
+    }
 
     fun setNotificationForwarder(forwarder: ((eventType: String, payload: JSONObject) -> Unit)?) {
         eventForwarder = forwarder
@@ -553,7 +572,7 @@ object WeChatIsolationController {
         screenUnlocked: Boolean,
     ) {
         updateRuntimeVerification(decision)
-        if (engine.hasPendingContactVerification()) {
+        if (!prepareFlowActive && engine.hasPendingContactVerification()) {
             onPassiveContactVerificationStep(windowInput)
         }
         if (liveEngine.getStatus() != LiveReceptionStatus.IDLE) {
@@ -1030,9 +1049,41 @@ object WeChatIsolationController {
         AgentRuntime.log("ISO", "[${res.dropReasonCode}] ${WeChatPrivacySanitizer.redactStrictWeChatMessage(res.dropReasonZh)}")
     }
 
-    fun evaluateCapabilities(context: Context, a11yEnabled: Boolean): WeChatCapabilityReport {
+    fun evaluateCapabilities(
+        context: Context,
+        a11yEnabled: Boolean,
+        devicePaused: Boolean = AgentRuntime.devicePaused.value,
+        screenUnlocked: Boolean = AgentAccessibilityService.instance?.isDeviceInteractiveAndUnlocked() ?: true,
+    ): WeChatCapabilityReport {
         refreshSystemProbe(context)
-        return engine.evaluateCapabilities(a11yEnabled = a11yEnabled)
+        val svc = AgentAccessibilityService.instance
+        val singleWindowOk = if (svc == null) {
+            true
+        } else {
+            val metas = svc.getVisibleAppWindowMetas()
+            metas.isEmpty() || (
+                metas.size == 1 && metas.single().let { w ->
+                    w.rootReadable &&
+                        WeChatInAppAccountDetector.isWeChatPackage(w.pkg) &&
+                        w.osWindowUserMatchPrimary != false &&
+                        !WeChatInAppAccountDetector.hasCloneTitleMarker(w.windowTitle) &&
+                        !w.isDialog
+                }
+            )
+        }
+        val settings = lastManualSettings
+        val managedOk = settings?.let { hasActiveManagedProfile(it.deviceId) }
+            ?: activeManagedProfile.let {
+                it.active && it.subscriptionId.isNotBlank() && it.bindingVersion > 0 &&
+                    it.cloneSlot == "primary" && it.wechatId.isNotBlank()
+            }
+        return engine.evaluateCapabilities(
+            a11yEnabled = a11yEnabled,
+            managedProfileActive = managedOk,
+            liveReceptionActive = liveEngine.isActive(),
+            devicePaused = devicePaused,
+            screenUnlocked = screenUnlocked && singleWindowOk,
+        )
     }
 
     fun toWindowInput(

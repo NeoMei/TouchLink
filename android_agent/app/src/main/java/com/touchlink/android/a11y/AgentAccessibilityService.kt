@@ -1200,7 +1200,141 @@ class AgentAccessibilityService : AccessibilityService() {
             val t = node.text?.toString()?.trim().orEmpty()
             if (t != summary.text) return false
         }
+        if (summary.desc.isNotEmpty()) {
+            val d = node.contentDescription?.toString()?.trim().orEmpty()
+            if (d != summary.desc) return false
+        }
         return true
+    }
+
+    fun clickUiNodeSummary(summary: UiNodeSummary): Boolean {
+        val (screenW, screenH) = getScreenSize()
+        val collected = collectInteractiveWindows(screenW, screenH)
+        if (collected.appWindows.isEmpty()) return false
+        val rect = Rect()
+        var matched: AccessibilityNodeInfo? = null
+        fun visit(node: AccessibilityNodeInfo, depth: Int) {
+            if (matched != null || depth > 42) return
+            if (node.packageName?.toString() == OWN_PACKAGE) return
+            if (matchesSummary(node, summary, screenW, screenH, rect)) {
+                matched = AccessibilityNodeInfo.obtain(node)
+                return
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                val c = node.getChild(i) ?: continue
+                try {
+                    visit(c, depth + 1)
+                } finally {
+                    @Suppress("DEPRECATION")
+                    runCatching { c.recycle() }
+                }
+            }
+        }
+        try {
+            for (win in collected.appWindows) {
+                visit(win.root, 0)
+                if (matched != null) break
+            }
+        } finally {
+            for (win in collected.appWindows) {
+                @Suppress("DEPRECATION")
+                runCatching { win.root.recycle() }
+            }
+        }
+        val target = matched ?: return false
+        return try {
+            performClickUpTree(target)
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { target.recycle() }
+        }
+    }
+
+    fun setTextOnUiNodeSummary(summary: UiNodeSummary, text: String): Boolean {
+        val (screenW, screenH) = getScreenSize()
+        val collected = collectInteractiveWindows(screenW, screenH)
+        if (collected.appWindows.isEmpty()) return false
+        val rect = Rect()
+        var matched: AccessibilityNodeInfo? = null
+        fun visit(node: AccessibilityNodeInfo, depth: Int) {
+            if (matched != null || depth > 42) return
+            if (node.packageName?.toString() == OWN_PACKAGE) return
+            if (node.isEditable && matchesSummary(node, summary, screenW, screenH, rect)) {
+                matched = AccessibilityNodeInfo.obtain(node)
+                return
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                val c = node.getChild(i) ?: continue
+                try {
+                    visit(c, depth + 1)
+                } finally {
+                    @Suppress("DEPRECATION")
+                    runCatching { c.recycle() }
+                }
+            }
+        }
+        try {
+            for (win in collected.appWindows) {
+                visit(win.root, 0)
+                if (matched != null) break
+            }
+        } finally {
+            for (win in collected.appWindows) {
+                @Suppress("DEPRECATION")
+                runCatching { win.root.recycle() }
+            }
+        }
+        val target = matched ?: return false
+        return try {
+            if (target.isPassword || !target.isEditable) {
+                false
+            } else {
+                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                val existing = target.text?.toString().orEmpty()
+                if (existing.isNotEmpty()) {
+                    val clearArgs = android.os.Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                    }
+                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+                }
+                val setArgs = android.os.Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                }
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+            }
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { target.recycle() }
+        }
+    }
+
+    private fun performClickUpTree(node: AccessibilityNodeInfo): Boolean {
+        if (node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+            return true
+        }
+        var current = node.parent
+        var depth = 0
+        while (current != null && depth < 6) {
+            val nextParent = current.parent
+            try {
+                if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    @Suppress("DEPRECATION")
+                    runCatching { nextParent?.recycle() }
+                    return true
+                }
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { current.recycle() }
+            }
+            current = nextParent
+            depth++
+        }
+        @Suppress("DEPRECATION")
+        runCatching { current?.recycle() }
+        return false
     }
 
     private fun matchesSelector(node: AccessibilityNodeInfo, s: NodeSelector): Boolean {
