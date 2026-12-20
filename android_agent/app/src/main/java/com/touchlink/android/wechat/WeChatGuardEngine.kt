@@ -912,12 +912,14 @@ class WeChatGuardEngine(
             windowId = input.windowId,
             nowMs = input.nowMs,
             sourceProof = SOURCE_PROOF_A11Y_CONTACT_PROFILE,
+            captureConsentMode = "",
         )
     }
 
     fun stepContactVerificationFromOcr(
         ocrBlocks: List<OcrLineBlock>,
         input: WindowObservationInput,
+        explicitOneTimeUserConsent: Boolean = false,
     ): ContactVerificationResult = synchronized(lock) {
         val flow = pendingVerificationFlow ?: return ContactVerificationResult(
             ok = false,
@@ -925,6 +927,14 @@ class WeChatGuardEngine(
             errorCode = "VERIFICATION_NOT_STARTED",
             reasonZh = "请先由用户主动启动联系人核验流程",
         )
+        if (!explicitOneTimeUserConsent) {
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "SCREEN_CONSENT_REQUIRED",
+                reasonZh = "本机屏幕识字核验必须经过本次系统单次明确授权，已拒绝",
+            )
+        }
         if (!WeChatInAppAccountDetector.isWeChatPackage(input.pkg)) {
             return ContactVerificationResult(
                 ok = false,
@@ -1052,6 +1062,7 @@ class WeChatGuardEngine(
                 windowId = input.windowId,
                 nowMs = input.nowMs,
                 sourceProof = SOURCE_PROOF_OCR_CONTACT_PROFILE,
+                captureConsentMode = if (explicitOneTimeUserConsent) "explicit_one_time_user_consent" else "",
             )
         }
         if (profile.errorCode != "NOT_CONTACT_PROFILE_PAGE" && profile.errorCode != "OCR_TEXT_EMPTY") {
@@ -1131,6 +1142,7 @@ class WeChatGuardEngine(
         windowId: Int,
         nowMs: Long,
         sourceProof: String,
+        captureConsentMode: String = "",
     ): ContactVerificationResult {
         if (flow.chatAnchorTitle.isBlank()) {
             return ContactVerificationResult(
@@ -1198,6 +1210,14 @@ class WeChatGuardEngine(
             )
         }
 
+        val resolvedConsentMode = if (
+            sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
+            captureConsentMode == "explicit_one_time_user_consent"
+        ) {
+            "explicit_one_time_user_consent"
+        } else {
+            ""
+        }
         val verId = "ctv_${flow.flowId}_${profile.wechatId}"
         val dedupeKey = "ctv:${flow.role.wire}:$observedPrimaryWechatId:${profile.wechatId}:${flow.observedPairingCode}:${flow.flowId}"
         val session = VerifiedContactSession(
@@ -1220,6 +1240,7 @@ class WeChatGuardEngine(
             subscriptionId = config.subscriptionId,
             bindingVersion = config.bindingVersion,
             chatEntered = false,
+            captureConsentMode = resolvedConsentMode,
         )
         verifiedContactSession = session
         verifiedContactsByStableId.clear()
@@ -1251,6 +1272,11 @@ class WeChatGuardEngine(
                 if (session.pairingCode.isNotBlank()) put("pairing_code", session.pairingCode)
                 put("inbound_confirmed", session.inboundConfirmed)
                 put("source_proof", session.sourceProof)
+                if (session.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
+                    session.captureConsentMode == "explicit_one_time_user_consent"
+                ) {
+                    put("capture_consent_mode", session.captureConsentMode)
+                }
                 put("identity_confidence", "verified_device")
                 put("window_id", session.windowId)
                 put("verification_id", session.verificationId)

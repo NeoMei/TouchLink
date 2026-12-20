@@ -122,8 +122,13 @@ object WeChatIsolationController {
     fun onOcrContactVerificationStep(
         ocrBlocks: List<OcrLineBlock>,
         windowInput: WindowObservationInput,
+        explicitOneTimeUserConsent: Boolean = false,
     ): ContactVerificationResult {
-        val res = engine.stepContactVerificationFromOcr(ocrBlocks, windowInput)
+        val res = engine.stepContactVerificationFromOcr(
+            ocrBlocks = ocrBlocks,
+            input = windowInput,
+            explicitOneTimeUserConsent = explicitOneTimeUserConsent,
+        )
         updateRuntimeVerification(engine.checkScreenshotAllowed(windowInput.nowMs))
         updateContactRuntimeState(res)
         contactVerifyListener?.invoke(res)
@@ -223,6 +228,7 @@ object WeChatIsolationController {
         guardDecision: GuardDecision,
         wsOnline: Boolean,
         screenUnlocked: Boolean,
+        explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult {
         val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
         val res = liveEngine.enableFromOcr(
@@ -233,6 +239,7 @@ object WeChatIsolationController {
             wsOnline = wsOnline,
             screenUnlocked = screenUnlocked,
             nowMs = windowInput.nowMs,
+            explicitOneTimeUserConsent = explicitOneTimeUserConsent,
         )
         if (res.status == LiveReceptionStatus.ACTIVE) {
             engine.markActiveContactChatEnteredFromOcr(windowInput.nowMs)
@@ -253,6 +260,7 @@ object WeChatIsolationController {
         guardDecision: GuardDecision,
         wsOnline: Boolean,
         screenUnlocked: Boolean,
+        explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult {
         val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
         val res = liveEngine.stepFromOcr(
@@ -263,6 +271,7 @@ object WeChatIsolationController {
             wsOnline = wsOnline,
             screenUnlocked = screenUnlocked,
             nowMs = windowInput.nowMs,
+            explicitOneTimeUserConsent = explicitOneTimeUserConsent,
         )
         if (res.contactSessionInvalidated) {
             engine.setLiveReceptionContinuity(false)

@@ -482,7 +482,11 @@ class AgentForegroundService : Service() {
                         nodeCount = 0,
                         nodes = emptyList(),
                     )
-                    val res = WeChatIsolationController.onOcrContactVerificationStep(blocks, windowInput)
+                    val res = WeChatIsolationController.onOcrContactVerificationStep(
+                        ocrBlocks = blocks,
+                        windowInput = windowInput,
+                        explicitOneTimeUserConsent = true,
+                    )
                     if (res.eventPayload == null) {
                         val safe = WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh)
                         reportVerifyOverlay(if (res.errorCode.isNotBlank()) "${res.errorCode}: $safe" else safe)
@@ -508,6 +512,7 @@ class AgentForegroundService : Service() {
                             guardDecision = guardDecision,
                             wsOnline = wsOnline,
                             screenUnlocked = unlocked,
+                            explicitOneTimeUserConsent = true,
                         )
                     } else {
                         WeChatIsolationController.stepLiveReceptionFromOcr(
@@ -516,6 +521,7 @@ class AgentForegroundService : Service() {
                             guardDecision = guardDecision,
                             wsOnline = wsOnline,
                             screenUnlocked = unlocked,
+                            explicitOneTimeUserConsent = true,
                         )
                     }
                     if (res.status == LiveReceptionStatus.ACTIVE) {

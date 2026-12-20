@@ -102,6 +102,7 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("服务", intArrayOf(120, 420, 300, 470)),
             ),
             input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 20_100L),
+            explicitOneTimeUserConsent = true,
         )
         assertFalse(wrongMe.ok)
         assertEquals("IN_APP_ACCOUNT_SWITCHED", wrongMe.errorCode)
@@ -113,6 +114,7 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
             ),
             input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 20_150L),
+            explicitOneTimeUserConsent = true,
         )
         assertFalse(profileAsMe.ok)
         assertEquals("NOT_ME_TAB_SCREEN", profileAsMe.errorCode)
@@ -125,6 +127,7 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
             ),
             input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 20_200L),
+            explicitOneTimeUserConsent = true,
         )
         assertFalse(meOk.ok)
         assertEquals("need_private_chat", meOk.step)
@@ -168,6 +171,7 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("你好", intArrayOf(145, 240, 400, 300)),
             ),
             input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 21_300L),
+            explicitOneTimeUserConsent = true,
         )
         assertFalse(groupAnchorFail.ok)
         assertEquals("GROUP_CHAT_FORBIDDEN", groupAnchorFail.errorCode)
@@ -179,6 +183,7 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("请问有现货吗？", intArrayOf(150, 230, 560, 290)),
             ),
             input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 21_400L),
+            explicitOneTimeUserConsent = true,
         )
         assertFalse(chatAnchorOk.ok)
         assertEquals("need_contact_profile", chatAnchorOk.step)
@@ -191,6 +196,7 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
             ),
             input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 21_500L),
+            explicitOneTimeUserConsent = true,
         )
         assertFalse(selfProfileFail.ok)
         assertEquals("CONTACT_IS_SELF_ACCOUNT", selfProfileFail.errorCode)
@@ -202,13 +208,16 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
             ),
             input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 21_600L),
+            explicitOneTimeUserConsent = true,
         )
         assertTrue(profileVerified.reasonZh, profileVerified.ok)
         assertEquals("verified", profileVerified.step)
         assertEquals("wxid_lin_cust88", profileVerified.session!!.stableContactId)
         assertEquals(SOURCE_PROOF_OCR_CONTACT_PROFILE, profileVerified.session!!.sourceProof)
+        assertEquals("explicit_one_time_user_consent", profileVerified.session!!.captureConsentMode)
         val ctvPayload = profileVerified.eventPayload!!
         assertEquals(SOURCE_PROOF_OCR_CONTACT_PROFILE, ctvPayload.getString("source_proof"))
+        assertEquals("explicit_one_time_user_consent", ctvPayload.getString("capture_consent_mode"))
         assertEquals("primary", ctvPayload.getString("wechat_clone_slot"))
         assertEquals(0, ctvPayload.getInt("android_user_id"))
         assertTrue(ctvPayload.getBoolean("stable_contact_id_verified"))
@@ -242,6 +251,7 @@ class WeChatOcrLiveVerificationTest {
             wsOnline = true,
             screenUnlocked = true,
             nowMs = 22_000L,
+            explicitOneTimeUserConsent = true,
         )
         assertEquals(LiveReceptionStatus.ACTIVE, baselineRes.status)
         assertTrue(liveEngine.isOcrMode())
@@ -289,14 +299,17 @@ class WeChatOcrLiveVerificationTest {
             wsOnline = true,
             screenUnlocked = true,
             nowMs = 24_000L,
+            explicitOneTimeUserConsent = true,
         )
         assertEquals(1, incRes.newlyQueuedCount)
         assertEquals(1, incRes.pendingCount)
         val msg = liveEngine.peekNextPending()!!
         assertEquals("那我要两件黑色L码", msg.contentText)
         assertEquals(SOURCE_PROOF_OCR_LIVE_CHAT, msg.sourceProof)
+        assertEquals("explicit_one_time_user_consent", msg.captureConsentMode)
         val wire = msg.toWirePayload()
         assertEquals(SOURCE_PROOF_OCR_LIVE_CHAT, wire.getString("source_proof"))
+        assertEquals("explicit_one_time_user_consent", wire.getString("capture_consent_mode"))
         assertEquals("sub_primary_1", wire.getString("subscription_id"))
         assertEquals(2, wire.getInt("binding_version"))
         assertEquals("wxid_cs_primary", wire.getString("verified_wechat_id"))
@@ -319,6 +332,7 @@ class WeChatOcrLiveVerificationTest {
             wsOnline = true,
             screenUnlocked = true,
             nowMs = 25_000L,
+            explicitOneTimeUserConsent = true,
         )
         assertEquals(0, repeatRes.newlyQueuedCount)
 
@@ -336,6 +350,7 @@ class WeChatOcrLiveVerificationTest {
             wsOnline = true,
             screenUnlocked = true,
             nowMs = 29_500L,
+            explicitOneTimeUserConsent = true,
         )
         assertEquals(0, ocrScrolledSameTail.newlyQueuedCount)
         assertEquals(LiveReceptionStatus.PAUSED, ocrScrolledSameTail.status)
@@ -355,6 +370,7 @@ class WeChatOcrLiveVerificationTest {
             wsOnline = true,
             screenUnlocked = true,
             nowMs = 30_000L,
+            explicitOneTimeUserConsent = true,
         )
         val ocrAnchorLost = liveEngine.stepFromOcr(
             ocrBlocks = listOf(
@@ -367,6 +383,7 @@ class WeChatOcrLiveVerificationTest {
             wsOnline = true,
             screenUnlocked = true,
             nowMs = 31_000L,
+            explicitOneTimeUserConsent = true,
         )
         assertEquals(0, ocrAnchorLost.newlyQueuedCount)
         assertEquals(LiveReceptionStatus.PAUSED, ocrAnchorLost.status)
@@ -387,6 +404,7 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
             ),
             WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 55, nowMs = 30_100L),
+            explicitOneTimeUserConsent = true,
         )
         engine.beginOcrConsentSuspension(expectedWindowId = 55, nowMs = 30_200L)
         assertFalse(
@@ -404,6 +422,7 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
             ),
             WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 55, nowMs = 31_000L),
+            explicitOneTimeUserConsent = true,
         )
         engine.beginOcrConsentSuspension(expectedWindowId = 55, nowMs = 31_100L)
         assertFalse(
@@ -421,6 +440,7 @@ class WeChatOcrLiveVerificationTest {
                 OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
             ),
             WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 55, nowMs = 32_000L),
+            explicitOneTimeUserConsent = true,
         )
         engine.beginOcrConsentSuspension(expectedWindowId = 55, nowMs = 32_100L)
         engine.onScreenLockedOrOff()
@@ -443,5 +463,181 @@ class WeChatOcrLiveVerificationTest {
             nowMs = 32_300L,
         )
         assertEquals("SCREEN_LOCKED", lockDenied.errorCode)
+    }
+
+    @Test
+    fun ocrConsentModeNeverInferredFromUnconsentedCacheOrA11y() {
+        val engine = newGuardEngine()
+        val liveEngine = WeChatLiveReceptionEngine()
+
+        engine.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "林女士", nowMs = 40_000L)
+        val unconsentedMe = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("客服主号", intArrayOf(240, 150, 520, 205)),
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(240, 220, 700, 265)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 40_100L),
+        )
+        assertFalse(unconsentedMe.ok)
+        assertEquals("SCREEN_CONSENT_REQUIRED", unconsentedMe.errorCode)
+        assertNull(unconsentedMe.eventPayload)
+
+        engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("客服主号", intArrayOf(240, 150, 520, 205)),
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(240, 220, 700, 265)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 40_200L),
+            explicitOneTimeUserConsent = true,
+        )
+        engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("你好", intArrayOf(150, 230, 420, 290)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 40_300L),
+            explicitOneTimeUserConsent = true,
+        )
+        val unconsentedProfile = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(280, 150, 520, 200)),
+                OcrLineBlock("微信号：wxid_lin_cust88", intArrayOf(280, 220, 720, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 40_400L),
+            explicitOneTimeUserConsent = false,
+        )
+        assertFalse(unconsentedProfile.ok)
+        assertEquals("SCREEN_CONSENT_REQUIRED", unconsentedProfile.errorCode)
+        assertNull(unconsentedProfile.eventPayload)
+
+        val consentedProfile = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(280, 150, 520, 200)),
+                OcrLineBlock("微信号：wxid_lin_cust88", intArrayOf(280, 220, 720, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 40_500L),
+            explicitOneTimeUserConsent = true,
+        )
+        assertTrue(consentedProfile.ok)
+        assertEquals("explicit_one_time_user_consent", consentedProfile.eventPayload!!.getString("capture_consent_mode"))
+
+        engine.confirmServerContactVerification(
+            localVerificationId = consentedProfile.session!!.verificationId,
+            serverVerificationId = "ctv_srv_ocr_consent",
+            subscriptionId = "sub_primary_1",
+            bindingVersion = 2,
+        )
+
+        val unconsentedBaseline = liveEngine.enableFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("你好", intArrayOf(150, 230, 420, 290)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 40_600L),
+            guardDecision = engine.checkScreenshotAllowed(40_600L),
+            contactSession = engine.getActiveVerifiedContact(40_600L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 40_600L,
+            explicitOneTimeUserConsent = false,
+        )
+        assertEquals(LiveReceptionStatus.IDLE, unconsentedBaseline.status)
+        assertEquals("SCREEN_CONSENT_REQUIRED", unconsentedBaseline.errorCode)
+
+        val consentedBaseline = liveEngine.enableFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("你好", intArrayOf(150, 230, 420, 290)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 40_700L),
+            guardDecision = engine.checkScreenshotAllowed(40_700L),
+            contactSession = engine.getActiveVerifiedContact(40_700L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 40_700L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, consentedBaseline.status)
+        engine.markActiveContactChatEnteredFromOcr(40_700L)
+        engine.setLiveReceptionContinuity(true)
+
+        val unconsentedStep = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("你好", intArrayOf(150, 230, 420, 290)),
+                OcrLineBlock("未授权缓存新消息", intArrayOf(150, 330, 560, 390)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 40_800L),
+            guardDecision = engine.checkScreenshotAllowed(40_800L),
+            contactSession = engine.getActiveVerifiedContact(40_800L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 40_800L,
+            explicitOneTimeUserConsent = false,
+        )
+        assertEquals("SCREEN_CONSENT_REQUIRED", unconsentedStep.errorCode)
+        assertEquals(0, liveEngine.getPendingCount())
+        assertNull(liveEngine.peekNextPending())
+
+        val a11yPollWithNodes = liveEngine.step(
+            input = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowId = 91,
+                nodeCount = 3,
+                nodes = listOf(
+                    UiNodeSummary(1, "TextView", "", "林女士", "", intArrayOf(380, 55, 620, 110), emptyList()),
+                    UiNodeSummary(2, "TextView", "", "你好", "", intArrayOf(150, 230, 420, 290), emptyList()),
+                    UiNodeSummary(3, "TextView", "", "无障碍不得推断OCR授权", "", intArrayOf(150, 330, 560, 390), emptyList()),
+                ),
+                nowMs = 40_900L,
+            ),
+            guardDecision = engine.checkScreenshotAllowed(40_900L),
+            contactSession = engine.getActiveVerifiedContact(40_900L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 40_900L,
+        )
+        assertEquals(0, a11yPollWithNodes.newlyQueuedCount)
+        assertNull(liveEngine.peekNextPending())
+
+        val missingOcrConsentWire = LiveInboundMessage(
+            sourceMsgId = "m1",
+            dedupeKey = "d1",
+            contentText = "hi",
+            occurredAtIso = "2026-12-21T01:50:00Z",
+            occurredAtMs = 41_000L,
+            observedHeaderTitle = "林女士",
+            verifiedWechatId = "wxid_cs_primary",
+            stableContactId = "wxid_lin_cust88",
+            roleWire = "customer",
+            subscriptionId = "sub_primary_1",
+            bindingVersion = 2,
+            contactVerificationId = "ctv_srv_ocr_consent",
+            sourceProof = SOURCE_PROOF_OCR_LIVE_CHAT,
+            captureConsentMode = "",
+        ).toWirePayload()
+        assertFalse(missingOcrConsentWire.has("capture_consent_mode"))
+
+        val a11ySpoofWire = LiveInboundMessage(
+            sourceMsgId = "m2",
+            dedupeKey = "d2",
+            contentText = "hi",
+            occurredAtIso = "2026-12-21T01:50:01Z",
+            occurredAtMs = 41_001L,
+            observedHeaderTitle = "林女士",
+            verifiedWechatId = "wxid_cs_primary",
+            stableContactId = "wxid_lin_cust88",
+            roleWire = "customer",
+            subscriptionId = "sub_primary_1",
+            bindingVersion = 2,
+            contactVerificationId = "ctv_srv_a11y",
+            sourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT,
+            captureConsentMode = "explicit_one_time_user_consent",
+        ).toWirePayload()
+        assertFalse(a11ySpoofWire.has("capture_consent_mode"))
     }
 }

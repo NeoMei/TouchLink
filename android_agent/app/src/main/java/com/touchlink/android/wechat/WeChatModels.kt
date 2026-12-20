@@ -225,6 +225,7 @@ data class VerifiedContactSession(
     val subscriptionId: String = "",
     val bindingVersion: Int? = null,
     val chatEntered: Boolean = false,
+    val captureConsentMode: String = "",
 )
 
 enum class LiveReceptionStatus(val labelZh: String) {
@@ -248,6 +249,7 @@ data class LiveInboundMessage(
     val contactVerificationId: String,
     val delivered: Boolean = false,
     val sourceProof: String = SOURCE_PROOF_A11Y_LIVE_CHAT,
+    val captureConsentMode: String = "",
 ) {
     fun toWirePayload(): JSONObject = JSONObject().apply {
         if (subscriptionId.isNotBlank()) {
@@ -265,6 +267,11 @@ data class LiveInboundMessage(
         put("role", roleWire)
         put("observed_header_title", observedHeaderTitle)
         put("source_proof", sourceProof)
+        if (sourceProof == SOURCE_PROOF_OCR_LIVE_CHAT &&
+            captureConsentMode == "explicit_one_time_user_consent"
+        ) {
+            put("capture_consent_mode", captureConsentMode)
+        }
         put("source_msg_id", sourceMsgId)
         put("content_text", contentText)
         put("occurred_at", occurredAtIso)

@@ -268,12 +268,20 @@ class WeChatLiveReceptionEngine {
         wsOnline: Boolean,
         screenUnlocked: Boolean,
         nowMs: Long = input.nowMs,
+        explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult = synchronized(lock) {
         if (!screenUnlocked) {
             return pauseAndResetOnInvalidLocked(
                 "屏幕已锁定或熄屏，无法开启实时接待，请在解锁并核验后重试",
                 "SCREEN_LOCKED",
                 invalidateSession = false,
+            )
+        }
+        if (!explicitOneTimeUserConsent) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = "SCREEN_CONSENT_REQUIRED",
+                messageZh = "本机屏幕识字建立实时基线必须经过本次系统单次明确授权",
             )
         }
         if (!wsOnline) {
@@ -411,7 +419,7 @@ class WeChatLiveReceptionEngine {
             )
         }
 
-        if (activeOcrMode && !WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)) {
+        if (activeOcrMode) {
             if (!wsOnline) {
                 status = LiveReceptionStatus.PAUSED
                 lastErrorCode = "WS_OFFLINE"
@@ -493,7 +501,8 @@ class WeChatLiveReceptionEngine {
             parsed = parsed,
             sess = sess,
             nowMs = nowMs,
-            sourceProof = activeSourceProof,
+            sourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT,
+            captureConsentMode = "",
         )
     }
 
@@ -505,6 +514,7 @@ class WeChatLiveReceptionEngine {
         wsOnline: Boolean,
         screenUnlocked: Boolean,
         nowMs: Long = input.nowMs,
+        explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult = synchronized(lock) {
         if (status == LiveReceptionStatus.IDLE) {
             return LiveReceptionStepResult(
@@ -513,6 +523,15 @@ class WeChatLiveReceptionEngine {
                 deliveredCount = deliveredCount,
                 errorCode = "LIVE_NOT_ACTIVE",
                 messageZh = "尚未建立私聊实时基线，请先返回已核验私聊并点「接待」",
+            )
+        }
+        if (!explicitOneTimeUserConsent) {
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = "SCREEN_CONSENT_REQUIRED",
+                messageZh = "本机屏幕识字采集增量必须经过本次系统单次明确授权",
             )
         }
         if (!screenUnlocked) {
@@ -612,6 +631,7 @@ class WeChatLiveReceptionEngine {
             sess = sess,
             nowMs = nowMs,
             sourceProof = SOURCE_PROOF_OCR_LIVE_CHAT,
+            captureConsentMode = if (explicitOneTimeUserConsent) "explicit_one_time_user_consent" else "",
         )
     }
 
@@ -631,6 +651,7 @@ class WeChatLiveReceptionEngine {
         sess: VerifiedContactSession,
         nowMs: Long,
         sourceProof: String,
+        captureConsentMode: String = "",
     ): LiveReceptionStepResult {
         val visiblePairs = parsed.items.mapNotNull { item ->
             toAnchorToken(item)?.let { tok -> tok to item }
@@ -684,6 +705,14 @@ class WeChatLiveReceptionEngine {
         val verifyHash = sha256Hex(sess.serverVerificationId).take(8)
         val occurredAtIso = Instant.ofEpochMilli(nowMs).toString()
 
+        val resolvedConsentMode = if (
+            sourceProof == SOURCE_PROOF_OCR_LIVE_CHAT &&
+            captureConsentMode == "explicit_one_time_user_consent"
+        ) {
+            "explicit_one_time_user_consent"
+        } else {
+            ""
+        }
         for ((token, item) in newItems) {
             appendAnchorLocked(token)
             if (token.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
@@ -718,6 +747,7 @@ class WeChatLiveReceptionEngine {
                     contactVerificationId = sess.serverVerificationId,
                     delivered = false,
                     sourceProof = sourceProof,
+                    captureConsentMode = resolvedConsentMode,
                 )
             )
             newlyQueued++
