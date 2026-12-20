@@ -924,6 +924,39 @@ async def test_operator_relay_ambiguous_offline_unknown_and_rebind_invalidates(r
     )
     assert rebind_r.status_code == 200
     assert rebind_r.json()["invalidated_handle_count"] >= 1
+    assert rebind_r.json()["operator_relay"]["binding_state"] == "unbound"
+    assert rebind_r.json()["operator_relay"]["identity_confidence"] == "unverified"
+
+    unbound_after_rebind = (
+        await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/inbound",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "text": "回 038 换绑后未重新配对",
+                "sender_display_name": "王经理",
+                "sender_wechat_id": "wxid_li_mgr",
+                "device_id": "dev-cs-01",
+                "clone_slot": "primary",
+                "source_msg_id": "amb_rebind_unbound_1",
+                "identity_confidence": "simulated",
+            },
+        )
+    ).json()
+    assert unbound_after_rebind["ok"] is False
+    assert unbound_after_rebind["error_code"] == "OPERATOR_UNBOUND"
+
+    await c.put(
+        "/api/v1/services/wechat-cs/operator-relay/config",
+        headers=hdr,
+        json={
+            "subscription_id": sub_id,
+            "operator_wechat_id": "wxid_li_mgr",
+            "binding_state": "bound",
+            "identity_confidence": "simulated",
+            "allow_simulated_identity": True,
+        },
+    )
 
     stale_after_rebind = (
         await c.post(

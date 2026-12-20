@@ -36,6 +36,7 @@ from app.db.models import (
 )
 from app.gateway.ws_hub import RpcCallError
 from app.main import create_app
+from app.services.wechat_operator_relay import issue_relay_handle
 
 
 def _resolve_pg_bin_pair() -> tuple[str, str]:
@@ -460,5 +461,247 @@ async def test_ws_overlapping_notifications_ordered_no_seq_collision_and_old_ses
             assert new_phone.received_rpcs == []
         finally:
             await new_phone.close()
+    finally:
+        await phone.close()
+
+
+@pytest.mark.asyncio
+async def test_operator_account_change_clears_verified_device_and_requires_repairing_pg(pg_reg_env):
+    c: httpx.AsyncClient = pg_reg_env["client"]
+    hdr = pg_reg_env["hdr"]
+    mcp_hdr = pg_reg_env["mcp_hdr"]
+    sub_id = pg_reg_env["sub_id"]
+    db = pg_reg_env["db"]
+    ws_hub = pg_reg_env["ws_hub"]
+
+    await c.put(
+        "/api/v1/services/wechat-cs/operator-relay/config",
+        headers=hdr,
+        json={"subscription_id": sub_id, "enabled": True, "allow_simulated_identity": False},
+    )
+
+    phone = _SimRelayPhone(pg_reg_env["ws_url"], "dev-pg-reg-01", pg_reg_env["real_tok"], _real_caps())
+    phone.contacts["wxid_wang_mgr"] = ("王经理", "wxid_wang_mgr")
+    phone.contacts["wxid_li_mgr"] = ("李经理", "wxid_li_mgr")
+    phone.contacts["wxid_cust_a"] = ("林女士", "wxid_cust_a")
+    await phone.connect()
+    try:
+        pair1 = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/pairings",
+                headers=mcp_hdr,
+                json={"subscription_id": sub_id, "expected_operator_display_name": "王经理"},
+            )
+        ).json()
+        p1_code = pair1["pairing_code"]
+        p1_id = pair1["pairing"]["id"]
+
+        ctv1 = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "manager",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "王经理",
+                    "pairing_code": p1_code,
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_p1_wang",
+                },
+                req_id="ctv_p1_wang",
+            )
+        )["result"]
+        assert ctv1["ok"] is True
+        old_op_ctv_id = ctv1["contact_verification_id"]
+
+        tn1 = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/notices",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "kind": "binding_test_notice",
+                    "text": "首次配对测试提醒",
+                    "client_request_id": "tn_p1_wang",
+                },
+            )
+        ).json()
+        assert tn1["ok"] is True
+
+        conf1 = (
+            await c.post(
+                f"/api/v1/services/wechat-cs/operator-relay/pairings/{p1_id}/confirm",
+                headers=mcp_hdr,
+                json={"subscription_id": sub_id, "admin_confirmed_receipt": True},
+            )
+        ).json()
+        assert conf1["ok"] is True
+        assert conf1["operator_relay"]["identity_confidence"] == "verified_device"
+        assert conf1["operator_relay"]["stable_contact_id_verified"] is True
+        assert conf1["operator_relay"]["binding_state"] == "bound"
+
+        stale_pair_pre = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/pairings",
+                headers=mcp_hdr,
+                json={"subscription_id": sub_id, "expected_operator_display_name": "临时未完成"},
+            )
+        ).json()["pairing"]["id"]
+
+        bad_self_verify = await c.put(
+            "/api/v1/services/wechat-cs/operator-relay/config",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "operator_wechat_id": "wxid_li_mgr",
+                "identity_confidence": "verified_device",
+            },
+        )
+        assert bad_self_verify.status_code == 400
+        assert "DEVICE_VERIFICATION_REQUIRED" in bad_self_verify.text
+
+        rebind = await c.put(
+            "/api/v1/services/wechat-cs/operator-relay/config",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "operator_wechat_id": "wxid_li_mgr",
+                "operator_display_name": "李经理",
+                "binding_state": "bound",
+            },
+        )
+        assert rebind.status_code == 200
+        op_cfg = rebind.json()["operator_relay"]
+        assert op_cfg["identity_confidence"] == "unverified"
+        assert op_cfg["stable_contact_id_verified"] is False
+        assert op_cfg["binding_state"] == "unbound"
+        assert ws_hub.get_wechat_contact_verification("dev-pg-reg-01", old_op_ctv_id) is None
+
+        async with db.session_factory() as session:
+            stale_row = await session.get(WeChatCsOperatorPairing, stale_pair_pre)
+            assert stale_row is not None
+            assert stale_row.status == "invalidated"
+            sub = await session.get(ServiceSubscription, sub_id)
+            assert sub is not None
+            with pytest.raises(ValueError, match="OPERATOR_UNBOUND"):
+                await issue_relay_handle(session, sub=sub, customer_name="林女士")
+
+        old_conf_replay = await c.post(
+            f"/api/v1/services/wechat-cs/operator-relay/pairings/{p1_id}/confirm",
+            headers=mcp_hdr,
+            json={"subscription_id": sub_id, "admin_confirmed_receipt": True},
+        )
+        assert old_conf_replay.status_code == 409
+        assert "PAIRING_INVALIDATED" in old_conf_replay.text
+
+        notice_blocked = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/notices",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "kind": "handoff_notice",
+                "text": "换号后未重新配对不得发送",
+                "client_request_id": "notice_after_rebind_blocked",
+            },
+        )
+        assert notice_blocked.status_code in (400, 409)
+        assert "OPERATOR_UNBOUND" in notice_blocked.text
+
+        live_old_ctv = (
+            await phone.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": int(rebind.json()["binding_version"]),
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_wang_mgr",
+                    "role": "operator",
+                    "observed_header_title": "王经理",
+                    "source_proof": "a11y_verified_live_chat",
+                    "source_msg_id": "live_after_rebind_old",
+                    "content_text": "接管 001",
+                    "occurred_at": "2026-12-21T01:55:00Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "live_after_rebind_old",
+                    "contact_verification_id": old_op_ctv_id,
+                },
+                req_id="live_after_rebind_old",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert live_old_ctv["ok"] is False
+        assert live_old_ctv["error_code"] == "CONTACT_VERIFICATION_INVALID"
+
+        pair2 = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/pairings",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "expected_operator_display_name": "李经理",
+                    "expected_operator_wechat_id": "wxid_li_mgr",
+                },
+            )
+        ).json()
+        ctv2 = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "manager",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "stable_contact_id": "wxid_li_mgr",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "李经理",
+                    "pairing_code": pair2["pairing_code"],
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_p2_li",
+                },
+                req_id="ctv_p2_li",
+            )
+        )["result"]
+        assert ctv2["ok"] is True
+
+        tn2 = (
+            await c.post(
+                "/api/v1/services/wechat-cs/operator-relay/notices",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "kind": "binding_test_notice",
+                    "text": "李经理重新配对测试提醒",
+                    "client_request_id": "tn_p2_li",
+                },
+            )
+        ).json()
+        assert tn2["ok"] is True
+
+        conf2 = (
+            await c.post(
+                f"/api/v1/services/wechat-cs/operator-relay/pairings/{pair2['pairing']['id']}/confirm",
+                headers=mcp_hdr,
+                json={"subscription_id": sub_id, "admin_confirmed_receipt": True},
+            )
+        ).json()
+        assert conf2["ok"] is True
+        assert conf2["operator_relay"]["operator_wechat_id"] == "wxid_li_mgr"
+        assert conf2["operator_relay"]["identity_confidence"] == "verified_device"
+        assert conf2["operator_relay"]["stable_contact_id_verified"] is True
+        assert conf2["operator_relay"]["binding_state"] == "bound"
     finally:
         await phone.close()

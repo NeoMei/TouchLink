@@ -402,6 +402,7 @@ async def update_operator_relay_config(
     identity_confidence: str | None = None,
     allow_simulated_identity: bool | None = None,
     default_handle_ttl_sec: int | None = None,
+    ws_hub=None,
 ) -> tuple[dict[str, Any], bool, int]:
     """
     Updates the single operator WeChat binding on a CS subscription.
@@ -417,6 +418,23 @@ async def update_operator_relay_config(
         updated["operator_display_name"] = operator_display_name.strip()
     if operator_wechat_id is not None:
         updated["operator_wechat_id"] = operator_wechat_id.strip()
+    if allow_simulated_identity is not None:
+        if bool(allow_simulated_identity) and settings.is_prod:
+            raise ValueError("SIMULATED_IDENTITY_FORBIDDEN: 生产环境严禁启用模拟身份认证")
+        updated["allow_simulated_identity"] = bool(allow_simulated_identity)
+
+    had_existing_operator = bool(
+        cur["operator_id"]
+        or cur["operator_wechat_id"]
+        or cur["operator_display_name"]
+        or cur.get("identity_confidence") == "verified_device"
+        or cur.get("stable_contact_id_verified")
+    )
+    operator_account_changed = (
+        updated["operator_id"] != cur["operator_id"]
+        or updated["operator_wechat_id"] != cur["operator_wechat_id"]
+        or updated["operator_display_name"] != cur["operator_display_name"]
+    )
     if binding_state is not None:
         if binding_state not in ("unbound", "bound", "revoked"):
             raise ValueError(f"Unsupported binding_state: {binding_state}")
@@ -424,28 +442,39 @@ async def update_operator_relay_config(
     if identity_confidence is not None:
         if identity_confidence not in ("unverified", "simulated", "verified_device"):
             raise ValueError(f"Unsupported identity_confidence: {identity_confidence}")
-        if identity_confidence == "verified_device" and cur.get("identity_confidence") != "verified_device":
+        if identity_confidence == "verified_device" and (
+            operator_account_changed or cur.get("identity_confidence") != "verified_device"
+        ):
             raise ValueError("DEVICE_VERIFICATION_REQUIRED: 禁止通过控制台接口自报 verified_device，必须由设备端配对与联系人证据核验")
         updated["identity_confidence"] = identity_confidence
-    if updated.get("identity_confidence") != "verified_device" or updated.get("operator_wechat_id") != cur.get("operator_wechat_id"):
-        if updated.get("identity_confidence") != "verified_device":
-            updated["stable_contact_id_verified"] = False
-    if allow_simulated_identity is not None:
-        if bool(allow_simulated_identity) and settings.is_prod:
-            raise ValueError("SIMULATED_IDENTITY_FORBIDDEN: 生产环境严禁启用模拟身份认证")
-        updated["allow_simulated_identity"] = bool(allow_simulated_identity)
+
+    if operator_account_changed:
+        updated["stable_contact_id_verified"] = False
+        if identity_confidence == "simulated" and updated.get("allow_simulated_identity") and not settings.is_prod:
+            updated["identity_confidence"] = "simulated"
+        else:
+            updated["identity_confidence"] = "unverified"
+            if had_existing_operator or binding_state != "bound":
+                updated["binding_state"] = "revoked" if binding_state == "revoked" else "unbound"
+    elif updated.get("binding_state") in ("unbound", "revoked"):
+        updated["stable_contact_id_verified"] = False
+        updated["identity_confidence"] = "unverified"
+    elif updated.get("identity_confidence") != "verified_device":
+        updated["stable_contact_id_verified"] = False
+
     if updated.get("identity_confidence") == "simulated" and not updated.get("allow_simulated_identity"):
         updated["identity_confidence"] = "unverified"
+    if had_existing_operator and operator_account_changed and updated.get("identity_confidence") == "unverified" and updated.get("binding_state") == "bound":
+        updated["binding_state"] = "unbound"
     if default_handle_ttl_sec is not None:
         updated["default_handle_ttl_sec"] = max(60, int(default_handle_ttl_sec))
     updated["quote_routing_enabled"] = False
 
     binding_changed = (
-        updated["operator_id"] != cur["operator_id"]
-        or updated["operator_wechat_id"] != cur["operator_wechat_id"]
-        or updated["operator_display_name"] != cur["operator_display_name"]
+        operator_account_changed
         or updated["binding_state"] != cur["binding_state"]
         or updated["identity_confidence"] != cur["identity_confidence"]
+        or bool(updated["stable_contact_id_verified"]) != bool(cur.get("stable_contact_id_verified", False))
         or updated["enabled"] != cur["enabled"]
     )
     invalidated = 0
@@ -457,6 +486,23 @@ async def update_operator_relay_config(
             subscription_id=sub.id,
             reason="操作员绑定已变更，旧短号句柄已作废",
         )
+        if operator_account_changed or updated["binding_state"] != "bound" or updated["identity_confidence"] != "verified_device":
+            stale_pairings = list(
+                (
+                    await session.execute(
+                        select(WeChatCsOperatorPairing).where(
+                            WeChatCsOperatorPairing.subscription_id == sub.id,
+                            WeChatCsOperatorPairing.status.in_(("pending", "device_verified", "blocked_unverified")),
+                        )
+                    )
+                ).scalars().all()
+            )
+            now = utcnow()
+            for pairing_row in stale_pairings:
+                pairing_row.status = "invalidated"
+                pairing_row.updated_at = now
+        if ws_hub is not None:
+            ws_hub.clear_wechat_verifications(subscription_id=sub.id)
 
     channel_cfg = dict(sub.channel_config_json or {})
     channel_cfg["operator_relay"] = updated
@@ -1143,7 +1189,9 @@ async def confirm_operator_pairing(
     if row is None or row.subscription_id != sub.id:
         raise ValueError("PAIRING_NOT_FOUND")
     if row.status == "confirmed":
-        return row, cfg, 0
+        if cfg["binding_state"] == "bound" and cfg["operator_wechat_id"] == row.observed_sender_wechat_id:
+            return row, cfg, 0
+        raise ValueError("PAIRING_INVALIDATED: 经理账号或绑定状态已变更，旧配对记录已作废，请重新配对")
     if row.status != "device_verified":
         raise ValueError(f"PAIRING_NOT_VERIFIED: 当前配对状态为 {row.status}，{row.verification_gap or '尚未完成设备联系人核验'}")
     if int(row.binding_version or 1) != int(sub.binding_version or 1):

@@ -2904,6 +2904,7 @@ async def put_wechat_cs_operator_relay_config(
                 identity_confidence=req.identity_confidence,
                 allow_simulated_identity=req.allow_simulated_identity,
                 default_handle_ttl_sec=req.default_handle_ttl_sec,
+                ws_hub=request.app.state.ws_hub,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
