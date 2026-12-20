@@ -418,6 +418,9 @@ export function WeChatCsPanel({
 
   const loadWorkspace = async (silent = false, targetSubId = selectedSubIdRef.current) => {
     const requestedSubId = targetSubId
+    if (requestedSubId !== activeSubIdRef.current) {
+      return
+    }
     if (silent) {
       if (pendingForegroundSeqRef.current !== null) return
       if (!requestedSubId || hydratedSubIdRef.current !== requestedSubId || activeSubIdRef.current !== requestedSubId) {
@@ -886,6 +889,7 @@ export function WeChatCsPanel({
     sbStatus && sbStatus.subscription_id === effectiveCardSubId
       ? sbStatus
       : null
+  const renderEpoch = instanceEpochRef.current
   const isFormReady = Boolean(
     effectiveCardSubId && hydratedSubId === effectiveCardSubId && sub.id === effectiveCardSubId,
   )
@@ -2549,25 +2553,31 @@ export function WeChatCsPanel({
       {showRuleModal && (
         <RuleEditorModal
           initial={editingRule}
-          subscriptionId={selectedSubId}
+          subscriptionId={effectiveCardSubId}
           blueprints={ws.blueprints || []}
           onClose={() => setShowRuleModal(false)}
           onSaved={() => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowRuleModal(false)
             notify(editingRule ? '规则已更新' : '新话术/动作规则已创建')
-            loadWorkspace(false, selectedSubId)
+            loadWorkspace(false, effectiveCardSubId)
           }}
         />
       )}
 
       {showImportModal && (
         <RuleImportModal
-          subscriptionId={selectedSubId}
+          subscriptionId={effectiveCardSubId}
           onClose={() => setShowImportModal(false)}
           onImported={(count) => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowImportModal(false)
             notify(`已成功导入 ${count} 条话术/动作规则`)
-            loadWorkspace(false, selectedSubId)
+            loadWorkspace(false, effectiveCardSubId)
           }}
           notify={notify}
         />
@@ -2576,12 +2586,15 @@ export function WeChatCsPanel({
       {showAddCustModal && (
         <CustomerEditorModal
           initial={editingCust}
-          subscriptionId={selectedSubId}
+          subscriptionId={effectiveCardSubId}
           onClose={() => setShowAddCustModal(false)}
           onSaved={() => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowAddCustModal(false)
             notify(editingCust ? '客户状态已更新' : '客户记录已保存')
-            loadWorkspace(false, selectedSubId)
+            loadWorkspace(false, effectiveCardSubId)
           }}
         />
       )}
@@ -2591,6 +2604,9 @@ export function WeChatCsPanel({
           deviceOptions={deviceOptions}
           onClose={() => setShowNewInstanceModal(false)}
           onCreated={(newSubId, token) => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowNewInstanceModal(false)
             switchInstance(newSubId)
             if (token) setFreshMcpToken(token)
@@ -2607,6 +2623,9 @@ export function WeChatCsPanel({
           defaultSubscriptionId={effectiveCardSubId}
           onClose={() => setShowSuperBotsModal(false)}
           onCompleted={(nextSubId) => {
+            if (instanceEpochRef.current !== renderEpoch || activeSubIdRef.current !== effectiveCardSubId) {
+              return
+            }
             setShowSuperBotsModal(false)
             onClearSuperBotsCode?.()
             const targetId = nextSubId || activeSubIdRef.current
@@ -2659,9 +2678,20 @@ function RuleEditorModal({
   const [notifyWebhook, setNotifyWebhook] = useState(String(initParams.notify_webhook || ''))
   const [notifyEmail, setNotifyEmail] = useState(String(initParams.notify_email || ''))
   const [saving, setSaving] = useState(false)
+  const mountedRef = useRef(true)
+  const submitSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      submitSeqRef.current += 1
+    }
+  }, [])
 
   const submit = async () => {
     if (!name.trim()) return
+    const seq = ++submitSeqRef.current
     setSaving(true)
     try {
       const actionParams: Record<string, any> = {}
@@ -2690,9 +2720,12 @@ function RuleEditorModal({
       }
       if (initial) await api.updateWeChatCsRule(initial.id, payload)
       else await api.createWeChatCsRule(payload, subscriptionId)
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       onSaved()
     } finally {
-      setSaving(false)
+      if (mountedRef.current && submitSeqRef.current === seq) {
+        setSaving(false)
+      }
     }
   }
 
@@ -2867,8 +2900,19 @@ function RuleImportModal({
   const [rawJson, setRawJson] = useState('')
   const [replaceExisting, setReplaceExisting] = useState(false)
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+  const submitSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      submitSeqRef.current += 1
+    }
+  }, [])
 
   const handleImport = async () => {
+    const seq = ++submitSeqRef.current
     setBusy(true)
     try {
       const parsed = JSON.parse(rawJson)
@@ -2878,11 +2922,15 @@ function RuleImportModal({
         return
       }
       const res = await api.importWeChatCsRules(list, replaceExisting, subscriptionId)
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       onImported(res.imported_count)
     } catch (e: any) {
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       notify(e.message || '解析或导入 JSON 失败')
     } finally {
-      setBusy(false)
+      if (mountedRef.current && submitSeqRef.current === seq) {
+        setBusy(false)
+      }
     }
   }
 
@@ -2947,9 +2995,20 @@ function CustomerEditorModal({
   const [reason, setReason] = useState(initial?.takeover_reason || '')
   const [tagsText, setTagsText] = useState((initial?.tags || []).join('，'))
   const [saving, setSaving] = useState(false)
+  const mountedRef = useRef(true)
+  const submitSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      submitSeqRef.current += 1
+    }
+  }, [])
 
   const submit = async () => {
     if (!customerName.trim()) return
+    const seq = ++submitSeqRef.current
     setSaving(true)
     try {
       const tags = splitTokens(tagsText)
@@ -2969,9 +3028,12 @@ function CustomerEditorModal({
           tags,
         })
       }
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       onSaved()
     } finally {
-      setSaving(false)
+      if (mountedRef.current && submitSeqRef.current === seq) {
+        setSaving(false)
+      }
     }
   }
 
@@ -3067,12 +3129,23 @@ function CreateInstanceModal({
   const [deviceId, setDeviceId] = useState('')
   const [mode, setMode] = useState<'hybrid' | 'external_mcp' | 'official_agent'>('external_mcp')
   const [saving, setSaving] = useState(false)
+  const mountedRef = useRef(true)
+  const submitSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      submitSeqRef.current += 1
+    }
+  }, [])
 
   const submit = async () => {
     if (!accountLabel.trim() && !wechatAccountName.trim()) {
       notify('请填写实例显示名称或微信客服昵称')
       return
     }
+    const seq = ++submitSeqRef.current
     setSaving(true)
     try {
       const res = await api.createWeChatCsInstance({
@@ -3084,11 +3157,15 @@ function CreateInstanceModal({
         mode,
         external_reply_only: mode === 'external_mcp',
       })
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       onCreated(res.subscription.id, res.new_mcp_token)
     } catch (e: any) {
+      if (!mountedRef.current || submitSeqRef.current !== seq) return
       notify(e.message || '创建客服实例失败')
     } finally {
-      setSaving(false)
+      if (mountedRef.current && submitSeqRef.current === seq) {
+        setSaving(false)
+      }
     }
   }
 
@@ -3246,7 +3323,7 @@ function SuperBotsConsentModal({
     setChosenSubId('')
     try {
       const res = await api.getSuperBotsConsent(clean)
-      if (seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
+      if (!mountedRef.current || seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
         return
       }
       const responseCode = normalizeConsentCode(res.user_code || '')
@@ -3268,14 +3345,14 @@ function SuperBotsConsentModal({
         setChosenSubId('')
       }
     } catch (e: any) {
-      if (seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
+      if (!mountedRef.current || seq !== requestSeqRef.current || currentCodeRef.current !== clean) {
         return
       }
       setCtx(null)
       setChosenSubId('')
       setErrMsg(e.message || '查询授权请求失败')
     } finally {
-      if (seq === requestSeqRef.current && currentCodeRef.current === clean) {
+      if (mountedRef.current && seq === requestSeqRef.current && currentCodeRef.current === clean) {
         setLoading(false)
       }
     }
