@@ -3010,37 +3010,53 @@ async def issue_wechat_cs_operator_relay_handle(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ):
-    from app.services.wechat_operator_relay import get_operator_relay_config, issue_relay_handle, serialize_relay_session
+    from contextlib import nullcontext
+    from sqlalchemy import text
+    from app.services.wechat_operator_relay import (
+        get_operator_relay_config,
+        issue_relay_handle,
+        issue_relay_handle_serial_lock,
+        serialize_relay_session,
+    )
 
     sub, _ = await _authenticate_channel_sub(
         request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
     )
     if not (req.customer_name.strip() or req.customer_ref.strip() or req.stable_contact_id.strip()):
         raise HTTPException(status_code=422, detail="customer_name or customer_ref is required")
-    async with request.app.state.db.session_factory() as session:
-        fresh = await session.get(ServiceSubscription, sub.id)
-        if fresh is None:
-            raise HTTPException(status_code=404, detail="Subscription not found")
-        if not get_operator_relay_config(fresh)["enabled"]:
-            raise HTTPException(status_code=409, detail="OPERATOR_RELAY_DISABLED: 人工微信中继功能默认关闭")
-        try:
-            row = await issue_relay_handle(
-                session,
-                sub=fresh,
-                customer_name=req.customer_name,
-                customer_ref=req.customer_ref,
-                stable_contact_id=req.stable_contact_id,
-                is_group=req.is_group,
-                round_seq_hint=req.round_seq_hint,
-                ttl_sec=req.ttl_sec,
-                client_request_id=req.client_request_id,
-                pause_customer=req.pause_customer,
-                reason=req.reason,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc))
-        await session.commit()
-        return {"ok": True, "handle": serialize_relay_session(row)}
+    db = request.app.state.db
+    dialect = db.engine.dialect.name
+    lock_cm = issue_relay_handle_serial_lock(f"{id(db)}:{sub.id}") if dialect == "sqlite" else nullcontext()
+    async with lock_cm:
+        async with db.session_factory() as session:
+            if dialect == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            stmt = select(ServiceSubscription).where(ServiceSubscription.id == sub.id)
+            if dialect != "sqlite":
+                stmt = stmt.with_for_update()
+            fresh = (await session.execute(stmt)).scalar_one_or_none()
+            if fresh is None:
+                raise HTTPException(status_code=404, detail="Subscription not found")
+            if not get_operator_relay_config(fresh)["enabled"]:
+                raise HTTPException(status_code=409, detail="OPERATOR_RELAY_DISABLED: 人工微信中继功能默认关闭")
+            try:
+                row = await issue_relay_handle(
+                    session,
+                    sub=fresh,
+                    customer_name=req.customer_name,
+                    customer_ref=req.customer_ref,
+                    stable_contact_id=req.stable_contact_id,
+                    is_group=req.is_group,
+                    round_seq_hint=req.round_seq_hint,
+                    ttl_sec=req.ttl_sec,
+                    client_request_id=req.client_request_id,
+                    pause_customer=req.pause_customer,
+                    reason=req.reason,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+            await session.commit()
+            return {"ok": True, "handle": serialize_relay_session(row)}
 
 
 class IssueOperatorPairingRequest(BaseModel):

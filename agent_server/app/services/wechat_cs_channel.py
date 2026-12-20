@@ -1337,19 +1337,41 @@ async def execute_idempotent_outbound_send(
             }
 
         from app.config import settings
+        from app.services.wechat_cs_superbots import has_active_superbots_grant, has_pending_superbots_approval
+        from app.services.wechat_operator_relay import get_operator_relay_config
 
-        dev_row = await session.get(Device, db_sub.bound_device_id) if db_sub.bound_device_id else None
+        dev_id_str = (db_sub.bound_device_id or "").strip()
+        dev_row = await session.get(Device, dev_id_str) if dev_id_str else None
         cfg_strict = bool((db_sub.channel_config_json or {}).get("strict_stable_contact_outbound"))
+        relay_cfg = get_operator_relay_config(db_sub)
         relay_verified = bool(
             relay_authorization is not None and str(relay_authorization.get("identity_confidence") or "") == "verified_device"
         )
-        dev_contact_cap = device_has_contact_profile_capability(dev_row, ws_hub, db_sub.bound_device_id or "")
-        strict_without_cust = cfg_strict or relay_verified or dev_contact_cap or settings.is_prod
+        dev_contact_cap = device_has_contact_profile_capability(dev_row, ws_hub, dev_id_str)
+        dev_cap_eval = evaluate_device_verification_capability(dev_row, ws_hub, db_sub)
+        dev_any_verify_cap = bool(
+            dev_contact_cap
+            or dev_cap_eval.get("supports_stable_contact_id")
+            or dev_cap_eval.get("supports_contact_profile_verify")
+        )
+        relay_involved = bool(
+            relay_authorization is not None
+            or actor == "human_operator_relay"
+            or relay_cfg["enabled"]
+            or relay_cfg["binding_state"] == "bound"
+        )
+        has_superbots = bool(
+            await has_active_superbots_grant(session, db_sub.id)
+            or await has_pending_superbots_approval(session, db_sub.id)
+        )
+        strict_in_prod = settings.is_prod and (dev_any_verify_cap or relay_involved or has_superbots)
+        strict_without_cust = cfg_strict or relay_verified or dev_contact_cap or strict_in_prod
 
         cur_binding_ver = int(db_sub.binding_version or 1)
         cust: WeChatCsCustomer | None = None
         resolve_err_code = ""
         resolve_err_detail = ""
+        eff_target_stable = ""
         try:
             ref_stable = parse_customer_ref(clean_ref)
             if ref_stable and clean_stable_arg and ref_stable != clean_stable_arg:
@@ -1448,6 +1470,24 @@ async def execute_idempotent_outbound_send(
                 "outbound": serialize_outbound_message(row),
             }
 
+        if settings.is_prod and (
+            is_simulated_device(dev_row, ws_hub, dev_id_str)
+            or (
+                relay_authorization is not None
+                and str(relay_authorization.get("identity_confidence") or "").strip() == "simulated"
+            )
+        ):
+            msg = "生产环境严禁使用模拟设备或模拟身份发送消息"
+            row = _make_rejected_row("failed", "SIMULATED_IDENTITY_FORBIDDEN", msg)
+            await session.commit()
+            return {
+                "ok": False,
+                "idempotent_replay": False,
+                "error_code": "SIMULATED_IDENTITY_FORBIDDEN",
+                "error_detail": msg,
+                "outbound": serialize_outbound_message(row),
+            }
+
         if cust is None or resolve_err_code:
             row = _make_rejected_row("failed", resolve_err_code or "STABLE_CONTACT_UNVERIFIED", resolve_err_detail or "目标客户未核实")
             await session.commit()
@@ -1541,7 +1581,8 @@ async def execute_idempotent_outbound_send(
             }
 
         cust_has_verified = bool(cust.stable_contact_verified and (cust.stable_contact_id or "").strip())
-        require_verified_contact = strict_without_cust or cust_has_verified
+        user_requested_stable = bool(eff_target_stable or clean_ref)
+        require_verified_contact = strict_without_cust or cust_has_verified or user_requested_stable
         expected_cust_stable_id = (cust.stable_contact_id or "").strip()
         if require_verified_contact:
             if (

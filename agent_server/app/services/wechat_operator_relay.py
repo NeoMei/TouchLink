@@ -9,7 +9,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -66,6 +66,14 @@ _CMD_REPLY_RE = re.compile(r"^\s*回[\s\u3000]+(\d{1,6})[\s\u3000]+(.+?)\s*$", r
 _CMD_PAIRING_RE = re.compile(r"^\s*绑定[\s\u3000]+([A-Za-z0-9]{4,16})\s*$")
 _LOOP_SUPPRESSION_WINDOW_SEC = 300
 _RECEIPT_LOCKS: dict[str, asyncio.Lock] = {}
+_ISSUE_HANDLE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+@asynccontextmanager
+async def issue_relay_handle_serial_lock(subscription_key: str):
+    lock = _ISSUE_HANDLE_LOCKS.setdefault(subscription_key, asyncio.Lock())
+    async with lock:
+        yield
 
 
 @asynccontextmanager
@@ -541,6 +549,27 @@ async def issue_relay_handle(
     `(subscription, customer)` round. Never reuses released or invalidated codes!
     Optionally pauses the customer immediately (for external SuperBots handoff).
     """
+    bind = session.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    if dialect == "sqlite" and not session.in_transaction():
+        await session.execute(text("BEGIN IMMEDIATE"))
+
+    lock_stmt = (
+        select(ServiceSubscription)
+        .where(ServiceSubscription.id == sub.id)
+        .execution_options(populate_existing=True)
+    )
+    if dialect != "sqlite":
+        lock_stmt = lock_stmt.with_for_update()
+    locked_sub = (await session.execute(lock_stmt)).scalar_one_or_none()
+    if locked_sub is None:
+        raise ValueError("SUBSCRIPTION_NOT_FOUND: 客服订阅不存在")
+    sub = locked_sub
+
+    exp_sub = _as_utc(sub.expires_at)
+    if sub.status != "active" or (exp_sub is not None and exp_sub < utcnow()):
+        raise ValueError("SUBSCRIPTION_INACTIVE: 当前客服订阅已暂停或过期")
+
     cfg = get_operator_relay_config(sub)
     if not cfg["enabled"]:
         raise ValueError("OPERATOR_RELAY_DISABLED: 人工微信中继功能默认关闭")
