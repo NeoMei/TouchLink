@@ -16,11 +16,15 @@ import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.appUsage
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.capture.ScreenCaptureManager
+import com.touchlink.android.data.SettingsStore
 import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.model.WsConnState
+import com.touchlink.android.wechat.ManagedProfileSyncStatus
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WeChatManagedProfileState
+import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -66,10 +70,455 @@ object WsEventAckProtocol {
     fun extractEventPushResult(response: JSONObject): JSONObject {
         if (response.has("error") && !response.isNull("error")) {
             val msg = response.optJSONObject("error")?.optString("message", "Server rejected event") ?: "Server error"
-            throw IllegalStateException(msg)
+            throw IllegalStateException(WeChatPrivacySanitizer.redactStrictWeChatMessage(msg))
         }
         return response.optJSONObject("result")
             ?: throw IllegalStateException("SERVER_ACK_MISSING: 服务端未返回有效回执结果")
+    }
+}
+
+object WsManagedProfileProtocol {
+    const val CAPABILITY_WECHAT_MANAGED_PROFILE_V1 = "wechat_managed_profile_v1"
+    const val METHOD_WECHAT_MANAGED_PROFILE = "wechat.managedProfile"
+    private const val MAX_PENDING_HEARTBEATS = 32
+
+    fun withManagedProfileCapability(capabilities: List<String>): List<String> {
+        return if (CAPABILITY_WECHAT_MANAGED_PROFILE_V1 in capabilities) {
+            capabilities
+        } else {
+            capabilities + CAPABILITY_WECHAT_MANAGED_PROFILE_V1
+        }
+    }
+
+    fun buildRegisterFrame(reqId: String, params: JSONObject): JSONObject {
+        return JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", reqId)
+            put("method", "device.register")
+            put("params", params)
+        }
+    }
+
+    fun buildHeartbeatFrame(
+        reqId: String,
+        params: JSONObject,
+        capabilities: List<String>,
+    ): JSONObject {
+        return JSONObject().apply {
+            put("jsonrpc", "2.0")
+            if (CAPABILITY_WECHAT_MANAGED_PROFILE_V1 in capabilities && reqId.isNotBlank()) {
+                put("id", reqId)
+            }
+            put("method", "device.heartbeat")
+            put("params", params)
+        }
+    }
+
+    sealed class ValidationDecision {
+        data object Absent : ValidationDecision()
+        data class Apply(val profile: WeChatManagedProfileState) : ValidationDecision()
+        data class Disable(val reasonCode: String) : ValidationDecision()
+        data class Reject(val errorCode: String, val discardExisting: Boolean) : ValidationDecision()
+    }
+
+    fun validatePayload(
+        rawValue: Any?,
+        expectedDeviceId: String,
+        hasDeviceAuth: Boolean,
+        currentActiveProfile: WeChatManagedProfileState?,
+        nowMs: Long = System.currentTimeMillis(),
+    ): ValidationDecision {
+        if (rawValue == null || rawValue === JSONObject.NULL) {
+            return ValidationDecision.Disable("MANAGED_PROFILE_CLEARED")
+        }
+        if (rawValue !is JSONObject) {
+            return ValidationDecision.Reject("INVALID_MANAGED_PROFILE_FORMAT", discardExisting = true)
+        }
+        if (!rawValue.has("enabled") || rawValue.isNull("enabled")) {
+            return ValidationDecision.Reject("MISSING_ENABLED_FLAG", discardExisting = true)
+        }
+        val enabledRaw = rawValue.opt("enabled")
+        val enabled = enabledRaw as? Boolean
+            ?: return ValidationDecision.Reject("INVALID_ENABLED_FLAG", discardExisting = true)
+
+        val payloadDeviceId = rawValue.optString("device_id", "").trim()
+        if (!enabled) {
+            if (payloadDeviceId.isNotEmpty() && payloadDeviceId != expectedDeviceId) {
+                return ValidationDecision.Reject("DEVICE_ID_MISMATCH", discardExisting = true)
+            }
+            return ValidationDecision.Disable("MANAGED_PROFILE_DISABLED")
+        }
+
+        if (!hasDeviceAuth || expectedDeviceId.isBlank()) {
+            return ValidationDecision.Reject("DEVICE_UNAUTHENTICATED", discardExisting = true)
+        }
+        if (payloadDeviceId.isEmpty() || payloadDeviceId != expectedDeviceId) {
+            return ValidationDecision.Reject("DEVICE_ID_MISMATCH", discardExisting = true)
+        }
+        val slot = rawValue.optString("wechat_clone_slot", "").trim()
+        if (slot != "primary") {
+            return ValidationDecision.Reject("INVALID_CLONE_SLOT", discardExisting = true)
+        }
+        val subscriptionId = rawValue.optString("subscription_id", "").trim()
+        if (subscriptionId.isEmpty()) {
+            return ValidationDecision.Reject("MISSING_SUBSCRIPTION_ID", discardExisting = true)
+        }
+        if (!rawValue.has("binding_version") || rawValue.isNull("binding_version")) {
+            return ValidationDecision.Reject("INVALID_BINDING_VERSION", discardExisting = true)
+        }
+        val rawVersion = rawValue.opt("binding_version")
+        val bindingVersion = when (rawVersion) {
+            is Int -> rawVersion
+            is Long -> if (rawVersion in 1L..Int.MAX_VALUE.toLong()) rawVersion.toInt() else -1
+            else -> -1
+        }
+        if (bindingVersion <= 0) {
+            return ValidationDecision.Reject("INVALID_BINDING_VERSION", discardExisting = true)
+        }
+        val wechatId = rawValue.optString("wechat_id", "").trim()
+        if (wechatId.isEmpty()) {
+            return ValidationDecision.Reject("MISSING_WECHAT_ID", discardExisting = true)
+        }
+        val accountName = rawValue.optString("wechat_account_name", "").trim()
+
+        if (currentActiveProfile != null &&
+            currentActiveProfile.active &&
+            currentActiveProfile.deviceId == expectedDeviceId &&
+            currentActiveProfile.subscriptionId == subscriptionId
+        ) {
+            if (bindingVersion < currentActiveProfile.bindingVersion) {
+                return ValidationDecision.Reject("STALE_BINDING_VERSION", discardExisting = false)
+            }
+            if (bindingVersion == currentActiveProfile.bindingVersion &&
+                wechatId != currentActiveProfile.wechatId
+            ) {
+                return ValidationDecision.Reject("BINDING_IDENTITY_CONFLICT", discardExisting = true)
+            }
+        }
+
+        return ValidationDecision.Apply(
+            WeChatManagedProfileState(
+                active = true,
+                syncStatus = ManagedProfileSyncStatus.SYNCED_PENDING_VERIFY,
+                deviceId = payloadDeviceId,
+                subscriptionId = subscriptionId,
+                bindingVersion = bindingVersion,
+                cloneSlot = "primary",
+                wechatId = wechatId,
+                wechatAccountName = accountName,
+                syncedAtMs = nowMs,
+            )
+        )
+    }
+
+    internal fun trimHeartbeatQueue(queue: LinkedHashSet<String>) {
+        while (queue.size > MAX_PENDING_HEARTBEATS) {
+            val it = queue.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            } else {
+                break
+            }
+        }
+    }
+}
+
+interface ManagedProfileSink {
+    fun apply(profile: WeChatManagedProfileState): WeChatIsolationController.ManagedApplyOutcome
+    fun clear(reasonZh: String): Boolean
+}
+
+class WsManagedProfileSessionManager(
+    private val sink: ManagedProfileSink = object : ManagedProfileSink {
+        override fun apply(profile: WeChatManagedProfileState): WeChatIsolationController.ManagedApplyOutcome {
+            return WeChatIsolationController.applyManagedProfile(profile)
+        }
+
+        override fun clear(reasonZh: String): Boolean {
+            return WeChatIsolationController.clearManagedProfile(reasonZh)
+        }
+    },
+    private val nowProvider: () -> Long = { System.currentTimeMillis() },
+) {
+    private class ConnectionState(
+        val connectionId: String,
+        val expectedDeviceId: String,
+        val hasDeviceAuth: Boolean,
+    ) {
+        var registered: Boolean = false
+        var registerReqId: String? = null
+        val pendingHeartbeatIds = LinkedHashSet<String>()
+        var activeProfile: WeChatManagedProfileState? = null
+    }
+
+    sealed class RegisterMatchResult {
+        data object NotMatched : RegisterMatchResult()
+        data class Matched(
+            val ok: Boolean,
+            val errorCode: String = "",
+        ) : RegisterMatchResult()
+    }
+
+    sealed class HeartbeatMatchResult {
+        data object NotMatched : HeartbeatMatchResult()
+        data class Matched(val applied: Boolean, val cleared: Boolean) : HeartbeatMatchResult()
+    }
+
+    private val lock = Any()
+    private var activeConnection: ConnectionState? = null
+
+    fun openConnection(deviceId: String, hasDeviceAuth: Boolean): String = synchronized(lock) {
+        val cleanDev = deviceId.trim()
+        val prev = activeConnection
+        if (prev != null) {
+            activeConnection = null
+            if (prev.activeProfile?.active == true) {
+                sink.clear("连接切换，已丢弃旧受管配置并停止旧核验")
+            }
+        }
+        val connId = "ws_" + UUID.randomUUID().toString().take(12)
+        activeConnection = ConnectionState(
+            connectionId = connId,
+            expectedDeviceId = cleanDev,
+            hasDeviceAuth = hasDeviceAuth && cleanDev.isNotEmpty(),
+        )
+        connId
+    }
+
+    fun recordRegisterRequest(connectionId: String, reqId: String): Boolean = synchronized(lock) {
+        val conn = activeConnection ?: return@synchronized false
+        if (conn.connectionId != connectionId) return@synchronized false
+        conn.registerReqId = reqId
+        true
+    }
+
+    fun recordHeartbeatRequest(connectionId: String, reqId: String): Boolean = synchronized(lock) {
+        val conn = activeConnection ?: return@synchronized false
+        if (conn.connectionId != connectionId) return@synchronized false
+        conn.pendingHeartbeatIds.add(reqId)
+        WsManagedProfileProtocol.trimHeartbeatQueue(conn.pendingHeartbeatIds)
+        true
+    }
+
+    fun onSettingsUpdated(latestDeviceId: String, latestHasDeviceAuth: Boolean): Boolean = synchronized(lock) {
+        val conn = activeConnection
+        val cleanDev = latestDeviceId.trim()
+        if (conn != null && (conn.expectedDeviceId != cleanDev || !latestHasDeviceAuth)) {
+            conn.activeProfile = null
+            sink.clear("设备已更换或认证已失效，已丢弃受管配置并停止旧核验")
+            return@synchronized true
+        }
+        false
+    }
+
+    fun onDisconnected(connectionId: String?, reasonZh: String = "设备连接已断开"): Boolean = synchronized(lock) {
+        val conn = activeConnection
+        if (connectionId != null && conn != null && conn.connectionId != connectionId) {
+            return@synchronized false
+        }
+        activeConnection = null
+        sink.clear(reasonZh)
+    }
+
+    fun handleRegisterResponse(
+        connectionId: String,
+        reqId: String,
+        response: JSONObject,
+        latestDeviceId: String,
+        latestHasDeviceAuth: Boolean,
+    ): RegisterMatchResult = synchronized(lock) {
+        val conn = activeConnection ?: return@synchronized RegisterMatchResult.NotMatched
+        if (conn.connectionId != connectionId || conn.registerReqId != reqId) {
+            return@synchronized RegisterMatchResult.NotMatched
+        }
+        conn.registerReqId = null
+        if (response.has("error") && !response.isNull("error")) {
+            conn.activeProfile = null
+            sink.clear("设备注册被拒，已丢弃受管配置")
+            return@synchronized RegisterMatchResult.Matched(ok = false, errorCode = "REGISTER_ERROR")
+        }
+        val result = response.optJSONObject("result")
+        if (result != null && result.has("ok") && !result.optBoolean("ok", true)) {
+            conn.activeProfile = null
+            sink.clear("设备注册未通过，已丢弃受管配置")
+            return@synchronized RegisterMatchResult.Matched(ok = false, errorCode = "REGISTER_REJECTED")
+        }
+        val respDeviceId = result?.optString("device_id", "")?.trim().orEmpty()
+        val cleanLatestDev = latestDeviceId.trim()
+        if (!latestHasDeviceAuth || cleanLatestDev != conn.expectedDeviceId) {
+            conn.activeProfile = null
+            sink.clear("设备已更换或认证已失效，已丢弃受管配置")
+            return@synchronized RegisterMatchResult.Matched(ok = false, errorCode = "DEVICE_CHANGED")
+        }
+        if (respDeviceId.isNotEmpty() && respDeviceId != conn.expectedDeviceId) {
+            conn.activeProfile = null
+            sink.clear("注册响应设备不匹配，已丢弃受管配置")
+            return@synchronized RegisterMatchResult.Matched(ok = false, errorCode = "DEVICE_ID_MISMATCH")
+        }
+
+        conn.registered = true
+        if (result != null && result.has("wechat_managed_profile")) {
+            applyDecisionLocked(
+                conn = conn,
+                rawValue = result.opt("wechat_managed_profile"),
+                latestDeviceId = cleanLatestDev,
+                latestHasDeviceAuth = latestHasDeviceAuth,
+            )
+        }
+        RegisterMatchResult.Matched(ok = true)
+    }
+
+    fun handleHeartbeatResponse(
+        connectionId: String,
+        reqId: String,
+        response: JSONObject,
+        latestDeviceId: String,
+        latestHasDeviceAuth: Boolean,
+    ): HeartbeatMatchResult = synchronized(lock) {
+        val conn = activeConnection ?: return@synchronized HeartbeatMatchResult.NotMatched
+        if (conn.connectionId != connectionId) return@synchronized HeartbeatMatchResult.NotMatched
+        if (!conn.pendingHeartbeatIds.remove(reqId)) {
+            return@synchronized HeartbeatMatchResult.NotMatched
+        }
+        if (!conn.registered) {
+            return@synchronized HeartbeatMatchResult.Matched(applied = false, cleared = false)
+        }
+        if (response.has("error") && !response.isNull("error")) {
+            return@synchronized HeartbeatMatchResult.Matched(applied = false, cleared = false)
+        }
+        val cleanLatestDev = latestDeviceId.trim()
+        if (!latestHasDeviceAuth || cleanLatestDev != conn.expectedDeviceId) {
+            conn.activeProfile = null
+            val cleared = sink.clear("设备已更换或认证已失效，已丢弃受管配置")
+            return@synchronized HeartbeatMatchResult.Matched(applied = false, cleared = cleared)
+        }
+        val result = response.optJSONObject("result")
+            ?: return@synchronized HeartbeatMatchResult.Matched(applied = false, cleared = false)
+        val respDeviceId = result.optString("device_id", "").trim()
+        if (respDeviceId.isNotEmpty() && respDeviceId != conn.expectedDeviceId) {
+            conn.activeProfile = null
+            val cleared = sink.clear("心跳响应设备不匹配，已丢弃受管配置")
+            return@synchronized HeartbeatMatchResult.Matched(applied = false, cleared = cleared)
+        }
+        if (!result.has("wechat_managed_profile")) {
+            return@synchronized HeartbeatMatchResult.Matched(applied = false, cleared = false)
+        }
+        val outcome = applyDecisionLocked(
+            conn = conn,
+            rawValue = result.opt("wechat_managed_profile"),
+            latestDeviceId = cleanLatestDev,
+            latestHasDeviceAuth = latestHasDeviceAuth,
+        )
+        HeartbeatMatchResult.Matched(applied = outcome.applied, cleared = outcome.cleared)
+    }
+
+    fun handlePeerManagedProfile(
+        connectionId: String,
+        reqId: String?,
+        params: JSONObject,
+        latestDeviceId: String,
+        latestHasDeviceAuth: Boolean,
+    ): JSONObject? = synchronized(lock) {
+        val conn = activeConnection
+        if (conn == null || conn.connectionId != connectionId) {
+            return@synchronized reqId?.let { rpcError(it, -32002, "INACTIVE_CONNECTION") }
+        }
+        if (!conn.registered) {
+            return@synchronized reqId?.let { rpcError(it, -32002, "DEVICE_NOT_REGISTERED") }
+        }
+        val cleanLatestDev = latestDeviceId.trim()
+        if (!latestHasDeviceAuth || cleanLatestDev != conn.expectedDeviceId) {
+            conn.activeProfile = null
+            sink.clear("设备已更换或认证已失效，已丢弃受管配置")
+            return@synchronized reqId?.let { rpcError(it, -32002, "DEVICE_CHANGED") }
+        }
+        val rawValue: Any? = if (params.has("wechat_managed_profile")) {
+            params.opt("wechat_managed_profile")
+        } else {
+            params
+        }
+        val outcome = applyDecisionLocked(
+            conn = conn,
+            rawValue = rawValue,
+            latestDeviceId = cleanLatestDev,
+            latestHasDeviceAuth = latestHasDeviceAuth,
+        )
+        if (reqId == null) return@synchronized null
+        if (outcome.errorCode.isNotEmpty()) {
+            rpcError(reqId, -32602, outcome.errorCode)
+        } else {
+            JSONObject().apply {
+                put("jsonrpc", "2.0")
+                put("id", reqId)
+                put(
+                    "result",
+                    JSONObject()
+                        .put("ok", true)
+                        .put("applied", outcome.applied)
+                        .put("cleared", outcome.cleared)
+                        .put("active", conn.activeProfile?.active == true)
+                )
+            }
+        }
+    }
+
+    private data class ApplyInternalResult(
+        val applied: Boolean,
+        val cleared: Boolean,
+        val errorCode: String = "",
+    )
+
+    private fun applyDecisionLocked(
+        conn: ConnectionState,
+        rawValue: Any?,
+        latestDeviceId: String,
+        latestHasDeviceAuth: Boolean,
+    ): ApplyInternalResult {
+        val validAuth = conn.hasDeviceAuth && latestHasDeviceAuth && latestDeviceId == conn.expectedDeviceId
+        val decision = WsManagedProfileProtocol.validatePayload(
+            rawValue = rawValue,
+            expectedDeviceId = conn.expectedDeviceId,
+            hasDeviceAuth = validAuth,
+            currentActiveProfile = conn.activeProfile,
+            nowMs = nowProvider(),
+        )
+        return when (decision) {
+            WsManagedProfileProtocol.ValidationDecision.Absent -> {
+                ApplyInternalResult(applied = false, cleared = false)
+            }
+            is WsManagedProfileProtocol.ValidationDecision.Disable -> {
+                conn.activeProfile = null
+                val cleared = sink.clear("受管主微信配置已停用或撤销，已停止旧核验")
+                ApplyInternalResult(applied = false, cleared = cleared)
+            }
+            is WsManagedProfileProtocol.ValidationDecision.Reject -> {
+                var cleared = false
+                if (decision.discardExisting) {
+                    conn.activeProfile = null
+                    cleared = sink.clear("受管配置校验失败 (${decision.errorCode})，已停止旧核验")
+                }
+                ApplyInternalResult(applied = false, cleared = cleared, errorCode = decision.errorCode)
+            }
+            is WsManagedProfileProtocol.ValidationDecision.Apply -> {
+                val res = sink.apply(decision.profile)
+                if (res.accepted) {
+                    conn.activeProfile = decision.profile
+                    ApplyInternalResult(applied = true, cleared = false)
+                } else {
+                    conn.activeProfile = null
+                    ApplyInternalResult(applied = false, cleared = true, errorCode = res.errorCode)
+                }
+            }
+        }
+    }
+
+    private fun rpcError(id: String, code: Int, message: String): JSONObject {
+        return JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("error", JSONObject().put("code", code).put("message", message))
+        }
     }
 }
 
@@ -78,6 +527,7 @@ class ServerWsClient(
     private val scope: CoroutineScope,
     private val dispatcher: RpcDispatcher,
     private val screenCapture: ScreenCaptureManager,
+    private val settingsProvider: () -> AgentSettings = { SettingsStore(context).load() },
 ) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -92,7 +542,8 @@ class ServerWsClient(
     @Volatile
     private var currentSettings: AgentSettings? = null
     @Volatile
-    private var registerReqId: String? = null
+    private var activeConnectionId: String? = null
+    private val managedSessionManager = WsManagedProfileSessionManager()
 
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
@@ -136,6 +587,7 @@ class ServerWsClient(
         currentSettings = settings
         WeChatIsolationController.syncSettings(settings)
         WeChatIsolationController.refreshSystemProbe(context)
+        managedSessionManager.onSettingsUpdated(settings.deviceId, settings.deviceToken.isNotBlank())
         shouldReconnect = true
         backoffMs = 1500L
         registerNetworkCallback()
@@ -149,10 +601,13 @@ class ServerWsClient(
         heartbeatJob?.cancel()
         dispatcher.cancelActiveWork(reason)
         val old = ws
+        val connId = activeConnectionId
         ws = null
+        activeConnectionId = null
         failPendingPushAcks("连接已关闭: $reason")
         runCatching { old?.close(1000, reason) }
         AgentRuntime.setWsState(WsConnState.DISCONNECTED)
+        managedSessionManager.onDisconnected(connId, "连接已断开，已丢弃受管配置并停止旧核验")
         WeChatIsolationController.onConnectionStateChanged(false)
         AgentRuntime.log("WS", "已断开 Server 连接: $reason")
     }
@@ -239,38 +694,76 @@ class ServerWsClient(
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (webSocket !== ws) return
             backoffMs = 1500L
+            val s = currentSettings ?: settingsProvider()
+            val connId = managedSessionManager.openConnection(s.deviceId, s.deviceToken.isNotBlank())
+            activeConnectionId = connId
             AgentRuntime.setWsState(WsConnState.CONNECTED)
             AgentRuntime.log("WS", "WebSocket 建连成功，发送设备注册...")
-            sendRegister(webSocket)
-            startHeartbeatLoop(webSocket)
+            sendRegister(webSocket, connId)
+            startHeartbeatLoop(webSocket, connId)
         }
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (webSocket !== ws) return
+            val connId = activeConnectionId ?: return
             runCatching {
                 val obj = JSONObject(text)
                 val id = if (obj.has("id") && !obj.isNull("id")) obj.optString("id") else null
                 val method = obj.optString("method", "")
+                val latest = runCatching { settingsProvider() }.getOrElse { currentSettings ?: AgentSettings() }
+                val latestDeviceId = latest.deviceId.trim()
+                val latestHasAuth = latest.deviceToken.isNotBlank()
 
-                // Response to our device.register or ACK-enabled event.push request
                 if (method.isEmpty() && id != null) {
                     val pending = pendingPushAcks.remove(id)
                     if (pending != null) {
                         pending.complete(obj)
                         return
                     }
-                    if (id == registerReqId) {
-                        if (obj.has("error")) {
-                            val errMsg = obj.optJSONObject("error")?.optString("message", "register failed")
-                            AgentRuntime.log("WS", "设备注册失败: $errMsg")
-                            webSocket.close(1000, "register failed")
-                        } else {
-                            AgentRuntime.setWsState(WsConnState.REGISTERED)
-                            WeChatIsolationController.onConnectionStateChanged(true)
-                            AgentRuntime.log("WS", "设备注册成功，已进入在线待命池！")
+                    when (val regRes = managedSessionManager.handleRegisterResponse(connId, id, obj, latestDeviceId, latestHasAuth)) {
+                        is WsManagedProfileSessionManager.RegisterMatchResult.Matched -> {
+                            if (!regRes.ok) {
+                                AgentRuntime.log("WS", "设备注册失败: ${regRes.errorCode}")
+                                webSocket.close(1000, "register failed")
+                            } else {
+                                AgentRuntime.setWsState(WsConnState.REGISTERED)
+                                WeChatIsolationController.onConnectionStateChanged(true)
+                                if (WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)) {
+                                    AgentRuntime.log("WS", "设备注册成功，已同步受管主微信配置（待核实）")
+                                } else {
+                                    AgentRuntime.log("WS", "设备注册成功，已进入在线待命池！")
+                                }
+                            }
+                            return
                         }
-                        return
+                        WsManagedProfileSessionManager.RegisterMatchResult.NotMatched -> Unit
                     }
+                    when (val hbRes = managedSessionManager.handleHeartbeatResponse(connId, id, obj, latestDeviceId, latestHasAuth)) {
+                        is WsManagedProfileSessionManager.HeartbeatMatchResult.Matched -> {
+                            if (hbRes.applied) {
+                                AgentRuntime.log("WS", "已通过心跳通道同步受管主微信配置")
+                            } else if (hbRes.cleared) {
+                                AgentRuntime.log("WS", "受管主微信配置已撤销或停用，已停止旧核验")
+                            }
+                            return
+                        }
+                        WsManagedProfileSessionManager.HeartbeatMatchResult.NotMatched -> Unit
+                    }
+                }
+
+                if (method == WsManagedProfileProtocol.METHOD_WECHAT_MANAGED_PROFILE) {
+                    val params = obj.optJSONObject("params") ?: JSONObject()
+                    val reply = managedSessionManager.handlePeerManagedProfile(
+                        connectionId = connId,
+                        reqId = id,
+                        params = params,
+                        latestDeviceId = latestDeviceId,
+                        latestHasDeviceAuth = latestHasAuth,
+                    )
+                    if (reply != null && webSocket === ws) {
+                        webSocket.send(reply.toString())
+                    }
+                    return
                 }
 
                 if (method == "server.draining") {
@@ -288,7 +781,7 @@ class ServerWsClient(
                     }
                 }
             }.onFailure { err ->
-                AgentRuntime.log("WS", "解析下行消息失败: ${err.message}")
+                AgentRuntime.log("WS", "解析下行消息失败: ${err::class.simpleName}")
             }
         }
 
@@ -314,13 +807,16 @@ class ServerWsClient(
 
     private fun handleDisconnected(reason: String, authRejected: Boolean = false) {
         heartbeatJob?.cancel()
+        val connId = activeConnectionId
         ws = null
+        activeConnectionId = null
         failPendingPushAcks("连接断开: $reason")
         // Immediately stop any in-flight gestures when socket drops so phone never taps blindly!
         dispatcher.cancelActiveWork("连接断开，中止本地动作")
         AgentRuntime.setWsState(WsConnState.DISCONNECTED)
+        managedSessionManager.onDisconnected(connId, "连接已断开，已丢弃受管配置并停止旧核验")
         WeChatIsolationController.onConnectionStateChanged(false)
-        AgentRuntime.log("WS", "连接断开: $reason")
+        AgentRuntime.log("WS", "连接断开: ${WeChatPrivacySanitizer.redactStrictWeChatMessage(reason)}")
         if (authRejected) {
             shouldReconnect = false
             AgentRuntime.log("WS", "鉴权被拒 (4401/401)，已停止自动重连，请检查 Device ID 与 Token")
@@ -341,11 +837,13 @@ class ServerWsClient(
         }
     }
 
-    private fun sendRegister(webSocket: WebSocket) {
+    private fun sendRegister(webSocket: WebSocket, connectionId: String) {
         val s = currentSettings ?: return
         val ble = AgentRuntime.ble(context)
         val (w, h) = getDisplaySize()
-        val caps = AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+        val caps = WsManagedProfileProtocol.withManagedProfileCapability(
+            AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+        )
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val pm = context.packageManager
         val launchablePkgs = runCatching {
@@ -364,7 +862,7 @@ class ServerWsClient(
         }
 
         val reqId = "reg_" + UUID.randomUUID().toString().take(8)
-        registerReqId = reqId
+        managedSessionManager.recordRegisterRequest(connectionId, reqId)
 
         val params = JSONObject().apply {
             put("device_id", s.deviceId)
@@ -394,27 +892,31 @@ class ServerWsClient(
                         "task.cancel",
                         "emergency.stop",
                         "env.reset",
+                        WsManagedProfileProtocol.METHOD_WECHAT_MANAGED_PROFILE,
                     )
                 )
             )
         }
 
-        val frame = JSONObject().apply {
-            put("jsonrpc", "2.0")
-            put("id", reqId)
-            put("method", "device.register")
-            put("params", params)
-        }
+        val frame = WsManagedProfileProtocol.buildRegisterFrame(reqId, params)
         webSocket.send(frame.toString())
     }
 
-    private fun startHeartbeatLoop(webSocket: WebSocket) {
+    private fun startHeartbeatLoop(webSocket: WebSocket, connectionId: String) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
             while (isActive && ws === webSocket) {
                 delay(15_000L)
+                val latest = runCatching { settingsProvider() }.getOrElse { currentSettings ?: AgentSettings() }
+                if (managedSessionManager.onSettingsUpdated(latest.deviceId, latest.deviceToken.isNotBlank())) {
+                    currentSettings = latest
+                    webSocket.close(1000, "device changed")
+                    break
+                }
                 val ble = AgentRuntime.ble(context)
-                val caps = AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+                val caps = WsManagedProfileProtocol.withManagedProfileCapability(
+                    AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+                )
                 val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
                 val rawFgPkg = AgentAccessibilityService.currentPackage.value
                 val wechatBlocked = WeChatInAppAccountDetector.isWeChatPackage(rawFgPkg) &&
@@ -435,11 +937,9 @@ class ServerWsClient(
                             ?.let { put("app_usage", it) }
                     }
                 }
-                val frame = JSONObject().apply {
-                    put("jsonrpc", "2.0")
-                    put("method", "device.heartbeat")
-                    put("params", params)
-                }
+                val hbReqId = "hb_" + UUID.randomUUID().toString().take(8)
+                managedSessionManager.recordHeartbeatRequest(connectionId, hbReqId)
+                val frame = WsManagedProfileProtocol.buildHeartbeatFrame(hbReqId, params, caps)
                 if (!webSocket.send(frame.toString())) break
             }
         }
