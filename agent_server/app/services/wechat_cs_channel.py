@@ -2679,9 +2679,13 @@ async def record_device_chat_live_event(
             "IN_APP_ACCOUNT_SWITCHED",
             "检测到主微信账号已切换，原核验会话已清除，请重新核验主微信号与联系人",
         )
+    if int(cv.get("binding_version") or 0) != raw_bv:
+        return await _finish_reject(
+            "BINDING_VERSION_MISMATCH",
+            f"消息中的 binding_version (v{raw_bv}) 与当前联系人核验版本 (v{int(cv.get('binding_version') or 0)}) 不匹配，请使用 WECHAT_CONTACT_VERIFIED 回执版本号",
+        )
     if (
         cv.get("subscription_id") != sub_id
-        or int(cv.get("binding_version") or 0) != raw_bv
         or cv.get("wechat_clone_slot") != "primary"
         or cv.get("stable_contact_id") != stable_id
         or cv.get("contact_display_name") != header_title
@@ -2689,7 +2693,7 @@ async def record_device_chat_live_event(
     ):
         return await _finish_reject(
             "CONTACT_VERIFICATION_MISMATCH",
-            "实时消息上下文与当前 contact_verification_id 绑定对象、角色或版本不匹配，请重新核验当前私聊联系人",
+            "实时消息上下文与当前 contact_verification_id 绑定对象或角色不匹配，请重新核验当前私聊联系人",
         )
 
     async with db.session_factory() as session:
