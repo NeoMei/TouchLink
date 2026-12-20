@@ -316,7 +316,7 @@ async def append_channel_event(
             ServiceSubscription.id == sub.id
         )
         if dialect != "sqlite":
-            lock_stmt = lock_stmt.with_for_update()
+            lock_stmt = lock_stmt.with_for_update(key_share=True)
         lock_row = (await session.execute(lock_stmt)).one_or_none()
 
     base_seq = int(sub.event_seq or 0) if lock_row is None else int(lock_row[0] or 0)
