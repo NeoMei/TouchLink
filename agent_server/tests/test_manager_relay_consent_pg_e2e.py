@@ -548,6 +548,7 @@ async def test_manager_relay_isolation_preserves_superbots_grant_and_invalidates
         )["result"]
         assert fail_ctv["ok"] is True
 
+        sent_before_fail = len(phone.sent_records)
         phone.fail_next_send_tap = True
         tn_fail = await c.post(
             "/api/v1/services/wechat-cs/operator-relay/notices",
@@ -561,6 +562,8 @@ async def test_manager_relay_isolation_preserves_superbots_grant_and_invalidates
         )
         assert tn_fail.status_code == 200
         assert tn_fail.json()["delivery_status"] == "failed"
+        assert phone.chat_inputs.get(("王经理", "wxid_wang_mgr")) == "失败提醒测试"
+        assert len(phone.sent_records) == sent_before_fail
 
         conf_after_fail = await c.post(
             f"/api/v1/services/wechat-cs/operator-relay/pairings/{p_fail_id}/confirm",
@@ -570,7 +573,7 @@ async def test_manager_relay_isolation_preserves_superbots_grant_and_invalidates
         assert conf_after_fail.status_code == 409
         assert "TEST_NOTICE_FAILED" in conf_after_fail.text
 
-        tn_ok = await c.post(
+        tn_retry_blocked = await c.post(
             "/api/v1/services/wechat-cs/operator-relay/notices",
             headers=hdr,
             json={
@@ -580,8 +583,48 @@ async def test_manager_relay_isolation_preserves_superbots_grant_and_invalidates
                 "client_request_id": "tn_ok_2",
             },
         )
+        assert tn_retry_blocked.status_code == 200
+        tn_retry_body = tn_retry_blocked.json()
+        assert tn_retry_body["ok"] is False
+        assert tn_retry_body["delivery_status"] == "needs_review"
+        assert tn_retry_body["error_code"] == "OPERATOR_INPUT_DRAFT_PRESENT"
+        assert tn_retry_body["needs_review"] is True
+        assert phone.chat_inputs.get(("王经理", "wxid_wang_mgr")) == "失败提醒测试"
+        assert len(phone.sent_records) == sent_before_fail
+
+        conf_during_draft = await c.post(
+            f"/api/v1/services/wechat-cs/operator-relay/pairings/{p_fail_id}/confirm",
+            headers=hdr,
+            json={"subscription_id": sub_id, "admin_confirmed_receipt": True},
+        )
+        assert conf_during_draft.status_code == 409
+        assert "TEST_NOTICE_FAILED" in conf_during_draft.text
+        async with db.session_factory() as session:
+            row_fail_pending = await session.get(WeChatCsOperatorPairing, p_fail_id)
+            assert row_fail_pending is not None
+            assert row_fail_pending.status == "device_verified"
+            assert row_fail_pending.test_notice_status == "needs_review"
+
+        phone.chat_inputs.pop(("王经理", "wxid_wang_mgr"), None)
+
+        tn_ok = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/notices",
+            headers=hdr,
+            json={
+                "subscription_id": sub_id,
+                "kind": "binding_test_notice",
+                "text": "重发成功测试提醒",
+                "client_request_id": "tn_ok_3",
+            },
+        )
         assert tn_ok.status_code == 200
-        assert tn_ok.json()["delivery_status"] == "ui_displayed"
+        tn_ok_body = tn_ok.json()
+        assert tn_ok_body["ok"] is True
+        assert tn_ok_body["delivery_status"] == "ui_displayed"
+        assert tn_ok_body["text"] == "重发成功测试提醒"
+        assert len(phone.sent_records) == sent_before_fail + 1
+        assert phone.sent_records[-1] == ("王经理", "wxid_wang_mgr", "重发成功测试提醒")
+        assert phone.chat_inputs.get(("王经理", "wxid_wang_mgr"), "") == ""
 
         conf_no_receipt = await c.post(
             f"/api/v1/services/wechat-cs/operator-relay/pairings/{p_fail_id}/confirm",
