@@ -1,6 +1,12 @@
 package com.touchlink.android.wechat
 
 import com.touchlink.android.a11y.UiNodeSummary
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,6 +14,11 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class WeChatOcrLiveVerificationTest {
 
@@ -1544,5 +1555,299 @@ class WeChatOcrLiveVerificationTest {
         assertEquals(LiveReceptionStatus.ACTIVE, a11yResumed.status)
         assertEquals(1, a11yResumed.newlyQueuedCount)
         assertEquals("普通气泡内拍了拍", a11yLiveEngine.peekNextPending()!!.contentText)
+    }
+
+    @Test
+    fun recognizeWithDriverDefersDisposalUntilRecognitionAndPixelSamplingFinish() = runBlocking {
+        val bitmapRecycled = AtomicBoolean(false)
+        val bitmapRecycleCount = AtomicInteger(0)
+        val recognizerClosed = AtomicBoolean(false)
+        val recognizerCloseCount = AtomicInteger(0)
+        val pixelReadAfterRecycle = AtomicBoolean(false)
+        val pixelReads = AtomicInteger(0)
+        val startedLatch = CountDownLatch(1)
+        val onTerminalRef = AtomicReference<((Result<List<OcrLineBlock>>?, () -> Unit) -> Unit)?>(null)
+        val isSubscribedRef = AtomicReference<(() -> Boolean)?>(null)
+
+        val blocks = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("你好", intArrayOf(150, 220, 320, 260)),
+        )
+
+        val resultDeferred = CompletableDeferred<List<OcrLineBlock>>()
+        val job = launch(Dispatchers.Default) {
+            val res = LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = 1000,
+                heightPx = 1000,
+                pixelReader = { _, _ ->
+                    pixelReads.incrementAndGet()
+                    if (bitmapRecycled.get()) {
+                        pixelReadAfterRecycle.set(true)
+                        throw IllegalStateException("recycled")
+                    }
+                    0xFFFFFF
+                },
+                recycleBitmap = {
+                    bitmapRecycled.set(true)
+                    bitmapRecycleCount.incrementAndGet()
+                },
+                startRecognition = { isSubscribed, onTerminal ->
+                    isSubscribedRef.set(isSubscribed)
+                    onTerminalRef.set(onTerminal)
+                    startedLatch.countDown()
+                },
+            )
+            resultDeferred.complete(res)
+        }
+
+        assertTrue(startedLatch.await(2, TimeUnit.SECONDS))
+        assertFalse(bitmapRecycled.get())
+        assertFalse(recognizerClosed.get())
+        assertTrue(isSubscribedRef.get()!!.invoke())
+
+        onTerminalRef.get()!!.invoke(Result.success(blocks)) {
+            recognizerClosed.set(true)
+            recognizerCloseCount.incrementAndGet()
+        }
+
+        val res = resultDeferred.await()
+        job.join()
+        assertEquals(2, res.size)
+        assertTrue(pixelReads.get() > 0)
+        assertFalse(pixelReadAfterRecycle.get())
+        assertTrue(bitmapRecycled.get())
+        assertTrue(recognizerClosed.get())
+        assertEquals(1, bitmapRecycleCount.get())
+        assertEquals(1, recognizerCloseCount.get())
+    }
+
+    @Test
+    fun recognizeWithDriverHandlesCancelWhileInFlightCancelDuringSamplingSyncThrowFailureAndPreCancel() = runBlocking {
+        run {
+            val bitmapRecycled = AtomicBoolean(false)
+            val bitmapRecycleCount = AtomicInteger(0)
+            val recognizerClosed = AtomicBoolean(false)
+            val recognizerCloseCount = AtomicInteger(0)
+            val pixelReads = AtomicInteger(0)
+            val startedLatch = CountDownLatch(1)
+            val subscribedAtCallback = AtomicBoolean(true)
+            val onTerminalRef = AtomicReference<((Result<List<OcrLineBlock>>?, () -> Unit) -> Unit)?>(null)
+            val isSubscribedRef = AtomicReference<(() -> Boolean)?>(null)
+            var deliveredResult: List<OcrLineBlock>? = null
+            var caughtCancel: Throwable? = null
+
+            val job = launch(Dispatchers.Default) {
+                try {
+                    deliveredResult = LocalScreenOcrCapture.recognizeWithDriver(
+                        widthPx = 1000,
+                        heightPx = 1000,
+                        pixelReader = { _, _ ->
+                            pixelReads.incrementAndGet()
+                            0xFFFFFF
+                        },
+                        recycleBitmap = {
+                            bitmapRecycled.set(true)
+                            bitmapRecycleCount.incrementAndGet()
+                        },
+                        startRecognition = { isSubscribed, onTerminal ->
+                            isSubscribedRef.set(isSubscribed)
+                            onTerminalRef.set(onTerminal)
+                            startedLatch.countDown()
+                        },
+                    )
+                } catch (t: Throwable) {
+                    caughtCancel = t
+                }
+            }
+
+            assertTrue(startedLatch.await(2, TimeUnit.SECONDS))
+            job.cancel()
+            job.join()
+
+            assertTrue(caughtCancel is CancellationException)
+            assertNull(deliveredResult)
+            assertFalse(bitmapRecycled.get())
+            assertFalse(recognizerClosed.get())
+            assertFalse(isSubscribedRef.get()!!.invoke())
+
+            subscribedAtCallback.set(isSubscribedRef.get()!!.invoke())
+            onTerminalRef.get()!!.invoke(
+                Result.success(listOf(OcrLineBlock("测试", intArrayOf(150, 220, 320, 260))))
+            ) {
+                recognizerClosed.set(true)
+                recognizerCloseCount.incrementAndGet()
+            }
+
+            assertFalse(subscribedAtCallback.get())
+            assertEquals(0, pixelReads.get())
+            assertNull(deliveredResult)
+            assertTrue(bitmapRecycled.get())
+            assertTrue(recognizerClosed.get())
+            assertEquals(1, bitmapRecycleCount.get())
+            assertEquals(1, recognizerCloseCount.get())
+        }
+
+        run {
+            val bitmapRecycled = AtomicBoolean(false)
+            val recognizerClosed = AtomicBoolean(false)
+            val pixelReadAfterRecycle = AtomicBoolean(false)
+            val samplingEntered = CountDownLatch(1)
+            val allowSamplingFinish = CountDownLatch(1)
+            val callbackFinished = CountDownLatch(1)
+            val onTerminalRef = AtomicReference<((Result<List<OcrLineBlock>>?, () -> Unit) -> Unit)?>(null)
+            val startedLatch = CountDownLatch(1)
+            var deliveredResult: List<OcrLineBlock>? = null
+            var caughtCancel: Throwable? = null
+
+            val job = launch(Dispatchers.Default) {
+                try {
+                    deliveredResult = LocalScreenOcrCapture.recognizeWithDriver(
+                        widthPx = 1000,
+                        heightPx = 1000,
+                        pixelReader = { _, _ ->
+                            samplingEntered.countDown()
+                            assertTrue(allowSamplingFinish.await(2, TimeUnit.SECONDS))
+                            if (bitmapRecycled.get()) {
+                                pixelReadAfterRecycle.set(true)
+                            }
+                            0xFFFFFF
+                        },
+                        recycleBitmap = { bitmapRecycled.set(true) },
+                        startRecognition = { _, onTerminal ->
+                            onTerminalRef.set(onTerminal)
+                            startedLatch.countDown()
+                        },
+                    )
+                } catch (t: Throwable) {
+                    caughtCancel = t
+                }
+            }
+
+            assertTrue(startedLatch.await(2, TimeUnit.SECONDS))
+            val callbackThread = Thread {
+                onTerminalRef.get()!!.invoke(
+                    Result.success(listOf(OcrLineBlock("测试", intArrayOf(150, 220, 320, 260))))
+                ) {
+                    recognizerClosed.set(true)
+                }
+                callbackFinished.countDown()
+            }
+            callbackThread.start()
+
+            assertTrue(samplingEntered.await(2, TimeUnit.SECONDS))
+            job.cancel()
+            job.join()
+            assertFalse(bitmapRecycled.get())
+            assertFalse(recognizerClosed.get())
+
+            allowSamplingFinish.countDown()
+            assertTrue(callbackFinished.await(2, TimeUnit.SECONDS))
+            assertFalse(pixelReadAfterRecycle.get())
+            assertTrue(bitmapRecycled.get())
+            assertTrue(recognizerClosed.get())
+            assertTrue(caughtCancel is CancellationException)
+            assertNull(deliveredResult)
+        }
+
+        run {
+            val bitmapRecycled = AtomicBoolean(false)
+            val recognitionStarted = AtomicBoolean(false)
+            var caught: Throwable? = null
+            val job = launch(Dispatchers.Unconfined) {
+                coroutineContext[Job]!!.cancel()
+                try {
+                    LocalScreenOcrCapture.recognizeWithDriver(
+                        widthPx = 1000,
+                        heightPx = 1000,
+                        pixelReader = { _, _ -> 0 },
+                        recycleBitmap = { bitmapRecycled.set(true) },
+                        startRecognition = { _, _ ->
+                            recognitionStarted.set(true)
+                        },
+                    )
+                } catch (t: Throwable) {
+                    caught = t
+                }
+            }
+            job.join()
+            assertTrue(caught is CancellationException)
+            assertTrue(bitmapRecycled.get())
+            assertFalse(recognitionStarted.get())
+        }
+
+        run {
+            val bitmapRecycled = AtomicBoolean(false)
+            val bitmapRecycleCount = AtomicInteger(0)
+            var caught: Throwable? = null
+            try {
+                LocalScreenOcrCapture.recognizeWithDriver(
+                    widthPx = 1000,
+                    heightPx = 1000,
+                    pixelReader = { _, _ -> 0 },
+                    recycleBitmap = {
+                        bitmapRecycled.set(true)
+                        bitmapRecycleCount.incrementAndGet()
+                    },
+                    startRecognition = { _, _ ->
+                        throw IllegalStateException("SYNC_FAIL")
+                    },
+                )
+            } catch (t: Throwable) {
+                caught = t
+            }
+            assertTrue(caught is IllegalStateException)
+            assertEquals("SYNC_FAIL", caught?.message)
+            assertTrue(bitmapRecycled.get())
+            assertEquals(1, bitmapRecycleCount.get())
+        }
+
+        run {
+            val bitmapRecycled = AtomicBoolean(false)
+            val recognizerClosed = AtomicBoolean(false)
+            var caught: Throwable? = null
+            try {
+                LocalScreenOcrCapture.recognizeWithDriver(
+                    widthPx = 1000,
+                    heightPx = 1000,
+                    pixelReader = { _, _ -> 0 },
+                    recycleBitmap = { bitmapRecycled.set(true) },
+                    startRecognition = { _, onTerminal ->
+                        onTerminal(Result.failure(IllegalStateException("ASYNC_FAIL"))) {
+                            recognizerClosed.set(true)
+                        }
+                    },
+                )
+            } catch (t: Throwable) {
+                caught = t
+            }
+            assertTrue(caught is IllegalStateException)
+            assertEquals("ASYNC_FAIL", caught?.message)
+            assertTrue(bitmapRecycled.get())
+            assertTrue(recognizerClosed.get())
+        }
+
+        run {
+            val bitmapRecycled = AtomicBoolean(false)
+            val recognizerClosed = AtomicBoolean(false)
+            var caught: Throwable? = null
+            try {
+                LocalScreenOcrCapture.recognizeWithDriver(
+                    widthPx = 1000,
+                    heightPx = 1000,
+                    pixelReader = { _, _ -> 0 },
+                    recycleBitmap = { bitmapRecycled.set(true) },
+                    startRecognition = { _, onTerminal ->
+                        onTerminal(Result.failure(CancellationException("TASK_CANCELLED"))) {
+                            recognizerClosed.set(true)
+                        }
+                    },
+                )
+            } catch (t: Throwable) {
+                caught = t
+            }
+            assertTrue(caught is CancellationException)
+            assertTrue(bitmapRecycled.get())
+            assertTrue(recognizerClosed.get())
+        }
     }
 }

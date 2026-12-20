@@ -17,10 +17,15 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.touchlink.android.agent.AgentRuntime
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -50,15 +55,11 @@ object LocalScreenOcrCapture {
         if (settleDelayMs > 0) {
             delay(settleDelayMs)
         }
+        currentCoroutineContext().ensureActive()
         beforeCaptureCheck?.invoke()
+        currentCoroutineContext().ensureActive()
         val (bitmap, captureW, captureH) = captureSingleBitmapOnce(context, resultCode, projectionData, timeoutMs)
-        try {
-            return recognizeOnDevice(bitmap, captureW, captureH)
-        } finally {
-            runCatching {
-                if (!bitmap.isRecycled) bitmap.recycle()
-            }
-        }
+        return recognizeOnDevice(bitmap, captureW, captureH)
     }
 
     private suspend fun captureSingleBitmapOnce(
@@ -67,6 +68,7 @@ object LocalScreenOcrCapture {
         projectionData: Intent,
         timeoutMs: Long,
     ): Triple<Bitmap, Int, Int> = withContext(Dispatchers.Default) {
+        coroutineContext.ensureActive()
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         val dm = DisplayMetrics()
         @Suppress("DEPRECATION")
@@ -80,6 +82,8 @@ object LocalScreenOcrCapture {
         var reader: ImageReader? = null
         var virtualDisplay: VirtualDisplay? = null
         val capturedRef = AtomicReference<Bitmap?>(null)
+        val closed = AtomicBoolean(false)
+        val captureLock = Any()
 
         try {
             val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -96,34 +100,39 @@ object LocalScreenOcrCapture {
             val imgReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
             reader = imgReader
             imgReader.setOnImageAvailableListener({ r ->
-                if (capturedRef.get() != null) return@setOnImageAvailableListener
-                val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                try {
-                    val plane = img.planes[0]
-                    val buffer = plane.buffer
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * w
-                    val rawBmp = Bitmap.createBitmap(
-                        w + rowPadding / pixelStride,
-                        h,
-                        Bitmap.Config.ARGB_8888,
-                    )
-                    rawBmp.copyPixelsFromBuffer(buffer)
-                    val bmp = if (rowPadding > 0) {
-                        Bitmap.createBitmap(rawBmp, 0, 0, w, h).also { rawBmp.recycle() }
-                    } else {
-                        rawBmp
+                synchronized(captureLock) {
+                    if (closed.get() || capturedRef.get() != null) return@setOnImageAvailableListener
+                    val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                    var rawBmp: Bitmap? = null
+                    var bmp: Bitmap? = null
+                    try {
+                        val plane = img.planes[0]
+                        val buffer = plane.buffer
+                        val pixelStride = plane.pixelStride
+                        val rowStride = plane.rowStride
+                        val rowPadding = rowStride - pixelStride * w
+                        rawBmp = Bitmap.createBitmap(
+                            w + rowPadding / pixelStride,
+                            h,
+                            Bitmap.Config.ARGB_8888,
+                        )
+                        rawBmp.copyPixelsFromBuffer(buffer)
+                        bmp = if (rowPadding > 0) {
+                            Bitmap.createBitmap(rawBmp, 0, 0, w, h).also { rawBmp.recycle() }
+                        } else {
+                            rawBmp
+                        }
+                        if (closed.get() || isNearlyBlack(bmp)) {
+                            bmp.recycle()
+                        } else if (!capturedRef.compareAndSet(null, bmp)) {
+                            bmp.recycle()
+                        }
+                    } catch (_: Throwable) {
+                        bmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
+                        rawBmp?.let { if (it !== bmp && !it.isRecycled) runCatching { it.recycle() } }
+                    } finally {
+                        runCatching { img.close() }
                     }
-                    if (isNearlyBlack(bmp)) {
-                        bmp.recycle()
-                    } else if (!capturedRef.compareAndSet(null, bmp)) {
-                        bmp.recycle()
-                    }
-                } catch (_: Throwable) {
-                    // Ignore transient resize frame
-                } finally {
-                    img.close()
                 }
             }, handler)
 
@@ -142,13 +151,24 @@ object LocalScreenOcrCapture {
             while (capturedRef.get() == null && System.currentTimeMillis() < deadline) {
                 delay(60L)
             }
+            coroutineContext.ensureActive()
             val finalBmp = capturedRef.getAndSet(null)
                 ?: throw IllegalStateException("OCR_FRAME_TIMEOUT: 未采集到有效非黑屏画面，请确认屏幕上已显示微信内容后重试")
+            if (!coroutineContext.isActive) {
+                runCatching { if (!finalBmp.isRecycled) finalBmp.recycle() }
+                coroutineContext.ensureActive()
+            }
             Triple(finalBmp, w, h)
         } finally {
-            runCatching { reader?.setOnImageAvailableListener(null, null) }
+            closed.set(true)
             runCatching { virtualDisplay?.release() }
-            runCatching { reader?.close() }
+            synchronized(captureLock) {
+                runCatching { reader?.setOnImageAvailableListener(null, null) }
+                runCatching { reader?.close() }
+                capturedRef.getAndSet(null)?.let { leftover ->
+                    runCatching { if (!leftover.isRecycled) leftover.recycle() }
+                }
+            }
             runCatching { projection?.stop() }
             runCatching { thread.quitSafely() }
         }
@@ -158,40 +178,162 @@ object LocalScreenOcrCapture {
         bitmap: Bitmap,
         widthPx: Int,
         heightPx: Int,
-    ): List<OcrLineBlock> = suspendCancellableCoroutine { cont ->
-        val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-        val image = InputImage.fromBitmap(bitmap, 0)
-        recognizer.process(image)
-            .addOnSuccessListener { result ->
-                val out = mutableListOf<OcrLineBlock>()
-                for (block in result.textBlocks) {
-                    for (line in block.lines) {
-                        val txt = line.text.trim()
-                        val box = line.boundingBox ?: continue
-                        if (txt.isEmpty() || box.width() <= 0 || box.height() <= 0) continue
-                        val x1 = ((box.left.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
-                        val y1 = ((box.top.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
-                        val x2 = ((box.right.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
-                        val y2 = ((box.bottom.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
-                        if (x2 > x1 && y2 > y1) {
-                            val conf = line.confidence.takeIf { !it.isNaN() && it > 0f } ?: 1.0f
-                            out.add(OcrLineBlock(text = txt, boundsNorm = intArrayOf(x1, y1, x2, y2), confidence = conf))
+    ): List<OcrLineBlock> = recognizeWithDriver(
+        widthPx = widthPx,
+        heightPx = heightPx,
+        pixelReader = { px, py -> bitmap.getPixel(px, py) },
+        recycleBitmap = {
+            if (!bitmap.isRecycled) bitmap.recycle()
+        },
+        startRecognition = { isSubscribed, onTerminal ->
+            val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+            try {
+                val image = InputImage.fromBitmap(bitmap, 0)
+                recognizer.process(image)
+                    .addOnCompleteListener { task ->
+                        val closeRecognizer = {
+                            runCatching { recognizer.close() }
+                            Unit
+                        }
+                        try {
+                            if (!isSubscribed()) {
+                                onTerminal(null, closeRecognizer)
+                                return@addOnCompleteListener
+                            }
+                            if (task.isSuccessful) {
+                                val out = mutableListOf<OcrLineBlock>()
+                                val result = task.result
+                                for (block in result.textBlocks) {
+                                    if (!isSubscribed()) {
+                                        onTerminal(null, closeRecognizer)
+                                        return@addOnCompleteListener
+                                    }
+                                    for (line in block.lines) {
+                                        val txt = line.text.trim()
+                                        val box = line.boundingBox ?: continue
+                                        if (txt.isEmpty() || box.width() <= 0 || box.height() <= 0) continue
+                                        val x1 = ((box.left.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
+                                        val y1 = ((box.top.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
+                                        val x2 = ((box.right.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
+                                        val y2 = ((box.bottom.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
+                                        if (x2 > x1 && y2 > y1) {
+                                            val conf = line.confidence.takeIf { !it.isNaN() && it > 0f } ?: 1.0f
+                                            out.add(OcrLineBlock(text = txt, boundsNorm = intArrayOf(x1, y1, x2, y2), confidence = conf))
+                                        }
+                                    }
+                                }
+                                onTerminal(Result.success(out), closeRecognizer)
+                            } else if (task.isCanceled) {
+                                onTerminal(
+                                    Result.failure(CancellationException("OCR recognition task cancelled")),
+                                    closeRecognizer,
+                                )
+                            } else {
+                                onTerminal(
+                                    Result.failure(task.exception ?: IllegalStateException("OCR_RECOGNITION_FAILED")),
+                                    closeRecognizer,
+                                )
+                            }
+                        } catch (t: Throwable) {
+                            onTerminal(Result.failure(t), closeRecognizer)
                         }
                     }
+            } catch (t: Throwable) {
+                runCatching { recognizer.close() }
+                throw t
+            }
+        },
+    )
+
+    internal suspend fun recognizeWithDriver(
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        recycleBitmap: () -> Unit,
+        startRecognition: (
+            isSubscribed: () -> Boolean,
+            onTerminal: (outcome: Result<List<OcrLineBlock>>?, closeRecognizer: () -> Unit) -> Unit,
+        ) -> Unit,
+    ): List<OcrLineBlock> = suspendCancellableCoroutine { cont ->
+        val cancelled = AtomicBoolean(false)
+        val bitmapReleased = AtomicBoolean(false)
+        fun releaseBitmapOnce() {
+            if (bitmapReleased.compareAndSet(false, true)) {
+                runCatching { recycleBitmap() }
+            }
+        }
+        fun isSubscribed(): Boolean = !cancelled.get() && cont.isActive
+
+        cont.invokeOnCancellation {
+            cancelled.set(true)
+        }
+
+        if (!isSubscribed()) {
+            releaseBitmapOnce()
+            return@suspendCancellableCoroutine
+        }
+
+        val terminalHandled = AtomicBoolean(false)
+        val onTerminal: (Result<List<OcrLineBlock>>?, () -> Unit) -> Unit = { outcome, closeRecognizer ->
+            if (terminalHandled.compareAndSet(false, true)) {
+                var segmented: List<OcrLineBlock>? = null
+                var failure: Throwable? = null
+                try {
+                    if (isSubscribed() && outcome != null) {
+                        outcome.fold(
+                            onSuccess = { blocks ->
+                                if (isSubscribed()) {
+                                    segmented = assignBubbleContainersFromSampler(
+                                        blocks = blocks,
+                                        widthPx = widthPx,
+                                        heightPx = heightPx,
+                                        pixelReader = pixelReader,
+                                    )
+                                }
+                            },
+                            onFailure = { err ->
+                                failure = err
+                            },
+                        )
+                    }
+                } catch (t: Throwable) {
+                    failure = t
+                } finally {
+                    runCatching { closeRecognizer() }
+                    releaseBitmapOnce()
                 }
-                val segmented = assignBubbleContainersFromSampler(
-                    blocks = out,
-                    widthPx = widthPx,
-                    heightPx = heightPx,
-                    pixelReader = { px, py -> bitmap.getPixel(px, py) },
-                )
-                runCatching { recognizer.close() }
-                if (cont.isActive) cont.resume(segmented)
+                if (isSubscribed()) {
+                    val err = failure
+                    if (err != null) {
+                        if (err is CancellationException) {
+                            cont.cancel(err)
+                        } else {
+                            cont.resumeWithException(err)
+                        }
+                    } else if (segmented != null) {
+                        cont.resume(segmented!!)
+                    }
+                }
+            } else {
+                runCatching { closeRecognizer() }
+                releaseBitmapOnce()
             }
-            .addOnFailureListener { exc ->
-                runCatching { recognizer.close() }
-                if (cont.isActive) cont.resumeWithException(exc)
+        }
+
+        try {
+            startRecognition(::isSubscribed, onTerminal)
+        } catch (t: Throwable) {
+            if (terminalHandled.compareAndSet(false, true)) {
+                releaseBitmapOnce()
+                if (isSubscribed()) {
+                    if (t is CancellationException) {
+                        cont.cancel(t)
+                    } else {
+                        cont.resumeWithException(t)
+                    }
+                }
             }
+        }
     }
 
     private fun isNearlyBlack(bmp: Bitmap): Boolean {
