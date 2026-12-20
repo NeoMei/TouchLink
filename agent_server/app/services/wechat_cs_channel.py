@@ -307,8 +307,11 @@ async def append_channel_event(
     bind = session.get_bind()
     dialect = bind.dialect.name if bind is not None else ""
     with session.no_autoflush:
-        if dialect == "sqlite" and not session.in_transaction():
-            await session.execute(text("BEGIN IMMEDIATE"))
+        if dialect == "sqlite":
+            await session.execute(
+                text("UPDATE service_subscriptions SET event_seq=event_seq WHERE id=:sid"),
+                {"sid": sub.id},
+            )
         lock_stmt = select(ServiceSubscription.event_seq).where(
             ServiceSubscription.id == sub.id
         )
