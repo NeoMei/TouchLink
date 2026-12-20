@@ -14,6 +14,8 @@ import org.json.JSONObject
 internal interface A11yNodeHandle {
     val isPassword: Boolean
     val text: String
+    val isShowingHintText: Boolean
+        get() = false
     fun performAction(actionId: Int, arguments: Bundle? = null): Boolean
     fun performClickUpTree(actionId: Int): Boolean
     fun setNodeText(text: String): Boolean
@@ -44,6 +46,9 @@ private class ServiceA11yNodeHandle(
 
     override val text: String
         get() = node.text?.toString().orEmpty()
+
+    override val isShowingHintText: Boolean
+        get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isEditable && node.isShowingHintText
 
     override fun performAction(actionId: Int, arguments: Bundle?): Boolean {
         return if (arguments == null) node.performAction(actionId) else node.performAction(actionId, arguments)
@@ -532,7 +537,7 @@ class A11yExecutor internal constructor(
                     delay(80)
                 }
 
-                val existingText = node.text
+                val existingText = if (node.isShowingHintText) "" else node.text
                 val finalText = when {
                     append && !clearFirst -> existingText + text
                     else -> text

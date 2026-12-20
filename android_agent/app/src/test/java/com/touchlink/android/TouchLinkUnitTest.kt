@@ -6,6 +6,11 @@ import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.exec.ExecPolicy
 import com.touchlink.android.exec.HumanizeMode
 import com.touchlink.android.exec.Humanizer
+import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.WECHAT_PACKAGE
+import com.touchlink.android.wechat.WeChatGuardEngine
+import com.touchlink.android.wechat.WeChatIsolationConfig
+import com.touchlink.android.wechat.WeChatWindowSource
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -100,5 +105,63 @@ class TouchLinkUnitTest {
         assertEquals(25000L, policy.deadlineMs)
         assertNotNull(policy.expect)
         assertEquals("node_appears", policy.expect!!.getString("type"))
+    }
+
+    @Test
+    fun wechatEditableInputPreservesRawWhitespaceFlagsAndSerializationPassthrough() {
+        assertTrue(UiTreeExtractor.shouldReportShowingHint(WECHAT_PACKAGE, isEditable = true, isShowingHintText = true, sdkInt = 26))
+        assertTrue(UiTreeExtractor.shouldReportShowingHint("$WECHAT_PACKAGE:tools", isEditable = true, isShowingHintText = true, sdkInt = 29))
+        assertFalse(UiTreeExtractor.shouldReportShowingHint(WECHAT_PACKAGE, isEditable = true, isShowingHintText = true, sdkInt = 25))
+        assertFalse(UiTreeExtractor.shouldReportShowingHint(WECHAT_PACKAGE, isEditable = false, isShowingHintText = true, sdkInt = 29))
+        assertFalse(UiTreeExtractor.shouldReportShowingHint(WECHAT_PACKAGE, isEditable = true, isShowingHintText = false, sdkInt = 29))
+        assertFalse(UiTreeExtractor.shouldReportShowingHint("com.android.settings", isEditable = true, isShowingHintText = true, sdkInt = 29))
+
+        val rawWhitespace = " \n "
+        val rawSurrounding = "  草稿  "
+        val raw240 = "测".repeat(239) + " "
+        val raw241 = " " + "测".repeat(240)
+        assertEquals(rawWhitespace, UiTreeExtractor.extractNodeRawText(rawWhitespace, isEditable = true))
+        assertEquals(rawSurrounding, UiTreeExtractor.extractNodeRawText(rawSurrounding, isEditable = true))
+        assertEquals(raw240, UiTreeExtractor.boundNodeText(UiTreeExtractor.extractNodeRawText(raw240, isEditable = true), isPassword = false, maskPasswords = true, preserveFullText = false))
+        assertEquals(" " + "测".repeat(239), UiTreeExtractor.boundNodeText(UiTreeExtractor.extractNodeRawText(raw241, isEditable = true), isPassword = false, maskPasswords = true, preserveFullText = false))
+        assertEquals("***", UiTreeExtractor.boundNodeText(UiTreeExtractor.extractNodeRawText("   ", isEditable = true), isPassword = true, maskPasswords = true, preserveFullText = false))
+        assertEquals("", UiTreeExtractor.boundNodeText(UiTreeExtractor.extractNodeRawText("", isEditable = true), isPassword = true, maskPasswords = true, preserveFullText = false))
+        assertEquals("发送", UiTreeExtractor.extractNodeRawText("  发送  ", isEditable = false))
+        assertEquals("", UiTreeExtractor.extractNodeRawText(rawWhitespace, isEditable = false))
+
+        val snap = UiTreeSnapshot(
+            tsMs = 1000L,
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            screenW = 1080,
+            screenH = 2400,
+            treeHash = "hash_input",
+            nodes = listOf(
+                UiNodeSummary(1, "EditText", "", rawWhitespace, "", intArrayOf(120, 880, 760, 960), listOf("editable"), hint = "输入消息"),
+                UiNodeSummary(2, "EditText", "", "输入消息", "", intArrayOf(120, 880, 760, 960), listOf("editable", "showing_hint"), hint = "输入消息"),
+                UiNodeSummary(3, "Button", "", "发送", "", intArrayOf(800, 880, 960, 960), listOf("clickable")),
+            ),
+            snapshotId = "snap_input_1",
+        )
+        val rawEnvelope = snap.toJson()
+        val guard = WeChatGuardEngine(WeChatIsolationConfig(boundWechatId = "wxid_cs_1"))
+        val filtered = guard.applyDecisionToObservation(
+            decision = GuardDecision(
+                allowed = true,
+                source = WeChatWindowSource.PRIMARY_VERIFIED,
+                activeCloneSlot = "primary",
+                observedWechatId = "wxid_cs_1",
+                inAppAccountVerified = true,
+            ),
+            rawEnvelope = rawEnvelope,
+            rawScreenshotB64 = null,
+        )
+        val outNodes = filtered.envelope.getJSONArray("nodes")
+        assertEquals(3, outNodes.length())
+        assertEquals(rawWhitespace, outNodes.getJSONObject(0).getString("text"))
+        assertEquals(listOf("editable"), List(outNodes.getJSONObject(0).getJSONArray("flags").length()) { outNodes.getJSONObject(0).getJSONArray("flags").getString(it) })
+        assertEquals("输入消息", outNodes.getJSONObject(1).getString("text"))
+        assertEquals(listOf("editable", "showing_hint"), List(outNodes.getJSONObject(1).getJSONArray("flags").length()) { outNodes.getJSONObject(1).getJSONArray("flags").getString(it) })
+        assertEquals("发送", outNodes.getJSONObject(2).getString("text"))
     }
 }

@@ -1197,7 +1197,8 @@ class AgentAccessibilityService : AccessibilityService() {
         val cls = node.className?.toString().orEmpty().substringAfterLast('.')
         if (summary.cls.isNotEmpty() && cls != summary.cls) return false
         if (summary.text.isNotEmpty() && summary.text != "***") {
-            val t = node.text?.toString()?.trim().orEmpty()
+            val raw = UiTreeExtractor.extractNodeRawText(node.text, node.isEditable)
+            val t = UiTreeExtractor.boundNodeText(raw, isPassword = false, maskPasswords = false, preserveFullText = false)
             if (t != summary.text) return false
         }
         return true
@@ -1248,18 +1249,25 @@ class AgentAccessibilityService : AccessibilityService() {
         val nx2 = ((rect.right.coerceIn(0, screenW) * 1000) / screenW).coerceIn(0, 1000)
         val ny2 = ((rect.bottom.coerceIn(0, screenH) * 1000) / screenH).coerceIn(0, 1000)
         val rawRes = node.viewIdResourceName.orEmpty()
+        val isPassword = node.isPassword
+        val rawText = UiTreeExtractor.extractNodeRawText(node.text, node.isEditable)
+        val nodePkg = node.packageName?.toString().orEmpty()
+        val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
         return UiNodeSummary(
             id = 0,
             cls = node.className?.toString().orEmpty().substringAfterLast('.'),
             res = rawRes.substringAfter(":id/", rawRes),
-            text = if (node.isPassword) "***" else node.text?.toString()?.trim().orEmpty(),
+            text = if (isPassword) "***" else UiTreeExtractor.boundNodeText(rawText, isPassword = false, maskPasswords = false, preserveFullText = false),
             desc = node.contentDescription?.toString()?.trim().orEmpty(),
             bounds = intArrayOf(nx1, ny1, nx2, ny2),
             flags = buildList {
                 if (node.isClickable) add("clickable")
                 if (node.isEditable) add("editable")
                 if (node.isScrollable) add("scrollable")
-                if (node.isPassword) add("password")
+                if (isPassword) add("password")
+                if (UiTreeExtractor.shouldReportShowingHint(nodePkg, node.isEditable, isShowingHint)) {
+                    add("showing_hint")
+                }
             },
         )
     }
