@@ -1044,7 +1044,7 @@ async def test_notification_operator_receipt_pagination_gap_and_guards(relay_env
                     tenant_id=sub.tenant_id,
                     seq=100 + idx,
                     event_type="inbound_message" if is_cust else "outbound_status",
-                    customer_id="cust_lin_inv",
+                    customer_id=cust.id,
                     customer_name="林小姐",
                     content_text=body,
                     source_msg_id=f"inv_hist_{idx}",
