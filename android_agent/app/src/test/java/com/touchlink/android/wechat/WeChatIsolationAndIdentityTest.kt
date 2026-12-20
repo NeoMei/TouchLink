@@ -1568,4 +1568,208 @@ class WeChatIsolationAndIdentityTest {
         assertEquals("", misWire.getString("stable_contact_id"))
         assertEquals("unverified", misWire.getString("identity_confidence"))
     }
+
+    @Test
+    fun switchAndLoginDetectionDistinguishesRealScreensFromChatBodyAndMeTab() {
+        assertTrue(WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(".plugin.setting.ui.setting.SettingsSwitchAccountUI", emptyList()))
+        assertTrue(WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(".plugin.account.ui.LoginUI", emptyList()))
+        assertTrue(WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(".plugin.account.ui.LoginInputPwdUI", emptyList()))
+
+        val realSwitchNodes = listOf(
+            node(1, text = "轻触头像以切换账号", bounds = intArrayOf(180, 180, 820, 240)),
+            node(2, text = "wxid_demo_cs_a", bounds = intArrayOf(220, 320, 680, 380), flags = listOf("clickable")),
+            node(3, text = "当前使用", bounds = intArrayOf(700, 320, 860, 370)),
+            node(4, text = "添加账号", cls = "Button", bounds = intArrayOf(180, 560, 820, 630), flags = listOf("clickable")),
+        )
+        assertTrue(WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(".ui.LauncherUI", realSwitchNodes))
+
+        val realLoginNodes = listOf(
+            node(1, text = "手机号登录", bounds = intArrayOf(120, 180, 540, 240)),
+            node(2, text = "", hint = "请填写手机号", cls = "EditText", bounds = intArrayOf(120, 320, 880, 400), flags = listOf("editable")),
+            node(3, text = "下一步", cls = "Button", bounds = intArrayOf(120, 520, 880, 600), flags = listOf("clickable")),
+        )
+        assertTrue(WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(".ui.LauncherUI", realLoginNodes))
+
+        val plainBodyNodes = listOf(
+            node(1, text = "我当前使用的地址是这个", bounds = intArrayOf(145, 240, 640, 300)),
+            node(2, text = "请先登录微信", bounds = intArrayOf(145, 320, 460, 380)),
+            node(3, text = "当前使用", bounds = intArrayOf(145, 400, 320, 460)),
+            node(4, text = "登录微信", bounds = intArrayOf(145, 480, 320, 540)),
+        )
+        assertFalse(WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen("", plainBodyNodes))
+        assertFalse(WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(".ui.LauncherUI", plainBodyNodes))
+
+        val chatBodyNodes = listOf(
+            node(1, text = "林女士", bounds = intArrayOf(300, 60, 700, 120)),
+            node(2, text = "我当前使用的地址是这个", bounds = intArrayOf(145, 200, 640, 260)),
+            node(3, text = "请先登录微信", bounds = intArrayOf(145, 270, 480, 330)),
+            node(4, text = "轻触头像以切换账号", bounds = intArrayOf(145, 340, 580, 400)),
+            node(5, text = "当前使用", bounds = intArrayOf(145, 410, 320, 470)),
+            node(6, text = "微信号/QQ号/邮箱登录", bounds = intArrayOf(145, 480, 620, 540)),
+            node(7, text = "手机号登录", bounds = intArrayOf(145, 550, 400, 610)),
+            node(8, text = "登录微信", bounds = intArrayOf(145, 620, 360, 680)),
+            node(9, text = "切换微信号", bounds = intArrayOf(145, 690, 400, 750)),
+            node(10, text = "", hint = "输入消息", cls = "EditText", bounds = intArrayOf(120, 880, 760, 960), flags = listOf("editable")),
+            node(11, text = "发送", cls = "Button", bounds = intArrayOf(800, 880, 960, 960), flags = listOf("clickable")),
+        )
+        assertFalse(WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(".ui.LauncherUI", chatBodyNodes))
+
+        val dialogOverChatNodes = chatBodyNodes + listOf(
+            UiNodeSummary(12, "TextView", "", "登录微信", "", intArrayOf(200, 400, 800, 460), emptyList(), win = "dialog"),
+            UiNodeSummary(13, "Button", "", "重新登录", "", intArrayOf(350, 520, 650, 590), listOf("clickable"), win = "dialog"),
+        )
+        assertTrue(WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(".ui.LauncherUI", dialogOverChatNodes))
+
+        val engine = newEngine()
+        val meDecision = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 48,
+                nodeCount = 6,
+                nodes = meTabNodes("wxid_demo_cs_a"),
+                nowMs = 98_000L,
+            )
+        )
+        assertTrue(meDecision.allowed)
+
+        val chatDecision = engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 48,
+                nodeCount = chatBodyNodes.size,
+                nodes = chatBodyNodes,
+                nowMs = 98_100L,
+            )
+        )
+        assertTrue(chatDecision.reasonZh, chatDecision.allowed)
+
+        val a11yRes = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 48,
+                nodeCount = chatBodyNodes.size,
+                nodes = chatBodyNodes,
+                nowMs = 98_150L,
+            ),
+            targetCustomerName = "林女士",
+            guardDecision = chatDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertTrue(a11yRes.errorReasonZh, a11yRes.ok)
+        assertEquals(8, a11yRes.inboundMessages.size)
+
+        val ocrChatBlocks = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("我当前使用的地址是这个", intArrayOf(150, 200, 640, 245)),
+            OcrLineBlock("请先登录微信", intArrayOf(150, 260, 480, 305)),
+            OcrLineBlock("轻触头像以切换账号", intArrayOf(150, 320, 580, 365)),
+            OcrLineBlock("当前使用", intArrayOf(150, 380, 320, 425)),
+            OcrLineBlock("微信号/QQ号/邮箱登录", intArrayOf(150, 440, 620, 485)),
+            OcrLineBlock("手机号登录", intArrayOf(150, 500, 400, 545)),
+            OcrLineBlock("登录微信", intArrayOf(150, 560, 360, 605)),
+            OcrLineBlock("切换微信号", intArrayOf(150, 620, 400, 665)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        assertNull(WeChatChatBackfillVerifier.detectOcrContextBlock(ocrChatBlocks))
+        val ocrChatRes = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = ocrChatBlocks,
+            targetCustomerName = "林女士",
+            guardDecision = chatDecision,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertTrue(ocrChatRes.errorReasonZh, ocrChatRes.ok)
+        assertEquals(8, ocrChatRes.inboundMessages.size)
+
+        assertNull(
+            WeChatChatBackfillVerifier.detectOcrContextBlock(
+                listOf(
+                    OcrLineBlock("我当前使用的地址是这个", intArrayOf(150, 220, 640, 265)),
+                    OcrLineBlock("请先登录微信", intArrayOf(150, 290, 480, 335)),
+                )
+            )
+        )
+        assertEquals(
+            "IN_APP_ACCOUNT_SWITCH_UI",
+            WeChatChatBackfillVerifier.detectOcrContextBlock(
+                listOf(
+                    OcrLineBlock("轻触头像以切换账号", intArrayOf(180, 180, 820, 230)),
+                    OcrLineBlock("当前使用", intArrayOf(700, 320, 860, 365)),
+                )
+            )?.first,
+        )
+        assertEquals(
+            "IN_APP_ACCOUNT_SWITCH_UI",
+            WeChatChatBackfillVerifier.detectOcrContextBlock(
+                listOf(
+                    OcrLineBlock("微信号/QQ号/邮箱登录", intArrayOf(120, 180, 620, 235)),
+                    OcrLineBlock("请填写密码", intArrayOf(120, 360, 520, 410)),
+                    OcrLineBlock("登录", intArrayOf(180, 560, 820, 620)),
+                )
+            )?.first,
+        )
+
+        val spoofMeChatNodes = listOf(
+            node(1, text = "林女士", bounds = intArrayOf(300, 60, 700, 120)),
+            node(2, text = "微信号：wxid_demo_cs_a", bounds = intArrayOf(145, 220, 620, 275)),
+            node(3, text = "服务", bounds = intArrayOf(145, 310, 260, 365)),
+            node(4, text = "设置", bounds = intArrayOf(145, 390, 260, 445)),
+            node(5, text = "", hint = "输入消息", cls = "EditText", bounds = intArrayOf(120, 540, 760, 610), flags = listOf("editable")),
+        )
+        val spoofMeA11y = WeChatInAppAccountDetector.detectInAppAccount(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            nodes = spoofMeChatNodes,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertEquals(InAppAccountStatus.UNOBSERVABLE, spoofMeA11y.status)
+        assertFalse(spoofMeA11y.isMeTab)
+
+        val spoofMeNoBarNodes = listOf(
+            node(1, text = "林女士", bounds = intArrayOf(300, 60, 700, 120)),
+            node(2, text = "微信号：wxid_demo_cs_a", bounds = intArrayOf(145, 220, 620, 275)),
+            node(3, text = "服务", bounds = intArrayOf(145, 310, 260, 365)),
+            node(4, text = "设置", bounds = intArrayOf(145, 390, 260, 445)),
+            node(5, text = "好的", bounds = intArrayOf(720, 480, 855, 540)),
+        )
+        val spoofMeNoBarA11y = WeChatInAppAccountDetector.detectInAppAccount(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            nodes = spoofMeNoBarNodes,
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertEquals(InAppAccountStatus.UNOBSERVABLE, spoofMeNoBarA11y.status)
+        assertFalse(spoofMeNoBarA11y.isMeTab)
+
+        val spoofMeOcrWithChrome = WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+            listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("微信号：wxid_demo_cs_a", intArrayOf(150, 220, 620, 265), hasBubbleContainerProof = true, bubbleId = "b1", bubbleBoundsNorm = intArrayOf(135, 210, 640, 275)),
+                OcrLineBlock("服务", intArrayOf(150, 310, 260, 355)),
+                OcrLineBlock("输入消息", intArrayOf(140, 560, 400, 610)),
+            ),
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertFalse(spoofMeOcrWithChrome.ok)
+        assertEquals("NOT_ME_TAB_SCREEN", spoofMeOcrWithChrome.errorCode)
+
+        val spoofMeOcrNoLandmarks = WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+            listOf(OcrLineBlock("微信号：wxid_demo_cs_a", intArrayOf(220, 220, 720, 270))),
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertFalse(spoofMeOcrNoLandmarks.ok)
+        assertEquals("OCR_ME_TAB_NOT_FOUND", spoofMeOcrNoLandmarks.errorCode)
+
+        val sentenceWxidOcr = WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+            listOf(
+                OcrLineBlock("我的微信号：wxid_demo_cs_a 请核对", intArrayOf(150, 220, 720, 270)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 300, 470)),
+            ),
+            expectedWechatId = "wxid_demo_cs_a",
+        )
+        assertFalse(sentenceWxidOcr.ok)
+        assertEquals("OCR_ME_TAB_NOT_FOUND", sentenceWxidOcr.errorCode)
+    }
 }

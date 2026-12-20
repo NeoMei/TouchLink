@@ -17,7 +17,36 @@ object WeChatInAppAccountDetector {
     private val CLONE_TITLE_KEYWORDS = listOf("分身", "双开", "应用分身", "(clone)", "clone", "dual", "multiapp")
     private val ME_TAB_LANDMARKS = setOf("服务", "支付", "收藏", "朋友圈", "卡包", "表情", "设置", "Services", "Pay", "Favorites", "Moments", "Settings")
     private val ME_TAB_EXCLUSIVE_LANDMARKS = setOf("服务", "支付", "卡包", "表情", "设置", "Services", "Pay", "Settings")
-    private val CHAT_INPUT_HINTS = setOf("发送", "按住 说话", "输入消息", "更多功能按钮", "Send", "Hold to Talk")
+    private val CHAT_INPUT_HINTS = setOf("发送", "按住 说话", "输入消息", "更多功能按钮", "Send", "Hold to Talk", "切换到按住说话", "切换到键盘")
+    private val SWITCH_OR_LOGIN_ACTIVITY_REGEX = Regex(
+        "(?:^|\\.)(?:[A-Za-z0-9_]*SwitchAccount[A-Za-z0-9_]*|[A-Za-z0-9_]*Login[A-Za-z0-9_]*UI|MobileInputUI)$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SWITCH_ACCOUNT_HEADINGS = setOf("轻触头像以切换账号", "轻触头像切换账号", "切换账号", "切换微信号")
+    private val SWITCH_ACCOUNT_ACTIONS = setOf("添加账号", "换个账号", "退出登录", "登录其他账号", "取消", "切换账号")
+    private val LOGIN_MODE_LABELS = setOf(
+        "微信号/QQ号/邮箱登录",
+        "用微信号/QQ号/邮箱登录",
+        "手机号登录",
+        "用手机号登录",
+        "登录微信",
+        "微信登录",
+        "使用其他方式登录",
+        "其他方式登录",
+        "国家/地区",
+    )
+    private val LOGIN_ACTION_LABELS = setOf(
+        "登录",
+        "同意并登录",
+        "下一步",
+        "用微信号/QQ号/邮箱登录",
+        "手机号登录",
+        "用手机号登录",
+        "微信登录",
+        "重新登录",
+        "找回密码",
+    )
+    private val LOGIN_INPUT_HINTS = listOf("手机号", "微信号", "QQ号", "邮箱", "密码", "验证码")
     private val PROFILE_ACTION_LANDMARKS = setOf(
         "发消息",
         "音视频通话",
@@ -139,23 +168,114 @@ object WeChatInAppAccountDetector {
         return primaryAppNodeIdx >= 0 && cloneAppNodeIdx >= 0 && primaryAppNodeIdx != cloneAppNodeIdx
     }
 
+    private fun isUiControlNode(n: UiNodeSummary): Boolean {
+        if (n.flags.contains("clickable") || n.flags.contains("editable")) return true
+        val clsLower = n.cls.lowercase()
+        return clsLower.endsWith("button") ||
+            clsLower.endsWith("imagebutton") ||
+            clsLower.endsWith("edittext") ||
+            clsLower.contains("toolbar") ||
+            clsLower.contains("tab")
+    }
+
+    private fun hasChatInputChrome(nodes: List<UiNodeSummary>): Boolean {
+        return nodes.any { n ->
+            if (n.bounds.size == 4 && n.flags.contains("editable") && n.bounds[1] >= 520) {
+                return@any true
+            }
+            val text = n.text.trim()
+            val desc = n.desc.trim()
+            val hint = n.hint.trim()
+            if (n.bounds.size == 4 && n.bounds[1] <= 160 && n.bounds[0] >= 750 &&
+                (text == "聊天信息" || desc == "聊天信息")
+            ) {
+                return@any true
+            }
+            val inBottomArea = n.bounds.size != 4 || n.bounds[1] >= 520
+            if (inBottomArea && (isUiControlNode(n) || n.bounds.size != 4 || n.bounds[1] >= 840)) {
+                val labels = listOf(text, desc, hint).filter { it.isNotEmpty() }
+                return@any labels.any { it in CHAT_INPUT_HINTS || it.contains("按住 说话") }
+            }
+            false
+        }
+    }
+
     fun isSwitchAccountOrLoginScreen(activity: String, nodes: List<UiNodeSummary>): Boolean {
         val act = activity.trim()
-        if (act.contains("SwitchAccount", ignoreCase = true) || act.contains("LoginUI", ignoreCase = true)) {
+        if (act.isNotEmpty() && SWITCH_OR_LOGIN_ACTIVITY_REGEX.containsMatchIn(act)) {
             return true
         }
-        var hasSwitchPrompt = false
-        var hasLoginPrompt = false
-        for (n in nodes) {
-            val combined = "${n.text} ${n.desc} ${n.hint}".trim()
-            if (combined.contains("轻触头像") || combined.contains("当前使用") || combined.contains("切换微信号")) {
-                hasSwitchPrompt = true
+        if (nodes.isEmpty()) return false
+        val hasChatUi = hasChatInputChrome(nodes)
+        val candidateNodes = if (hasChatUi) {
+            nodes.filter { it.win == "dialog" }
+        } else {
+            nodes
+        }
+        if (candidateNodes.isEmpty()) return false
+
+        var hasSwitchHeading = false
+        var hasCurrentUseBadge = false
+        var hasSwitchAction = false
+        var hasClickableAccountRow = false
+
+        var loginModeHits = 0
+        var hasLoginInput = false
+        var hasLoginAction = false
+
+        for (n in candidateNodes) {
+            val text = n.text.trim()
+            val desc = n.desc.trim()
+            val hint = n.hint.trim()
+            val resLower = n.res.lowercase()
+            val clsLower = n.cls.lowercase()
+            val isControl = isUiControlNode(n) || n.win == "dialog"
+
+            val labelCandidates = listOf(text, desc).filter { it.isNotEmpty() }
+            if (labelCandidates.any { it in SWITCH_ACCOUNT_HEADINGS }) {
+                hasSwitchHeading = true
             }
-            if (combined.contains("微信号/QQ号/邮箱登录") || combined.contains("手机号登录") || combined.contains("登录微信")) {
-                hasLoginPrompt = true
+            if (labelCandidates.any { it == "当前使用" }) {
+                hasCurrentUseBadge = true
+            }
+            if ((isControl || resLower.contains("switch_account")) &&
+                labelCandidates.any { it in SWITCH_ACCOUNT_ACTIONS }
+            ) {
+                hasSwitchAction = true
+            }
+            if ((n.flags.contains("clickable") || clsLower.endsWith("linearlayout") || clsLower.endsWith("relativelayout")) &&
+                labelCandidates.any { WECHAT_ID_VALUE_REGEX.matches(it) || WECHAT_ID_INLINE_REGEX.matches(it) }
+            ) {
+                hasClickableAccountRow = true
+            }
+
+            if (labelCandidates.any { it in LOGIN_MODE_LABELS }) {
+                loginModeHits++
+            }
+            val isEditable = n.flags.contains("editable") || clsLower.endsWith("edittext")
+            if (isEditable && (n.bounds.size != 4 || n.bounds[1] < 800)) {
+                val fieldText = "$text $desc $hint $resLower"
+                if (LOGIN_INPUT_HINTS.any { fieldText.contains(it) } ||
+                    resLower.contains("login") ||
+                    resLower.contains("pwd") ||
+                    resLower.contains("password") ||
+                    resLower.contains("mobile") ||
+                    resLower.contains("phone") ||
+                    resLower.contains("account")
+                ) {
+                    hasLoginInput = true
+                }
+            }
+            if (isControl && labelCandidates.any { it in LOGIN_ACTION_LABELS }) {
+                hasLoginAction = true
             }
         }
-        return hasSwitchPrompt || hasLoginPrompt
+
+        val isSwitchUi = (hasSwitchHeading && (hasCurrentUseBadge || hasSwitchAction || hasClickableAccountRow)) ||
+            (hasCurrentUseBadge && hasSwitchAction)
+        val isLoginUi = (loginModeHits >= 1 && (hasLoginInput || hasLoginAction || loginModeHits >= 2)) ||
+            (hasLoginInput && hasLoginAction)
+        return isSwitchUi || isLoginUi
     }
 
     fun isGroupChatTitle(title: String?): Boolean {
@@ -181,17 +301,40 @@ object WeChatInAppAccountDetector {
             )
         }
 
-        val hasChatUi = nodes.any { n ->
-            val label = "${n.text} ${n.desc} ${n.hint}".trim()
-            (n.flags.contains("editable") && n.bounds.size == 4 && n.bounds[1] >= 700) ||
-                CHAT_INPUT_HINTS.any { label == it || label.contains("按住 说话") }
-        }
-        val landmarkHits = nodes.count { n ->
+        val hasChatUi = hasChatInputChrome(nodes)
+        val hasProfileActions = nodes.any { n ->
             val txt = n.text.trim()
             val desc = n.desc.trim()
-            txt in ME_TAB_LANDMARKS || desc in ME_TAB_LANDMARKS
+            txt in PROFILE_ACTION_LANDMARKS || desc in PROFILE_ACTION_LANDMARKS
         }
-        val isMeTab = !hasChatUi && landmarkHits >= 2
+        fun isMeTabLandmarkNode(n: UiNodeSummary, candidates: Set<String>): Boolean {
+            val txt = n.text.trim()
+            val desc = n.desc.trim()
+            if (txt !in candidates && desc !in candidates) return false
+            if (n.flags.contains("editable")) return false
+            if (n.bounds.size == 4 &&
+                !isUiControlNode(n) &&
+                n.bounds[1] in 148..859 &&
+                n.bounds[0] >= 135 &&
+                n.bounds[2] <= 855
+            ) {
+                return false
+            }
+            return true
+        }
+        val hasRightSelfBubble = nodes.any { n ->
+            if (n.bounds.size != 4 || isUiControlNode(n)) return@any false
+            if (n.bounds[1] !in 148..859) return@any false
+            val txt = n.text.trim()
+            if (txt.isEmpty() || txt in ME_TAB_LANDMARKS) return@any false
+            val x1 = n.bounds[0].coerceIn(0, 1000)
+            val x2 = n.bounds[2].coerceIn(0, 1000)
+            val marginRight = 1000 - x2
+            marginRight <= 235 && x1 >= marginRight + 45 && x1 >= 145
+        }
+        val hasMeExclusive = nodes.any { isMeTabLandmarkNode(it, ME_TAB_EXCLUSIVE_LANDMARKS) }
+        val landmarkHits = nodes.count { isMeTabLandmarkNode(it, ME_TAB_LANDMARKS) }
+        val isMeTab = !hasChatUi && !hasProfileActions && !hasRightSelfBubble && hasMeExclusive && landmarkHits >= 2
         if (!isMeTab) {
             return InAppAccountCheckResult(
                 status = InAppAccountStatus.UNOBSERVABLE,
@@ -203,7 +346,8 @@ object WeChatInAppAccountDetector {
         var observedId = ""
         var labelNodeY: Int? = null
         for (n in nodes) {
-            if (n.bounds[1] > 460) continue
+            if (n.flags.contains("editable")) continue
+            if (n.bounds.size == 4 && n.bounds[1] > 460) continue
             val candidate = n.text.trim().ifEmpty { n.desc.trim() }
             if (candidate.isEmpty()) continue
             val inlineMatch = WECHAT_ID_INLINE_REGEX.matchEntire(candidate)
@@ -485,12 +629,7 @@ object WeChatInAppAccountDetector {
             )
         }
 
-        val hasChatUi = nodes.any { n ->
-            val label = "${n.text} ${n.desc} ${n.hint}".trim()
-            (n.flags.contains("editable") && n.bounds.size == 4 && n.bounds[1] >= 700) ||
-                CHAT_INPUT_HINTS.any { label == it || label.contains("按住 说话") }
-        }
-        if (hasChatUi) {
+        if (hasChatInputChrome(nodes)) {
             return ContactProfileCheckResult(
                 found = false,
                 errorCode = "NOT_CONTACT_PROFILE_PAGE",

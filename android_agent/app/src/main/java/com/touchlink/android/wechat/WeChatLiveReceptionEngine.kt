@@ -4,6 +4,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import org.json.JSONObject
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.UUID
 
 class WeChatLiveReceptionEngine {
     private data class AnchorToken(
@@ -46,10 +47,12 @@ class WeChatLiveReceptionEngine {
     private var pendingScrollUpWarning: Boolean = false
     private var nextSessionToken: Long = 1L
     private var activeSessionToken: Long = 0L
+    private var activeReceptionSessionId: String = ""
 
     private data class OcrLiveConsentSnapshot(
         val expectedWindowId: Int,
         val sessionToken: Long,
+        val receptionSessionId: String,
         val status: LiveReceptionStatus,
         val statusMessageZh: String,
         val lastErrorCode: String,
@@ -144,6 +147,7 @@ class WeChatLiveReceptionEngine {
         pendingOcrConsentSnapshot = OcrLiveConsentSnapshot(
             expectedWindowId = expectedWindowId,
             sessionToken = activeSessionToken,
+            receptionSessionId = activeReceptionSessionId,
             status = status,
             statusMessageZh = statusMessageZh,
             lastErrorCode = lastErrorCode,
@@ -199,6 +203,7 @@ class WeChatLiveReceptionEngine {
             return@synchronized false
         }
         activeSessionToken = snap.sessionToken
+        activeReceptionSessionId = snap.receptionSessionId
         status = snap.status
         statusMessageZh = snap.statusMessageZh
         lastErrorCode = snap.lastErrorCode
@@ -305,6 +310,7 @@ class WeChatLiveReceptionEngine {
 
         clearStateLocked(LiveReceptionStatus.ACTIVE, "", "已开启当前会话实时接待，历史消息仅作基线不重复上报")
         activeSessionToken = nextSessionToken++
+        activeReceptionSessionId = newReceptionSessionId()
         activePrimaryWechatId = sess.primaryWechatId
         activeStableContactId = sess.stableContactId
         activeServerVerificationId = sess.serverVerificationId
@@ -425,6 +431,7 @@ class WeChatLiveReceptionEngine {
             "已通过本机识字建立「${parsed.observedHeaderTitle}」私聊基线（历史不重复上报），有新来信时请点「识字」采集可见增量",
         )
         activeSessionToken = nextSessionToken++
+        activeReceptionSessionId = newReceptionSessionId()
         activePrimaryWechatId = sess.primaryWechatId
         activeStableContactId = sess.stableContactId
         activeServerVerificationId = sess.serverVerificationId
@@ -833,6 +840,9 @@ class WeChatLiveReceptionEngine {
         val accountHash = sha256Hex(sess.primaryWechatId).take(12)
         val contactHash = sha256Hex(sess.stableContactId).take(12)
         val verifyHash = sha256Hex(sess.serverVerificationId).take(8)
+        val receptionId = activeReceptionSessionId.ifBlank {
+            newReceptionSessionId().also { activeReceptionSessionId = it }
+        }
         val occurredAtIso = Instant.ofEpochMilli(nowMs).toString()
 
         val resolvedConsentMode = if (
@@ -853,8 +863,8 @@ class WeChatLiveReceptionEngine {
             occurrenceCounts[occKey] = occIdx + 1
 
             val contentHash = sha256Hex(occKey).take(16)
-            val sourceMsgId = "live_${accountHash}_${contactHash}_${verifyHash}_${contentHash}_$occIdx"
-            val dedupeKey = "live:primary:$accountHash:$contactHash:$verifyHash:$contentHash:$occIdx"
+            val sourceMsgId = "live_${accountHash}_${contactHash}_${verifyHash}_${receptionId}_${contentHash}_$occIdx"
+            val dedupeKey = "live:primary:$accountHash:$contactHash:$verifyHash:$receptionId:$contentHash:$occIdx"
             if (dedupeKey in assignedDedupeKeys || dedupeKey in deliveredDedupeKeys) {
                 continue
             }
@@ -1143,6 +1153,7 @@ class WeChatLiveReceptionEngine {
         statusMessageZh = reasonZh
         if (invalidateSession) {
             activeSessionToken = 0L
+            activeReceptionSessionId = ""
             pendingOcrConsentSnapshot = null
             activeServerVerificationId = ""
             activeStableContactId = ""
@@ -1168,6 +1179,7 @@ class WeChatLiveReceptionEngine {
         lastErrorCode = errorCode
         statusMessageZh = msgZh
         activeSessionToken = 0L
+        activeReceptionSessionId = ""
         pendingOcrConsentSnapshot = null
         activePrimaryWechatId = ""
         activeStableContactId = ""
@@ -1200,6 +1212,9 @@ class WeChatLiveReceptionEngine {
             }
         }
     }
+
+    private fun newReceptionSessionId(): String =
+        UUID.randomUUID().toString().replace("-", "").take(12)
 
     private fun sha256Hex(raw: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))

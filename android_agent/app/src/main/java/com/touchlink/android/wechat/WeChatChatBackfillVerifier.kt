@@ -211,7 +211,7 @@ object WeChatChatBackfillVerifier {
     )
     private val GROUP_MENTION_PILL_TEXTS = setOf("有人@我", "[有人@我]", "有人@你", "[有人@你]")
     private val GROUP_ROLE_BADGES = setOf("群主", "管理员")
-    private val ME_TAB_WXID_REGEX = Regex("(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*([A-Za-z][A-Za-z0-9_-]{3,63})", RegexOption.IGNORE_CASE)
+    private val ME_TAB_WXID_REGEX = Regex("^(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*([A-Za-z][A-Za-z0-9_-]{3,63})$", RegexOption.IGNORE_CASE)
     private val WECHAT_ID_LABEL_PREFIX_REGEX = Regex("^(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*(.+)$", RegexOption.IGNORE_CASE)
     private val NICKNAME_LINE_REGEX = Regex("^(?:昵称|Nickname)\\s*[:：]\\s*(.+)$", RegexOption.IGNORE_CASE)
     private val NEW_MSG_PILL_REGEX = Regex("^\\d+\\s*条新消息$")
@@ -282,7 +282,31 @@ object WeChatChatBackfillVerifier {
     )
     private val CHOOSER_EXPLICIT_PROMPTS = listOf("选择要打开的应用", "选择打开方式", "使用以下应用打开")
     private val CLONE_OCR_KEYWORDS = listOf("分身", "双开", "应用分身", "(clone)", "clone", "dual", "multiapp")
-    private val SWITCH_OR_LOGIN_OCR_KEYWORDS = listOf("轻触头像", "当前使用", "切换微信号", "微信号/QQ号/邮箱登录", "手机号登录", "登录微信")
+    private val SWITCH_ACCOUNT_OCR_HEADINGS = setOf("轻触头像以切换账号", "轻触头像切换账号", "切换账号", "切换微信号")
+    private val SWITCH_ACCOUNT_OCR_ACTIONS = setOf("添加账号", "换个账号", "退出登录", "登录其他账号", "取消", "切换账号")
+    private val LOGIN_MODE_OCR_LABELS = setOf(
+        "微信号/QQ号/邮箱登录",
+        "用微信号/QQ号/邮箱登录",
+        "手机号登录",
+        "用手机号登录",
+        "登录微信",
+        "微信登录",
+        "使用其他方式登录",
+        "其他方式登录",
+        "国家/地区",
+    )
+    private val LOGIN_FIELD_OCR_LABELS = setOf(
+        "请填写手机号",
+        "请填写微信号/QQ号/邮箱",
+        "请填写密码",
+        "请输入密码",
+        "请填写验证码",
+        "手机号",
+        "密码",
+        "微信号/QQ号/邮箱",
+        "验证码",
+    )
+    private val LOGIN_ACTION_OCR_LABELS = setOf("登录", "同意并登录", "下一步", "找回密码", "紧急冻结", "重新登录")
 
     enum class ChatBubbleSide {
         LEFT_INBOUND,
@@ -313,21 +337,62 @@ object WeChatChatBackfillVerifier {
         val hasLowConfidenceInbound: Boolean = false,
     )
 
+    private fun isChatInputOcrChromeBlock(b: OcrLineBlock): Boolean {
+        if (b.boundsNorm.size != 4 || b.boundsNorm[1] < 520) return false
+        val txt = b.text.trim()
+        if (txt in setOf("按住 说话", "Hold to Talk", "切换到按住说话", "切换到键盘", "更多功能按钮", "输入消息")) {
+            return true
+        }
+        if (txt in setOf("发送", "Send")) {
+            return b.boundsNorm[1] >= 850 || b.boundsNorm[0] >= 700
+        }
+        return false
+    }
+
+    private fun hasChatContextOcr(blocks: List<OcrLineBlock>): Boolean {
+        if (blocks.any { it.hasBubbleContainerProof }) return true
+        if (blocks.any { isChatInputOcrChromeBlock(it) }) return true
+        return blocks.any {
+            it.boundsNorm.size == 4 && it.boundsNorm[1] <= 160 && it.boundsNorm[0] >= 750 && it.text.trim() == "聊天信息"
+        }
+    }
+
     fun detectOcrContextBlock(blocks: List<OcrLineBlock>): Pair<String, String>? {
         if (blocks.isEmpty()) return null
-        val hasChatInputChrome = blocks.any { b ->
-            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 700 && b.text.trim() in CHAT_INPUT_OCR_CHROME
-        }
+        val hasChatInputChrome = hasChatContextOcr(blocks)
         val hasMeExclusive = blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS }
         var hasExplicitPrompt = false
         var hasChooserPromptWithWeChatContext = false
         var primaryAppIdx = -1
         var cloneAppIdx = -1
+        var hasSwitchHeading = false
+        var hasCurrentUseBadge = false
+        var hasSwitchAction = false
+        var loginModeHits = 0
+        var hasLoginField = false
+        var hasLoginButton = false
         for ((idx, b) in blocks.withIndex()) {
             val txt = b.text.trim()
             if (txt.isEmpty()) continue
-            if (SWITCH_OR_LOGIN_OCR_KEYWORDS.any { txt.contains(it, ignoreCase = true) }) {
-                return "IN_APP_ACCOUNT_SWITCH_UI" to "本机识字检测到微信切号或登录界面，已清除历史核验并阻断"
+            if (!hasChatInputChrome) {
+                if (txt in SWITCH_ACCOUNT_OCR_HEADINGS) {
+                    hasSwitchHeading = true
+                }
+                if (txt == "当前使用") {
+                    hasCurrentUseBadge = true
+                }
+                if (txt in SWITCH_ACCOUNT_OCR_ACTIONS) {
+                    hasSwitchAction = true
+                }
+                if (txt in LOGIN_MODE_OCR_LABELS) {
+                    loginModeHits++
+                }
+                if (txt in LOGIN_FIELD_OCR_LABELS || txt.startsWith("国家/地区")) {
+                    hasLoginField = true
+                }
+                if (txt in LOGIN_ACTION_OCR_LABELS && (b.boundsNorm.size != 4 || b.boundsNorm[1] >= 350)) {
+                    hasLoginButton = true
+                }
             }
             if (CHOOSER_EXPLICIT_PROMPTS.any { txt.contains(it) }) {
                 hasExplicitPrompt = true
@@ -340,6 +405,13 @@ object WeChatChatBackfillVerifier {
             if (cloneAppIdx < 0 && CLONE_APP_OPTION_REGEX.matches(txt)) {
                 cloneAppIdx = idx
             }
+        }
+        val isSwitchUi = (hasSwitchHeading && (hasCurrentUseBadge || hasSwitchAction)) ||
+            (hasCurrentUseBadge && hasSwitchAction)
+        val isLoginUi = (loginModeHits >= 1 && (hasLoginField || hasLoginButton || loginModeHits >= 2)) ||
+            (hasLoginField && hasLoginButton)
+        if (isSwitchUi || isLoginUi) {
+            return "IN_APP_ACCOUNT_SWITCH_UI" to "本机识字检测到微信切号或登录界面，已清除历史核验并阻断"
         }
         if (hasExplicitPrompt) {
             return "DUAL_APP_CHOOSER_ACTIVE" to "本机识字检测到系统双开选择弹窗，已禁止读取"
@@ -383,11 +455,22 @@ object WeChatChatBackfillVerifier {
                 reasonZh = "当前似在联系人资料页而非「我」页，请切到主微信右下角「我」页核验本人微信号",
             )
         }
-        val hasChatChrome = blocks.any { b ->
-            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 700 &&
-                b.text.trim() in setOf("发送", "Send", "按住 说话")
+        if (hasChatContextOcr(blocks)) {
+            return MeTabOcrResult(
+                ok = false,
+                errorCode = "NOT_ME_TAB_SCREEN",
+                reasonZh = "当前位于聊天页而非「我」页，请先打开主微信右下角「我」页核验本人微信号",
+            )
         }
-        if (hasChatChrome) {
+        val hasMeTabLandmarks = blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS } ||
+            blocks.count { it.text.trim() in ME_TAB_LANDMARKS } >= 2
+        val hasRightSelfBubble = blocks.any { b ->
+            b.boundsNorm.size == 4 &&
+                b.boundsNorm[1] in 148..859 &&
+                b.text.trim() !in ME_TAB_LANDMARKS &&
+                classifySide(b.boundsNorm) == ChatBubbleSide.RIGHT_SELF
+        }
+        if (hasRightSelfBubble && !hasMeTabLandmarks) {
             return MeTabOcrResult(
                 ok = false,
                 errorCode = "NOT_ME_TAB_SCREEN",
@@ -400,10 +483,17 @@ object WeChatChatBackfillVerifier {
         for (b in blocks) {
             if (b.boundsNorm.size == 4 && b.boundsNorm[1] > 560) continue
             val txt = b.text.trim()
-            val m = ME_TAB_WXID_REGEX.find(txt)
+            val m = ME_TAB_WXID_REGEX.matchEntire(txt)
             if (m != null) {
                 val observed = m.groupValues[1].trim()
                 if (observed == expected) {
+                    if (!hasMeTabLandmarks) {
+                        return MeTabOcrResult(
+                            ok = false,
+                            errorCode = "OCR_ME_TAB_NOT_FOUND",
+                            reasonZh = "未在屏幕识别到微信「我」页结构栏（服务/设置等），保持未核验状态",
+                        )
+                    }
                     return MeTabOcrResult(ok = true, observedWechatId = observed)
                 }
                 return MeTabOcrResult(
@@ -427,6 +517,13 @@ object WeChatChatBackfillVerifier {
                 if (txt == "微信号" || txt == "微信号：" || txt.equals("WeChat ID", ignoreCase = true)) continue
                 if (WeChatInAppAccountDetector.isValidFullWechatId(txt)) {
                     if (txt == expected) {
+                        if (!hasMeTabLandmarks) {
+                            return MeTabOcrResult(
+                                ok = false,
+                                errorCode = "OCR_ME_TAB_NOT_FOUND",
+                                reasonZh = "未在屏幕识别到微信「我」页结构栏（服务/设置等），保持未核验状态",
+                            )
+                        }
                         return MeTabOcrResult(ok = true, observedWechatId = txt)
                     }
                     return MeTabOcrResult(
@@ -530,9 +627,7 @@ object WeChatChatBackfillVerifier {
         blocks: List<OcrLineBlock>,
         requiredTargetName: String?,
     ): Pair<String, String>? {
-        val hasChatInputChrome = blocks.any { b ->
-            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 700 && b.text.trim() in CHAT_INPUT_OCR_CHROME
-        }
+        val hasChatInputChrome = hasChatContextOcr(blocks)
         val bottomTabCount = blocks.count { b ->
             b.boundsNorm.size == 4 && b.boundsNorm[1] >= 860 && b.text.trim() in setOf("微信", "通讯录", "发现", "我")
         }
@@ -637,11 +732,7 @@ object WeChatChatBackfillVerifier {
                 reasonZh = "当前位于「我」页面而非联系人个人资料页，请打开对方资料页",
             )
         }
-        val hasChatChrome = blocks.any { b ->
-            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 700 &&
-                b.text.trim() in setOf("发送", "Send", "按住 说话")
-        }
-        if (hasChatChrome) {
+        if (hasChatContextOcr(blocks)) {
             return ContactProfileCheckResult(
                 found = false,
                 errorCode = "NOT_CONTACT_PROFILE_PAGE",
