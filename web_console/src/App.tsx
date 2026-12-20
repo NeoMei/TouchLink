@@ -60,6 +60,11 @@ import { TlSegmentedTabs } from './components/UiPrimitives'
 type Section = 'dashboard' | 'wechat_cs' | 'blueprints' | 'bounties' | 'executions' | 'reviews' | 'devices' | 'wallet'
 
 const LOGO_URL = '/console/touchlink-logo.svg'
+const SUPERBOTS_CODE_STORAGE_KEY = 'tl_superbots_code'
+
+function normalizeSuperBotsCode(raw: string | null): string {
+  return (raw || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8)
+}
 
 export default function App() {
   const [authCfg, setAuthCfg] = useState<AuthConfig | null>(null)
@@ -75,8 +80,20 @@ export default function App() {
   const [uhCode, setUhCode] = useState('')
   const [uhBusy, setUhBusy] = useState(false)
 
+  const [superbotsCode, setSuperbotsCode] = useState<string>(() => {
+    const fromUrl = normalizeSuperBotsCode(new URLSearchParams(window.location.search).get('superbots_code'))
+    if (fromUrl) {
+      sessionStorage.setItem(SUPERBOTS_CODE_STORAGE_KEY, fromUrl)
+      return fromUrl
+    }
+    return normalizeSuperBotsCode(sessionStorage.getItem(SUPERBOTS_CODE_STORAGE_KEY))
+  })
   const [section, setSection] = useState<Section>(() => {
-    const p = new URLSearchParams(window.location.search).get('section')
+    const sp = new URLSearchParams(window.location.search)
+    if (normalizeSuperBotsCode(sp.get('superbots_code')) || normalizeSuperBotsCode(sessionStorage.getItem(SUPERBOTS_CODE_STORAGE_KEY))) {
+      return 'wechat_cs'
+    }
+    const p = sp.get('section')
     if (p && ['dashboard', 'wechat_cs', 'blueprints', 'bounties', 'executions', 'reviews', 'devices', 'wallet'].includes(p)) {
       return p as Section
     }
@@ -111,12 +128,43 @@ export default function App() {
     setTimeout(() => setToast(''), 3800)
   }
 
+  const clearSuperBotsCode = () => {
+    setSuperbotsCode('')
+    sessionStorage.removeItem(SUPERBOTS_CODE_STORAGE_KEY)
+    const params = new URLSearchParams(window.location.search)
+    if (params.has('superbots_code')) {
+      params.delete('superbots_code')
+      const qs = params.toString()
+      window.history.replaceState({}, '', qs ? `${window.location.pathname}?${qs}` : window.location.pathname)
+    }
+  }
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const cbToken = params.get('token')
+    const urlCode = normalizeSuperBotsCode(params.get('superbots_code'))
+    if (urlCode) {
+      setSuperbotsCode(urlCode)
+      sessionStorage.setItem(SUPERBOTS_CODE_STORAGE_KEY, urlCode)
+      setSection('wechat_cs')
+    } else if (normalizeSuperBotsCode(sessionStorage.getItem(SUPERBOTS_CODE_STORAGE_KEY))) {
+      setSection('wechat_cs')
+    }
+    let urlDirty = false
+    for (const k of ['device_code', 'channel_token', 'mcp_token']) {
+      if (params.has(k)) {
+        params.delete(k)
+        urlDirty = true
+      }
+    }
     if (cbToken) {
       setToken(cbToken)
-      window.history.replaceState({}, '', window.location.pathname)
+      params.delete('token')
+      urlDirty = true
+    }
+    if (urlDirty) {
+      const qs = params.toString()
+      window.history.replaceState({}, '', qs ? `${window.location.pathname}?${qs}` : window.location.pathname)
     }
 
     ;(async () => {
@@ -176,7 +224,18 @@ export default function App() {
   const handleUniHubLogin = async (intent: 'login' | 'register' = 'login') => {
     setLoginErr('')
     try {
-      const { login_url } = await api.unihubLoginUrl(intent)
+      const p = new URLSearchParams(window.location.search)
+      p.delete('token')
+      p.delete('device_code')
+      p.delete('channel_token')
+      p.delete('mcp_token')
+      if (superbotsCode && !p.get('superbots_code')) {
+        p.set('section', 'wechat_cs')
+        p.set('superbots_code', superbotsCode)
+      }
+      const qs = p.toString()
+      const returnTo = qs ? `${window.location.pathname}?${qs}` : window.location.pathname || '/console'
+      const { login_url } = await api.unihubLoginUrl(intent, returnTo)
       window.location.href = login_url
     } catch (e: any) {
       setLoginErr(e.message || '无法发起 UniHub 登录')
@@ -307,6 +366,11 @@ export default function App() {
             <div className="mb-6">
               <h2 className="text-xl font-bold text-slate-900">欢迎回到灵指控制台</h2>
               <p className="mt-1 text-xs text-slate-500">使用 UniHub 统一账号登录，自动同步钱包余额与设备池</p>
+              {superbotsCode && (
+                <div className="mt-3 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-900">
+                  正在进行 SuperBots 微信客服授权（核对码 <code className="font-mono font-bold">{superbotsCode}</code>），登录后将自动进入确认界面。
+                </div>
+              )}
             </div>
 
             {authCfg?.unihub_enabled && (
@@ -799,6 +863,8 @@ export default function App() {
               }}
               onOpenReplay={(tid) => setReplayTaskId(tid)}
               notify={notify}
+              superbotsCode={superbotsCode}
+              onClearSuperBotsCode={clearSuperBotsCode}
             />
           )}
 

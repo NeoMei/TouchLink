@@ -32,6 +32,8 @@ import {
 } from 'lucide-react'
 import {
   api,
+  SuperBotsConsentContext,
+  SuperBotsGrantStatus,
   WeChatCsAgentRuntime,
   WeChatCsCustomer,
   WeChatCsLog,
@@ -140,10 +142,14 @@ export function WeChatCsPanel({
   onGoSubscribe,
   onOpenReplay,
   notify,
+  superbotsCode = '',
+  onClearSuperBotsCode,
 }: {
   onGoSubscribe: () => void
   onOpenReplay: (taskId: string) => void
   notify: (msg: string) => void
+  superbotsCode?: string
+  onClearSuperBotsCode?: () => void
 }) {
   const [ws, setWs] = useState<WeChatCsWorkspace | null>(null)
   const [selectedSubId, setSelectedSubId] = useState('')
@@ -152,6 +158,9 @@ export function WeChatCsPanel({
   const [subTab, setSubTab] = useState<'rules' | 'config' | 'customers' | 'mcp' | 'logs'>('rules')
   const [freshMcpToken, setFreshMcpToken] = useState('')
   const [showNewInstanceModal, setShowNewInstanceModal] = useState(false)
+  const [sbStatus, setSbStatus] = useState<SuperBotsGrantStatus | null>(null)
+  const [showSuperBotsModal, setShowSuperBotsModal] = useState(() => Boolean(superbotsCode))
+  const [revokingSuperBots, setRevokingSuperBots] = useState(false)
 
   // Config draft state
   const [accountLabel, setAccountLabel] = useState('')
@@ -225,7 +234,11 @@ export function WeChatCsPanel({
     try {
       const data = await api.getWeChatCs(targetSubId)
       setWs(data)
+      const effectiveSubId = data.subscription?.id || targetSubId
       if (data.subscription?.id) setSelectedSubId(data.subscription.id)
+      if (effectiveSubId) {
+        api.getSuperBotsStatus(effectiveSubId).then(setSbStatus).catch(() => {})
+      }
       if (data.new_mcp_token) setFreshMcpToken(data.new_mcp_token)
       if (!silent) {
         const s = data.subscription
@@ -289,6 +302,12 @@ export function WeChatCsPanel({
   useEffect(() => {
     loadWorkspace()
   }, [])
+
+  useEffect(() => {
+    if (superbotsCode) {
+      setShowSuperBotsModal(true)
+    }
+  }, [superbotsCode])
 
   useEffect(() => {
     if (subTab === 'logs') {
@@ -512,8 +531,49 @@ export function WeChatCsPanel({
   const instances = ws.instances && ws.instances.length > 0 ? ws.instances : [sub]
   const totalLogPages = Math.max(1, Math.ceil(logTotal / LOG_PAGE_SIZE))
 
+  const handleRevokeSuperBots = async () => {
+    setRevokingSuperBots(true)
+    try {
+      await api.revokeSuperBotsGrant(sub.id)
+      notify('已撤销 SuperBots 微信客服授权')
+      await loadWorkspace(false, sub.id)
+    } catch (e: any) {
+      notify(e.message || '撤销 SuperBots 授权失败')
+    } finally {
+      setRevokingSuperBots(false)
+    }
+  }
+
   return (
     <div className="space-y-6">
+      {superbotsCode && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-emerald-50/90 px-4 py-3 text-xs text-emerald-950">
+          <div className="flex flex-wrap items-center gap-2">
+            <ShieldCheck className="h-4 w-4 text-emerald-600" />
+            <span>
+              待处理 SuperBots 微信客服接入授权，核对码：<code className="rounded bg-white px-2 py-0.5 font-mono font-bold ring-1 ring-emerald-200">{superbotsCode}</code>
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowSuperBotsModal(true)}
+              className="tl-btn-brand rounded-xl px-3.5 py-1.5 text-xs"
+            >
+              打开确认授权框
+            </button>
+            {onClearSuperBotsCode && (
+              <button
+                type="button"
+                onClick={onClearSuperBotsCode}
+                className="tl-btn-secondary rounded-xl px-3 py-1.5 text-xs"
+              >
+                忽略
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {/* Multi-Instance Switcher Bar (1 Account Instance = 1 Exclusive External Agent) */}
       <div className="tl-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -591,6 +651,11 @@ export function WeChatCsPanel({
               )}
               {sub.expires_at && (
                 <span className="text-[11px] text-slate-300">有效期至 {sub.expires_at.slice(0, 10)}</span>
+              )}
+              {sbStatus?.authorized && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-cyan-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-cyan-200">
+                  已授权 SuperBots
+                </span>
               )}
             </div>
             <h2 className="text-xl font-bold tracking-tight text-white">
@@ -1396,6 +1461,56 @@ export function WeChatCsPanel({
             </div>
           )}
 
+          <div className="tl-card flex flex-wrap items-center justify-between gap-4 rounded-3xl p-5">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                <span className="text-sm font-bold text-slate-900">SuperBots 一键授权接入</span>
+                <span
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
+                    sbStatus?.authorized
+                      ? 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200'
+                      : sbStatus?.pending_claim
+                      ? 'bg-amber-50 text-amber-700 ring-1 ring-amber-200'
+                      : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {sbStatus?.authorized ? '已授权接入' : sbStatus?.pending_claim ? '待领取授权' : '未授权'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-500">
+                {sbStatus?.authorized
+                  ? '当前实例已授权给 SuperBots 使用中；更换手机设备、更换客服微信号、关闭仅外部接待或订阅到期时授权将自动失效。'
+                  : sbStatus?.pending_claim
+                  ? '您已批准当前实例接入 SuperBots，正等待 SuperBots 完成领取；如需取消可随时撤销授权。'
+                  : !sbStatus?.eligible && sbStatus?.missing_fields?.length
+                  ? `当前暂不可授权，请先补充：${sbStatus.missing_fields.join('；')}`
+                  : '仅限开启「仅外部接待」且已绑定完整微信号与可用手机设备的空闲实例；不会影响既有连接密钥。'}
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {sbStatus?.authorized || sbStatus?.pending_claim ? (
+                <button
+                  type="button"
+                  disabled={revokingSuperBots}
+                  onClick={handleRevokeSuperBots}
+                  className="tl-btn-danger flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs disabled:opacity-50"
+                >
+                  <Unplug className="h-3.5 w-3.5" />
+                  {revokingSuperBots ? '撤销中...' : '撤销 SuperBots 授权'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowSuperBotsModal(true)}
+                  className="tl-btn-brand flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs"
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" /> 核对码授权 SuperBots
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* Live Single-Agent Connection & Runtime Monitor Card */}
           <div className="tl-card rounded-3xl p-6">
             <div className="flex flex-wrap items-start justify-between gap-4">
@@ -1897,6 +2012,21 @@ export function WeChatCsPanel({
             setSelectedSubId(newSubId)
             notify('已创建独立微信客服账号实例')
             loadWorkspace(false, newSubId)
+          }}
+          notify={notify}
+        />
+      )}
+
+      {showSuperBotsModal && (
+        <SuperBotsConsentModal
+          initialCode={superbotsCode}
+          defaultSubscriptionId={sub.id}
+          onClose={() => setShowSuperBotsModal(false)}
+          onCompleted={(nextSubId) => {
+            setShowSuperBotsModal(false)
+            onClearSuperBotsCode?.()
+            if (nextSubId) setSelectedSubId(nextSubId)
+            loadWorkspace(false, nextSubId || selectedSubId)
           }}
           notify={notify}
         />
@@ -2459,6 +2589,275 @@ function CreateInstanceModal({
             </button>
           ))}
         </div>
+      </div>
+    </TlModal>
+  )
+}
+
+function SuperBotsConsentModal({
+  initialCode,
+  defaultSubscriptionId,
+  onClose,
+  onCompleted,
+  notify,
+}: {
+  initialCode: string
+  defaultSubscriptionId: string
+  onClose: () => void
+  onCompleted: (subscriptionId?: string) => void
+  notify: (msg: string) => void
+}) {
+  const [userCode, setUserCode] = useState(initialCode)
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [ctx, setCtx] = useState<SuperBotsConsentContext | null>(null)
+  const [chosenSubId, setChosenSubId] = useState(defaultSubscriptionId)
+  const [errMsg, setErrMsg] = useState('')
+
+  const fetchConsent = async (rawCode: string) => {
+    const clean = rawCode.replace(/[^A-Za-z0-9]/g, '').toUpperCase()
+    setUserCode(clean)
+    if (!clean) {
+      setCtx(null)
+      return
+    }
+    setLoading(true)
+    setErrMsg('')
+    try {
+      const res = await api.getSuperBotsConsent(clean)
+      setCtx(res)
+      const eligibleFirst = res.instances.find((x) => x.eligible)
+      const currentOk = res.instances.find((x) => x.id === chosenSubId && x.eligible)
+      if (currentOk) {
+        setChosenSubId(currentOk.id)
+      } else if (eligibleFirst) {
+        setChosenSubId(eligibleFirst.id)
+      } else {
+        setChosenSubId('')
+      }
+    } catch (e: any) {
+      setErrMsg(e.message || '查询授权请求失败')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (initialCode) {
+      fetchConsent(initialCode)
+    }
+  }, [initialCode])
+
+  const selectedInst = ctx?.instances.find((x) => x.id === chosenSubId) || null
+  const canApprove = Boolean(ctx?.found && ctx.status === 'pending' && selectedInst?.eligible && !busy)
+  const canDeny = Boolean(ctx?.found && ctx.status === 'pending' && !busy)
+
+  const handleApprove = async () => {
+    if (!canApprove || !ctx) return
+    setBusy(true)
+    setErrMsg('')
+    try {
+      const res = await api.approveSuperBotsConsent(ctx.user_code, chosenSubId)
+      notify(`已批准 SuperBots 接入「${res.account_label || res.wechat_account_name || '所选客服实例'}」`)
+      onCompleted(res.subscription_id)
+    } catch (e: any) {
+      const msg = e.message || '批准授权失败'
+      setErrMsg(msg)
+      notify(msg)
+      await fetchConsent(ctx.user_code)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleDeny = async () => {
+    if (!canDeny || !ctx) return
+    setBusy(true)
+    setErrMsg('')
+    try {
+      await api.denySuperBotsConsent(ctx.user_code)
+      notify('已拒绝并取消本次 SuperBots 授权')
+      onCompleted()
+    } catch (e: any) {
+      const msg = e.message || '取消授权失败'
+      setErrMsg(msg)
+      notify(msg)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const statusText = !ctx
+    ? ''
+    : !ctx.found
+    ? '未找到对应授权核对码，请核对后重试或在 SuperBots 重新发起'
+    : ctx.status === 'pending'
+    ? `待您确认（约 ${Math.max(1, Math.ceil(ctx.expires_in / 60))} 分钟内有效）`
+    : ctx.status === 'expired'
+    ? '该授权请求已过期，请在 SuperBots 重新发起'
+    : ctx.status === 'denied'
+    ? '该授权请求已拒绝'
+    : '该授权请求已处理完成'
+
+  return (
+    <TlModal
+      title="确认授权 SuperBots 接入微信客服"
+      subtitle="请核对 SuperBots 显示的 8 位核对码、授权权限范围，并选择要授权的微信客服实例"
+      icon={<ShieldCheck className="h-4 w-4" />}
+      maxWidth="max-w-xl"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" onClick={onClose} className="tl-btn-secondary rounded-xl px-4 py-2 text-xs">
+            关闭
+          </button>
+          {canDeny && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={handleDeny}
+              className="tl-btn-danger rounded-xl px-4 py-2 text-xs disabled:opacity-50"
+            >
+              拒绝并取消
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={!canApprove}
+            onClick={handleApprove}
+            className="tl-btn-brand rounded-xl px-5 py-2 text-xs disabled:opacity-45"
+          >
+            {busy ? '处理中...' : '确认批准接入'}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <div className="rounded-2xl border border-slate-200 bg-slate-50/80 p-4">
+          <label className="tl-label">8 位授权核对码</label>
+          <div className="flex gap-2">
+            <input
+              value={userCode}
+              onChange={(e) => setUserCode(e.target.value.replace(/[^A-Za-z0-9]/g, '').toUpperCase().slice(0, 8))}
+              placeholder="例如：ABCDEFGH"
+              className="tl-input bg-white font-mono text-base font-bold tracking-[0.2em]"
+            />
+            <button
+              type="button"
+              disabled={loading || userCode.length < 8}
+              onClick={() => fetchConsent(userCode)}
+              className="tl-btn-secondary shrink-0 rounded-xl px-4 text-xs disabled:opacity-45"
+            >
+              {loading ? '核对中...' : '核对'}
+            </button>
+          </div>
+          {ctx && (
+            <div className={`mt-2 text-xs font-medium ${ctx.found && ctx.status === 'pending' ? 'text-emerald-700' : 'text-rose-600'}`}>
+              {statusText}
+            </div>
+          )}
+        </div>
+
+        {errMsg && (
+          <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-700">
+            {errMsg}
+          </div>
+        )}
+
+        {ctx && (
+          <>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="rounded-2xl border border-emerald-200/80 bg-emerald-50/50 p-3.5">
+                <div className="text-xs font-bold text-emerald-900">本次授予权限</div>
+                <ul className="mt-2 space-y-1 text-[11px] leading-relaxed text-emerald-800">
+                  {ctx.permissions.map((p) => (
+                    <li key={p}>• {p}</li>
+                  ))}
+                </ul>
+              </div>
+              <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-3.5">
+                <div className="text-xs font-bold text-slate-800">明确排除权限</div>
+                <ul className="mt-2 space-y-1 text-[11px] leading-relaxed text-slate-600">
+                  {ctx.excluded_permissions.map((p) => (
+                    <li key={p}>• {p}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+
+            <div>
+              <div className="tl-label">选择授权的客服微信号（仅限资料完整且仅外部接待的空闲实例）</div>
+              {ctx.instances.length === 0 ? (
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 text-center text-xs text-slate-500">
+                  暂无可管理的微信客服实例，请先新建并绑定手机与微信号。
+                </div>
+              ) : (
+                <div className="max-h-64 space-y-2.5 overflow-y-auto pr-1">
+                  {ctx.instances.map((inst) => {
+                    const selected = inst.id === chosenSubId
+                    return (
+                      <button
+                        key={inst.id}
+                        type="button"
+                        disabled={!inst.eligible}
+                        onClick={() => setChosenSubId(inst.id)}
+                        className={`w-full rounded-2xl border p-3.5 text-left transition ${
+                          !inst.eligible
+                            ? 'cursor-not-allowed border-slate-200 bg-slate-50/80 opacity-85'
+                            : selected
+                            ? 'border-emerald-500 bg-emerald-50/80 ring-1 ring-emerald-200'
+                            : 'border-slate-200 bg-white hover:border-slate-300'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-slate-900">
+                              {inst.account_label}
+                              {inst.wechat_account_name && inst.wechat_account_name !== inst.account_label
+                                ? ` · ${inst.wechat_account_name}`
+                                : ''}
+                            </span>
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                              {inst.wechat_id ? `微信号：${inst.wechat_id}` : '未填写微信号'}
+                            </span>
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                              {inst.wechat_clone_slot === 'clone' ? '分身' : '主微信'}
+                            </span>
+                          </div>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                              inst.eligible
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-rose-100 text-rose-700'
+                            }`}
+                          >
+                            {inst.eligible ? '可授权' : '不可批准'}
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] text-slate-500">
+                          <span>
+                            手机设备：
+                            {inst.bound_device_model
+                              ? `${inst.bound_device_model}（${inst.bound_device_online ? '在线' : '离线'}）`
+                              : inst.bound_device_id
+                              ? `已绑定（${inst.bound_device_online ? '在线' : '离线'}）`
+                              : '未绑定'}
+                          </span>
+                          <span>接待模式：{inst.external_reply_only ? '仅外部接待' : '非仅外部接待'}</span>
+                        </div>
+                        {!inst.eligible && inst.missing_fields.length > 0 && (
+                          <div className="mt-2 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700">
+                            请先补充或调整：{inst.missing_fields.join('；')}
+                          </div>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
       </div>
     </TlModal>
   )

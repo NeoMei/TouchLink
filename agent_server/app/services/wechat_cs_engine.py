@@ -684,7 +684,7 @@ _RE_PHONE = re.compile(r"(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)")
 _RE_ID_CARD = re.compile(r"(?<!\d)(\d{6})\d{8}(\d{3}[\dXx])(?!\d)")
 _RE_LONG_DIGITS = re.compile(r"(?<!\d)(\d{4})\d{4,11}(\d{4})(?!\d)")
 _RE_EMAIL = re.compile(r"([A-Za-z0-9._%+-]{1,2})[A-Za-z0-9._%+-]*(@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")
-_RE_SECRET_TOKEN = re.compile(r"\b((?:tl_mcp|devtok|sk|tk)_[A-Za-z0-9_-]{6,})\b")
+_RE_SECRET_TOKEN = re.compile(r"\b((?:tl_mcp|tl_sb|tl_sbd|devtok|sk|tk)_[A-Za-z0-9_-]{6,})\b")
 _RE_BEARER = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/-]{8,}", re.IGNORECASE)
 
 
