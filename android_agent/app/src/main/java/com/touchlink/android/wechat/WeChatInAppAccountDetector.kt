@@ -162,6 +162,20 @@ object WeChatInAppAccountDetector {
     fun hasReadableUiNodes(nodes: List<UiNodeSummary>): Boolean =
         nodes.any { it.text.isNotBlank() || it.desc.isNotBlank() || it.hint.isNotBlank() }
 
+    fun isSearchScreenNodes(nodes: List<UiNodeSummary>): Boolean =
+        nodes.any { n ->
+            (n.flags.contains("editable") && n.bounds.size == 4 && n.bounds[1] <= 220) ||
+                n.text.trim() in setOf("联系人", "最常使用", "聊天记录")
+        }
+
+    fun hasNonHintEditableDraft(node: UiNodeSummary): Boolean {
+        val isEditable = node.flags.contains("editable") ||
+            node.cls.substringAfterLast('.').equals("EditText", ignoreCase = true)
+        if (!isEditable) return false
+        if (node.text.trim().isEmpty()) return false
+        return node.flags.none { it.equals("showing_hint", ignoreCase = true) }
+    }
+
     fun parsePairingCode(text: String?): String? {
         val match = PAIRING_CODE_REGEX.matchEntire(text.orEmpty()) ?: return null
         return match.groupValues[1].trim().uppercase()

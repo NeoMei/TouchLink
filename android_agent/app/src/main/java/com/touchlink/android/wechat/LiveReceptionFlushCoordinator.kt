@@ -24,6 +24,7 @@ class LiveReceptionFlushCoordinator(
     private val stateLock = Any()
     private val sessionMutexes = LinkedHashMap<Long, Mutex>()
     private val activeJobs = LinkedHashMap<Long, Job>()
+    private var inFlightUploadCount: Int = 0
 
     private fun mutexForSession(token: Long): Mutex = synchronized(stateLock) {
         val existing = sessionMutexes[token]
@@ -70,7 +71,7 @@ class LiveReceptionFlushCoordinator(
     }
 
     fun isFlushing(): Boolean = synchronized(stateLock) {
-        activeJobs.values.any { it.isActive }
+        inFlightUploadCount > 0 || activeJobs.values.any { it.isActive }
     }
 
     fun cancelActiveFlushes() {
@@ -105,60 +106,75 @@ class LiveReceptionFlushCoordinator(
                     break
                 }
                 val next = peeked.second
+                synchronized(stateLock) { inFlightUploadCount++ }
                 var ackObj: JSONObject? = null
                 var errObj: Throwable? = null
+                var shouldBreak = false
+                var shouldDelayRetry = false
                 try {
-                    ackObj = pushLiveEvent(next)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (t: Throwable) {
-                    errObj = t
-                }
-                val eval = liveEngine.onLivePushOutcome(
-                    dedupeKey = next.dedupeKey,
-                    ack = ackObj,
-                    error = errObj,
-                    expectedSessionToken = expectedSessionToken,
-                )
-                if (eval.staleSessionIgnored) {
-                    break
-                }
-                val snap = liveEngine.snapshotState()
-                if (eval.shouldInvalidateContactSession) {
-                    if (snap.status == LiveReceptionStatus.PAUSED &&
-                        snap.sessionToken == 0L &&
-                        snap.errorCode == eval.errorCode
-                    ) {
-                        onStateSnapshot(snap)
-                        val latest = liveEngine.snapshotState()
-                        if (latest.status == LiveReceptionStatus.PAUSED &&
-                            latest.sessionToken == 0L &&
-                            latest.errorCode == eval.errorCode
-                        ) {
-                            onLog("LIVE", "服务端校验会话失效，已销毁核验凭证 code=${eval.errorCode}")
-                            onSessionInvalidatedByServer(eval)
-                        }
+                    try {
+                        ackObj = pushLiveEvent(next)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        errObj = t
                     }
-                    break
-                }
-                if (liveEngine.currentSessionToken() != expectedSessionToken ||
-                    snap.sessionToken != expectedSessionToken
-                ) {
-                    break
-                }
-                onStateSnapshot(snap)
-                if (!eval.accepted) {
-                    if (!isWsOnline()) {
-                        onConnectionDropped(expectedSessionToken)
+                    val eval = liveEngine.onLivePushOutcome(
+                        dedupeKey = next.dedupeKey,
+                        ack = ackObj,
+                        error = errObj,
+                        expectedSessionToken = expectedSessionToken,
+                    )
+                    if (eval.staleSessionIgnored) {
+                        shouldBreak = true
                     } else {
-                        onLog("LIVE", "实时消息待重试未丢弃 code=${eval.errorCode}")
-                        if (retryDelayMs > 0L) {
-                            delay(retryDelayMs)
+                        val snap = liveEngine.snapshotState()
+                        if (eval.shouldInvalidateContactSession) {
+                            if (snap.status == LiveReceptionStatus.PAUSED &&
+                                snap.sessionToken == 0L &&
+                                snap.errorCode == eval.errorCode
+                            ) {
+                                onStateSnapshot(snap)
+                                val latest = liveEngine.snapshotState()
+                                if (latest.status == LiveReceptionStatus.PAUSED &&
+                                    latest.sessionToken == 0L &&
+                                    latest.errorCode == eval.errorCode
+                                ) {
+                                    onLog("LIVE", "服务端校验会话失效，已销毁核验凭证 code=${eval.errorCode}")
+                                    onSessionInvalidatedByServer(eval)
+                                }
+                            }
+                            shouldBreak = true
+                        } else if (liveEngine.currentSessionToken() != expectedSessionToken ||
+                            snap.sessionToken != expectedSessionToken
+                        ) {
+                            shouldBreak = true
+                        } else {
+                            onStateSnapshot(snap)
+                            if (!eval.accepted) {
+                                if (!isWsOnline()) {
+                                    onConnectionDropped(expectedSessionToken)
+                                } else {
+                                    onLog("LIVE", "实时消息待重试未丢弃 code=${eval.errorCode}")
+                                    shouldDelayRetry = true
+                                }
+                                shouldBreak = true
+                            } else {
+                                onLog("LIVE", "实时消息已确认入库 role=${next.roleWire} count=${snap.deliveredCount}")
+                            }
                         }
                     }
+                } finally {
+                    synchronized(stateLock) {
+                        inFlightUploadCount = (inFlightUploadCount - 1).coerceAtLeast(0)
+                    }
+                }
+                if (shouldDelayRetry && retryDelayMs > 0L) {
+                    delay(retryDelayMs)
+                }
+                if (shouldBreak) {
                     break
                 }
-                onLog("LIVE", "实时消息已确认入库 role=${next.roleWire} count=${snap.deliveredCount}")
             }
         }
     }

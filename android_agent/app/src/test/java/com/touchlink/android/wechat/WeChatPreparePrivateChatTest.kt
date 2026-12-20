@@ -1,6 +1,8 @@
 package com.touchlink.android.wechat
 
+import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.a11y.UiTreeExtractor
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.exec.A11yExecutor
@@ -102,6 +104,7 @@ class WeChatPreparePrivateChatTest {
         bounds: IntArray = intArrayOf(120, 220, 720, 290),
         flags: List<String> = emptyList(),
         win: String = "app",
+        hint: String = "",
     ) = UiNodeSummary(
         id = id,
         cls = cls,
@@ -111,6 +114,7 @@ class WeChatPreparePrivateChatTest {
         bounds = bounds,
         flags = flags,
         win = win,
+        hint = hint,
     )
 
     private fun meTabNodes(wechatId: String = "wxid_primary_cs_01", nickname: String = "受管主客服"): List<UiNodeSummary> = listOf(
@@ -127,6 +131,9 @@ class WeChatPreparePrivateChatTest {
         bodyNodes: List<UiNodeSummary> = emptyList(),
         withPeerAvatar: Boolean = false,
         imeFocusedEditable: Boolean = false,
+        inputEditText: String = "",
+        inputEditHint: String = "输入消息",
+        inputEditFlags: List<String> = listOf("editable"),
     ): List<UiNodeSummary> = buildList {
         add(node(1, desc = "返回", cls = "ImageButton", bounds = intArrayOf(20, 50, 95, 125), flags = listOf("clickable")))
         add(node(2, text = title, bounds = intArrayOf(180, 55, 620, 125)))
@@ -138,10 +145,11 @@ class WeChatPreparePrivateChatTest {
         add(
             node(
                 90,
-                text = "",
+                text = inputEditText,
+                hint = inputEditHint,
                 cls = "EditText",
                 bounds = intArrayOf(140, 890, 760, 960),
-                flags = listOf("editable"),
+                flags = inputEditFlags,
             )
         )
         add(node(91, text = "发送", cls = "Button", bounds = intArrayOf(800, 890, 950, 960), flags = listOf("clickable")))
@@ -258,7 +266,14 @@ class WeChatPreparePrivateChatTest {
         var searchResultsOverride: List<UiNodeSummary>? = null
         var profileWechatIdOverride: String? = null
         var profileTitleOverride: String? = null
+        var chatAInputText: String = ""
+        var chatAInputHint: String = "输入消息"
+        var chatAInputFlags: List<String> = listOf("editable")
+        var chatBInputText: String = ""
+        var chatBInputHint: String = "输入消息"
+        var chatBInputFlags: List<String> = listOf("editable")
         var onStepCapture: ((ScreenState) -> Unit)? = null
+        var onBeforeSwitchOut: (() -> Unit)? = null
 
         val actions = mutableListOf<String>()
         var stoppedLiveCount = 0
@@ -276,7 +291,13 @@ class WeChatPreparePrivateChatTest {
             onStepCapture?.invoke(screen)
             nowMs += 50L
             val nodes = when (screen) {
-                ScreenState.CHAT_A -> chatNodes("客户甲", listOf(node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300))))
+                ScreenState.CHAT_A -> chatNodes(
+                    "客户甲",
+                    listOf(node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300))),
+                    inputEditText = chatAInputText,
+                    inputEditHint = chatAInputHint,
+                    inputEditFlags = chatAInputFlags,
+                )
                 ScreenState.CHAT_LIST -> chatListNodes()
                 ScreenState.SEARCH -> searchScreenNodes(
                     query = searchQuery,
@@ -293,6 +314,9 @@ class WeChatPreparePrivateChatTest {
                     targetNameB,
                     listOf(node(10, text = "请问发货了吗", bounds = intArrayOf(145, 240, 520, 305))),
                     withPeerAvatar = false,
+                    inputEditText = chatBInputText,
+                    inputEditHint = chatBInputHint,
+                    inputEditFlags = chatBInputFlags,
                 )
                 ScreenState.CHAT_INFO_B -> chatInfoNodes(targetNameB)
                 ScreenState.PROFILE_B -> profileNodes(
@@ -383,9 +407,33 @@ class WeChatPreparePrivateChatTest {
             return pushAckHandler(payload, timeoutMs)
         }
 
-        override fun stopLiveReceptionForSwitch(reasonZh: String) {
-            stoppedLiveCount++
-            WeChatIsolationController.disableLiveReception(reasonZh)
+        override fun prepareControlledSwitchOut(
+            expectedLiveIdentity: WeChatLiveReceptionEngine.LiveReceptionIdentity,
+            req: PreparePrivateChatRequest,
+            nowMs: Long,
+            reasonZh: String,
+        ): WeChatIsolationController.ControlledSwitchOutOutcome {
+            onBeforeSwitchOut?.invoke()
+            return WeChatIsolationController.prepareControlledSwitchOut(
+                expectedLiveIdentity = expectedLiveIdentity,
+                expectedPrimaryWechatId = req.verifiedWechatId,
+                expectedSubscriptionId = req.subscriptionId,
+                expectedBindingVersion = req.bindingVersion,
+                deviceId = currentDeviceId(),
+                nowMs = nowMs,
+                reasonZh = reasonZh,
+                isExternalUploadInFlight = { pendingUpload },
+                stopLiveLoop = { stoppedLiveCount++ },
+                extraPrecheck = {
+                    when {
+                        isDevicePaused() -> "DEVICE_PAUSED"
+                        !isWsRegistered() -> "WS_OFFLINE"
+                        !isA11yConnected() -> "A11Y_DISABLED"
+                        !isDeviceUnlocked() -> "SCREEN_LOCKED"
+                        else -> null
+                    }
+                },
+            )
         }
 
         override fun enableLiveReceptionAfterPrepare(
@@ -437,6 +485,7 @@ class WeChatPreparePrivateChatTest {
                 .put("subscription_id", "sub_prep_1")
                 .put("binding_version", 5),
             error = null,
+            nowMs = nowMs + 250L,
         )
         assertTrue(eval.ok)
 
@@ -1049,5 +1098,392 @@ class WeChatPreparePrivateChatTest {
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun cachedObservationMatchingRestoresCollectionTruncationWhilePrepareKeepsStrictFullMatch() {
+        val rawText = "T".repeat(240) + "_TAIL_TEXT"
+        val rawDesc = "D".repeat(200) + "_TAIL_DESC"
+        val cachedSummary = UiNodeSummary(
+            id = 7,
+            cls = "TextView",
+            res = "",
+            text = UiTreeExtractor.boundNodeText(rawText, isPassword = false, maskPasswords = true, preserveFullText = false),
+            desc = UiTreeExtractor.boundNodeDesc(rawDesc, preserveFullText = false),
+            bounds = intArrayOf(120, 220, 720, 290),
+            flags = emptyList(),
+        )
+        assertEquals(240, cachedSummary.text.length)
+        assertEquals(200, cachedSummary.desc.length)
+
+        assertTrue(
+            AgentAccessibilityService.matchesSummaryValues(
+                summary = cachedSummary,
+                cls = "TextView",
+                rawText = rawText,
+                rawDesc = rawDesc,
+                boundsNorm = intArrayOf(120, 220, 720, 290),
+                preserveFullText = false,
+            )
+        )
+        assertFalse(
+            AgentAccessibilityService.matchesSummaryValues(
+                summary = cachedSummary,
+                cls = "TextView",
+                rawText = "X" + rawText.drop(1),
+                rawDesc = rawDesc,
+                boundsNorm = intArrayOf(120, 220, 720, 290),
+                preserveFullText = false,
+            )
+        )
+
+        val fullSummary = UiNodeSummary(
+            id = 8,
+            cls = "TextView",
+            res = "",
+            text = rawText,
+            desc = rawDesc,
+            bounds = intArrayOf(120, 220, 720, 290),
+            flags = emptyList(),
+        )
+        assertTrue(
+            AgentAccessibilityService.matchesSummaryValues(
+                summary = fullSummary,
+                cls = "TextView",
+                rawText = rawText,
+                rawDesc = rawDesc,
+                boundsNorm = intArrayOf(120, 220, 720, 290),
+                preserveFullText = true,
+            )
+        )
+        assertFalse(
+            AgentAccessibilityService.matchesSummaryValues(
+                summary = fullSummary,
+                cls = "TextView",
+                rawText = "T".repeat(240) + "_OTHER_TEXT",
+                rawDesc = rawDesc,
+                boundsNorm = intArrayOf(120, 220, 720, 290),
+                preserveFullText = true,
+            )
+        )
+        assertFalse(
+            AgentAccessibilityService.matchesSummaryValues(
+                summary = fullSummary,
+                cls = "TextView",
+                rawText = rawText,
+                rawDesc = "D".repeat(200) + "_OTHER_DESC",
+                boundsNorm = intArrayOf(120, 220, 720, 290),
+                preserveFullText = true,
+            )
+        )
+    }
+
+    @Test
+    fun atomicSwitchRejectsPreSwitchEnqueuedMessageConflictAndBlocksCrosstalkDuringPrepare() = runBlocking {
+        val oldId = seedVerifiedPrimaryAndCustomerA(nowMs = 90_000L)
+        val oldToken = WeChatIsolationController.liveEngine.currentSessionToken()
+        assertTrue(oldToken > 0L)
+
+        val host = FakeWeChatPrepareHost(initialScreen = ScreenState.CHAT_A)
+        host.onBeforeSwitchOut = {
+            val epoch = WeChatIsolationController.currentSessionEpoch()
+            val lateChatInput = obsInput(
+                chatNodes(
+                    "客户甲",
+                    listOf(
+                        node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300)),
+                        node(11, text = "刚发来的未回执消息", bounds = intArrayOf(145, 330, 560, 390)),
+                    ),
+                ),
+                nowMs = 100_120L,
+            )
+            val lateDecision = WeChatIsolationController.engine.onWindowObservation(lateChatInput)
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = lateChatInput,
+                decision = lateDecision,
+                wsOnline = true,
+                screenUnlocked = true,
+                expectedSessionEpoch = epoch,
+            )
+        }
+        val rejectRes = WeChatPrivateChatPreparer(WeChatIsolationController, host).prepare(prepareParams())
+        assertFalse(rejectRes.ok)
+        assertEquals("PENDING_LIVE_UPLOAD", rejectRes.errorCode)
+        assertEquals(0, host.stoppedLiveCount)
+        assertEquals(LiveReceptionStatus.ACTIVE, WeChatIsolationController.liveEngine.getStatus())
+        assertEquals(oldToken, WeChatIsolationController.liveEngine.currentSessionToken())
+        assertEquals(oldId, WeChatIsolationController.liveEngine.snapshotIdentity().serverVerificationId)
+        assertEquals(1, WeChatIsolationController.liveEngine.getPendingCount())
+        assertEquals("刚发来的未回执消息", WeChatIsolationController.liveEngine.peekAllPending().single().contentText)
+
+        val ackGate = CompletableDeferred<Unit>()
+        val flushCoordinator = LiveReceptionFlushCoordinator(
+            liveEngine = WeChatIsolationController.liveEngine,
+            isWsOnline = { true },
+            pushLiveEvent = {
+                ackGate.await()
+                JSONObject().put("ok", true).put("accepted", true)
+            },
+            onStateSnapshot = {},
+            onSessionInvalidatedByServer = {},
+            onConnectionDropped = {},
+        )
+        val watchFlushScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val directFlushJob = watchFlushScope.launch {
+                flushCoordinator.flushSession(oldToken)
+            }
+            var waited = 0
+            while (!flushCoordinator.isFlushing() && waited < 40) {
+                delay(10L)
+                waited++
+            }
+            assertTrue(flushCoordinator.isFlushing())
+            val inFlightConflict = WeChatIsolationController.prepareControlledSwitchOut(
+                expectedLiveIdentity = WeChatIsolationController.liveEngine.snapshotIdentity(),
+                expectedPrimaryWechatId = "wxid_primary_cs_01",
+                expectedSubscriptionId = "sub_prep_1",
+                expectedBindingVersion = 5,
+                deviceId = "dev_prep_1",
+                nowMs = 100_200L,
+                reasonZh = "test",
+                isExternalUploadInFlight = { flushCoordinator.isFlushing() },
+                stopLiveLoop = {},
+            )
+            assertFalse(inFlightConflict.ok)
+            assertEquals("PENDING_LIVE_UPLOAD", inFlightConflict.errorCode)
+            ackGate.complete(Unit)
+            withTimeout(2_000L) { directFlushJob.join() }
+            assertEquals(0, WeChatIsolationController.liveEngine.getPendingCount())
+            assertFalse(flushCoordinator.isFlushing())
+        } finally {
+            watchFlushScope.cancel()
+        }
+
+        val staleEpoch = WeChatIsolationController.currentSessionEpoch()
+        val stalePrePrepareInput = obsInput(
+            chatNodes(
+                "客户甲",
+                listOf(
+                    node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300)),
+                    node(11, text = "切换期间旧回调串接", bounds = intArrayOf(145, 330, 620, 390)),
+                ),
+            ),
+            nowMs = 100_260L,
+        )
+        val stalePrePrepareDec = WeChatIsolationController.engine.onWindowObservation(stalePrePrepareInput)
+        val host2 = FakeWeChatPrepareHost(initialScreen = ScreenState.CHAT_A)
+        host2.nowMs = 100_300L
+        host2.onStepCapture = { s ->
+            if (s == ScreenState.CHAT_B) {
+                WeChatIsolationController.onWeChatWindowEvaluated(
+                    windowInput = stalePrePrepareInput,
+                    decision = stalePrePrepareDec,
+                    wsOnline = true,
+                    screenUnlocked = true,
+                    expectedSessionEpoch = staleEpoch,
+                )
+            }
+        }
+        val switchOk = WeChatPrivateChatPreparer(WeChatIsolationController, host2).prepare(prepareParams())
+        assertTrue(switchOk.errorCode, switchOk.ok)
+        assertEquals("cv_srv_new_b", switchOk.contactVerificationId)
+        assertEquals(0, WeChatIsolationController.liveEngine.getPendingCount())
+        assertEquals("wxid_lin_b_99", WeChatIsolationController.liveEngine.snapshotIdentity().stableContactId)
+
+        val staleAfterPrepareInput = obsInput(
+            chatNodes(
+                "客户甲",
+                listOf(
+                    node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300)),
+                    node(11, text = "切换后延迟到达的旧回调", bounds = intArrayOf(145, 330, 640, 390)),
+                ),
+            ),
+            nowMs = 100_900L,
+        )
+        val staleAfterDec = WeChatIsolationController.engine.onWindowObservation(staleAfterPrepareInput)
+        WeChatIsolationController.onWeChatWindowEvaluated(
+            windowInput = staleAfterPrepareInput,
+            decision = staleAfterDec,
+            wsOnline = true,
+            screenUnlocked = true,
+            expectedSessionEpoch = staleEpoch,
+        )
+        assertEquals(0, WeChatIsolationController.liveEngine.getPendingCount())
+        assertEquals(LiveReceptionStatus.ACTIVE, WeChatIsolationController.liveEngine.getStatus())
+        assertEquals("wxid_lin_b_99", WeChatIsolationController.liveEngine.snapshotIdentity().stableContactId)
+    }
+
+    @Test
+    fun serverReceiptFixed900sCannotExtendForeverAndRejectsReuseWhenMarginLowOrExpired() = runBlocking {
+        val t0 = 90_000L
+        val oldId = seedVerifiedPrimaryAndCustomerA(nowMs = t0)
+        val confirmAt = t0 + 250L
+
+        for (step in 1..13) {
+            val activeNow = confirmAt + step * 60_000L
+            val tickInput = obsInput(
+                chatNodes("客户甲", listOf(node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300)))),
+                nowMs = activeNow,
+            )
+            val tickDec = WeChatIsolationController.engine.onWindowObservation(tickInput)
+            assertTrue(tickDec.allowed)
+            val activeSess = WeChatIsolationController.engine.getActiveVerifiedContact(activeNow)
+            assertNotNull(activeSess)
+            assertEquals(oldId, activeSess!!.serverVerificationId)
+        }
+
+        val lowMarginNow = confirmAt + 850_000L
+        var ackSeq = 0
+        val hostLowMargin = FakeWeChatPrepareHost(
+            initialScreen = ScreenState.CHAT_A,
+            targetNameB = "客户甲",
+            targetWechatIdB = "wxid_cust_a_01",
+            pushAckHandler = { _, _ ->
+                ackSeq++
+                JSONObject()
+                    .put("ok", true)
+                    .put("accepted", true)
+                    .put("contact_verification_id", if (ackSeq == 1) oldId else "cv_refreshed_a_2")
+                    .put("subscription_id", "sub_prep_1")
+                    .put("binding_version", 5)
+            },
+        )
+        hostLowMargin.nowMs = lowMarginNow - 50L
+        val sameIdRejected = WeChatPrivateChatPreparer(WeChatIsolationController, hostLowMargin).prepare(
+            prepareParams(
+                stableContactId = "wxid_cust_a_01",
+                displayName = "客户甲",
+                role = "customer",
+            )
+        )
+        assertFalse(sameIdRejected.ok)
+        assertEquals("STALE_CONTACT_VERIFICATION_ID", sameIdRejected.errorCode)
+        assertEquals(1, hostLowMargin.stoppedLiveCount)
+
+        seedVerifiedPrimaryAndCustomerA(nowMs = lowMarginNow + 1_000L)
+        val confirm2 = lowMarginNow + 1_250L
+        for (step in 1..13) {
+            val tickInput = obsInput(
+                chatNodes("客户甲", listOf(node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300)))),
+                nowMs = confirm2 + step * 60_000L,
+            )
+            assertTrue(WeChatIsolationController.engine.onWindowObservation(tickInput).allowed)
+        }
+        val hostReverify = FakeWeChatPrepareHost(
+            initialScreen = ScreenState.CHAT_A,
+            targetNameB = "客户甲",
+            targetWechatIdB = "wxid_cust_a_01",
+            pushAckHandler = { _, _ ->
+                JSONObject()
+                    .put("ok", true)
+                    .put("accepted", true)
+                    .put("contact_verification_id", "cv_refreshed_a_2")
+                    .put("subscription_id", "sub_prep_1")
+                    .put("binding_version", 5)
+            },
+        )
+        hostReverify.nowMs = confirm2 + 850_000L - 50L
+        val reverifyOk = WeChatPrivateChatPreparer(WeChatIsolationController, hostReverify).prepare(
+            prepareParams(
+                stableContactId = "wxid_cust_a_01",
+                displayName = "客户甲",
+                role = "customer",
+            )
+        )
+        assertTrue(reverifyOk.errorCode, reverifyOk.ok)
+        assertEquals("cv_refreshed_a_2", reverifyOk.contactVerificationId)
+        assertEquals(1, hostReverify.stoppedLiveCount)
+
+        val confirm3 = WeChatIsolationController.engine.getActiveVerifiedContact(hostReverify.nowMs + 10L)!!.serverVerifiedAtMs
+        for (step in 1..14) {
+            val activeNow = confirm3 + step * 60_000L
+            assertTrue(
+                WeChatIsolationController.engine.onWindowObservation(
+                    obsInput(
+                        chatNodes("客户甲", listOf(node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300)))),
+                        nowMs = activeNow,
+                    )
+                ).allowed
+            )
+            assertNotNull(WeChatIsolationController.engine.getActiveVerifiedContact(activeNow))
+        }
+        val at900 = confirm3 + 900_000L
+        val hostExpired = FakeWeChatPrepareHost(
+            initialScreen = ScreenState.CHAT_A,
+            targetNameB = "客户甲",
+            targetWechatIdB = "wxid_cust_a_01",
+        )
+        hostExpired.nowMs = at900
+        val expiredRes = WeChatPrivateChatPreparer(WeChatIsolationController, hostExpired).prepare(
+            prepareParams(
+                stableContactId = "wxid_cust_a_01",
+                displayName = "客户甲",
+                role = "customer",
+            )
+        )
+        assertFalse(expiredRes.ok)
+        assertEquals("CONTROLLED_CHAT_REQUIRED", expiredRes.errorCode)
+        assertNull(WeChatIsolationController.engine.getActiveVerifiedContact(at900 + 50L))
+    }
+
+    @Test
+    fun unfocusedHandwrittenDraftStopsSwitchOutEnterAndReuseEvenWhenTextEqualsHintUnlessShowingHint() = runBlocking {
+        seedVerifiedPrimaryAndCustomerA(nowMs = 90_000L)
+
+        val hostSwitchDraft = FakeWeChatPrepareHost(initialScreen = ScreenState.CHAT_A).apply {
+            imeVisible = false
+            focusedEditable = false
+            chatAInputText = "输入消息"
+            chatAInputHint = "输入消息"
+            chatAInputFlags = listOf("editable")
+        }
+        val switchDraftRes = WeChatPrivateChatPreparer(WeChatIsolationController, hostSwitchDraft).prepare(prepareParams())
+        assertFalse(switchDraftRes.ok)
+        assertEquals("USER_INPUT_ACTIVE", switchDraftRes.errorCode)
+        assertEquals(0, hostSwitchDraft.stoppedLiveCount)
+
+        val reuseDraftRes = WeChatPrivateChatPreparer(WeChatIsolationController, hostSwitchDraft).prepare(
+            prepareParams(stableContactId = "wxid_cust_a_01", displayName = "客户甲")
+        )
+        assertFalse(reuseDraftRes.ok)
+        assertEquals("USER_INPUT_ACTIVE", reuseDraftRes.errorCode)
+
+        val hostEnterDraft = FakeWeChatPrepareHost(initialScreen = ScreenState.CHAT_A).apply {
+            nowMs = hostSwitchDraft.nowMs + 100L
+            imeVisible = false
+            focusedEditable = false
+            chatAInputText = "输入消息"
+            chatAInputHint = "输入消息"
+            chatAInputFlags = listOf("editable", "showing_hint")
+            chatBInputText = "未发送草稿"
+            chatBInputHint = "输入消息"
+            chatBInputFlags = listOf("editable")
+        }
+        val enterDraftRes = WeChatPrivateChatPreparer(WeChatIsolationController, hostEnterDraft).prepare(prepareParams())
+        assertFalse(enterDraftRes.ok)
+        assertEquals("USER_INPUT_ACTIVE", enterDraftRes.errorCode)
+        assertEquals(1, hostEnterDraft.stoppedLiveCount)
+
+        seedVerifiedPrimaryAndCustomerA(nowMs = hostEnterDraft.nowMs + 100L)
+        val hostShowingHintAllowed = FakeWeChatPrepareHost(initialScreen = ScreenState.CHAT_A).apply {
+            nowMs = hostEnterDraft.nowMs + 400L
+            imeVisible = false
+            focusedEditable = false
+            chatAInputText = "输入消息"
+            chatAInputHint = "输入消息"
+            chatAInputFlags = listOf("editable", "showing_hint")
+            chatBInputText = "输入消息"
+            chatBInputHint = "输入消息"
+            chatBInputFlags = listOf("editable", "showing_hint")
+        }
+        val reuseAllowedRes = WeChatPrivateChatPreparer(WeChatIsolationController, hostShowingHintAllowed).prepare(
+            prepareParams(stableContactId = "wxid_cust_a_01", displayName = "客户甲")
+        )
+        assertTrue(reuseAllowedRes.errorCode, reuseAllowedRes.ok)
+
+        val switchAllowedRes = WeChatPrivateChatPreparer(WeChatIsolationController, hostShowingHintAllowed).prepare(prepareParams())
+        assertTrue(switchAllowedRes.errorCode, switchAllowedRes.ok)
+        assertEquals("cv_srv_new_b", switchAllowedRes.contactVerificationId)
     }
 }

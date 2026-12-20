@@ -343,6 +343,55 @@ class WeChatLiveReceptionEngine(
 
     fun getPendingCount(): Int = synchronized(lock) { pendingQueue.size }
 
+    internal data class ControlledSwitchOutResult(
+        val ok: Boolean,
+        val errorCode: String = "",
+        val previousIdentity: LiveReceptionIdentity? = null,
+    )
+
+    internal fun tryControlledSwitchOut(
+        expectedIdentity: LiveReceptionIdentity,
+        isExternalUploadInFlight: () -> Boolean,
+        reasonZh: String,
+    ): ControlledSwitchOutResult = synchronized(lock) {
+        if (status != LiveReceptionStatus.ACTIVE || activeSessionToken <= 0L) {
+            return@synchronized ControlledSwitchOutResult(
+                ok = false,
+                errorCode = "LIVE_RECEPTION_NOT_ACTIVE",
+            )
+        }
+        val currentIdentity = LiveReceptionIdentity(
+            status = status,
+            sessionToken = activeSessionToken,
+            primaryWechatId = activePrimaryWechatId,
+            stableContactId = activeStableContactId,
+            serverVerificationId = activeServerVerificationId,
+            roleWire = activeRoleWire,
+            headerTitle = activeHeaderTitle,
+            subscriptionId = activeSubscriptionId,
+            bindingVersion = activeBindingVersion,
+        )
+        if (currentIdentity != expectedIdentity) {
+            return@synchronized ControlledSwitchOutResult(
+                ok = false,
+                errorCode = "LIVE_SESSION_CHANGED",
+                previousIdentity = currentIdentity,
+            )
+        }
+        if (pendingQueue.isNotEmpty() || isExternalUploadInFlight()) {
+            return@synchronized ControlledSwitchOutResult(
+                ok = false,
+                errorCode = "PENDING_LIVE_UPLOAD",
+                previousIdentity = currentIdentity,
+            )
+        }
+        clearStateLocked(LiveReceptionStatus.IDLE, "", reasonZh)
+        ControlledSwitchOutResult(
+            ok = true,
+            previousIdentity = currentIdentity,
+        )
+    }
+
     fun resetSession(reasonZh: String = "实时接待已关闭") = synchronized(lock) {
         clearStateLocked(LiveReceptionStatus.IDLE, "", reasonZh)
     }
@@ -385,7 +434,7 @@ class WeChatLiveReceptionEngine(
                 messageZh = "当前未连接服务端，请先上线后再开启接待当前会话",
             )
         }
-        val preErr = validateContinuityLocked(input, guardDecision, contactSession)
+        val preErr = validateContinuityLocked(input, guardDecision, contactSession, nowMs = nowMs)
         if (preErr != null) {
             return LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
@@ -485,7 +534,7 @@ class WeChatLiveReceptionEngine(
                 messageZh = "当前未连接服务端，请先上线后再开启接待当前会话",
             )
         }
-        val preErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true)
+        val preErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true, nowMs = nowMs)
         if (preErr != null) {
             return LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
@@ -668,7 +717,7 @@ class WeChatLiveReceptionEngine(
             )
         }
 
-        val contErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = activeOcrMode)
+        val contErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = activeOcrMode, nowMs = nowMs)
         if (contErr != null) {
             return pauseAndResetOnInvalidLocked(
                 contErr.second,
@@ -901,7 +950,7 @@ class WeChatLiveReceptionEngine(
                 sessionToken = activeSessionToken,
             )
         }
-        val contErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true)
+        val contErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true, nowMs = nowMs)
         if (contErr != null) {
             return pauseAndResetOnInvalidLocked(
                 contErr.second,
@@ -1314,6 +1363,7 @@ class WeChatLiveReceptionEngine(
         guardDecision: GuardDecision,
         contactSession: VerifiedContactSession?,
         allowEmptyNodes: Boolean = false,
+        nowMs: Long = input.nowMs,
     ): Pair<String, String>? {
         if (guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCHED" || guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCH_UI") {
             return guardDecision.errorCode to "检测到微信账号已切换或进入切号界面，实时接待已暂停，请切回绑定微信并重新核验"
@@ -1336,6 +1386,9 @@ class WeChatLiveReceptionEngine(
         }
         if (contactSession.serverVerificationId.isBlank()) {
             return "CONTACT_SERVER_UNCONFIRMED" to "尚未取得服务端联系人核验凭证，请确认网络连接并重新核验联系人"
+        }
+        if (contactSession.isServerReceiptExpired(nowMs)) {
+            return "CONTACT_SESSION_EXPIRED" to "联系人服务端核验回执已超过 900 秒有效期，请重新核验联系人资料页"
         }
         return null
     }

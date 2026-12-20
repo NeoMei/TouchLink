@@ -48,7 +48,12 @@ internal interface PrepareHostBridge {
     suspend fun performBack(): Boolean
     suspend fun waitSettled(minMs: Long = 220L, quietMs: Long = 200L, maxMs: Long = 900L)
     suspend fun pushContactVerifiedWithAck(payload: JSONObject, timeoutMs: Long): JSONObject
-    fun stopLiveReceptionForSwitch(reasonZh: String)
+    fun prepareControlledSwitchOut(
+        expectedLiveIdentity: WeChatLiveReceptionEngine.LiveReceptionIdentity,
+        req: PreparePrivateChatRequest,
+        nowMs: Long,
+        reasonZh: String,
+    ): WeChatIsolationController.ControlledSwitchOutOutcome
     fun enableLiveReceptionAfterPrepare(
         windowInput: WindowObservationInput,
         decision: GuardDecision,
@@ -103,10 +108,32 @@ internal class DefaultPrepareHostBridge(
     override suspend fun pushContactVerifiedWithAck(payload: JSONObject, timeoutMs: Long): JSONObject =
         pushVerifiedAck(payload, timeoutMs)
 
-    override fun stopLiveReceptionForSwitch(reasonZh: String) {
-        stopLiveLoop()
-        controller.disableLiveReception(reasonZh)
-    }
+    override fun prepareControlledSwitchOut(
+        expectedLiveIdentity: WeChatLiveReceptionEngine.LiveReceptionIdentity,
+        req: PreparePrivateChatRequest,
+        nowMs: Long,
+        reasonZh: String,
+    ): WeChatIsolationController.ControlledSwitchOutOutcome =
+        controller.prepareControlledSwitchOut(
+            expectedLiveIdentity = expectedLiveIdentity,
+            expectedPrimaryWechatId = req.verifiedWechatId,
+            expectedSubscriptionId = req.subscriptionId,
+            expectedBindingVersion = req.bindingVersion,
+            deviceId = currentDeviceId(),
+            nowMs = nowMs,
+            reasonZh = reasonZh,
+            isExternalUploadInFlight = isPendingFlush,
+            stopLiveLoop = stopLiveLoop,
+            extraPrecheck = {
+                when {
+                    isDevicePaused() -> "DEVICE_PAUSED"
+                    !isWsRegistered() -> "WS_OFFLINE"
+                    !isA11yConnected() -> "A11Y_DISABLED"
+                    !isDeviceUnlocked() -> "SCREEN_LOCKED"
+                    else -> null
+                }
+            },
+        )
 
     override fun enableLiveReceptionAfterPrepare(
         windowInput: WindowObservationInput,
@@ -252,11 +279,18 @@ class WeChatPrivateChatPreparer internal constructor(
 
         val activeContact = controller.engine.getActiveVerifiedContact(initInput.nowMs)
         val liveIdentity = controller.liveEngine.snapshotIdentity()
+        if (liveIdentity.status != LiveReceptionStatus.ACTIVE || liveIdentity.sessionToken <= 0L) {
+            return fail("LIVE_RECEPTION_NOT_ACTIVE")
+        }
         if (activeContact == null ||
             activeContact.serverVerificationId.isBlank() ||
             liveIdentity.serverVerificationId.isBlank() ||
             liveIdentity.serverVerificationId != activeContact.serverVerificationId ||
             liveIdentity.stableContactId != activeContact.stableContactId ||
+            liveIdentity.primaryWechatId != activeContact.primaryWechatId ||
+            liveIdentity.roleWire != activeContact.role.liveWire() ||
+            liveIdentity.subscriptionId != activeContact.subscriptionId ||
+            liveIdentity.bindingVersion != activeContact.bindingVersion ||
             !matchesSessionTitle(initChat.chatTitle, activeContact)
         ) {
             return fail("CONTROLLED_CHAT_REQUIRED")
@@ -267,6 +301,8 @@ class WeChatPrivateChatPreparer internal constructor(
             activeContact.role == req.role &&
             activeContact.subscriptionId == req.subscriptionId &&
             activeContact.bindingVersion == req.bindingVersion &&
+            !activeContact.isServerReceiptExpired(initInput.nowMs) &&
+            activeContact.hasSufficientServerReceiptMargin(initInput.nowMs) &&
             WeChatInAppAccountDetector.titlesMatch(initChat.chatTitle, req.displayName) &&
             matchesSessionTitle(req.displayName, activeContact)
         if (canReuse) {
@@ -277,18 +313,30 @@ class WeChatPrivateChatPreparer internal constructor(
             )
         }
 
-        host.stopLiveReceptionForSwitch("切换目标私聊前先停止原会话")
-        controller.clearContactVerificationForPrepare()
-        controller.setPrepareFlowActive(true)
+        val switchOut = host.prepareControlledSwitchOut(
+            expectedLiveIdentity = liveIdentity,
+            req = req,
+            nowMs = initInput.nowMs,
+            reasonZh = "切换目标私聊前先停止原会话",
+        )
+        if (!switchOut.ok) {
+            return fail(switchOut.errorCode)
+        }
         try {
-            return executeSwitchAndVerify(req)
+            return executeSwitchAndVerify(
+                req = req,
+                disallowedOldVerificationId = activeContact.serverVerificationId,
+            )
         } finally {
             controller.setPrepareFlowActive(false)
             controller.engine.cancelContactVerificationFlow()
         }
     }
 
-    private suspend fun executeSwitchAndVerify(req: PreparePrivateChatRequest): PreparePrivateChatResult {
+    private suspend fun executeSwitchAndVerify(
+        req: PreparePrivateChatRequest,
+        disallowedOldVerificationId: String = "",
+    ): PreparePrivateChatResult {
         var currentObs: Pair<WindowObservationInput, GuardDecision>? = null
         var onList = false
         for (step in 0 until MAX_LIST_STEPS) {
@@ -486,10 +534,15 @@ class WeChatPrivateChatPreparer internal constructor(
             localVerificationId = verifiedSession.verificationId,
             ack = ackObj,
             error = ackErr,
+            nowMs = verifiedProfileInput.nowMs,
         )
         if (!eval.ok || eval.contactVerificationId.isBlank()) {
             controller.clearContactVerificationForPrepare()
             return fail(eval.errorCode.ifBlank { "SERVER_VERIFY_REJECTED" })
+        }
+        if (disallowedOldVerificationId.isNotBlank() && eval.contactVerificationId == disallowedOldVerificationId) {
+            controller.clearContactVerificationForPrepare()
+            return fail("STALE_CONTACT_VERIFICATION_ID")
         }
         if (eval.subscriptionId.isNotBlank() && eval.subscriptionId != req.subscriptionId) {
             controller.clearContactVerificationForPrepare()
@@ -662,6 +715,17 @@ class WeChatPrivateChatPreparer internal constructor(
         }
         if (controller.engine.isOcrPrimaryVerified() || !WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)) {
             return GuardCheck.Fail("A11Y_NODES_EMPTY")
+        }
+        val hasDraft = if (allowSearchInputIme) {
+            input.nodes.any {
+                (it.bounds.size != 4 || it.bounds[1] >= 520) &&
+                    WeChatInAppAccountDetector.hasNonHintEditableDraft(it)
+            }
+        } else {
+            input.nodes.any { WeChatInAppAccountDetector.hasNonHintEditableDraft(it) }
+        }
+        if (hasDraft) {
+            return GuardCheck.Fail("USER_INPUT_ACTIVE")
         }
         if (requireNoUserInput) {
             if (input.imeVisible || input.hasFocusedEditable || controller.engine.hasRecentUserInput(input.nowMs)) {

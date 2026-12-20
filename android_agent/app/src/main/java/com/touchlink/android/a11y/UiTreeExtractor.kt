@@ -81,6 +81,7 @@ data class UiTreeSnapshot(
     val rotation: Int = 0,
     val loading: Boolean = false,
     val truncatedNodes: Int = 0,
+    val preserveFullText: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("ts_ms", tsMs)
@@ -337,6 +338,7 @@ object UiTreeExtractor {
                 if (node.isChecked) flags.add("checked")
                 if (node.isSelected) flags.add("selected")
                 if (node.isFocused) flags.add("focused")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) flags.add("showing_hint")
                 if (isPassword) flags.add("password")
                 if (!node.isEnabled) flags.add("disabled")
 
@@ -514,6 +516,7 @@ object UiTreeExtractor {
             rotation = rotation,
             loading = loadingDetected,
             truncatedNodes = truncatedCount,
+            preserveFullText = preserveFullText,
         )
     }
 

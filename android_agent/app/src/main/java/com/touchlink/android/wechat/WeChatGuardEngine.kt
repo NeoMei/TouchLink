@@ -233,11 +233,16 @@ class WeChatGuardEngine(
     fun markActiveContactChatEnteredFromOcr(nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
         val sess = verifiedContactSession ?: return@synchronized
         if (currentSource != WeChatWindowSource.PRIMARY_VERIFIED || inAppAccountSwitched) return@synchronized
+        val hardCap = sess.effectiveServerExpiresAtMs()
+        if (sess.serverVerificationId.isNotBlank() && nowMs >= hardCap) {
+            clearContactVerificationLocked()
+            return@synchronized
+        }
         verifiedPrimaryAtMs = nowMs
         liveReceptionContinuityActive = true
         val updated = sess.copy(
             chatEntered = true,
-            expiresAtMs = nowMs + 300_000L,
+            expiresAtMs = if (sess.serverVerificationId.isNotBlank()) minOf(nowMs + 300_000L, hardCap) else nowMs + 300_000L,
         )
         verifiedContactSession = updated
         verifiedContactsByStableId.clear()
@@ -344,12 +349,17 @@ class WeChatGuardEngine(
                 reasonZh = "服务端返回的实例绑定信息与当前已知配置冲突，已使本次核验失效，请重新同步并核验",
             )
         }
+        val confirmNowMs = nowMs ?: sess.verifiedAtMs
+        val serverExpMs = confirmNowMs + SERVER_CONTACT_VERIFICATION_TTL_MS
         val nextSub = cfgSub.ifBlank { sessSub.ifBlank { cleanSub } }
         val nextVer = cfgVer ?: sessVer ?: cleanVer
         val updated = sess.copy(
             serverVerificationId = cleanServerId,
             subscriptionId = nextSub,
             bindingVersion = nextVer,
+            serverVerifiedAtMs = confirmNowMs,
+            serverExpiresAtMs = serverExpMs,
+            expiresAtMs = serverExpMs,
         )
         verifiedContactSession = updated
         verifiedContactsByStableId.clear()
@@ -519,6 +529,15 @@ class WeChatGuardEngine(
     ): Boolean = synchronized(lock) {
         currentImeVisible || currentFocusedEditable ||
             (lastWeChatInputAtMs > 0L && (nowMs - lastWeChatInputAtMs) in 0L..windowMs)
+    }
+
+    fun latestProofTimestampMs(): Long = synchronized(lock) {
+        maxOf(verifiedPrimaryAtMs, verifiedContactSession?.verifiedAtMs ?: 0L)
+    }
+
+    fun hasActiveEditableDraft(): Boolean = synchronized(lock) {
+        !WeChatInAppAccountDetector.isSearchScreenNodes(lastObservedNodes) &&
+            lastObservedNodes.any { WeChatInAppAccountDetector.hasNonHintEditableDraft(it) }
     }
 
     fun clearContactVerificationForPrepare() = synchronized(lock) {
@@ -2261,15 +2280,30 @@ class WeChatGuardEngine(
     private fun validateActiveContactContinuityLocked(nodes: List<UiNodeSummary>, nowMs: Long) {
         val session = verifiedContactSession ?: return
         if (pendingVerificationFlow != null) return
-        if (nowMs < session.verifiedAtMs || nowMs > session.expiresAtMs || session.primaryWechatId != verifiedPrimaryWechatId) {
+        if (nowMs < session.verifiedAtMs ||
+            nowMs > session.expiresAtMs ||
+            session.isServerReceiptExpired(nowMs) ||
+            session.primaryWechatId != verifiedPrimaryWechatId
+        ) {
             clearContactVerificationLocked()
             return
         }
         if (!WeChatInAppAccountDetector.hasReadableUiNodes(nodes)) {
             if (verifiedPrimaryByOcr && session.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE) {
                 if (liveReceptionContinuityActive) {
+                    val hardCap = session.effectiveServerExpiresAtMs()
+                    if (session.serverVerificationId.isNotBlank() && nowMs >= hardCap) {
+                        clearContactVerificationLocked()
+                        return
+                    }
                     verifiedPrimaryAtMs = nowMs
-                    verifiedContactSession = session.copy(expiresAtMs = nowMs + 300_000L)
+                    verifiedContactSession = session.copy(
+                        expiresAtMs = if (session.serverVerificationId.isNotBlank()) {
+                            minOf(nowMs + 300_000L, hardCap)
+                        } else {
+                            nowMs + 300_000L
+                        },
+                    )
                 }
             } else {
                 clearContactVerificationLocked()
@@ -2283,7 +2317,16 @@ class WeChatGuardEngine(
         }
         if (chat.isPrivateChat) {
             if (matchesSessionTitle(chat.chatTitle, session)) {
-                val refreshedExpires = if (liveReceptionContinuityActive) nowMs + 300_000L else session.expiresAtMs
+                val hardCap = session.effectiveServerExpiresAtMs()
+                if (session.serverVerificationId.isNotBlank() && nowMs >= hardCap) {
+                    clearContactVerificationLocked()
+                    return
+                }
+                val refreshedExpires = if (liveReceptionContinuityActive) {
+                    if (session.serverVerificationId.isNotBlank()) minOf(nowMs + 300_000L, hardCap) else nowMs + 300_000L
+                } else {
+                    if (session.serverVerificationId.isNotBlank()) minOf(session.expiresAtMs, hardCap) else session.expiresAtMs
+                }
                 if (liveReceptionContinuityActive) {
                     verifiedPrimaryAtMs = nowMs
                 }
@@ -2326,6 +2369,7 @@ class WeChatGuardEngine(
         if (session.primaryWechatId != verifiedPrimaryWechatId) return null
         if (windowId > 0 && session.windowId > 0 && windowId != session.windowId) return null
         if (nowMs < session.verifiedAtMs || nowMs > session.expiresAtMs) return null
+        if (session.isServerReceiptExpired(nowMs)) return null
         return session
     }
 

@@ -105,6 +105,40 @@ class AgentAccessibilityService : AccessibilityService() {
 
         @Volatile
         var recorderCallback: ((event: AccessibilityEvent, screenW: Int, screenH: Int) -> Unit)? = null
+
+        internal fun matchesSummaryValues(
+            summary: UiNodeSummary,
+            cls: String,
+            rawText: String,
+            rawDesc: String,
+            boundsNorm: IntArray,
+            preserveFullText: Boolean,
+        ): Boolean {
+            if (summary.bounds.size != 4 || boundsNorm.size != 4) return false
+            val boundsClose = abs(boundsNorm[0] - summary.bounds[0]) <= 10 &&
+                abs(boundsNorm[1] - summary.bounds[1]) <= 10 &&
+                abs(boundsNorm[2] - summary.bounds[2]) <= 10 &&
+                abs(boundsNorm[3] - summary.bounds[3]) <= 10
+            if (!boundsClose) return false
+            if (summary.cls.isNotEmpty() && cls != summary.cls) return false
+            if (summary.text.isNotEmpty() && summary.text != "***") {
+                val expectedText = UiTreeExtractor.boundNodeText(
+                    rawText = rawText,
+                    isPassword = false,
+                    maskPasswords = false,
+                    preserveFullText = preserveFullText,
+                )
+                if (expectedText != summary.text) return false
+            }
+            if (summary.desc.isNotEmpty()) {
+                val expectedDesc = UiTreeExtractor.boundNodeDesc(
+                    rawDesc = rawDesc,
+                    preserveFullText = preserveFullText,
+                )
+                if (expectedDesc != summary.desc) return false
+            }
+            return true
+        }
     }
 
     @Volatile
@@ -887,6 +921,8 @@ class AgentAccessibilityService : AccessibilityService() {
 
     private fun maybeRunPassiveWeChatProbe(nowMs: Long, force: Boolean = false) {
         if (!force && nowMs - lastPassiveWeChatProbeMs < 650L) return
+        if (WeChatIsolationController.isPrepareFlowActive()) return
+        val epochBefore = WeChatIsolationController.currentSessionEpoch()
         lastPassiveWeChatProbeMs = nowMs
         val (w, h) = getScreenSize()
         val rot = getDisplayRotationDegrees()
@@ -915,6 +951,11 @@ class AgentAccessibilityService : AccessibilityService() {
                 hasFocusedEditable = hasFocusedEditableInput(),
                 visibleWindows = collected.visibleMetas,
             )
+            if (WeChatIsolationController.isPrepareFlowActive() ||
+                epochBefore != WeChatIsolationController.currentSessionEpoch()
+            ) {
+                return
+            }
             val decision = WeChatIsolationController.engine.onWindowObservation(windowInput)
             if (!decision.allowed) {
                 clearObservationCaches()
@@ -924,6 +965,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 decision = decision,
                 wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED,
                 screenUnlocked = isDeviceInteractiveAndUnlocked(),
+                expectedSessionEpoch = epochBefore,
             )
         } finally {
             for (win in collected.appWindows) {
@@ -1090,13 +1132,17 @@ class AgentAccessibilityService : AccessibilityService() {
 
     fun getLastSnapshot(): UiTreeSnapshot? = lastSnapshot
 
-    fun getCachedNodeSummary(nodeId: Int, snapshotId: String? = null): UiNodeSummary? {
+    fun getCachedNodeSummary(nodeId: Int, snapshotId: String? = null): UiNodeSummary? =
+        getCachedNodeSummaryWithMode(nodeId, snapshotId)?.first
+
+    private fun getCachedNodeSummaryWithMode(nodeId: Int, snapshotId: String? = null): Pair<UiNodeSummary, Boolean>? {
         val snap = if (!snapshotId.isNullOrBlank()) {
             synchronized(snapshotCacheLock) { snapshotCache[snapshotId] } ?: lastSnapshot
         } else {
             lastSnapshot
         }
-        return snap?.nodes?.firstOrNull { it.id == nodeId }
+        val summary = snap?.nodes?.firstOrNull { it.id == nodeId } ?: return null
+        return summary to snap.preserveFullText
     }
 
     /** Returns the currently input-focused editable AccessibilityNodeInfo (caller must recycle). */
@@ -1122,7 +1168,9 @@ class AgentAccessibilityService : AccessibilityService() {
         val collected = collectInteractiveWindows(screenW, screenH)
         if (collected.appWindows.isEmpty()) return null to null
 
-        val targetSummary = selector.nodeId?.let { getCachedNodeSummary(it, snapshotId) }
+        val cachedTarget = selector.nodeId?.let { getCachedNodeSummaryWithMode(it, snapshotId) }
+        val targetSummary = cachedTarget?.first
+        val targetPreserveFullText = cachedTarget?.second ?: false
         val matches = ArrayList<AccessibilityNodeInfo>()
         val rect = Rect()
 
@@ -1131,7 +1179,7 @@ class AgentAccessibilityService : AccessibilityService() {
             if (node.packageName?.toString() == OWN_PACKAGE) return
 
             val matched = if (targetSummary != null) {
-                matchesSummary(node, targetSummary, screenW, screenH, rect)
+                matchesSummary(node, targetSummary, screenW, screenH, rect, preserveFullText = targetPreserveFullText)
             } else {
                 matchesSelector(node, selector)
             }
@@ -1182,29 +1230,24 @@ class AgentAccessibilityService : AccessibilityService() {
         screenW: Int,
         screenH: Int,
         rect: Rect,
+        preserveFullText: Boolean = false,
     ): Boolean {
         node.getBoundsInScreen(rect)
         val nx1 = ((rect.left.coerceIn(0, screenW) * 1000) / screenW)
         val ny1 = ((rect.top.coerceIn(0, screenH) * 1000) / screenH)
         val nx2 = ((rect.right.coerceIn(0, screenW) * 1000) / screenW)
         val ny2 = ((rect.bottom.coerceIn(0, screenH) * 1000) / screenH)
-        val boundsClose = abs(nx1 - summary.bounds[0]) <= 10 &&
-            abs(ny1 - summary.bounds[1]) <= 10 &&
-            abs(nx2 - summary.bounds[2]) <= 10 &&
-            abs(ny2 - summary.bounds[3]) <= 10
-        if (!boundsClose) return false
-
         val cls = node.className?.toString().orEmpty().substringAfterLast('.')
-        if (summary.cls.isNotEmpty() && cls != summary.cls) return false
-        if (summary.text.isNotEmpty() && summary.text != "***") {
-            val t = node.text?.toString()?.trim().orEmpty()
-            if (t != summary.text) return false
-        }
-        if (summary.desc.isNotEmpty()) {
-            val d = node.contentDescription?.toString()?.trim().orEmpty()
-            if (d != summary.desc) return false
-        }
-        return true
+        val rawText = node.text?.toString()?.trim().orEmpty()
+        val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+        return matchesSummaryValues(
+            summary = summary,
+            cls = cls,
+            rawText = rawText,
+            rawDesc = rawDesc,
+            boundsNorm = intArrayOf(nx1, ny1, nx2, ny2),
+            preserveFullText = preserveFullText,
+        )
     }
 
     fun clickUiNodeSummary(summary: UiNodeSummary): Boolean {
@@ -1216,7 +1259,7 @@ class AgentAccessibilityService : AccessibilityService() {
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
             if (matched != null || depth > 42) return
             if (node.packageName?.toString() == OWN_PACKAGE) return
-            if (matchesSummary(node, summary, screenW, screenH, rect)) {
+            if (matchesSummary(node, summary, screenW, screenH, rect, preserveFullText = true)) {
                 matched = AccessibilityNodeInfo.obtain(node)
                 return
             }
@@ -1260,7 +1303,7 @@ class AgentAccessibilityService : AccessibilityService() {
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
             if (matched != null || depth > 42) return
             if (node.packageName?.toString() == OWN_PACKAGE) return
-            if (node.isEditable && matchesSummary(node, summary, screenW, screenH, rect)) {
+            if (node.isEditable && matchesSummary(node, summary, screenW, screenH, rect, preserveFullText = true)) {
                 matched = AccessibilityNodeInfo.obtain(node)
                 return
             }
@@ -1393,6 +1436,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 if (node.isClickable) add("clickable")
                 if (node.isEditable) add("editable")
                 if (node.isScrollable) add("scrollable")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText) add("showing_hint")
                 if (node.isPassword) add("password")
             },
         )
