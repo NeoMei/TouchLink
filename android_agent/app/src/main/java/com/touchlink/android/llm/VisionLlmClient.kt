@@ -3,6 +3,7 @@ package com.touchlink.android.llm
 import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.model.HybridAgentDecision
 import com.touchlink.android.model.LlmProvider
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -91,6 +92,17 @@ class VisionLlmClient {
     ): Result<HybridAgentDecision> = withContext(Dispatchers.IO) {
         runCatching {
             require(settings.apiKey.isNotBlank()) { "请先在右上角「配置」中填写云端模型 API Key" }
+            if (obsEnvelope.optBoolean("isolation_blocked", false)) {
+                val reason = obsEnvelope.optString("block_reason").ifBlank {
+                    "微信隔离阻断：禁止将分身或未知来源微信页面传入模型"
+                }
+                throw IllegalStateException(reason)
+            }
+            if (WeChatInAppAccountDetector.isWeChatPackage(obsEnvelope.optString("pkg")) &&
+                obsEnvelope.optString("active_clone_slot") != "primary"
+            ) {
+                throw IllegalStateException("微信隔离阻断：缺少主微信 A 来源证明，禁止向模型传递微信画面或节点")
+            }
 
             val compactNodes = buildCompactNodesText(obsEnvelope.optJSONArray("nodes"))
             val userText = buildString {

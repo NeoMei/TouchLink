@@ -7,6 +7,11 @@ import com.touchlink.android.ble.EspAgentBleClient
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.model.LogLine
 import com.touchlink.android.model.WsConnState
+import com.touchlink.android.wechat.LiveReceptionStatus
+import com.touchlink.android.wechat.LiveReceptionStepResult
+import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WeChatManagedProfileState
+import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +38,54 @@ object AgentRuntime {
     private val _devicePaused = MutableStateFlow(false)
     val devicePaused: StateFlow<Boolean> = _devicePaused.asStateFlow()
 
+    private val _wechatPrimaryVerified = MutableStateFlow(false)
+    val wechatPrimaryVerified: StateFlow<Boolean> = _wechatPrimaryVerified.asStateFlow()
+
+    private val _wechatVerifiedId = MutableStateFlow("")
+    val wechatVerifiedId: StateFlow<String> = _wechatVerifiedId.asStateFlow()
+
+    private val _wechatBackfillStatus = MutableStateFlow("尚未执行单聊核对/补收")
+    val wechatBackfillStatus: StateFlow<String> = _wechatBackfillStatus.asStateFlow()
+
+    private val _wechatContactVerified = MutableStateFlow(false)
+    val wechatContactVerified: StateFlow<Boolean> = _wechatContactVerified.asStateFlow()
+
+    private val _wechatContactStableId = MutableStateFlow("")
+    val wechatContactStableId: StateFlow<String> = _wechatContactStableId.asStateFlow()
+
+    private val _wechatContactDisplayName = MutableStateFlow("")
+    val wechatContactDisplayName: StateFlow<String> = _wechatContactDisplayName.asStateFlow()
+
+    private val _wechatContactVerifyStatus = MutableStateFlow("未核验联系人微信号")
+    val wechatContactVerifyStatus: StateFlow<String> = _wechatContactVerifyStatus.asStateFlow()
+
+    private val _wechatContactServerConfirmed = MutableStateFlow(false)
+    val wechatContactServerConfirmed: StateFlow<Boolean> = _wechatContactServerConfirmed.asStateFlow()
+
+    private val _wechatContactRole = MutableStateFlow("")
+    val wechatContactRole: StateFlow<String> = _wechatContactRole.asStateFlow()
+
+    private val _wechatLiveStatus = MutableStateFlow(LiveReceptionStatus.IDLE)
+    val wechatLiveStatus: StateFlow<LiveReceptionStatus> = _wechatLiveStatus.asStateFlow()
+
+    private val _wechatLiveStatusText = MutableStateFlow("尚未开启当前会话实时接待")
+    val wechatLiveStatusText: StateFlow<String> = _wechatLiveStatusText.asStateFlow()
+
+    private val _wechatLiveDeliveredCount = MutableStateFlow(0)
+    val wechatLiveDeliveredCount: StateFlow<Int> = _wechatLiveDeliveredCount.asStateFlow()
+
+    private val _wechatLivePendingCount = MutableStateFlow(0)
+    val wechatLivePendingCount: StateFlow<Int> = _wechatLivePendingCount.asStateFlow()
+
+    private val _wechatManagedProfile = MutableStateFlow(WeChatManagedProfileState())
+    val wechatManagedProfile: StateFlow<WeChatManagedProfileState> = _wechatManagedProfile.asStateFlow()
+
+    private val _personalJwtExpired = MutableStateFlow(false)
+    val personalJwtExpired: StateFlow<Boolean> = _personalJwtExpired.asStateFlow()
+
+    @Volatile
+    private var sensitiveValuesSnapshot: Set<String> = emptySet()
+
     private val _activeTaskId = MutableStateFlow<String?>(null)
     val activeTaskId: StateFlow<String?> = _activeTaskId.asStateFlow()
 
@@ -53,6 +106,62 @@ object AgentRuntime {
 
     fun setDevicePaused(paused: Boolean) {
         _devicePaused.value = paused
+    }
+
+    fun setWechatVerification(verified: Boolean, wechatId: String) {
+        _wechatPrimaryVerified.value = verified
+        _wechatVerifiedId.value = if (verified) wechatId else ""
+        if (!verified) {
+            _wechatContactVerified.value = false
+            _wechatContactStableId.value = ""
+            _wechatContactDisplayName.value = ""
+            _wechatContactServerConfirmed.value = false
+            _wechatContactRole.value = ""
+        }
+    }
+
+    fun setWechatContactVerification(
+        verified: Boolean,
+        stableId: String,
+        displayName: String,
+        serverConfirmed: Boolean = false,
+        roleWire: String = "",
+    ) {
+        _wechatContactVerified.value = verified
+        _wechatContactStableId.value = if (verified) stableId else ""
+        _wechatContactDisplayName.value = if (verified) displayName else ""
+        _wechatContactServerConfirmed.value = verified && serverConfirmed
+        _wechatContactRole.value = if (verified) roleWire else ""
+    }
+
+    fun setWechatLiveState(res: LiveReceptionStepResult) {
+        _wechatLiveStatus.value = res.status
+        _wechatLiveStatusText.value = res.messageZh
+        _wechatLiveDeliveredCount.value = res.deliveredCount
+        _wechatLivePendingCount.value = res.pendingCount
+    }
+
+    fun setWechatContactVerifyStatus(msg: String) {
+        _wechatContactVerifyStatus.value = msg
+    }
+
+    fun setWechatBackfillStatus(msg: String) {
+        _wechatBackfillStatus.value = msg
+    }
+
+    fun setWechatManagedProfile(state: WeChatManagedProfileState) {
+        _wechatManagedProfile.value = state
+    }
+
+    fun setPersonalJwtExpired(expired: Boolean) {
+        _personalJwtExpired.value = expired
+    }
+
+    fun updateSensitiveContext(vararg values: String) {
+        sensitiveValuesSnapshot = values
+            .map { it.trim() }
+            .filter { it.length >= 3 }
+            .toSet()
     }
 
     fun ble(context: Context): EspAgentBleClient {
@@ -128,15 +237,20 @@ object AgentRuntime {
                 if (touchReady) add("esp32_touch")
                 if (ble.espMultitouchReady.value) add("esp32_multitouch")
             }
+            val wechatReport = WeChatIsolationController.evaluateCapabilities(context, a11yOn)
+            for (cap in wechatReport.capabilities) {
+                if (!contains(cap)) add(cap)
+            }
         }
     }
 
     fun log(tag: String, message: String) {
-        android.util.Log.i("TouchLink", "[$tag] $message")
+        val safeMsg = WeChatPrivacySanitizer.redact(message, sensitiveValuesSnapshot)
+        runCatching { android.util.Log.i("TouchLink", "[$tag] $safeMsg") }
         val entry = LogLine(
             time = timeFmt.get()!!.format(Date()),
             tag = tag,
-            message = message,
+            message = safeMsg,
         )
         synchronized(logLock) {
             val cur = _logs.value

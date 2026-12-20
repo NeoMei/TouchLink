@@ -9,8 +9,10 @@ import com.touchlink.android.exec.BatchRunner
 import com.touchlink.android.exec.ExecPolicy
 import com.touchlink.android.exec.HybridActionRouter
 import com.touchlink.android.exec.ObservationCollector
+import com.touchlink.android.wechat.WeChatIsolationController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -123,7 +125,7 @@ class RpcDispatcher(
             activeExecTaskId = null
         }
 
-        val job = scope.launch(Dispatchers.Default) {
+        val job = scope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
             val taskId = params.optString("task_id", "").ifBlank { null }
             val deadlineMs = params.optLong("deadline_ms", 0L).coerceIn(0L, 180_000L)
             val isMutating = method in setOf("observe.snapshot", "action.exec", "action.batch", "env.reset")
@@ -190,8 +192,14 @@ class RpcDispatcher(
                 }
             } finally {
                 if (method == "action.exec" || method == "action.batch") {
-                    activeExecJob = null
-                    activeExecTaskId = null
+                    val ownJob = coroutineContext[Job]
+                    val stillOwn = activeExecJob === ownJob
+                    if (stillOwn) {
+                        activeExecJob = null
+                        activeExecTaskId = null
+                        AgentRuntime.setActiveTask(null)
+                        onTaskUiUpdate("TouchLink · 灵指 · 在线", "等待 Server 下发任务", false)
+                    }
                 }
                 if (method == "env.reset") {
                     AgentRuntime.setActiveTask(null)
@@ -203,6 +211,7 @@ class RpcDispatcher(
         if (method == "action.exec" || method == "action.batch") {
             activeExecJob = job
         }
+        job.start()
     }
 
     private fun handleCapabilities(params: JSONObject): JSONObject {
@@ -213,13 +222,16 @@ class RpcDispatcher(
             DEFAULT_PROBE_PACKAGES
         }
         val installed = toProbe.filter { router.intentExecutor.isPackageInstalled(it) }
+        val a11yOn = AgentAccessibilityService.connected.value
         val caps = AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+        val wechatReport = WeChatIsolationController.evaluateCapabilities(context, a11yOn)
         return JSONObject().apply {
             put("capabilities", JSONArray(caps))
             put("installed_packages", JSONArray(installed))
             put("android_api", Build.VERSION.SDK_INT)
             put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
             put("foreground_pkg", AgentAccessibilityService.currentPackage.value)
+            put("wechat_isolation", wechatReport.toStatusJson())
         }
     }
 
