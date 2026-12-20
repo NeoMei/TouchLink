@@ -61,6 +61,11 @@ def _live_chat_lock(sub_id: str, target_key: str) -> asyncio.Lock:
     return lock
 
 WECHAT_PACKAGE = "com.tencent.mm"
+_UI_TREE_MAX_UTF16_UNITS = 240
+
+
+def _utf16_unit_len(text: str) -> int:
+    return len((text or "").encode("utf-16-le", "surrogatepass")) // 2
 
 CONTACT_PROFILE_PROOF_TO_LIVE_PROOF: dict[str, str] = {
     "a11y_contact_profile": "a11y_verified_live_chat",
@@ -1157,10 +1162,11 @@ async def smart_open_customer_chat(
         expected_wechat_account_name=expected_wechat_account_name,
     )
     if require_verified_stable_contact:
+        home_pkg = str(home_obs.get("pkg") or home_obs.get("package") or "").strip()
         home_verified = home_obs.get("stable_contact_id_verified") is True
         home_stable_id = str(home_obs.get("verified_stable_contact_id") or "").strip()
         title_ok, _ = verify_chat_title(home_obs, customer_name, exact_only=True)
-        if home_verified and home_stable_id == clean_stable and title_ok:
+        if home_pkg == WECHAT_PACKAGE and home_verified and home_stable_id == clean_stable and title_ok:
             return True, "", "", home_obs
 
     sx, sy = find_search_button(home_obs)
@@ -1263,6 +1269,14 @@ async def smart_open_customer_chat(
     )
     chat_obs = unwrap_observation(chat_raw)
     chat_obs_dict = chat_obs if isinstance(chat_obs, dict) else {}
+    chat_pkg = str(chat_obs_dict.get("pkg") or chat_obs_dict.get("package") or "").strip()
+    if chat_pkg != WECHAT_PACKAGE:
+        return (
+            False,
+            "PRE_SEND_TARGET_MISMATCH",
+            "打开聊天后未能确认当前前台应用为微信，已中止防误发",
+            chat_obs_dict,
+        )
     verified, detected_title = verify_chat_title(chat_obs_dict, customer_name, exact_only=require_verified_stable_contact)
     if not verified:
         if not detected_title:
@@ -1698,6 +1712,19 @@ async def execute_idempotent_outbound_send(
                     "outbound": serialize_outbound_message(row),
                 }
 
+        reply_utf16_len = _utf16_unit_len(reply)
+        if reply_utf16_len >= _UI_TREE_MAX_UTF16_UNITS:
+            msg = "回复过长，手机无法核对全文。请缩短到 239 个汉字以内，部分表情占两个字。未输入或发送。"
+            row = _make_rejected_row("failed", "REPLY_TOO_LONG_UNVERIFIABLE", msg)
+            await session.commit()
+            return {
+                "ok": False,
+                "idempotent_replay": False,
+                "error_code": "REPLY_TOO_LONG_UNVERIFIABLE",
+                "error_detail": msg,
+                "outbound": serialize_outbound_message(row),
+            }
+
         cust_id = cust.id
         dev_id = db_sub.bound_device_id
         clone_slot = db_sub.wechat_clone_slot or "primary"
@@ -2029,9 +2056,13 @@ async def execute_idempotent_outbound_send(
                                 pre_pkg = str(pre_tap_dict.get("pkg") or pre_tap_dict.get("package") or "").strip()
                                 pre_tap_err_code = ""
                                 pre_tap_err_detail = ""
-                                if pre_pkg and pre_pkg != WECHAT_PACKAGE:
+                                if pre_pkg != WECHAT_PACKAGE:
                                     pre_tap_err_code = "PRE_SEND_TARGET_MISMATCH"
-                                    pre_tap_err_detail = "点击发送前检测到当前前台已离开微信，已中止发送"
+                                    pre_tap_err_detail = (
+                                        "点击发送前检测到当前前台已离开微信，已中止发送"
+                                        if pre_pkg
+                                        else "点击发送前未能确认当前前台应用为微信，已中止发送"
+                                    )
                                 else:
                                     try:
                                         _assert_obs_matches_bound_wechat(
@@ -2085,10 +2116,13 @@ async def execute_idempotent_outbound_send(
                                     else:
                                         actual_input_text = pre_tap_state["input_text"]
                                         text_matches = (
-                                            actual_input_text == reply
-                                            if len(reply) <= 240 or len(actual_input_text) != 240
-                                            else actual_input_text == reply[:240]
+                                            _utf16_unit_len(reply) < _UI_TREE_MAX_UTF16_UNITS
+                                            and _utf16_unit_len(actual_input_text) < _UI_TREE_MAX_UTF16_UNITS
+                                            and actual_input_text == reply
                                         )
+                                        final_guard_ok = True
+                                        if text_matches:
+                                            final_guard_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
                                         if not text_matches:
                                             final_status = "failed"
                                             final_conf = "failed"
@@ -2096,6 +2130,11 @@ async def execute_idempotent_outbound_send(
                                             err_detail = "点击发送前检测到输入框文本与待发送内容不一致，已中止发送以避免误发"
                                             verification["pre_tap_target_verified"] = True
                                             verification["pre_tap_text_verified"] = False
+                                            outcome_verified = True
+                                        elif not final_guard_ok:
+                                            final_status = g_status
+                                            err_code = g_code
+                                            err_detail = g_detail
                                             outcome_verified = True
                                         else:
                                             send_pos = pre_tap_state["send_pos"]
