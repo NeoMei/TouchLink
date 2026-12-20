@@ -640,4 +640,121 @@ class WeChatOcrLiveVerificationTest {
         ).toWirePayload()
         assertFalse(a11ySpoofWire.has("capture_consent_mode"))
     }
+
+    @Test
+    fun ocrInboundKeywordsInPrivateChatStayActiveWhileActualNonChatPagesPause() {
+        val engine = newGuardEngine()
+        val liveEngine = WeChatLiveReceptionEngine()
+        engine.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "林女士", nowMs = 40_000L)
+        engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("客服主号", intArrayOf(240, 150, 520, 205)),
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(240, 220, 690, 265)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 66, nowMs = 40_100L),
+        )
+        engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("你好", intArrayOf(150, 230, 320, 290)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 66, nowMs = 40_200L),
+        )
+        val verified = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(280, 150, 520, 200)),
+                OcrLineBlock("微信号：wxid_lin_cust88", intArrayOf(280, 220, 720, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 66, nowMs = 40_300L),
+        )
+        assertTrue(verified.ok)
+        engine.confirmServerContactVerification(verified.session!!.verificationId, "cv_kw_1", "sub_primary_1", 2)
+
+        val enterBlocks = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("在吗", intArrayOf(150, 230, 320, 290)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val enterRes = liveEngine.enableFromOcr(
+            ocrBlocks = enterBlocks,
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 66, nowMs = 40_400L),
+            guardDecision = engine.checkScreenshotAllowed(40_400L),
+            contactSession = engine.getActiveVerifiedContact(40_400L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 40_400L,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, enterRes.status)
+        engine.markActiveContactChatEnteredFromOcr(40_400L)
+        engine.setLiveReceptionContinuity(true)
+
+        val keywordBubblesBlocks = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("在吗", intArrayOf(150, 230, 320, 290)),
+            OcrLineBlock("支付", intArrayOf(150, 320, 270, 380)),
+            OcrLineBlock("设置", intArrayOf(150, 410, 270, 470)),
+            OcrLineBlock("服务", intArrayOf(150, 500, 270, 560)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val anchorRes = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(keywordBubblesBlocks)
+        assertTrue(anchorRes.reasonZh, anchorRes.isPrivateChat)
+        assertTrue(anchorRes.inboundTexts.containsAll(listOf("支付", "设置", "服务")))
+
+        val stepKeywords = liveEngine.stepFromOcr(
+            ocrBlocks = keywordBubblesBlocks,
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 66, nowMs = 40_800L),
+            guardDecision = engine.checkScreenshotAllowed(40_800L),
+            contactSession = engine.getActiveVerifiedContact(40_800L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 40_800L,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, stepKeywords.status)
+        assertFalse(stepKeywords.contactSessionInvalidated)
+        assertEquals(3, stepKeywords.newlyQueuedCount)
+
+        val singleBubbleNoChrome = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("支付", intArrayOf(150, 260, 270, 320)),
+        )
+        assertTrue(WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(singleBubbleNoChrome, "林女士").ok)
+
+        val settingsScreen = listOf(
+            OcrLineBlock("设置", intArrayOf(420, 55, 580, 110)),
+            OcrLineBlock("账号与安全", intArrayOf(120, 220, 420, 280)),
+            OcrLineBlock("聊天", intArrayOf(120, 320, 260, 380)),
+        )
+        val settingsParsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(settingsScreen, "林女士")
+        assertFalse(settingsParsed.ok)
+        assertEquals("NOT_IN_PRIVATE_CHAT", settingsParsed.errorCode)
+
+        val meTabScreen = listOf(
+            OcrLineBlock("客服主号", intArrayOf(240, 150, 520, 205)),
+            OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            OcrLineBlock("收藏", intArrayOf(120, 520, 280, 570)),
+            OcrLineBlock("设置", intArrayOf(120, 800, 280, 850)),
+            OcrLineBlock("微信", intArrayOf(60, 890, 180, 950)),
+            OcrLineBlock("我", intArrayOf(820, 890, 940, 950)),
+        )
+        val leftToMeRes = liveEngine.stepFromOcr(
+            ocrBlocks = meTabScreen,
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 66, nowMs = 41_200L),
+            guardDecision = engine.checkScreenshotAllowed(41_200L),
+            contactSession = engine.getActiveVerifiedContact(41_200L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 41_200L,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, leftToMeRes.status)
+        assertTrue(leftToMeRes.contactSessionInvalidated)
+    }
 }

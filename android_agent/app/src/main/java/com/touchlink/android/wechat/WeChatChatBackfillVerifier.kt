@@ -174,7 +174,30 @@ object WeChatChatBackfillVerifier {
     private val NICKNAME_LINE_REGEX = Regex("^(?:昵称|Nickname)\\s*[:：]\\s*(.+)$", RegexOption.IGNORE_CASE)
     private val NEW_MSG_PILL_REGEX = Regex("^\\d+\\s*条新消息$")
     private val NON_TEXT_PLACEHOLDERS = setOf("[图片]", "[语音]", "[视频]", "[文件]", "[动画表情]", "[位置]", "[名片]", "[链接]")
+    private val ME_TAB_LANDMARKS = setOf("服务", "支付", "收藏", "朋友圈", "卡包", "表情", "设置", "Services", "Pay", "Favorites", "Moments", "Settings")
     private val ME_TAB_EXCLUSIVE_LANDMARKS = setOf("服务", "支付", "卡包", "表情", "设置", "Services", "Pay", "Settings")
+    private val CHAT_INPUT_OCR_CHROME = setOf("发送", "Send", "按住 说话", "Hold to Talk", "切换到按住说话", "切换到键盘", "更多功能按钮")
+    private val NON_CHAT_HEADER_TITLES = setOf(
+        "设置",
+        "Settings",
+        "服务",
+        "Services",
+        "支付",
+        "Pay",
+        "卡包",
+        "表情",
+        "收藏",
+        "朋友圈",
+        "聊天信息",
+        "聊天详情",
+        "个人资料",
+        "朋友资料",
+        "朋友权限",
+        "设置备注和标签",
+        "账号与安全",
+        "我",
+        "Me",
+    )
     private val PROFILE_ACTION_LANDMARKS = setOf(
         "发消息",
         "音视频通话",
@@ -369,29 +392,8 @@ object WeChatChatBackfillVerifier {
         detectOcrContextBlock(blocks)?.let { (code, reason) ->
             return PrivateChatAnchorResult(isPrivateChat = false, errorCode = code, reasonZh = reason)
         }
-        val hasProfileLandmark = blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS }
-        if (hasProfileLandmark) {
-            return PrivateChatAnchorResult(
-                isPrivateChat = false,
-                errorCode = "NOT_IN_PRIVATE_CHAT",
-                reasonZh = "当前处于联系人资料页而非私聊窗口，请先打开对方单人私聊",
-            )
-        }
-        val hasMeExclusive = blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS }
-        if (hasMeExclusive) {
-            return PrivateChatAnchorResult(
-                isPrivateChat = false,
-                errorCode = "NOT_IN_PRIVATE_CHAT",
-                reasonZh = "当前处于微信「我」或设置页，请打开目标单人私聊窗口",
-            )
-        }
-        val hasNonChatMarker = blocks.any { it.text.trim() in NON_CHAT_PAGE_MARKERS }
-        if (hasNonChatMarker) {
-            return PrivateChatAnchorResult(
-                isPrivateChat = false,
-                errorCode = "NOT_IN_PRIVATE_CHAT",
-                reasonZh = "当前不是私聊消息窗口，请直达目标联系人单聊页面",
-            )
+        detectNonPrivateChatOcrReason(blocks, requiredTargetName = null)?.let { (code, reason) ->
+            return PrivateChatAnchorResult(isPrivateChat = false, errorCode = code, reasonZh = reason)
         }
         val parsed = parseVisiblePrivateChat(boxes = clusterOcrLineBoxes(blocks), requiredTargetName = null)
         if (!parsed.ok) {
@@ -436,17 +438,106 @@ object WeChatChatBackfillVerifier {
         detectOcrContextBlock(blocks)?.let { (code, reason) ->
             return ParsedPrivateChatScreen(ok = false, errorCode = code, errorReasonZh = reason)
         }
-        if (blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS || it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS || it.text.trim() in NON_CHAT_PAGE_MARKERS }) {
+        detectNonPrivateChatOcrReason(blocks, requiredTargetName = requiredTargetName)?.let { (code, reason) ->
             return ParsedPrivateChatScreen(
                 ok = false,
-                errorCode = "NOT_IN_PRIVATE_CHAT",
-                errorReasonZh = "当前页面已离开单人私聊窗口，请回到已核验私聊页",
+                errorCode = code,
+                errorReasonZh = reason,
             )
         }
         return parseVisiblePrivateChat(
             boxes = clusterOcrLineBoxes(blocks),
             requiredTargetName = requiredTargetName,
         )
+    }
+
+    private fun detectNonPrivateChatOcrReason(
+        blocks: List<OcrLineBlock>,
+        requiredTargetName: String?,
+    ): Pair<String, String>? {
+        val hasChatInputChrome = blocks.any { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 700 && b.text.trim() in CHAT_INPUT_OCR_CHROME
+        }
+        val bottomTabCount = blocks.count { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 860 && b.text.trim() in setOf("微信", "通讯录", "发现", "我")
+        }
+        if (bottomTabCount >= 2) {
+            return "NOT_IN_PRIVATE_CHAT" to "当前位于微信主页底栏而非私聊窗口，请打开目标单人私聊"
+        }
+
+        val headerBlocks = blocks.filter { b ->
+            if (b.boundsNorm.size != 4) return@filter false
+            val t = b.text.trim()
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
+            t.isNotEmpty() && cy in 25..148 && cx in 100..875 &&
+                t !in NON_HEADER_LABELS &&
+                !TIME_BAR_REGEX.matches(t) &&
+                !STATUS_BAR_REGEX.matches(t)
+        }
+        val nonChatHeaderHit = headerBlocks.any { h ->
+            val t = h.text.trim()
+            t in NON_CHAT_HEADER_TITLES &&
+                (requiredTargetName == null || !hasChatInputChrome || normalizeTitle(t) != normalizeTitle(requiredTargetName))
+        }
+        if (nonChatHeaderHit) {
+            return "NOT_IN_PRIVATE_CHAT" to "当前页面已离开单人私聊窗口，请回到已核验私聊页"
+        }
+
+        val hasMeWxidHeader = blocks.any { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] <= 560 &&
+                (ME_TAB_WXID_REGEX.containsMatchIn(b.text.trim()) || WECHAT_ID_LABEL_PREFIX_REGEX.matches(b.text.trim()))
+        }
+        if (!hasChatInputChrome && hasMeWxidHeader) {
+            return "NOT_IN_PRIVATE_CHAT" to "当前处于微信「我」或资料页，请打开目标单人私聊窗口"
+        }
+
+        val inputTopY = blocks
+            .filter { b -> b.boundsNorm.size == 4 && b.boundsNorm[1] >= 520 && b.text.trim() in CHAT_INPUT_OCR_CHROME }
+            .minOfOrNull { it.boundsNorm[1] } ?: 870
+        val maxBubbleY = minOf(870, inputTopY - 8)
+        fun isMessageAreaBubble(b: OcrLineBlock): Boolean {
+            if (b.boundsNorm.size != 4) return false
+            if (b.boundsNorm[1] < 148 || b.boundsNorm[3] > maxBubbleY) return false
+            val side = classifySide(b.boundsNorm)
+            return side == ChatBubbleSide.LEFT_INBOUND || side == ChatBubbleSide.RIGHT_SELF
+        }
+
+        val profileHits = blocks.filter { it.text.trim() in PROFILE_ACTION_LANDMARKS }
+        if (profileHits.isNotEmpty()) {
+            val hasNonBubbleProfile = profileHits.any { !isMessageAreaBubble(it) }
+            val hasExplicitProfileAction = !hasChatInputChrome && profileHits.any {
+                it.text.trim() in setOf("朋友权限", "设置备注和标签", "添加到通讯录", "Friend Permissions", "Set Remark and Tags", "Add to Contacts")
+            }
+            if (hasNonBubbleProfile || hasExplicitProfileAction || (!hasChatInputChrome && profileHits.size >= 2)) {
+                return "NOT_IN_PRIVATE_CHAT" to "当前处于联系人资料页而非私聊窗口，请先打开对方单人私聊"
+            }
+        }
+
+        val nonChatHits = blocks.filter { it.text.trim() in NON_CHAT_PAGE_MARKERS }
+        if (nonChatHits.isNotEmpty()) {
+            val hasNonBubbleMarker = nonChatHits.any { !isMessageAreaBubble(it) }
+            if (hasNonBubbleMarker || (!hasChatInputChrome && (nonChatHits.size >= 2 || headerBlocks.isEmpty()))) {
+                return "NOT_IN_PRIVATE_CHAT" to "当前不是私聊消息窗口，请直达目标联系人单聊页面"
+            }
+        }
+
+        val meHits = blocks.filter { it.text.trim() in ME_TAB_LANDMARKS }
+        if (meHits.isNotEmpty()) {
+            val hasNonBubbleMeHit = meHits.any { !isMessageAreaBubble(it) }
+            if (hasNonBubbleMeHit) {
+                return "NOT_IN_PRIVATE_CHAT" to "当前处于微信「我」或设置页，请打开目标单人私聊窗口"
+            }
+            if (!hasChatInputChrome) {
+                val meExclusiveCount = meHits.count { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS }
+                val hasRegularChatBubble = blocks.any { b -> isMessageAreaBubble(b) && b.text.trim() !in ME_TAB_LANDMARKS }
+                if (headerBlocks.isEmpty() || meExclusiveCount >= 2 || (meHits.size >= 2 && !hasRegularChatBubble)) {
+                    return "NOT_IN_PRIVATE_CHAT" to "当前处于微信「我」或设置页，请打开目标单人私聊窗口"
+                }
+            }
+        }
+
+        return null
     }
 
     fun detectContactProfileFromOcr(
