@@ -147,6 +147,8 @@ class _SimPhoneWs:
         base = {
             "ts_ms": int(time.time() * 1000),
             "snapshot_id": "snap_sb",
+            "active_clone_slot": "primary",
+            "logged_in_wechat_id": "wx_sb_01",
             "pkg": "com.tencent.mm",
             "screen_w": 1080,
             "screen_h": 2400,
@@ -156,6 +158,8 @@ class _SimPhoneWs:
             base["nodes"] = [
                 {"cls": "android.widget.TextView", "text": "搜索", "bounds": [780, 40, 860, 100]},
                 {"cls": "android.widget.TextView", "text": "赵先生 未读 请问发货时间", "bounds": [80, 220, 920, 300]},
+                {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 905, 180, 970]},
+                {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [270, 905, 460, 970]},
             ]
         elif self.screen == "search":
             nodes = [{"cls": "android.widget.EditText", "text": self.search_text or "搜索", "bounds": [120, 50, 880, 110]}]
