@@ -1780,75 +1780,98 @@ async def execute_idempotent_outbound_send(
             await session.commit()
             return serialize_outbound_message(row) if row is not None else None
 
+    async def _check_in_lock_guards() -> tuple[bool, str, str, str]:
+        async with db.session_factory() as session:
+            fresh_sub = await session.get(ServiceSubscription, sub.id)
+            fresh_cust = await session.get(WeChatCsCustomer, cust_id)
+            if fresh_sub is None or fresh_sub.status != "active":
+                return False, "cancelled_stale", "SUBSCRIPTION_INACTIVE", "执行发送前检测到客服订阅已暂停或不存在，已中止发送"
+            fresh_exp = _as_utc(fresh_sub.expires_at)
+            if fresh_exp is not None and fresh_exp < utcnow():
+                return False, "cancelled_stale", "SUBSCRIPTION_INACTIVE", "执行发送前检测到客服订阅已过期，已中止发送"
+            if (fresh_sub.channel_type or "device_wechat") != "device_wechat":
+                return False, "cancelled_stale", "CHANNEL_NOT_ENABLED", "执行发送前检测到通道已关闭，已中止发送"
+            if (
+                fresh_cust is None
+                or (fresh_sub.bound_device_id or "").strip() != dev_id
+                or (fresh_sub.wechat_clone_slot or "primary") != clone_slot
+                or int(fresh_sub.binding_version or 1) != cur_binding_ver
+            ):
+                return False, "cancelled_stale", "BINDING_VERSION_MISMATCH", "执行发送前检测到账号绑定版本已变更，已中止发送"
+            if require_verified_contact and (
+                not fresh_cust.stable_contact_verified
+                or (fresh_cust.stable_contact_id or "").strip() != expected_cust_stable_id
+                or int(fresh_cust.stable_contact_binding_version or 0) != cur_binding_ver
+            ):
+                return False, "cancelled_stale", "STABLE_CONTACT_UNVERIFIED", "执行发送前检测到联系人稳定微信号未核验或已变更，已中止发送"
+            if relay_authorization is not None:
+                from app.services.wechat_operator_relay import verify_operator_relay_send_guard
+
+                r_ok, r_code, r_msg, _ = await verify_operator_relay_send_guard(
+                    session, sub=fresh_sub, cust=fresh_cust, relay_auth=relay_authorization
+                )
+                if not r_ok:
+                    if session.dirty:
+                        await session.commit()
+                    st = (
+                        "cancelled_stale"
+                        if r_code
+                        in (
+                            "STALE_HANDLE",
+                            "BINDING_VERSION_MISMATCH",
+                            "RELAY_BINDING_MISMATCH",
+                            "TAKEOVER_VERSION_MISMATCH",
+                            "NOT_IN_TAKEOVER",
+                            "SUBSCRIPTION_INACTIVE",
+                            "CHANNEL_NOT_ENABLED",
+                        )
+                        else "cancelled_takeover"
+                    )
+                    return False, st, r_code, r_msg
+            elif fresh_cust.human_takeover or int(fresh_cust.takeover_version or 0) != cur_takeover_ver:
+                return False, "cancelled_takeover", "HUMAN_TAKEOVER", "执行发送前检测到人工已接管，已中止发送"
+            if expected_last_inbound_seq is not None and int(fresh_cust.last_inbound_seq or 0) > int(expected_last_inbound_seq):
+                return False, "cancelled_stale", "STALE_DRAFT_NEW_INBOUND", "执行发送前检测到客户发来新消息，已中止发送"
+            return True, "", "", ""
+
     try:
         async with device_exec_lock.serial_hold(dev_id, f"send:{sub.id}:{req_id}"):
-            ok_open, open_code, open_reason, chat_obs = await smart_open_customer_chat(
-                ws_hub,
-                dev_id,
-                clone_slot,
-                cname,
-                expected_wechat_id=db_sub.wechat_id or "",
-                expected_wechat_account_name=db_sub.wechat_account_name or "",
-                expected_stable_contact_id=expected_cust_stable_id,
-                require_verified_stable_contact=require_verified_contact,
-            )
-            if not ok_open:
-                err_code = open_code
-                err_detail = open_reason
+            guard_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
+            if not guard_ok:
+                final_status = g_status
+                err_code = g_code
+                err_detail = g_detail
                 outcome_verified = True
-                verification["chat_title_verified"] = False
-                if open_code in ("AMBIGUOUS_CUSTOMER", "TITLE_MISSING", "TITLE_MISMATCH"):
-                    safety_pause_needed = True
             else:
-                verification["chat_title_verified"] = True
-                if require_verified_contact:
-                    verification["stable_contact_verified"] = True
-                    verification["stable_contact_id"] = expected_cust_stable_id
-                async with db.session_factory() as session:
-                    fresh_sub = await session.get(ServiceSubscription, sub.id)
-                    fresh_cust = await session.get(WeChatCsCustomer, cust_id)
-                    pre_tap_ok = True
-                    if fresh_sub is None or fresh_cust is None or int(fresh_sub.binding_version or 1) != cur_binding_ver:
-                        pre_tap_ok = False
-                        final_status = "cancelled_stale"
-                        err_code = "BINDING_VERSION_MISMATCH"
-                        err_detail = "执行发送前检测到账号绑定版本已变更，已中止发送"
+                ok_open, open_code, open_reason, chat_obs = await smart_open_customer_chat(
+                    ws_hub,
+                    dev_id,
+                    clone_slot,
+                    cname,
+                    expected_wechat_id=db_sub.wechat_id or "",
+                    expected_wechat_account_name=db_sub.wechat_account_name or "",
+                    expected_stable_contact_id=expected_cust_stable_id,
+                    require_verified_stable_contact=require_verified_contact,
+                )
+                if not ok_open:
+                    err_code = open_code
+                    err_detail = open_reason
+                    outcome_verified = True
+                    verification["chat_title_verified"] = False
+                    if open_code in ("AMBIGUOUS_CUSTOMER", "TITLE_MISSING", "TITLE_MISMATCH"):
+                        safety_pause_needed = True
+                else:
+                    verification["chat_title_verified"] = True
+                    if require_verified_contact:
+                        verification["stable_contact_verified"] = True
+                        verification["stable_contact_id"] = expected_cust_stable_id
+                    pre_tap_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
+                    if not pre_tap_ok:
+                        final_status = g_status
+                        err_code = g_code
+                        err_detail = g_detail
                         outcome_verified = True
-                    elif require_verified_contact and (
-                        not fresh_cust.stable_contact_verified
-                        or (fresh_cust.stable_contact_id or "").strip() != expected_cust_stable_id
-                        or int(fresh_cust.stable_contact_binding_version or 0) != cur_binding_ver
-                    ):
-                        pre_tap_ok = False
-                        final_status = "cancelled_stale"
-                        err_code = "STABLE_CONTACT_UNVERIFIED"
-                        err_detail = "执行发送前检测到联系人稳定微信号未核验或已变更，已中止发送"
-                        outcome_verified = True
-                    elif relay_authorization is not None:
-                        from app.services.wechat_operator_relay import verify_operator_relay_send_guard
-
-                        r_ok, r_code, r_msg, _ = await verify_operator_relay_send_guard(
-                            session, sub=fresh_sub, cust=fresh_cust, relay_auth=relay_authorization
-                        )
-                        if not r_ok:
-                            pre_tap_ok = False
-                            final_status = "cancelled_stale" if r_code in ("STALE_HANDLE", "BINDING_VERSION_MISMATCH", "RELAY_BINDING_MISMATCH", "TAKEOVER_VERSION_MISMATCH", "NOT_IN_TAKEOVER") else "cancelled_takeover"
-                            err_code = r_code
-                            err_detail = r_msg
-                            outcome_verified = True
-                    elif fresh_cust.human_takeover or int(fresh_cust.takeover_version or 0) != cur_takeover_ver:
-                        pre_tap_ok = False
-                        final_status = "cancelled_takeover"
-                        err_code = "HUMAN_TAKEOVER"
-                        err_detail = "执行发送前检测到人工已接管，已中止发送"
-                        outcome_verified = True
-                    if pre_tap_ok and expected_last_inbound_seq is not None and int(fresh_cust.last_inbound_seq or 0) > int(expected_last_inbound_seq):
-                        pre_tap_ok = False
-                        final_status = "cancelled_stale"
-                        err_code = "STALE_DRAFT_NEW_INBOUND"
-                        err_detail = "执行发送前检测到客户发来新消息，已中止发送"
-                        outcome_verified = True
-                    if pre_tap_ok:
+                    else:
                         input_pos, send_pos = find_chat_input_and_send(chat_obs)
                         set_action: dict[str, Any] = {
                             "type": "set_text",
@@ -1875,80 +1898,87 @@ async def execute_idempotent_outbound_send(
                         verification["input_ok"] = True
                         await asyncio.sleep(0.4)
 
-                        tap_sent = True
-                        tap_send_action: dict[str, Any] = {"type": "tap", "x": send_pos[0], "y": send_pos[1]}
-                        if require_verified_contact and expected_cust_stable_id:
-                            tap_send_action["expected_stable_contact_id"] = expected_cust_stable_id
-                            tap_send_action["require_verified_stable_contact"] = True
-                        try:
-                            tap_res = await ws_hub.call_rpc(
-                                dev_id,
-                                "action.exec",
-                                {
-                                    "action": tap_send_action,
-                                    "executor": "auto",
-                                    "fallback": "esp32",
-                                    "humanize": "stealth",
-                                    "return_observe": True,
-                                },
-                            )
-                        except RpcCallError as tap_exc:
-                            final_status = "unknown"
-                            final_conf = "unknown"
-                            err_code = "SEND_RESULT_UNKNOWN"
-                            err_detail = f"点击发送后通信异常({tap_exc})，发送结果未知，禁止盲目重发"
-                            verification["tap_send_ok"] = None
+                        tap_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
+                        if not tap_ok:
+                            final_status = g_status
+                            err_code = g_code
+                            err_detail = g_detail
                             outcome_verified = True
                         else:
-                            if tap_res.get("ok") is not True:
-                                final_status = "failed"
-                                final_conf = "failed"
-                                err_code = str(tap_res.get("error_code") or "SEND_TAP_FAILED")
-                                err_detail = str(tap_res.get("detail") or "点击发送按钮失败")
-                                verification["tap_send_ok"] = False
+                            tap_sent = True
+                            tap_send_action: dict[str, Any] = {"type": "tap", "x": send_pos[0], "y": send_pos[1]}
+                            if require_verified_contact and expected_cust_stable_id:
+                                tap_send_action["expected_stable_contact_id"] = expected_cust_stable_id
+                                tap_send_action["require_verified_stable_contact"] = True
+                            try:
+                                tap_res = await ws_hub.call_rpc(
+                                    dev_id,
+                                    "action.exec",
+                                    {
+                                        "action": tap_send_action,
+                                        "executor": "auto",
+                                        "fallback": "esp32",
+                                        "humanize": "stealth",
+                                        "return_observe": True,
+                                    },
+                                )
+                            except RpcCallError as tap_exc:
+                                final_status = "unknown"
+                                final_conf = "unknown"
+                                err_code = "SEND_RESULT_UNKNOWN"
+                                err_detail = f"点击发送后通信异常({tap_exc})，发送结果未知，禁止盲目重发"
+                                verification["tap_send_ok"] = None
                                 outcome_verified = True
                             else:
-                                verification["tap_send_ok"] = True
-                                post_obs = unwrap_observation(tap_res)
-                                if not isinstance(post_obs, dict) or not (post_obs.get("nodes") or []):
-                                    try:
-                                        snap_after = await ws_hub.call_rpc(
-                                            dev_id,
-                                            "observe.snapshot",
-                                            {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
-                                        )
-                                        post_obs = unwrap_observation(snap_after)
-                                    except RpcCallError:
-                                        post_obs = {}
-
-                                if verify_ui:
-                                    verdict, v_detail = verify_message_displayed_in_chat(
-                                        post_obs if isinstance(post_obs, dict) else {},
-                                        reply,
-                                    )
-                                    verification["post_send_ui_verdict"] = verdict
-                                    verification["post_send_ui_detail"] = v_detail
-                                    if verdict == "ui_displayed":
-                                        final_status = "ui_displayed"
-                                        final_conf = "ui_verified"
-                                        verification["post_send_ui_visible"] = True
-                                    elif verdict == "failed":
-                                        final_status = "failed"
-                                        final_conf = "failed"
-                                        err_code = "TEXT_STILL_IN_INPUT"
-                                        err_detail = v_detail
-                                        verification["post_send_ui_visible"] = False
-                                    else:
-                                        final_status = "unknown"
-                                        final_conf = "unknown"
-                                        err_code = "POST_SEND_VERIFY_INCONCLUSIVE"
-                                        err_detail = v_detail
-                                        verification["post_send_ui_visible"] = None
+                                if tap_res.get("ok") is not True:
+                                    final_status = "failed"
+                                    final_conf = "failed"
+                                    err_code = str(tap_res.get("error_code") or "SEND_TAP_FAILED")
+                                    err_detail = str(tap_res.get("detail") or "点击发送按钮失败")
+                                    verification["tap_send_ok"] = False
                                     outcome_verified = True
                                 else:
-                                    final_status = "accepted"
-                                    final_conf = "accepted_only"
-                                    outcome_verified = True
+                                    verification["tap_send_ok"] = True
+                                    post_obs = unwrap_observation(tap_res)
+                                    if not isinstance(post_obs, dict) or not (post_obs.get("nodes") or []):
+                                        try:
+                                            snap_after = await ws_hub.call_rpc(
+                                                dev_id,
+                                                "observe.snapshot",
+                                                {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
+                                            )
+                                            post_obs = unwrap_observation(snap_after)
+                                        except RpcCallError:
+                                            post_obs = {}
+
+                                    if verify_ui:
+                                        verdict, v_detail = verify_message_displayed_in_chat(
+                                            post_obs if isinstance(post_obs, dict) else {},
+                                            reply,
+                                        )
+                                        verification["post_send_ui_verdict"] = verdict
+                                        verification["post_send_ui_detail"] = v_detail
+                                        if verdict == "ui_displayed":
+                                            final_status = "ui_displayed"
+                                            final_conf = "ui_verified"
+                                            verification["post_send_ui_visible"] = True
+                                        elif verdict == "failed":
+                                            final_status = "failed"
+                                            final_conf = "failed"
+                                            err_code = "TEXT_STILL_IN_INPUT"
+                                            err_detail = v_detail
+                                            verification["post_send_ui_visible"] = False
+                                        else:
+                                            final_status = "unknown"
+                                            final_conf = "unknown"
+                                            err_code = "POST_SEND_VERIFY_INCONCLUSIVE"
+                                            err_detail = v_detail
+                                            verification["post_send_ui_visible"] = None
+                                        outcome_verified = True
+                                    else:
+                                        final_status = "accepted"
+                                        final_conf = "accepted_only"
+                                        outcome_verified = True
     except asyncio.CancelledError:
         if not outcome_verified:
             if tap_sent:
