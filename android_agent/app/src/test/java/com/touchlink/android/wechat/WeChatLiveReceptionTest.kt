@@ -662,6 +662,16 @@ class WeChatLiveReceptionTest {
         val upStep = live.step(upInput, guard.onWindowObservation(upInput), guard.getActiveVerifiedContact(upInput.nowMs), true, true)
         assertEquals(0, upStep.newlyQueuedCount)
         assertEquals(0, live.getPendingCount())
+        assertEquals(LiveReceptionStatus.PAUSED, upStep.status)
+        assertEquals("LIVE_ANCHOR_LOST", upStep.errorCode)
+        assertTrue(upStep.messageZh.contains("重新核对"))
+        assertTrue(upStep.messageZh.contains("补收"))
+
+        val reEnter = chatScreen("周女士", initial, nowMs = 1_766_220_003_000L)
+        assertEquals(
+            LiveReceptionStatus.ACTIVE,
+            live.enable(reEnter, guard.onWindowObservation(reEnter), guard.getActiveVerifiedContact(reEnter.nowMs), true, true).status
+        )
 
         val duplicateBody = listOf(
             node(11, text = "你好", bounds = intArrayOf(145, 240, 480, 310)),
@@ -685,6 +695,78 @@ class WeChatLiveReceptionTest {
         assertEquals("在吗", secondNew.contentText)
         assertNotEquals(firstNew.sourceMsgId, secondNew.sourceMsgId)
         assertNotEquals(firstNew.dedupeKey, secondNew.dedupeKey)
+    }
+
+    @Test
+    fun scrollUpWithSameTextTailAnchorPausesExplicitlyWithoutPushingHistory() {
+        val guard = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundWechatId = "wxid_cs_primary_01",
+                subscriptionId = "sub_1",
+                bindingVersion = 2,
+            )
+        )
+        val live = WeChatLiveReceptionEngine()
+        val initial = listOf(
+            node(10, text = "14:20", bounds = intArrayOf(430, 175, 570, 215)),
+            node(11, text = "你好", bounds = intArrayOf(145, 240, 480, 310)),
+            node(12, text = "在吗", bounds = intArrayOf(145, 340, 480, 410)),
+        )
+        val vRes = verifyThroughContinuousFlow(
+            guard = guard,
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_primary_01",
+            chatTitle = "周女士",
+            contactWechatId = "wxid_zhou_1",
+            initialBody = initial,
+        )
+        guard.confirmServerContactVerification(vRes.session!!.verificationId, "cv_scroll_same", "sub_1", 2)
+        val enter = chatScreen("周女士", initial, nowMs = 1_766_220_000_500L)
+        assertEquals(
+            LiveReceptionStatus.ACTIVE,
+            live.enable(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true, true).status
+        )
+
+        live.onScrollEvent(scrolledUp = true, nowMs = 1_766_220_001_000L)
+        val scrolledSameTailAtTop = listOf(
+            node(8, text = "在吗", bounds = intArrayOf(145, 220, 480, 290)),
+            node(9, text = "昨天旧消息1", bounds = intArrayOf(145, 320, 560, 390)),
+            node(10, text = "昨天旧消息2", bounds = intArrayOf(145, 420, 560, 490)),
+        )
+        val upSameTailInput = chatScreen("周女士", scrolledSameTailAtTop, nowMs = 1_766_220_001_300L)
+        val upSameTailStep = live.step(
+            upSameTailInput,
+            guard.onWindowObservation(upSameTailInput),
+            guard.getActiveVerifiedContact(upSameTailInput.nowMs),
+            true,
+            true,
+        )
+        assertEquals(0, upSameTailStep.newlyQueuedCount)
+        assertEquals(0, live.getPendingCount())
+        assertEquals(LiveReceptionStatus.PAUSED, upSameTailStep.status)
+        assertEquals("LIVE_ANCHOR_LOST", upSameTailStep.errorCode)
+        assertTrue(upSameTailStep.messageZh.contains("重新核对"))
+        assertTrue(upSameTailStep.messageZh.contains("补收"))
+
+        live.enable(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true, true)
+        val shiftedMiddleSameTail = listOf(
+            node(7, text = "昨天", bounds = intArrayOf(430, 175, 570, 215)),
+            node(8, text = "在吗", bounds = intArrayOf(145, 240, 480, 310)),
+            node(9, text = "昨天旧消息1", bounds = intArrayOf(145, 340, 560, 410)),
+        )
+        val shiftedInput = chatScreen("周女士", shiftedMiddleSameTail, nowMs = 1_766_220_005_000L)
+        val shiftedStep = live.step(
+            shiftedInput,
+            guard.onWindowObservation(shiftedInput),
+            guard.getActiveVerifiedContact(shiftedInput.nowMs),
+            true,
+            true,
+        )
+        assertEquals(0, shiftedStep.newlyQueuedCount)
+        assertEquals(0, live.getPendingCount())
+        assertEquals(LiveReceptionStatus.PAUSED, shiftedStep.status)
+        assertEquals("LIVE_ANCHOR_LOST", shiftedStep.errorCode)
     }
 
     @Test

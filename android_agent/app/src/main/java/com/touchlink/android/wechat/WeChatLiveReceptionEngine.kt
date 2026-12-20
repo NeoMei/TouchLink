@@ -29,8 +29,20 @@ class WeChatLiveReceptionEngine {
     private val pendingQueue = ArrayDeque<LiveInboundMessage>()
     private val assignedDedupeKeys = LinkedHashSet<String>()
     private val deliveredDedupeKeys = LinkedHashSet<String>()
+    private sealed class AnchorResolution {
+        data class Matched(
+            val items: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>,
+        ) : AnchorResolution()
+
+        data class Lost(
+            val errorCode: String,
+            val reasonZh: String,
+        ) : AnchorResolution()
+    }
+
     private var deliveredCount: Int = 0
     private var recentScrollUpAtMs: Long = 0L
+    private var pendingScrollUpWarning: Boolean = false
 
     private data class OcrLiveConsentSnapshot(
         val expectedWindowId: Int,
@@ -54,6 +66,7 @@ class WeChatLiveReceptionEngine {
         val deliveredDedupeKeys: Set<String>,
         val deliveredCount: Int,
         val recentScrollUpAtMs: Long,
+        val pendingScrollUpWarning: Boolean,
         val createdAtMs: Long,
         val expiresAtMs: Long,
     )
@@ -96,6 +109,7 @@ class WeChatLiveReceptionEngine {
             deliveredDedupeKeys = LinkedHashSet(deliveredDedupeKeys),
             deliveredCount = deliveredCount,
             recentScrollUpAtMs = recentScrollUpAtMs,
+            pendingScrollUpWarning = pendingScrollUpWarning,
             createdAtMs = nowMs,
             expiresAtMs = nowMs + 25_000L,
         )
@@ -151,6 +165,7 @@ class WeChatLiveReceptionEngine {
         deliveredDedupeKeys.addAll(snap.deliveredDedupeKeys)
         deliveredCount = snap.deliveredCount
         recentScrollUpAtMs = snap.recentScrollUpAtMs
+        pendingScrollUpWarning = snap.pendingScrollUpWarning
         true
     }
 
@@ -169,6 +184,7 @@ class WeChatLiveReceptionEngine {
     fun onScrollEvent(scrolledUp: Boolean, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
         if (scrolledUp) {
             recentScrollUpAtMs = nowMs
+            pendingScrollUpWarning = true
         }
     }
 
@@ -231,6 +247,7 @@ class WeChatLiveReceptionEngine {
         activeSourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT
         activeOcrMode = false
         recentScrollUpAtMs = 0L
+        pendingScrollUpWarning = false
 
         recordBaselineItemsLocked(parsed.items)
 
@@ -314,6 +331,7 @@ class WeChatLiveReceptionEngine {
         activeSourceProof = SOURCE_PROOF_OCR_LIVE_CHAT
         activeOcrMode = true
         recentScrollUpAtMs = 0L
+        pendingScrollUpWarning = false
 
         recordBaselineItemsLocked(parsed.items)
 
@@ -618,6 +636,20 @@ class WeChatLiveReceptionEngine {
             toAnchorToken(item)?.let { tok -> tok to item }
         }
         if (visiblePairs.isEmpty()) {
+            if (anchorHistory.isNotEmpty()) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "LIVE_ANCHOR_LOST"
+                statusMessageZh = "当前画面未找到连续基线锚点，实时接待已暂停，请回到最新消息处重新核对或手动补收历史"
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                )
+            }
             if (sourceProof == SOURCE_PROOF_OCR_LIVE_CHAT) {
                 statusMessageZh = "当前画面未发现新的可见来信，有新消息时再点「识字」"
             }
@@ -629,7 +661,23 @@ class WeChatLiveReceptionEngine {
             )
         }
 
-        val newItems = extractNewlyAppendedItemsLocked(visiblePairs, nowMs)
+        val newItems = when (val resolution = resolveNewlyAppendedItemsLocked(visiblePairs, nowMs)) {
+            is AnchorResolution.Lost -> {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = resolution.errorCode
+                statusMessageZh = resolution.reasonZh
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                )
+            }
+            is AnchorResolution.Matched -> resolution.items
+        }
         var newlyQueued = 0
         val accountHash = sha256Hex(sess.primaryWechatId).take(12)
         val contactHash = sha256Hex(sess.stableContactId).take(12)
@@ -793,21 +841,24 @@ class WeChatLiveReceptionEngine {
         return null
     }
 
-    private fun extractNewlyAppendedItemsLocked(
+    private fun resolveNewlyAppendedItemsLocked(
         visiblePairs: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>,
         nowMs: Long,
-    ): List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>> {
+    ): AnchorResolution {
         if (anchorHistory.isEmpty()) {
-            return visiblePairs
+            return AnchorResolution.Matched(visiblePairs)
         }
         val visibleTokens = visiblePairs.map { it.first }
         val maxK = minOf(anchorHistory.size, visibleTokens.size)
-        val recentlyScrolledUp = (nowMs - recentScrollUpAtMs) in 0L..1800L
+        val recentlyScrolledUp = pendingScrollUpWarning || (nowMs - recentScrollUpAtMs) in 0L..1800L
 
         for (k in maxK downTo 1) {
             val suffixStart = anchorHistory.size - k
             val matchPositions = mutableListOf<Int>()
             for (p in 0..(visibleTokens.size - k)) {
+                if (k < anchorHistory.size && p > 0) continue
+                if (p > 0 && p + k < visibleTokens.size) continue
+                if (recentlyScrolledUp && k == 1 && p > 0) continue
                 var allMatch = true
                 for (offset in 0 until k) {
                     if (anchorHistory[suffixStart + offset] != visibleTokens[p + offset]) {
@@ -826,13 +877,26 @@ class WeChatLiveReceptionEngine {
                     matchPositions.last()
                 }
                 val startIdx = chosenPos + k
-                if (startIdx >= visiblePairs.size) {
-                    return emptyList()
+                if (recentlyScrolledUp && startIdx < visibleTokens.size) {
+                    return AnchorResolution.Lost(
+                        errorCode = "LIVE_ANCHOR_LOST",
+                        reasonZh = "检测到上滑历史且尾锚点存在同文或位移风险，实时接待已暂停，请回到底部重新核对或手动补收历史",
+                    )
                 }
-                return visiblePairs.subList(startIdx, visiblePairs.size)
+                if (startIdx >= visiblePairs.size) {
+                    if (k >= 2 || anchorHistory.size == 1) {
+                        pendingScrollUpWarning = false
+                    }
+                    return AnchorResolution.Matched(emptyList())
+                }
+                pendingScrollUpWarning = false
+                return AnchorResolution.Matched(visiblePairs.subList(startIdx, visiblePairs.size))
             }
         }
-        return emptyList()
+        return AnchorResolution.Lost(
+            errorCode = "LIVE_ANCHOR_LOST",
+            reasonZh = "当前画面未找到连续基线锚点，实时接待已暂停，请回到最新消息处重新核对或手动补收历史",
+        )
     }
 
     private fun toAnchorToken(item: WeChatChatBackfillVerifier.ParsedChatItem): AnchorToken? {
@@ -902,6 +966,7 @@ class WeChatLiveReceptionEngine {
         deliveredDedupeKeys.clear()
         deliveredCount = 0
         recentScrollUpAtMs = 0L
+        pendingScrollUpWarning = false
     }
 
     private fun trimKeySet(set: LinkedHashSet<String>, maxSize: Int) {

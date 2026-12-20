@@ -268,9 +268,12 @@ object WeChatIsolationController {
             }
             updateRuntimeVerification(guardDecision)
             AgentRuntime.log("LIVE", "本机识字实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
-        } else if (res.newlyQueuedCount > 0) {
-            engine.markActiveContactChatEnteredFromOcr(windowInput.nowMs)
-            AgentRuntime.log("LIVE", "本机识字已采集可见增量 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
+        } else {
+            engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
+            if (res.newlyQueuedCount > 0) {
+                engine.markActiveContactChatEnteredFromOcr(windowInput.nowMs)
+                AgentRuntime.log("LIVE", "本机识字已采集可见增量 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
+            }
         }
         AgentRuntime.setWechatLiveState(res)
         liveStateListener?.invoke(res)
@@ -314,8 +317,11 @@ object WeChatIsolationController {
                 }
                 updateRuntimeVerification(decision)
                 AgentRuntime.log("LIVE", "实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
-            } else if (res.newlyQueuedCount > 0) {
-                AgentRuntime.log("LIVE", "已增量采集新消息 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
+            } else {
+                engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
+                if (res.newlyQueuedCount > 0) {
+                    AgentRuntime.log("LIVE", "已增量采集新消息 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
+                }
             }
             AgentRuntime.setWechatLiveState(res)
             liveStateListener?.invoke(res)
