@@ -76,6 +76,7 @@ class _PgConsentSimPhone:
         self.active_verified_stable_id = ""
         self.contacts: dict[str, tuple[str, str]] = {}
         self.last_typed = ""
+        self.chat_inputs: dict[tuple[str, str], str] = {}
         self.sent_records: list[tuple[str, str, str]] = []
         self.fail_next_send_tap = False
         self.on_set_text_hook = None
@@ -159,10 +160,14 @@ class _PgConsentSimPhone:
                 if self.stage == "search":
                     self.stage = "search_results"
                     self._pending_search_query = txt
-                elif self.stage == "chat" and self.on_set_text_hook is not None:
-                    res = self.on_set_text_hook(frame)
-                    if asyncio.iscoroutine(res):
-                        await res
+                elif self.stage == "chat":
+                    chat_key = (self.active_chat_title, self.active_verified_stable_id)
+                    prev = "" if act.get("clear_first") else self.chat_inputs.get(chat_key, "")
+                    self.chat_inputs[chat_key] = f"{prev}{txt}"
+                    if self.on_set_text_hook is not None:
+                        res = self.on_set_text_hook(frame)
+                        if asyncio.iscoroutine(res):
+                            await res
                 await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
             elif atype == "tap":
                 x, y = int(act.get("x") or 0), int(act.get("y") or 0)
@@ -188,12 +193,14 @@ class _PgConsentSimPhone:
                             )
                         )
                         return
-                    self.sent_records.append((self.active_chat_title, self.active_verified_stable_id, self.last_typed))
+                    chat_key = (self.active_chat_title, self.active_verified_stable_id)
+                    sent_text = self.chat_inputs.pop(chat_key, "") or self.last_typed
+                    self.sent_records.append((self.active_chat_title, self.active_verified_stable_id, sent_text))
                     obs = self._obs(
                         [
                             {"cls": "android.widget.TextView", "text": "返回", "desc": "返回", "bounds": [20, 40, 120, 110]},
                             {"cls": "android.widget.TextView", "text": self.active_chat_title, "bounds": [300, 40, 700, 110]},
-                            {"cls": "android.widget.TextView", "text": self.last_typed, "bounds": [400, 600, 950, 700]},
+                            {"cls": "android.widget.TextView", "text": sent_text, "bounds": [400, 600, 950, 700]},
                             {"cls": "android.widget.EditText", "text": "", "hint": "输入消息", "bounds": [120, 880, 760, 960]},
                             {"cls": "android.widget.Button", "text": "发送", "bounds": [800, 880, 960, 960]},
                         ]
@@ -222,10 +229,11 @@ class _PgConsentSimPhone:
                 else:
                     nodes = [{"cls": "android.widget.TextView", "text": "联系人", "bounds": [60, 180, 300, 230]}]
             else:
+                cur_input = self.chat_inputs.get((self.active_chat_title, self.active_verified_stable_id), "")
                 nodes = [
                     {"cls": "android.widget.TextView", "text": "返回", "desc": "返回", "bounds": [20, 40, 120, 110]},
                     {"cls": "android.widget.TextView", "text": self.active_chat_title, "bounds": [300, 40, 700, 110]},
-                    {"cls": "android.widget.EditText", "text": "", "hint": "输入消息", "bounds": [120, 880, 760, 960]},
+                    {"cls": "android.widget.EditText", "text": cur_input, "hint": "输入消息", "bounds": [120, 880, 760, 960]},
                     {"cls": "android.widget.Button", "text": "发送", "bounds": [800, 880, 960, 960]},
                 ]
             await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "observation": self._obs(nodes)}}))
