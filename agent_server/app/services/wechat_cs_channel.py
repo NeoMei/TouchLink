@@ -94,7 +94,14 @@ def validate_screen_consent_and_source_mode(
     *,
     expected_ocr: bool,
     expected_source_mode: str = "",
+    require_capture_consent_mode: bool = False,
 ) -> tuple[bool, str, str]:
+    if require_capture_consent_mode and "capture_consent_mode" not in payload:
+        return (
+            False,
+            "SCREEN_CONSENT_REQUIRED",
+            "本机屏幕识字必须携带用户单次明确授权标识 capture_consent_mode，已拒绝",
+        )
     if "capture_consent_mode" in payload:
         raw_consent = payload.get("capture_consent_mode")
         consent_str = str(raw_consent).strip() if raw_consent is not None else ""
@@ -145,8 +152,9 @@ def validate_screen_consent_and_source_mode(
                         "屏幕采集授权状态异常或被拒绝，已拒绝",
                     )
 
-    if "source_mode" in payload and payload.get("source_mode") is not None:
-        sm = str(payload.get("source_mode") or "").strip()
+    if "source_mode" in payload:
+        raw_sm = payload.get("source_mode")
+        sm = str(raw_sm).strip() if raw_sm is not None else ""
         if not sm or (expected_source_mode and sm != expected_source_mode):
             return (
                 False,
@@ -2125,7 +2133,6 @@ async def record_device_chat_backfill_event(
             "error_detail": consent_detail,
         }
     consent_mode = str(payload.get("capture_consent_mode") or ("explicit_one_time_user_consent" if source_mode == "real_device_ocr" else "a11y_visible")).strip()
-    cust_hash = hashlib.sha256(cname.encode("utf-8")).hexdigest()[:12]
 
     async with db.session_factory() as session:
         subs = list(
@@ -2212,6 +2219,8 @@ async def record_device_chat_backfill_event(
             cust.stable_contact_verified = True
             cust.stable_contact_binding_version = cur_bv
             cust.customer_key = f"wxid:{eff_stable_id}"
+        cust_identity_scope = f"{cust.id}:{eff_stable_id}" if eff_stable_id else cust.id
+        cust_hash = hashlib.sha256(cust_identity_scope.encode("utf-8")).hexdigest()[:12]
 
         now = utcnow()
         ingested = 0
@@ -2238,9 +2247,9 @@ async def record_device_chat_backfill_event(
                 dedupe_key = f"{sub.id}:{raw_dedupe}" if not raw_dedupe.startswith(sub.id) else raw_dedupe
             else:
                 digest = hashlib.sha256(f"{sec_time}|{msg_text}".encode("utf-8")).hexdigest()[:16]
-                dedupe_key = f"bkf:{sub.id}:primary:{cust_hash}:{digest}:{idx}"
+                dedupe_key = f"bkf:{sub.id}:primary:{cust.id}:{cust_hash}:{digest}:{idx}"
             if not raw_src_id:
-                raw_src_id = f"bkf_{cust_hash}_{hashlib.sha256(msg_text.encode('utf-8')).hexdigest()[:12]}_{idx}"
+                raw_src_id = f"bkf_{cust.id}_{cust_hash}_{hashlib.sha256(msg_text.encode('utf-8')).hexdigest()[:12]}_{idx}"
 
             ev, created = await append_channel_event(
                 session,
@@ -2362,6 +2371,7 @@ async def record_device_contact_verified_event(
         expected_source_mode=(
             "real_device_ocr" if source_proof == "media_projection_contact_profile" else "real_device_a11y"
         ),
+        require_capture_consent_mode=(source_proof == "media_projection_contact_profile"),
     )
     if not consent_ok:
         return _ctv_reject(consent_code, consent_detail)
@@ -2643,6 +2653,11 @@ async def record_device_contact_verified_event(
                 "verified_wechat_id": verified_wxid,
                 "contact_display_name": display_name,
                 "source_proof": source_proof,
+                **(
+                    {"capture_consent_mode": str(payload.get("capture_consent_mode") or "").strip()}
+                    if source_proof == "media_projection_contact_profile"
+                    else {}
+                ),
                 "android_user_id": 0,
                 "real_device": True,
                 **({"pairing_id": pairing_out["id"]} if pairing_out else {}),
@@ -2803,6 +2818,7 @@ async def record_device_chat_live_event(
         payload,
         expected_ocr=(live_source_proof == "media_projection_verified_live_chat"),
         expected_source_mode=live_source_mode,
+        require_capture_consent_mode=(live_source_proof == "media_projection_verified_live_chat"),
     )
     if not consent_ok:
         return await _finish_reject(consent_code, consent_detail)
@@ -3053,7 +3069,7 @@ async def record_device_chat_live_event(
                     **(
                         {
                             "capture_consent_mode": str(
-                                payload.get("capture_consent_mode") or "explicit_one_time_user_consent"
+                                payload.get("capture_consent_mode") or ""
                             ).strip()
                         }
                         if live_source_proof == "media_projection_verified_live_chat"

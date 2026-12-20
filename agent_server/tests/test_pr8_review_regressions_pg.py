@@ -1374,3 +1374,161 @@ async def test_ws_disconnect_cancels_inflight_send_persists_unknown_and_blocks_n
             await phone2.close()
         if phone3 is not None:
             await phone3.close()
+
+
+@pytest.mark.asyncio
+async def test_backfill_same_name_identical_text_isolated_by_stable_contact_pg(pg_reg_env):
+    sub_id = pg_reg_env["sub_id"]
+    db = pg_reg_env["db"]
+
+    phone = _SimRelayPhone(pg_reg_env["ws_url"], "dev-pg-reg-01", pg_reg_env["real_tok"], _real_caps())
+    await phone.connect()
+    try:
+        ctv1 = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "customer",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "stable_contact_id": "wxid_bkf_zw_1",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "张伟",
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_bkf_zw1",
+                },
+                req_id="ctv_bkf_zw1",
+            )
+        )["result"]
+        assert ctv1["ok"] is True
+
+        ctv2 = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "customer",
+                    "clone_slot": "primary",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "stable_contact_id": "wxid_bkf_zw_2",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "张伟",
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "a11y_visible",
+                    "dedupe_key": "ctv_bkf_zw2",
+                },
+                req_id="ctv_bkf_zw2",
+            )
+        )["result"]
+        assert ctv2["ok"] is True
+
+        bkf1 = (
+            await phone.push_event(
+                "WECHAT_CHAT_BACKFILL",
+                {
+                    "clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "target_customer_name": "张伟",
+                    "observed_header_title": "张伟",
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "source_mode": "real_device_a11y",
+                    "source_proof": "a11y_chat_visible",
+                    "capture_consent_mode": "a11y_visible",
+                    "stable_contact_id": "wxid_bkf_zw_1",
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "messages": [
+                        {"direction": "inbound", "content_text": "你好，在吗", "section_time": "昨天 10:00"}
+                    ],
+                },
+                req_id="bkf_zw_1",
+            )
+        )["result"]
+        assert bkf1["ok"] is True
+        assert bkf1["ingested_count"] == 1
+        assert bkf1["deduplicated_count"] == 0
+
+        bkf2 = (
+            await phone.push_event(
+                "WECHAT_CHAT_BACKFILL",
+                {
+                    "clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "target_customer_name": "张伟",
+                    "observed_header_title": "张伟",
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "source_mode": "real_device_a11y",
+                    "source_proof": "a11y_chat_visible",
+                    "capture_consent_mode": "a11y_visible",
+                    "stable_contact_id": "wxid_bkf_zw_2",
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "messages": [
+                        {"direction": "inbound", "content_text": "你好，在吗", "section_time": "昨天 10:00"}
+                    ],
+                },
+                req_id="bkf_zw_2",
+            )
+        )["result"]
+        assert bkf2["ok"] is True
+        assert bkf2["ingested_count"] == 1
+        assert bkf2["deduplicated_count"] == 0
+        assert bkf2["seqs"] != bkf1["seqs"]
+
+        bkf2_dup = (
+            await phone.push_event(
+                "WECHAT_CHAT_BACKFILL",
+                {
+                    "clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "is_group": False,
+                    "target_customer_name": "张伟",
+                    "observed_header_title": "张伟",
+                    "verified_wechat_id": "wxid_cs_pg",
+                    "source_mode": "real_device_a11y",
+                    "source_proof": "a11y_chat_visible",
+                    "capture_consent_mode": "a11y_visible",
+                    "stable_contact_id": "wxid_bkf_zw_2",
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "messages": [
+                        {"direction": "inbound", "content_text": "你好，在吗", "section_time": "昨天 10:00"}
+                    ],
+                },
+                req_id="bkf_zw_2_dup",
+            )
+        )["result"]
+        assert bkf2_dup["ok"] is True
+        assert bkf2_dup["ingested_count"] == 0
+        assert bkf2_dup["deduplicated_count"] == 1
+        assert bkf2_dup["seqs"] == bkf2["seqs"]
+
+        async with db.session_factory() as session:
+            evs = list(
+                (
+                    await session.execute(
+                        select(WeChatCsInboundEvent)
+                        .where(
+                            WeChatCsInboundEvent.subscription_id == sub_id,
+                            WeChatCsInboundEvent.event_type == "inbound_message",
+                        )
+                        .order_by(WeChatCsInboundEvent.seq.asc())
+                    )
+                ).scalars().all()
+            )
+            assert len(evs) == 2
+            assert {e.customer_id for e in evs} and len({e.customer_id for e in evs}) == 2
+            assert {e.meta_json.get("stable_contact_id") for e in evs} == {"wxid_bkf_zw_1", "wxid_bkf_zw_2"}
+    finally:
+        await phone.close()
