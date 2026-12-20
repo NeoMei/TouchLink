@@ -37,6 +37,8 @@ import com.touchlink.android.model.WsConnState
 import com.touchlink.android.net.RpcDispatcher
 import com.touchlink.android.net.ServerWsClient
 import com.touchlink.android.overlay.FloatingBallController
+import com.touchlink.android.overlay.FloatingOverlayCoordinator
+import com.touchlink.android.overlay.FloatingOverlayRenderState
 import com.touchlink.android.wechat.ContactVerificationResult
 import com.touchlink.android.wechat.ContactVerificationRole
 import com.touchlink.android.wechat.LiveReceptionStatus
@@ -98,6 +100,7 @@ class AgentForegroundService : Service() {
     private val liveSendMutex = Mutex()
     private lateinit var capture: ScreenCaptureManager
     private lateinit var floatingBall: FloatingBallController
+    private val overlayCoordinator = FloatingOverlayCoordinator()
     private lateinit var router: HybridActionRouter
     private lateinit var observer: ObservationCollector
     private lateinit var rpcDispatcher: RpcDispatcher
@@ -170,9 +173,15 @@ class AgentForegroundService : Service() {
             observer = observer,
             screenCapture = capture,
             onTaskUiUpdate = { title, subtitle, running ->
+                val render = overlayCoordinator.onTaskUpdate(
+                    title = title,
+                    subtitle = subtitle,
+                    running = running,
+                    fallbackLiveActive = WeChatIsolationController.liveEngine.isActive(),
+                )
                 mainHandler.post {
-                    floatingBall.update(title, subtitle, running)
-                    updateNotif("$title • $subtitle")
+                    applyOverlayRenderState(render)
+                    updateNotif("${render.title} • ${render.subtitle}".take(64))
                 }
             }
         )
@@ -255,17 +264,19 @@ class AgentForegroundService : Service() {
         AgentRuntime.setStatus("远程托管中 (${settings.deviceId})")
         val hasTarget = settings.wechatBackfillTargetCustomer.isNotBlank() ||
             WeChatIsolationController.effectiveBoundWechatId(settings).isNotBlank()
-        floatingBall.show(
+        val render = overlayCoordinator.onStandbyShow(
             title = "TouchLink · 灵指 · 托管",
             subtitle = if (hasTarget && settings.wechatBackfillTargetCustomer.isNotBlank()) {
                 "实时接待与补收就绪"
             } else {
                 "点击急停 / 打开面板"
             },
-            running = false,
             showBackfillActions = hasTarget,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
         )
+        if (render != null) {
+            mainHandler.post { applyOverlayRenderState(render) }
+        }
         wsClient.start(settings)
     }
 
@@ -282,13 +293,16 @@ class AgentForegroundService : Service() {
         } else {
             "步骤1：请先在主微信打开「我」页"
         }
-        floatingBall.show(
+        val render = overlayCoordinator.onReceptionUpdate(
             title = "微信实时接待",
             subtitle = verifiedLabel,
-            running = false,
             showBackfillActions = true,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
+            isShow = true,
         )
+        if (render != null) {
+            mainHandler.post { applyOverlayRenderState(render) }
+        }
     }
 
     private fun runA11ySingleChatBackfill(explicitTarget: String) {
@@ -605,14 +619,14 @@ class AgentForegroundService : Service() {
         val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(msg)
         AgentRuntime.setWechatBackfillStatus(safeMsg)
         AgentRuntime.log(if (isError) "ISO" else "BKF", safeMsg)
+        val render = overlayCoordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = safeMsg.take(36),
+            showBackfillActions = true,
+            liveActive = WeChatIsolationController.liveEngine.isActive(),
+        ) ?: return
         mainHandler.post {
-            floatingBall.update(
-                title = "微信实时接待",
-                subtitle = safeMsg.take(36),
-                running = false,
-                showBackfillActions = true,
-                liveActive = WeChatIsolationController.liveEngine.isActive(),
-            )
+            applyOverlayRenderState(render)
             updateNotif(safeMsg.take(64))
         }
     }
@@ -640,13 +654,16 @@ class AgentForegroundService : Service() {
             withMediaProjection = capture.isActive(),
         )
         val label = if (role == ContactVerificationRole.MANAGER) "核验经理" else "核验客户"
-        floatingBall.show(
+        val render = overlayCoordinator.onReceptionUpdate(
             title = label,
             subtitle = WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh).take(36),
-            running = false,
             showBackfillActions = true,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
+            isShow = true,
         )
+        if (render != null) {
+            mainHandler.post { applyOverlayRenderState(render) }
+        }
     }
 
     private fun runContactVerificationStep() {
@@ -915,29 +932,49 @@ class AgentForegroundService : Service() {
             LiveReceptionStatus.IDLE -> "微信实时接待"
         }
         val subtitle = WeChatPrivacySanitizer.redactStrictWeChatMessage(res.messageZh).take(36)
+        val render = overlayCoordinator.onReceptionUpdate(
+            title = title,
+            subtitle = subtitle,
+            showBackfillActions = true,
+            liveActive = active,
+        ) ?: return
         mainHandler.post {
-            floatingBall.update(
-                title = title,
-                subtitle = subtitle,
-                running = false,
-                showBackfillActions = true,
-                liveActive = active,
-            )
+            applyOverlayRenderState(render)
             updateNotif("$title • $subtitle".take(64))
         }
     }
 
     private fun reportVerifyOverlay(msg: String) {
         val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(msg)
+        val render = overlayCoordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = safeMsg.take(36),
+            showBackfillActions = true,
+            liveActive = WeChatIsolationController.liveEngine.isActive(),
+        ) ?: return
         mainHandler.post {
-            floatingBall.update(
-                title = "联系人核验",
-                subtitle = safeMsg.take(36),
-                running = false,
-                showBackfillActions = true,
-                liveActive = WeChatIsolationController.liveEngine.isActive(),
-            )
+            applyOverlayRenderState(render)
             updateNotif(safeMsg.take(64))
+        }
+    }
+
+    private fun applyOverlayRenderState(render: FloatingOverlayRenderState) {
+        if (render.isShow) {
+            floatingBall.show(
+                title = render.title,
+                subtitle = render.subtitle,
+                running = render.running,
+                showBackfillActions = render.showBackfillActions,
+                liveActive = render.liveActive,
+            )
+        } else {
+            floatingBall.update(
+                title = render.title,
+                subtitle = render.subtitle,
+                running = render.running,
+                showBackfillActions = render.showBackfillActions,
+                liveActive = render.liveActive,
+            )
         }
     }
 
@@ -946,6 +983,7 @@ class AgentForegroundService : Service() {
         AgentRuntime.setRemoteActive(false)
         AgentRuntime.setStatus(reason)
         if (!AgentRuntime.sessionActive.value) {
+            overlayCoordinator.reset()
             floatingBall.hide()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -1010,11 +1048,20 @@ class AgentForegroundService : Service() {
         )
         AgentRuntime.setRunning(false, reason)
         AgentRuntime.log("AGT", "$reason（设备已暂停接单，重新点「接入 Server 托管」恢复）")
+        val settings = SettingsStore(this).load()
+        val hasTarget = settings.wechatBackfillTargetCustomer.isNotBlank() ||
+            WeChatIsolationController.effectiveBoundWechatId(settings).isNotBlank()
+        val render = overlayCoordinator.onEmergencyStop(
+            reason = reason,
+            fallbackShowBackfill = hasTarget,
+            fallbackLiveActive = WeChatIsolationController.liveEngine.isActive(),
+        )
         mainHandler.post {
             if (AgentRuntime.remoteActive.value || AgentRuntime.sessionActive.value) {
-                floatingBall.update("TouchLink · 已暂停", reason, running = false)
+                applyOverlayRenderState(render)
                 updateNotif("已暂停 • $reason")
             } else {
+                overlayCoordinator.reset()
                 floatingBall.hide()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -1047,7 +1094,15 @@ class AgentForegroundService : Service() {
 
         AgentRuntime.setSessionActive(true)
         AgentRuntime.setStatus("本地截屏待命就绪")
-        floatingBall.show("TouchLink · 灵指", "本机待命 • 轻点打开", running = false)
+        val render = overlayCoordinator.onStandbyShow(
+            title = "TouchLink · 灵指",
+            subtitle = "本机待命 • 轻点打开",
+            showBackfillActions = false,
+            liveActive = WeChatIsolationController.liveEngine.isActive(),
+        )
+        if (render != null) {
+            mainHandler.post { applyOverlayRenderState(render) }
+        }
         AgentRuntime.log("CAP", "本地常驻截屏会话已开启")
 
         if (goal.isNotBlank()) {
@@ -1067,7 +1122,13 @@ class AgentForegroundService : Service() {
 
         AgentRuntime.clearPlanState()
         AgentRuntime.setRunning(true, "本机自主执行: $goal")
-        floatingBall.show("TouchLink · 自主执行", goal, running = true)
+        val startRender = overlayCoordinator.onTaskUpdate(
+            title = "TouchLink · 自主执行",
+            subtitle = goal,
+            running = true,
+            fallbackLiveActive = WeChatIsolationController.liveEngine.isActive(),
+        )
+        mainHandler.post { applyOverlayRenderState(startRender) }
 
         loopJob = scope.launch {
             val hasA11y = AgentAccessibilityService.instance != null
@@ -1106,7 +1167,13 @@ class AgentForegroundService : Service() {
 
                 mainHandler.post {
                     updateNotif("第 $step/${settings.maxSteps} 步：感知与规划...")
-                    floatingBall.update("第 $step/${settings.maxSteps} 步", "多模态感知中...", running = true)
+                    val stepRender = overlayCoordinator.onTaskUpdate(
+                        title = "第 $step/${settings.maxSteps} 步",
+                        subtitle = "多模态感知中...",
+                        running = true,
+                        fallbackLiveActive = WeChatIsolationController.liveEngine.isActive(),
+                    )
+                    applyOverlayRenderState(stepRender)
                 }
 
                 // Adaptive perception: capture UI tree first; attach lightweight SoM screenshot on step 1, stuck, sparse tree, or explicit request
@@ -1184,7 +1251,13 @@ class AgentForegroundService : Service() {
                 AgentRuntime.log("LLM", "Step $step [${dec.decision}/${dec.executor}] ${dec.thought}")
                 mainHandler.post {
                     updateNotif("第 $step 步：${dec.thought.take(28)}")
-                    floatingBall.update("第 $step/${settings.maxSteps} 步", dec.thought, running = true)
+                    val thoughtRender = overlayCoordinator.onTaskUpdate(
+                        title = "第 $step/${settings.maxSteps} 步",
+                        subtitle = dec.thought,
+                        running = true,
+                        fallbackLiveActive = WeChatIsolationController.liveEngine.isActive(),
+                    )
+                    applyOverlayRenderState(thoughtRender)
                 }
 
                 when (dec.decision) {
@@ -1287,6 +1360,7 @@ class AgentForegroundService : Service() {
         loopJob = null
         wsClient.stop(reason)
         capture.stop()
+        overlayCoordinator.reset()
         floatingBall.hide()
         AgentRuntime.setRemoteActive(false)
         AgentRuntime.setSessionActive(false)
@@ -1388,6 +1462,7 @@ class AgentForegroundService : Service() {
         AgentAccessibilityService.eventListener = null
         WeChatIsolationController.setNotificationForwarder(null)
         wsClient.stop("service destroyed")
+        overlayCoordinator.reset()
         floatingBall.hide()
         capture.stop()
         AgentRuntime.setRemoteActive(false)
