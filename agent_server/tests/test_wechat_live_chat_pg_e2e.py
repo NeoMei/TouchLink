@@ -85,6 +85,7 @@ class _LiveProtocolWsPhone:
         self.search_queries: list[str] = []
         self.sent_records: list[tuple[str, str, str]] = []
         self.last_typed = ""
+        self.chat_inputs: dict[tuple[str, str], str] = {}
         self.active_chat_title = ""
         self.active_verified_stable_id = ""
         self.contacts: dict[str, tuple[str, str]] = {}
@@ -205,6 +206,9 @@ class _LiveProtocolWsPhone:
                             )
                         )
                         return
+                    chat_key = (self.active_chat_title, self.active_verified_stable_id)
+                    prev = "" if act.get("clear_first") else self.chat_inputs.get(chat_key, "")
+                    self.chat_inputs[chat_key] = f"{prev}{txt}"
                 await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
             elif atype == "tap":
                 x, y = int(act.get("x") or 0), int(act.get("y") or 0)
@@ -230,16 +234,23 @@ class _LiveProtocolWsPhone:
                             )
                         )
                         return
-                    self.sent_records.append((self.active_chat_title, self.active_verified_stable_id, self.last_typed))
-                    obs = self._obs(
+                    chat_key = (self.active_chat_title, self.active_verified_stable_id)
+                    sent_text = self.chat_inputs.pop(chat_key, "")
+                    if sent_text:
+                        self.sent_records.append((self.active_chat_title, self.active_verified_stable_id, sent_text))
+                    obs_nodes = [
+                        _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
+                        _node(text=self.active_chat_title, bounds=[300, 40, 700, 110]),
+                    ]
+                    if sent_text:
+                        obs_nodes.append(_node(text=sent_text, bounds=[400, 600, 950, 700]))
+                    obs_nodes.extend(
                         [
-                            _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
-                            _node(text=self.active_chat_title, bounds=[300, 40, 700, 110]),
-                            _node(text=self.last_typed, bounds=[400, 600, 950, 700]),
                             _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
                             _node(text="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960]),
                         ]
                     )
+                    obs = self._obs(obs_nodes)
                     await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "observation": obs}}))
                 else:
                     await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
@@ -260,10 +271,11 @@ class _LiveProtocolWsPhone:
                 else:
                     nodes = [_node(text="联系人", bounds=[60, 180, 300, 230])]
             else:
+                cur_input = self.chat_inputs.get((self.active_chat_title, self.active_verified_stable_id), "")
                 nodes = [
                     _node(text="返回", desc="返回", bounds=[20, 40, 120, 110]),
                     _node(text=self.active_chat_title, bounds=[300, 40, 700, 110]),
-                    _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
+                    _node(text=cur_input, hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
                     _node(text="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960]),
                 ]
             await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True, "observation": self._obs(nodes)}}))

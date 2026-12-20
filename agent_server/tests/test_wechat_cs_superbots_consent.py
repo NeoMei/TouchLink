@@ -141,6 +141,8 @@ class _SimPhoneWs:
         self._dev = device_id
         self.screen = "home"
         self.search_text = ""
+        self.active_chat = "赵先生"
+        self.chat_inputs: dict[str, str] = {}
         self.sent_bubbles: list[str] = []
 
     def _obs(self) -> dict:
@@ -168,14 +170,15 @@ class _SimPhoneWs:
             base["nodes"] = nodes
         elif self.screen == "chat":
             nodes = [
-                {"cls": "android.widget.TextView", "text": self.search_text or "赵先生", "bounds": [180, 50, 480, 105]},
+                {"cls": "android.widget.TextView", "text": self.active_chat, "bounds": [180, 50, 480, 105]},
             ]
             for idx, msg in enumerate(self.sent_bubbles):
                 y = 380 + idx * 80
                 nodes.append({"cls": "android.widget.TextView", "text": msg, "bounds": [340, y, 920, y + 60]})
+            cur_input = self.chat_inputs.get(self.active_chat, "")
             nodes.extend(
                 [
-                    {"cls": "android.widget.EditText", "text": "", "bounds": [140, 910, 780, 980]},
+                    {"cls": "android.widget.EditText", "text": cur_input, "bounds": [140, 910, 780, 980]},
                     {"cls": "android.widget.Button", "text": "发送", "bounds": [840, 910, 980, 980]},
                 ]
             )
@@ -199,24 +202,25 @@ class _SimPhoneWs:
                 x, y = int(action.get("x", 0)), int(action.get("y", 0))
                 if self.screen == "home" and x >= 700 and y <= 150:
                     self.screen = "search"
+                    self.search_text = ""
                 elif self.screen == "search" and 180 <= y <= 320:
+                    self.active_chat = self.search_text or "赵先生"
                     self.screen = "chat"
                 elif self.screen == "chat" and x >= 800 and y >= 880:
-                    if self._draft:
-                        self.sent_bubbles.append(self._draft)
-                        self._draft = ""
+                    draft = self.chat_inputs.pop(self.active_chat, "")
+                    if draft:
+                        self.sent_bubbles.append(draft)
             elif act_type == "set_text":
                 txt = str(action.get("text") or "")
                 if self.screen == "search":
                     self.search_text = txt
                 elif self.screen == "chat":
-                    self._draft = txt
+                    prev = "" if action.get("clear_first") else self.chat_inputs.get(self.active_chat, "")
+                    self.chat_inputs[self.active_chat] = f"{prev}{txt}"
             res = {"ok": True, "executor": "a11y"}
             if params.get("return_observe"):
                 res["observation"] = self._obs()
             self._hub.resolve_response(self._dev, {"jsonrpc": "2.0", "id": frame["id"], "result": res})
-
-    _draft: str = ""
 
 
 async def _register_test_device(
