@@ -157,7 +157,18 @@ class ScreenCaptureManager(private val context: Context) {
         return count > 0 && (sum / count) < 4L
     }
 
-    suspend fun captureJpegBase64(): String? {
+    suspend fun captureJpegBase64(minFrameTimeMs: Long = 0L): String? {
+        if (minFrameTimeMs > 0L) {
+            repeat(8) {
+                val fresh = synchronized(frameLock) {
+                    if (latestFrameTimeMs >= minFrameTimeMs) latestJpegB64 else null
+                }
+                if (fresh != null) {
+                    return fresh
+                }
+                delay(45)
+            }
+        }
         repeat(30) {
             val cached = synchronized(frameLock) { latestJpegB64 }
             if (cached != null) {
@@ -168,11 +179,11 @@ class ScreenCaptureManager(private val context: Context) {
         return null
     }
 
-    suspend fun captureWithStatus(): com.touchlink.android.a11y.ScreenshotCaptureResult {
+    suspend fun captureWithStatus(minFrameTimeMs: Long = 0L): com.touchlink.android.a11y.ScreenshotCaptureResult {
         if (!isActive()) {
             return com.touchlink.android.a11y.ScreenshotCaptureResult(null, "media_projection_inactive", false)
         }
-        val b64 = captureJpegBase64()
+        val b64 = captureJpegBase64(minFrameTimeMs = minFrameTimeMs)
         val blocked = b64 == null && consecutiveBlackFrames >= 3
         return com.touchlink.android.a11y.ScreenshotCaptureResult(
             jpegBase64 = b64,

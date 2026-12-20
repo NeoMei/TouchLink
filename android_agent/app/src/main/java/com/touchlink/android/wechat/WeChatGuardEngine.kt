@@ -34,6 +34,9 @@ class WeChatGuardEngine(
         val verifiedContactSession: VerifiedContactSession?,
         val verifiedStableContactIdAvailable: Boolean,
         val liveReceptionContinuityActive: Boolean,
+        val boundWechatId: String,
+        val subscriptionId: String,
+        val bindingVersion: Int?,
         val createdAtMs: Long,
         val expiresAtMs: Long,
     )
@@ -48,6 +51,7 @@ class WeChatGuardEngine(
     private var inAppAccountSwitched: Boolean = false
     private var switchedObservedWechatId: String = ""
     private val localBackfillDedupKeys = LinkedHashSet<String>()
+    private val localBackfillViewportsByScope = LinkedHashMap<String, MutableList<List<BackfillContextItem>>>()
     private var pendingVerificationFlow: PendingVerificationFlow? = null
     private var verifiedContactSession: VerifiedContactSession? = null
     private val verifiedContactsByStableId = LinkedHashMap<String, VerifiedContactSession>()
@@ -138,6 +142,9 @@ class WeChatGuardEngine(
             verifiedContactSession = verifiedContactSession,
             verifiedStableContactIdAvailable = verifiedStableContactIdAvailable,
             liveReceptionContinuityActive = liveReceptionContinuityActive,
+            boundWechatId = config.boundWechatId.trim(),
+            subscriptionId = config.subscriptionId.trim(),
+            bindingVersion = config.bindingVersion,
             createdAtMs = nowMs,
             expiresAtMs = nowMs + 25_000L,
         )
@@ -145,6 +152,15 @@ class WeChatGuardEngine(
 
     fun cancelOcrConsentSuspension() = synchronized(lock) {
         pendingOcrConsentSnapshot = null
+    }
+
+    fun hasActiveOcrConsentSuspension(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot ?: return@synchronized false
+        if (nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs) {
+            pendingOcrConsentSnapshot = null
+            return@synchronized false
+        }
+        true
     }
 
     fun restoreOcrConsentIfMatching(
@@ -167,6 +183,14 @@ class WeChatGuardEngine(
             return@synchronized false
         }
         if (snap.expectedWindowId > 0 && windowId > 0 && snap.expectedWindowId != windowId) {
+            return@synchronized false
+        }
+        val expectedBoundId = config.boundWechatId.trim()
+        if (snap.boundWechatId != expectedBoundId ||
+            snap.subscriptionId != config.subscriptionId.trim() ||
+            snap.bindingVersion != config.bindingVersion ||
+            (snap.verifiedPrimaryWechatId.isNotBlank() && snap.verifiedPrimaryWechatId != expectedBoundId)
+        ) {
             return@synchronized false
         }
         currentPkg = pkg.trim()
@@ -238,11 +262,29 @@ class WeChatGuardEngine(
         activity: String = "",
         windowId: Int = -1,
         nowMs: Long = System.currentTimeMillis(),
+        windowTitle: String = "",
     ): GuardDecision = synchronized(lock) {
         val cleanPkg = pkg.trim()
         val pkgChanged = cleanPkg != currentPkg
         val winChanged = windowId > 0 && currentWindowId > 0 && windowId != currentWindowId
         val switchedScreen = WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(activity, emptyList())
+
+        val snap = pendingOcrConsentSnapshot
+        if (snap != null) {
+            val expired = nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs
+            val validWeChat = WeChatInAppAccountDetector.isWeChatPackage(cleanPkg) &&
+                !switchedScreen &&
+                !WeChatInAppAccountDetector.hasCloneTitleMarker(windowTitle) &&
+                (snap.expectedWindowId <= 0 || windowId <= 0 || snap.expectedWindowId == windowId)
+            val trustedProjection = WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                pkg = cleanPkg,
+                activity = activity,
+                windowTitle = windowTitle,
+            )
+            if (expired || (!validWeChat && !trustedProjection)) {
+                pendingOcrConsentSnapshot = null
+            }
+        }
 
         if (pkgChanged || winChanged || switchedScreen || !WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) {
             clearPrimaryVerificationLocked()
@@ -314,12 +356,32 @@ class WeChatGuardEngine(
         }
 
         if (!WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) {
+            val snap = pendingOcrConsentSnapshot
+            if (snap != null) {
+                val expired = input.nowMs > snap.expiresAtMs || input.nowMs < snap.createdAtMs
+                val trustedProjection = WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                    pkg = cleanPkg,
+                    activity = input.activity,
+                    windowTitle = input.windowTitle,
+                )
+                if (expired || !trustedProjection) {
+                    pendingOcrConsentSnapshot = null
+                }
+            }
             clearPrimaryVerificationLocked()
             currentSource = WeChatWindowSource.NON_WECHAT
             return GuardDecision(
                 allowed = true,
                 source = WeChatWindowSource.NON_WECHAT,
             )
+        }
+        val activeSnap = pendingOcrConsentSnapshot
+        if (activeSnap != null &&
+            (input.nowMs > activeSnap.expiresAtMs ||
+                input.nowMs < activeSnap.createdAtMs ||
+                (activeSnap.expectedWindowId > 0 && input.windowId > 0 && activeSnap.expectedWindowId != input.windowId))
+        ) {
+            pendingOcrConsentSnapshot = null
         }
 
         if (input.imeVisible || input.hasFocusedEditable) {
@@ -543,7 +605,30 @@ class WeChatGuardEngine(
         localBackfillDedupKeys.toSet()
     }
 
+    fun snapshotBackfillViewports(): Map<String, List<List<BackfillContextItem>>> = synchronized(lock) {
+        localBackfillViewportsByScope.mapValues { (_, list) -> list.map { it.toList() } }
+    }
+
+    fun recordBackfillResult(extract: ChatBackfillExtractResult) = synchronized(lock) {
+        recordBackfillDedupKeysLocked(extract.inboundMessages.map { it.dedupeKey })
+        if (extract.ok && extract.scopeKey.isNotBlank() && extract.viewportItems.isNotEmpty()) {
+            val list = localBackfillViewportsByScope.getOrPut(extract.scopeKey) { ArrayList() }
+            list.add(extract.viewportItems.toList())
+            while (list.size > 16) {
+                list.removeAt(0)
+            }
+            while (localBackfillViewportsByScope.size > 32) {
+                val oldest = localBackfillViewportsByScope.keys.firstOrNull { it != extract.scopeKey } ?: break
+                localBackfillViewportsByScope.remove(oldest)
+            }
+        }
+    }
+
     fun recordBackfillDedupKeys(keys: Collection<String>) = synchronized(lock) {
+        recordBackfillDedupKeysLocked(keys)
+    }
+
+    private fun recordBackfillDedupKeysLocked(keys: Collection<String>) {
         for (k in keys) {
             if (k.isBlank()) continue
             localBackfillDedupKeys.add(k)

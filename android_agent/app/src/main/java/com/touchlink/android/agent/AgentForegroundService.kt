@@ -160,7 +160,7 @@ class AgentForegroundService : Service() {
         val a11yExec = A11yExecutor()
         val esp32Exec = Esp32Executor(this)
         router = HybridActionRouter(intentExec, a11yExec, esp32Exec)
-        observer = ObservationCollector(this, capture)
+        observer = ObservationCollector(this, capture, floatingBall)
         val batchRunner = BatchRunner(router, observer)
 
         rpcDispatcher = RpcDispatcher(
@@ -349,6 +349,7 @@ class AgentForegroundService : Service() {
             }
             val (windowInput, decision) = svc.captureRawWeChatTreeForUserBackfill()
             val dedupKeys = WeChatIsolationController.engine.snapshotBackfillDedupKeys()
+            val priorViewports = WeChatIsolationController.engine.snapshotBackfillViewports()
             val verifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(
                 customerName = targetCustomer,
                 nowMs = windowInput.nowMs,
@@ -360,6 +361,7 @@ class AgentForegroundService : Service() {
                 expectedWechatId = expectedWechatId,
                 alreadyCapturedKeys = dedupKeys,
                 verifiedContact = verifiedContact,
+                priorViewportsByScope = priorViewports,
             )
             if (!extract.ok) {
                 val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(extract.errorReasonZh)
@@ -470,6 +472,7 @@ class AgentForegroundService : Service() {
                             throw IllegalStateException("CLONE_WINDOW_FORBIDDEN: 检测到分身微信窗口，已禁止本机识字")
                         }
                     },
+                    overlayGate = floatingBall,
                 )
                 val svc = AgentAccessibilityService.instance
                 if (svc == null) {
@@ -601,6 +604,7 @@ class AgentForegroundService : Service() {
                     windowTitleHint = winTitle,
                     alreadyCapturedKeys = WeChatIsolationController.engine.snapshotBackfillDedupKeys(),
                     verifiedContact = verifiedContact,
+                    priorViewportsByScope = WeChatIsolationController.engine.snapshotBackfillViewports(),
                 )
                 if (!extract.ok) {
                     val safeErr = WeChatPrivacySanitizer.redactStrictWeChatMessage(extract.errorReasonZh)
@@ -665,7 +669,7 @@ class AgentForegroundService : Service() {
             reportBackfillOutcome("${eval.errorCode}: ${eval.reasonZh}", isError = true)
             return
         }
-        WeChatIsolationController.engine.recordBackfillDedupKeys(extract.inboundMessages.map { it.dedupeKey })
+        WeChatIsolationController.engine.recordBackfillResult(extract)
         val msg = "历史补收成功：入库 ${eval.ingestedCount} 条，去重 ${eval.deduplicatedCount} 条，已排除己方 ${extract.skippedSelfCount} 条（仅只读归档）"
         reportBackfillOutcome(msg, isError = false)
     }
@@ -937,6 +941,8 @@ class AgentForegroundService : Service() {
                     ) {
                         svc.pollCurrentWeChatForLiveReception()
                         liveFlushCoordinator.flushSession(expectedToken)
+                    } else if (WeChatIsolationController.liveEngine.currentSessionToken() == expectedToken) {
+                        WeChatIsolationController.expireOcrConsentSuspensionIfNeeded()
                     }
                 } else {
                     if (WeChatIsolationController.liveEngine.currentSessionToken() == expectedToken) {
@@ -1501,7 +1507,7 @@ class AgentForegroundService : Service() {
         WeChatIsolationController.setNotificationForwarder(null)
         wsClient.stop("service destroyed")
         overlayCoordinator.reset()
-        floatingBall.hide()
+        floatingBall.shutdown()
         capture.stop()
         AgentRuntime.setRemoteActive(false)
         AgentRuntime.setSessionActive(false)

@@ -99,9 +99,36 @@ object WeChatIsolationController {
         liveEngine.beginOcrConsentSuspension(expectedWindowId, nowMs)
     }
 
-    fun cancelOcrConsentSuspension() {
+    fun cancelOcrConsentSuspension(
+        reasonZh: String = "用户取消单次屏幕识字授权，实时接待已暂停，请重新核验",
+        errorCode: String = "OCR_CONSENT_CANCELLED",
+    ) {
         engine.cancelOcrConsentSuspension()
-        liveEngine.cancelOcrConsentSuspension()
+        val invalidated = liveEngine.cancelOcrConsentSuspension(reasonZh, errorCode)
+        if (invalidated) {
+            engine.setLiveReceptionContinuity(false)
+            engine.onScreenLockedOrOff()
+            updateRuntimeVerification(engine.checkScreenshotAllowed())
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        }
+    }
+
+    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val expired = liveEngine.expireOcrConsentSuspensionIfNeeded(nowMs)
+        if (expired) {
+            engine.cancelOcrConsentSuspension()
+            engine.setLiveReceptionContinuity(false)
+            engine.onScreenLockedOrOff()
+            updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+        } else {
+            engine.hasActiveOcrConsentSuspension(nowMs)
+        }
+        return expired
     }
 
     fun restoreOcrConsentIfMatching(
@@ -118,18 +145,39 @@ object WeChatIsolationController {
             osWindowUserMatchPrimary = osWindowUserMatchPrimary,
             nowMs = nowMs,
         )
+        if (!guardRestored) {
+            if (liveEngine.cancelOcrConsentSuspension("主微信、窗口或订阅配置已变更，实时接待已暂停，请重新核验", "OCR_CONSENT_MISMATCH")) {
+                engine.setLiveReceptionContinuity(false)
+                engine.onScreenLockedOrOff()
+                updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+                val res = liveEngine.snapshotState()
+                AgentRuntime.setWechatLiveState(res)
+                liveStateListener?.invoke(res)
+            }
+            return false
+        }
+        val decision = engine.checkScreenshotAllowed(nowMs)
+        val cfg = engine.getConfig()
+        val contact = engine.getActiveVerifiedContact(nowMs)
         val liveRestored = liveEngine.restoreOcrConsentIfMatching(
             pkg = pkg,
             windowTitle = windowTitle,
             windowId = windowId,
             osWindowUserMatchPrimary = osWindowUserMatchPrimary,
             nowMs = nowMs,
+            expectedPrimaryWechatId = decision.observedWechatId.takeIf { it.isNotBlank() },
+            expectedStableContactId = contact?.stableContactId,
+            expectedServerVerificationId = contact?.serverVerificationId,
+            expectedSubscriptionId = cfg.subscriptionId,
+            expectedBindingVersion = cfg.bindingVersion,
+            enforceSubscriptionMatch = true,
         )
-        if (guardRestored) {
-            updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
-        }
-        if (liveRestored) {
-            AgentRuntime.setWechatLiveState(liveEngine.snapshotState())
+        updateRuntimeVerification(decision)
+        engine.setLiveReceptionContinuity(liveEngine.isActive())
+        if (liveRestored || liveEngine.getStatus() != LiveReceptionStatus.IDLE) {
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
         }
         return guardRestored || liveRestored
     }

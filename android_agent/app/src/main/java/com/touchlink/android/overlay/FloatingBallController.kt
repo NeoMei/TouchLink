@@ -19,6 +19,7 @@ import android.os.Looper
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -28,6 +29,7 @@ import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -49,7 +51,7 @@ class FloatingBallController(
     private val onTapOcrBackfill: (() -> Unit)? = null,
     private val onTapContactVerify: (() -> Unit)? = null,
     private val onTapToggleLiveReception: (() -> Unit)? = null,
-) {
+) : CaptureOverlayGate {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -70,6 +72,73 @@ class FloatingBallController(
     private var isExpanded: Boolean = true
     private var isRunningState: Boolean = false
     private var widthAnim: ValueAnimator? = null
+    @Volatile
+    private var isShutdown: Boolean = false
+    private val pendingDrawCleanups = LinkedHashSet<() -> Unit>()
+
+    private val visibilityController = CaptureOverlayVisibilityController(
+        isMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+        postToMain = { runnable -> mainHandler.post(runnable) },
+        hasAttachedOverlay = { !isShutdown && rootCard != null },
+        readCurrentVisible = { rootCard?.visibility == View.VISIBLE },
+        applyHidden = {
+            val card = rootCard
+            val lp = params
+            if (card != null && lp != null) {
+                card.visibility = View.INVISIBLE
+                lp.alpha = 0f
+                runCatching { wm.updateViewLayout(card, lp) }
+            }
+        },
+        applyVisible = { visible ->
+            val card = rootCard
+            val lp = params
+            if (card != null && lp != null) {
+                card.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+                lp.alpha = if (visible) 1f else 0f
+                runCatching { wm.updateViewLayout(card, lp) }
+            }
+        },
+        awaitFrameDrawn = { onDone ->
+            val finished = AtomicBoolean(false)
+            lateinit var timeoutRunnable: Runnable
+            lateinit var finishOnce: () -> Unit
+            finishOnce = {
+                if (finished.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    pendingDrawCleanups.remove(finishOnce)
+                    onDone()
+                }
+            }
+            timeoutRunnable = Runnable { finishOnce() }
+            pendingDrawCleanups.add(finishOnce)
+            mainHandler.postDelayed(timeoutRunnable, 120L)
+            runCatching {
+                Choreographer.getInstance().postFrameCallback {
+                    if (isShutdown || rootCard == null) {
+                        finishOnce()
+                    } else {
+                        Choreographer.getInstance().postFrameCallback {
+                            finishOnce()
+                        }
+                    }
+                }
+            }.onFailure {
+                finishOnce()
+            }
+        },
+    )
+
+    override suspend fun <T> withOverlayTemporarilyHidden(block: suspend () -> T): T =
+        visibilityController.withOverlayTemporarilyHidden(block)
+
+    private fun runOnMainSyncOrPost(action: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
 
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), context.resources.displayMetrics).toInt()
@@ -88,9 +157,11 @@ class FloatingBallController(
         liveActive: Boolean = false,
     ) {
         mainHandler.post {
+            if (isShutdown) return@post
             backfillEnabled = showBackfillActions
             liveActiveState = liveActive
             if (!Settings.canDrawOverlays(context)) return@post
+            visibilityController.onShowRequested()
             if (rootCard == null) {
                 createWidget()
             }
@@ -106,6 +177,7 @@ class FloatingBallController(
         liveActive: Boolean? = null,
     ) {
         mainHandler.post {
+            if (isShutdown) return@post
             if (showBackfillActions != null) {
                 backfillEnabled = showBackfillActions
             }
@@ -119,23 +191,39 @@ class FloatingBallController(
     }
 
     fun hide() {
-        mainHandler.post {
-            widthAnim?.cancel()
-            widthAnim = null
-            iconBadge?.stopAnim()
-            rootCard?.let { v -> runCatching { wm.removeView(v) } }
-            rootCard = null
-            contentWrap = null
-            stopPill = null
-            backfillPill = null
-            ocrPill = null
-            verifyPill = null
-            livePill = null
-            titleView = null
-            subtitleView = null
-            iconBadge = null
-            params = null
+        runOnMainSyncOrPost {
+            visibilityController.onOverlayHiddenOrRemoved()
+            hideInternal()
         }
+    }
+
+    fun shutdown() {
+        isShutdown = true
+        visibilityController.onServiceShutdown()
+        runOnMainSyncOrPost {
+            hideInternal()
+        }
+    }
+
+    private fun hideInternal() {
+        val cleanups = pendingDrawCleanups.toList()
+        pendingDrawCleanups.clear()
+        cleanups.forEach { runCatching { it() } }
+        widthAnim?.cancel()
+        widthAnim = null
+        iconBadge?.stopAnim()
+        rootCard?.let { v -> runCatching { wm.removeView(v) } }
+        rootCard = null
+        contentWrap = null
+        stopPill = null
+        backfillPill = null
+        ocrPill = null
+        verifyPill = null
+        livePill = null
+        titleView = null
+        subtitleView = null
+        iconBadge = null
+        params = null
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -303,6 +391,12 @@ class FloatingBallController(
             gravity = Gravity.TOP or Gravity.END
             x = dp(10)
             y = (screenHeight() * 0.36f).toInt()
+            if (visibilityController.isSuppressed()) {
+                alpha = 0f
+            }
+        }
+        if (visibilityController.isSuppressed()) {
+            card.visibility = View.INVISIBLE
         }
 
         // Dedicated Stop button (only visible when expanded + running)
@@ -439,9 +533,24 @@ class FloatingBallController(
         verifyPill?.visibility = if (!running && backfillEnabled && onTapContactVerify != null) View.VISIBLE else View.GONE
         val lp = params
         val card = rootCard
-        if (lp != null && card != null && isExpanded && lp.width != expandedWidthPx) {
-            lp.width = expandedWidthPx
-            runCatching { wm.updateViewLayout(card, lp) }
+        if (lp != null && card != null) {
+            var changed = false
+            if (isExpanded && lp.width != expandedWidthPx) {
+                lp.width = expandedWidthPx
+                changed = true
+            }
+            if (visibilityController.isSuppressed()) {
+                if (card.visibility != View.INVISIBLE) {
+                    card.visibility = View.INVISIBLE
+                }
+                if (lp.alpha != 0f) {
+                    lp.alpha = 0f
+                    changed = true
+                }
+            }
+            if (changed) {
+                runCatching { wm.updateViewLayout(card, lp) }
+            }
         }
         iconBadge?.setRunning(running)
     }

@@ -12,6 +12,7 @@ import com.touchlink.android.a11y.SomAnnotator
 import com.touchlink.android.a11y.UiTreeExtractor
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.capture.ScreenCaptureManager
+import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.GuardDecision
 import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
@@ -142,6 +143,7 @@ internal object ObservationGuardHelper {
 class ObservationCollector(
     private val context: Context,
     private val screenCapture: ScreenCaptureManager?,
+    private val overlayGate: CaptureOverlayGate? = null,
 ) {
     @Volatile
     private var previousObservedSnapshot: UiTreeSnapshot? = null
@@ -265,17 +267,18 @@ class ObservationCollector(
                         quality = screenshotQuality,
                         maxDim = screenshotMaxDim,
                         somNodes = somNodes,
+                        overlayGate = overlayGate,
                     )
                     if (res.jpegBase64 != null || res.blocked) {
                         res
                     } else if (screenCapture?.isActive() == true) {
-                        captureMediaProjectionMaybeSom(screenCapture, somNodes, screenshotQuality)
+                        captureMediaProjectionWithOverlayGate(screenCapture, somNodes, screenshotQuality)
                     } else {
                         res
                     }
                 }
                 screenCapture?.isActive() == true -> {
-                    captureMediaProjectionMaybeSom(screenCapture, somNodes, screenshotQuality)
+                    captureMediaProjectionWithOverlayGate(screenCapture, somNodes, screenshotQuality)
                 }
                 else -> ScreenshotCaptureResult(null, "unavailable", false)
             }
@@ -314,12 +317,32 @@ class ObservationCollector(
         )
     }
 
-    private suspend fun captureMediaProjectionMaybeSom(
+    private suspend fun captureMediaProjectionWithOverlayGate(
         capture: ScreenCaptureManager,
         somNodes: List<com.touchlink.android.a11y.UiNodeSummary>?,
         quality: Int,
     ): ScreenshotCaptureResult {
-        val raw = capture.captureWithStatus()
+        return if (overlayGate != null) {
+            overlayGate.withOverlayTemporarilyHidden {
+                captureMediaProjectionMaybeSom(
+                    capture = capture,
+                    somNodes = somNodes,
+                    quality = quality,
+                    minFrameTimeMs = System.currentTimeMillis(),
+                )
+            }
+        } else {
+            captureMediaProjectionMaybeSom(capture, somNodes, quality)
+        }
+    }
+
+    private suspend fun captureMediaProjectionMaybeSom(
+        capture: ScreenCaptureManager,
+        somNodes: List<com.touchlink.android.a11y.UiNodeSummary>?,
+        quality: Int,
+        minFrameTimeMs: Long = 0L,
+    ): ScreenshotCaptureResult {
+        val raw = capture.captureWithStatus(minFrameTimeMs = minFrameTimeMs)
         if (raw.jpegBase64 != null && !somNodes.isNullOrEmpty()) {
             val annotated = SomAnnotator.annotateJpegBase64(raw.jpegBase64, somNodes, quality)
             return raw.copy(jpegBase64 = annotated, somApplied = true)

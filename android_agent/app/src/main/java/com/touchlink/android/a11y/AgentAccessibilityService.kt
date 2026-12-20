@@ -20,6 +20,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.exec.TouchPoint
 import com.touchlink.android.model.WsConnState
+import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WindowObservationInput
@@ -151,6 +152,11 @@ class AgentAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 lastEventTimeMs = now
                 val cls = event.className?.toString().orEmpty()
+                val nonWeChatWindowTitle = if (!WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
+                    event.text?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }?.joinToString(" ").orEmpty()
+                } else {
+                    ""
+                }
                 val pkgChanged = pkg != _currentPackage.value
                 _currentPackage.value = pkg
                 if (cls.isNotBlank() && !cls.startsWith("android.widget.") && !cls.startsWith("android.view.")) {
@@ -161,6 +167,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     activity = cls,
                     windowId = event.windowId,
                     nowMs = now,
+                    windowTitle = nonWeChatWindowTitle,
                 )
                 if (pkgChanged) {
                     if (!WeChatInAppAccountDetector.isWeChatPackage(pkg) || fgDecision.allowed) {
@@ -177,7 +184,13 @@ class AgentAccessibilityService : AccessibilityService() {
                     maybeRunPassiveWeChatProbe(now, force = true)
                 } else {
                     WeChatIsolationController.onWeChatWindowEvaluated(
-                        windowInput = WindowObservationInput(pkg = pkg, activity = cls, windowId = event.windowId, nowMs = now),
+                        windowInput = WindowObservationInput(
+                            pkg = pkg,
+                            activity = cls,
+                            windowTitle = nonWeChatWindowTitle,
+                            windowId = event.windowId,
+                            nowMs = now,
+                        ),
                         decision = fgDecision,
                         wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED,
                         screenUnlocked = isDeviceInteractiveAndUnlocked(),
@@ -1122,6 +1135,7 @@ class AgentAccessibilityService : AccessibilityService() {
         quality: Int = 84,
         maxDim: Int = 1440,
         somNodes: List<UiNodeSummary>? = null,
+        overlayGate: CaptureOverlayGate? = null,
     ): ScreenshotCaptureResult {
         val guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed()
         if (!guardDecision.allowed) {
@@ -1135,10 +1149,29 @@ class AgentAccessibilityService : AccessibilityService() {
         if (elapsed in 0..1080L) {
             delay(1080L - elapsed)
         }
-        val first = takeScreenshotOnce(quality, maxDim, somNodes)
+        val guardAfterThrottle = WeChatIsolationController.engine.checkScreenshotAllowed()
+        if (!guardAfterThrottle.allowed) {
+            AgentRuntime.log("ISO", "[${guardAfterThrottle.errorCode}] 拦截无障碍截屏")
+            return ScreenshotCaptureResult(null, "blocked_wechat_isolation", blocked = true)
+        }
+        suspend fun captureOnceHidden(): ScreenshotCaptureResult {
+            return if (overlayGate != null) {
+                overlayGate.withOverlayTemporarilyHidden {
+                    takeScreenshotOnce(quality, maxDim, somNodes)
+                }
+            } else {
+                takeScreenshotOnce(quality, maxDim, somNodes)
+            }
+        }
+        val first = captureOnceHidden()
         if (first.source == "a11y_throttled") {
             delay(1100L)
-            return takeScreenshotOnce(quality, maxDim, somNodes)
+            val guardRetry = WeChatIsolationController.engine.checkScreenshotAllowed()
+            if (!guardRetry.allowed) {
+                AgentRuntime.log("ISO", "[${guardRetry.errorCode}] 拦截无障碍截屏")
+                return ScreenshotCaptureResult(null, "blocked_wechat_isolation", blocked = true)
+            }
+            return captureOnceHidden()
         }
         return first
     }

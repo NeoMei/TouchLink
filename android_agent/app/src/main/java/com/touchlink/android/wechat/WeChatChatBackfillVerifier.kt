@@ -35,6 +35,14 @@ data class ChatBackfillMessage(
     }
 }
 
+data class BackfillContextItem(
+    val side: WeChatChatBackfillVerifier.ChatBubbleSide,
+    val text: String,
+    val sectionTimeHint: String = "",
+    val sourceMsgId: String = "",
+    val dedupeKey: String = "",
+)
+
 data class ChatBackfillExtractResult(
     val ok: Boolean,
     val errorCode: String = "",
@@ -48,6 +56,8 @@ data class ChatBackfillExtractResult(
     val skippedSystemCount: Int = 0,
     val isGroupDetected: Boolean = false,
     val verifiedStableContactId: String = "",
+    val scopeKey: String = "",
+    val viewportItems: List<BackfillContextItem> = emptyList(),
 ) {
     fun toWirePayload(
         androidUserId: Int = 0,
@@ -874,6 +884,7 @@ object WeChatChatBackfillVerifier {
         expectedWechatId: String,
         alreadyCapturedKeys: Set<String> = emptySet(),
         verifiedContact: VerifiedContactSession? = null,
+        priorViewportsByScope: Map<String, List<List<BackfillContextItem>>> = emptyMap(),
     ): ChatBackfillExtractResult {
         val target = targetCustomerName.trim()
         val preErr = checkCommonPreconditions(
@@ -910,6 +921,7 @@ object WeChatChatBackfillVerifier {
             alreadyCapturedKeys = alreadyCapturedKeys,
             rawNodes = input.nodes,
             verifiedContact = verifiedContact,
+            priorViewportsByScope = priorViewportsByScope,
         )
     }
 
@@ -961,6 +973,7 @@ object WeChatChatBackfillVerifier {
         alreadyCapturedKeys: Set<String> = emptySet(),
         conservativeManagerMode: Boolean = false,
         verifiedContact: VerifiedContactSession? = null,
+        priorViewportsByScope: Map<String, List<List<BackfillContextItem>>> = emptyMap(),
     ): ChatBackfillExtractResult {
         val target = targetCustomerName.trim()
         val preErr = checkCommonPreconditions(
@@ -1017,6 +1030,7 @@ object WeChatChatBackfillVerifier {
             hasUncertainInboundBoundary = clustered.hasUncertainInboundBoundary,
             conservativeManagerMode = conservativeManagerMode,
             verifiedContact = verifiedContact,
+            priorViewportsByScope = priorViewportsByScope,
         )
     }
 
@@ -1656,6 +1670,152 @@ object WeChatChatBackfillVerifier {
         return if (titleMatches) stableId else ""
     }
 
+    private fun itemsOverlapCompatible(a: BackfillContextItem, b: ParsedChatItem): Boolean {
+        if (a.side != b.side || a.text != b.text) return false
+        return a.sectionTimeHint.isEmpty() || b.sectionTimeHint.isEmpty() || a.sectionTimeHint == b.sectionTimeHint
+    }
+
+    private data class OverlapResolution(
+        val matchedByIndex: Array<BackfillContextItem?>,
+        val matchedCount: Int,
+        val ambiguousBoundary: Boolean,
+    )
+
+    private fun resolveBackfillOverlap(
+        currSeq: List<ParsedChatItem>,
+        priors: List<List<BackfillContextItem>>,
+    ): OverlapResolution {
+        val m = currSeq.size
+        val matched = arrayOfNulls<BackfillContextItem>(m)
+        if (m == 0 || priors.isEmpty()) {
+            return OverlapResolution(matched, 0, false)
+        }
+        var ambiguousBoundary = false
+        for (prevSeq in priors.asReversed()) {
+            val n = prevSeq.size
+            if (n == 0) continue
+
+            if (m == n && (0 until m).all { j -> itemsOverlapCompatible(prevSeq[j], currSeq[j]) }) {
+                for (j in 0 until m) {
+                    if (matched[j] == null) matched[j] = prevSeq[j]
+                }
+                continue
+            }
+
+            if (m < n) {
+                val sliceHits = mutableListOf<Int>()
+                for (s in 0..(n - m)) {
+                    if ((0 until m).all { j -> itemsOverlapCompatible(prevSeq[s + j], currSeq[j]) }) {
+                        sliceHits.add(s)
+                    }
+                }
+                if (sliceHits.isNotEmpty()) {
+                    if (m >= 2 && sliceHits.size == 1) {
+                        val s = sliceHits[0]
+                        for (j in 0 until m) {
+                            if (matched[j] == null) matched[j] = prevSeq[s + j]
+                        }
+                        continue
+                    } else if (m == 1) {
+                        ambiguousBoundary = true
+                        continue
+                    } else if (sliceHits.size > 1) {
+                        val firstSlice = sliceHits[0]
+                        val allIdenticalCaptured = sliceHits.all { s ->
+                            (0 until m).all { j ->
+                                prevSeq[s + j].dedupeKey.isEmpty() || prevSeq[s + j].dedupeKey == prevSeq[firstSlice + j].dedupeKey
+                            }
+                        }
+                        if (allIdenticalCaptured) {
+                            for (j in 0 until m) {
+                                if (matched[j] == null) matched[j] = prevSeq[firstSlice + j]
+                            }
+                            continue
+                        }
+                        ambiguousBoundary = true
+                        continue
+                    }
+                }
+            }
+
+            if (n < m) {
+                val supHits = mutableListOf<Int>()
+                for (c in 0..(m - n)) {
+                    if ((0 until n).all { i -> itemsOverlapCompatible(prevSeq[i], currSeq[c + i]) }) {
+                        supHits.add(c)
+                    }
+                }
+                if (supHits.isNotEmpty()) {
+                    if (n >= 2 && supHits.size == 1) {
+                        val c = supHits[0]
+                        for (i in 0 until n) {
+                            if (matched[c + i] == null) matched[c + i] = prevSeq[i]
+                        }
+                        continue
+                    } else {
+                        ambiguousBoundary = true
+                        continue
+                    }
+                }
+            }
+
+            var matchedBoundary = false
+            val maxK = minOf(n, m)
+            for (k in maxK downTo 1) {
+                val downOk = (0 until k).all { off -> itemsOverlapCompatible(prevSeq[n - k + off], currSeq[off]) }
+                if (downOk) {
+                    if (k >= 2) {
+                        for (off in 0 until k) {
+                            if (matched[off] == null) matched[off] = prevSeq[n - k + off]
+                        }
+                        matchedBoundary = true
+                    } else {
+                        ambiguousBoundary = true
+                    }
+                    break
+                }
+            }
+            if (!matchedBoundary) {
+                for (k in maxK downTo 1) {
+                    val upOk = (0 until k).all { off -> itemsOverlapCompatible(prevSeq[off], currSeq[m - k + off]) }
+                    if (upOk) {
+                        if (k >= 2) {
+                            for (off in 0 until k) {
+                                if (matched[m - k + off] == null) matched[m - k + off] = prevSeq[off]
+                            }
+                        } else {
+                            ambiguousBoundary = true
+                        }
+                        break
+                    }
+                }
+            }
+        }
+        val count = matched.count { it != null }
+        return OverlapResolution(matched, count, ambiguousBoundary && count == 0)
+    }
+
+    private fun buildContextSignature(currSeq: List<ParsedChatItem>, index: Int): String {
+        val item = currSeq[index]
+        val prevParts = ArrayList<String>(3)
+        val startIdx = (index - 3).coerceAtLeast(0)
+        for (p in startIdx until index) {
+            prevParts.add("${currSeq[p].side.name}:${currSeq[p].text}")
+        }
+        val prevSig = if (prevParts.isEmpty()) "START" else prevParts.joinToString(">")
+        val nextSig = if (prevParts.isEmpty()) {
+            val endIdx = (index + 2).coerceAtMost(currSeq.lastIndex)
+            if (index + 1 <= endIdx) {
+                (index + 1..endIdx).joinToString(">") { n -> "${currSeq[n].side.name}:${currSeq[n].text}" }
+            } else {
+                "END"
+            }
+        } else {
+            ""
+        }
+        return "${item.sectionTimeHint}|$prevSig|$nextSig|${item.text}"
+    }
+
     private fun extractVerifiedInbound(
         boxes: List<VisibleTextBox>,
         targetCustomerName: String,
@@ -1666,6 +1826,7 @@ object WeChatChatBackfillVerifier {
         conservativeManagerMode: Boolean = false,
         rawNodes: List<UiNodeSummary> = emptyList(),
         verifiedContact: VerifiedContactSession? = null,
+        priorViewportsByScope: Map<String, List<List<BackfillContextItem>>> = emptyMap(),
     ): ChatBackfillExtractResult {
         val parsed = parseVisiblePrivateChat(
             boxes = boxes,
@@ -1719,54 +1880,138 @@ object WeChatChatBackfillVerifier {
             ""
         }
 
-        val inbound = mutableListOf<ChatBackfillMessage>()
-        var skippedSelf = 0
-        var skippedSystem = 0
-        val perMessageOccurrences = HashMap<String, Int>()
         val targetHash = sha256Hex(targetCustomerName).take(12)
         val accountHash = sha256Hex(verifiedWechatId).take(12)
+        val scopeKey = if (contactHash.isNotEmpty()) {
+            "primary:$accountHash:cid:$contactHash"
+        } else {
+            "primary:$accountHash:$targetHash"
+        }
+        val priors = priorViewportsByScope[scopeKey].orEmpty()
 
+        val seqItems = ArrayList<ParsedChatItem>(parsed.items.size)
+        var skippedSelf = 0
+        var skippedSystem = 0
         for (item in parsed.items) {
             when {
                 item.isSystemNotice || item.side == ChatBubbleSide.CENTER_SYSTEM || item.side == ChatBubbleSide.AMBIGUOUS -> {
                     skippedSystem++
+                    if (!item.isSystemNotice && item.side == ChatBubbleSide.CENTER_SYSTEM) {
+                        seqItems.add(item)
+                    }
                 }
                 item.side == ChatBubbleSide.RIGHT_SELF -> {
                     skippedSelf++
+                    seqItems.add(item)
                 }
                 item.side == ChatBubbleSide.LEFT_INBOUND -> {
-                    val occKey = "${item.sectionTimeHint}|${item.text}"
-                    val occIdx = perMessageOccurrences.getOrDefault(occKey, 0)
-                    perMessageOccurrences[occKey] = occIdx + 1
-
-                    val contentHash = sha256Hex(occKey).take(16)
-                    val sourceMsgId = if (contactHash.isNotEmpty()) {
-                        "bkf_${accountHash}_cid_${contactHash}_${contentHash}_$occIdx"
-                    } else {
-                        "bkf_${accountHash}_${targetHash}_${contentHash}_$occIdx"
-                    }
-                    val dedupeKey = if (contactHash.isNotEmpty()) {
-                        "bkf:primary:$accountHash:cid:$contactHash:$contentHash:$occIdx"
-                    } else {
-                        "bkf:primary:$accountHash:$targetHash:$contentHash:$occIdx"
-                    }
-                    if (dedupeKey in alreadyCapturedKeys) {
-                        continue
-                    }
-
-                    inbound.add(
-                        ChatBackfillMessage(
-                            text = item.text,
-                            direction = "inbound",
-                            msgType = item.msgType,
-                            sourceMsgId = sourceMsgId,
-                            dedupeKey = dedupeKey,
-                            sectionTimeHint = item.sectionTimeHint,
-                            bounds = item.bounds.copyOf(),
-                        )
-                    )
+                    seqItems.add(item)
                 }
             }
+        }
+
+        val overlap = resolveBackfillOverlap(seqItems, priors)
+        if (overlap.ambiguousBoundary) {
+            return ChatBackfillExtractResult(
+                ok = false,
+                errorCode = "BACKFILL_OVERLAP_AMBIGUOUS",
+                errorReasonZh = "跨视口边界仅存在单条孤立或同文重叠，无法确认是否已补收，请微调滚动使至少2条相邻消息重叠后重试",
+                targetCustomerName = targetCustomerName,
+                observedHeaderTitle = parsed.observedHeaderTitle,
+                sourceMode = sourceMode,
+                verifiedWechatId = verifiedWechatId,
+                skippedSelfCount = skippedSelf,
+                skippedSystemCount = skippedSystem,
+                verifiedStableContactId = resolvedStableContactId,
+                scopeKey = scopeKey,
+            )
+        }
+
+        val inbound = mutableListOf<ChatBackfillMessage>()
+        val viewportContextItems = ArrayList<BackfillContextItem>(seqItems.size)
+        val perContextOccurrences = HashMap<String, Int>()
+        val disjointViewportTag = if (priors.isNotEmpty() && overlap.matchedCount == 0) {
+            "vp_${priors.size}"
+        } else {
+            ""
+        }
+
+        for ((idx, item) in seqItems.withIndex()) {
+            if (item.side != ChatBubbleSide.LEFT_INBOUND) {
+                viewportContextItems.add(
+                    BackfillContextItem(
+                        side = item.side,
+                        text = item.text,
+                        sectionTimeHint = item.sectionTimeHint,
+                    )
+                )
+                continue
+            }
+
+            val matchedPrior = overlap.matchedByIndex[idx]
+            val resolvedSourceMsgId: String
+            val resolvedDedupeKey: String
+            if (matchedPrior != null && matchedPrior.sourceMsgId.isNotBlank() && matchedPrior.dedupeKey.isNotBlank()) {
+                resolvedSourceMsgId = matchedPrior.sourceMsgId
+                resolvedDedupeKey = matchedPrior.dedupeKey
+            } else {
+                val ctxSig = buildContextSignature(seqItems, idx)
+                val occIdx = perContextOccurrences.getOrDefault(ctxSig, 0)
+                perContextOccurrences[ctxSig] = occIdx + 1
+
+                val baseHash = sha256Hex(ctxSig).take(16)
+                val baseId = if (contactHash.isNotEmpty()) {
+                    "bkf_${accountHash}_cid_${contactHash}_${baseHash}_$occIdx"
+                } else {
+                    "bkf_${accountHash}_${targetHash}_${baseHash}_$occIdx"
+                }
+                val baseKey = if (contactHash.isNotEmpty()) {
+                    "bkf:primary:$accountHash:cid:$contactHash:$baseHash:$occIdx"
+                } else {
+                    "bkf:primary:$accountHash:$targetHash:$baseHash:$occIdx"
+                }
+                if (disjointViewportTag.isNotEmpty() && baseKey in alreadyCapturedKeys) {
+                    val disambigHash = sha256Hex("$ctxSig|$disjointViewportTag").take(16)
+                    resolvedSourceMsgId = if (contactHash.isNotEmpty()) {
+                        "bkf_${accountHash}_cid_${contactHash}_${disambigHash}_$occIdx"
+                    } else {
+                        "bkf_${accountHash}_${targetHash}_${disambigHash}_$occIdx"
+                    }
+                    resolvedDedupeKey = if (contactHash.isNotEmpty()) {
+                        "bkf:primary:$accountHash:cid:$contactHash:$disambigHash:$occIdx"
+                    } else {
+                        "bkf:primary:$accountHash:$targetHash:$disambigHash:$occIdx"
+                    }
+                } else {
+                    resolvedSourceMsgId = baseId
+                    resolvedDedupeKey = baseKey
+                }
+            }
+
+            viewportContextItems.add(
+                BackfillContextItem(
+                    side = item.side,
+                    text = item.text,
+                    sectionTimeHint = item.sectionTimeHint,
+                    sourceMsgId = resolvedSourceMsgId,
+                    dedupeKey = resolvedDedupeKey,
+                )
+            )
+            if (matchedPrior != null || resolvedDedupeKey in alreadyCapturedKeys) {
+                continue
+            }
+
+            inbound.add(
+                ChatBackfillMessage(
+                    text = item.text,
+                    direction = "inbound",
+                    msgType = item.msgType,
+                    sourceMsgId = resolvedSourceMsgId,
+                    dedupeKey = resolvedDedupeKey,
+                    sectionTimeHint = item.sectionTimeHint,
+                    bounds = item.bounds.copyOf(),
+                )
+            )
         }
 
         if (inbound.isEmpty()) {
@@ -1786,6 +2031,8 @@ object WeChatChatBackfillVerifier {
                 skippedSelfCount = skippedSelf,
                 skippedSystemCount = skippedSystem,
                 verifiedStableContactId = resolvedStableContactId,
+                scopeKey = scopeKey,
+                viewportItems = viewportContextItems,
             )
         }
 
@@ -1800,6 +2047,8 @@ object WeChatChatBackfillVerifier {
             skippedSystemCount = skippedSystem,
             isGroupDetected = false,
             verifiedStableContactId = resolvedStableContactId,
+            scopeKey = scopeKey,
+            viewportItems = viewportContextItems,
         )
     }
 

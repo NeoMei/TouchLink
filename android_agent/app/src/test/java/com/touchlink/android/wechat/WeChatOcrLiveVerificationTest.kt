@@ -1,6 +1,7 @@
 package com.touchlink.android.wechat
 
 import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.model.AgentSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -1848,6 +1849,305 @@ class WeChatOcrLiveVerificationTest {
             assertTrue(caught is CancellationException)
             assertTrue(bitmapRecycled.get())
             assertTrue(recognizerClosed.get())
+        }
+    }
+
+    @Test
+    fun ocrConsentSuspensionPreservesSnapshotOnlyForTrustedProjectionDialogAndInvalidatesOnSecurityEvents() {
+        val baseSettings = AgentSettings(
+            wechatDualModeSameDevice = true,
+            wechatCsCloneSlot = "primary",
+            wechatCsBoundId = "wxid_cs_primary",
+            wechatCsSubscriptionId = "sub_primary_1",
+            wechatCsBindingVersion = 2,
+        )
+
+        fun setupActiveOcrSession(nowBase: Long) {
+            WeChatIsolationController.clearManagedProfile(settings = baseSettings)
+            WeChatIsolationController.disableLiveReception()
+            WeChatIsolationController.cancelOcrConsentSuspension()
+            WeChatIsolationController.engine.onForegroundOrWindowChanged("com.android.launcher", "", -1, nowBase - 10L)
+            WeChatIsolationController.syncSettings(baseSettings)
+
+            WeChatIsolationController.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                targetDisplayName = "林女士",
+                nowMs = nowBase,
+            )
+            WeChatIsolationController.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("客服主号", intArrayOf(240, 150, 520, 205)),
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(240, 220, 700, 265)),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = nowBase + 100L),
+                explicitOneTimeUserConsent = true,
+            )
+            WeChatIsolationController.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("请问有现货吗？", intArrayOf(150, 230, 560, 290)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = nowBase + 200L),
+                explicitOneTimeUserConsent = true,
+            )
+            val profile = WeChatIsolationController.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("林女士", intArrayOf(280, 150, 520, 200)),
+                    OcrLineBlock("微信号：wxid_lin_cust88", intArrayOf(280, 220, 720, 270)),
+                    OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = nowBase + 300L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertTrue(profile.ok)
+            val ack = JSONObject()
+                .put("ok", true)
+                .put("accepted", true)
+                .put("contact_verification_id", "ctv_srv_88")
+                .put("subscription_id", "sub_primary_1")
+                .put("binding_version", 2)
+            assertTrue(WeChatIsolationController.confirmContactVerificationFromServer(profile.session!!.verificationId, ack, null).ok)
+
+            val live = WeChatIsolationController.enableLiveReceptionFromOcr(
+                ocrBlocks = listOf(
+                    OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("请问有现货吗？", intArrayOf(150, 230, 560, 290)),
+                    OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = nowBase + 400L),
+                guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed(nowBase + 400L),
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals("${live.errorCode}: ${live.messageZh}", LiveReceptionStatus.ACTIVE, live.status)
+        }
+
+        try {
+            setupActiveOcrSession(100_000L)
+            val originalToken = WeChatIsolationController.liveEngine.currentSessionToken()
+            assertTrue(originalToken > 0L)
+
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 100_500L)
+            val sysProjDecision = WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                pkg = "com.android.systemui",
+                activity = "com.android.systemui.media.MediaProjectionPermissionActivity",
+                windowId = 901,
+                nowMs = 100_600L,
+            )
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = WindowObservationInput(
+                    pkg = "com.android.systemui",
+                    activity = "com.android.systemui.media.MediaProjectionPermissionActivity",
+                    windowId = 901,
+                    nowMs = 100_600L,
+                ),
+                decision = sysProjDecision,
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals(LiveReceptionStatus.PAUSED, WeChatIsolationController.liveEngine.getStatus())
+            assertEquals("OCR_CONSENT_SUSPENDED", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            assertEquals(originalToken, WeChatIsolationController.liveEngine.currentSessionToken())
+
+            val settlingDecision = WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 88,
+                nowMs = 100_800L,
+            )
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 88, nowMs = 100_800L),
+                decision = settlingDecision,
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals("OCR_CONSENT_SUSPENDED", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            assertEquals(originalToken, WeChatIsolationController.liveEngine.currentSessionToken())
+
+            assertTrue(
+                WeChatIsolationController.restoreOcrConsentIfMatching(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "微信",
+                    windowId = 88,
+                    nowMs = 101_000L,
+                )
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, WeChatIsolationController.liveEngine.getStatus())
+            assertEquals(originalToken, WeChatIsolationController.liveEngine.currentSessionToken())
+
+            val stepOk = WeChatIsolationController.stepLiveReceptionFromOcr(
+                ocrBlocks = listOf(
+                    OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("请问有现货吗？", intArrayOf(150, 230, 560, 290)),
+                    OcrLineBlock("今天能发出吗", intArrayOf(150, 320, 520, 380)),
+                    OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 101_100L),
+                guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed(101_100L),
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(1, stepOk.newlyQueuedCount)
+            assertEquals("今天能发出吗", WeChatIsolationController.liveEngine.peekNextPending()?.contentText)
+
+            setupActiveOcrSession(110_000L)
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 110_500L)
+            val chromeDec = WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                pkg = "com.android.chrome",
+                activity = "com.google.android.apps.chrome.Main",
+                windowId = 902,
+                nowMs = 110_600L,
+            )
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = WindowObservationInput(
+                    pkg = "com.android.chrome",
+                    activity = "com.google.android.apps.chrome.Main",
+                    windowId = 902,
+                    nowMs = 110_600L,
+                ),
+                decision = chromeDec,
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals("LEFT_WECHAT", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            assertEquals(0L, WeChatIsolationController.liveEngine.currentSessionToken())
+            assertFalse(WeChatIsolationController.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 110_700L))
+
+            setupActiveOcrSession(120_000L)
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 120_500L)
+            val shadeDec = WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                pkg = "com.android.systemui",
+                activity = "com.android.systemui.shade.NotificationShadeWindowView",
+                windowId = 903,
+                nowMs = 120_600L,
+            )
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = WindowObservationInput(
+                    pkg = "com.android.systemui",
+                    activity = "com.android.systemui.shade.NotificationShadeWindowView",
+                    windowId = 903,
+                    nowMs = 120_600L,
+                ),
+                decision = shadeDec,
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals("LEFT_WECHAT", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            assertEquals(0L, WeChatIsolationController.liveEngine.currentSessionToken())
+            assertFalse(WeChatIsolationController.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 120_700L))
+
+            setupActiveOcrSession(130_000L)
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 130_500L)
+            val projDec = WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                pkg = "com.android.systemui",
+                activity = ".mediaprojection.permission.MediaProjectionPermissionActivity",
+                windowId = 904,
+                nowMs = 130_600L,
+            )
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = WindowObservationInput(
+                    pkg = "com.android.systemui",
+                    activity = ".mediaprojection.permission.MediaProjectionPermissionActivity",
+                    windowId = 904,
+                    nowMs = 130_600L,
+                ),
+                decision = projDec,
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals("OCR_CONSENT_SUSPENDED", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            WeChatIsolationController.cancelOcrConsentSuspension()
+            assertEquals("OCR_CONSENT_CANCELLED", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            assertEquals(0L, WeChatIsolationController.liveEngine.currentSessionToken())
+            assertFalse(WeChatIsolationController.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 130_700L))
+
+            setupActiveOcrSession(140_000L)
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 140_500L)
+            val projDec2 = WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                pkg = "com.android.systemui",
+                activity = "android.app.AlertDialog",
+                windowId = 905,
+                nowMs = 140_600L,
+                windowTitle = "要开始使用 TouchLink 录制或投射屏幕吗？",
+            )
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = WindowObservationInput(
+                    pkg = "com.android.systemui",
+                    activity = "android.app.AlertDialog",
+                    windowTitle = "要开始使用 TouchLink 录制或投射屏幕吗？",
+                    windowId = 905,
+                    nowMs = 140_600L,
+                ),
+                decision = projDec2,
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals("OCR_CONSENT_SUSPENDED", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            assertTrue(WeChatIsolationController.expireOcrConsentSuspensionIfNeeded(nowMs = 170_000L))
+            assertEquals("OCR_CONSENT_TIMEOUT", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            assertEquals(0L, WeChatIsolationController.liveEngine.currentSessionToken())
+            assertFalse(WeChatIsolationController.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 170_100L))
+
+            setupActiveOcrSession(180_000L)
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 180_500L)
+            WeChatIsolationController.onScreenLockedOrOff()
+            assertEquals("SCREEN_LOCKED", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            assertEquals(0L, WeChatIsolationController.liveEngine.currentSessionToken())
+            assertFalse(WeChatIsolationController.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 180_600L))
+
+            setupActiveOcrSession(190_000L)
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 190_500L)
+            assertFalse(WeChatIsolationController.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信(分身)", 88, nowMs = 190_600L))
+            assertEquals(0L, WeChatIsolationController.liveEngine.currentSessionToken())
+
+            setupActiveOcrSession(200_000L)
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 200_500L)
+            WeChatIsolationController.syncSettings(baseSettings.copy(wechatCsBindingVersion = 3))
+            assertEquals("WECHAT_CONFIG_CHANGED", WeChatIsolationController.liveEngine.snapshotState().errorCode)
+            assertEquals(0L, WeChatIsolationController.liveEngine.currentSessionToken())
+            assertFalse(WeChatIsolationController.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 200_600L))
+
+            setupActiveOcrSession(210_000L)
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 88, nowMs = 210_500L)
+            val projDec3 = WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                pkg = "com.android.systemui",
+                activity = ".MediaProjectionPermissionActivity",
+                windowId = 906,
+                nowMs = 210_600L,
+            )
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = WindowObservationInput(
+                    pkg = "com.android.systemui",
+                    activity = ".MediaProjectionPermissionActivity",
+                    windowId = 906,
+                    nowMs = 210_600L,
+                ),
+                decision = projDec3,
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertTrue(WeChatIsolationController.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 88, nowMs = 210_700L))
+            val switchedContact = WeChatIsolationController.stepLiveReceptionFromOcr(
+                ocrBlocks = listOf(
+                    OcrLineBlock("张先生", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("你好", intArrayOf(150, 230, 320, 290)),
+                    OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 210_800L),
+                guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed(210_800L),
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+            assertTrue(switchedContact.contactSessionInvalidated)
+            assertEquals("CHAT_CONTACT_CHANGED", switchedContact.errorCode)
+        } finally {
+            WeChatIsolationController.disableLiveReception()
+            WeChatIsolationController.cancelOcrConsentSuspension()
+            WeChatIsolationController.clearManagedProfile()
         }
     }
 }

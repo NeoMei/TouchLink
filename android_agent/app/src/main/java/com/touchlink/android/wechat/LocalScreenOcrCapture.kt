@@ -17,6 +17,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.overlay.CaptureOverlayGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -51,6 +52,7 @@ object LocalScreenOcrCapture {
         settleDelayMs: Long = 550L,
         timeoutMs: Long = 4000L,
         beforeCaptureCheck: (() -> Unit)? = null,
+        overlayGate: CaptureOverlayGate? = null,
     ): List<OcrLineBlock> {
         if (settleDelayMs > 0) {
             delay(settleDelayMs)
@@ -58,7 +60,15 @@ object LocalScreenOcrCapture {
         currentCoroutineContext().ensureActive()
         beforeCaptureCheck?.invoke()
         currentCoroutineContext().ensureActive()
-        val (bitmap, captureW, captureH) = captureSingleBitmapOnce(context, resultCode, projectionData, timeoutMs)
+        val (bitmap, captureW, captureH) = if (overlayGate != null) {
+            overlayGate.withOverlayTemporarilyHidden {
+                beforeCaptureCheck?.invoke()
+                currentCoroutineContext().ensureActive()
+                captureSingleBitmapOnce(context, resultCode, projectionData, timeoutMs)
+            }
+        } else {
+            captureSingleBitmapOnce(context, resultCode, projectionData, timeoutMs)
+        }
         return recognizeOnDevice(bitmap, captureW, captureH)
     }
 

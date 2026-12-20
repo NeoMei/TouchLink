@@ -100,6 +100,65 @@ object WeChatInAppAccountDetector {
         return clean == WECHAT_PACKAGE || clean.startsWith("$WECHAT_PACKAGE:")
     }
 
+    fun isTrustedSystemProjectionConsentWindow(
+        pkg: String?,
+        activity: String? = "",
+        windowTitle: String? = "",
+    ): Boolean {
+        val cleanPkg = pkg?.trim().orEmpty()
+        if (cleanPkg != "com.android.systemui") return false
+        val actLower = activity?.trim().orEmpty().lowercase()
+        val titleLower = windowTitle?.trim().orEmpty().lowercase()
+        val blockedMarkers = listOf(
+            "keyguard",
+            "lockscreen",
+            "bouncer",
+            "recents",
+            "notification",
+            "shade",
+            "volume",
+            "power",
+            "quicksetting",
+            "qs_",
+            "chooser",
+            "resolver",
+            "screenshot",
+        )
+        if (blockedMarkers.any { actLower.contains(it) || titleLower.contains(it) }) {
+            return false
+        }
+        val projectionActivityMarkers = listOf(
+            "mediaprojection",
+            "screencapture",
+            "projectionpermission",
+            "screencast",
+        )
+        if (projectionActivityMarkers.any { actLower.contains(it) }) {
+            return true
+        }
+        if (actLower.contains("dialog")) {
+            val projectionTitleMarkers = listOf(
+                "投屏",
+                "录屏",
+                "录制",
+                "投射",
+                "屏幕共享",
+                "共享屏幕",
+                "单个应用",
+                "整个屏幕",
+                "mediaprojection",
+                "screen cast",
+                "screencast",
+                "record or cast",
+                "cast your screen",
+                "capture your screen",
+                "share your screen",
+            )
+            return projectionTitleMarkers.any { titleLower.contains(it) }
+        }
+        return false
+    }
+
     fun hasReadableUiNodes(nodes: List<UiNodeSummary>): Boolean =
         nodes.any { it.text.isNotBlank() || it.desc.isNotBlank() || it.hint.isNotBlank() }
 

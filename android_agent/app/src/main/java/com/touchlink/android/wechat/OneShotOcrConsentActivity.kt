@@ -33,10 +33,12 @@ class OneShotOcrConsentActivity : ComponentActivity() {
 
     private var ocrMode: String = "chat"
     private var targetCustomer: String = ""
+    private var consentResolved: Boolean = false
 
     private val consentLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
+        consentResolved = true
         val data = res.data
         if (res.resultCode == RESULT_OK && data != null) {
             val svc = Intent(this, AgentForegroundService::class.java).apply {
@@ -65,6 +67,26 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         ocrMode = intent?.getStringExtra(EXTRA_OCR_MODE).orEmpty().ifBlank { "chat" }
         targetCustomer = intent?.getStringExtra(EXTRA_TARGET_CUSTOMER).orEmpty()
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        consentLauncher.launch(mgr.createScreenCaptureIntent())
+        runCatching {
+            consentLauncher.launch(mgr.createScreenCaptureIntent())
+        }.onFailure {
+            consentResolved = true
+            WeChatIsolationController.cancelOcrConsentSuspension(
+                reasonZh = "屏幕采集授权弹窗启动失败，实时接待已暂停，请重新核验",
+                errorCode = "OCR_CONSENT_CANCELLED",
+            )
+            finish()
+            overridePendingTransition(0, 0)
+        }
+    }
+
+    override fun onDestroy() {
+        if (!consentResolved && isFinishing) {
+            WeChatIsolationController.cancelOcrConsentSuspension(
+                reasonZh = "屏幕采集授权流程中断，实时接待已暂停，请重新核验",
+                errorCode = "OCR_CONSENT_CANCELLED",
+            )
+        }
+        super.onDestroy()
     }
 }

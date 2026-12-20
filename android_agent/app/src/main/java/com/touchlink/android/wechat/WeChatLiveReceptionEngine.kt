@@ -144,6 +144,9 @@ class WeChatLiveReceptionEngine {
             pendingOcrConsentSnapshot = null
             return@synchronized
         }
+        if (status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED" && pendingOcrConsentSnapshot != null) {
+            return@synchronized
+        }
         pendingOcrConsentSnapshot = OcrLiveConsentSnapshot(
             expectedWindowId = expectedWindowId,
             sessionToken = activeSessionToken,
@@ -174,8 +177,41 @@ class WeChatLiveReceptionEngine {
         )
     }
 
-    fun cancelOcrConsentSuspension() = synchronized(lock) {
+    fun cancelOcrConsentSuspension(
+        reasonZh: String = "用户取消单次屏幕识字授权，实时接待已暂停，请重新核验",
+        errorCode: String = "OCR_CONSENT_CANCELLED",
+    ): Boolean = synchronized(lock) {
+        val hadSuspension = pendingOcrConsentSnapshot != null ||
+            (status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED")
         pendingOcrConsentSnapshot = null
+        if (hadSuspension && status != LiveReceptionStatus.IDLE) {
+            pauseAndResetOnInvalidLocked(reasonZh, errorCode, invalidateSession = true)
+            return@synchronized true
+        }
+        false
+    }
+
+    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot
+        if (snap != null && (nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs)) {
+            pendingOcrConsentSnapshot = null
+            if (status != LiveReceptionStatus.IDLE) {
+                pauseAndResetOnInvalidLocked(
+                    "单次屏幕识字授权已超时失效，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_TIMEOUT",
+                    invalidateSession = true,
+                )
+                return@synchronized true
+            }
+        } else if (snap == null && status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED") {
+            pauseAndResetOnInvalidLocked(
+                "单次屏幕识字授权已失效，实时接待已暂停，请重新核验",
+                "OCR_CONSENT_TIMEOUT",
+                invalidateSession = true,
+            )
+            return@synchronized true
+        }
+        false
     }
 
     fun restoreOcrConsentIfMatching(
@@ -184,22 +220,46 @@ class WeChatLiveReceptionEngine {
         windowId: Int,
         osWindowUserMatchPrimary: Boolean? = null,
         nowMs: Long = System.currentTimeMillis(),
+        expectedPrimaryWechatId: String? = null,
+        expectedStableContactId: String? = null,
+        expectedServerVerificationId: String? = null,
+        expectedSubscriptionId: String? = null,
+        expectedBindingVersion: Int? = null,
+        enforceSubscriptionMatch: Boolean = false,
     ): Boolean = synchronized(lock) {
         val snap = pendingOcrConsentSnapshot
         pendingOcrConsentSnapshot = null
         if (snap == null || nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs) {
+            if (status != LiveReceptionStatus.IDLE && (snap != null || lastErrorCode == "OCR_CONSENT_SUSPENDED")) {
+                pauseAndResetOnInvalidLocked(
+                    "单次屏幕识字授权已超时或失效，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_TIMEOUT",
+                    invalidateSession = true,
+                )
+            }
             return@synchronized false
         }
+        val identityMismatch = (expectedPrimaryWechatId != null && snap.activePrimaryWechatId != expectedPrimaryWechatId) ||
+            (expectedStableContactId != null && snap.activeStableContactId != expectedStableContactId) ||
+            (expectedServerVerificationId != null && snap.activeServerVerificationId != expectedServerVerificationId) ||
+            (enforceSubscriptionMatch &&
+                (snap.activeSubscriptionId != expectedSubscriptionId.orEmpty().trim() ||
+                    snap.activeBindingVersion != expectedBindingVersion))
         if (!WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
             osWindowUserMatchPrimary == false ||
-            WeChatInAppAccountDetector.hasCloneTitleMarker(windowTitle)
+            WeChatInAppAccountDetector.hasCloneTitleMarker(windowTitle) ||
+            identityMismatch ||
+            (snap.expectedWindowId > 0 && windowId > 0 && snap.expectedWindowId != windowId) ||
+            snap.sessionToken <= 0L ||
+            (activeSessionToken != 0L && activeSessionToken != snap.sessionToken)
         ) {
-            return@synchronized false
-        }
-        if (snap.expectedWindowId > 0 && windowId > 0 && snap.expectedWindowId != windowId) {
-            return@synchronized false
-        }
-        if (snap.sessionToken <= 0L || (activeSessionToken != 0L && activeSessionToken != snap.sessionToken)) {
+            if (status != LiveReceptionStatus.IDLE) {
+                pauseAndResetOnInvalidLocked(
+                    "主微信、联系人或订阅状态已变更，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_MISMATCH",
+                    invalidateSession = true,
+                )
+            }
             return@synchronized false
         }
         activeSessionToken = snap.sessionToken
@@ -506,10 +566,63 @@ class WeChatLiveReceptionEngine {
         }
 
         if (!WeChatInAppAccountDetector.isWeChatPackage(input.pkg)) {
+            val snap = pendingOcrConsentSnapshot
+            val trustedConsentDialog = snap != null &&
+                nowMs in snap.createdAtMs..snap.expiresAtMs &&
+                activeOcrMode &&
+                WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                    pkg = input.pkg,
+                    activity = input.activity,
+                    windowTitle = input.windowTitle,
+                )
+            if (trustedConsentDialog) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "OCR_CONSENT_SUSPENDED"
+                statusMessageZh = "正在等待单次屏幕识字系统授权，请确认后自动恢复当前会话"
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                )
+            }
             return pauseAndResetOnInvalidLocked(
                 "已离开微信前台窗口，实时接待已暂停，返回后请重新核验",
                 "LEFT_WECHAT",
                 invalidateSession = true,
+            )
+        }
+
+        if (status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED") {
+            val snap = pendingOcrConsentSnapshot
+            if (snap == null || nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs) {
+                return pauseAndResetOnInvalidLocked(
+                    "单次屏幕识字授权已超时或失效，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_TIMEOUT",
+                    invalidateSession = true,
+                )
+            }
+            if (guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCHED" ||
+                guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCH_UI" ||
+                (snap.expectedWindowId > 0 && input.windowId > 0 && snap.expectedWindowId != input.windowId)
+            ) {
+                return pauseAndResetOnInvalidLocked(
+                    "微信窗口或账号状态已变更，实时接待已暂停，请重新核验",
+                    guardDecision.errorCode.ifBlank { "WINDOW_CONTEXT_CHANGED" },
+                    invalidateSession = true,
+                )
+            }
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
             )
         }
 
@@ -687,10 +800,63 @@ class WeChatLiveReceptionEngine {
             )
         }
         if (!WeChatInAppAccountDetector.isWeChatPackage(input.pkg)) {
+            val snap = pendingOcrConsentSnapshot
+            val trustedConsentDialog = snap != null &&
+                nowMs in snap.createdAtMs..snap.expiresAtMs &&
+                activeOcrMode &&
+                WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                    pkg = input.pkg,
+                    activity = input.activity,
+                    windowTitle = input.windowTitle,
+                )
+            if (trustedConsentDialog) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "OCR_CONSENT_SUSPENDED"
+                statusMessageZh = "正在等待单次屏幕识字系统授权，请确认后自动恢复当前会话"
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                )
+            }
             return pauseAndResetOnInvalidLocked(
                 "已离开微信前台窗口，实时接待已暂停，返回后请重新核验",
                 "LEFT_WECHAT",
                 invalidateSession = true,
+            )
+        }
+
+        if (status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED") {
+            val snap = pendingOcrConsentSnapshot
+            if (snap == null || nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs) {
+                return pauseAndResetOnInvalidLocked(
+                    "单次屏幕识字授权已超时或失效，实时接待已暂停，请重新核验",
+                    "OCR_CONSENT_TIMEOUT",
+                    invalidateSession = true,
+                )
+            }
+            if (guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCHED" ||
+                guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCH_UI" ||
+                (snap.expectedWindowId > 0 && input.windowId > 0 && snap.expectedWindowId != input.windowId)
+            ) {
+                return pauseAndResetOnInvalidLocked(
+                    "微信窗口或账号状态已变更，实时接待已暂停，请重新核验",
+                    guardDecision.errorCode.ifBlank { "WINDOW_CONTEXT_CHANGED" },
+                    invalidateSession = true,
+                )
+            }
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
             )
         }
         val contErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true)
@@ -978,9 +1144,7 @@ class WeChatLiveReceptionEngine {
     }
 
     fun onSessionInvalidated(reasonZh: String, errorCode: String) = synchronized(lock) {
-        if (errorCode == "SCREEN_LOCKED" || errorCode == "CLONE_WINDOW_FORBIDDEN" || errorCode == "DUAL_APP_CHOOSER_ACTIVE") {
-            pendingOcrConsentSnapshot = null
-        }
+        pendingOcrConsentSnapshot = null
         if (status == LiveReceptionStatus.IDLE) return@synchronized
         pauseAndResetOnInvalidLocked(reasonZh, errorCode, invalidateSession = true)
     }
