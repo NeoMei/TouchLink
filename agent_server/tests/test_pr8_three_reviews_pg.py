@@ -752,6 +752,7 @@ async def test_review2_unread_reconcile_operator_isolation_and_same_name_review_
         rec1 = await c.post("/api/v1/services/wechat-cs/channel/reconcile", headers=mcp_hdr, json={})
         assert rec1.status_code == 200, rec1.text
         body1 = rec1.json()
+        assert body1["needs_unread_reconcile"] is False
         cand_names1 = [item["customer_name"] for item in body1["unread_candidates"]]
         assert cand_names1 == ["陈女士"]
 
@@ -825,6 +826,7 @@ async def test_review2_unread_reconcile_operator_isolation_and_same_name_review_
         rec2 = await c.post("/api/v1/services/wechat-cs/channel/reconcile", headers=mcp_hdr, json={})
         assert rec2.status_code == 200, rec2.text
         body2 = rec2.json()
+        assert body2["needs_unread_reconcile"] is True
         assert [item["customer_name"] for item in body2["unread_candidates"]] == ["周先生"]
 
         ev_state = (await c.get("/api/v1/services/wechat-cs/channel/events?cursor_seq=0", headers=mcp_hdr)).json()
@@ -877,6 +879,24 @@ async def test_review2_unread_reconcile_operator_isolation_and_same_name_review_
                 ).scalars().all()
             )
             assert len(review_logs) == 1
+
+        phone.stage = "home"
+        phone.home_unread_rows = [
+            "吴女士 未读 售后进度怎么样",
+        ]
+        rec3 = await c.post("/api/v1/services/wechat-cs/channel/reconcile", headers=mcp_hdr, json={})
+        assert rec3.status_code == 200, rec3.text
+        body3 = rec3.json()
+        assert body3["needs_unread_reconcile"] is False
+        assert [item["customer_name"] for item in body3["unread_candidates"]] == ["吴女士"]
+
+        ev_state3 = (await c.get("/api/v1/services/wechat-cs/channel/events?cursor_seq=0", headers=mcp_hdr)).json()
+        assert ev_state3["needs_unread_reconcile"] is False
+
+        async with db.session_factory() as session:
+            sub3 = await session.get(ServiceSubscription, sub_id)
+            assert sub3 is not None
+            assert sub3.needs_unread_reconcile is False
     finally:
         await phone.close()
 
