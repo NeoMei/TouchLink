@@ -300,6 +300,13 @@ class WeChatLiveReceptionEngine {
                 messageZh = parsed.errorReasonZh.ifBlank { "当前窗口不是单人私聊，无法开启实时接待" },
             )
         }
+        if (parsed.hasUncertainNoticeOrBubble) {
+            return LiveReceptionStepResult(
+                status = LiveReceptionStatus.IDLE,
+                errorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                messageZh = "当前画面存在系统通知或气泡归属不清，已保守中止建立基线，请确认画面清晰后重试",
+            )
+        }
         if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
             return LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
@@ -404,12 +411,16 @@ class WeChatLiveReceptionEngine {
                 messageZh = parsed.errorReasonZh.ifBlank { "当前窗口不是单人私聊，无法建立实时基线" },
             )
         }
-        if (isManager && (parsed.hasUncertainInboundBoundary || parsed.hasLowConfidenceInbound)) {
-            val code = if (parsed.hasLowConfidenceInbound) "OCR_LOW_CONFIDENCE" else "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
-            val msg = if (parsed.hasLowConfidenceInbound) {
-                "经理指令识字置信度不足，已保守拒绝建立基线，请确认画面清晰后重试"
-            } else {
-                "检测到经理指令存在邻近换行但缺少气泡边界结构证据，已保守拒绝建立基线，请确认画面清晰后重试"
+        if (parsed.hasUncertainNoticeOrBubble || parsed.hasLowConfidenceInbound || (isManager && parsed.hasUncertainInboundBoundary)) {
+            val code = when {
+                parsed.hasLowConfidenceInbound -> "OCR_LOW_CONFIDENCE"
+                parsed.hasUncertainNoticeOrBubble -> "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN"
+                else -> "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
+            }
+            val msg = when (code) {
+                "OCR_LOW_CONFIDENCE" -> "识字置信度不足，已保守拒绝建立基线，请确认画面清晰后重试"
+                "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN" -> "检测到消息气泡与系统通知归属或识字不清，已保守拒绝建立基线，请确认画面清晰后重试"
+                else -> "检测到经理指令存在邻近换行但缺少气泡边界结构证据，已保守拒绝建立基线，请确认画面清晰后重试"
             }
             return LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
@@ -572,6 +583,21 @@ class WeChatLiveReceptionEngine {
             )
         }
 
+        if (parsed.hasUncertainNoticeOrBubble) {
+            status = LiveReceptionStatus.PAUSED
+            lastErrorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN"
+            statusMessageZh = "检测到消息气泡与系统通知归属不清，已保守暂停而不误发送，请确认画面清晰后重试"
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = lastErrorCode,
+                messageZh = statusMessageZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
+            )
+        }
+
         if (!wsOnline) {
             status = LiveReceptionStatus.PAUSED
             lastErrorCode = "WS_OFFLINE"
@@ -588,7 +614,7 @@ class WeChatLiveReceptionEngine {
         }
 
         if (status == LiveReceptionStatus.PAUSED) {
-            if (lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES) {
+            if (lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES || lastErrorCode == "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN") {
                 status = LiveReceptionStatus.ACTIVE
                 lastErrorCode = ""
                 statusMessageZh = "连接已恢复，正在继续接待当前会话"
@@ -709,12 +735,16 @@ class WeChatLiveReceptionEngine {
                 invalidateSession = true,
             )
         }
-        if (isManager && (parsed.hasUncertainInboundBoundary || parsed.hasLowConfidenceInbound)) {
-            val code = if (parsed.hasLowConfidenceInbound) "OCR_LOW_CONFIDENCE" else "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
-            val msg = if (parsed.hasLowConfidenceInbound) {
-                "经理指令识字置信度不足，已保守暂停而不自动入队，请确认画面清晰后重试"
-            } else {
-                "检测到经理指令存在邻近换行但缺少气泡边界结构证据，为防拆断或误并指令已保守暂停，请确认画面清晰后重试"
+        if (parsed.hasUncertainNoticeOrBubble || parsed.hasLowConfidenceInbound || (isManager && parsed.hasUncertainInboundBoundary)) {
+            val code = when {
+                parsed.hasLowConfidenceInbound -> "OCR_LOW_CONFIDENCE"
+                parsed.hasUncertainNoticeOrBubble -> "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN"
+                else -> "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
+            }
+            val msg = when (code) {
+                "OCR_LOW_CONFIDENCE" -> "识字置信度不足，已保守暂停而不自动入队，请确认画面清晰后重试"
+                "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN" -> "检测到消息气泡与系统通知归属或识字不清，已保守暂停而不误发送，请确认画面清晰后重试"
+                else -> "检测到经理指令存在邻近换行但缺少气泡边界结构证据，为防拆断或误并指令已保守暂停，请确认画面清晰后重试"
             }
             status = LiveReceptionStatus.PAUSED
             lastErrorCode = code
@@ -744,10 +774,7 @@ class WeChatLiveReceptionEngine {
             )
         }
         if (status == LiveReceptionStatus.PAUSED) {
-            if (lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES ||
-                lastErrorCode == "OCR_BUBBLE_BOUNDARY_UNCERTAIN" ||
-                lastErrorCode == "OCR_LOW_CONFIDENCE"
-            ) {
+            if (lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES || lastErrorCode in RECOVERABLE_OCR_PAUSE_CODES) {
                 status = LiveReceptionStatus.ACTIVE
                 lastErrorCode = ""
                 statusMessageZh = "连接已恢复，正在采集可见新消息"
@@ -1225,6 +1252,7 @@ class WeChatLiveReceptionEngine {
         private val RECOVERABLE_OCR_PAUSE_CODES = setOf(
             "OCR_LOW_CONFIDENCE",
             "OCR_BUBBLE_BOUNDARY_UNCERTAIN",
+            "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
         )
 
         private val RECOVERABLE_CONNECTION_PAUSE_CODES = setOf(

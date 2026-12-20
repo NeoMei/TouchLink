@@ -1235,4 +1235,314 @@ class WeChatOcrLiveVerificationTest {
             )
         )
     }
+
+    @Test
+    fun systemNoticeRequiresCenteredStructurePreservesBubblesCodesAndPausesConservativelyWhenUnclear() {
+        val engine = newGuardEngine()
+        val liveEngine = WeChatLiveReceptionEngine()
+
+        val meOcr = WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+            listOf(
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(240, 220, 690, 265)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            ),
+            expectedWechatId = "wxid_cs_primary",
+        )
+        assertTrue(meOcr.ok)
+        val guardDecision = engine.verifyPrimaryFromLocalOcr(meOcr.observedWechatId, windowId = 91, nowMs = 80_000L)
+        assertTrue(guardDecision.allowed)
+
+        engine.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "林女士", nowMs = 80_050L)
+        engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(240, 220, 690, 265)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 80_060L),
+        )
+        val chatAnchorStep = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("页面显示对方已收款，但是订单还没更新", intArrayOf(145, 220, 760, 265)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 80_100L),
+        )
+        assertEquals("need_contact_profile", chatAnchorStep.step)
+
+        val profileStep = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(280, 150, 520, 200)),
+                OcrLineBlock("微信号：wxid_lin_cust88", intArrayOf(280, 220, 720, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            ),
+            explicitOneTimeUserConsent = true,
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 80_150L),
+        )
+        assertTrue(profileStep.ok)
+        engine.confirmServerContactVerification(profileStep.session!!.verificationId, "cv_sys_1", "sub_primary_1", 2)
+        val contactSession = engine.getActiveVerifiedContact(80_150L)!!
+
+        val backfillWithBubblesAndCenteredNotices = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("你已添加了林女士，现在可以开始聊天了", intArrayOf(200, 170, 800, 205)),
+                OcrLineBlock("页面显示对方已收款，", intArrayOf(145, 225, 520, 260), bubbleId = "b_pay", bubbleBoundsNorm = intArrayOf(135, 215, 540, 315), hasBubbleContainerProof = true),
+                OcrLineBlock("但是订单还没更新", intArrayOf(145, 268, 460, 303), bubbleId = "b_pay", bubbleBoundsNorm = intArrayOf(135, 215, 540, 315), hasBubbleContainerProof = true),
+                OcrLineBlock("\"林女士\" 拍了拍我", intArrayOf(320, 330, 680, 365)),
+                OcrLineBlock("刚才是不是拍了拍我", intArrayOf(145, 390, 480, 430)),
+                OcrLineBlock("对方已收款", intArrayOf(380, 455, 620, 490)),
+                OcrLineBlock("验证码：884210，对方已收款请核实", intArrayOf(145, 515, 690, 555)),
+                OcrLineBlock("3条新消息", intArrayOf(145, 580, 340, 620)),
+                OcrLineBlock("页面显示对方已收款，我马上核实", intArrayOf(300, 645, 855, 685)),
+                OcrLineBlock("你撤回了一条消息", intArrayOf(350, 710, 650, 745)),
+                OcrLineBlock("—— 以下为新消息 ——", intArrayOf(330, 770, 670, 805)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            targetCustomerName = "林女士",
+            guardDecision = guardDecision,
+            expectedWechatId = "wxid_cs_primary",
+            verifiedContact = contactSession,
+        )
+        assertTrue(backfillWithBubblesAndCenteredNotices.errorReasonZh, backfillWithBubblesAndCenteredNotices.ok)
+        assertEquals(
+            listOf(
+                "页面显示对方已收款， 但是订单还没更新",
+                "刚才是不是拍了拍我",
+                "验证码：884210，对方已收款请核实",
+                "3条新消息",
+            ),
+            backfillWithBubblesAndCenteredNotices.inboundMessages.map { it.text },
+        )
+        assertEquals(1, backfillWithBubblesAndCenteredNotices.skippedSelfCount)
+        assertEquals(5, backfillWithBubblesAndCenteredNotices.skippedSystemCount)
+        assertEquals("wxid_lin_cust88", backfillWithBubblesAndCenteredNotices.verifiedStableContactId)
+        val backfillWire = backfillWithBubblesAndCenteredNotices.toWirePayload(verifiedContact = contactSession)
+        assertTrue(backfillWire.getBoolean("stable_contact_id_verified"))
+        assertEquals("wxid_lin_cust88", backfillWire.getString("stable_contact_id"))
+
+        val a11yNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "林女士", "", intArrayOf(380, 55, 620, 110), emptyList()),
+            UiNodeSummary(2, "TextView", "", "以上是打招呼的内容", "", intArrayOf(330, 170, 670, 205), emptyList()),
+            UiNodeSummary(3, "TextView", "", "页面显示对方已收款，但是订单还没更新", "", intArrayOf(145, 235, 760, 285), emptyList()),
+            UiNodeSummary(4, "TextView", "", "\"林女士\"拍了拍我", "", intArrayOf(330, 315, 670, 350), emptyList()),
+            UiNodeSummary(5, "TextView", "", "普通气泡里的拍了拍", "", intArrayOf(145, 380, 520, 425), emptyList()),
+            UiNodeSummary(6, "TextView", "", "对方撤回了一条消息", "", intArrayOf(330, 455, 670, 490), emptyList()),
+            UiNodeSummary(7, "TextView", "", "林女士开启了朋友验证，你还不是他（她）朋友", "", intArrayOf(180, 520, 820, 560), emptyList()),
+            UiNodeSummary(8, "TextView", "", "绑定 AB12CD", "", intArrayOf(145, 590, 440, 635), emptyList()),
+            UiNodeSummary(9, "TextView", "", "拍了拍收到", "", intArrayOf(420, 665, 855, 710), emptyList()),
+            UiNodeSummary(10, "EditText", "", "", "", intArrayOf(120, 880, 760, 960), listOf("editable")),
+            UiNodeSummary(11, "Button", "", "发送", "", intArrayOf(800, 880, 960, 960), listOf("clickable")),
+        )
+        val a11yExtract = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 91, nodeCount = a11yNodes.size, nodes = a11yNodes, nowMs = 80_200L),
+            targetCustomerName = "林女士",
+            guardDecision = guardDecision,
+            expectedWechatId = "wxid_cs_primary",
+            verifiedContact = contactSession,
+        )
+        assertTrue(a11yExtract.errorReasonZh, a11yExtract.ok)
+        assertEquals(
+            listOf("页面显示对方已收款，但是订单还没更新", "普通气泡里的拍了拍", "绑定 AB12CD"),
+            a11yExtract.inboundMessages.map { it.text },
+        )
+        assertEquals(1, a11yExtract.skippedSelfCount)
+        assertEquals(4, a11yExtract.skippedSystemCount)
+
+        val pairingOcr = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(
+            listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("绑定 AB12CD", intArrayOf(145, 230, 420, 270)),
+                OcrLineBlock("对方已收款", intArrayOf(380, 300, 620, 335)),
+                OcrLineBlock("页面显示对方已收款，但是订单还没更新", intArrayOf(145, 365, 760, 410)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            )
+        )
+        assertTrue(pairingOcr.isPrivateChat)
+        assertEquals("AB12CD", pairingOcr.inboundPairingCode)
+
+        val unclearWideTextExtract = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("页面显示对方已收款，但是订单还没更新", intArrayOf(150, 240, 850, 285)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            targetCustomerName = "林女士",
+            guardDecision = guardDecision,
+            expectedWechatId = "wxid_cs_primary",
+            verifiedContact = contactSession,
+        )
+        assertFalse(unclearWideTextExtract.ok)
+        assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", unclearWideTextExtract.errorCode)
+
+        val baselineLive = liveEngine.enableFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("请问订单发出没", intArrayOf(145, 220, 460, 260)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 80_300L),
+            guardDecision = guardDecision,
+            contactSession = contactSession,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 80_300L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, baselineLive.status)
+        engine.markActiveContactChatEnteredFromOcr(80_300L)
+        engine.setLiveReceptionContinuity(true)
+
+        val ambiguousKeywordStep = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("请问订单发出没", intArrayOf(145, 220, 460, 260)),
+                OcrLineBlock("对方已收款", intArrayOf(260, 300, 640, 345)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 80_400L),
+            guardDecision = engine.checkScreenshotAllowed(80_400L),
+            contactSession = engine.getActiveVerifiedContact(80_400L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 80_400L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, ambiguousKeywordStep.status)
+        assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", ambiguousKeywordStep.errorCode)
+        assertFalse(ambiguousKeywordStep.contactSessionInvalidated)
+        assertEquals(0, ambiguousKeywordStep.newlyQueuedCount)
+        assertNull(liveEngine.peekNextPending())
+
+        val lowConfInboundStep = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("请问订单发出没", intArrayOf(145, 220, 460, 260)),
+                OcrLineBlock("验证码 667788", intArrayOf(145, 300, 440, 345), confidence = 0.42f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 80_450L),
+            guardDecision = engine.checkScreenshotAllowed(80_450L),
+            contactSession = engine.getActiveVerifiedContact(80_450L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 80_450L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, lowConfInboundStep.status)
+        assertEquals("OCR_LOW_CONFIDENCE", lowConfInboundStep.errorCode)
+        assertFalse(lowConfInboundStep.contactSessionInvalidated)
+        assertNull(liveEngine.peekNextPending())
+
+        val clearResumedStep = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("请问订单发出没", intArrayOf(145, 220, 460, 260)),
+                OcrLineBlock("对方已收款", intArrayOf(380, 285, 620, 320)),
+                OcrLineBlock("页面显示对方已收款，但是订单还没更新", intArrayOf(145, 345, 760, 390)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 80_500L),
+            guardDecision = engine.checkScreenshotAllowed(80_500L),
+            contactSession = engine.getActiveVerifiedContact(80_500L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 80_500L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, clearResumedStep.status)
+        assertEquals(1, clearResumedStep.newlyQueuedCount)
+        assertEquals("页面显示对方已收款，但是订单还没更新", liveEngine.peekNextPending()!!.contentText)
+
+        val bubbleProofCenteredNotice = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("对方已收款", intArrayOf(380, 260, 620, 300), bubbleId = "b_center", hasBubbleContainerProof = true),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            )
+        )
+        assertTrue(bubbleProofCenteredNotice.ok)
+        assertTrue(bubbleProofCenteredNotice.hasUncertainNoticeOrBubble)
+        assertTrue(bubbleProofCenteredNotice.items.none { it.isSystemNotice })
+        assertEquals(listOf(WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS), bubbleProofCenteredNotice.items.map { it.side })
+
+        val a11yLiveEngine = WeChatLiveReceptionEngine()
+        val a11yGuard = newGuardEngine()
+        val a11yMeNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "客服", "", intArrayOf(220, 140, 520, 200), emptyList()),
+            UiNodeSummary(2, "TextView", "", "微信号：wxid_cs_primary", "", intArrayOf(220, 220, 720, 270), emptyList()),
+            UiNodeSummary(3, "TextView", "", "服务", "", intArrayOf(120, 420, 900, 500), listOf("clickable")),
+            UiNodeSummary(4, "TextView", "", "设置", "", intArrayOf(120, 800, 900, 880), listOf("clickable")),
+        )
+        val a11yMeObs = WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 92, nodeCount = a11yMeNodes.size, nodes = a11yMeNodes, nowMs = 81_000L)
+        val a11yMeDecision = a11yGuard.onWindowObservation(a11yMeObs)
+        assertTrue(a11yMeDecision.allowed)
+        val a11ySess = VerifiedContactSession(
+            verificationId = "v_a11y_sys",
+            role = ContactVerificationRole.CUSTOMER,
+            stableContactId = "wxid_lin_cust88",
+            displayTitle = "林女士",
+            primaryWechatId = "wxid_cs_primary",
+            chatWindowTitle = "林女士",
+            sourceProof = SOURCE_PROOF_A11Y_CONTACT_PROFILE,
+            serverVerificationId = "cv_a11y_sys",
+            verifiedAtMs = 81_050L,
+            expiresAtMs = 810_000L,
+        )
+        val a11yBaselineNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "林女士", "", intArrayOf(380, 55, 620, 110), emptyList()),
+            UiNodeSummary(2, "TextView", "", "在吗", "", intArrayOf(145, 220, 320, 270), emptyList()),
+            UiNodeSummary(3, "EditText", "", "", "", intArrayOf(120, 880, 760, 960), listOf("editable")),
+            UiNodeSummary(4, "Button", "", "发送", "", intArrayOf(800, 880, 960, 960), listOf("clickable")),
+        )
+        val a11yEnable = a11yLiveEngine.enable(
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 92, nodeCount = a11yBaselineNodes.size, nodes = a11yBaselineNodes, nowMs = 81_100L),
+            guardDecision = a11yMeDecision,
+            contactSession = a11ySess,
+            wsOnline = true,
+            screenUnlocked = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, a11yEnable.status)
+
+        val a11yUnclearNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "林女士", "", intArrayOf(380, 55, 620, 110), emptyList()),
+            UiNodeSummary(2, "TextView", "", "在吗", "", intArrayOf(145, 220, 320, 270), emptyList()),
+            UiNodeSummary(3, "TextView", "", "拍了拍", "", intArrayOf(260, 300, 720, 350), emptyList()),
+            UiNodeSummary(4, "EditText", "", "", "", intArrayOf(120, 880, 760, 960), listOf("editable")),
+            UiNodeSummary(5, "Button", "", "发送", "", intArrayOf(800, 880, 960, 960), listOf("clickable")),
+        )
+        val a11yPaused = a11yLiveEngine.step(
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 92, nodeCount = a11yUnclearNodes.size, nodes = a11yUnclearNodes, nowMs = 81_200L),
+            guardDecision = a11yMeDecision,
+            contactSession = a11ySess,
+            wsOnline = true,
+            screenUnlocked = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, a11yPaused.status)
+        assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", a11yPaused.errorCode)
+        assertFalse(a11yPaused.contactSessionInvalidated)
+        assertEquals(0, a11yPaused.newlyQueuedCount)
+        assertNull(a11yLiveEngine.peekNextPending())
+
+        val a11yClearNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "林女士", "", intArrayOf(380, 55, 620, 110), emptyList()),
+            UiNodeSummary(2, "TextView", "", "在吗", "", intArrayOf(145, 220, 320, 270), emptyList()),
+            UiNodeSummary(3, "TextView", "", "\"林女士\" 拍了拍我", "", intArrayOf(320, 290, 680, 330), emptyList()),
+            UiNodeSummary(4, "TextView", "", "普通气泡内拍了拍", "", intArrayOf(145, 360, 480, 410), emptyList()),
+            UiNodeSummary(5, "EditText", "", "", "", intArrayOf(120, 880, 760, 960), listOf("editable")),
+            UiNodeSummary(6, "Button", "", "发送", "", intArrayOf(800, 880, 960, 960), listOf("clickable")),
+        )
+        val a11yResumed = a11yLiveEngine.step(
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 92, nodeCount = a11yClearNodes.size, nodes = a11yClearNodes, nowMs = 81_300L),
+            guardDecision = a11yMeDecision,
+            contactSession = a11ySess,
+            wsOnline = true,
+            screenUnlocked = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, a11yResumed.status)
+        assertEquals(1, a11yResumed.newlyQueuedCount)
+        assertEquals("普通气泡内拍了拍", a11yLiveEngine.peekNextPending()!!.contentText)
+    }
 }

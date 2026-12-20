@@ -177,6 +177,11 @@ object WeChatChatBackfillVerifier {
         "拍了拍",
         "开启了朋友验证",
     )
+    private val SYSTEM_DIVIDER_NEW_MSG_REGEX = Regex("^[\\-—\\s]*以下为新消息[\\-—\\s]*$")
+    private val SYSTEM_PAYMENT_RECEIVED_REGEX = Regex("^对方已收款[。！!]?$")
+    private val SYSTEM_RECALLED_REGEX = Regex("^(?:你撤回了一条消息(?:\\s+重新编辑)?|对方撤回了一条消息|.{1,32}撤回了一条消息)$")
+    private val SYSTEM_TICKLE_REGEX = Regex("^.{1,32}拍了拍.{1,32}$")
+    private val SYSTEM_FRIEND_VERIFY_REGEX = Regex("^.{1,32}开启了朋友验证(?:[，,。].*)?$")
 
     private val GROUP_HEADER_EXACT = setOf("群聊", "群公告", "群成员", "未命名群聊", "发起群聊")
     private val GROUP_HEADER_SUBTITLE_REGEX = Regex("^[\\(（]\\d+[\\)）]$|^[\\(（]?\\d+人[\\)）]?$")
@@ -335,6 +340,7 @@ object WeChatChatBackfillVerifier {
         val items: List<ParsedChatItem> = emptyList(),
         val hasUncertainInboundBoundary: Boolean = false,
         val hasLowConfidenceInbound: Boolean = false,
+        val hasUncertainNoticeOrBubble: Boolean = false,
     )
 
     private fun isChatInputOcrChromeBlock(b: OcrLineBlock): Boolean {
@@ -577,7 +583,7 @@ object WeChatChatBackfillVerifier {
         for (item in parsed.items) {
             if (item.side != ChatBubbleSide.LEFT_INBOUND) continue
             inboundTexts.add(item.text)
-            if (item.confidence >= 0.70f && !parsed.hasUncertainInboundBoundary) {
+            if (item.confidence >= 0.70f && !parsed.hasUncertainInboundBoundary && !parsed.hasUncertainNoticeOrBubble) {
                 val code = WeChatInAppAccountDetector.parsePairingCode(item.text)
                 if (code != null) {
                     observedPairingCode = code
@@ -1196,13 +1202,70 @@ object WeChatChatBackfillVerifier {
         return side != ChatBubbleSide.LEFT_INBOUND && side != ChatBubbleSide.RIGHT_SELF
     }
 
+    private fun isBubbleStructureBox(box: VisibleTextBox): Boolean {
+        if (box.hasBubbleContainerProof) return true
+        val resLower = box.res.lowercase()
+        return resLower.contains("bubble") ||
+            resLower.contains("chatting_content") ||
+            resLower.contains("msg_content")
+    }
+
+    private fun isStructuredSystemNoticeText(raw: String): Boolean {
+        val clean = raw.trim()
+        if (clean.isEmpty()) return false
+        if (clean == "以上是打招呼的内容") return true
+        if (clean.startsWith("你已添加了") || clean.startsWith("你们已成为好友")) return true
+        if (SYSTEM_DIVIDER_NEW_MSG_REGEX.matches(clean)) return true
+        if (SYSTEM_PAYMENT_RECEIVED_REGEX.matches(clean)) return true
+        if (SYSTEM_RECALLED_REGEX.matches(clean)) return true
+        if (SYSTEM_FRIEND_VERIFY_REGEX.matches(clean)) return true
+        if (SYSTEM_TICKLE_REGEX.matches(clean) &&
+            !clean.contains('，') &&
+            !clean.contains(',') &&
+            !clean.contains('。') &&
+            !clean.contains('？') &&
+            !clean.contains('?') &&
+            !clean.contains('！') &&
+            !clean.contains('!')
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun isCenteredSystemNoticeBox(
+        box: VisibleTextBox,
+        side: ChatBubbleSide = classifySide(box.bounds),
+    ): Boolean {
+        if (side != ChatBubbleSide.CENTER_SYSTEM) return false
+        if (box.fromEditable || isBubbleStructureBox(box) || isNavigationControlBox(box)) return false
+        val clsLower = box.cls.lowercase()
+        if (clsLower.endsWith("button") || clsLower.endsWith("imagebutton") || clsLower.endsWith("edittext")) {
+            return false
+        }
+        if (box.confidence < 0.70f) return false
+        return isStructuredSystemNoticeText(box.text)
+    }
+
+    private fun isNewMessagePillBox(box: VisibleTextBox): Boolean {
+        val clean = box.text.trim()
+        if (!NEW_MSG_PILL_REGEX.matches(clean)) return false
+        if (isBubbleStructureBox(box)) return false
+        if (box.bounds.size == 4 && box.bounds[0] >= 560 && box.bounds[2] >= 880) return true
+        val side = classifySide(box.bounds)
+        return side != ChatBubbleSide.LEFT_INBOUND && side != ChatBubbleSide.RIGHT_SELF
+    }
+
     private fun isMergeableChatText(box: VisibleTextBox): Boolean {
         val clean = box.text.trim()
         if (clean.isEmpty()) return false
         if (isNavigationChromeBox(box)) return false
-        if (TIME_BAR_REGEX.matches(clean)) return false
-        if (NEW_MSG_PILL_REGEX.matches(clean)) return false
-        if (SYSTEM_NOTICE_PREFIXES.any { clean.contains(it) }) return false
+        if (isNewMessagePillBox(box)) return false
+        val side = classifySide(box.bounds)
+        if (side == ChatBubbleSide.CENTER_SYSTEM && !isBubbleStructureBox(box)) {
+            if (TIME_BAR_REGEX.matches(clean)) return false
+            if (isStructuredSystemNoticeText(clean)) return false
+        }
         return true
     }
 
@@ -1432,7 +1495,7 @@ object WeChatChatBackfillVerifier {
             .filter { b ->
                 b.bounds[1] >= 148 && b.bounds[3] <= maxBubbleY &&
                     !isNavigationChromeBox(b, maxBubbleY) &&
-                    !NEW_MSG_PILL_REGEX.matches(b.text) &&
+                    !isNewMessagePillBox(b) &&
                     !b.fromEditable
             }
             .sortedWith(compareBy<VisibleTextBox> { it.bounds[1] }.thenBy { it.bounds[0] })
@@ -1452,27 +1515,29 @@ object WeChatChatBackfillVerifier {
         val parsedItems = mutableListOf<ParsedChatItem>()
         var currentSectionTime = ""
         var hasLowConfidenceInbound = false
+        var hasUncertainNoticeOrBubble = false
 
         for (box in messageCandidates) {
             val txt = box.text.trim()
             if (txt.isEmpty()) continue
 
-            if (SYSTEM_NOTICE_PREFIXES.any { txt.contains(it) }) {
-                parsedItems.add(
-                    ParsedChatItem(
-                        text = txt,
-                        side = ChatBubbleSide.CENTER_SYSTEM,
-                        msgType = "system",
-                        sectionTimeHint = currentSectionTime,
-                        bounds = box.bounds.copyOf(),
-                        isSystemNotice = true,
-                    )
-                )
-                continue
-            }
-
             val side = classifySide(box.bounds)
-            if (side == ChatBubbleSide.CENTER_SYSTEM && TIME_BAR_REGEX.matches(txt)) {
+            if (side == ChatBubbleSide.CENTER_SYSTEM && !isBubbleStructureBox(box) && TIME_BAR_REGEX.matches(txt)) {
+                if (box.confidence < 0.70f) {
+                    hasUncertainNoticeOrBubble = true
+                    parsedItems.add(
+                        ParsedChatItem(
+                            text = txt,
+                            side = ChatBubbleSide.AMBIGUOUS,
+                            msgType = "ambiguous",
+                            sectionTimeHint = currentSectionTime,
+                            bounds = box.bounds.copyOf(),
+                            confidence = box.confidence,
+                            hasBubbleContainerProof = box.hasBubbleContainerProof,
+                        )
+                    )
+                    continue
+                }
                 currentSectionTime = txt
                 parsedItems.add(
                     ParsedChatItem(
@@ -1482,6 +1547,22 @@ object WeChatChatBackfillVerifier {
                         sectionTimeHint = currentSectionTime,
                         bounds = box.bounds.copyOf(),
                         isSystemNotice = false,
+                        confidence = box.confidence,
+                    )
+                )
+                continue
+            }
+
+            if (isCenteredSystemNoticeBox(box, side)) {
+                parsedItems.add(
+                    ParsedChatItem(
+                        text = txt,
+                        side = ChatBubbleSide.CENTER_SYSTEM,
+                        msgType = "system",
+                        sectionTimeHint = currentSectionTime,
+                        bounds = box.bounds.copyOf(),
+                        isSystemNotice = true,
+                        confidence = box.confidence,
                     )
                 )
                 continue
@@ -1490,6 +1571,9 @@ object WeChatChatBackfillVerifier {
             if (side == ChatBubbleSide.RIGHT_SELF) {
                 val normText = txt.replace(Regex("\\s+"), " ").trim()
                 if (normText.isNotEmpty()) {
+                    if (box.confidence < 0.70f) {
+                        hasUncertainNoticeOrBubble = true
+                    }
                     parsedItems.add(
                         ParsedChatItem(
                             text = normText,
@@ -1497,6 +1581,8 @@ object WeChatChatBackfillVerifier {
                             msgType = if (normText in NON_TEXT_PLACEHOLDERS) "non_text" else "text",
                             sectionTimeHint = currentSectionTime,
                             bounds = box.bounds.copyOf(),
+                            confidence = box.confidence,
+                            hasBubbleContainerProof = box.hasBubbleContainerProof,
                         )
                     )
                 }
@@ -1504,13 +1590,20 @@ object WeChatChatBackfillVerifier {
             }
 
             if (side != ChatBubbleSide.LEFT_INBOUND) {
+                val normText = txt.replace(Regex("\\s+"), " ").trim()
+                val hasSystemKeyword = SYSTEM_NOTICE_PREFIXES.any { normText.contains(it) }
+                if (box.confidence < 0.70f || isBubbleStructureBox(box) || hasSystemKeyword) {
+                    hasUncertainNoticeOrBubble = true
+                }
                 parsedItems.add(
                     ParsedChatItem(
-                        text = txt.replace(Regex("\\s+"), " ").trim(),
+                        text = normText,
                         side = ChatBubbleSide.AMBIGUOUS,
                         msgType = "ambiguous",
                         sectionTimeHint = currentSectionTime,
                         bounds = box.bounds.copyOf(),
+                        confidence = box.confidence,
+                        hasBubbleContainerProof = box.hasBubbleContainerProof,
                     )
                 )
                 continue
@@ -1542,6 +1635,7 @@ object WeChatChatBackfillVerifier {
             items = parsedItems,
             hasUncertainInboundBoundary = hasUncertainInboundBoundary,
             hasLowConfidenceInbound = hasLowConfidenceInbound,
+            hasUncertainNoticeOrBubble = hasUncertainNoticeOrBubble,
         )
     }
 
@@ -1591,11 +1685,22 @@ object WeChatChatBackfillVerifier {
                 isGroupDetected = parsed.isGroupDetected,
             )
         }
-        if (conservativeManagerMode && parsed.hasLowConfidenceInbound) {
+        if (parsed.hasUncertainNoticeOrBubble) {
+            return ChatBackfillExtractResult(
+                ok = false,
+                errorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                errorReasonZh = "检测到消息气泡与系统通知归属或识字置信度不清，已保守中止提取，请确认画面清晰后重试",
+                targetCustomerName = targetCustomerName,
+                observedHeaderTitle = parsed.observedHeaderTitle,
+                sourceMode = sourceMode,
+                verifiedWechatId = verifiedWechatId,
+            )
+        }
+        if ((conservativeManagerMode || sourceMode == "real_device_ocr") && parsed.hasLowConfidenceInbound) {
             return ChatBackfillExtractResult(
                 ok = false,
                 errorCode = "OCR_LOW_CONFIDENCE",
-                errorReasonZh = "经理指令识字置信度不足，已保守中止提取，请确认画面清晰后重试",
+                errorReasonZh = "识字置信度不足，已保守中止提取，请确认画面清晰后重试",
                 targetCustomerName = targetCustomerName,
                 observedHeaderTitle = parsed.observedHeaderTitle,
                 sourceMode = sourceMode,
