@@ -27,7 +27,7 @@ def _on_bg_event_task_done(task: asyncio.Task[Any]) -> None:
     except asyncio.CancelledError:
         return
     if exc is not None:
-        logger.warning("Background device event task failed: %s", exc)
+        logger.warning("Background device event task failed (error_code=BG_EVENT_TASK_ERROR, exc_type=%s)", type(exc).__name__)
 
 
 @router.websocket("/ws/v1/device")
@@ -283,16 +283,27 @@ async def device_ws_endpoint(
 
             except ValidationError as exc:
                 ws_hub.frames_rejected += 1
-                logger.warning("Device %s sent invalid params for %s: %s", device_id, method, exc.errors()[0] if exc.errors() else exc)
+                err_type = exc.errors()[0].get("type", "validation_error") if exc.errors() else type(exc).__name__
+                logger.warning(
+                    "Device %s sent invalid params for %s (error_code=WS_INVALID_PARAMS, err_type=%s)",
+                    device_id,
+                    method,
+                    err_type,
+                )
                 await _safe_send_error(ws_hub, device_id, req_id, -32602, f"Invalid params for {method}")
             except Exception as exc:
-                logger.warning("Device %s frame handler error for %s: %s", device_id, method, exc)
-                await _safe_send_error(ws_hub, device_id, req_id, -32000, f"Handler error: {exc}")
+                logger.warning(
+                    "Device %s frame handler error for %s (error_code=WS_FRAME_HANDLER_ERROR, exc_type=%s)",
+                    device_id,
+                    method,
+                    type(exc).__name__,
+                )
+                await _safe_send_error(ws_hub, device_id, req_id, -32000, "WS_FRAME_HANDLER_ERROR")
 
     except WebSocketDisconnect:
         logger.info("Device %s disconnected", device_id)
     except Exception as exc:
-        logger.warning("Device %s WS loop error: %s", device_id, exc)
+        logger.warning("Device %s WS loop error (error_code=WS_LOOP_ERROR, exc_type=%s)", device_id, type(exc).__name__)
     finally:
         was_current = await ws_hub.detach(device_id, session_obj)
         # Only mark offline if no newer replacement session has already taken over this device_id
@@ -352,14 +363,18 @@ def _enqueue_live_chat_event(
                     }
                 )
         except Exception as exc:
-            logger.warning("Ordered WECHAT_CHAT_LIVE handler failed for device %s: %s", device_id, exc)
+            logger.warning(
+                "Ordered WECHAT_CHAT_LIVE handler failed for device %s (error_code=LIVE_CHAT_SERVER_ERROR, exc_type=%s)",
+                device_id,
+                type(exc).__name__,
+            )
             if req_id and not acked:
                 await _send_live_ack(
                     {
                         "ok": False,
                         "accepted": False,
                         "error_code": "LIVE_CHAT_SERVER_ERROR",
-                        "error_detail": f"服务端处理实时消息异常，请稍后重试 ({exc})",
+                        "error_detail": "服务端处理实时消息异常，请稍后重试",
                         "recovery_hint": "请稍后重试或重新核验当前联系人",
                     }
                 )

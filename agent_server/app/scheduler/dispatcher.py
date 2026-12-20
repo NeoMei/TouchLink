@@ -233,8 +233,12 @@ class TaskDispatcher:
                 )
                 if wake_subs:
                     self.request_dispatch()
-            except Exception:
-                logger.warning("Failed to ingest NOTIFICATION_RECEIVED for device %s", device_id)
+            except Exception as exc:
+                logger.warning(
+                    "Failed to ingest NOTIFICATION_RECEIVED for device %s (error_code=NOTIFICATION_INGEST_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
         elif event_type == "WECHAT_CHAT_BACKFILL":
             try:
                 from app.services.wechat_cs_channel import record_device_chat_backfill_event
@@ -246,8 +250,16 @@ class TaskDispatcher:
                     ws_hub=self.ws_hub,
                 )
             except Exception as exc:
-                logger.warning("Failed to ingest WECHAT_CHAT_BACKFILL for device %s: %s", device_id, exc)
-                return {"ok": False, "error_code": "BACKFILL_SERVER_ERROR", "error_detail": str(exc)}
+                logger.warning(
+                    "Failed to ingest WECHAT_CHAT_BACKFILL for device %s (error_code=BACKFILL_SERVER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+                return {
+                    "ok": False,
+                    "error_code": "BACKFILL_SERVER_ERROR",
+                    "error_detail": "服务端处理历史补收异常，请稍后重试",
+                }
         elif event_type == "WECHAT_CONTACT_VERIFIED":
             try:
                 from app.services.wechat_cs_channel import record_device_contact_verified_event
@@ -259,8 +271,16 @@ class TaskDispatcher:
                     payload=payload,
                 )
             except Exception as exc:
-                logger.warning("Failed to ingest WECHAT_CONTACT_VERIFIED for device %s: %s", device_id, exc)
-                return {"ok": False, "error_code": "CONTACT_VERIFY_SERVER_ERROR", "error_detail": str(exc)}
+                logger.warning(
+                    "Failed to ingest WECHAT_CONTACT_VERIFIED for device %s (error_code=CONTACT_VERIFY_SERVER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+                return {
+                    "ok": False,
+                    "error_code": "CONTACT_VERIFY_SERVER_ERROR",
+                    "error_detail": "服务端处理联系人核验异常，请稍后重试",
+                }
         elif event_type == "WECHAT_CHAT_LIVE":
             try:
                 from app.services.wechat_cs_channel import record_device_chat_live_event
@@ -275,12 +295,16 @@ class TaskDispatcher:
                     ack_sender=ack_sender,
                 )
             except Exception as exc:
-                logger.warning("Failed to ingest WECHAT_CHAT_LIVE for device %s: %s", device_id, exc)
+                logger.warning(
+                    "Failed to ingest WECHAT_CHAT_LIVE for device %s (error_code=LIVE_CHAT_SERVER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
                 err_res = {
                     "ok": False,
                     "accepted": False,
                     "error_code": "LIVE_CHAT_SERVER_ERROR",
-                    "error_detail": f"服务端处理实时消息失败，请稍后重试 ({exc})",
+                    "error_detail": "服务端处理实时消息失败，请稍后重试",
                     "recovery_hint": "请稍后重试或重新核验当前联系人",
                 }
                 if ack_sender is not None:
@@ -299,8 +323,16 @@ class TaskDispatcher:
                     webhooks=self.webhooks,
                 )
             except Exception as exc:
-                logger.warning("Failed to ingest WECHAT_OPERATOR_COMMAND for device %s: %s", device_id, exc)
-                return {"ok": False, "error_code": "OPERATOR_COMMAND_SERVER_ERROR", "error_detail": str(exc)}
+                logger.warning(
+                    "Failed to ingest WECHAT_OPERATOR_COMMAND for device %s (error_code=OPERATOR_COMMAND_SERVER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+                return {
+                    "ok": False,
+                    "error_code": "OPERATOR_COMMAND_SERVER_ERROR",
+                    "error_detail": "服务端处理经理指令异常，请稍后重试",
+                }
         return None
 
     async def _scheduler_loop(self) -> None:

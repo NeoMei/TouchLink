@@ -1796,37 +1796,61 @@ async def execute_idempotent_outbound_send(
             err_code = "DEVICE_BUSY"
             err_detail = f"设备 {dev_id} 当前正被占用，请稍后重试"
         elif ":" in msg:
-            err_code, err_detail = msg.split(":", 1)
-            err_detail = err_detail.strip()
+            cand_code, cand_detail = msg.split(":", 1)
+            cand_code = cand_code.strip()
+            if re.fullmatch(r"[A-Z][A-Z0-9_]{2,48}", cand_code):
+                err_code = cand_code
+                err_detail = cand_detail.strip()
+            else:
+                err_code = "DEVICE_EXEC_ERROR"
+                err_detail = "设备执行阶段异常，请稍后重试"
         else:
             err_code = "DEVICE_EXEC_ERROR"
-            err_detail = msg
+            err_detail = "设备执行阶段异常，请稍后重试"
+        logger.warning(
+            "Outbound send runtime error sub=%s error_code=%s exc_type=%s",
+            sub.id,
+            err_code,
+            type(exc).__name__,
+        )
         if tap_sent and final_status not in ("ui_displayed", "failed"):
             final_status = "unknown"
             final_conf = "unknown"
             err_code = "SEND_RESULT_UNKNOWN"
     except RpcCallError as exc:
+        logger.warning(
+            "Outbound send RPC error sub=%s error_code=%s exc_type=%s",
+            sub.id,
+            "SEND_RESULT_UNKNOWN" if tap_sent else "DEVICE_RPC_ERROR",
+            type(exc).__name__,
+        )
         if tap_sent:
             final_status = "unknown"
             final_conf = "unknown"
             err_code = "SEND_RESULT_UNKNOWN"
-            err_detail = f"发送阶段连接异常({exc})，结果未知，禁止盲目重发"
+            err_detail = "发送阶段连接异常，结果未知，禁止盲目重发"
         else:
             final_status = "failed"
             final_conf = "failed"
             err_code = "DEVICE_RPC_ERROR"
-            err_detail = str(exc)
+            err_detail = "设备通信异常，未能完成发送"
     except Exception as exc:
+        logger.warning(
+            "Outbound send unexpected error sub=%s error_code=%s exc_type=%s",
+            sub.id,
+            "SEND_RESULT_UNKNOWN" if tap_sent else "INTERNAL_SEND_ERROR",
+            type(exc).__name__,
+        )
         if tap_sent:
             final_status = "unknown"
             final_conf = "unknown"
             err_code = "SEND_RESULT_UNKNOWN"
-            err_detail = f"发送阶段异常({exc})，结果未知，禁止盲目重发"
+            err_detail = "发送阶段异常，结果未知，禁止盲目重发"
         else:
             final_status = "failed"
             final_conf = "failed"
             err_code = "INTERNAL_SEND_ERROR"
-            err_detail = str(exc)
+            err_detail = "服务端发送处理异常，请稍后重试"
 
     if safety_pause_needed:
         await _escalate_safety_pause(
@@ -2025,10 +2049,11 @@ async def record_device_chat_backfill_event(
             "error_detail": "目标单聊客户名无效或包含群聊人数标记",
         }
     if header_title and header_title != cname:
+        logger.warning("WECHAT_CHAT_BACKFILL rejected device=%s error_code=CHAT_TITLE_MISMATCH", device_id)
         return {
             "ok": False,
             "error_code": "CHAT_TITLE_MISMATCH",
-            "error_detail": f"顶部标题「{header_title}」与指定私聊「{cname}」不匹配",
+            "error_detail": "顶部聊天标题与指定私聊客户不匹配，已拒绝补收",
         }
 
     verified_wxid = str(payload.get("verified_wechat_id") or "").strip()
@@ -2095,10 +2120,11 @@ async def record_device_chat_backfill_event(
         if exp_wxid and exp_wxid != verified_wxid:
             if ws_hub is not None:
                 ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
+            logger.warning("WECHAT_CHAT_BACKFILL rejected device=%s error_code=IN_APP_ACCOUNT_SWITCHED", device_id)
             return {
                 "ok": False,
                 "error_code": "IN_APP_ACCOUNT_SWITCHED",
-                "error_detail": f"设备核验微信号「{verified_wxid}」与绑定客服微信号「{exp_wxid}」不符",
+                "error_detail": "设备核验主微信号与绑定客服微信号不符，已拒绝补收",
             }
 
         dev_row = await session.get(Device, device_id)
@@ -2121,10 +2147,20 @@ async def record_device_chat_backfill_event(
                 stable_contact_id=req_stable_id if req_is_verified_cand else "",
                 verified_stable_contact=req_is_verified_cand,
             )
-        except AmbiguousCustomerError as exc:
-            return {"ok": False, "error_code": "AMBIGUOUS_CUSTOMER", "error_detail": str(exc)}
-        except CustomerIdentityConflictError as exc:
-            return {"ok": False, "error_code": "STABLE_CONTACT_COLLISION", "error_detail": str(exc)}
+        except AmbiguousCustomerError:
+            logger.warning("WECHAT_CHAT_BACKFILL rejected device=%s error_code=AMBIGUOUS_CUSTOMER", device_id)
+            return {
+                "ok": False,
+                "error_code": "AMBIGUOUS_CUSTOMER",
+                "error_detail": "存在同名客户记录，禁止按昵称补收，请先完成联系人微信号核验",
+            }
+        except CustomerIdentityConflictError:
+            logger.warning("WECHAT_CHAT_BACKFILL rejected device=%s error_code=STABLE_CONTACT_COLLISION", device_id)
+            return {
+                "ok": False,
+                "error_code": "STABLE_CONTACT_COLLISION",
+                "error_detail": "客户稳定微信号与既有档案冲突，已拒绝补收",
+            }
         cur_bv = int(sub.binding_version or 1)
         contact_verified = (
             not simulated
@@ -2218,6 +2254,7 @@ async def record_device_chat_backfill_event(
             else:
                 deduped += 1
 
+        wxid_hash = hashlib.sha256(verified_wxid.encode("utf-8")).hexdigest()[:12]
         record_audit_log(
             session,
             sub=sub,
@@ -2227,7 +2264,7 @@ async def record_device_chat_backfill_event(
             incoming_text=sample_text,
             action_taken="chat_history_backfill",
             action_detail=(
-                f"source_mode={source_mode}; consent={consent_mode}; wxid={verified_wxid}; "
+                f"source_mode={source_mode}; consent={consent_mode}; wxid_hash={wxid_hash}; "
                 f"ingested={ingested}; deduped={deduped}; skipped_outbound={skipped_outbound}"
             ),
             status="recorded_history_only",
@@ -2261,33 +2298,32 @@ async def record_device_contact_verified_event(
     from app.db.models import WeChatCsOperatorPairing
     from app.services.wechat_operator_relay import get_operator_relay_config, serialize_operator_pairing
 
+    def _ctv_reject(code: str, detail: str) -> dict[str, Any]:
+        logger.warning("WECHAT_CONTACT_VERIFIED rejected device=%s error_code=%s", device_id, code)
+        return {
+            "ok": False,
+            "error_code": code,
+            "error_detail": detail,
+        }
+
     clone_slot = str(payload.get("clone_slot") or payload.get("wechat_clone_slot") or "").strip().lower()
     raw_uid = payload.get("android_user_id")
     android_uid = int(raw_uid) if isinstance(raw_uid, (int, float)) or (isinstance(raw_uid, str) and raw_uid.strip().isdigit()) else 0
     is_clone = bool(payload.get("is_clone", False))
     if clone_slot != "primary" or android_uid > 0 or is_clone:
-        return {
-            "ok": False,
-            "error_code": "CLONE_SLOT_FORBIDDEN",
-            "error_detail": "分身或非主用户槽位(u999)禁止提交联系人核验证据",
-        }
+        return _ctv_reject("CLONE_SLOT_FORBIDDEN", "分身或非主用户槽位(u999)禁止提交联系人核验证据")
 
     role = str(payload.get("role") or "customer").strip().lower()
     if role not in ("customer", "manager", "operator"):
-        return {
-            "ok": False,
-            "error_code": "INVALID_CONTACT_ROLE",
-            "error_detail": f"不支持的核验角色 ({role})",
-        }
+        return _ctv_reject("INVALID_CONTACT_ROLE", "不支持的核验角色")
     live_role = "operator" if role in ("manager", "operator") else "customer"
 
     source_proof = str(payload.get("source_proof") or "").strip()
     if source_proof not in CONTACT_PROFILE_PROOF_TO_LIVE_PROOF:
-        return {
-            "ok": False,
-            "error_code": "INVALID_SOURCE_PROOF",
-            "error_detail": "联系人核验必须来自主微信个人资料页实证 (a11y_contact_profile 或 media_projection_contact_profile)",
-        }
+        return _ctv_reject(
+            "INVALID_SOURCE_PROOF",
+            "联系人核验必须来自主微信个人资料页实证 (a11y_contact_profile 或 media_projection_contact_profile)",
+        )
     consent_ok, consent_code, consent_detail = validate_screen_consent_and_source_mode(
         payload,
         expected_ocr=(source_proof == "media_projection_contact_profile"),
@@ -2296,72 +2332,36 @@ async def record_device_contact_verified_event(
         ),
     )
     if not consent_ok:
-        return {
-            "ok": False,
-            "error_code": consent_code,
-            "error_detail": consent_detail,
-        }
+        return _ctv_reject(consent_code, consent_detail)
 
     if payload.get("stable_contact_id_verified") is not True:
-        return {
-            "ok": False,
-            "error_code": "STABLE_CONTACT_UNVERIFIED",
-            "error_detail": "缺少 stable_contact_id_verified=true 实证标志",
-        }
+        return _ctv_reject("STABLE_CONTACT_UNVERIFIED", "缺少 stable_contact_id_verified=true 实证标志")
 
     verified_wxid = str(payload.get("verified_wechat_id") or "").strip()
     if not verified_wxid:
-        return {
-            "ok": False,
-            "error_code": "WECHAT_PRIMARY_UNVERIFIED",
-            "error_detail": "缺少主微信(u0)「我」页微信号核验凭证",
-        }
+        return _ctv_reject("WECHAT_PRIMARY_UNVERIFIED", "缺少主微信(u0)「我」页微信号核验凭证")
 
     display_name = str(payload.get("contact_display_name") or "").strip()
     if not display_name or display_name in ("微信", "WeChat") or re.search(r"[\(（]\d+[\)）]$", display_name):
-        return {
-            "ok": False,
-            "error_code": "INVALID_CONTACT_DISPLAY_NAME",
-            "error_detail": "私聊联系人显示名无效或疑似群聊",
-        }
+        return _ctv_reject("INVALID_CONTACT_DISPLAY_NAME", "私聊联系人显示名无效或疑似群聊")
 
     pairing_code = str(payload.get("pairing_code") or "").strip().upper()
     stable_id = str(payload.get("stable_contact_id") or "").strip()
     if not is_valid_wechat_id(stable_id):
-        return {
-            "ok": False,
-            "error_code": "STABLE_CONTACT_EVIDENCE_MISSING",
-            "error_detail": "缺少完整合法的联系人微信号（禁止使用遮挡号、昵称或空值）",
-        }
+        return _ctv_reject("STABLE_CONTACT_EVIDENCE_MISSING", "缺少完整合法的联系人微信号（禁止使用遮挡号、昵称或空值）")
     if stable_id == verified_wxid:
-        return {
-            "ok": False,
-            "error_code": "CONTACT_IS_SELF_ACCOUNT",
-            "error_detail": "对方微信号与客服自身微信号相同，禁止自核验",
-        }
+        return _ctv_reject("CONTACT_IS_SELF_ACCOUNT", "对方微信号与客服自身微信号相同，禁止自核验")
     if pairing_code and stable_id.lower() == pairing_code.lower():
-        return {
-            "ok": False,
-            "error_code": "STABLE_CONTACT_EVIDENCE_INVALID",
-            "error_detail": "严禁用配对码代替稳定联系人微信号",
-        }
+        return _ctv_reject("STABLE_CONTACT_EVIDENCE_INVALID", "严禁用配对码代替稳定联系人微信号")
 
     sess = ws_hub.get_session(device_id) if ws_hub is not None else None
     if sess is None or not sess.registered:
-        return {
-            "ok": False,
-            "error_code": "DEVICE_OFFLINE",
-            "error_detail": "设备未通过已认证 WebSocket 在线注册，拒绝核验证据",
-        }
+        return _ctv_reject("DEVICE_OFFLINE", "设备未通过已认证 WebSocket 在线注册，拒绝核验证据")
 
     async with db.session_factory() as session:
         dev_row = await session.get(Device, device_id)
         if is_simulated_device(dev_row, ws_hub, device_id):
-            return {
-                "ok": False,
-                "error_code": "SIMULATED_IDENTITY_FORBIDDEN",
-                "error_detail": "模拟测试设备严禁升级为真机已核验身份 (verified_device)",
-            }
+            return _ctv_reject("SIMULATED_IDENTITY_FORBIDDEN", "模拟测试设备严禁升级为真机已核验身份 (verified_device)")
 
         subs = list(
             (
@@ -2392,10 +2392,11 @@ async def record_device_contact_verified_event(
             }
         if exp_wxid != verified_wxid:
             ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
+            logger.warning("WECHAT_CONTACT_VERIFIED rejected device=%s error_code=IN_APP_ACCOUNT_SWITCHED", device_id)
             return {
                 "ok": False,
                 "error_code": "IN_APP_ACCOUNT_SWITCHED",
-                "error_detail": f"设备核验微信号「{verified_wxid}」与当前绑定客服微信号「{exp_wxid}」不符",
+                "error_detail": "设备核验主微信号与当前绑定客服微信号不符，请切回绑定账号后重新核验",
             }
 
         cur_bv = int(sub.binding_version or 1)
@@ -2480,10 +2481,11 @@ async def record_device_contact_verified_event(
                 )
             ).scalar_one_or_none()
             if collision is not None:
+                logger.warning("WECHAT_CONTACT_VERIFIED rejected device=%s error_code=STABLE_CONTACT_COLLISION", device_id)
                 return {
                     "ok": False,
                     "error_code": "STABLE_CONTACT_COLLISION",
-                    "error_detail": f"微信号 {stable_id} 已绑定给客户「{collision.customer_name}」，与「{display_name}」冲突",
+                    "error_detail": "该联系人微信号已绑定给其他客户档案，与当前显示名冲突，请先核对客户记录",
                 }
             cust = await get_or_create_customer(
                 session,
@@ -2615,6 +2617,7 @@ async def record_device_contact_verified_event(
             },
             occurred_at=now,
         )
+        stable_hash = hashlib.sha256(stable_id.encode("utf-8")).hexdigest()[:12]
         record_audit_log(
             session,
             sub=sub,
@@ -2622,7 +2625,7 @@ async def record_device_contact_verified_event(
             device_id=device_id,
             customer_name=display_name,
             action_taken=f"contact_verified:{role}",
-            action_detail=f"stable_contact_id={stable_id}; slot={cur_slot}; bv={cur_bv}; proof={source_proof}",
+            action_detail=f"stable_contact_hash={stable_hash}; slot={cur_slot}; bv={cur_bv}; proof={source_proof}",
             status="verified_device",
         )
         await session.commit()
@@ -2735,6 +2738,7 @@ async def record_device_chat_live_event(
     )
 
     async def _finish_reject(code: str, detail: str, recovery_hint: str = "") -> dict[str, Any]:
+        logger.warning("WECHAT_CHAT_LIVE rejected device=%s error_code=%s", device_id, code)
         res = _live_chat_reject(code, detail, recovery_hint)
         if ack_sender is not None:
             await ack_sender(res)
@@ -2896,7 +2900,7 @@ async def record_device_chat_live_event(
             ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
             return await _finish_reject(
                 "IN_APP_ACCOUNT_SWITCHED",
-                f"当前主微信号（{verified_wxid}）与订阅绑定主微信号（{exp_wxid or '未配置'}）不符，登录状态已重置，请重新核验",
+                "当前主微信号与订阅绑定主微信号不符，登录状态已重置，请重新核验",
             )
 
         cur_bv = int(sub.binding_version or 1)
@@ -2983,6 +2987,7 @@ async def record_device_chat_live_event(
                     "role": "customer",
                     "customer_id": cust.id,
                     "customer_ref": f"stable:{stable_id}",
+                    "source_proof": live_source_proof,
                     "seq": int(existing.seq),
                     "event": serialize_inbound_event(existing),
                 }
@@ -3050,22 +3055,30 @@ async def record_device_chat_live_event(
                 "role": "customer",
                 "customer_id": cust.id,
                 "customer_ref": f"stable:{stable_id}",
+                "source_proof": live_source_proof,
                 "seq": int(ev.seq),
                 "event": serialize_inbound_event(ev),
             }
             if ack_sender is not None:
                 await ack_sender(ack_res)
             if should_forward:
-                await forward_customer_inbound_to_operator(
-                    db,
-                    ws_hub,
-                    sub_id=sub.id,
-                    customer_id=cust.id,
-                    customer_name=cust.customer_name,
-                    incoming_text=content_text,
-                    inbound_seq=int(ev.seq),
-                    deliver_to_device=True,
-                )
+                try:
+                    await forward_customer_inbound_to_operator(
+                        db,
+                        ws_hub,
+                        sub_id=sub.id,
+                        customer_id=cust.id,
+                        customer_name=cust.customer_name,
+                        incoming_text=content_text,
+                        inbound_seq=int(ev.seq),
+                        deliver_to_device=True,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Forward customer inbound to operator failed sub=%s error_code=OPERATOR_FORWARD_ERROR exc_type=%s",
+                        sub.id,
+                        type(exc).__name__,
+                    )
             return ack_res
 
         if (

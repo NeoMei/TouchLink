@@ -2661,26 +2661,28 @@ async def record_device_operator_command_event(
         validate_screen_consent_and_source_mode,
     )
 
+    def _op_cmd_reject(code: str, detail: str) -> dict[str, Any]:
+        logger.warning("WECHAT_OPERATOR_COMMAND rejected device=%s error_code=%s", device_id, code)
+        return {
+            "ok": False,
+            "status": "rejected",
+            "error_code": code,
+            "detail": detail,
+        }
+
     clone_slot = str(payload.get("clone_slot") or payload.get("wechat_clone_slot") or "").strip().lower()
     raw_uid = payload.get("android_user_id")
     android_uid = int(raw_uid) if isinstance(raw_uid, (int, float)) or (isinstance(raw_uid, str) and raw_uid.strip().isdigit()) else 0
     is_clone = bool(payload.get("is_clone", False))
     if clone_slot != "primary" or android_uid > 0 or is_clone:
-        return {
-            "ok": False,
-            "status": "rejected",
-            "error_code": "CLONE_SLOT_FORBIDDEN",
-            "detail": "分身或非主用户槽位(u999)严禁执行经理中继命令",
-        }
+        return _op_cmd_reject("CLONE_SLOT_FORBIDDEN", "分身或非主用户槽位(u999)严禁执行经理中继命令")
 
     source_proof = str(payload.get("source_proof") or "").strip()
     if source_proof not in CONTACT_PROFILE_PROOF_TO_LIVE_PROOF:
-        return {
-            "ok": False,
-            "status": "rejected",
-            "error_code": "INVALID_SOURCE_PROOF",
-            "detail": "真机经理命令必须携带有效的联系人资料页实证 (a11y_contact_profile 或 media_projection_contact_profile)",
-        }
+        return _op_cmd_reject(
+            "INVALID_SOURCE_PROOF",
+            "真机经理命令必须携带有效的联系人资料页实证 (a11y_contact_profile 或 media_projection_contact_profile)",
+        )
     consent_ok, consent_code, consent_detail = validate_screen_consent_and_source_mode(
         payload,
         expected_ocr=(source_proof == "media_projection_contact_profile"),
@@ -2689,49 +2691,24 @@ async def record_device_operator_command_event(
         ),
     )
     if not consent_ok:
-        return {
-            "ok": False,
-            "status": "rejected",
-            "error_code": consent_code,
-            "detail": consent_detail,
-        }
+        return _op_cmd_reject(consent_code, consent_detail)
 
     stable_id = str(payload.get("stable_contact_id") or "").strip()
     if payload.get("stable_contact_id_verified") is not True or not is_valid_wechat_id(stable_id):
-        return {
-            "ok": False,
-            "status": "rejected",
-            "error_code": "STABLE_CONTACT_ID_UNKNOWN",
-            "detail": "缺少已核实经理稳定微信号，未知状态阻止执行",
-        }
+        return _op_cmd_reject("STABLE_CONTACT_ID_UNKNOWN", "缺少已核实经理稳定微信号，未知状态阻止执行")
 
     verified_wxid = str(payload.get("verified_wechat_id") or "").strip()
     if not verified_wxid:
-        return {
-            "ok": False,
-            "status": "rejected",
-            "error_code": "WECHAT_PRIMARY_UNVERIFIED",
-            "detail": "缺少主微信(u0)「我」页微信号核验凭证",
-        }
+        return _op_cmd_reject("WECHAT_PRIMARY_UNVERIFIED", "缺少主微信(u0)「我」页微信号核验凭证")
 
     sess = ws_hub.get_session(device_id) if ws_hub is not None else None
     if sess is None or not sess.registered:
-        return {
-            "ok": False,
-            "status": "rejected",
-            "error_code": "DEVICE_OFFLINE",
-            "detail": "设备未通过已认证 WebSocket 注册，拒绝经理命令",
-        }
+        return _op_cmd_reject("DEVICE_OFFLINE", "设备未通过已认证 WebSocket 注册，拒绝经理命令")
 
     async with db.session_factory() as session:
         dev_row = await session.get(Device, device_id)
         if is_simulated_device(dev_row, ws_hub, device_id):
-            return {
-                "ok": False,
-                "status": "rejected",
-                "error_code": "SIMULATED_IDENTITY_FORBIDDEN",
-                "detail": "模拟测试设备禁止上报真机已核验经理命令",
-            }
+            return _op_cmd_reject("SIMULATED_IDENTITY_FORBIDDEN", "模拟测试设备禁止上报真机已核验经理命令")
         subs = list(
             (
                 await session.execute(
@@ -2746,20 +2723,10 @@ async def record_device_operator_command_event(
         )
         matched = [s for s in subs if (s.wechat_clone_slot or "primary") == "primary"]
         if not matched:
-            return {
-                "ok": False,
-                "status": "rejected",
-                "error_code": "DEVICE_SUBSCRIPTION_NOT_FOUND",
-                "detail": f"未找到绑定设备 {device_id} (primary) 的有效客服订阅",
-            }
+            return _op_cmd_reject("DEVICE_SUBSCRIPTION_NOT_FOUND", f"未找到绑定设备 {device_id} (primary) 的有效客服订阅")
         sub = matched[0]
         if (sub.wechat_id or "").strip() != verified_wxid:
-            return {
-                "ok": False,
-                "status": "rejected",
-                "error_code": "IN_APP_ACCOUNT_SWITCHED",
-                "detail": "设备核验主微信号与绑定客服微信号不符",
-            }
+            return _op_cmd_reject("IN_APP_ACCOUNT_SWITCHED", "设备核验主微信号与绑定客服微信号不符")
 
     return await handle_operator_message_event(
         db,

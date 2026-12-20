@@ -212,7 +212,11 @@ class DeviceWsHub:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        logger.warning("Ordered session job failed for device %s: %s", device_id, exc)
+                        logger.warning(
+                            "Ordered session job failed for device %s (error_code=ORDERED_SESSION_JOB_ERROR, exc_type=%s)",
+                            device_id,
+                            type(exc).__name__,
+                        )
                     finally:
                         q.task_done()
 
