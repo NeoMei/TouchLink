@@ -29,6 +29,8 @@ class DeviceSession:
     connected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_seen: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     registered: bool = False
+    authenticated: bool = True
+    auth_token_hash: str = ""
     supports_wechat_managed_profile: bool = False
     monitor_platform: str = ""
     monitor_version: str = ""
@@ -66,7 +68,14 @@ class DeviceWsHub:
         self.rpc_timeouts: int = 0
         self.frames_rejected: int = 0
 
-    async def attach(self, device_id: str, websocket: WebSocket) -> DeviceSession:
+    async def attach(
+        self,
+        device_id: str,
+        websocket: WebSocket,
+        *,
+        authenticated: bool = True,
+        auth_token_hash: str = "",
+    ) -> DeviceSession:
         async with self._lock:
             old = self._sessions.pop(device_id, None)
             if old is not None:
@@ -78,7 +87,12 @@ class DeviceWsHub:
                     )
                 except Exception:
                     pass
-            sess = DeviceSession(device_id=device_id, websocket=websocket)
+            sess = DeviceSession(
+                device_id=device_id,
+                websocket=websocket,
+                authenticated=authenticated,
+                auth_token_hash=auth_token_hash,
+            )
             self._sessions[device_id] = sess
             return sess
 
@@ -133,23 +147,26 @@ class DeviceWsHub:
         reset_reason: str = "",
         min_free_heap: int = -1,
         supports_wechat_managed_profile: bool | None = None,
-    ) -> None:
+        session: DeviceSession | None = None,
+    ) -> bool:
         sess = self._sessions.get(device_id)
-        if sess is not None:
-            sess.registered = True
-            if supports_wechat_managed_profile is not None:
-                sess.supports_wechat_managed_profile = bool(supports_wechat_managed_profile)
-            sess.protocol_version = protocol_version or "1.0"
-            if supported_methods is not None:
-                sess.supported_methods = list(supported_methods)
-            sess.firmware_version = firmware_version
-            sess.reset_reason = reset_reason
-            sess.min_free_heap = min_free_heap
-            sess.last_seen = datetime.now(timezone.utc)
-            sess.last_db_flush_mono = time.monotonic()
-            ev = self._reconnect_events.get(device_id)
-            if ev is not None:
-                ev.set()
+        if sess is None or (session is not None and sess is not session):
+            return False
+        sess.registered = True
+        if supports_wechat_managed_profile is not None:
+            sess.supports_wechat_managed_profile = bool(supports_wechat_managed_profile)
+        sess.protocol_version = protocol_version or "1.0"
+        if supported_methods is not None:
+            sess.supported_methods = list(supported_methods)
+        sess.firmware_version = firmware_version
+        sess.reset_reason = reset_reason
+        sess.min_free_heap = min_free_heap
+        sess.last_seen = datetime.now(timezone.utc)
+        sess.last_db_flush_mono = time.monotonic()
+        ev = self._reconnect_events.get(device_id)
+        if ev is not None:
+            ev.set()
+        return True
 
     async def wait_for_reconnect(self, device_id: str, timeout_sec: float) -> bool:
         """Waits up to timeout_sec for device_id to reconnect and finish registration."""
@@ -167,10 +184,40 @@ class DeviceWsHub:
         except asyncio.TimeoutError:
             return False
 
-    def touch(self, device_id: str) -> None:
+    def touch(self, device_id: str, *, session: DeviceSession | None = None) -> None:
         sess = self._sessions.get(device_id)
-        if sess is not None:
+        if sess is not None and (session is None or sess is session):
             sess.last_seen = datetime.now(timezone.utc)
+
+    async def send_session_raw(
+        self,
+        session: DeviceSession,
+        payload: dict[str, Any],
+        *,
+        require_registered: bool = False,
+        timeout: float | None = None,
+    ) -> bool:
+        if self._sessions.get(session.device_id) is not session:
+            return False
+        if not session.authenticated or (require_registered and not session.registered):
+            return False
+        send_timeout = timeout if timeout is not None else settings.ws_send_timeout_sec
+        try:
+            async with session.send_lock:
+                if self._sessions.get(session.device_id) is not session:
+                    return False
+                if not session.authenticated or (require_registered and not session.registered):
+                    return False
+                await asyncio.wait_for(session.websocket.send_json(payload), timeout=send_timeout)
+            return True
+        except asyncio.TimeoutError as exc:
+            self.rpc_timeouts += 1
+            logger.warning("WS send timed out for device %s after %.1fs; closing socket", session.device_id, send_timeout)
+            try:
+                await session.websocket.close(code=4408, reason="Send timeout")
+            except Exception:
+                pass
+            raise RpcCallError(f"Device {session.device_id} send timed out", code=-32010) from exc
 
     async def send_raw(self, device_id: str, payload: dict[str, Any], timeout: float | None = None) -> None:
         sess = self._sessions.get(device_id)
@@ -233,9 +280,9 @@ class DeviceWsHub:
         finally:
             sess.pending_rpcs.pop(req_id, None)
 
-    def resolve_response(self, device_id: str, frame: dict[str, Any]) -> bool:
+    def resolve_response(self, device_id: str, frame: dict[str, Any], *, session: DeviceSession | None = None) -> bool:
         sess = self._sessions.get(device_id)
-        if sess is None:
+        if sess is None or (session is not None and sess is not session):
             return False
         req_id = frame.get("id")
         if not req_id or req_id not in sess.pending_rpcs:

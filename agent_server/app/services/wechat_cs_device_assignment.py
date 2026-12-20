@@ -8,6 +8,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.security import constant_time_equals
 from app.db.models import (
     Device,
     ServiceSubscription,
@@ -22,11 +23,7 @@ from app.services.wechat_cs_superbots import is_valid_wechat_id, reconcile_activ
 
 MANAGED_PROFILE_CAPABILITY = "wechat_managed_profile_v1"
 SHARED_POOL_NAMES = {"shared", "public", "shared_pool"}
-SYNC_NOTICE_TEXT = (
-    "仅下发本机已绑定的主微信客服配置（微信号、昵称、实例标识与绑定版本），"
-    "独立于手机 App 个人登录；绝不续签登录态、不授予账号访问权、不下发任何密钥或 token。"
-    "设备收到该配置不代表微信身份已核实。"
-)
+SYNC_NOTICE_TEXT = "只把当前客服微信的资料同步给绑定手机，不共享个人账号或登录凭据。"
 
 
 def _as_utc(dt: datetime | None) -> datetime | None:
@@ -35,15 +32,6 @@ def _as_utc(dt: datetime | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt
-
-
-def _mask_wechat_id(raw: str) -> str:
-    val = (raw or "").strip()
-    if len(val) >= 5:
-        return f"{val[:2]}***{val[-2:]}"
-    if val:
-        return "***"
-    return ""
 
 
 def _validate_assignment_device(
@@ -440,10 +428,7 @@ async def enable_managed_device_assignment(
             sub=sub,
             actor="human_operator",
             action_taken="managed_device_sync_enabled",
-            action_detail=(
-                f"已授权同步本机主微信客服配置至受管手机 {dev_id}"
-                f"（微信号={_mask_wechat_id(sub.wechat_id)}，绑定版本=v{ver}，不含登录态或凭据）"
-            ),
+            action_detail=f"已允许向受管手机 {dev_id} 同步主微信资料",
             status="replied",
         )
         try:
@@ -500,7 +485,7 @@ async def disable_managed_device_assignment(
                 sub=sub,
                 actor="human_operator",
                 action_taken="managed_device_sync_disabled",
-                action_detail=f"管理员已停止向受管手机 {sub.bound_device_id or '未绑定'} 同步主微信客服配置",
+                action_detail=f"已停止向受管手机 {sub.bound_device_id or '未绑定'} 同步主微信资料",
                 status="replied",
             )
         elig = await evaluate_device_assignment_eligibility(session, user=user, sub=sub, now=now)
@@ -512,6 +497,7 @@ async def resolve_device_managed_profile(
     session: AsyncSession,
     *,
     device_id: str,
+    expected_token_hash: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     cur = _as_utc(now) or utcnow()
@@ -541,6 +527,9 @@ async def resolve_device_managed_profile(
         row.disabled_at = cur
         row.updated_at = cur
         await session.flush()
+        return {"enabled": False}
+
+    if expected_token_hash is not None and not constant_time_equals(dev.token_hash, expected_token_hash):
         return {"enabled": False}
 
     row = await reconcile_assignment_for_sub(session, sub=sub, now=cur)

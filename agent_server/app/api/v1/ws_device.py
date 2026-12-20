@@ -44,7 +44,12 @@ async def device_ws_endpoint(
             return
 
     await websocket.accept()
-    session_obj = await ws_hub.attach(device_id, websocket)
+    session_obj = await ws_hub.attach(
+        device_id,
+        websocket,
+        authenticated=True,
+        auth_token_hash=dev.token_hash,
+    )
     logger.info("Device %s connected via Reverse WebSocket", device_id)
 
     try:
@@ -71,34 +76,40 @@ async def device_ws_endpoint(
                 frame = json.loads(raw_text)
             except json.JSONDecodeError:
                 ws_hub.frames_rejected += 1
-                await _safe_send_error(ws_hub, device_id, None, -32700, "Parse error: invalid JSON")
+                await _safe_send_error(ws_hub, session_obj, None, -32700, "Parse error: invalid JSON")
                 continue
 
             if not isinstance(frame, dict):
                 ws_hub.frames_rejected += 1
                 continue
 
-            ws_hub.touch(device_id)
+            if ws_hub.get_session(device_id) is not session_obj:
+                break
+
+            ws_hub.touch(device_id, session=session_obj)
             method = frame.get("method")
             req_id = frame.get("id")
 
             # RPC response to a server-initiated call
             if not method and req_id:
-                ws_hub.resolve_response(device_id, frame)
+                ws_hub.resolve_response(device_id, frame, session=session_obj)
                 continue
 
             params = frame.get("params") or {}
             if not isinstance(params, dict):
                 ws_hub.frames_rejected += 1
-                await _safe_send_error(ws_hub, device_id, req_id, -32602, "Invalid params: expected object")
+                await _safe_send_error(ws_hub, session_obj, req_id, -32602, "Invalid params: expected object")
                 continue
 
             try:
                 if method == "device.register":
                     reg = DeviceRegisterParams.model_validate(params)
+                    auth_ok = True
                     async with db.session_factory() as db_sess:
                         dev_row = await db_sess.get(Device, device_id)
-                        if dev_row is not None:
+                        if dev_row is None or not constant_time_equals(dev_row.token_hash, session_obj.auth_token_hash):
+                            auth_ok = False
+                        elif ws_hub.get_session(device_id) is session_obj:
                             dev_row.pool_name = reg.pool_name or dev_row.pool_name
                             dev_row.device_type = infer_device_type(
                                 reg.device_type,
@@ -128,6 +139,12 @@ async def device_ws_endpoint(
                             dev_row.last_heartbeat_at = utcnow()
                             await db_sess.commit()
 
+                    if not auth_ok:
+                        await websocket.close(code=4401, reason="Unauthorized device credentials")
+                        break
+                    if ws_hub.get_session(device_id) is not session_obj:
+                        break
+
                     try:
                         from app.services.wechat_cs_channel import record_device_connection_change
 
@@ -136,7 +153,7 @@ async def device_ws_endpoint(
                         logger.warning("Failed to record reconnect event for device %s", device_id)
 
                     supports_managed = MANAGED_PROFILE_CAPABILITY in (reg.capabilities or [])
-                    ws_hub.mark_registered(
+                    if not ws_hub.mark_registered(
                         device_id,
                         protocol_version=reg.protocol_version,
                         supported_methods=reg.supported_methods,
@@ -144,7 +161,9 @@ async def device_ws_endpoint(
                         reset_reason=reg.reset_reason,
                         min_free_heap=reg.min_free_heap,
                         supports_wechat_managed_profile=supports_managed,
-                    )
+                        session=session_obj,
+                    ):
+                        break
                     if req_id:
                         reg_result: dict[str, object] = {
                             "ok": True,
@@ -157,22 +176,28 @@ async def device_ws_endpoint(
                                 reg_result["wechat_managed_profile"] = await resolve_device_managed_profile(
                                     mp_sess,
                                     device_id=device_id,
+                                    expected_token_hash=session_obj.auth_token_hash,
                                 )
                                 await mp_sess.commit()
-                        await ws_hub.send_raw(
-                            device_id,
+                        sent = await ws_hub.send_session_raw(
+                            session_obj,
                             {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
                                 "result": reg_result,
                             },
+                            require_registered=True,
                         )
+                        if not sent:
+                            break
                     # Non-blocking wake-up so WS receive loop never stalls waiting on DB/scheduler
                     dispatcher.request_dispatch()
 
                 elif method == "device.heartbeat":
+                    if ws_hub.get_session(device_id) is not session_obj:
+                        break
                     if not session_obj.registered:
-                        await _safe_send_error(ws_hub, device_id, req_id, -32002, "Device not registered")
+                        await _safe_send_error(ws_hub, session_obj, req_id, -32002, "Device not registered")
                         continue
                     hb = DeviceHeartbeatParams.model_validate(params)
                     if (ws_hub.on_usage and session_obj.registered and "app_usage" in params
@@ -238,36 +263,44 @@ async def device_ws_endpoint(
                             dispatcher.request_dispatch()
 
                     if req_id:
+                        if ws_hub.get_session(device_id) is not session_obj or not session_obj.registered:
+                            break
                         hb_result: dict[str, object] = {"ok": True}
                         if session_obj.supports_wechat_managed_profile:
                             async with db.session_factory() as mp_sess:
                                 hb_result["wechat_managed_profile"] = await resolve_device_managed_profile(
                                     mp_sess,
                                     device_id=device_id,
+                                    expected_token_hash=session_obj.auth_token_hash,
                                 )
                                 await mp_sess.commit()
-                        await ws_hub.send_raw(
-                            device_id,
+                        if not await ws_hub.send_session_raw(
+                            session_obj,
                             {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
                                 "result": hb_result,
                             },
-                        )
+                            require_registered=True,
+                        ):
+                            break
 
                 elif method == "wechat.managedProfile":
+                    if ws_hub.get_session(device_id) is not session_obj:
+                        break
                     if not session_obj.registered:
-                        await _safe_send_error(ws_hub, device_id, req_id, -32002, "Device not registered")
+                        await _safe_send_error(ws_hub, session_obj, req_id, -32002, "Device not registered")
                         continue
                     if req_id:
                         async with db.session_factory() as mp_sess:
                             managed_profile = await resolve_device_managed_profile(
                                 mp_sess,
                                 device_id=device_id,
+                                expected_token_hash=session_obj.auth_token_hash,
                             )
                             await mp_sess.commit()
-                        await ws_hub.send_raw(
-                            device_id,
+                        if not await ws_hub.send_session_raw(
+                            session_obj,
                             {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
@@ -276,30 +309,37 @@ async def device_ws_endpoint(
                                     "wechat_managed_profile": managed_profile,
                                 },
                             },
-                        )
+                            require_registered=True,
+                        ):
+                            break
 
                 elif method == "event.push":
+                    if ws_hub.get_session(device_id) is not session_obj:
+                        break
                     evt = DeviceEventPush.model_validate(params)
                     await dispatcher.handle_device_event(device_id, evt.type, evt.payload)
 
                 elif method == "device.ping":
+                    if ws_hub.get_session(device_id) is not session_obj:
+                        break
                     if req_id:
-                        await ws_hub.send_raw(
-                            device_id,
+                        if not await ws_hub.send_session_raw(
+                            session_obj,
                             {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "ts_ms": int(time.time() * 1000)}},
-                        )
+                        ):
+                            break
 
                 else:
                     ws_hub.frames_rejected += 1
-                    await _safe_send_error(ws_hub, device_id, req_id, -32601, f"Unknown method: {method}")
+                    await _safe_send_error(ws_hub, session_obj, req_id, -32601, f"Unknown method: {method}")
 
             except ValidationError as exc:
                 ws_hub.frames_rejected += 1
                 logger.warning("Device %s sent invalid params for %s: %s", device_id, method, exc.errors()[0] if exc.errors() else exc)
-                await _safe_send_error(ws_hub, device_id, req_id, -32602, f"Invalid params for {method}")
+                await _safe_send_error(ws_hub, session_obj, req_id, -32602, f"Invalid params for {method}")
             except Exception as exc:
                 logger.warning("Device %s frame handler error for %s: %s", device_id, method, exc)
-                await _safe_send_error(ws_hub, device_id, req_id, -32000, f"Handler error: {exc}")
+                await _safe_send_error(ws_hub, session_obj, req_id, -32000, f"Handler error: {exc}")
 
     except WebSocketDisconnect:
         logger.info("Device %s disconnected", device_id)
@@ -322,12 +362,12 @@ async def device_ws_endpoint(
                 logger.warning("Failed to record disconnect event for device %s", device_id)
 
 
-async def _safe_send_error(ws_hub, device_id: str, req_id, code: int, message: str) -> None:
+async def _safe_send_error(ws_hub, session_obj, req_id, code: int, message: str) -> None:
     if req_id is None:
         return
     try:
-        await ws_hub.send_raw(
-            device_id,
+        await ws_hub.send_session_raw(
+            session_obj,
             {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}},
         )
     except Exception:

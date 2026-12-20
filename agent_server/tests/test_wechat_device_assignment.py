@@ -378,7 +378,10 @@ async def test_pg_http_ws_managed_device_assignment_e2e_and_invalidation(live_pg
                 assert len(logs) == 1
                 assert logs[0].redacted is True
                 assert "wx_assign_e2e_01" not in logs[0].action_detail
+                assert "wx_" not in logs[0].action_detail
+                assert "微信号" not in logs[0].action_detail
                 assert sb_token not in logs[0].action_detail
+                assert st_ready["sync_notice"] == "只把当前客服微信的资料同步给绑定手机，不共享个人账号或登录凭据。"
 
             ws, reg_ack = await _ws_register(ws_url, "phone-assign-a1", tok_a)
             try:
@@ -840,5 +843,155 @@ async def test_pg_eligibility_rejections_and_ws_scope_isolation(live_pg_server):
                 assert row.enabled is False
                 assert row.active_device_id is None
                 assert row.disabled_reason != ""
+    finally:
+        await db.close()
+
+
+class _FakeSocket:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+        self.closed = False
+
+    async def send_json(self, payload: dict) -> None:
+        self.sent.append(payload)
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_ws_hub_session_isolation_prevents_old_session_crossover():
+    from app.gateway.ws_hub import DeviceWsHub
+
+    hub = DeviceWsHub()
+    ws_old = _FakeSocket()
+    ws_new = _FakeSocket()
+
+    sess_old = await hub.attach("phone-hub-1", ws_old, authenticated=True, auth_token_hash="hash_a")
+    assert hub.mark_registered("phone-hub-1", supports_wechat_managed_profile=True, session=sess_old) is True
+
+    sess_new = await hub.attach("phone-hub-1", ws_new, authenticated=True, auth_token_hash="hash_a")
+    assert ws_old.closed is True
+    assert sess_new.registered is False
+    assert hub.mark_registered("phone-hub-1", supports_wechat_managed_profile=True, session=sess_old) is False
+    assert sess_new.registered is False
+    assert sess_new.supports_wechat_managed_profile is False
+
+    assert (
+        await hub.send_session_raw(
+            sess_old,
+            {"jsonrpc": "2.0", "id": "mp-old", "result": {"wechat_managed_profile": {"wechat_id": "wx_leak"}}},
+            require_registered=True,
+        )
+        is False
+    )
+    assert ws_old.sent == []
+    assert ws_new.sent == []
+
+    assert (
+        await hub.send_session_raw(
+            sess_new,
+            {"jsonrpc": "2.0", "id": "mp-unreg", "result": {"wechat_managed_profile": {"wechat_id": "wx_leak"}}},
+            require_registered=True,
+        )
+        is False
+    )
+    assert ws_new.sent == []
+
+    ws_unauth = _FakeSocket()
+    sess_unauth = await hub.attach("phone-hub-2", ws_unauth, authenticated=False, auth_token_hash="")
+    assert (
+        await hub.send_session_raw(
+            sess_unauth,
+            {"jsonrpc": "2.0", "id": "mp-unauth", "result": {"wechat_managed_profile": {"wechat_id": "wx_leak"}}},
+            require_registered=False,
+        )
+        is False
+    )
+    assert ws_unauth.sent == []
+
+
+@pytest.mark.asyncio
+async def test_pg_ws_reconnect_isolation_and_token_rotation_guard(live_pg_server):
+    base_url = live_pg_server["base_url"]
+    ws_url = live_pg_server["ws_url"]
+    db = DatabaseManager(live_pg_server["pg_url"])
+    try:
+        await _reset_pg_tables(db)
+
+        async with httpx.AsyncClient(base_url=base_url) as client:
+            hdr_a, user_a = await _login_user(client, "reconn_owner_a", role="tenant_ops")
+            tok_a = await _create_device(db, "phone-reconn-a", owner_user_id=user_a)
+            sub_a = await _create_cs_instance(
+                client,
+                hdr_a,
+                account_label="重连测试主号",
+                wechat_account_name="重连小灵",
+                wechat_id="wx_reconn_01",
+                bound_device_id="phone-reconn-a",
+            )
+            await _grant_superbots(client, hdr_a, sub_a["id"])
+            assert (
+                await client.post(
+                    "/api/v1/services/wechat-cs/managed-device/enable",
+                    headers=hdr_a,
+                    json={"subscription_id": sub_a["id"], "confirm_primary_only": True},
+                )
+            ).status_code == 200
+
+            ws_old, reg_old = await _ws_register(ws_url, "phone-reconn-a", tok_a)
+            assert reg_old["result"]["wechat_managed_profile"]["wechat_id"] == "wx_reconn_01"
+
+            ws_new = await websockets.connect(
+                f"{ws_url}?device_id=phone-reconn-a",
+                additional_headers={"Authorization": f"Bearer {tok_a}"},
+            )
+            try:
+                await ws_new.send(
+                    json.dumps({"jsonrpc": "2.0", "id": "new-early-mp", "method": "wechat.managedProfile", "params": {}})
+                )
+                early_res = json.loads(await ws_new.recv())
+                assert early_res["id"] == "new-early-mp"
+                assert early_res["error"]["code"] == -32002
+
+                await ws_new.send(
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": "reg-new",
+                            "method": "device.register",
+                            "params": {
+                                "device_id": "phone-reconn-a",
+                                "device_type": "phone",
+                                "pool_name": "standard",
+                                "model": "TestPhone",
+                                "android_api": 34,
+                                "capabilities": ["intent", "a11y", "wechat_managed_profile_v1"],
+                                "protocol_version": "1.1",
+                            },
+                        }
+                    )
+                )
+                reg_new = json.loads(await ws_new.recv())
+                assert reg_new["id"] == "reg-new"
+                assert reg_new["result"]["wechat_managed_profile"]["wechat_id"] == "wx_reconn_01"
+
+                async with db.session_factory() as session:
+                    await session.execute(
+                        update(Device)
+                        .where(Device.id == "phone-reconn-a")
+                        .values(token_hash=hash_secret("rotated_secret_token"))
+                    )
+                    await session.commit()
+
+                await ws_new.send(
+                    json.dumps({"jsonrpc": "2.0", "id": "after-rotate-mp", "method": "wechat.managedProfile", "params": {}})
+                )
+                after_rot = json.loads(await ws_new.recv())
+                assert after_rot["id"] == "after-rotate-mp"
+                assert after_rot["result"]["wechat_managed_profile"] == {"enabled": False}
+            finally:
+                await ws_old.close()
+                await ws_new.close()
     finally:
         await db.close()
