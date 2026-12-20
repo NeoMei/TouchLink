@@ -10,6 +10,7 @@ import com.touchlink.android.a11y.SomAnnotator
 import com.touchlink.android.a11y.UiTreeExtractor
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.capture.ScreenCaptureManager
+import com.touchlink.android.wechat.WeChatIsolationController
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
@@ -162,8 +163,25 @@ class ObservationCollector(
             }
         }
 
-        // Attach recent Toasts and system action feedback events since previous observation
-        if (a11y != null) {
+        val guardDecision = if (includeTree && a11y != null) {
+            WeChatIsolationController.engine.checkScreenshotAllowed()
+        } else {
+            val (winTitle, winId) = a11y?.getActiveWeChatWindowMeta() ?: ("" to -1)
+            val hasFocusEdit = a11y?.hasFocusedEditableInput() ?: false
+            WeChatIsolationController.engine.onWindowObservation(
+                WeChatIsolationController.toWindowInput(
+                    snapshot = snap,
+                    fallbackPkg = AgentAccessibilityService.currentPackage.value,
+                    fallbackActivity = AgentAccessibilityService.currentActivity.value,
+                    windowTitle = winTitle,
+                    windowId = winId,
+                    hasFocusedEditable = hasFocusEdit,
+                )
+            )
+        }
+
+        // Attach recent Toasts and system action feedback events ONLY when not blocked by WeChat isolation
+        if (a11y != null && guardDecision.allowed) {
             val toasts = a11y.getRecentToasts(windowMs = 8_000L)
             if (toasts.isNotEmpty()) {
                 envelope.put("recent_toasts", JSONArray(toasts))
@@ -177,8 +195,23 @@ class ObservationCollector(
         }
 
         var finalB64: String? = null
-        var blocked = false
+        var blocked = !guardDecision.allowed
         var somApplied = false
+
+        if (!guardDecision.allowed) {
+            val filtered = WeChatIsolationController.engine.applyDecisionToObservation(
+                decision = guardDecision,
+                rawEnvelope = envelope,
+                rawScreenshotB64 = null,
+            )
+            return CollectedObservation(
+                snapshot = if (snap != null) snap.copy(nodes = emptyList()) else null,
+                envelope = filtered.envelope,
+                screenshotB64 = null,
+                screenshotBlocked = true,
+                somApplied = false,
+            )
+        }
 
         if (includeScreenshot) {
             val somNodes = if (somOverlay && snap != null && snap.nodes.isNotEmpty()) snap.nodes else null
@@ -222,11 +255,17 @@ class ObservationCollector(
             envelope.put("visual_hash", "")
         }
 
+        val annotated = WeChatIsolationController.engine.applyDecisionToObservation(
+            decision = guardDecision,
+            rawEnvelope = envelope,
+            rawScreenshotB64 = finalB64,
+        )
+
         return CollectedObservation(
             snapshot = snap,
-            envelope = envelope,
-            screenshotB64 = finalB64,
-            screenshotBlocked = blocked,
+            envelope = annotated.envelope,
+            screenshotB64 = annotated.screenshotB64,
+            screenshotBlocked = annotated.screenshotBlocked,
             somApplied = somApplied,
         )
     }

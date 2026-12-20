@@ -9,6 +9,7 @@ import com.touchlink.android.exec.BatchRunner
 import com.touchlink.android.exec.ExecPolicy
 import com.touchlink.android.exec.HybridActionRouter
 import com.touchlink.android.exec.ObservationCollector
+import com.touchlink.android.wechat.WeChatIsolationController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -213,13 +214,16 @@ class RpcDispatcher(
             DEFAULT_PROBE_PACKAGES
         }
         val installed = toProbe.filter { router.intentExecutor.isPackageInstalled(it) }
+        val a11yOn = AgentAccessibilityService.connected.value
         val caps = AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+        val wechatReport = WeChatIsolationController.evaluateCapabilities(context, a11yOn)
         return JSONObject().apply {
             put("capabilities", JSONArray(caps))
             put("installed_packages", JSONArray(installed))
             put("android_api", Build.VERSION.SDK_INT)
             put("model", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
             put("foreground_pkg", AgentAccessibilityService.currentPackage.value)
+            put("wechat_isolation", wechatReport.toStatusJson())
         }
     }
 

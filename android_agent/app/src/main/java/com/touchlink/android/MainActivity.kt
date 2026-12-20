@@ -106,6 +106,9 @@ import com.touchlink.android.ui.UniHubLoginDialog
 import com.touchlink.android.ui.WalletAndAccountCard
 import com.touchlink.android.ui.fmtYuan
 import com.touchlink.android.ui.parseProvisionQr
+import com.touchlink.android.wechat.OneShotOcrConsentActivity
+import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WeChatNotificationListenerService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -231,6 +234,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(this)
+        WeChatIsolationController.syncSettings(settingsStore.load())
         firstStart = savedInstanceState == null
         if (AgentRuntime.ble(this).state.value == BleConnState.DISCONNECTED) {
             requestBlePermissionsAndConnect()
@@ -408,6 +412,7 @@ private fun MainScreen(
     val espWifi by ble.espWifiStatus.collectAsState()
     val provReq by provisionReqFlow.collectAsState()
     val a11yConnected by AgentAccessibilityService.connected.collectAsState()
+    val notifListenerConnected by WeChatNotificationListenerService.connected.collectAsState()
     val wsState by AgentRuntime.wsState.collectAsState()
     val remoteActive by AgentRuntime.remoteActive.collectAsState()
     val sessionActive by AgentRuntime.sessionActive.collectAsState()
@@ -416,6 +421,13 @@ private fun MainScreen(
     val currentPlan by AgentRuntime.currentPlan.collectAsState()
     val lastThought by AgentRuntime.lastThought.collectAsState()
     val logs by AgentRuntime.logs.collectAsState()
+    val wechatPrimaryVerified by AgentRuntime.wechatPrimaryVerified.collectAsState()
+    val wechatVerifiedId by AgentRuntime.wechatVerifiedId.collectAsState()
+    val wechatBackfillStatus by AgentRuntime.wechatBackfillStatus.collectAsState()
+    val wechatContactVerified by AgentRuntime.wechatContactVerified.collectAsState()
+    val wechatContactStableId by AgentRuntime.wechatContactStableId.collectAsState()
+    val wechatContactDisplayName by AgentRuntime.wechatContactDisplayName.collectAsState()
+    val wechatContactVerifyStatus by AgentRuntime.wechatContactVerifyStatus.collectAsState()
 
     var currentSettings by remember { mutableStateOf(settingsStore.load()) }
     fun syncUsage() {
@@ -428,6 +440,7 @@ private fun MainScreen(
         if (updated.deviceToken != currentSettings.deviceToken) appUsage.reset()
         settingsStore.save(updated)
         currentSettings = settingsStore.load()
+        WeChatIsolationController.syncSettings(currentSettings)
         syncUsage()
     }
 
@@ -454,10 +467,33 @@ private fun MainScreen(
     var loadingPlatform by remember { mutableStateOf(false) }
     var uploadingRec by remember { mutableStateOf(false) }
     var bannerMsg by remember { mutableStateOf("") }
-    var csWechatName by remember { mutableStateOf("") }
-    var csWechatId by remember { mutableStateOf("") }
-    var csCloneSlot by remember { mutableStateOf("primary") }
+    var csWechatName by remember { mutableStateOf(currentSettings.wechatCsBoundName) }
+    var csWechatId by remember { mutableStateOf(currentSettings.wechatCsBoundId) }
+    var csCloneSlot by remember { mutableStateOf(currentSettings.wechatCsCloneSlot) }
+    var csDualSameDevice by remember { mutableStateOf(currentSettings.wechatDualModeSameDevice) }
+    var backfillTargetCustomer by remember { mutableStateOf(currentSettings.wechatBackfillTargetCustomer) }
+    var verifyContactRole by remember { mutableStateOf("customer") }
+    var verifyPairingCode by remember { mutableStateOf("") }
     var csBindingBusy by remember { mutableStateOf(false) }
+
+    fun persistWeChatConfig(
+        name: String = csWechatName,
+        id: String = csWechatId,
+        slot: String = csCloneSlot,
+        dualSameDevice: Boolean = csDualSameDevice,
+        targetCustomer: String = backfillTargetCustomer,
+    ) {
+        val effectiveSlot = if (dualSameDevice) "primary" else slot
+        csCloneSlot = effectiveSlot
+        val updated = settingsStore.load().copy(
+            wechatDualModeSameDevice = dualSameDevice,
+            wechatCsCloneSlot = effectiveSlot,
+            wechatCsBoundName = name.trim(),
+            wechatCsBoundId = id.trim(),
+            wechatBackfillTargetCustomer = targetCustomer.trim(),
+        )
+        savePairedDevice(updated)
+    }
 
     fun refreshPlatform(targetScope: String = bountyScope) {
         val st = settingsStore.load()
@@ -474,7 +510,13 @@ private fun MainScreen(
                     val (wxName, wxId, wxSlot) = apiClient.getWeChatCsBinding()
                     if (csWechatName.isBlank()) csWechatName = wxName
                     if (csWechatId.isBlank()) csWechatId = wxId
-                    csCloneSlot = wxSlot
+                    csCloneSlot = if (csDualSameDevice) "primary" else wxSlot
+                    persistWeChatConfig(
+                        name = csWechatName,
+                        id = csWechatId,
+                        slot = csCloneSlot,
+                        dualSameDevice = csDualSameDevice,
+                    )
                 }
             }.onFailure { err ->
                 bannerMsg = "同步平台数据失败: ${err.message}"
@@ -898,7 +940,16 @@ private fun MainScreen(
                 }
             }
 
-            // 1.5 Official WeChat Customer Service Account Binding Card
+            // 1.5 Official WeChat Customer Service Account Binding & Dual-WeChat Isolation Card
+            val wechatCapReport = remember(
+                a11yConnected,
+                notifListenerConnected,
+                currentSettings.wechatDualModeSameDevice,
+                currentSettings.wechatCsBoundId,
+                logs.size,
+            ) {
+                WeChatIsolationController.evaluateCapabilities(context, a11yConnected)
+            }
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(20.dp),
@@ -912,15 +963,15 @@ private fun MainScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("微信智能客服 · 账号绑定", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TouchLinkColors.InkPrimary)
+                            Text("微信智能客服 · 主分身隔离与账号绑定", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TouchLinkColors.InkPrimary)
                             Text(
-                                text = if (csWechatName.isNotBlank()) {
-                                    "当前客服号：$csWechatName (${if (csCloneSlot == "clone") "双开分身" else "主微信"})"
+                                text = if (csWechatName.isNotBlank() || csWechatId.isNotBlank()) {
+                                    "客服号：${csWechatName.ifBlank { csWechatId }} (${if (csDualSameDevice) "主微信 A · 分身 B 仅经理操作" else if (csCloneSlot == "clone") "双开分身" else "主微信"})"
                                 } else {
-                                    "在本机登录客服微信后，告知 App 即可接入官方托管或自有 Agent MCP"
+                                    "请配置主微信 A 客服账号与微信号（同包名与昵称不作为来源证明）"
                                 },
                                 fontSize = 11.5.sp,
-                                color = if (csWechatName.isNotBlank()) TouchLinkColors.BrandDark else TouchLinkColors.InkMuted,
+                                color = if (csWechatId.isNotBlank()) TouchLinkColors.BrandDark else TouchLinkColors.InkMuted,
                             )
                         }
                         TextButton(onClick = { storeDialogCategory = "service_sub" }) {
@@ -931,7 +982,7 @@ private fun MainScreen(
                         OutlinedTextField(
                             value = csWechatName,
                             onValueChange = { csWechatName = it },
-                            label = { Text("微信客服昵称") },
+                            label = { Text("客服昵称") },
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
@@ -939,7 +990,7 @@ private fun MainScreen(
                         OutlinedTextField(
                             value = csWechatId,
                             onValueChange = { csWechatId = it },
-                            label = { Text("微信号(选填)") },
+                            label = { Text("客服微信号(核验必填)") },
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f),
@@ -952,37 +1003,201 @@ private fun MainScreen(
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             FilterChip(
-                                selected = csCloneSlot == "primary",
-                                onClick = { csCloneSlot = "primary" },
-                                label = { Text("主微信", fontSize = 11.5.sp) },
+                                selected = csDualSameDevice,
+                                onClick = {
+                                    csDualSameDevice = !csDualSameDevice
+                                    persistWeChatConfig(dualSameDevice = csDualSameDevice)
+                                },
+                                label = { Text("同机主微信客服/分身经理", fontSize = 11.5.sp) },
                             )
-                            FilterChip(
-                                selected = csCloneSlot == "clone",
-                                onClick = { csCloneSlot = "clone" },
-                                label = { Text("双开分身", fontSize = 11.5.sp) },
-                            )
+                            if (!csDualSameDevice) {
+                                FilterChip(
+                                    selected = csCloneSlot == "primary",
+                                    onClick = {
+                                        csCloneSlot = "primary"
+                                        persistWeChatConfig(slot = "primary")
+                                    },
+                                    label = { Text("主微信", fontSize = 11.5.sp) },
+                                )
+                            }
                         }
-                        Button(
-                            enabled = !csBindingBusy && csWechatName.isNotBlank() && currentSettings.sessionJwt.isNotBlank(),
-                            onClick = {
-                                scope.launch {
-                                    csBindingBusy = true
-                                    runCatching {
-                                        apiClient.bindWeChatCsAccount(csWechatName, csWechatId, csCloneSlot)
-                                    }.onSuccess { msg ->
-                                        bannerMsg = msg
-                                    }.onFailure { err ->
-                                        bannerMsg = "绑定客服微信号失败: ${err.message}"
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    persistWeChatConfig()
+                                    bannerMsg = "已保存本地微信隔离配置（未验证能力不上报）"
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text("本地保存", fontSize = 12.sp)
+                            }
+                            Button(
+                                enabled = !csBindingBusy && csWechatName.isNotBlank() && currentSettings.sessionJwt.isNotBlank(),
+                                onClick = {
+                                    scope.launch {
+                                        csBindingBusy = true
+                                        persistWeChatConfig()
+                                        runCatching {
+                                            apiClient.bindWeChatCsAccount(csWechatName, csWechatId, csCloneSlot)
+                                        }.onSuccess { msg ->
+                                            bannerMsg = msg
+                                        }.onFailure { err ->
+                                            bannerMsg = "绑定客服微信号失败: ${err.message}"
+                                        }
+                                        csBindingBusy = false
                                     }
-                                    csBindingBusy = false
-                                }
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
-                        ) {
-                            Text(if (csBindingBusy) "绑定中..." else "告知中枢并绑定", fontSize = 12.sp)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                            ) {
+                                Text(if (csBindingBusy) "绑定中..." else "告知中枢并绑定", fontSize = 12.sp)
+                            }
                         }
                     }
+                    Text(
+                        text = buildString {
+                            append("通知UserHandle隔离：")
+                            append(if (notifListenerConnected) "已连接" else "未开启")
+                            append(" | 主微信u0「我」页核验：")
+                            append(if (wechatPrimaryVerified) "已核验($wechatVerifiedId)" else "未核验")
+                            append("\n已实证能力：")
+                            append(if (wechatCapReport.capabilities.isEmpty()) "无" else wechatCapReport.capabilities.joinToString(", "))
+                            if (wechatCapReport.blockers.isNotEmpty()) {
+                                append("\n未满足/阻塞：")
+                                append(wechatCapReport.blockers.first())
+                            }
+                        },
+                        fontSize = 11.sp,
+                        color = TouchLinkColors.GoldText,
+                    )
+                    HorizontalDivider(color = TouchLinkColors.CardBorder)
+                    Text(
+                        text = "单私聊核对/补收（仅主微信 u0 · 只读入库并标记历史 · 绝不自动外发）",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = TouchLinkColors.InkPrimary,
+                    )
+                    OutlinedTextField(
+                        value = backfillTargetCustomer,
+                        onValueChange = { backfillTargetCustomer = it },
+                        label = { Text("指定私聊客户昵称/备注（禁止填群聊）") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                persistWeChatConfig()
+                                if (!canOverlay) {
+                                    bannerMsg = "请先授予悬浮窗权限，再在微信内使用「补收/OCR」悬浮条"
+                                    onRequestOverlay()
+                                    return@Button
+                                }
+                                val svc = Intent(context, AgentForegroundService::class.java).apply {
+                                    action = AgentForegroundService.ACTION_SHOW_BACKFILL_OVERLAY
+                                }
+                                ContextCompat.startForegroundService(context, svc)
+                                bannerMsg = if (backfillTargetCustomer.isBlank()) {
+                                    "已开启悬浮窗（请先填写指定单聊客户名后进入主微信 u0）"
+                                } else {
+                                    "已开启悬浮窗补收条：请切到主微信 u0 点「我」核验后，进入「${backfillTargetCustomer.trim()}」单聊点击「补收」或「OCR」"
+                                }
+                            },
+                            enabled = backfillTargetCustomer.isNotBlank() && csWechatId.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandDark),
+                        ) {
+                            Text("开启悬浮窗单聊补收", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                persistWeChatConfig()
+                                context.startActivity(
+                                    OneShotOcrConsentActivity.createLaunchIntent(
+                                        context = context,
+                                        ocrMode = "me_tab",
+                                        targetCustomer = backfillTargetCustomer.trim(),
+                                    )
+                                )
+                            },
+                            enabled = csWechatId.isNotBlank(),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("OCR核验我页", fontSize = 12.sp)
+                        }
+                    }
+                    Text(
+                        text = "补收回执：$wechatBackfillStatus",
+                        fontSize = 11.sp,
+                        color = if (wechatBackfillStatus.contains("成功")) TouchLinkColors.BrandDark else TouchLinkColors.InkSecondary,
+                    )
+                    HorizontalDivider(color = TouchLinkColors.CardBorder)
+                    Text(
+                        text = "主微信私聊联系人微信号核验（公开无障碍资料页实证 · 禁用昵称/配对码替代）",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 12.sp,
+                        color = TouchLinkColors.InkPrimary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = verifyContactRole == "customer",
+                            onClick = { verifyContactRole = "customer" },
+                            label = { Text("核验客户", fontSize = 11.5.sp) },
+                        )
+                        FilterChip(
+                            selected = verifyContactRole == "manager",
+                            onClick = { verifyContactRole = "manager" },
+                            label = { Text("核验经理(#8配对)", fontSize = 11.5.sp) },
+                        )
+                    }
+                    if (verifyContactRole == "manager") {
+                        OutlinedTextField(
+                            value = verifyPairingCode,
+                            onValueChange = { verifyPairingCode = it },
+                            label = { Text("经理配对码（与经理私聊收到的码核对）") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    Button(
+                        onClick = {
+                            persistWeChatConfig()
+                            if (!canOverlay) {
+                                bannerMsg = "请先授予悬浮窗权限，再在主微信打开对方资料页完成核验"
+                                onRequestOverlay()
+                                return@Button
+                            }
+                            val svc = Intent(context, AgentForegroundService::class.java).apply {
+                                action = AgentForegroundService.ACTION_START_CONTACT_VERIFY
+                                putExtra(AgentForegroundService.EXTRA_VERIFY_ROLE, verifyContactRole)
+                                putExtra(AgentForegroundService.EXTRA_VERIFY_TARGET, backfillTargetCustomer.trim())
+                                putExtra(AgentForegroundService.EXTRA_VERIFY_PAIRING_CODE, verifyPairingCode.trim())
+                            }
+                            ContextCompat.startForegroundService(context, svc)
+                            bannerMsg = "已启动主微信(u0)联系人核验：请先点「我」页，再进入目标单聊并打开对方个人资料页（可见微信号）"
+                        },
+                        enabled = csWechatId.isNotBlank() && a11yConnected,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                    ) {
+                        Text("启动主微信联系人资料页核验", fontSize = 12.sp)
+                    }
+                    Text(
+                        text = if (wechatContactVerified) {
+                            "当前已核验联系人：$wechatContactDisplayName ($wechatContactStableId)\n$wechatContactVerifyStatus"
+                        } else {
+                            "联系人核验状态：$wechatContactVerifyStatus"
+                        },
+                        fontSize = 11.sp,
+                        color = if (wechatContactVerified) TouchLinkColors.BrandDark else TouchLinkColors.GoldText,
+                    )
                 }
             }
 

@@ -4,6 +4,8 @@ import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.RecordedActionItem
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
+import com.touchlink.android.wechat.WeChatIsolationController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -83,6 +85,11 @@ object ActionRecorder {
         if (pkg.isBlank() || pkg == "com.touchlink.android" || pkg == "com.android.systemui") return
 
         val now = System.currentTimeMillis()
+        if (WeChatInAppAccountDetector.isWeChatPackage(pkg) &&
+            !WeChatIsolationController.engine.checkScreenshotAllowed(now).allowed
+        ) {
+            return
+        }
         val deltaWait = (now - lastEventTs).coerceIn(300L, 4000L).toInt()
 
         val src = event.source

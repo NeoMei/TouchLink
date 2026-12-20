@@ -47,6 +47,13 @@ data class AgentSettings(
     val unihubAppId: String = TOUCHLINK_APP_ID,
     val userDisplayName: String = "",
     val userRole: String = "",
+    // WeChat CS same-device dual-WeChat isolation config (role config is never source proof)
+    val wechatDualModeSameDevice: Boolean = true,
+    val wechatCsCloneSlot: String = "primary",
+    val wechatCsBoundName: String = "",
+    val wechatCsBoundId: String = "",
+    val wechatManagerDisplayName: String = "",
+    val wechatBackfillTargetCustomer: String = "",
 ) {
     fun serverHttpBase(): String {
         val raw = serverWsUrl.trim()

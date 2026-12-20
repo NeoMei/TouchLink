@@ -17,6 +17,8 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.exec.TouchPoint
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
+import com.touchlink.android.wechat.WeChatIsolationController
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -118,6 +120,9 @@ class AgentAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastScreenshotTimeMs: Long = 0L
 
+    @Volatile
+    private var lastPassiveWeChatProbeMs: Long = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -147,22 +152,46 @@ class AgentAccessibilityService : AccessibilityService() {
                 if (cls.isNotBlank() && !cls.startsWith("android.widget.") && !cls.startsWith("android.view.")) {
                     _currentActivity.value = cls
                 }
+                val fgDecision = WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                    pkg = pkg,
+                    activity = cls,
+                    windowId = event.windowId,
+                    nowMs = now,
+                )
                 if (pkgChanged) {
-                    recordActionEvent(now, "WINDOW_STATE:$pkg")
-                    eventListener?.invoke(
-                        "FOREGROUND_CHANGED",
-                        JSONObject().put("pkg", pkg).put("class_name", cls)
-                    )
+                    if (!WeChatInAppAccountDetector.isWeChatPackage(pkg) || fgDecision.allowed) {
+                        recordActionEvent(now, "WINDOW_STATE:$pkg")
+                        eventListener?.invoke(
+                            "FOREGROUND_CHANGED",
+                            JSONObject().put("pkg", pkg).put("class_name", cls)
+                        )
+                    } else {
+                        recordActionEvent(now, "WINDOW_STATE:wechat_isolated")
+                    }
+                }
+                if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
+                    maybeRunPassiveWeChatProbe(now)
+                } else {
+                    WeChatIsolationController.updateRuntimeVerification(fgDecision)
                 }
             }
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
                 lastEventTimeMs = now
+                if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
+                    maybeRunPassiveWeChatProbe(now)
+                }
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
                 lastEventTimeMs = now
-                val label = event.text?.firstOrNull()?.toString()?.take(20).orEmpty()
-                recordActionEvent(now, if (label.isNotEmpty()) "VIEW_CLICKED:$label" else "VIEW_CLICKED")
+                if (!WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
+                    WeChatIsolationController.engine.checkScreenshotAllowed(now).allowed
+                ) {
+                    val label = event.text?.firstOrNull()?.toString()?.take(20).orEmpty()
+                    recordActionEvent(now, if (label.isNotEmpty()) "VIEW_CLICKED:$label" else "VIEW_CLICKED")
+                } else {
+                    recordActionEvent(now, "VIEW_CLICKED")
+                }
             }
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 lastEventTimeMs = now
@@ -175,14 +204,49 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
                 lastEventTimeMs = now
+                if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
+                    // Never read or log typed text in WeChat (especially clone B); only record timing signal.
+                    WeChatIsolationController.engine.onWeChatInputActivity(nowMs = now, isEditable = true)
+                }
                 recordActionEvent(now, "VIEW_TEXT_CHANGED")
             }
             AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
                 lastEventTimeMs = now
+                if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
+                    val editableFocus = runCatching {
+                        val src = event.source ?: return@runCatching false
+                        try {
+                            src.isEditable
+                        } finally {
+                            @Suppress("DEPRECATION")
+                            runCatching { src.recycle() }
+                        }
+                    }.getOrDefault(false)
+                    WeChatIsolationController.engine.onWeChatInputActivity(nowMs = now, isEditable = editableFocus)
+                }
                 recordActionEvent(now, "VIEW_FOCUSED")
             }
             AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED -> {
                 val cls = event.className?.toString().orEmpty()
+                if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
+                    if (cls.contains("Toast", ignoreCase = true)) {
+                        if (WeChatIsolationController.engine.checkScreenshotAllowed(now).allowed) {
+                            val texts = event.text?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }.orEmpty()
+                            if (texts.isNotEmpty()) {
+                                val joined = texts.joinToString(" | ").take(160)
+                                synchronized(eventBufferLock) {
+                                    while (recentToasts.size >= 8) recentToasts.removeFirst()
+                                    recentToasts.addLast(now to joined)
+                                }
+                                recordActionEvent(now, "TOAST:${joined.take(40)}")
+                            }
+                        }
+                    } else {
+                        // AccessibilityEvent lacks Android UserHandle! Never emit NOTIFICATION_RECEIVED or log text for WeChat here.
+                        WeChatIsolationController.onA11yNotificationDropped(now)
+                    }
+                    return
+                }
                 val texts = event.text?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }.orEmpty()
                 if (texts.isNotEmpty()) {
                     val joined = texts.joinToString(" | ").take(160)
@@ -419,6 +483,122 @@ class AgentAccessibilityService : AccessibilityService() {
         return best
     }
 
+    fun getActiveWeChatWindowMeta(): Pair<String, Int> {
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        var bestTitle = ""
+        var bestId = -1
+        for (w in winList) {
+            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val r = w.root ?: continue
+            val rPkg = r.packageName?.toString().orEmpty()
+            @Suppress("DEPRECATION")
+            runCatching { r.recycle() }
+            if (WeChatInAppAccountDetector.isWeChatPackage(rPkg)) {
+                val title = w.title?.toString()?.trim().orEmpty()
+                if (w.isActive || w.isFocused || bestId < 0) {
+                    bestTitle = title
+                    bestId = w.id
+                    if (w.isActive || w.isFocused) break
+                }
+            }
+        }
+        return bestTitle to bestId
+    }
+
+    fun hasFocusedEditableInput(): Boolean {
+        val focused = findFocusedEditableNode() ?: return false
+        @Suppress("DEPRECATION")
+        runCatching { focused.recycle() }
+        return true
+    }
+
+    private fun maybeRunPassiveWeChatProbe(nowMs: Long) {
+        if (nowMs - lastPassiveWeChatProbeMs < 650L) return
+        lastPassiveWeChatProbeMs = nowMs
+        val (w, h) = getScreenSize()
+        val rot = getDisplayRotationDegrees()
+        val collected = collectInteractiveWindows(w, h)
+        try {
+            val snap = UiTreeExtractor.extractMultiWindow(
+                windows = collected.appWindows,
+                screenW = w,
+                screenH = h,
+                fallbackPkg = _currentPackage.value,
+                activity = _currentActivity.value,
+                maxNodes = 80,
+                maskPasswords = true,
+                imeVisible = collected.imeVisible,
+                imeBounds = collected.imeBoundsNorm,
+                rotation = rot,
+            )
+            val (winTitle, winId) = getActiveWeChatWindowMeta()
+            val windowInput = WeChatIsolationController.toWindowInput(
+                snapshot = snap,
+                fallbackPkg = _currentPackage.value,
+                fallbackActivity = _currentActivity.value,
+                windowTitle = winTitle,
+                windowId = winId,
+                hasFocusedEditable = hasFocusedEditableInput(),
+            )
+            val decision = WeChatIsolationController.engine.onWindowObservation(windowInput)
+            WeChatIsolationController.updateRuntimeVerification(decision)
+            if (WeChatIsolationController.engine.hasPendingContactVerification()) {
+                WeChatIsolationController.onPassiveContactVerificationStep(windowInput)
+            }
+        } finally {
+            for (win in collected.appWindows) {
+                @Suppress("DEPRECATION")
+                runCatching { win.root.recycle() }
+            }
+        }
+    }
+
+    /**
+     * Local user-initiated single-chat backfill observation only (never exposed to remote RPCs).
+     * Preserves raw nodes into [WindowObservationInput] so [WeChatChatBackfillVerifier] can
+     * distinguish empty A11y nodes, clone windows, group chats, and unverified headers accurately.
+     */
+    fun captureRawWeChatTreeForUserBackfill(): Pair<com.touchlink.android.wechat.WindowObservationInput, com.touchlink.android.wechat.GuardDecision> {
+        val (w, h) = getScreenSize()
+        val rot = getDisplayRotationDegrees()
+        val collected = collectInteractiveWindows(w, h)
+        return try {
+            val snap = UiTreeExtractor.extractMultiWindow(
+                windows = collected.appWindows,
+                screenW = w,
+                screenH = h,
+                fallbackPkg = _currentPackage.value,
+                activity = _currentActivity.value,
+                maxNodes = 180,
+                maskPasswords = true,
+                imeVisible = collected.imeVisible,
+                imeBounds = collected.imeBoundsNorm,
+                rotation = rot,
+            )
+            val (winTitle, winId) = getActiveWeChatWindowMeta()
+            val hasEditableFocus = hasFocusedEditableInput()
+            val windowInput = WeChatIsolationController.toWindowInput(
+                snapshot = snap,
+                fallbackPkg = _currentPackage.value,
+                fallbackActivity = _currentActivity.value,
+                windowTitle = winTitle,
+                windowId = winId,
+                hasFocusedEditable = hasEditableFocus,
+            )
+            val decision = WeChatIsolationController.engine.onWindowObservation(windowInput)
+            WeChatIsolationController.updateRuntimeVerification(decision)
+            if (snap.pkg.isNotBlank()) {
+                _currentPackage.value = snap.pkg
+            }
+            windowInput to decision
+        } finally {
+            for (win in collected.appWindows) {
+                @Suppress("DEPRECATION")
+                runCatching { win.root.recycle() }
+            }
+        }
+    }
+
     fun captureUiTree(
         maxNodes: Int = 140,
         maskPasswords: Boolean = true,
@@ -440,6 +620,28 @@ class AgentAccessibilityService : AccessibilityService() {
                 imeBounds = collected.imeBoundsNorm,
                 rotation = rot,
             )
+            val (winTitle, winId) = getActiveWeChatWindowMeta()
+            val hasEditableFocus = hasFocusedEditableInput()
+            val guardDecision = WeChatIsolationController.engine.onWindowObservation(
+                WeChatIsolationController.toWindowInput(
+                    snapshot = snap,
+                    fallbackPkg = _currentPackage.value,
+                    fallbackActivity = _currentActivity.value,
+                    windowTitle = winTitle,
+                    windowId = winId,
+                    hasFocusedEditable = hasEditableFocus,
+                )
+            )
+            if (snap.pkg.isNotBlank()) {
+                _currentPackage.value = snap.pkg
+            }
+            if (!guardDecision.allowed) {
+                return snap.copy(
+                    nodes = emptyList(),
+                    treeHash = "blocked_${guardDecision.source.wire}",
+                    truncatedNodes = 0,
+                )
+            }
             if (updateCache) {
                 lastSnapshot = snap
                 synchronized(snapshotCacheLock) {
@@ -449,9 +651,6 @@ class AgentAccessibilityService : AccessibilityService() {
                         snapshotCache.remove(oldest)
                     }
                 }
-            }
-            if (snap.pkg.isNotBlank()) {
-                _currentPackage.value = snap.pkg
             }
             snap
         } finally {
@@ -853,6 +1052,11 @@ class AgentAccessibilityService : AccessibilityService() {
         maxDim: Int = 1440,
         somNodes: List<UiNodeSummary>? = null,
     ): ScreenshotCaptureResult {
+        val guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed()
+        if (!guardDecision.allowed) {
+            AgentRuntime.log("ISO", "[${guardDecision.errorCode}] 拦截无障碍截屏")
+            return ScreenshotCaptureResult(null, "blocked_wechat_isolation", blocked = true)
+        }
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return ScreenshotCaptureResult(null, "a11y_unsupported", false)
         }

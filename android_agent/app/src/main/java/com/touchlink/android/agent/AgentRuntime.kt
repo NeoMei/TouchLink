@@ -7,6 +7,7 @@ import com.touchlink.android.ble.EspAgentBleClient
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.model.LogLine
 import com.touchlink.android.model.WsConnState
+import com.touchlink.android.wechat.WeChatIsolationController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +34,27 @@ object AgentRuntime {
     private val _devicePaused = MutableStateFlow(false)
     val devicePaused: StateFlow<Boolean> = _devicePaused.asStateFlow()
 
+    private val _wechatPrimaryVerified = MutableStateFlow(false)
+    val wechatPrimaryVerified: StateFlow<Boolean> = _wechatPrimaryVerified.asStateFlow()
+
+    private val _wechatVerifiedId = MutableStateFlow("")
+    val wechatVerifiedId: StateFlow<String> = _wechatVerifiedId.asStateFlow()
+
+    private val _wechatBackfillStatus = MutableStateFlow("尚未执行单聊核对/补收")
+    val wechatBackfillStatus: StateFlow<String> = _wechatBackfillStatus.asStateFlow()
+
+    private val _wechatContactVerified = MutableStateFlow(false)
+    val wechatContactVerified: StateFlow<Boolean> = _wechatContactVerified.asStateFlow()
+
+    private val _wechatContactStableId = MutableStateFlow("")
+    val wechatContactStableId: StateFlow<String> = _wechatContactStableId.asStateFlow()
+
+    private val _wechatContactDisplayName = MutableStateFlow("")
+    val wechatContactDisplayName: StateFlow<String> = _wechatContactDisplayName.asStateFlow()
+
+    private val _wechatContactVerifyStatus = MutableStateFlow("未核验联系人微信号")
+    val wechatContactVerifyStatus: StateFlow<String> = _wechatContactVerifyStatus.asStateFlow()
+
     private val _activeTaskId = MutableStateFlow<String?>(null)
     val activeTaskId: StateFlow<String?> = _activeTaskId.asStateFlow()
 
@@ -53,6 +75,30 @@ object AgentRuntime {
 
     fun setDevicePaused(paused: Boolean) {
         _devicePaused.value = paused
+    }
+
+    fun setWechatVerification(verified: Boolean, wechatId: String) {
+        _wechatPrimaryVerified.value = verified
+        _wechatVerifiedId.value = if (verified) wechatId else ""
+        if (!verified) {
+            _wechatContactVerified.value = false
+            _wechatContactStableId.value = ""
+            _wechatContactDisplayName.value = ""
+        }
+    }
+
+    fun setWechatContactVerification(verified: Boolean, stableId: String, displayName: String) {
+        _wechatContactVerified.value = verified
+        _wechatContactStableId.value = if (verified) stableId else ""
+        _wechatContactDisplayName.value = if (verified) displayName else ""
+    }
+
+    fun setWechatContactVerifyStatus(msg: String) {
+        _wechatContactVerifyStatus.value = msg
+    }
+
+    fun setWechatBackfillStatus(msg: String) {
+        _wechatBackfillStatus.value = msg
     }
 
     fun ble(context: Context): EspAgentBleClient {
@@ -127,6 +173,10 @@ object AgentRuntime {
                 add("esp32_hid")
                 if (touchReady) add("esp32_touch")
                 if (ble.espMultitouchReady.value) add("esp32_multitouch")
+            }
+            val wechatReport = WeChatIsolationController.evaluateCapabilities(context, a11yOn)
+            for (cap in wechatReport.capabilities) {
+                if (!contains(cap)) add(cap)
             }
         }
     }

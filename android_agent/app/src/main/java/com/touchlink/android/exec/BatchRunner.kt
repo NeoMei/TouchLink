@@ -26,6 +26,8 @@ class BatchRunner(
         var allOk = true
         var lastActualExecutor = "none"
         var lastFallbackReason: String? = null
+        var lastErrorCode: String? = null
+        var lastErrorDetail: String? = null
 
         for (i in 0 until stepsArr.length()) {
             currentCoroutineContext().ensureActive()
@@ -49,6 +51,10 @@ class BatchRunner(
             lastActualExecutor = res.executorActual
             if (!res.fallbackReason.isNullOrBlank()) {
                 lastFallbackReason = res.fallbackReason
+            }
+            if (!res.ok) {
+                lastErrorCode = res.errorCode
+                lastErrorDetail = res.detail
             }
 
             stepResults.put(
@@ -84,6 +90,8 @@ class BatchRunner(
             put("total_steps", stepsArr.length())
             put("executor_actual", lastActualExecutor)
             if (!lastFallbackReason.isNullOrBlank()) put("fallback_reason", lastFallbackReason)
+            if (!lastErrorCode.isNullOrBlank()) put("error_code", lastErrorCode)
+            if (!lastErrorDetail.isNullOrBlank()) put("detail", lastErrorDetail)
             put("latency_ms", System.currentTimeMillis() - t0)
             put("steps", stepResults)
             if (observation != null) put("observation", observation)

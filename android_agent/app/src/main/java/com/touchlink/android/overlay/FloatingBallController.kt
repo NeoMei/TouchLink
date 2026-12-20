@@ -45,6 +45,9 @@ class FloatingBallController(
     private val context: Context,
     private val onTapOpenApp: () -> Unit,
     private val onTapStop: () -> Unit,
+    private val onTapA11yBackfill: (() -> Unit)? = null,
+    private val onTapOcrBackfill: (() -> Unit)? = null,
+    private val onTapContactVerify: (() -> Unit)? = null,
 ) {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -52,6 +55,10 @@ class FloatingBallController(
     private var rootCard: LinearLayout? = null
     private var contentWrap: LinearLayout? = null
     private var stopPill: TextView? = null
+    private var backfillPill: TextView? = null
+    private var ocrPill: TextView? = null
+    private var verifyPill: TextView? = null
+    private var backfillEnabled: Boolean = false
     private var titleView: TextView? = null
     private var subtitleView: TextView? = null
     private var iconBadge: OrbIconView? = null
@@ -67,11 +74,17 @@ class FloatingBallController(
     private fun screenHeight(): Int = context.resources.displayMetrics.heightPixels
 
     private val collapsedSizePx get() = dp(56)
-    private val expandedWidthPx get() = dp(258)
+    private val expandedWidthPx get() = if (backfillEnabled) dp(364) else dp(258)
     private val cardHeightPx get() = dp(56)
 
-    fun show(title: String = "TouchLink · 灵指", subtitle: String = "待命就绪 · 轻点打开", running: Boolean = false) {
+    fun show(
+        title: String = "TouchLink · 灵指",
+        subtitle: String = "待命就绪 · 轻点打开",
+        running: Boolean = false,
+        showBackfillActions: Boolean = false,
+    ) {
         mainHandler.post {
+            backfillEnabled = showBackfillActions
             if (!Settings.canDrawOverlays(context)) return@post
             if (rootCard == null) {
                 createWidget()
@@ -80,8 +93,16 @@ class FloatingBallController(
         }
     }
 
-    fun update(title: String, subtitle: String, running: Boolean) {
+    fun update(
+        title: String,
+        subtitle: String,
+        running: Boolean,
+        showBackfillActions: Boolean? = null,
+    ) {
         mainHandler.post {
+            if (showBackfillActions != null) {
+                backfillEnabled = showBackfillActions
+            }
             if (rootCard != null) {
                 updateInternal(title, subtitle, running)
             }
@@ -97,6 +118,9 @@ class FloatingBallController(
             rootCard = null
             contentWrap = null
             stopPill = null
+            backfillPill = null
+            ocrPill = null
+            verifyPill = null
             titleView = null
             subtitleView = null
             iconBadge = null
@@ -137,12 +161,65 @@ class FloatingBallController(
             visibility = View.GONE
         }
         val stopLp = LinearLayout.LayoutParams(dp(32), dp(32)).apply {
-            rightMargin = dp(10)
+            rightMargin = dp(8)
         }
 
-        val textCol = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
+        val bPill = TextView(context).apply {
+            text = "补收"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#10B981"))
+            }
+            visibility = if (backfillEnabled && onTapA11yBackfill != null) View.VISIBLE else View.GONE
+        }
+        val bPillLp = LinearLayout.LayoutParams(dp(40), dp(28)).apply {
+            rightMargin = dp(6)
+        }
+
+        val oPill = TextView(context).apply {
+            text = "OCR"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#F59E0B"))
+            }
+            visibility = if (backfillEnabled && onTapOcrBackfill != null) View.VISIBLE else View.GONE
+        }
+        val oPillLp = LinearLayout.LayoutParams(dp(38), dp(28)).apply {
+            rightMargin = dp(6)
+        }
+
+        val vPill = TextView(context).apply {
+            text = "核验"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor("#2563EB"))
+            }
+            visibility = if (backfillEnabled && onTapContactVerify != null) View.VISIBLE else View.GONE
+        }
+        val vPillLp = LinearLayout.LayoutParams(dp(38), dp(28)).apply {
+            rightMargin = dp(6)
+        }
+
+        val textCol = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).let {
+            LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
         }
 
         val title = TextView(context).apply {
@@ -169,6 +246,9 @@ class FloatingBallController(
         textCol.addView(subtitle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         content.addView(stop, stopLp)
+        content.addView(bPill, bPillLp)
+        content.addView(oPill, oPillLp)
+        content.addView(vPill, vPillLp)
         content.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
         // Right: vibrant 40dp circular icon badge (always toggles expand/collapse)
@@ -199,6 +279,10 @@ class FloatingBallController(
 
         // Dedicated Stop button (only visible when expanded + running)
         attachDragAndTap(stop, card, lp) { onTapStop() }
+        // User-initiated WeChat single-chat A11y backfill & One-time consent OCR triggers
+        attachDragAndTap(bPill, card, lp) { onTapA11yBackfill?.invoke() }
+        attachDragAndTap(oPill, card, lp) { onTapOcrBackfill?.invoke() }
+        attachDragAndTap(vPill, card, lp) { onTapContactVerify?.invoke() }
         // Text area: tap opens app to view full logs / change goal
         attachDragAndTap(textCol, card, lp) { onTapOpenApp() }
         // Right circular icon: ALWAYS toggles expand / collapse cleanly!
@@ -209,6 +293,9 @@ class FloatingBallController(
             rootCard = card
             contentWrap = content
             stopPill = stop
+            backfillPill = bPill
+            ocrPill = oPill
+            verifyPill = vPill
             titleView = title
             subtitleView = subtitle
             iconBadge = badge
@@ -312,6 +399,15 @@ class FloatingBallController(
         titleView?.text = title
         subtitleView?.text = subtitle
         stopPill?.visibility = if (running) View.VISIBLE else View.GONE
+        backfillPill?.visibility = if (!running && backfillEnabled && onTapA11yBackfill != null) View.VISIBLE else View.GONE
+        ocrPill?.visibility = if (!running && backfillEnabled && onTapOcrBackfill != null) View.VISIBLE else View.GONE
+        verifyPill?.visibility = if (!running && backfillEnabled && onTapContactVerify != null) View.VISIBLE else View.GONE
+        val lp = params
+        val card = rootCard
+        if (lp != null && card != null && isExpanded && lp.width != expandedWidthPx) {
+            lp.width = expandedWidthPx
+            runCatching { wm.updateViewLayout(card, lp) }
+        }
         iconBadge?.setRunning(running)
     }
 

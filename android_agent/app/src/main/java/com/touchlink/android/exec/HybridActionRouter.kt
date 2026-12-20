@@ -4,6 +4,7 @@ import android.app.KeyguardManager
 import android.content.Context
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.wechat.WeChatIsolationController
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import kotlin.random.Random
@@ -23,6 +24,17 @@ class HybridActionRouter(
         val type = action.optString("type", "").lowercase()
         val currentPkg = AgentAccessibilityService.currentPackage.value
         val humanize = policy.humanize
+
+        val isolationDecision = WeChatIsolationController.engine.checkActionAllowed(action)
+        if (!isolationDecision.allowed) {
+            AgentRuntime.log("ISO", "[${isolationDecision.errorCode}] 本地阻断动作($type): ${isolationDecision.reasonZh}")
+            return ExecResult(
+                ok = false,
+                executorActual = "local",
+                errorCode = isolationDecision.errorCode,
+                detail = isolationDecision.reasonZh,
+            )
+        }
 
         // Detect locked keyguard before wasting gestures on lock screen
         if (type !in setOf("wake_screen", "wait", "list_packages", "clipboard_set", "clipboard_get") && isScreenLocked()) {

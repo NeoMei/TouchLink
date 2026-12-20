@@ -19,11 +19,15 @@ import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.model.WsConnState
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
+import com.touchlink.android.wechat.WeChatIsolationController
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -32,6 +36,7 @@ import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
@@ -62,6 +67,7 @@ class ServerWsClient(
     private var reconnectJob: Job? = null
     private var backoffMs = 1500L
     private var networkCallbackRegistered = false
+    private val pendingPushAcks = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -97,6 +103,8 @@ class ServerWsClient(
 
     fun start(settings: AgentSettings) {
         currentSettings = settings
+        WeChatIsolationController.syncSettings(settings)
+        WeChatIsolationController.refreshSystemProbe(context)
         shouldReconnect = true
         backoffMs = 1500L
         registerNetworkCallback()
@@ -111,6 +119,7 @@ class ServerWsClient(
         dispatcher.cancelActiveWork(reason)
         val old = ws
         ws = null
+        failPendingPushAcks("连接已关闭: $reason")
         runCatching { old?.close(1000, reason) }
         AgentRuntime.setWsState(WsConnState.DISCONNECTED)
         AgentRuntime.log("WS", "已断开 Server 连接: $reason")
@@ -131,6 +140,55 @@ class ServerWsClient(
             )
         }
         activeWs.send(frame.toString())
+    }
+
+    suspend fun pushEventWithAck(
+        eventType: String,
+        payload: JSONObject,
+        timeoutMs: Long = 10_000L,
+    ): JSONObject {
+        val activeWs = ws ?: throw IllegalStateException("WS_DISCONNECTED: 未连接 TouchLink Server，无法上传补收记录")
+        if (AgentRuntime.wsState.value != WsConnState.REGISTERED) {
+            throw IllegalStateException("WS_NOT_REGISTERED: 设备尚未完成 Server 注册，无法上传补收记录")
+        }
+        val reqId = "evt_" + UUID.randomUUID().toString().take(10)
+        val deferred = CompletableDeferred<JSONObject>()
+        pendingPushAcks[reqId] = deferred
+        val frame = JSONObject().apply {
+            put("jsonrpc", "2.0")
+            put("id", reqId)
+            put("method", "event.push")
+            put(
+                "params",
+                JSONObject()
+                    .put("type", eventType)
+                    .put("ts_ms", System.currentTimeMillis())
+                    .put("payload", payload)
+            )
+        }
+        if (!activeWs.send(frame.toString())) {
+            pendingPushAcks.remove(reqId)
+            throw IllegalStateException("WS_SEND_FAILED: WebSocket 发送补收帧失败")
+        }
+        return try {
+            withTimeout(timeoutMs) {
+                val res = deferred.await()
+                if (res.has("error")) {
+                    val msg = res.optJSONObject("error")?.optString("message", "Server rejected event") ?: "Server error"
+                    throw IllegalStateException(msg)
+                }
+                res.optJSONObject("result") ?: JSONObject().put("ok", true)
+            }
+        } finally {
+            pendingPushAcks.remove(reqId)
+        }
+    }
+
+    private fun failPendingPushAcks(reason: String) {
+        val keys = pendingPushAcks.keys().toList()
+        for (k in keys) {
+            pendingPushAcks.remove(k)?.completeExceptionally(IllegalStateException(reason))
+        }
     }
 
     private fun connectInternal() {
@@ -177,17 +235,24 @@ class ServerWsClient(
                 val id = if (obj.has("id") && !obj.isNull("id")) obj.optString("id") else null
                 val method = obj.optString("method", "")
 
-                // Response to our device.register request
-                if (method.isEmpty() && id != null && id == registerReqId) {
-                    if (obj.has("error")) {
-                        val errMsg = obj.optJSONObject("error")?.optString("message", "register failed")
-                        AgentRuntime.log("WS", "设备注册失败: $errMsg")
-                        webSocket.close(1000, "register failed")
-                    } else {
-                        AgentRuntime.setWsState(WsConnState.REGISTERED)
-                        AgentRuntime.log("WS", "设备注册成功，已进入在线待命池！")
+                // Response to our device.register or ACK-enabled event.push request
+                if (method.isEmpty() && id != null) {
+                    val pending = pendingPushAcks.remove(id)
+                    if (pending != null) {
+                        pending.complete(obj)
+                        return
                     }
-                    return
+                    if (id == registerReqId) {
+                        if (obj.has("error")) {
+                            val errMsg = obj.optJSONObject("error")?.optString("message", "register failed")
+                            AgentRuntime.log("WS", "设备注册失败: $errMsg")
+                            webSocket.close(1000, "register failed")
+                        } else {
+                            AgentRuntime.setWsState(WsConnState.REGISTERED)
+                            AgentRuntime.log("WS", "设备注册成功，已进入在线待命池！")
+                        }
+                        return
+                    }
                 }
 
                 if (method == "server.draining") {
@@ -232,6 +297,7 @@ class ServerWsClient(
     private fun handleDisconnected(reason: String, authRejected: Boolean = false) {
         heartbeatJob?.cancel()
         ws = null
+        failPendingPushAcks("连接断开: $reason")
         // Immediately stop any in-flight gestures when socket drops so phone never taps blindly!
         dispatcher.cancelActiveWork("连接断开，中止本地动作")
         AgentRuntime.setWsState(WsConnState.DISCONNECTED)
@@ -331,8 +397,11 @@ class ServerWsClient(
                 val ble = AgentRuntime.ble(context)
                 val caps = AgentRuntime.currentCapabilities(context, screenCapture.isActive())
                 val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+                val rawFgPkg = AgentAccessibilityService.currentPackage.value
+                val wechatBlocked = WeChatInAppAccountDetector.isWeChatPackage(rawFgPkg) &&
+                    !WeChatIsolationController.engine.checkScreenshotAllowed().allowed
                 val params = JSONObject().apply {
-                    put("foreground_pkg", AgentAccessibilityService.currentPackage.value)
+                    put("foreground_pkg", if (wechatBlocked) "" else rawFgPkg)
                     put("a11y_enabled", AgentAccessibilityService.connected.value)
                     put("capabilities", JSONArray(caps))
                     put("esp32_ready", ble.state.value == BleConnState.READY)

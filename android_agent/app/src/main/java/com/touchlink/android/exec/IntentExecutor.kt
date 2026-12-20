@@ -5,9 +5,13 @@ import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.LauncherApps
 import android.net.Uri
 import android.os.PowerManager
+import android.os.Process
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.wechat.WECHAT_PACKAGE
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -56,9 +60,19 @@ class IntentExecutor(private val context: Context) {
 
     private fun openApp(action: JSONObject, t0: Long): ExecResult {
         val rawPkg = action.optString("package", action.optString("app_name", action.optString("app", ""))).trim()
+        val cloneSlot = action.optString("clone_slot", "").trim().lowercase()
         val activity = action.optString("activity", "").trim()
         if (rawPkg.isEmpty()) {
             return ExecResult(false, "intent", detail = "missing package", latencyMs = System.currentTimeMillis() - t0)
+        }
+        if (cloneSlot == "clone") {
+            return ExecResult(
+                ok = false,
+                executorActual = "intent",
+                errorCode = "CLONE_CONTROL_FORBIDDEN",
+                detail = "分身 B 仅由经理操作，禁止 TouchLink 启动或操控经理分身",
+                latencyMs = System.currentTimeMillis() - t0,
+            )
         }
         return runCatching {
             val pm = context.packageManager
@@ -66,6 +80,22 @@ class IntentExecutor(private val context: Context) {
                 rawPkg
             } else {
                 findPackageByLabel(rawPkg) ?: rawPkg
+            }
+            if (WeChatInAppAccountDetector.isWeChatPackage(resolvedPkg) && activity.isEmpty()) {
+                val launcherApps = context.getSystemService(Context.LAUNCHER_APPS_SERVICE) as? LauncherApps
+                val myUser = Process.myUserHandle()
+                val primaryAct = launcherApps?.getActivityList(resolvedPkg, myUser)?.firstOrNull()
+                if (launcherApps != null && primaryAct != null) {
+                    launcherApps.startMainActivity(primaryAct.componentName, myUser, null, null)
+                    AgentRuntime.log("L1", "open_app($resolvedPkg, user=primary)")
+                    return ExecResult(
+                        ok = true,
+                        executorActual = "intent",
+                        detail = "launched $resolvedPkg in primary user handle",
+                        latencyMs = System.currentTimeMillis() - t0,
+                        data = JSONObject().put("package", resolvedPkg).put("clone_slot", "primary"),
+                    )
+                }
             }
             val intent = if (activity.isNotEmpty()) {
                 Intent(Intent.ACTION_MAIN).apply {
