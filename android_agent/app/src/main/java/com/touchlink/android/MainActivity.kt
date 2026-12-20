@@ -519,17 +519,23 @@ private fun MainScreen(
                 wallet = apiClient.getWallet()
                 runCatching {
                     val info = apiClient.getWeChatCsBinding()
-                    if (csWechatName.isBlank()) csWechatName = info.accountName
-                    if (csWechatId.isBlank()) csWechatId = info.wechatId
-                    csCloneSlot = if (csDualSameDevice) "primary" else info.cloneSlot
+                    if (info.accountName.isNotBlank()) csWechatName = info.accountName
+                    if (info.wechatId.isNotBlank()) csWechatId = info.wechatId
+                    csCloneSlot = "primary"
                     persistWeChatConfig(
                         name = csWechatName,
                         id = csWechatId,
-                        slot = csCloneSlot,
+                        slot = "primary",
                         dualSameDevice = csDualSameDevice,
-                        subscriptionId = info.subscriptionId.ifBlank { null },
+                        subscriptionId = info.subscriptionId,
                         bindingVersion = info.bindingVersion,
                     )
+                }.onFailure { err ->
+                    persistWeChatConfig(
+                        subscriptionId = "",
+                        bindingVersion = 0,
+                    )
+                    AgentRuntime.log("API", "同步本设备主微信客服实例失败: ${err.message}")
                 }
             }.onFailure { err ->
                 bannerMsg = "同步平台数据失败: ${err.message}"
@@ -1009,54 +1015,93 @@ private fun MainScreen(
                             modifier = Modifier.weight(1f),
                         )
                     }
+                    FilterChip(
+                        selected = csDualSameDevice,
+                        onClick = {
+                            csDualSameDevice = !csDualSameDevice
+                            persistWeChatConfig(dualSameDevice = csDualSameDevice)
+                        },
+                        label = { Text("仅主微信接待（分身禁止读取）", fontSize = 11.5.sp) },
+                    )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        FilterChip(
-                            selected = csDualSameDevice,
+                        OutlinedButton(
                             onClick = {
-                                csDualSameDevice = !csDualSameDevice
-                                persistWeChatConfig(dualSameDevice = csDualSameDevice)
+                                persistWeChatConfig()
+                                bannerMsg = "已保存本地微信隔离配置"
                             },
-                            label = { Text("仅主微信接待（分身禁止读取）", fontSize = 11.5.sp) },
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    persistWeChatConfig()
-                                    bannerMsg = "已保存本地微信隔离配置"
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Text("本地保存", fontSize = 12.sp)
-                            }
-                            Button(
-                                enabled = !csBindingBusy && csWechatName.isNotBlank() && currentSettings.sessionJwt.isNotBlank(),
-                                onClick = {
-                                    scope.launch {
-                                        csBindingBusy = true
-                                        persistWeChatConfig()
-                                        runCatching {
-                                            apiClient.bindWeChatCsAccount(csWechatName, csWechatId, csCloneSlot)
-                                        }.onSuccess { bindRes ->
-                                            persistWeChatConfig(
-                                                subscriptionId = bindRes.subscriptionId.ifBlank { null },
-                                                bindingVersion = bindRes.bindingVersion,
-                                            )
-                                            bannerMsg = bindRes.message
-                                        }.onFailure { err ->
-                                            bannerMsg = "绑定客服微信号失败: ${err.message}"
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("本地保存", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            enabled = !csBindingBusy && currentSettings.sessionJwt.isNotBlank(),
+                            onClick = {
+                                scope.launch {
+                                    csBindingBusy = true
+                                    runCatching {
+                                        apiClient.getWeChatCsBinding()
+                                    }.onSuccess { info ->
+                                        if (info.accountName.isNotBlank()) csWechatName = info.accountName
+                                        if (info.wechatId.isNotBlank()) csWechatId = info.wechatId
+                                        csCloneSlot = "primary"
+                                        persistWeChatConfig(
+                                            name = csWechatName,
+                                            id = csWechatId,
+                                            slot = "primary",
+                                            dualSameDevice = csDualSameDevice,
+                                            subscriptionId = info.subscriptionId,
+                                            bindingVersion = info.bindingVersion,
+                                        )
+                                        bannerMsg = if (info.accountName.isNotBlank() || info.wechatId.isNotBlank()) {
+                                            "已同步服务端主号：${info.accountName.ifBlank { info.wechatId }} (v${info.bindingVersion ?: 1})"
+                                        } else {
+                                            "已同步本设备主号实例，服务端暂未绑定微信号"
                                         }
-                                        csBindingBusy = false
+                                    }.onFailure { err ->
+                                        persistWeChatConfig(subscriptionId = "", bindingVersion = 0)
+                                        bannerMsg = "同步服务端主号失败: ${err.message}"
                                     }
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
-                            ) {
-                                Text(if (csBindingBusy) "绑定中..." else "绑定客服号", fontSize = 12.sp)
-                            }
+                                    csBindingBusy = false
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("同步主号", fontSize = 12.sp)
+                        }
+                        Button(
+                            enabled = !csBindingBusy && csWechatName.isNotBlank() && currentSettings.sessionJwt.isNotBlank(),
+                            onClick = {
+                                scope.launch {
+                                    csBindingBusy = true
+                                    persistWeChatConfig()
+                                    runCatching {
+                                        apiClient.bindWeChatCsAccount(csWechatName, csWechatId, csCloneSlot)
+                                    }.onSuccess { bindRes ->
+                                        if (bindRes.accountName.isNotBlank()) csWechatName = bindRes.accountName
+                                        if (bindRes.wechatId.isNotBlank()) csWechatId = bindRes.wechatId
+                                        csCloneSlot = bindRes.cloneSlot
+                                        persistWeChatConfig(
+                                            name = csWechatName,
+                                            id = csWechatId,
+                                            slot = bindRes.cloneSlot,
+                                            subscriptionId = bindRes.subscriptionId,
+                                            bindingVersion = bindRes.bindingVersion,
+                                        )
+                                        bannerMsg = bindRes.message
+                                    }.onFailure { err ->
+                                        bannerMsg = "绑定客服微信号失败: ${err.message}"
+                                    }
+                                    csBindingBusy = false
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                        ) {
+                            Text(if (csBindingBusy) "绑定中..." else "绑定客服号", fontSize = 12.sp)
                         }
                     }
                     Text(

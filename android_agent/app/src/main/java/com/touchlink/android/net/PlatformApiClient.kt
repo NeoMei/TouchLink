@@ -17,6 +17,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
@@ -50,12 +52,17 @@ data class WeChatCsBindingInfo(
     val cloneSlot: String,
     val subscriptionId: String,
     val bindingVersion: Int?,
+    val boundDeviceId: String = "",
 )
 
 data class WeChatCsBindResult(
     val message: String,
     val subscriptionId: String,
     val bindingVersion: Int?,
+    val accountName: String = "",
+    val wechatId: String = "",
+    val cloneSlot: String = "primary",
+    val boundDeviceId: String = "",
 )
 
 /**
@@ -550,46 +557,166 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
         return res.optBoolean("paid", false)
     }
 
+    private fun isInstanceActive(sub: JSONObject): Boolean {
+        val status = sub.optString("status", "").trim()
+        val hasIsActive = sub.has("is_active") && !sub.isNull("is_active")
+        val isActiveFlag = if (hasIsActive) sub.optBoolean("is_active", false) else true
+        val statusOk = if (status.isNotEmpty()) status == "active" else hasIsActive
+        return isActiveFlag && statusOk
+    }
+
+    private suspend fun resolveUniquePrimaryDeviceInstance(cur: AgentSettings): JSONObject {
+        val deviceId = cur.deviceId.trim()
+        if (deviceId.isBlank()) {
+            throw IllegalStateException("设备 ID 为空，无法匹配本设备主微信客服实例")
+        }
+        val instancesRes = callJson(
+            url = "${baseUrl()}/api/v1/services/wechat-cs/instances",
+            bearer = cur.sessionJwt,
+        )
+        val items = instancesRes.optJSONArray("items") ?: JSONArray()
+        val matches = mutableListOf<JSONObject>()
+        for (i in 0 until items.length()) {
+            val item = items.optJSONObject(i) ?: continue
+            val itemId = item.optString("id", "").trim()
+            val boundDev = item.optString("bound_device_id", "").trim()
+            val slot = item.optString("wechat_clone_slot", "").trim()
+            if (itemId.isNotEmpty() && boundDev == deviceId && slot == "primary" && isInstanceActive(item)) {
+                matches.add(item)
+            }
+        }
+        if (matches.isEmpty()) {
+            throw IllegalStateException("未找到设备 $deviceId 主微信(primary)的有效客服实例，请先在控制台绑定本设备主微信后再重试")
+        }
+        if (matches.size > 1) {
+            throw IllegalStateException("设备 $deviceId 主微信(primary)存在 ${matches.size} 个有效客服实例，归属不唯一，请先在控制台清理")
+        }
+        return matches[0]
+    }
+
+    private fun validatePrimaryDeviceSubscription(
+        sub: JSONObject,
+        expectedDeviceId: String,
+        expectedSubscriptionId: String,
+    ): Int {
+        val retId = sub.optString("id", "").trim()
+        if (retId.isEmpty() || retId != expectedSubscriptionId) {
+            throw IllegalStateException("服务端返回的客服实例 ID 不匹配 (expected=$expectedSubscriptionId, actual=$retId)")
+        }
+        val retDev = sub.optString("bound_device_id", "").trim()
+        if (retDev != expectedDeviceId) {
+            throw IllegalStateException("服务端返回的绑定设备不匹配 (expected=$expectedDeviceId, actual=$retDev)")
+        }
+        val retSlot = sub.optString("wechat_clone_slot", "").trim()
+        if (retSlot != "primary") {
+            throw IllegalStateException("服务端返回的微信槽位非主微信 primary (actual=$retSlot)")
+        }
+        if (!isInstanceActive(sub)) {
+            throw IllegalStateException("服务端返回的客服实例未处于有效状态")
+        }
+        val hasVer = sub.has("binding_version") && !sub.isNull("binding_version")
+        val retVer = if (hasVer) sub.optInt("binding_version", 0) else 0
+        if (retVer <= 0) {
+            throw IllegalStateException("服务端返回的绑定版本号无效 (binding_version=$retVer)")
+        }
+        return retVer
+    }
+
     suspend fun getWeChatCsBinding(): WeChatCsBindingInfo {
         val cur = settingsProvider()
-        val res = callJson("${baseUrl()}/api/v1/services/wechat-cs", bearer = cur.sessionJwt)
-        val sub = res.optJSONObject("subscription") ?: JSONObject()
-        val rawVer = if (sub.has("binding_version") && !sub.isNull("binding_version")) {
-            sub.optInt("binding_version", 0).takeIf { it > 0 }
-        } else {
-            null
-        }
+        val deviceId = cur.deviceId.trim()
+        val target = resolveUniquePrimaryDeviceInstance(cur)
+        val targetSubId = target.optString("id", "").trim()
+        val encodedSubId = URLEncoder.encode(targetSubId, StandardCharsets.UTF_8.name())
+        val res = callJson(
+            url = "${baseUrl()}/api/v1/services/wechat-cs?subscription_id=$encodedSubId",
+            bearer = cur.sessionJwt,
+        )
+        val sub = res.optJSONObject("subscription")
+            ?: throw IllegalStateException("服务端未返回客服实例详情")
+        val verifiedVer = validatePrimaryDeviceSubscription(
+            sub = sub,
+            expectedDeviceId = deviceId,
+            expectedSubscriptionId = targetSubId,
+        )
         return WeChatCsBindingInfo(
-            accountName = sub.optString("wechat_account_name", ""),
-            wechatId = sub.optString("wechat_id", ""),
-            cloneSlot = sub.optString("wechat_clone_slot", "primary"),
-            subscriptionId = sub.optString("id", "").trim(),
-            bindingVersion = rawVer,
+            accountName = sub.optString("wechat_account_name", "").trim(),
+            wechatId = sub.optString("wechat_id", "").trim(),
+            cloneSlot = "primary",
+            subscriptionId = targetSubId,
+            bindingVersion = verifiedVer,
+            boundDeviceId = deviceId,
         )
     }
 
-    suspend fun bindWeChatCsAccount(accountName: String, wechatId: String, cloneSlot: String): WeChatCsBindResult {
+    suspend fun bindWeChatCsAccount(
+        accountName: String,
+        wechatId: String,
+        cloneSlot: String,
+        confirmRebind: Boolean = false,
+    ): WeChatCsBindResult {
+        val cleanName = accountName.trim()
+        val cleanWechatId = wechatId.trim()
+        val cleanSlot = cloneSlot.trim()
+        if (cleanSlot != "primary") {
+            throw IllegalStateException("仅允许绑定本设备主微信(primary)，禁止绑定或读取分身(clone)")
+        }
+        if (cleanName.isBlank()) {
+            throw IllegalStateException("客服昵称不能为空")
+        }
         val cur = settingsProvider()
+        val deviceId = cur.deviceId.trim()
+        val target = resolveUniquePrimaryDeviceInstance(cur)
+        val targetSubId = target.optString("id", "").trim()
+        val existingName = target.optString("wechat_account_name", "").trim()
+        val existingId = target.optString("wechat_id", "").trim()
+        val hasBoundAccount = existingName.isNotBlank() || existingId.isNotBlank()
+        val nameConflict = existingName.isNotBlank() && existingName != cleanName
+        val idConflict = existingId.isNotBlank() && existingId != cleanWechatId
+        if (!confirmRebind && (nameConflict || idConflict)) {
+            throw IllegalStateException(
+                "服务端本设备主号已绑定为「${existingName.ifBlank { existingId }}」，禁止隐式改绑；请同步服务端已绑定主号或先在控制台解绑"
+            )
+        }
+        val prevVer = if (target.has("binding_version") && !target.isNull("binding_version")) {
+            target.optInt("binding_version", 0)
+        } else {
+            0
+        }
         val res = callJson(
             url = "${baseUrl()}/api/v1/services/wechat-cs/bind-account",
             method = "POST",
             bearer = cur.sessionJwt,
             body = JSONObject()
-                .put("wechat_account_name", accountName.trim())
-                .put("wechat_id", wechatId.trim())
-                .put("wechat_clone_slot", cloneSlot)
-                .put("device_id", cur.deviceId),
+                .put("subscription_id", targetSubId)
+                .put("wechat_account_name", cleanName)
+                .put("wechat_id", cleanWechatId)
+                .put("wechat_clone_slot", "primary")
+                .put("device_id", deviceId),
         )
-        val sub = res.optJSONObject("subscription") ?: JSONObject()
-        val rawVer = if (sub.has("binding_version") && !sub.isNull("binding_version")) {
-            sub.optInt("binding_version", 0).takeIf { it > 0 }
-        } else {
-            null
+        val sub = res.optJSONObject("subscription")
+            ?: throw IllegalStateException("服务端未返回绑定后的客服实例")
+        val verifiedVer = validatePrimaryDeviceSubscription(
+            sub = sub,
+            expectedDeviceId = deviceId,
+            expectedSubscriptionId = targetSubId,
+        )
+        val retName = sub.optString("wechat_account_name", "").trim()
+        val retWechatId = sub.optString("wechat_id", "").trim()
+        if (retName != cleanName || retWechatId != cleanWechatId) {
+            throw IllegalStateException("服务端返回的绑定账号与提交不一致")
+        }
+        if (!confirmRebind && hasBoundAccount && existingName == cleanName && existingId == cleanWechatId && prevVer > 0 && verifiedVer != prevVer) {
+            throw IllegalStateException("服务端绑定版本发生非预期变更 (expected=$prevVer, actual=$verifiedVer)")
         }
         return WeChatCsBindResult(
             message = res.optString("message", "已绑定微信客服账号"),
-            subscriptionId = sub.optString("id", "").trim(),
-            bindingVersion = rawVer,
+            subscriptionId = targetSubId,
+            bindingVersion = verifiedVer,
+            accountName = retName,
+            wechatId = retWechatId,
+            cloneSlot = "primary",
+            boundDeviceId = deviceId,
         )
     }
 
