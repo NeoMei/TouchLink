@@ -675,3 +675,49 @@ class WeChatCsOutboundMessage(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class WeChatCsDeviceAuthorization(Base):
+    __tablename__ = "wechat_cs_device_authorizations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("wcd"))
+    device_code_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    user_code: Mapped[str] = mapped_column(String(16), unique=True, index=True)
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    user_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("users.id"), nullable=True, index=True)
+    subscription_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), nullable=True, index=True)
+    approved_binding_version: Mapped[int] = mapped_column(Integer, default=0)
+    approved_device_id: Mapped[str] = mapped_column(String(64), default="")
+    approved_wechat_account_name: Mapped[str] = mapped_column(String(128), default="")
+    approved_wechat_id: Mapped[str] = mapped_column(String(128), default="")
+    approved_wechat_clone_slot: Mapped[str] = mapped_column(String(24), default="primary")
+    client_ip: Mapped[str] = mapped_column(String(64), default="")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    denied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class WeChatCsChannelGrant(Base):
+    __tablename__ = "wechat_cs_channel_grants"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: new_id("wcg"))
+    subscription_id: Mapped[str] = mapped_column(String(36), ForeignKey("service_subscriptions.id"), index=True)
+    active_subscription_id: Mapped[str | None] = mapped_column(String(36), unique=True, nullable=True)
+    user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), index=True)
+    authorization_id: Mapped[str] = mapped_column(String(36), ForeignKey("wechat_cs_device_authorizations.id"), unique=True, index=True)
+    provider: Mapped[str] = mapped_column(String(32), default="superbots")
+    token_hash: Mapped[str] = mapped_column(String(128), unique=True, index=True)
+    token_prefix: Mapped[str] = mapped_column(String(32), default="")
+    binding_version: Mapped[int] = mapped_column(Integer, default=1)
+    bound_device_id: Mapped[str] = mapped_column(String(64), default="")
+    wechat_account_name: Mapped[str] = mapped_column(String(128), default="")
+    wechat_id: Mapped[str] = mapped_column(String(128), default="")
+    wechat_clone_slot: Mapped[str] = mapped_column(String(24), default="primary")
+    revoke_reason: Mapped[str] = mapped_column(String(64), default="")
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

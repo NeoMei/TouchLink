@@ -24,6 +24,7 @@ from app.api.v1 import (
     tasks,
     tenants,
     wallet,
+    wechat_cs_superbots,
     ws_device,
 )
 from app.bootstrap import bootstrap_demo_if_empty
@@ -151,6 +152,7 @@ def create_app(
     app.include_router(wallet.router)
     app.include_router(store.router)
     app.include_router(services.router)
+    app.include_router(wechat_cs_superbots.router)
     app.include_router(blueprints.router)
     app.include_router(bounties.router)
     app.include_router(tenants.router)
