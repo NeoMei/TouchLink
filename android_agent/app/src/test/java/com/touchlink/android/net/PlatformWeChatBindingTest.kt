@@ -1,11 +1,20 @@
 package com.touchlink.android.net
 
+import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.AgentSettings
+import com.touchlink.android.wechat.ContactVerificationRole
+import com.touchlink.android.wechat.LiveReceptionStatus
+import com.touchlink.android.wechat.WECHAT_PACKAGE
+import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WindowObservationInput
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -337,5 +346,156 @@ class PlatformWeChatBindingTest {
         } catch (e: IllegalStateException) {
             assertTrue(e.message.orEmpty().contains("dev_cur"))
         }
+    }
+
+    @Test
+    fun getWeChatCsBindingTreatsJsonNullFieldsAsEmptyStrings() = runBlocking {
+        val target = JSONObject()
+            .put("id", "sub_null")
+            .put("bound_device_id", "dev_cur")
+            .put("wechat_clone_slot", "primary")
+            .put("wechat_account_name", JSONObject.NULL)
+            .put("wechat_id", JSONObject.NULL)
+            .put("binding_version", 2)
+            .put("status", "active")
+            .put("is_active", true)
+        handler = { req ->
+            when (req.path) {
+                "/api/v1/services/wechat-cs/instances" ->
+                    200 to JSONObject().put("items", JSONArray().put(target)).toString()
+                "/api/v1/services/wechat-cs" ->
+                    200 to JSONObject().put("subscription", target).toString()
+                else -> 500 to "{}"
+            }
+        }
+        val info = client("dev_cur").getWeChatCsBinding()
+        assertEquals("", info.accountName)
+        assertEquals("", info.wechatId)
+        assertEquals("sub_null", info.subscriptionId)
+        assertEquals(2, info.bindingVersion)
+    }
+
+    @Test
+    fun primarySyncEmptyFieldsOrFailureClearsCachedAccountVersionAndIssuedIdentity() {
+        val cachedSettings = AgentSettings(
+            deviceId = "dev_cur",
+            wechatDualModeSameDevice = true,
+            wechatCsCloneSlot = "primary",
+            wechatCsBoundName = "旧客服名",
+            wechatCsBoundId = "wxid_cached_primary",
+            wechatCsSubscriptionId = "sub_cached",
+            wechatCsBindingVersion = 5,
+        )
+        WeChatIsolationController.syncSettings(cachedSettings)
+        val meNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "旧客服名", "", intArrayOf(220, 140, 620, 200), emptyList()),
+            UiNodeSummary(2, "TextView", "", "微信号：wxid_cached_primary", "", intArrayOf(220, 220, 760, 275), emptyList()),
+            UiNodeSummary(3, "TextView", "", "服务", "", intArrayOf(120, 420, 900, 500), emptyList()),
+            UiNodeSummary(4, "TextView", "", "设置", "", intArrayOf(120, 800, 900, 880), emptyList()),
+        )
+        val now = System.currentTimeMillis()
+        val meDecision = WeChatIsolationController.engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 71,
+                nodeCount = meNodes.size,
+                nodes = meNodes,
+                nowMs = now,
+            )
+        )
+        assertTrue(meDecision.allowed)
+        WeChatIsolationController.updateRuntimeVerification(meDecision)
+        assertTrue(AgentRuntime.wechatPrimaryVerified.value)
+        WeChatIsolationController.engine.startContactVerificationFlow(
+            role = ContactVerificationRole.CUSTOMER,
+            targetDisplayName = "林女士",
+            nowMs = now + 10L,
+        )
+        val chatNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "林女士", "", intArrayOf(300, 60, 700, 120), emptyList()),
+            UiNodeSummary(2, "TextView", "", "你好", "", intArrayOf(145, 240, 480, 310), emptyList()),
+            UiNodeSummary(3, "EditText", "", "", "", intArrayOf(120, 880, 760, 960), listOf("editable"), hint = "输入消息"),
+            UiNodeSummary(4, "Button", "", "发送", "", intArrayOf(800, 880, 960, 960), listOf("clickable")),
+        )
+        WeChatIsolationController.engine.stepContactVerification(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 71,
+                nodeCount = chatNodes.size,
+                nodes = chatNodes,
+                nowMs = now + 20L,
+            )
+        )
+        val profNodes = listOf(
+            UiNodeSummary(1, "TextView", "", "林女士", "", intArrayOf(260, 140, 740, 200), emptyList()),
+            UiNodeSummary(2, "TextView", "", "微信号：wxid_lin_cust", "", intArrayOf(260, 270, 820, 320), emptyList()),
+            UiNodeSummary(3, "TextView", "", "发消息", "", intArrayOf(200, 780, 800, 860), emptyList()),
+        )
+        val vRes = WeChatIsolationController.engine.stepContactVerification(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".plugin.profile.ui.ContactInfoUI",
+                windowId = 71,
+                nodeCount = profNodes.size,
+                nodes = profNodes,
+                nowMs = now + 30L,
+            )
+        )
+        assertTrue(vRes.ok)
+        WeChatIsolationController.engine.confirmServerContactVerification(
+            vRes.session!!.verificationId,
+            "cv_srv_1",
+            "sub_cached",
+            5,
+        )
+        val returnObs = WindowObservationInput(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            windowId = 71,
+            nodeCount = chatNodes.size,
+            nodes = chatNodes,
+            nowMs = now + 40L,
+        )
+        val returnDec = WeChatIsolationController.engine.onWindowObservation(returnObs)
+        WeChatIsolationController.enableLiveReception(
+            windowInput = returnObs,
+            guardDecision = returnDec,
+            wsOnline = true,
+            screenUnlocked = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, WeChatIsolationController.liveEngine.getStatus())
+
+        val afterEmptyServerSync = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+            previous = cachedSettings,
+            synced = WeChatCsBindingInfo(
+                accountName = "",
+                wechatId = "",
+                cloneSlot = "primary",
+                subscriptionId = "sub_new",
+                bindingVersion = null,
+                boundDeviceId = "dev_cur",
+            ),
+        )
+        assertEquals("", afterEmptyServerSync.wechatCsBoundName)
+        assertEquals("", afterEmptyServerSync.wechatCsBoundId)
+        assertEquals("sub_new", afterEmptyServerSync.wechatCsSubscriptionId)
+        assertEquals(0, afterEmptyServerSync.wechatCsBindingVersion)
+        assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+        assertFalse(AgentRuntime.wechatContactVerified.value)
+        assertNull(WeChatIsolationController.engine.getActiveVerifiedContact())
+        assertEquals(LiveReceptionStatus.PAUSED, WeChatIsolationController.liveEngine.getStatus())
+
+        val afterFailedSync = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+            previous = cachedSettings,
+            synced = null,
+        )
+        assertEquals("", afterFailedSync.wechatCsBoundName)
+        assertEquals("", afterFailedSync.wechatCsBoundId)
+        assertEquals("", afterFailedSync.wechatCsSubscriptionId)
+        assertEquals(0, afterFailedSync.wechatCsBindingVersion)
+        assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+        assertFalse(AgentRuntime.wechatContactVerified.value)
     }
 }

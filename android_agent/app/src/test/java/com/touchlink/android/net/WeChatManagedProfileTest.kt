@@ -444,4 +444,73 @@ class WeChatManagedProfileTest {
             ).let { it as? WsManagedProfileProtocol.ValidationDecision.Apply }
         )
     }
+
+    @Test
+    fun personalAuthClearDoesNotDisturbManagedProfileAndRevocationNeverFallsBackToClearedCache() {
+        verifyPrimaryMeTab("wxid_manual_only", "手动客服名")
+        assertTrue(AgentRuntime.wechatPrimaryVerified.value)
+
+        val clearedNoManaged = WeChatIsolationController.clearPersonalBindingOnAuthFailure(manualSettings)
+        assertEquals("", clearedNoManaged.wechatCsBoundId)
+        assertEquals("", clearedNoManaged.wechatCsBoundName)
+        assertEquals("", clearedNoManaged.wechatCsSubscriptionId)
+        assertEquals(0, clearedNoManaged.wechatCsBindingVersion)
+        assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+        assertEquals("", WeChatIsolationController.effectiveBoundWechatId(clearedNoManaged))
+
+        WeChatIsolationController.syncSettings(manualSettings)
+        val mgr = WsManagedProfileSessionManager(nowProvider = { 70_000L })
+        val connId = mgr.openConnection("dev_managed_1", hasDeviceAuth = true)
+        mgr.recordRegisterRequest(connId, "reg_keep")
+        mgr.handleRegisterResponse(
+            connId,
+            "reg_keep",
+            JSONObject().put("id", "reg_keep").put("result", JSONObject().put("ok", true).put("wechat_managed_profile", managedJson(bindingVersion = 7))),
+            "dev_managed_1",
+            true,
+        )
+        assertTrue(AgentRuntime.wechatManagedProfile.value.active)
+        assertEquals(ManagedProfileSyncStatus.SYNCED_PENDING_VERIFY, AgentRuntime.wechatManagedProfile.value.syncStatus)
+        assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+
+        verifyPrimaryMeTab("wxid_managed_primary", "受管客服主号")
+        assertTrue(AgentRuntime.wechatPrimaryVerified.value)
+
+        val clearedWithManaged = WeChatIsolationController.clearPersonalBindingOnAuthFailure(manualSettings)
+        assertEquals("", clearedWithManaged.wechatCsBoundId)
+        assertEquals("", clearedWithManaged.wechatCsBoundName)
+        assertEquals(0, clearedWithManaged.wechatCsBindingVersion)
+        assertTrue(AgentRuntime.wechatManagedProfile.value.active)
+        assertTrue(AgentRuntime.wechatPrimaryVerified.value)
+        assertEquals("wxid_managed_primary", WeChatIsolationController.effectiveBoundWechatId(clearedWithManaged))
+
+        val emptyPlatformWithManaged = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+            previous = manualSettings,
+            synced = WeChatCsBindingInfo(
+                accountName = "旧个人名",
+                wechatId = "",
+                cloneSlot = "primary",
+                subscriptionId = "sub_personal",
+                bindingVersion = 2,
+                boundDeviceId = "dev_managed_1",
+            ),
+        )
+        assertEquals("", emptyPlatformWithManaged.wechatCsBoundName)
+        assertEquals("", emptyPlatformWithManaged.wechatCsBoundId)
+        assertEquals(0, emptyPlatformWithManaged.wechatCsBindingVersion)
+        assertTrue(AgentRuntime.wechatManagedProfile.value.active)
+        assertTrue(AgentRuntime.wechatPrimaryVerified.value)
+        assertEquals("wxid_managed_primary", WeChatIsolationController.effectiveBoundWechatId(emptyPlatformWithManaged))
+
+        mgr.handlePeerManagedProfile(
+            connectionId = connId,
+            reqId = "srv_revoke",
+            params = JSONObject().put("enabled", false).put("device_id", "dev_managed_1"),
+            latestDeviceId = "dev_managed_1",
+            latestHasDeviceAuth = true,
+        )
+        assertFalse(AgentRuntime.wechatManagedProfile.value.active)
+        assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+        assertEquals("", WeChatIsolationController.effectiveBoundWechatId(emptyPlatformWithManaged))
+    }
 }

@@ -12,7 +12,7 @@ object WeChatInAppAccountDetector {
     private val CLONE_TITLE_KEYWORDS = listOf("分身", "双开", "应用分身", "(clone)", "clone", "dual", "multiapp")
     private val ME_TAB_LANDMARKS = setOf("服务", "支付", "收藏", "朋友圈", "卡包", "表情", "设置", "Services", "Pay", "Favorites", "Moments", "Settings")
     private val ME_TAB_EXCLUSIVE_LANDMARKS = setOf("服务", "支付", "卡包", "表情", "设置", "Services", "Pay", "Settings")
-    private val CHAT_INPUT_HINTS = setOf("发送", "按住 说话", "输入消息", "表情", "更多功能按钮", "Send", "Hold to Talk")
+    private val CHAT_INPUT_HINTS = setOf("发送", "按住 说话", "输入消息", "更多功能按钮", "Send", "Hold to Talk")
     private val PROFILE_ACTION_LANDMARKS = setOf(
         "发消息",
         "音视频通话",
@@ -141,7 +141,7 @@ object WeChatInAppAccountDetector {
 
         val hasChatUi = nodes.any { n ->
             val label = "${n.text} ${n.desc} ${n.hint}".trim()
-            n.flags.contains("editable") && n.bounds[1] >= 700 ||
+            (n.flags.contains("editable") && n.bounds.size == 4 && n.bounds[1] >= 700) ||
                 CHAT_INPUT_HINTS.any { label == it || label.contains("按住 说话") }
         }
         val landmarkHits = nodes.count { n ->

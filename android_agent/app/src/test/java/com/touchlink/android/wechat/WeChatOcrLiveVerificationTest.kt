@@ -321,6 +321,58 @@ class WeChatOcrLiveVerificationTest {
             nowMs = 25_000L,
         )
         assertEquals(0, repeatRes.newlyQueuedCount)
+
+        liveEngine.onScrollEvent(scrolledUp = true, nowMs = 26_000L)
+        val ocrScrolledSameTail = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("好的马上为您登记", intArrayOf(360, 240, 845, 300)),
+                OcrLineBlock("上周历史询问1", intArrayOf(150, 330, 560, 390)),
+                OcrLineBlock("上周历史询问2", intArrayOf(150, 420, 560, 480)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 29_500L),
+            guardDecision = engine.checkScreenshotAllowed(29_500L),
+            contactSession = engine.getActiveVerifiedContact(29_500L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 29_500L,
+        )
+        assertEquals(0, ocrScrolledSameTail.newlyQueuedCount)
+        assertEquals(LiveReceptionStatus.PAUSED, ocrScrolledSameTail.status)
+        assertEquals("LIVE_ANCHOR_LOST", ocrScrolledSameTail.errorCode)
+        assertTrue(ocrScrolledSameTail.messageZh.contains("重新核对"))
+        assertTrue(ocrScrolledSameTail.messageZh.contains("补收"))
+
+        liveEngine.enableFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("请问有现货吗？", intArrayOf(150, 230, 560, 290)),
+                OcrLineBlock("好的马上为您登记", intArrayOf(360, 320, 845, 380)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 30_000L),
+            guardDecision = engine.checkScreenshotAllowed(30_000L),
+            contactSession = engine.getActiveVerifiedContact(30_000L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 30_000L,
+        )
+        val ocrAnchorLost = liveEngine.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("完全不重合的历史消息", intArrayOf(150, 240, 580, 300)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 31_000L),
+            guardDecision = engine.checkScreenshotAllowed(31_000L),
+            contactSession = engine.getActiveVerifiedContact(31_000L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 31_000L,
+        )
+        assertEquals(0, ocrAnchorLost.newlyQueuedCount)
+        assertEquals(LiveReceptionStatus.PAUSED, ocrAnchorLost.status)
+        assertEquals("LIVE_ANCHOR_LOST", ocrAnchorLost.errorCode)
+        assertTrue(ocrAnchorLost.messageZh.contains("重新核对"))
+        assertTrue(ocrAnchorLost.messageZh.contains("补收"))
     }
 
     @Test

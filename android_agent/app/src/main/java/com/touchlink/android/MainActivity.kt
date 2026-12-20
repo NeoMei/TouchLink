@@ -510,10 +510,29 @@ private fun MainScreen(
         savePairedDevice(updated)
     }
 
+    fun clearPersonalWeChatBinding(
+        reasonZh: String = "个人平台登录已过期或退出，已清除原个人账号与核验身份",
+        errorCode: String = "PERSONAL_AUTH_INVALID",
+    ) {
+        val cleared = WeChatIsolationController.clearPersonalBindingOnAuthFailure(
+            previous = settingsStore.load(),
+            reasonZh = reasonZh,
+            errorCode = errorCode,
+        )
+        savePairedDevice(cleared)
+        csWechatName = cleared.wechatCsBoundName
+        csWechatId = cleared.wechatCsBoundId
+        csCloneSlot = cleared.wechatCsCloneSlot
+    }
+
     fun handlePlatformError(prefix: String, err: Throwable) {
         if (err is PlatformAuthExpiredException) {
             AgentRuntime.setPersonalJwtExpired(true)
-            bannerMsg = "灵指个人平台登录已过期，请重新登录（不影响受管设备主微信配置）"
+            clearPersonalWeChatBinding(
+                reasonZh = "灵指个人平台登录已过期，已清除原个人账号与核验身份",
+                errorCode = "PERSONAL_AUTH_EXPIRED",
+            )
+            bannerMsg = "灵指个人平台登录已过期，已清除原个人账号，请重新登录（不影响受管设备主微信配置）"
             AgentRuntime.log("API", "个人平台登录已过期 (HTTP 401)")
         } else {
             val safeMsg = WeChatPrivacySanitizer.safeErrorSummary(err)
@@ -534,34 +553,40 @@ private fun MainScreen(
                 wallet = apiClient.getWallet()
                 AgentRuntime.setPersonalJwtExpired(false)
                 runCatching {
-                    val info = apiClient.getWeChatCsBinding()
-                    if (info.accountName.isNotBlank()) csWechatName = info.accountName
-                    if (info.wechatId.isNotBlank()) csWechatId = info.wechatId
-                    csCloneSlot = "primary"
-                    persistWeChatConfig(
-                        name = csWechatName,
-                        id = csWechatId,
-                        slot = "primary",
-                        dualSameDevice = csDualSameDevice,
-                        subscriptionId = info.subscriptionId,
-                        bindingVersion = info.bindingVersion,
+                    apiClient.getWeChatCsBinding()
+                }.onSuccess { info ->
+                    val synced = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                        previous = settingsStore.load(),
+                        synced = info,
                     )
+                    savePairedDevice(synced)
+                    csWechatName = synced.wechatCsBoundName
+                    csWechatId = synced.wechatCsBoundId
+                    csCloneSlot = synced.wechatCsCloneSlot
                 }.onFailure { err ->
                     if (err is PlatformAuthExpiredException) {
                         AgentRuntime.setPersonalJwtExpired(true)
-                        AgentRuntime.log("API", "个人平台登录已过期，受管设备通道配置保持独立")
-                    } else {
-                        persistWeChatConfig(
-                            subscriptionId = "",
-                            bindingVersion = 0,
+                        clearPersonalWeChatBinding(
+                            reasonZh = "灵指个人平台登录已过期，已清除原个人账号与核验身份",
+                            errorCode = "PERSONAL_AUTH_EXPIRED",
                         )
-                        AgentRuntime.log("API", "同步本设备主微信客服实例失败: ${WeChatPrivacySanitizer.safeErrorSummary(err)}")
+                        AgentRuntime.log("API", "个人平台登录已过期，已清除原个人账号（受管设备通道配置保持独立）")
+                    } else {
+                        val cleared = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                            previous = settingsStore.load(),
+                            synced = null,
+                        )
+                        savePairedDevice(cleared)
+                        csWechatName = ""
+                        csWechatId = ""
+                        csCloneSlot = "primary"
+                        AgentRuntime.log("API", "同步本设备主微信客服实例失败，已清空本地缓存与核验身份")
                     }
                 }
             }.onFailure { err ->
                 handlePlatformError("同步平台数据失败", err)
                 if (err !is PlatformAuthExpiredException) {
-                    AgentRuntime.log("API", bannerMsg)
+                    AgentRuntime.log("API", "同步平台数据失败")
                 }
             }
             loadingPlatform = false
@@ -965,6 +990,10 @@ private fun MainScreen(
                             appUsage.reset()
                             AgentRuntime.setPersonalJwtExpired(false)
                             settingsStore.clearSession()
+                            clearPersonalWeChatBinding(
+                                reasonZh = "已退出个人账号，已清除原个人账号与核验身份",
+                                errorCode = "PERSONAL_LOGOUT",
+                            )
                             currentSettings = settingsStore.load()
                             bounties = emptyList()
                             executions = emptyList()
@@ -1253,29 +1282,38 @@ private fun MainScreen(
                                     runCatching {
                                         apiClient.getWeChatCsBinding()
                                     }.onSuccess { info ->
-                                        if (info.accountName.isNotBlank()) csWechatName = info.accountName
-                                        if (info.wechatId.isNotBlank()) csWechatId = info.wechatId
-                                        csCloneSlot = "primary"
-                                        persistWeChatConfig(
-                                            name = csWechatName,
-                                            id = csWechatId,
-                                            slot = "primary",
-                                            dualSameDevice = csDualSameDevice,
-                                            subscriptionId = info.subscriptionId,
-                                            bindingVersion = info.bindingVersion,
+                                        val synced = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                                            previous = settingsStore.load(),
+                                            synced = info,
                                         )
-                                        bannerMsg = if (info.accountName.isNotBlank() || info.wechatId.isNotBlank()) {
-                                            "已同步服务端主号 (v${info.bindingVersion ?: 1})"
+                                        savePairedDevice(synced)
+                                        csWechatName = synced.wechatCsBoundName
+                                        csWechatId = synced.wechatCsBoundId
+                                        csCloneSlot = synced.wechatCsCloneSlot
+                                        bannerMsg = if (synced.wechatCsBoundId.isNotBlank() && synced.wechatCsBindingVersion > 0) {
+                                            "已同步服务端主号实例 (v${synced.wechatCsBindingVersion})"
                                         } else {
-                                            "已同步本设备主号实例，服务端暂未绑定微信号"
+                                            "已同步本设备主号实例，服务端暂未绑定微信号（已清空本地缓存）"
                                         }
                                     }.onFailure { err ->
                                         if (err is PlatformAuthExpiredException) {
                                             AgentRuntime.setPersonalJwtExpired(true)
-                                            bannerMsg = "灵指个人平台登录已过期，请重新登录（不影响受管设备主微信配置）"
+                                            clearPersonalWeChatBinding(
+                                                reasonZh = "灵指个人平台登录已过期，已清除原个人账号与核验身份",
+                                                errorCode = "PERSONAL_AUTH_EXPIRED",
+                                            )
+                                            bannerMsg = "灵指个人平台登录已过期，已清除原个人账号，请重新登录（不影响受管设备主微信配置）"
                                         } else {
-                                            persistWeChatConfig(subscriptionId = "", bindingVersion = 0)
-                                            bannerMsg = "同步服务端主号失败: ${WeChatPrivacySanitizer.safeErrorSummary(err)}"
+                                            val cleared = WeChatIsolationController.syncPrimaryBindingFromPlatform(
+                                                previous = settingsStore.load(),
+                                                synced = null,
+                                            )
+                                            savePairedDevice(cleared)
+                                            csWechatName = ""
+                                            csWechatId = ""
+                                            csCloneSlot = "primary"
+                                            bannerMsg = "同步服务端主号失败，已清空本地缓存与核验身份，请检查网络或绑定状态"
+                                            AgentRuntime.log("API", "同步服务端主号失败，已清空本地缓存与核验身份")
                                         }
                                     }
                                     csBindingBusy = false
@@ -1290,27 +1328,31 @@ private fun MainScreen(
                             onClick = {
                                 scope.launch {
                                     csBindingBusy = true
-                                    persistWeChatConfig()
                                     runCatching {
                                         apiClient.bindWeChatCsAccount(csWechatName, csWechatId, csCloneSlot)
                                     }.onSuccess { bindRes ->
-                                        if (bindRes.accountName.isNotBlank()) csWechatName = bindRes.accountName
-                                        if (bindRes.wechatId.isNotBlank()) csWechatId = bindRes.wechatId
+                                        csWechatName = bindRes.accountName
+                                        csWechatId = bindRes.wechatId
                                         csCloneSlot = bindRes.cloneSlot
                                         persistWeChatConfig(
                                             name = csWechatName,
                                             id = csWechatId,
                                             slot = bindRes.cloneSlot,
                                             subscriptionId = bindRes.subscriptionId,
-                                            bindingVersion = bindRes.bindingVersion,
+                                            bindingVersion = bindRes.bindingVersion ?: 0,
                                         )
-                                        bannerMsg = "已绑定本设备主微信客服账号 (v${bindRes.bindingVersion ?: 1})"
+                                        bannerMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(bindRes.message)
                                     }.onFailure { err ->
                                         if (err is PlatformAuthExpiredException) {
                                             AgentRuntime.setPersonalJwtExpired(true)
-                                            bannerMsg = "灵指个人平台登录已过期，请重新登录（不影响受管设备主微信配置）"
+                                            clearPersonalWeChatBinding(
+                                                reasonZh = "灵指个人平台登录已过期，已清除原个人账号与核验身份",
+                                                errorCode = "PERSONAL_AUTH_EXPIRED",
+                                            )
+                                            bannerMsg = "灵指个人平台登录已过期，已清除原个人账号，请重新登录（不影响受管设备主微信配置）"
                                         } else {
                                             bannerMsg = "绑定客服微信号失败: ${WeChatPrivacySanitizer.safeErrorSummary(err)}"
+                                            AgentRuntime.log("API", "绑定客服微信号失败")
                                         }
                                     }
                                     csBindingBusy = false
