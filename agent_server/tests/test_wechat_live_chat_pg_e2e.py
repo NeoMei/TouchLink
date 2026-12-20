@@ -34,7 +34,7 @@ from app.db.models import (
     WeChatCsOperatorCommand,
 )
 from app.main import create_app
-from app.services.wechat_operator_relay import issue_relay_handle
+from app.services.wechat_operator_relay import issue_relay_handle, record_device_operator_command_event
 
 
 def _resolve_pg_bin_pair() -> tuple[str, str]:
@@ -1500,6 +1500,7 @@ async def test_media_projection_contact_profile_and_verified_live_chat_e2e_pg(pg
                     "contact_profile_title": "赵女士",
                     "inbound_confirmed": True,
                     "source_proof": "media_projection_contact_profile",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
                     "identity_confidence": "verified_device",
                     "window_id": 88,
                     "verification_id": "ctv_vf_ocr_zhao",
@@ -1527,6 +1528,7 @@ async def test_media_projection_contact_profile_and_verified_live_chat_e2e_pg(pg
                     "stable_contact_id_verified": True,
                     "contact_display_name": "王经理",
                     "source_proof": "media_projection_contact_profile",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
                     "identity_confidence": "verified_device",
                     "dedupe_key": "ctv_ocr_mgr_live_1",
                 },
@@ -1552,6 +1554,7 @@ async def test_media_projection_contact_profile_and_verified_live_chat_e2e_pg(pg
             "role": "customer",
             "observed_header_title": "赵女士",
             "source_proof": "media_projection_verified_live_chat",
+            "capture_consent_mode": "explicit_one_time_user_consent",
             "source_msg_id": "live_ocr_zhao_1",
             "content_text": "黑色L码今天可以发顺丰吗？",
             "occurred_at": "2026-12-21T01:35:00Z",
@@ -1574,11 +1577,16 @@ async def test_media_projection_contact_profile_and_verified_live_chat_e2e_pg(pg
         assert live_dup["seq"] == live_ack["seq"]
 
         ev_list = (await c.get("/api/v1/services/wechat-cs/channel/events?cursor_seq=0", headers=mcp_hdr)).json()["events"]
+        ctv_events = [e for e in ev_list if e["event_type"] == "contact_verified" and e["meta"].get("source_proof") == "media_projection_contact_profile"]
+        assert len(ctv_events) >= 3
+        for ctv_ev in ctv_events:
+            assert ctv_ev["meta"].get("capture_consent_mode") == "explicit_one_time_user_consent"
         ocr_inbounds = [e for e in ev_list if e["event_type"] == "inbound_message" and e["source_msg_id"] == "live_ocr_zhao_1"]
         assert len(ocr_inbounds) == 1
         meta = ocr_inbounds[0]["meta"]
         assert meta["source_mode"] == "real_device_ocr"
         assert meta["source_proof"] == "media_projection_verified_live_chat"
+        assert meta["capture_consent_mode"] == "explicit_one_time_user_consent"
         assert meta["is_history"] is False
         assert meta["history_backfill"] is False
         assert meta["auto_reply_allowed"] is True
@@ -1610,6 +1618,7 @@ async def test_media_projection_contact_profile_and_verified_live_chat_e2e_pg(pg
                     "role": "operator",
                     "observed_header_title": "王经理",
                     "source_proof": "media_projection_verified_live_chat",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
                     "source_msg_id": "op_ocr_tk_1",
                     "content_text": "接管 041",
                     "occurred_at": "2026-12-21T01:36:00Z",
@@ -1641,6 +1650,7 @@ async def test_media_projection_contact_profile_and_verified_live_chat_e2e_pg(pg
                     "role": "operator",
                     "observed_header_title": "王经理",
                     "source_proof": "media_projection_verified_live_chat",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
                     "source_msg_id": "op_ocr_rep_1",
                     "content_text": "回 041 可以，今天下午发出。",
                     "occurred_at": "2026-12-21T01:36:05Z",
@@ -1689,6 +1699,7 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
     mcp_hdr = pg_live_env["mcp_hdr"]
     sub_id = pg_live_env["sub_id"]
     db = pg_live_env["db"]
+    ws_hub = pg_live_env["ws_hub"]
 
     for spoof_proof in ("media_projection_verified_live_chat", "media_projection_contact_profile"):
         spoof_resp = await c.post(
@@ -1785,6 +1796,9 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
             ({"source_proof": "unknown_proof"}, "INVALID_SOURCE_PROOF"),
             ({"capture_consent_mode": "denied"}, "SCREEN_CONSENT_REQUIRED"),
             ({"capture_consent_mode": "unknown"}, "SCREEN_CONSENT_REQUIRED"),
+            ({"capture_consent_mode": "a11y_visible"}, "SCREEN_CONSENT_REQUIRED"),
+            ({"capture_consent_mode": ""}, "SCREEN_CONSENT_REQUIRED"),
+            ({"capture_consent_mode": None}, "SCREEN_CONSENT_REQUIRED"),
             ({"media_projection_consented": False}, "SCREEN_CONSENT_REQUIRED"),
             ({"source_mode": "real_device_a11y"}, "INVALID_SOURCE_PROOF"),
             ({"clone_slot": "clone", "android_user_id": 999}, "CLONE_SLOT_FORBIDDEN"),
@@ -1803,6 +1817,7 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
             "stable_contact_id_verified": True,
             "contact_display_name": "吴先生",
             "source_proof": "media_projection_contact_profile",
+            "capture_consent_mode": "explicit_one_time_user_consent",
             "identity_confidence": "verified_device",
             "dedupe_key": "ctv_bad_base",
         }
@@ -1813,6 +1828,66 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
             ack = (await phone.push_event("WECHAT_CONTACT_VERIFIED", cand, req_id=f"ctv_bad_{idx}"))["result"]
             assert ack["ok"] is False
             assert ack["error_code"] == exp_code
+
+        missing_consent_ctv = dict(base_ocr_ctv)
+        missing_consent_ctv.pop("capture_consent_mode", None)
+        missing_consent_ctv["dedupe_key"] = "ctv_missing_consent"
+        missing_ctv_ack = (
+            await phone.push_event("WECHAT_CONTACT_VERIFIED", missing_consent_ctv, req_id="ctv_missing_consent")
+        )["result"]
+        assert missing_ctv_ack["ok"] is False
+        assert missing_ctv_ack["error_code"] == "SCREEN_CONSENT_REQUIRED"
+
+        a11y_conflict_ctv = (
+            await phone.push_event(
+                "WECHAT_CONTACT_VERIFIED",
+                {
+                    "role": "customer",
+                    "clone_slot": "primary",
+                    "android_user_id": 0,
+                    "is_clone": False,
+                    "verified_wechat_id": "wxid_cs_live",
+                    "stable_contact_id": "wxid_zhou_a11y",
+                    "stable_contact_id_verified": True,
+                    "contact_display_name": "周小姐",
+                    "source_proof": "a11y_contact_profile",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
+                    "dedupe_key": "ctv_zhou_a11y_conflict",
+                },
+                req_id="ctv_zhou_a11y_conflict",
+            )
+        )["result"]
+        assert a11y_conflict_ctv["ok"] is False
+        assert a11y_conflict_ctv["error_code"] == "INVALID_SOURCE_PROOF"
+
+        op_cmd_missing_consent = await record_device_operator_command_event(
+            db,
+            ws_hub,
+            device_id="dev-pg-real-01",
+            payload={
+                "text": "接管 001",
+                "clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "verified_wechat_id": "wxid_cs_live",
+                "stable_contact_id": "wxid_wang_mgr",
+                "stable_contact_id_verified": True,
+                "source_proof": "media_projection_contact_profile",
+            },
+        )
+        assert op_cmd_missing_consent["ok"] is False
+        assert op_cmd_missing_consent["error_code"] == "SCREEN_CONSENT_REQUIRED"
+
+        async with db.session_factory() as session:
+            missing_ctv_rows = (
+                await session.execute(
+                    select(WeChatCsInboundEvent).where(
+                        WeChatCsInboundEvent.subscription_id == sub_id,
+                        WeChatCsInboundEvent.dedupe_key.like("%ctv_missing_consent%"),
+                    )
+                )
+            ).scalars().all()
+            assert missing_ctv_rows == []
 
         a11y_ctv = (
             await phone.push_event(
@@ -1833,6 +1908,17 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
             )
         )["result"]
         assert a11y_ctv["ok"] is True
+        async with db.session_factory() as session:
+            a11y_ctv_ev = (
+                await session.execute(
+                    select(WeChatCsInboundEvent).where(
+                        WeChatCsInboundEvent.subscription_id == sub_id,
+                        WeChatCsInboundEvent.event_type == "contact_verified",
+                        WeChatCsInboundEvent.customer_name == "周小姐",
+                    )
+                )
+            ).scalar_one()
+            assert "capture_consent_mode" not in (a11y_ctv_ev.meta_json or {})
 
         replay_mismatch = (
             await phone.push_event(
@@ -1847,6 +1933,7 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
                     "stable_contact_id_verified": True,
                     "contact_display_name": "周小姐",
                     "source_proof": "media_projection_contact_profile",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
                     "dedupe_key": "ctv_zhou_a11y_1",
                 },
                 req_id="ctv_zhou_mismatch_1",
@@ -1869,6 +1956,7 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
                     "stable_contact_id_verified": True,
                     "contact_display_name": "吴先生",
                     "source_proof": "media_projection_contact_profile",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
                     "dedupe_key": "ctv_wu_ocr_1",
                 },
                 req_id="ctv_wu_ocr_1",
@@ -1892,6 +1980,7 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
                     "role": "customer",
                     "observed_header_title": "周小姐",
                     "source_proof": "media_projection_verified_live_chat",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
                     "source_msg_id": "cross_1",
                     "content_text": "无障碍凭证不能发OCR实时消息",
                     "occurred_at": "2026-12-21T01:40:00Z",
@@ -1939,9 +2028,45 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
         assert cross_ocr_to_a11y["accepted"] is False
         assert cross_ocr_to_a11y["error_code"] == "SOURCE_PROOF_MISMATCH"
 
+        a11y_conflict_live = (
+            await phone.push_event(
+                "WECHAT_CHAT_LIVE",
+                {
+                    "subscription_id": sub_id,
+                    "binding_version": a11y_ctv["binding_version"],
+                    "verified_wechat_id": "wxid_cs_live",
+                    "wechat_clone_slot": "primary",
+                    "android_user_id": 0,
+                    "stable_contact_id_verified": True,
+                    "identity_confidence": "verified_device",
+                    "stable_contact_id": "wxid_zhou_a11y",
+                    "role": "customer",
+                    "observed_header_title": "周小姐",
+                    "source_proof": "a11y_verified_live_chat",
+                    "capture_consent_mode": "explicit_one_time_user_consent",
+                    "source_msg_id": "a11y_conflict_live_1",
+                    "content_text": "无障碍不得带OCR授权标识",
+                    "occurred_at": "2026-12-21T01:40:10Z",
+                    "direction": "inbound",
+                    "is_group": False,
+                    "dedupe_key": "a11y_conflict_live_1",
+                    "contact_verification_id": a11y_ctv["contact_verification_id"],
+                },
+                req_id="a11y_conflict_live_1",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert a11y_conflict_live["ok"] is False
+        assert a11y_conflict_live["accepted"] is False
+        assert a11y_conflict_live["error_code"] == "INVALID_SOURCE_PROOF"
+
         bad_live_cases = [
             ({"source_proof": "media_projection_local_ocr"}, "INVALID_SOURCE_PROOF"),
             ({"capture_consent_mode": "denied"}, "SCREEN_CONSENT_REQUIRED"),
+            ({"capture_consent_mode": "unknown"}, "SCREEN_CONSENT_REQUIRED"),
+            ({"capture_consent_mode": "a11y_visible"}, "SCREEN_CONSENT_REQUIRED"),
+            ({"capture_consent_mode": ""}, "SCREEN_CONSENT_REQUIRED"),
+            ({"capture_consent_mode": None}, "SCREEN_CONSENT_REQUIRED"),
             ({"screen_consent": "cancelled"}, "SCREEN_CONSENT_REQUIRED"),
             ({"source_mode": "real_device_a11y"}, "INVALID_SOURCE_PROOF"),
             ({"wechat_clone_slot": "clone", "android_user_id": 999}, "CLONE_SLOT_FORBIDDEN"),
@@ -1961,6 +2086,7 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
             "role": "customer",
             "observed_header_title": "吴先生",
             "source_proof": "media_projection_verified_live_chat",
+            "capture_consent_mode": "explicit_one_time_user_consent",
             "source_msg_id": "bad_ocr_live",
             "content_text": "非法OCR实时消息",
             "occurred_at": "2026-12-21T01:41:00Z",
@@ -1977,6 +2103,33 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
             assert ack["ok"] is False
             assert ack["accepted"] is False
             assert ack["error_code"] == exp_code
+
+        missing_consent_live = dict(base_ocr_live)
+        missing_consent_live.pop("capture_consent_mode", None)
+        missing_consent_live["source_msg_id"] = "live_missing_consent_1"
+        missing_consent_live["dedupe_key"] = "live_missing_consent_1"
+        missing_live_ack = (
+            await phone.push_event(
+                "WECHAT_CHAT_LIVE",
+                missing_consent_live,
+                req_id="live_missing_consent_1",
+                method="event.pushEventWithAck",
+            )
+        )["result"]
+        assert missing_live_ack["ok"] is False
+        assert missing_live_ack["accepted"] is False
+        assert missing_live_ack["error_code"] == "SCREEN_CONSENT_REQUIRED"
+
+        async with db.session_factory() as session:
+            missing_rows = (
+                await session.execute(
+                    select(WeChatCsInboundEvent).where(
+                        WeChatCsInboundEvent.subscription_id == sub_id,
+                        WeChatCsInboundEvent.source_msg_id == "live_missing_consent_1",
+                    )
+                )
+            ).scalars().all()
+            assert missing_rows == []
 
         hist_promote_attempt = (
             await phone.push_event(
@@ -2061,6 +2214,7 @@ async def test_realtime_exception_and_identifier_sanitization_pg(pg_live_env, mo
                         "stable_contact_id_verified": True,
                         "contact_display_name": secret_name_a,
                         "source_proof": "media_projection_contact_profile",
+                        "capture_consent_mode": "explicit_one_time_user_consent",
                         "dedupe_key": "ctv_san_1",
                     },
                     req_id="ctv_san_1",
@@ -2093,6 +2247,7 @@ async def test_realtime_exception_and_identifier_sanitization_pg(pg_live_env, mo
                         "stable_contact_id_verified": True,
                         "contact_display_name": secret_name_b,
                         "source_proof": "media_projection_contact_profile",
+                        "capture_consent_mode": "explicit_one_time_user_consent",
                         "dedupe_key": "ctv_san_coll",
                     },
                     req_id="ctv_san_coll",
@@ -2117,6 +2272,7 @@ async def test_realtime_exception_and_identifier_sanitization_pg(pg_live_env, mo
                         "stable_contact_id_verified": True,
                         "contact_display_name": secret_name_a,
                         "source_proof": "media_projection_contact_profile",
+                        "capture_consent_mode": "explicit_one_time_user_consent",
                         "dedupe_key": "ctv_san_switch",
                     },
                     req_id="ctv_san_switch",
@@ -2149,6 +2305,7 @@ async def test_realtime_exception_and_identifier_sanitization_pg(pg_live_env, mo
                         "role": "customer",
                         "observed_header_title": secret_name_a,
                         "source_proof": "media_projection_verified_live_chat",
+                        "capture_consent_mode": "explicit_one_time_user_consent",
                         "source_msg_id": "live_boom_1",
                         "content_text": "机密正文内容",
                         "occurred_at": "2026-12-21T01:45:00Z",
@@ -2183,6 +2340,7 @@ async def test_realtime_exception_and_identifier_sanitization_pg(pg_live_env, mo
                         "stable_contact_id_verified": True,
                         "contact_display_name": secret_name_a,
                         "source_proof": "media_projection_contact_profile",
+                        "capture_consent_mode": "explicit_one_time_user_consent",
                         "dedupe_key": "ctv_boom_1",
                     },
                     req_id="ctv_boom_1",

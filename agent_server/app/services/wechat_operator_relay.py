@@ -2831,6 +2831,7 @@ async def record_device_operator_command_event(
         expected_source_mode=(
             "real_device_ocr" if source_proof == "media_projection_contact_profile" else "real_device_a11y"
         ),
+        require_capture_consent_mode=(source_proof == "media_projection_contact_profile"),
     )
     if not consent_ok:
         return _op_cmd_reject(consent_code, consent_detail)
