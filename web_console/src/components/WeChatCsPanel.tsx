@@ -39,9 +39,11 @@ import {
   WeChatCsLog,
   WeChatCsRule,
   WeChatCsWorkspace,
+  WeChatManagedDeviceAssignmentStatus,
 } from '../api'
 import { fmtTime } from '../formatters'
 import { TlModal, TlSegmentedTabs, TlSelect, TlSelectOption, TlSwitch } from './UiPrimitives'
+import { WeChatDeviceAssignmentCard } from './WeChatDeviceAssignmentCard'
 
 const PLAN_LABELS: Record<string, string> = {
   trial: '免费体验版',
@@ -159,6 +161,7 @@ export function WeChatCsPanel({
   const [freshMcpToken, setFreshMcpToken] = useState('')
   const [showNewInstanceModal, setShowNewInstanceModal] = useState(false)
   const [sbStatus, setSbStatus] = useState<SuperBotsGrantStatus | null>(null)
+  const [managedDeviceStatus, setManagedDeviceStatus] = useState<WeChatManagedDeviceAssignmentStatus | null>(null)
   const [showSuperBotsModal, setShowSuperBotsModal] = useState(() => Boolean(superbotsCode))
   const [revokingSuperBots, setRevokingSuperBots] = useState(false)
 
@@ -238,6 +241,7 @@ export function WeChatCsPanel({
       if (data.subscription?.id) setSelectedSubId(data.subscription.id)
       if (effectiveSubId) {
         api.getSuperBotsStatus(effectiveSubId).then(setSbStatus).catch(() => {})
+        api.getManagedDeviceAssignmentStatus(effectiveSubId).then(setManagedDeviceStatus).catch(() => {})
       }
       if (data.new_mcp_token) setFreshMcpToken(data.new_mcp_token)
       if (!silent) {
@@ -657,6 +661,11 @@ export function WeChatCsPanel({
                   已授权 SuperBots
                 </span>
               )}
+              {managedDeviceStatus?.enabled && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-200">
+                  已同步受管手机
+                </span>
+              )}
             </div>
             <h2 className="text-xl font-bold tracking-tight text-white">
               {sub.wechat_account_name
@@ -1002,6 +1011,17 @@ export function WeChatCsPanel({
                 />
               </div>
             </div>
+
+            <WeChatDeviceAssignmentCard
+              subscriptionId={sub.id}
+              status={managedDeviceStatus}
+              onUpdated={(next) => {
+                setManagedDeviceStatus(next)
+                loadWorkspace(true, sub.id)
+              }}
+              notify={notify}
+              compact
+            />
 
             <div>
               <label className="tl-label">官方客服 Agent 人设与回复原则</label>
@@ -1510,6 +1530,16 @@ export function WeChatCsPanel({
               )}
             </div>
           </div>
+
+          <WeChatDeviceAssignmentCard
+            subscriptionId={sub.id}
+            status={managedDeviceStatus}
+            onUpdated={(next) => {
+              setManagedDeviceStatus(next)
+              loadWorkspace(true, sub.id)
+            }}
+            notify={notify}
+          />
 
           {/* Live Single-Agent Connection & Runtime Monitor Card */}
           <div className="tl-card rounded-3xl p-6">

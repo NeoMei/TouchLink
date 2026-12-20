@@ -29,6 +29,7 @@ class DeviceSession:
     connected_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     last_seen: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     registered: bool = False
+    supports_wechat_managed_profile: bool = False
     monitor_platform: str = ""
     monitor_version: str = ""
     monitor_battery: int = -1
@@ -131,10 +132,13 @@ class DeviceWsHub:
         firmware_version: str = "",
         reset_reason: str = "",
         min_free_heap: int = -1,
+        supports_wechat_managed_profile: bool | None = None,
     ) -> None:
         sess = self._sessions.get(device_id)
         if sess is not None:
             sess.registered = True
+            if supports_wechat_managed_profile is not None:
+                sess.supports_wechat_managed_profile = bool(supports_wechat_managed_profile)
             sess.protocol_version = protocol_version or "1.0"
             if supported_methods is not None:
                 sess.supported_methods = list(supported_methods)

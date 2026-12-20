@@ -12,6 +12,10 @@ from app.config import settings
 from app.core.protocol import DeviceEventPush, DeviceHeartbeatParams, DeviceRegisterParams
 from app.core.security import constant_time_equals, hash_secret
 from app.db.models import Device, infer_device_type, utcnow
+from app.services.wechat_cs_device_assignment import (
+    MANAGED_PROFILE_CAPABILITY,
+    resolve_device_managed_profile,
+)
 
 logger = logging.getLogger("agent_server.ws_device")
 
@@ -131,6 +135,7 @@ async def device_ws_endpoint(
                     except Exception:
                         logger.warning("Failed to record reconnect event for device %s", device_id)
 
+                    supports_managed = MANAGED_PROFILE_CAPABILITY in (reg.capabilities or [])
                     ws_hub.mark_registered(
                         device_id,
                         protocol_version=reg.protocol_version,
@@ -138,25 +143,37 @@ async def device_ws_endpoint(
                         firmware_version=reg.firmware_version,
                         reset_reason=reg.reset_reason,
                         min_free_heap=reg.min_free_heap,
+                        supports_wechat_managed_profile=supports_managed,
                     )
                     if req_id:
+                        reg_result: dict[str, object] = {
+                            "ok": True,
+                            "device_id": device_id,
+                            "server_protocol_version": "1.1",
+                            "heartbeat_interval_sec": 15,
+                        }
+                        if supports_managed:
+                            async with db.session_factory() as mp_sess:
+                                reg_result["wechat_managed_profile"] = await resolve_device_managed_profile(
+                                    mp_sess,
+                                    device_id=device_id,
+                                )
+                                await mp_sess.commit()
                         await ws_hub.send_raw(
                             device_id,
                             {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "result": {
-                                    "ok": True,
-                                    "device_id": device_id,
-                                    "server_protocol_version": "1.1",
-                                    "heartbeat_interval_sec": 15,
-                                },
+                                "result": reg_result,
                             },
                         )
                     # Non-blocking wake-up so WS receive loop never stalls waiting on DB/scheduler
                     dispatcher.request_dispatch()
 
                 elif method == "device.heartbeat":
+                    if not session_obj.registered:
+                        await _safe_send_error(ws_hub, device_id, req_id, -32002, "Device not registered")
+                        continue
                     hb = DeviceHeartbeatParams.model_validate(params)
                     if (ws_hub.on_usage and session_obj.registered and "app_usage" in params
                             and ws_hub.get_session(device_id) is session_obj):
@@ -219,6 +236,47 @@ async def device_ws_endpoint(
                         session_obj.last_db_flush_mono = now_mono
                         if resumed_from_pause:
                             dispatcher.request_dispatch()
+
+                    if req_id:
+                        hb_result: dict[str, object] = {"ok": True}
+                        if session_obj.supports_wechat_managed_profile:
+                            async with db.session_factory() as mp_sess:
+                                hb_result["wechat_managed_profile"] = await resolve_device_managed_profile(
+                                    mp_sess,
+                                    device_id=device_id,
+                                )
+                                await mp_sess.commit()
+                        await ws_hub.send_raw(
+                            device_id,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": hb_result,
+                            },
+                        )
+
+                elif method == "wechat.managedProfile":
+                    if not session_obj.registered:
+                        await _safe_send_error(ws_hub, device_id, req_id, -32002, "Device not registered")
+                        continue
+                    if req_id:
+                        async with db.session_factory() as mp_sess:
+                            managed_profile = await resolve_device_managed_profile(
+                                mp_sess,
+                                device_id=device_id,
+                            )
+                            await mp_sess.commit()
+                        await ws_hub.send_raw(
+                            device_id,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "ok": True,
+                                    "wechat_managed_profile": managed_profile,
+                                },
+                            },
+                        )
 
                 elif method == "event.push":
                     evt = DeviceEventPush.model_validate(params)
