@@ -105,6 +105,191 @@ class FloatingOverlayCoordinatorTest {
     }
 
     @Test
+    fun receptionSubtitleMapsPrimaryExpiredAndConsentErrorsBeforeCacheAndRender() {
+        val coordinator = FloatingOverlayCoordinator()
+
+        val primary = coordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = "WECHAT_PRIMARY_UNVERIFIED: 已启动客户核验：请先在主微信(u0)打开右下角「我」页核验主微信号",
+            showBackfillActions = true,
+            liveActive = false,
+            isShow = true,
+        )
+        assertNotNull(primary)
+        assertEquals("联系人核验", primary!!.title)
+        assertEquals("去我页核验主微信", primary.subtitle)
+        assertTrue(primary.showBackfillActions)
+        assertFalse(primary.liveActive)
+        assertTrue(primary.isShow)
+        assertFalse(primary.running)
+
+        val primaryZh = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "主微信尚未核验，下一步请打开主微信「我」页并点「核验」",
+            showBackfillActions = true,
+            liveActive = false,
+        )
+        assertEquals("去我页核验主微信", primaryZh!!.subtitle)
+
+        val expiredCode = coordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = "CONTACT_SESSION_EXPIRED: 联系人本地核验会话已失效，请重新核验联系人资料页",
+            showBackfillActions = true,
+            liveActive = false,
+        )
+        assertEquals("重新核验联系人", expiredCode!!.subtitle)
+
+        val expiredZh = coordinator.onReceptionUpdate(
+            title = "接待已暂停",
+            subtitle = "服务端校验联系会话已失效，实时接待已暂停，请重新核验联系人",
+            showBackfillActions = true,
+            liveActive = false,
+        )
+        assertEquals("重新核验联系人", expiredZh!!.subtitle)
+
+        val consentCode = coordinator.onReceptionUpdate(
+            title = "接待已暂停",
+            subtitle = "OCR_CONSENT_SUSPENDED: 正在等待单次屏幕识字系统授权，请确认后自动恢复当前会话",
+            showBackfillActions = true,
+            liveActive = false,
+        )
+        assertEquals("请确认单次识别", consentCode!!.subtitle)
+
+        val consentZh = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "请在弹窗同意单次本机识字，以建立当前私聊基线",
+            showBackfillActions = true,
+            liveActive = false,
+        )
+        assertEquals("请确认单次识别", consentZh!!.subtitle)
+
+        coordinator.onTaskUpdate("远程任务执行中", "动作: click", running = true)
+        val cachedWhileRunning = coordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = "WECHAT_PRIMARY_UNVERIFIED: 已启动客户核验：",
+            showBackfillActions = true,
+            liveActive = true,
+        )
+        assertNull(cachedWhileRunning)
+
+        val restored = coordinator.onTaskUpdate("待命", "完成", running = false)
+        assertEquals("联系人核验", restored.title)
+        assertEquals("去我页核验主微信", restored.subtitle)
+        assertTrue(restored.showBackfillActions)
+        assertTrue(restored.liveActive)
+    }
+
+    @Test
+    fun receptionSubtitleStripsUppercaseCodesMasksExceptionsAndIdsAndKeepsChineseReadable() {
+        val coordinator = FloatingOverlayCoordinator()
+
+        val stripped = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "NOT_IN_PRIVATE_CHAT: 请打开目标单人私聊窗口",
+            showBackfillActions = true,
+            liveActive = false,
+        )
+        assertEquals("请打开目标单人私聊窗口", stripped!!.subtitle)
+
+        val maskedId = coordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = "CHAT_CONTACT_MISMATCH: 联系人 wxid_abc123 与 verification_id=ver_9988 不一致",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertFalse(maskedId.subtitle.contains("CHAT_CONTACT_MISMATCH"))
+        assertFalse(maskedId.subtitle.contains("wxid_abc123"))
+        assertFalse(maskedId.subtitle.contains("verification_id"))
+        assertFalse(maskedId.subtitle.contains("ver_9988"))
+        assertTrue(maskedId.subtitle.contains("***"))
+        assertTrue(maskedId.subtitle.contains("联系人"))
+
+        val maskedNetException = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "BACKFILL_ACK_ERROR: java.net.SocketTimeoutException: failed to connect to https://api.example.com/10.0.0.1:8080",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertFalse(maskedNetException.subtitle.contains("BACKFILL_ACK_ERROR"))
+        assertFalse(maskedNetException.subtitle.contains("SocketTimeoutException"))
+        assertFalse(maskedNetException.subtitle.contains("api.example.com"))
+        assertFalse(maskedNetException.subtitle.contains("10.0.0.1"))
+        assertTrue(maskedNetException.subtitle.any { it in '\u4e00'..'\u9fff' })
+
+        val maskedStack = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "java.lang.IllegalStateException: boom at com.touchlink.android.Foo.bar(Foo.kt:12)",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertFalse(maskedStack.subtitle.contains("IllegalStateException"))
+        assertFalse(maskedStack.subtitle.contains("com.touchlink"))
+        assertFalse(maskedStack.subtitle.contains("Foo.kt"))
+        assertEquals("系统异常，请重试", maskedStack.subtitle)
+
+        val bareKnown = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "SERVER_ACK_TIMEOUT",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("服务暂未响应，请重试", bareKnown.subtitle)
+
+        val bareUnknown = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "UNKNOWN_CUSTOM_CODE",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("操作失败，请重试", bareUnknown.subtitle)
+    }
+
+    @Test
+    fun normalTasksEmergencyStopAndPlainReceptionPromptsRemainUnchanged() {
+        val coordinator = FloatingOverlayCoordinator()
+
+        val plainPrompts = listOf(
+            "主微信已核验 · 打开对方资料页",
+            "步骤1：请先在主微信打开「我」页",
+            "缺少单次屏幕识字授权，请重试",
+            "历史补收成功：入库 2 条，去重 1 条",
+        )
+        for (prompt in plainPrompts) {
+            val state = coordinator.onReceptionUpdate(
+                title = "微信实时接待",
+                subtitle = prompt,
+                showBackfillActions = true,
+                liveActive = true,
+            )!!
+            assertEquals(prompt, state.subtitle)
+        }
+
+        val runningTask = coordinator.onTaskUpdate(
+            title = "远程任务执行中",
+            subtitle = "WECHAT_PRIMARY_UNVERIFIED: raw",
+            running = true,
+        )
+        assertEquals("WECHAT_PRIMARY_UNVERIFIED: raw", runningTask.subtitle)
+        assertTrue(coordinator.isTaskRunning())
+
+        val stopped = coordinator.onEmergencyStop(
+            reason = "WECHAT_PRIMARY_UNVERIFIED: 急停保留原原因",
+            fallbackShowBackfill = false,
+            fallbackLiveActive = true,
+        )
+        assertFalse(coordinator.isTaskRunning())
+        assertEquals("WECHAT_PRIMARY_UNVERIFIED: 急停保留原原因", stopped.subtitle)
+
+        coordinator.reset()
+        val fallbackTask = coordinator.onTaskUpdate(
+            title = "待命",
+            subtitle = "java.lang.IllegalStateException",
+            running = false,
+        )
+        assertEquals("java.lang.IllegalStateException", fallbackTask.subtitle)
+    }
+
+    @Test
     fun captureOverlayGateHidesBeforeDrawRestoresOnSuccessFailureCancelAndHandlesMissingOverlayOrShutdown() = runBlocking {
         val attached = AtomicBoolean(true)
         val visible = AtomicBoolean(true)
