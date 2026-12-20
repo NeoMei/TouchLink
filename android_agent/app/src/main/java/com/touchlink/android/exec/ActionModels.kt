@@ -1,7 +1,9 @@
 package com.touchlink.android.exec
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.os.Build
+import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.touchlink.android.a11y.AgentAccessibilityService
@@ -10,7 +12,12 @@ import com.touchlink.android.a11y.SomAnnotator
 import com.touchlink.android.a11y.UiTreeExtractor
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.capture.ScreenCaptureManager
+import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.WeChatGuardEngine
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WeChatSlot
+import com.touchlink.android.wechat.WeChatWindowSource
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.max
@@ -95,6 +102,43 @@ data class CollectedObservation(
     val somApplied: Boolean,
 )
 
+internal object ObservationGuardHelper {
+    fun resolveGuardDecision(
+        engine: WeChatGuardEngine,
+        screenUnlocked: Boolean,
+        hasA11y: Boolean,
+        fallbackPkg: String,
+        onScreenLockedOrInvalidated: () -> Unit,
+        evaluateLiveTree: (() -> GuardDecision)?,
+    ): GuardDecision {
+        if (!screenUnlocked) {
+            onScreenLockedOrInvalidated()
+            return GuardDecision(
+                allowed = false,
+                errorCode = "SCREEN_LOCKED",
+                reasonZh = "屏幕已锁定或熄屏，已阻断观测与截图",
+                source = engine.checkScreenshotAllowed().source,
+                activeCloneSlot = WeChatSlot.UNKNOWN.wire,
+            )
+        }
+        if (hasA11y && evaluateLiveTree != null) {
+            return evaluateLiveTree()
+        }
+        val current = engine.checkScreenshotAllowed()
+        if (current.source != WeChatWindowSource.NON_WECHAT || WeChatInAppAccountDetector.isWeChatPackage(fallbackPkg)) {
+            onScreenLockedOrInvalidated()
+            return GuardDecision(
+                allowed = false,
+                errorCode = "WECHAT_SOURCE_UNKNOWN",
+                reasonZh = "无障碍服务不可用，无法核验当前微信窗口来源，已阻断观测与截图",
+                source = WeChatWindowSource.UNKNOWN,
+                activeCloneSlot = WeChatSlot.UNKNOWN.wire,
+            )
+        }
+        return current
+    }
+}
+
 class ObservationCollector(
     private val context: Context,
     private val screenCapture: ScreenCaptureManager?,
@@ -135,11 +179,28 @@ class ObservationCollector(
         somOverlay: Boolean = false,
     ): CollectedObservation {
         val a11y = AgentAccessibilityService.instance
-        val snap: UiTreeSnapshot? = if (includeTree && a11y != null) {
-            a11y.captureUiTree(maxNodes = maxNodes, maskPasswords = maskPasswords, updateCache = true)
-        } else {
-            null
-        }
+        val screenUnlocked = isDeviceUnlocked(a11y)
+        var capturedForGuard: UiTreeSnapshot? = null
+        val guardDecision = ObservationGuardHelper.resolveGuardDecision(
+            engine = WeChatIsolationController.engine,
+            screenUnlocked = screenUnlocked,
+            hasA11y = a11y != null,
+            fallbackPkg = AgentAccessibilityService.currentPackage.value,
+            onScreenLockedOrInvalidated = { WeChatIsolationController.onScreenLockedOrOff() },
+            evaluateLiveTree = if (a11y != null) {
+                {
+                    capturedForGuard = a11y.captureUiTree(
+                        maxNodes = maxNodes,
+                        maskPasswords = maskPasswords,
+                        updateCache = includeTree,
+                    )
+                    WeChatIsolationController.engine.checkScreenshotAllowed()
+                }
+            } else {
+                null
+            },
+        )
+        val snap: UiTreeSnapshot? = if (includeTree) capturedForGuard else null
 
         val envelope = if (snap != null) {
             snap.toJson().apply {
@@ -151,33 +212,16 @@ class ObservationCollector(
             val (w, h) = getDisplaySize()
             JSONObject().apply {
                 put("ts_ms", System.currentTimeMillis())
-                put("pkg", AgentAccessibilityService.currentPackage.value)
-                put("activity", AgentAccessibilityService.currentActivity.value)
+                put("pkg", capturedForGuard?.pkg?.ifBlank { AgentAccessibilityService.currentPackage.value } ?: AgentAccessibilityService.currentPackage.value)
+                put("activity", capturedForGuard?.activity?.ifBlank { AgentAccessibilityService.currentActivity.value } ?: AgentAccessibilityService.currentActivity.value)
                 put("screen_w", w)
                 put("screen_h", h)
                 put("tree_hash", "")
                 put("node_count", 0)
-                put("ime_visible", false)
+                put("ime_visible", capturedForGuard?.imeVisible ?: false)
                 put("window_count", 0)
                 put("nodes", JSONArray())
             }
-        }
-
-        val guardDecision = if (includeTree && a11y != null) {
-            WeChatIsolationController.engine.checkScreenshotAllowed()
-        } else {
-            val (winTitle, winId) = a11y?.getActiveWeChatWindowMeta() ?: ("" to -1)
-            val hasFocusEdit = a11y?.hasFocusedEditableInput() ?: false
-            WeChatIsolationController.engine.onWindowObservation(
-                WeChatIsolationController.toWindowInput(
-                    snapshot = snap,
-                    fallbackPkg = AgentAccessibilityService.currentPackage.value,
-                    fallbackActivity = AgentAccessibilityService.currentActivity.value,
-                    windowTitle = winTitle,
-                    windowId = winId,
-                    hasFocusedEditable = hasFocusEdit,
-                )
-            )
         }
 
         // Attach recent Toasts and system action feedback events ONLY when not blocked by WeChat isolation
@@ -281,6 +325,15 @@ class ObservationCollector(
             return raw.copy(jpegBase64 = annotated, somApplied = true)
         }
         return raw
+    }
+
+    private fun isDeviceUnlocked(a11y: AgentAccessibilityService?): Boolean {
+        if (a11y != null) return a11y.isDeviceInteractiveAndUnlocked()
+        val pm = runCatching { context.getSystemService(Context.POWER_SERVICE) as? PowerManager }.getOrNull()
+        val km = runCatching { context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager }.getOrNull()
+        val interactive = pm?.isInteractive ?: true
+        val locked = km?.isKeyguardLocked ?: false
+        return interactive && !locked
     }
 
     private fun getDisplaySize(): Pair<Int, Int> {
