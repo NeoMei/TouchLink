@@ -88,9 +88,16 @@ export default function App() {
     }
     return normalizeSuperBotsCode(sessionStorage.getItem(SUPERBOTS_CODE_STORAGE_KEY))
   })
+  const [managerSubscriptionId, setManagerSubscriptionId] = useState<string>(() => {
+    return (new URLSearchParams(window.location.search).get('manager_subscription') || '').trim()
+  })
   const [section, setSection] = useState<Section>(() => {
     const sp = new URLSearchParams(window.location.search)
-    if (normalizeSuperBotsCode(sp.get('superbots_code')) || normalizeSuperBotsCode(sessionStorage.getItem(SUPERBOTS_CODE_STORAGE_KEY))) {
+    if (
+      normalizeSuperBotsCode(sp.get('superbots_code')) ||
+      normalizeSuperBotsCode(sessionStorage.getItem(SUPERBOTS_CODE_STORAGE_KEY)) ||
+      (sp.get('manager_subscription') || '').trim()
+    ) {
       return 'wechat_cs'
     }
     const p = sp.get('section')
@@ -139,15 +146,52 @@ export default function App() {
     }
   }
 
+  const updateManagerSubscriptionUrl = (subId: string) => {
+    const clean = (subId || '').trim()
+    setManagerSubscriptionId(clean)
+    const params = new URLSearchParams(window.location.search)
+    if (clean) {
+      params.set('section', 'wechat_cs')
+      params.set('manager_subscription', clean)
+    } else {
+      params.delete('manager_subscription')
+    }
+    const qs = params.toString()
+    window.history.replaceState({}, '', qs ? `${window.location.pathname}?${qs}` : window.location.pathname)
+  }
+
+  useEffect(() => {
+    const syncFromUrl = () => {
+      const sp = new URLSearchParams(window.location.search)
+      const mgrSub = (sp.get('manager_subscription') || '').trim()
+      setManagerSubscriptionId(mgrSub)
+      if (mgrSub) {
+        setSection('wechat_cs')
+      } else {
+        const sec = sp.get('section')
+        if (sec && ['dashboard', 'wechat_cs', 'blueprints', 'bounties', 'executions', 'reviews', 'devices', 'wallet'].includes(sec)) {
+          setSection(sec as Section)
+        }
+      }
+    }
+    window.addEventListener('popstate', syncFromUrl)
+    return () => window.removeEventListener('popstate', syncFromUrl)
+  }, [])
+
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     const cbToken = params.get('token')
     const urlCode = normalizeSuperBotsCode(params.get('superbots_code'))
+    const urlMgrSub = (params.get('manager_subscription') || '').trim()
     if (urlCode) {
       setSuperbotsCode(urlCode)
       sessionStorage.setItem(SUPERBOTS_CODE_STORAGE_KEY, urlCode)
       setSection('wechat_cs')
     } else if (normalizeSuperBotsCode(sessionStorage.getItem(SUPERBOTS_CODE_STORAGE_KEY))) {
+      setSection('wechat_cs')
+    }
+    if (urlMgrSub) {
+      setManagerSubscriptionId(urlMgrSub)
       setSection('wechat_cs')
     }
     let urlDirty = false
@@ -232,6 +276,10 @@ export default function App() {
       if (superbotsCode && !p.get('superbots_code')) {
         p.set('section', 'wechat_cs')
         p.set('superbots_code', superbotsCode)
+      }
+      if (managerSubscriptionId && !p.get('manager_subscription')) {
+        p.set('section', 'wechat_cs')
+        p.set('manager_subscription', managerSubscriptionId)
       }
       const qs = p.toString()
       const returnTo = qs ? `${window.location.pathname}?${qs}` : window.location.pathname || '/console'
@@ -599,7 +647,12 @@ export default function App() {
                   return (
                     <button
                       key={it.id}
-                      onClick={() => setSection(it.id)}
+                      onClick={() => {
+                        setSection(it.id)
+                        if (it.id !== 'wechat_cs' && managerSubscriptionId) {
+                          updateManagerSubscriptionUrl('')
+                        }
+                      }}
                       className={`flex w-full items-center justify-between rounded-xl px-3 py-2.5 text-[13px] font-medium transition ${
                         active
                           ? 'bg-emerald-50 text-emerald-800 shadow-[inset_0_0_0_1px_rgba(16,185,129,0.22)]'
@@ -863,8 +916,15 @@ export default function App() {
               }}
               onOpenReplay={(tid) => setReplayTaskId(tid)}
               notify={notify}
+              userId={user?.id || ''}
               superbotsCode={superbotsCode}
               onClearSuperBotsCode={clearSuperBotsCode}
+              managerSubscriptionId={managerSubscriptionId}
+              onSelectManagerSubscription={(nextSubId) => {
+                if (managerSubscriptionId) {
+                  updateManagerSubscriptionUrl(nextSubId)
+                }
+              }}
             />
           )}
 

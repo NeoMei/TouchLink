@@ -289,6 +289,59 @@ export interface SuperBotsGrantStatus {
   missing_fields?: string[]
 }
 
+export interface OperatorRelayConfig {
+  enabled: boolean
+  operator_id: string
+  operator_display_name: string
+  operator_wechat_id: string
+  binding_state: 'unbound' | 'bound' | 'revoked' | string
+  identity_confidence: 'unverified' | 'simulated' | 'verified_device' | string
+  stable_contact_id_verified: boolean
+  allow_simulated_identity: boolean
+  relay_binding_version: number
+  default_handle_ttl_sec: number
+  quote_routing_enabled: boolean
+}
+
+export interface OperatorRelayPairing {
+  id: string
+  subscription_id: string
+  pairing_code_masked: string
+  binding_version: number
+  relay_binding_version: number
+  expected_operator_display_name: string
+  expected_operator_wechat_id: string
+  status: 'pending' | 'device_verified' | 'blocked_unverified' | 'confirmed' | 'expired' | 'invalidated' | string
+  observed_sender_name: string
+  observed_sender_wechat_id: string
+  observed_stable_contact_key: string
+  observed_device_id: string
+  observed_clone_slot: string
+  observed_identity_confidence: string
+  real_device_verified: boolean
+  verification_gap: string
+  test_notice_id: string
+  test_notice_status: string
+  expires_at: string | null
+  verified_at: string | null
+  confirmed_at: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface OperatorRelayConfigResponse {
+  subscription_id: string
+  binding_version: number
+  relay_binding_version?: number
+  operator_relay: OperatorRelayConfig
+  latest_pairing: OperatorRelayPairing | null
+}
+
+export interface OperatorRelayLatestPairingResponse {
+  subscription_id: string
+  pairing: OperatorRelayPairing | null
+}
+
 export interface Blueprint {
   id: string
   code: string
@@ -828,4 +881,38 @@ export const api = {
         body: JSON.stringify({ subscription_id: subscriptionId }),
       },
     ),
+  getOperatorRelayConfig: (subscriptionId: string) =>
+    request<OperatorRelayConfigResponse>(
+      `/api/v1/services/wechat-cs/operator-relay/config?subscription_id=${encodeURIComponent(subscriptionId)}`,
+    ),
+  updateOperatorRelayConfig: (payload: { subscription_id: string; enabled?: boolean }) =>
+    request<{
+      ok: boolean
+      subscription_id: string
+      binding_version: number
+      relay_binding_version?: number
+      operator_relay: OperatorRelayConfig
+    }>('/api/v1/services/wechat-cs/operator-relay/config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  getLatestOperatorPairing: (subscriptionId: string) =>
+    request<OperatorRelayLatestPairingResponse>(
+      `/api/v1/services/wechat-cs/operator-relay/pairings/latest?subscription_id=${encodeURIComponent(subscriptionId)}`,
+    ),
+  confirmOperatorPairing: (
+    pairingId: string,
+    payload: { subscription_id: string; admin_confirmed_receipt: boolean },
+  ) =>
+    request<{
+      ok: boolean
+      subscription_id: string
+      binding_version: number
+      relay_binding_version?: number
+      pairing: OperatorRelayPairing
+      operator_relay: OperatorRelayConfig
+    }>(`/api/v1/services/wechat-cs/operator-relay/pairings/${encodeURIComponent(pairingId)}/confirm`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 }
