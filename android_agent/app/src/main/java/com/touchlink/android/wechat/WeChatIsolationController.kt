@@ -469,11 +469,15 @@ object WeChatIsolationController {
         ocrBlocks: List<OcrLineBlock>,
         windowInput: WindowObservationInput,
         explicitOneTimeUserConsent: Boolean = false,
+        expectedFlowId: String? = null,
+        expectedVerificationEpoch: Long? = null,
     ): ContactVerificationResult {
         val res = engine.stepContactVerificationFromOcr(
             ocrBlocks = ocrBlocks,
             input = windowInput,
             explicitOneTimeUserConsent = explicitOneTimeUserConsent,
+            expectedFlowId = expectedFlowId,
+            expectedVerificationEpoch = expectedVerificationEpoch,
         )
         updateRuntimeVerification(engine.checkScreenshotAllowed(windowInput.nowMs))
         updateContactRuntimeState(res)

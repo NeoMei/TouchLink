@@ -448,6 +448,8 @@ class AgentForegroundService : Service() {
             reportOcrLaunchError(ocrMode, "${pre.errorCode}: ${pre.reasonZh}", pre.errorCode)
             return
         }
+        var capturedFlowId = ""
+        var capturedEpoch = -1L
         if (ocrMode == "verify_step") {
             val blocked = WeChatIsolationController.engine.expirePendingContactVerificationIfNeeded()
             if (blocked != null) {
@@ -456,10 +458,20 @@ class AgentForegroundService : Service() {
                 showVerificationReceipt(blocked.step, blocked.errorCode)
                 return
             }
+            capturedFlowId = WeChatIsolationController.engine.currentPendingVerificationFlowId()
+            capturedEpoch = WeChatIsolationController.engine.currentContactVerificationEpoch()
         }
         WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = pre.windowId)
         try {
-            startActivity(OneShotOcrConsentActivity.createLaunchIntent(this, ocrMode, targetCustomer))
+            startActivity(
+                OneShotOcrConsentActivity.createLaunchIntent(
+                    context = this,
+                    ocrMode = ocrMode,
+                    targetCustomer = targetCustomer,
+                    expectedFlowId = capturedFlowId,
+                    expectedVerificationEpoch = capturedEpoch,
+                )
+            )
         } catch (_: RuntimeException) {
             WeChatIsolationController.cancelOcrConsentSuspension()
             reportOcrLaunchError(ocrMode, "未能打开授权弹窗，请重试", "OCR_CONSENT_LAUNCH_FAILED")
@@ -526,6 +538,8 @@ class AgentForegroundService : Service() {
         @Suppress("DEPRECATION")
         val projData = intent.getParcelableExtra<Intent>(EXTRA_PROJECTION_DATA)
         val ocrMode = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_OCR_MODE).orEmpty().ifBlank { "chat" }
+        val expectedFlowId = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_EXPECTED_FLOW_ID).orEmpty()
+        val expectedEpoch = intent.getLongExtra(OneShotOcrConsentActivity.EXTRA_EXPECTED_VERIFICATION_EPOCH, -1L)
         if (projData == null) {
             WeChatIsolationController.cancelOcrConsentSuspension(
                 reasonZh = "OCR_CONSENT_CANCELLED: 缺少单次屏幕识字授权，请重试",
@@ -663,6 +677,8 @@ class AgentForegroundService : Service() {
                         ocrBlocks = blocks,
                         windowInput = windowInput,
                         explicitOneTimeUserConsent = true,
+                        expectedFlowId = expectedFlowId,
+                        expectedVerificationEpoch = expectedEpoch,
                     )
                     if (!res.ok) showVerificationReceipt(res.step, res.errorCode)
                     if (res.errorCode == "NOT_ME_TAB_SCREEN") {

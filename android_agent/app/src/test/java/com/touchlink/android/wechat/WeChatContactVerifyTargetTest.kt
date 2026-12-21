@@ -1028,4 +1028,201 @@ class WeChatContactVerifyTargetTest {
             controller.cancelOcrConsentSuspension()
         }
     }
+
+    @Test
+    fun ocrSuspensionAndStaleResultCannotResurrectOldCustomerOrMergeAcrossCancelSwitchExpiryOrRestart() {
+        val meOcr = listOf(
+            OcrLineBlock("客服主号", intArrayOf(220, 140, 560, 200)),
+            OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 720, 270)),
+            OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+        )
+        val chatAOcr = listOf(
+            OcrLineBlock("合成客户A", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("你好，请核对A", intArrayOf(150, 230, 560, 290)),
+        )
+        val profileAOcr = listOf(
+            OcrLineBlock("合成客户A", intArrayOf(240, 150, 620, 205)),
+            OcrLineBlock("微信号：wxid_synth_a_1", intArrayOf(240, 220, 720, 270)),
+            OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+        )
+
+        fun prepareSuspendedAtProfileStep(): Triple<WeChatGuardEngine, String, Long> {
+            val engine = newGuardEngine()
+            engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                expectedStableContactId = "wxid_synth_a_1",
+                nowMs = 10_000L,
+            )
+            assertEquals(
+                "need_private_chat",
+                engine.stepContactVerificationFromOcr(
+                    meOcr,
+                    WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_010L),
+                    explicitOneTimeUserConsent = true,
+                ).step,
+            )
+            assertEquals(
+                "need_contact_profile",
+                engine.stepContactVerificationFromOcr(
+                    chatAOcr,
+                    WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_020L),
+                    explicitOneTimeUserConsent = true,
+                ).step,
+            )
+            val flowIdA = engine.currentPendingVerificationFlowId()
+            val epochA = engine.currentContactVerificationEpoch()
+            engine.beginOcrConsentSuspension(expectedWindowId = 43, nowMs = 10_050L)
+            engine.onForegroundOrWindowChanged(
+                pkg = "com.android.systemui",
+                activity = ".MediaProjectionPermissionActivity",
+                windowId = 900,
+                nowMs = 10_055L,
+            )
+            return Triple(engine, flowIdA, epochA)
+        }
+
+        // Case 1: cancelContactVerificationFlow() during suspension -> restoreOcrConsentIfMatching MUST return false and A cannot verify.
+        run {
+            val (engine, flowIdA, epochA) = prepareSuspendedAtProfileStep()
+            engine.cancelContactVerificationFlow()
+            assertFalse(engine.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 43, nowMs = 10_060L))
+            val resDirect = engine.stepContactVerificationFromOcr(
+                profileAOcr,
+                WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_070L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertFalse(resDirect.ok)
+            assertEquals("VERIFICATION_NOT_STARTED", resDirect.errorCode)
+            assertNull(resDirect.eventPayload)
+            assertNull(engine.getActiveVerifiedContact(10_070L))
+
+            val resWithToken = engine.stepContactVerificationFromOcr(
+                profileAOcr,
+                WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_075L),
+                explicitOneTimeUserConsent = true,
+                expectedFlowId = flowIdA,
+                expectedVerificationEpoch = epochA,
+            )
+            assertFalse(resWithToken.ok)
+            assertEquals("VERIFICATION_NOT_STARTED", resWithToken.errorCode)
+            assertNull(engine.getActiveVerifiedContact(10_075L))
+        }
+
+        // Case 2: startContactVerificationFlow(... B) during suspension -> restore MUST return false; B cannot accept A's old profile.
+        run {
+            val (engine, flowIdA, epochA) = prepareSuspendedAtProfileStep()
+            engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                expectedStableContactId = "wxid_synth_b_2",
+                nowMs = 10_058L,
+            )
+            assertFalse(engine.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 43, nowMs = 10_060L))
+
+            val directOldA = engine.stepContactVerificationFromOcr(
+                profileAOcr,
+                WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_070L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertFalse(directOldA.ok)
+            assertNull(directOldA.eventPayload)
+            assertNull(engine.getActiveVerifiedContact(10_070L))
+
+            // Even after B reaches need_contact_profile (same display title), stale OCR token from A MUST be rejected without merging into B.
+            assertEquals(
+                "need_private_chat",
+                engine.stepContactVerificationFromOcr(
+                    meOcr,
+                    WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_080L),
+                    explicitOneTimeUserConsent = true,
+                ).step,
+            )
+            assertEquals(
+                "need_contact_profile",
+                engine.stepContactVerificationFromOcr(
+                    chatAOcr,
+                    WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_090L),
+                    explicitOneTimeUserConsent = true,
+                ).step,
+            )
+            val staleFromA = engine.stepContactVerificationFromOcr(
+                profileAOcr,
+                WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_100L),
+                explicitOneTimeUserConsent = true,
+                expectedFlowId = flowIdA,
+                expectedVerificationEpoch = epochA,
+            )
+            assertFalse(staleFromA.ok)
+            assertEquals("CONTACT_VERIFICATION_SUPERSEDED", staleFromA.errorCode)
+            assertNull(staleFromA.eventPayload)
+            assertTrue(WeChatUiGuidance.verificationPrompt(staleFromA).contains("变更"))
+            assertTrue(engine.hasPendingContactVerification())
+
+            // New target B completes cleanly with its own flowId/epoch and profile B.
+            val profileBOcr = listOf(
+                OcrLineBlock("合成客户A", intArrayOf(240, 150, 620, 205)),
+                OcrLineBlock("微信号：wxid_synth_b_2", intArrayOf(240, 220, 720, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            )
+            val flowIdB = engine.currentPendingVerificationFlowId()
+            val epochB = engine.currentContactVerificationEpoch()
+            val verifyB = engine.stepContactVerificationFromOcr(
+                profileBOcr,
+                WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_110L),
+                explicitOneTimeUserConsent = true,
+                expectedFlowId = flowIdB,
+                expectedVerificationEpoch = epochB,
+            )
+            assertTrue(verifyB.reasonZh, verifyB.ok)
+            assertEquals("wxid_synth_b_2", verifyB.session?.stableContactId)
+        }
+
+        // Case 3: Switch from Customer A to Manager during suspension OR explicit restart of A -> never resurrect A or merge stale OCR.
+        run {
+            val (engine, flowIdA, epochA) = prepareSuspendedAtProfileStep()
+            engine.startContactVerificationFlow(
+                role = ContactVerificationRole.MANAGER,
+                pairingCode = "M8877",
+                nowMs = 10_058L,
+            )
+            assertFalse(engine.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 43, nowMs = 10_060L))
+            val directOldA = engine.stepContactVerificationFromOcr(
+                profileAOcr,
+                WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_070L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertFalse(directOldA.ok)
+            assertNull(directOldA.eventPayload)
+
+            // Explicit restart for Customer A also supersedes old token and prevents stale callback merge.
+            engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                expectedStableContactId = "wxid_synth_a_1",
+                nowMs = 10_100L,
+            )
+            val staleRestartA = engine.stepContactVerificationFromOcr(
+                profileAOcr,
+                WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_110L),
+                explicitOneTimeUserConsent = true,
+                expectedFlowId = flowIdA,
+                expectedVerificationEpoch = epochA,
+            )
+            assertFalse(staleRestartA.ok)
+            assertEquals("CONTACT_VERIFICATION_SUPERSEDED", staleRestartA.errorCode)
+        }
+
+        // Case 4: Normal same-session cross-system-dialog consent recovery still works across all 3 steps.
+        run {
+            val (engine, flowIdA, epochA) = prepareSuspendedAtProfileStep()
+            assertTrue(engine.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 43, nowMs = 10_060L))
+            val resA = engine.stepContactVerificationFromOcr(
+                profileAOcr,
+                WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 43, nowMs = 10_070L),
+                explicitOneTimeUserConsent = true,
+                expectedFlowId = flowIdA,
+                expectedVerificationEpoch = epochA,
+            )
+            assertTrue(resA.reasonZh, resA.ok)
+            assertEquals("wxid_synth_a_1", resA.session?.stableContactId)
+        }
+    }
 }
