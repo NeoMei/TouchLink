@@ -2675,4 +2675,223 @@ class WeChatOcrLiveVerificationTest {
         assertTrue(extractOk.ok)
         assertEquals(listOf("Blue XL 482 / 订单#1"), extractOk.inboundMessages.map { it.text })
     }
+
+    @Test
+    fun secondPassVerificationCorroboratesLowPositiveScoresAcrossThemesAndRejectsConflicts() {
+        val themes = listOf(
+            0xEDEDED to 0xFFFFFF,
+            0x111111 to 0x2C2C2C,
+        )
+        for ((idx, theme) in themes.withIndex()) {
+            val (canvasRgb, bubbleRgb) = theme
+            val e = WeChatGuardEngine(
+                WeChatIsolationConfig(
+                    sameDeviceDualMode = true,
+                    csSlot = "primary",
+                    managerSlot = "clone",
+                    boundAccountName = "离线测试",
+                    boundWechatId = "qa782539",
+                    subscriptionId = "sub_pilot_$idx",
+                    bindingVersion = 2,
+                )
+            )
+            e.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "离线测试", nowMs = 10_000L)
+            val obs = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 80 + idx,
+                nodeCount = 0,
+                nodes = emptyList(),
+                nowMs = 11_000L,
+                osWindowUserMatchPrimary = true,
+            )
+
+            val meCorroborated = listOf(
+                OcrLineBlock("离线测试", intArrayOf(220, 140, 620, 200), 0.57f, secondaryText = "离线测试", secondaryConfidence = 0.999f),
+                OcrLineBlock("微信号:qa782539", intArrayOf(220, 220, 760, 275), 0.62f, secondaryText = "微信号：qa782539", secondaryConfidence = 0.998f),
+                OcrLineBlock("服务", intArrayOf(120, 420, 900, 500), 0.51f, secondaryText = "服务", secondaryConfidence = 0.999f),
+                OcrLineBlock("设置", intArrayOf(120, 800, 900, 880), 0.55f, secondaryText = "设置", secondaryConfidence = 0.999f),
+            )
+            assertEquals("need_private_chat", e.stepContactVerificationFromOcr(meCorroborated, obs, true).step)
+
+            val chatSegmented = LocalScreenOcrCapture.assignBubbleContainersFromSampler(
+                blocks = listOf(
+                    OcrLineBlock("返回", intArrayOf(20, 50, 95, 125), 0.95f),
+                    OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.55f, secondaryText = "离线测试", secondaryConfidence = 0.999f),
+                    OcrLineBlock("聊天信息", intArrayOf(890, 50, 975, 125), 0.95f),
+                    OcrLineBlock(
+                        "请问 有现货吗 2件",
+                        intArrayOf(150, 240, 620, 295),
+                        0.58f,
+                        secondaryText = "请问 有现货吗 2件",
+                        secondaryConfidence = 0.9998f,
+                    ),
+                    OcrLineBlock("发送", intArrayOf(800, 880, 960, 960), 0.95f),
+                ),
+                widthPx = 1000,
+                heightPx = 1000,
+                pixelReader = { px, py -> if (px in 135..640 && py in 225..310) bubbleRgb else canvasRgb },
+            )
+            assertEquals("need_contact_profile", e.stepContactVerificationFromOcr(chatSegmented, obs.copy(nowMs = 12_000L), true).step)
+
+            val profileCorroborated = listOf(
+                OcrLineBlock("离线测试", intArrayOf(240, 150, 640, 215), 0.61f, secondaryText = "离线测试", secondaryConfidence = 0.999f),
+                OcrLineBlock("微信号:qa813567", intArrayOf(240, 235, 760, 285), 0.60f, secondaryText = "微信号：qa813567", secondaryConfidence = 0.9996f),
+                OcrLineBlock("朋友权限", intArrayOf(120, 420, 900, 500), 0.58f, secondaryText = "朋友权限", secondaryConfidence = 0.998f),
+                OcrLineBlock("|发消息", intArrayOf(200, 720, 880, 810), 0.51f, secondaryText = "发消息", secondaryConfidence = 1.0f),
+            )
+            val verifiedRes = e.stepContactVerificationFromOcr(profileCorroborated, obs.copy(nowMs = 13_000L), true)
+            assertNotNull("theme=$idx should verify with corroborated low positive scores", verifiedRes.eventPayload)
+            val contact = e.getActiveVerifiedContact(13_100L)!!
+            assertEquals("qa813567", contact.stableContactId)
+
+            val extractOk = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = chatSegmented,
+                targetCustomerName = "离线测试",
+                guardDecision = e.checkScreenshotAllowed(13_200L),
+                expectedWechatId = "qa782539",
+                verifiedContact = contact,
+            )
+            assertTrue(extractOk.ok)
+            assertEquals(listOf("请问 有现货吗 2件"), extractOk.inboundMessages.map { it.text })
+        }
+
+        val g = newGuardEngine()
+        g.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "离线测试", nowMs = 20_000L)
+        val obs2 = WindowObservationInput(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            windowId = 90,
+            nodeCount = 0,
+            nodes = emptyList(),
+            nowMs = 21_000L,
+            osWindowUserMatchPrimary = true,
+        )
+        assertEquals(
+            "OCR_LOW_CONFIDENCE",
+            g.stepContactVerificationFromOcr(
+                listOf(
+                    OcrLineBlock("微信号:wxid_cs_primary", intArrayOf(220, 220, 760, 275), 0.58f, secondaryText = "微信号：wxid_other99", secondaryConfidence = 0.999f),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 900, 500), 0.95f),
+                ),
+                obs2,
+                true,
+            ).errorCode,
+        )
+        assertEquals(
+            "OCR_LOW_CONFIDENCE",
+            g.stepContactVerificationFromOcr(
+                listOf(
+                    OcrLineBlock("微信号: wxid_cs_primary", intArrayOf(220, 220, 760, 275), 0.58f, secondaryText = "微信号：wxid_cs_primary", secondaryConfidence = 0.999f),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 900, 500), 0.95f),
+                ),
+                obs2,
+                true,
+            ).errorCode,
+        )
+        assertFalse(
+            WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+                listOf(
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 760, 275), 0.0f, secondaryText = "微信号：wxid_cs_primary", secondaryConfidence = 0.999f),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 900, 500), 0.96f),
+                ),
+                "wxid_cs_primary",
+            ).ok,
+        )
+        assertFalse(
+            WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+                listOf(
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 760, 275), Float.NaN, secondaryText = "微信号：wxid_cs_primary", secondaryConfidence = 0.999f),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 900, 500), 0.96f),
+                ),
+                "wxid_cs_primary",
+            ).ok,
+        )
+        assertFalse(
+            WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+                listOf(
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 760, 275), 0.55f, secondaryText = "微信号：wxid_cs_primary", secondaryConfidence = 0.699f),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 900, 500), 0.96f),
+                ),
+                "wxid_cs_primary",
+            ).ok,
+        )
+
+        val verifyOkMe = WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+            listOf(
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 760, 275), 0.96f),
+                OcrLineBlock("服务", intArrayOf(120, 420, 900, 500), 0.96f),
+            ),
+            "wxid_cs_primary",
+        )
+        assertTrue(verifyOkMe.ok)
+        val guardOk = g.verifyPrimaryFromLocalOcr(verifyOkMe.observedWechatId, windowId = 90, nowMs = 22_000L)
+
+        val spaceConflict = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.95f),
+                OcrLineBlock("请问 有现货吗", intArrayOf(150, 240, 620, 295), 0.58f, secondaryText = "请问有现货吗", secondaryConfidence = 0.9998f),
+            ),
+            targetCustomerName = "离线测试",
+            guardDecision = guardOk,
+            expectedWechatId = "wxid_cs_primary",
+        )
+        assertFalse(spaceConflict.ok)
+        assertEquals("OCR_LOW_CONFIDENCE", spaceConflict.errorCode)
+
+        val wordConflict = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.95f),
+                OcrLineBlock("清间有现货吗", intArrayOf(150, 240, 620, 295), 0.58f, secondaryText = "请问有现货吗", secondaryConfidence = 0.9998f),
+            ),
+            targetCustomerName = "离线测试",
+            guardDecision = guardOk,
+            expectedWechatId = "wxid_cs_primary",
+        )
+        assertFalse(wordConflict.ok)
+        assertEquals("OCR_LOW_CONFIDENCE", wordConflict.errorCode)
+
+        val invalidSecondary = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.95f),
+                OcrLineBlock("请问有现货吗", intArrayOf(150, 240, 620, 295), 0.58f, secondaryText = "请问有现货吗", secondaryConfidence = 1.2f),
+            ),
+            targetCustomerName = "离线测试",
+            guardDecision = guardOk,
+            expectedWechatId = "wxid_cs_primary",
+        )
+        assertFalse(invalidSecondary.ok)
+        assertEquals("OCR_LOW_CONFIDENCE", invalidSecondary.errorCode)
+
+        val lowSecondary = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.95f),
+                OcrLineBlock("请问有现货吗", intArrayOf(150, 240, 620, 295), 0.58f, secondaryText = "请问有现货吗", secondaryConfidence = 0.65f),
+            ),
+            targetCustomerName = "离线测试",
+            guardDecision = guardOk,
+            expectedWechatId = "wxid_cs_primary",
+        )
+        assertFalse(lowSecondary.ok)
+        assertEquals("OCR_LOW_CONFIDENCE", lowSecondary.errorCode)
+
+        val titleConflict = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            listOf(
+                OcrLineBlock("离线測试", intArrayOf(180, 55, 620, 125), 0.55f, secondaryText = "离线测试", secondaryConfidence = 0.999f),
+                OcrLineBlock("请问有现货吗", intArrayOf(150, 240, 620, 295), 0.95f),
+            )
+        )
+        assertFalse(titleConflict.ok)
+        assertEquals("OCR_LOW_CONFIDENCE", titleConflict.errorCode)
+
+        val badLayoutShouldNotPass = WeChatChatBackfillVerifier.detectContactProfileFromOcr(
+            listOf(
+                OcrLineBlock("离线测试", intArrayOf(240, 150, 640, 215), 0.95f),
+                OcrLineBlock("微信号:qa813567", intArrayOf(240, 235, 760, 285), 0.95f),
+                OcrLineBlock("|发消息", intArrayOf(200, 720, 880, 810), 0.0f, secondaryText = "发消息", secondaryConfidence = 1.0f),
+            ),
+            ownWechatId = "qa782539",
+        )
+        assertFalse(badLayoutShouldNotPass.found)
+    }
 }

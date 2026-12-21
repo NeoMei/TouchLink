@@ -104,6 +104,15 @@ cd android_agent
 # 安装 app/build/outputs/apk/debug/app-debug.apk 到 Android 手机
 ```
 
+#### 可选：启用本机 PP-OCRv4 第二识别器（试点构建）
+
+普通构建不包含任何 ONNX Runtime 依赖或识别权重（APK 依赖与体积保持不变）。若需为试点构建启用同帧低分二次核实（Maven Central `com.microsoft.onnxruntime:onnxruntime-android:1.32.0` + 离线 PP-OCRv4 rec），从 `rapidocr-onnxruntime==1.4.4` 获取 `ch_PP-OCRv4_rec_infer.onnx` 后，通过显式 Gradle 属性传入本地路径（构建时会自动校验 SHA-256 为 `48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b`，并仅将该文件写入构建期生成的 asset 目录）：
+
+```bash
+cd android_agent
+./gradlew assembleDebug -Ptouchlink.ppocrRecModelPath=/path/to/ch_PP-OCRv4_rec_infer.onnx
+```
+
 在手机上开启 **无障碍服务 → TouchLink · 灵指无障碍执行**，蓝牙配对 `TouchLink`（ESP32-S3），在 App 右上角「配置」中填入 Server WS 地址、Device ID 与 Token，点击 **「接入 Server 托管」** 即可。
 
 ### 3. 烧录 ESP32-S3 硬件固件（可选，开启 L3 硬件兜底）

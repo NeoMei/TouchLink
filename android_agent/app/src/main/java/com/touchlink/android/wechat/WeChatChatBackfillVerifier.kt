@@ -13,6 +13,8 @@ data class OcrLineBlock(
     val bubbleId: String = "",
     val bubbleBoundsNorm: IntArray? = null,
     val hasBubbleContainerProof: Boolean = false,
+    val secondaryText: String = "",
+    val secondaryConfidence: Float = 0.0f,
 )
 
 data class ChatBackfillMessage(
@@ -190,6 +192,61 @@ object WeChatChatBackfillVerifier {
 
     internal fun hasValidHighConfidence(confidence: Float): Boolean =
         confidence.isFinite() && confidence in MIN_OCR_CONFIDENCE..1.0f
+
+    internal fun isEligibleForSecondPass(confidence: Float): Boolean =
+        confidence.isFinite() && confidence > 0.0f && confidence < MIN_OCR_CONFIDENCE
+
+    private val WECHAT_ID_LABEL_ONLY_REGEX = Regex(
+        "^(微信号|WeChat\\s*ID)(\\s*)[：:]?$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val WECHAT_ID_LABEL_WITH_BODY_REGEX = Regex(
+        "^(微信号|WeChat\\s*ID)(\\s*)[：:](\\s*)(.+)$",
+        RegexOption.IGNORE_CASE,
+    )
+
+    internal fun foldWechatIdLabelColonForMatch(text: String): String? {
+        val t = text.trim()
+        WECHAT_ID_LABEL_WITH_BODY_REGEX.matchEntire(t)?.let { m ->
+            return "${m.groupValues[1]}${m.groupValues[2]}:${m.groupValues[3]}${m.groupValues[4]}"
+        }
+        WECHAT_ID_LABEL_ONLY_REGEX.matchEntire(t)?.let { m ->
+            val hasColon = t.endsWith(":") || t.endsWith("：")
+            return if (hasColon) "${m.groupValues[1]}${m.groupValues[2]}:" else "${m.groupValues[1]}${m.groupValues[2]}"
+        }
+        return null
+    }
+
+    internal fun hasCorroboratedTextConfidence(
+        block: OcrLineBlock,
+        allowWechatIdLabelColonFold: Boolean = false,
+    ): Boolean {
+        if (hasValidHighConfidence(block.confidence)) return true
+        if (!isEligibleForSecondPass(block.confidence)) return false
+        if (!hasValidHighConfidence(block.secondaryConfidence)) return false
+        val primary = block.text.trim()
+        val secondary = block.secondaryText.trim()
+        if (primary.isEmpty() || secondary.isEmpty()) return false
+        if (primary == secondary) return true
+        if (!allowWechatIdLabelColonFold) return false
+        val foldedPrimary = foldWechatIdLabelColonForMatch(primary) ?: return false
+        val foldedSecondary = foldWechatIdLabelColonForMatch(secondary) ?: return false
+        return foldedPrimary == foldedSecondary
+    }
+
+    internal fun resolveHighConfidenceLayoutText(
+        block: OcrLineBlock,
+        allowedLabels: Set<String>,
+    ): String? {
+        val primary = block.text.trim()
+        if (hasValidHighConfidence(block.confidence)) {
+            return primary.takeIf { it in allowedLabels }
+        }
+        if (!isEligibleForSecondPass(block.confidence)) return null
+        if (!hasValidHighConfidence(block.secondaryConfidence)) return null
+        val secondary = block.secondaryText.trim()
+        return secondary.takeIf { it in allowedLabels }
+    }
 
     private fun combineConfidence(a: Float, b: Float): Float =
         if (a.isFinite() && b.isFinite() && a in 0.0f..1.0f && b in 0.0f..1.0f) {
@@ -369,6 +426,7 @@ object WeChatChatBackfillVerifier {
         val isSystemNotice: Boolean = false,
         val confidence: Float = 1.0f,
         val hasBubbleContainerProof: Boolean = false,
+        val hasCorroboratedConfidence: Boolean = hasValidHighConfidence(confidence),
     )
 
     data class ParsedPrivateChatScreen(
@@ -493,7 +551,9 @@ object WeChatChatBackfillVerifier {
         detectOcrContextBlock(blocks)?.let { (code, reason) ->
             return MeTabOcrResult(ok = false, errorCode = code, reasonZh = reason)
         }
-        val hasProfileActions = blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS }
+        val hasProfileActions = blocks.any {
+            (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: it.text.trim()) in PROFILE_ACTION_LANDMARKS
+        }
         if (hasProfileActions) {
             return MeTabOcrResult(
                 ok = false,
@@ -509,13 +569,13 @@ object WeChatChatBackfillVerifier {
             )
         }
         val hasMeTabLandmarks = blocks.any {
-            hasValidHighConfidence(it.confidence) && it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS
+            resolveHighConfidenceLayoutText(it, ME_TAB_EXCLUSIVE_LANDMARKS) != null
         } || blocks.count {
-            hasValidHighConfidence(it.confidence) && it.text.trim() in ME_TAB_LANDMARKS
+            resolveHighConfidenceLayoutText(it, ME_TAB_LANDMARKS) != null
         } >= 2
         val hasLowConfMeTabLandmarks = !hasMeTabLandmarks && (
-            blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS } ||
-                blocks.count { it.text.trim() in ME_TAB_LANDMARKS } >= 2
+            blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS || it.secondaryText.trim() in ME_TAB_EXCLUSIVE_LANDMARKS } ||
+                blocks.count { it.text.trim() in ME_TAB_LANDMARKS || it.secondaryText.trim() in ME_TAB_LANDMARKS } >= 2
             )
         val hasRightSelfBubble = blocks.any { b ->
             b.boundsNorm.size == 4 &&
@@ -540,7 +600,7 @@ object WeChatChatBackfillVerifier {
             val txt = b.text.trim()
             val m = ME_TAB_WXID_REGEX.matchEntire(txt)
             if (m != null) {
-                if (!hasValidHighConfidence(b.confidence)) {
+                if (!hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
                     sawLowConfidenceWxid = true
                     continue
                 }
@@ -567,7 +627,7 @@ object WeChatChatBackfillVerifier {
                 )
             }
             if ((txt == "微信号" || txt == "微信号：" || txt.equals("WeChat ID", ignoreCase = true)) && b.boundsNorm.size == 4) {
-                if (hasValidHighConfidence(b.confidence)) {
+                if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
                     labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
                     labelRightX = b.boundsNorm[0]
                     labelConfValid = true
@@ -584,7 +644,7 @@ object WeChatChatBackfillVerifier {
                 val txt = b.text.trim()
                 if (txt == "微信号" || txt == "微信号：" || txt.equals("WeChat ID", ignoreCase = true)) continue
                 if (WeChatInAppAccountDetector.isValidFullWechatId(txt)) {
-                    if (!labelConfValid || !hasValidHighConfidence(b.confidence)) {
+                    if (!labelConfValid || !hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
                         sawLowConfidenceWxid = true
                         continue
                     }
@@ -659,7 +719,7 @@ object WeChatChatBackfillVerifier {
         var observedPairingCode = ""
         for (item in parsed.items) {
             if (item.side != ChatBubbleSide.LEFT_INBOUND) continue
-            if (!hasValidHighConfidence(item.confidence)) continue
+            if (!item.hasCorroboratedConfidence) continue
             inboundTexts.add(item.text)
             if (!parsed.hasUncertainInboundBoundary && !parsed.hasUncertainNoticeOrBubble) {
                 val code = WeChatInAppAccountDetector.parsePairingCode(item.text)
@@ -757,11 +817,20 @@ object WeChatChatBackfillVerifier {
             return side == ChatBubbleSide.LEFT_INBOUND || side == ChatBubbleSide.RIGHT_SELF
         }
 
-        val profileHits = blocks.filter { it.text.trim() in PROFILE_ACTION_LANDMARKS }
+        val profileHits = blocks.filter {
+            (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: it.text.trim()) in PROFILE_ACTION_LANDMARKS
+        }
         if (profileHits.isNotEmpty()) {
             val hasNonBubbleProfile = profileHits.any { !isMessageAreaBubble(it) }
             val hasExplicitProfileAction = !hasChatInputChrome && profileHits.any {
-                it.text.trim() in setOf("朋友权限", "设置备注和标签", "添加到通讯录", "Friend Permissions", "Set Remark and Tags", "Add to Contacts")
+                (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: it.text.trim()) in setOf(
+                    "朋友权限",
+                    "设置备注和标签",
+                    "添加到通讯录",
+                    "Friend Permissions",
+                    "Set Remark and Tags",
+                    "Add to Contacts",
+                )
             }
             if (hasNonBubbleProfile || hasExplicitProfileAction || (!hasChatInputChrome && profileHits.size >= 2)) {
                 return "NOT_IN_PRIVATE_CHAT" to "当前处于联系人资料页而非私聊窗口，请先打开对方单人私聊"
@@ -823,9 +892,13 @@ object WeChatChatBackfillVerifier {
                 reasonZh = "当前位于聊天窗口，请点击对方头像进入个人资料页（可见微信号）",
             )
         }
-        val rawProfileLandmark = blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS }
+        val rawProfileLandmark = blocks.any {
+            val t = it.text.trim()
+            val st = it.secondaryText.trim()
+            t in PROFILE_ACTION_LANDMARKS || st in PROFILE_ACTION_LANDMARKS
+        }
         val hasProfileLandmark = blocks.any {
-            hasValidHighConfidence(it.confidence) && it.text.trim() in PROFILE_ACTION_LANDMARKS
+            resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) != null
         }
         if (!hasProfileLandmark) {
             if (rawProfileLandmark) {
@@ -856,7 +929,7 @@ object WeChatChatBackfillVerifier {
             val candidate = b.text.trim()
             if (candidate.isEmpty()) continue
             val nickMatch = NICKNAME_LINE_REGEX.matchEntire(candidate)
-            if (nickMatch != null && extractedNickname.isEmpty() && hasValidHighConfidence(b.confidence)) {
+            if (nickMatch != null && extractedNickname.isEmpty() && hasCorroboratedTextConfidence(b)) {
                 extractedNickname = nickMatch.groupValues[1].trim()
             }
             if (b.boundsNorm[1] > 760) continue
@@ -865,7 +938,7 @@ object WeChatChatBackfillVerifier {
                 sawWechatLabel = true
                 val rhs = inlineMatch.groupValues[1].trim()
                 if (WeChatInAppAccountDetector.isValidFullWechatId(rhs)) {
-                    if (hasValidHighConfidence(b.confidence)) {
+                    if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
                         extractedId = rhs
                         break
                     }
@@ -874,13 +947,13 @@ object WeChatChatBackfillVerifier {
                     incompleteWechatId = true
                     labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
                     labelRightX = b.boundsNorm[0]
-                    labelConfValid = hasValidHighConfidence(b.confidence)
+                    labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
                 }
             } else if (candidate == "微信号" || candidate == "微信号：" || candidate.equals("WeChat ID", ignoreCase = true)) {
                 sawWechatLabel = true
                 labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
                 labelRightX = b.boundsNorm[0]
-                labelConfValid = hasValidHighConfidence(b.confidence)
+                labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
                 if (!labelConfValid) {
                     lowConfidenceWechatId = true
                 }
@@ -895,7 +968,7 @@ object WeChatChatBackfillVerifier {
                 val t = b.text.trim()
                 if (t.isEmpty() || t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true)) continue
                 if (WeChatInAppAccountDetector.isValidFullWechatId(t)) {
-                    if (labelConfValid && hasValidHighConfidence(b.confidence)) {
+                    if (labelConfValid && hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
                         extractedId = t
                         break
                     }
@@ -945,6 +1018,7 @@ object WeChatChatBackfillVerifier {
                 t.isNotEmpty() &&
                     b.boundsNorm[1] in 60..460 &&
                     t !in PROFILE_NON_TITLE_LABELS &&
+                    resolveHighConfidenceLayoutText(b, PROFILE_NON_TITLE_LABELS) == null &&
                     !TIME_BAR_REGEX.matches(t) &&
                     !STATUS_BAR_REGEX.matches(t) &&
                     t != extractedId &&
@@ -954,7 +1028,7 @@ object WeChatChatBackfillVerifier {
                     !t.startsWith("地区")
             }
         val displayTitle = titleCandidates
-            .filter { hasValidHighConfidence(it.confidence) }
+            .filter { hasCorroboratedTextConfidence(it) }
             .minByOrNull { it.boundsNorm[1] }
             ?.text
             ?.trim()
@@ -1327,6 +1401,7 @@ object WeChatChatBackfillVerifier {
         val hasBubbleContainerProof: Boolean = false,
         val res: String = "",
         val win: String = "app",
+        val isHighConfidenceText: Boolean = hasValidHighConfidence(confidence),
     )
 
     private data class OcrClusterResult(
@@ -1432,7 +1507,7 @@ object WeChatChatBackfillVerifier {
         if (clsLower.endsWith("button") || clsLower.endsWith("imagebutton") || clsLower.endsWith("edittext")) {
             return false
         }
-        if (!hasValidHighConfidence(box.confidence)) return false
+        if (!box.isHighConfidenceText) return false
         return isStructuredSystemNoticeText(box.text)
     }
 
@@ -1538,6 +1613,7 @@ object WeChatChatBackfillVerifier {
                         clustered[clustered.lastIndex] = prev.copy(
                             text = "${prev.text}\n$txt",
                             confidence = combineConfidence(prev.confidence, blk.confidence),
+                            isHighConfidenceText = prev.isHighConfidenceText && hasCorroboratedTextConfidence(blk),
                         )
                         continue
                     }
@@ -1569,6 +1645,7 @@ object WeChatChatBackfillVerifier {
                     bubbleId = blk.bubbleId,
                     bubbleBoundsNorm = blk.bubbleBoundsNorm?.copyOf(),
                     hasBubbleContainerProof = blk.hasBubbleContainerProof,
+                    isHighConfidenceText = hasCorroboratedTextConfidence(blk),
                 )
             )
         }
@@ -1646,14 +1723,14 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        val reliableHeaders = headerCandidates.filter { hasValidHighConfidence(it.confidence) }
+        val reliableHeaders = headerCandidates.filter { it.isHighConfidenceText }
         val primaryHeader: String
         if (requiredTargetName != null) {
             val normTarget = normalizeTitle(requiredTargetName)
             val matchedHeader = reliableHeaders.firstOrNull { normalizeTitle(it.text) == normTarget }
             if (matchedHeader == null) {
                 val uncertainTargetOrHeader = reliableHeaders.isEmpty() ||
-                    headerCandidates.any { !hasValidHighConfidence(it.confidence) && normalizeTitle(it.text) == normTarget }
+                    headerCandidates.any { !it.isHighConfidenceText && normalizeTitle(it.text) == normTarget }
                 if (uncertainTargetOrHeader) {
                     return ParsedPrivateChatScreen(
                         ok = false,
@@ -1730,7 +1807,7 @@ object WeChatChatBackfillVerifier {
 
             val side = classifySide(box.bounds)
             if (side == ChatBubbleSide.CENTER_SYSTEM && !isBubbleStructureBox(box) && TIME_BAR_REGEX.matches(txt)) {
-                if (!hasValidHighConfidence(box.confidence)) {
+                if (!box.isHighConfidenceText) {
                     hasUncertainNoticeOrBubble = true
                     parsedItems.add(
                         ParsedChatItem(
@@ -1741,6 +1818,7 @@ object WeChatChatBackfillVerifier {
                             bounds = box.bounds.copyOf(),
                             confidence = box.confidence,
                             hasBubbleContainerProof = box.hasBubbleContainerProof,
+                            hasCorroboratedConfidence = false,
                         )
                     )
                     continue
@@ -1755,6 +1833,7 @@ object WeChatChatBackfillVerifier {
                         bounds = box.bounds.copyOf(),
                         isSystemNotice = false,
                         confidence = box.confidence,
+                        hasCorroboratedConfidence = true,
                     )
                 )
                 continue
@@ -1770,6 +1849,7 @@ object WeChatChatBackfillVerifier {
                         bounds = box.bounds.copyOf(),
                         isSystemNotice = true,
                         confidence = box.confidence,
+                        hasCorroboratedConfidence = true,
                     )
                 )
                 continue
@@ -1778,7 +1858,7 @@ object WeChatChatBackfillVerifier {
             if (side == ChatBubbleSide.RIGHT_SELF) {
                 val normText = txt.replace(Regex("\\s+"), " ").trim()
                 if (normText.isNotEmpty()) {
-                    if (!hasValidHighConfidence(box.confidence)) {
+                    if (!box.isHighConfidenceText) {
                         hasUncertainNoticeOrBubble = true
                     }
                     parsedItems.add(
@@ -1790,6 +1870,7 @@ object WeChatChatBackfillVerifier {
                             bounds = box.bounds.copyOf(),
                             confidence = box.confidence,
                             hasBubbleContainerProof = box.hasBubbleContainerProof,
+                            hasCorroboratedConfidence = box.isHighConfidenceText,
                         )
                     )
                 }
@@ -1799,7 +1880,7 @@ object WeChatChatBackfillVerifier {
             if (side != ChatBubbleSide.LEFT_INBOUND) {
                 val normText = txt.replace(Regex("\\s+"), " ").trim()
                 val hasSystemKeyword = SYSTEM_NOTICE_PREFIXES.any { normText.contains(it) }
-                if (!hasValidHighConfidence(box.confidence) || isBubbleStructureBox(box) || hasSystemKeyword) {
+                if (!box.isHighConfidenceText || isBubbleStructureBox(box) || hasSystemKeyword) {
                     hasUncertainNoticeOrBubble = true
                 }
                 parsedItems.add(
@@ -1811,6 +1892,7 @@ object WeChatChatBackfillVerifier {
                         bounds = box.bounds.copyOf(),
                         confidence = box.confidence,
                         hasBubbleContainerProof = box.hasBubbleContainerProof,
+                        hasCorroboratedConfidence = false,
                     )
                 )
                 continue
@@ -1818,7 +1900,7 @@ object WeChatChatBackfillVerifier {
 
             val normText = txt.replace(Regex("\\s+"), " ").trim()
             if (normText.isEmpty()) continue
-            if (!hasValidHighConfidence(box.confidence)) {
+            if (!box.isHighConfidenceText) {
                 hasLowConfidenceInbound = true
             }
             val msgType = if (normText in NON_TEXT_PLACEHOLDERS) "non_text" else "text"
@@ -1831,6 +1913,7 @@ object WeChatChatBackfillVerifier {
                     bounds = box.bounds.copyOf(),
                     confidence = box.confidence,
                     hasBubbleContainerProof = box.hasBubbleContainerProof,
+                    hasCorroboratedConfidence = box.isHighConfidenceText,
                 )
             )
         }
