@@ -151,12 +151,18 @@ data class VerifiedProjectionContinuityReceipt(
     val verifiedAtMs: Long,
     val sourceProof: String = SOURCE_PROOF_OCR_CONTACT_PROFILE,
     val captureConsentMode: String = "explicit_one_time_user_consent",
+    val contactDisplayName: String = "",
+    val contactProfileTitle: String = "",
+    val contactProfileNickname: String = "",
+    val inboundConfirmed: Boolean = false,
 ) {
     override fun toString(): String =
         "VerifiedProjectionContinuityReceipt(verificationId=$verificationId, flowId=$flowId, role=$role, " +
             "epoch=$epoch, projectionSessionId=$projectionSessionId, subscriptionId=$subscriptionId, " +
             "bindingVersion=$bindingVersion, primaryWechatIdHash=$primaryWechatIdHash, " +
             "stableContactId=[REDACTED], stableContactIdHash=$stableContactIdHash, " +
+            "contactDisplayName=[REDACTED], contactProfileTitle=[REDACTED], contactProfileNickname=[REDACTED], " +
+            "inboundConfirmed=$inboundConfirmed, " +
             "chatWindowId=$chatWindowId, chatInfoWindowId=$chatInfoWindowId, profileWindowId=$profileWindowId, " +
             "anchoredMessageCount=$anchoredMessageCount, matchedReturnAnchorCount=$matchedReturnAnchorCount, " +
             "verifiedAtMs=$verifiedAtMs, sourceProof=$sourceProof, captureConsentMode=$captureConsentMode)"
@@ -210,8 +216,11 @@ class WeChatProjectionContinuityProof(
     private var anchoredMessageAnchors: List<MessageAnchor> = emptyList()
     private var anchoredMessageHashes: Set<String> = emptySet()
     private var anchoredPairingCodeMatched: Boolean = false
+    private var anchoredInboundConfirmed: Boolean = false
     private var provisionalStableContactId: String = ""
     private var provisionalStableContactIdHash: String = ""
+    private var provisionalProfileDisplayTitle: String = ""
+    private var provisionalProfileNickname: String = ""
     private var emittedReceipt: VerifiedProjectionContinuityReceipt? = null
 
     init {
@@ -363,6 +372,9 @@ class WeChatProjectionContinuityProof(
         anchoredTitleHash = sha256Short(normalizeForHash(chatTitle))
         anchoredMessageAnchors = anchors
         anchoredMessageHashes = anchors.map { it.hash }.toSet()
+        anchoredInboundConfirmed = parsed.items.any {
+            it.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND && it.hasCorroboratedConfidence
+        }
         stage = ContinuityProofStage.NEED_CHAT_INFO
         lastErrorCode = ""
         return outcome(ok = true)
@@ -432,6 +444,8 @@ class WeChatProjectionContinuityProof(
         profileWindowId = winId
         provisionalStableContactId = profile.wechatId
         provisionalStableContactIdHash = sha256Short(profile.wechatId)
+        provisionalProfileDisplayTitle = profile.displayTitle.trim()
+        provisionalProfileNickname = profile.nickname.trim()
         stage = ContinuityProofStage.NEED_RETURN_CHAT_INFO
         lastErrorCode = ""
         return outcome(ok = true)
@@ -510,6 +524,16 @@ class WeChatProjectionContinuityProof(
         if (stableId.isBlank() || stableHash.isBlank()) {
             return failAndInvalidate("PROVISIONAL_PROFILE_MISSING")
         }
+        val expectedStableId = config.expectedStableContactId.trim()
+        if (expectedStableId.isNotEmpty() && stableId != expectedStableId) {
+            return failAndInvalidate("CONTACT_WECHAT_ID_MISMATCH")
+        }
+        val returnInboundConfirmed = parsed.items.any {
+            it.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND && it.hasCorroboratedConfidence
+        }
+        val finalInboundConfirmed = anchoredInboundConfirmed || returnInboundConfirmed
+        val resolvedProfileTitle = provisionalProfileDisplayTitle.ifBlank { anchoredChatTitle }
+        val resolvedProfileNickname = provisionalProfileNickname
 
         val receipt = VerifiedProjectionContinuityReceipt(
             verificationId = "vcp_${config.flowId}_${config.epoch}",
@@ -528,10 +552,18 @@ class WeChatProjectionContinuityProof(
             anchoredMessageCount = anchoredMessageHashes.size,
             matchedReturnAnchorCount = overlapCount,
             verifiedAtMs = env.nowMs,
+            contactDisplayName = anchoredChatTitle,
+            contactProfileTitle = resolvedProfileTitle,
+            contactProfileNickname = resolvedProfileNickname,
+            inboundConfirmed = finalInboundConfirmed,
         )
         emittedReceipt = receipt
         provisionalStableContactId = ""
+        provisionalStableContactIdHash = ""
+        provisionalProfileDisplayTitle = ""
+        provisionalProfileNickname = ""
         anchoredChatTitle = ""
+        anchoredInboundConfirmed = false
         stage = ContinuityProofStage.VERIFIED
         lastErrorCode = ""
         return ContinuityStepOutcome(
@@ -736,8 +768,11 @@ class WeChatProjectionContinuityProof(
         anchoredMessageAnchors = emptyList()
         anchoredMessageHashes = emptySet()
         anchoredPairingCodeMatched = false
+        anchoredInboundConfirmed = false
         provisionalStableContactId = ""
         provisionalStableContactIdHash = ""
+        provisionalProfileDisplayTitle = ""
+        provisionalProfileNickname = ""
         emittedReceipt = null
     }
 
