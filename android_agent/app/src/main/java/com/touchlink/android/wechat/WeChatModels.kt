@@ -475,6 +475,7 @@ data class LiveReceptionStepResult(
     val sessionToken: Long = 0L,
     val restoredFromCheckpoint: Boolean = false,
     val debugDiagnostic: String = "",
+    val mediaBoundaryRejectDiag: String = "",
 )
 
 data class ContactVerificationResult(
