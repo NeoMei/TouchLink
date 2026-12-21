@@ -37,6 +37,7 @@ class WeChatGuardEngine(
         val boundWechatId: String,
         val subscriptionId: String,
         val bindingVersion: Int?,
+        val managedProfileActive: Boolean,
         val createdAtMs: Long,
         val expiresAtMs: Long,
     )
@@ -71,11 +72,15 @@ class WeChatGuardEngine(
             newConfig.sameDeviceDualMode != config.sameDeviceDualMode ||
             newConfig.csSlot != config.csSlot ||
             newConfig.subscriptionId != config.subscriptionId ||
-            newConfig.bindingVersion != config.bindingVersion
+            newConfig.bindingVersion != config.bindingVersion ||
+            newConfig.managedProfileActive != config.managedProfileActive
         if (changed) {
             pendingOcrConsentSnapshot = null
             clearPrimaryVerificationLocked()
             pendingVerificationFlow = null
+            localBackfillDedupKeys.clear()
+            localBackfillViewportsByScope.clear()
+            uploadedVerificationDedupeKeys.clear()
             inAppAccountSwitched = false
             switchedObservedWechatId = ""
         }
@@ -85,12 +90,24 @@ class WeChatGuardEngine(
 
     fun getConfig(): WeChatIsolationConfig = synchronized(lock) { config }
 
+    fun currentBindingSnapshot(): WeChatBindingSnapshot = synchronized(lock) {
+        config.toBindingSnapshot()
+    }
+
+    internal fun getContactSessionSnapshot(localVerificationId: String): VerifiedContactSession? = synchronized(lock) {
+        if (localVerificationId.isBlank()) return@synchronized null
+        verifiedContactSession?.takeIf { it.verificationId == localVerificationId }
+    }
+
     fun resetAllVerificationForManagedChange() = synchronized(lock) {
         pendingOcrConsentSnapshot = null
         clearPrimaryVerificationLocked()
         lastObservedNodes = emptyList()
         markIsolationBlockedLocked(System.currentTimeMillis())
         pendingVerificationFlow = null
+        localBackfillDedupKeys.clear()
+        localBackfillViewportsByScope.clear()
+        uploadedVerificationDedupeKeys.clear()
         inAppAccountSwitched = false
         switchedObservedWechatId = ""
     }
@@ -152,6 +169,7 @@ class WeChatGuardEngine(
             boundWechatId = config.boundWechatId.trim(),
             subscriptionId = config.subscriptionId.trim(),
             bindingVersion = config.bindingVersion,
+            managedProfileActive = config.managedProfileActive,
             createdAtMs = nowMs,
             expiresAtMs = nowMs + 25_000L,
         )
@@ -209,6 +227,7 @@ class WeChatGuardEngine(
         if (snap.boundWechatId != expectedBoundId ||
             snap.subscriptionId != config.subscriptionId.trim() ||
             snap.bindingVersion != config.bindingVersion ||
+            snap.managedProfileActive != config.managedProfileActive ||
             (snap.verifiedPrimaryWechatId.isNotBlank() && snap.verifiedPrimaryWechatId != expectedBoundId)
         ) {
             return@synchronized false
@@ -337,6 +356,17 @@ class WeChatGuardEngine(
         val sessSub = sess.subscriptionId.trim()
         val cfgVer = config.bindingVersion?.takeIf { it > 0 }
         val sessVer = sess.bindingVersion?.takeIf { it > 0 }
+        if ((sess.managedProfileActive && !config.managedProfileActive) ||
+            sessSub != cfgSub ||
+            sessVer != cfgVer
+        ) {
+            clearContactVerificationLocked()
+            return@synchronized ServerContactConfirmOutcome(
+                invalidated = true,
+                errorCode = if (sess.managedProfileActive && !config.managedProfileActive) "MANAGED_PROFILE_REQUIRED" else "CONTACT_BINDING_CONFLICT",
+                reasonZh = "当前实例绑定配置已变更或丢失，已使本次核验失效，请重新同步并核验",
+            )
+        }
         if ((cfgSub.isNotEmpty() && cleanSub.isNotEmpty() && cleanSub != cfgSub) ||
             (sessSub.isNotEmpty() && cleanSub.isNotEmpty() && cleanSub != sessSub) ||
             (cfgVer != null && cleanVer != null && cleanVer != cfgVer) ||
@@ -1075,6 +1105,15 @@ class WeChatGuardEngine(
                 reasonZh = "未配置绑定主微信客服微信号，请先填写并绑定客服微信号后再核验联系人",
             )
         }
+        val snap = config.toBindingSnapshot()
+        snap.validationError()?.let { (errCode, errReason) ->
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = errCode,
+                reasonZh = errReason,
+            )
+        }
         val cleanTarget = targetDisplayName.trim()
         val cleanCode = pairingCode.trim().uppercase()
         val cleanExpectedContactId = expectedStableContactId.trim()
@@ -1089,6 +1128,9 @@ class WeChatGuardEngine(
             windowId = currentWindowId,
             startedAtMs = nowMs,
             expectedStableContactId = cleanExpectedContactId,
+            subscriptionId = snap.cleanSubscriptionId,
+            bindingVersion = snap.validBindingVersion,
+            managedProfileActive = snap.managedProfileActive,
         )
         if (!hasFreshMeTabProofLocked(nowMs, currentWindowId) || currentSource != WeChatWindowSource.PRIMARY_VERIFIED) {
             return ContactVerificationResult(
@@ -1592,6 +1634,31 @@ class WeChatGuardEngine(
             )
         }
 
+        val flowSnap = WeChatBindingSnapshot(
+            subscriptionId = flow.subscriptionId.trim(),
+            bindingVersion = flow.bindingVersion?.takeIf { it > 0 },
+            managedProfileActive = flow.managedProfileActive,
+        )
+        val cfgSnap = config.toBindingSnapshot()
+        if (!flowSnap.matches(cfgSnap)) {
+            clearContactVerificationLocked()
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "BINDING_VERSION_CHANGED",
+                reasonZh = "核验期间实例绑定已变更，已中止上报旧绑定核验结果",
+            )
+        }
+        flowSnap.validationError()?.let { (errCode, errReason) ->
+            clearContactVerificationLocked()
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = errCode,
+                reasonZh = errReason,
+            )
+        }
+
         val resolvedConsentMode = if (
             sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
             captureConsentMode == "explicit_one_time_user_consent"
@@ -1619,10 +1686,11 @@ class WeChatGuardEngine(
             verifiedAtMs = nowMs,
             expiresAtMs = nowMs + 300_000L,
             dedupeKey = dedupeKey,
-            subscriptionId = config.subscriptionId,
-            bindingVersion = config.bindingVersion,
+            subscriptionId = flowSnap.cleanSubscriptionId,
+            bindingVersion = flowSnap.validBindingVersion,
             chatEntered = false,
             captureConsentMode = resolvedConsentMode,
+            managedProfileActive = flowSnap.managedProfileActive,
         )
         verifiedContactSession = session
         verifiedContactsByStableId.clear()
@@ -1639,6 +1707,10 @@ class WeChatGuardEngine(
                 }
             }
             JSONObject().apply {
+                if (flowSnap.cleanSubscriptionId.isNotEmpty() && flowSnap.validBindingVersion != null) {
+                    put("subscription_id", flowSnap.cleanSubscriptionId)
+                    put("binding_version", flowSnap.validBindingVersion)
+                }
                 put("pkg", WECHAT_PACKAGE)
                 put("role", session.role.wire)
                 put("clone_slot", WeChatSlot.PRIMARY.wire)
@@ -1982,14 +2054,15 @@ class WeChatGuardEngine(
         val supportsLocalOcrBackfill = config.boundWechatId.isNotBlank()
         val hasReadableNodes = lastObservedNodes.isNotEmpty() &&
             WeChatInAppAccountDetector.hasReadableUiNodes(lastObservedNodes)
-        val supportsVerifiedChatPrepare = a11yEnabled &&
-            !devicePaused &&
-            screenUnlocked &&
-            managedProfileActive &&
+        val supportsScopedIngress = managedProfileActive &&
             config.subscriptionId.isNotBlank() &&
             (config.bindingVersion ?: 0) > 0 &&
             config.normalizedCsSlot() == "primary" &&
-            config.boundWechatId.isNotBlank() &&
+            config.boundWechatId.isNotBlank()
+        val supportsVerifiedChatPrepare = a11yEnabled &&
+            !devicePaused &&
+            screenUnlocked &&
+            supportsScopedIngress &&
             !inAppAccountSwitched &&
             currentSource == WeChatWindowSource.PRIMARY_VERIFIED &&
             hasFreshMeTabProofLocked(nowMs, currentWindowId) &&
@@ -2007,6 +2080,7 @@ class WeChatGuardEngine(
             if (supportsStableContact) add("wechat_stable_contact_id")
             if (supportsA11yBackfill) add("wechat_a11y_chat_backfill")
             if (supportsLocalOcrBackfill) add("wechat_local_ocr_backfill")
+            if (supportsScopedIngress) add(CAPABILITY_WECHAT_SCOPED_INGRESS_V1)
             if (supportsVerifiedChatPrepare) add("wechat_verified_chat_prepare_v1")
             if (supportsVerifiedChatFollow) add("wechat_verified_chat_follow_v1")
         }

@@ -545,6 +545,14 @@ class WeChatPrivateChatPreparer internal constructor(
 
         val preAckErr = checkIdentityAndStopFlags(req, startStopSeq)
         if (preAckErr != null) return fail(preAckErr)
+        if (verifiedSession.subscriptionId.trim() != req.subscriptionId ||
+            verifiedSession.bindingVersion != req.bindingVersion ||
+            eventPayload.optString("subscription_id", "").trim() != req.subscriptionId ||
+            parsePositiveBindingVersion(eventPayload, "binding_version") != req.bindingVersion
+        ) {
+            controller.clearContactVerificationForPrepare()
+            return fail("BINDING_IDENTITY_MISMATCH")
+        }
 
         var ackObj: JSONObject? = null
         var ackErr: Throwable? = null

@@ -859,6 +859,8 @@ class WeChatPreparePrivateChatTest {
             assertEquals("wxid_primary_cs_01", payload.getString("verified_wechat_id"))
             assertEquals("wxid_lin_b_99", payload.getString("stable_contact_id"))
             assertEquals("manager", payload.getString("role"))
+            assertEquals("sub_prep_1", payload.getString("subscription_id"))
+            assertEquals(5, payload.getInt("binding_version"))
             JSONObject()
                 .put("ok", true)
                 .put("accepted", true)

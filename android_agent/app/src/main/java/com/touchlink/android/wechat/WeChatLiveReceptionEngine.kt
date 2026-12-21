@@ -2298,11 +2298,7 @@ class WeChatLiveReceptionEngine(
                 )
             }
             val subId = ack.optString("subscription_id", "").trim()
-            val bindVer = if (ack.has("binding_version") && !ack.isNull("binding_version")) {
-                ack.optInt("binding_version", 0).takeIf { it > 0 }
-            } else {
-                null
-            }
+            val bindVer = parsePositiveBindingVersion(ack, "binding_version")
             return ContactVerifyAckEvaluation(
                 ok = true,
                 contactVerificationId = verificationId,
@@ -2440,6 +2436,8 @@ class WeChatLiveReceptionEngine(
                 ok = true,
                 ingestedCount = ack.optInt("ingested_count", fallbackIngestedCount),
                 deduplicatedCount = ack.optInt("deduplicated_count", 0),
+                subscriptionId = ack.optString("subscription_id", "").trim(),
+                bindingVersion = parsePositiveBindingVersion(ack, "binding_version"),
             )
         }
     }

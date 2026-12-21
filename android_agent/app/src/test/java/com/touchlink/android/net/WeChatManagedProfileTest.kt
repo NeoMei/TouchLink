@@ -113,6 +113,83 @@ class WeChatManagedProfileTest {
 
         val hbWithoutCap = WsManagedProfileProtocol.buildHeartbeatFrame("hb_102", JSONObject().put("paused", false), listOf("intent"))
         assertFalse(hbWithoutCap.has("id"))
+
+        val beforeManagedCaps = WsManagedProfileProtocol.withScopedIngressCapabilities(
+            capabilities = listOf("intent", "a11y"),
+            managedProfileActive = false,
+        )
+        assertFalse("wechat_scoped_ingress_v1" in beforeManagedCaps)
+        assertTrue("wechat_managed_profile_v1" in beforeManagedCaps)
+
+        val afterManagedCaps = WsManagedProfileProtocol.withScopedIngressCapabilities(
+            capabilities = beforeManagedCaps,
+            managedProfileActive = true,
+        )
+        assertTrue("wechat_scoped_ingress_v1" in afterManagedCaps)
+        assertEquals(
+            listOf("intent", "a11y", "wechat_managed_profile_v1"),
+            WsManagedProfileProtocol.withScopedIngressCapabilities(afterManagedCaps, managedProfileActive = false),
+        )
+    }
+
+    @Test
+    fun newConnectionDeclaresScopedIngressOnlyAfterReceivingValidManagedProfile() {
+        val mgr = WsManagedProfileSessionManager(nowProvider = { 15_000L })
+        val connId = mgr.openConnection("dev_managed_1", hasDeviceAuth = true)
+        assertFalse(WeChatIsolationController.hasActiveManagedProfile("dev_managed_1"))
+        val registerCaps = WsManagedProfileProtocol.withScopedIngressCapabilities(
+            capabilities = WeChatIsolationController.engine.evaluateCapabilities(a11yEnabled = true).capabilities,
+            managedProfileActive = WeChatIsolationController.hasActiveManagedProfile("dev_managed_1"),
+        )
+        assertFalse("wechat_scoped_ingress_v1" in registerCaps)
+
+        mgr.recordRegisterRequest(connId, "reg_sc_1")
+        val legacyRegResp = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("id", "reg_sc_1")
+            .put("result", JSONObject().put("ok", true).put("device_id", "dev_managed_1"))
+        mgr.handleRegisterResponse(connId, "reg_sc_1", legacyRegResp, "dev_managed_1", true)
+        assertFalse(WeChatIsolationController.hasActiveManagedProfile("dev_managed_1"))
+        assertFalse(
+            "wechat_scoped_ingress_v1" in WsManagedProfileProtocol.withScopedIngressCapabilities(
+                WeChatIsolationController.engine.evaluateCapabilities(a11yEnabled = true).capabilities,
+                managedProfileActive = false,
+            )
+        )
+
+        mgr.handlePeerManagedProfile(
+            connectionId = connId,
+            reqId = "srv_sc_push",
+            params = managedJson(bindingVersion = 6),
+            latestDeviceId = "dev_managed_1",
+            latestHasDeviceAuth = true,
+        )
+        assertTrue(WeChatIsolationController.hasActiveManagedProfile("dev_managed_1"))
+        val updatedEngineCaps = WeChatIsolationController.engine.evaluateCapabilities(
+            a11yEnabled = true,
+            managedProfileActive = true,
+        ).capabilities
+        assertTrue("wechat_scoped_ingress_v1" in updatedEngineCaps)
+        val noA11yCaps = WeChatIsolationController.engine.evaluateCapabilities(
+            a11yEnabled = false,
+            managedProfileActive = true,
+        ).capabilities
+        assertTrue("wechat_scoped_ingress_v1" in noA11yCaps)
+
+        mgr.handlePeerManagedProfile(
+            connectionId = connId,
+            reqId = "srv_sc_revoke",
+            params = JSONObject().put("enabled", false).put("device_id", "dev_managed_1"),
+            latestDeviceId = "dev_managed_1",
+            latestHasDeviceAuth = true,
+        )
+        assertFalse(WeChatIsolationController.hasActiveManagedProfile("dev_managed_1"))
+        assertFalse(
+            "wechat_scoped_ingress_v1" in WeChatIsolationController.engine.evaluateCapabilities(
+                a11yEnabled = true,
+                managedProfileActive = false,
+            ).capabilities
+        )
     }
 
     @Test

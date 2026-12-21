@@ -5,6 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 const val WECHAT_PACKAGE = "com.tencent.mm"
+const val CAPABILITY_WECHAT_SCOPED_INGRESS_V1 = "wechat_scoped_ingress_v1"
 const val SOURCE_PROOF_A11Y_CONTACT_PROFILE = "a11y_contact_profile"
 const val SOURCE_PROOF_OCR_CONTACT_PROFILE = "media_projection_contact_profile"
 const val SOURCE_PROOF_A11Y_LIVE_CHAT = "a11y_verified_live_chat"
@@ -102,11 +103,58 @@ data class WeChatIsolationConfig(
     val meTabProofTtlMs: Long = 120_000L,
     val subscriptionId: String = "",
     val bindingVersion: Int? = null,
+    val managedProfileActive: Boolean = false,
 ) {
     val isActive: Boolean
         get() = sameDeviceDualMode || boundAccountName.isNotBlank() || boundWechatId.isNotBlank()
 
     fun normalizedCsSlot(): String = if (sameDeviceDualMode) "primary" else csSlot.ifBlank { "primary" }
+
+    fun toBindingSnapshot(): WeChatBindingSnapshot = WeChatBindingSnapshot(
+        subscriptionId = subscriptionId.trim(),
+        bindingVersion = bindingVersion?.takeIf { it > 0 },
+        managedProfileActive = managedProfileActive,
+    )
+}
+
+internal fun parsePositiveBindingVersion(obj: JSONObject, key: String = "binding_version"): Int? {
+    if (!obj.has(key) || obj.isNull(key)) return null
+    return when (val raw = obj.opt(key)) {
+        is Int -> raw.takeIf { it > 0 }
+        is Long -> if (raw in 1L..Int.MAX_VALUE.toLong()) raw.toInt() else null
+        else -> null
+    }
+}
+
+data class WeChatBindingSnapshot(
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+    val managedProfileActive: Boolean = false,
+) {
+    val cleanSubscriptionId: String
+        get() = subscriptionId.trim()
+
+    val validBindingVersion: Int?
+        get() = bindingVersion?.takeIf { it > 0 }
+
+    val requiresScopedIngress: Boolean
+        get() = managedProfileActive || cleanSubscriptionId.isNotEmpty() || bindingVersion != null
+
+    fun validationError(): Pair<String, String>? {
+        if (!requiresScopedIngress) return null
+        if (cleanSubscriptionId.isEmpty()) {
+            return "SUBSCRIPTION_ID_REQUIRED" to "缺少当前客服实例 subscription_id，已拒绝降级为旧格式上报"
+        }
+        if (validBindingVersion == null) {
+            return "BINDING_VERSION_REQUIRED" to "缺少有效的正整数 binding_version，已拒绝降级为旧格式上报"
+        }
+        return null
+    }
+
+    fun matches(other: WeChatBindingSnapshot): Boolean =
+        cleanSubscriptionId == other.cleanSubscriptionId &&
+            validBindingVersion == other.validBindingVersion &&
+            managedProfileActive == other.managedProfileActive
 }
 
 data class ProfileProbeSnapshot(
@@ -268,6 +316,9 @@ data class PendingVerificationFlow(
     val observedPairingCode: String = "",
     val startedAtMs: Long = System.currentTimeMillis(),
     val expectedStableContactId: String = "",
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+    val managedProfileActive: Boolean = false,
 )
 
 const val SERVER_CONTACT_VERIFICATION_TTL_MS = 900_000L
@@ -297,7 +348,20 @@ data class VerifiedContactSession(
     val captureConsentMode: String = "",
     val serverVerifiedAtMs: Long = 0L,
     val serverExpiresAtMs: Long = 0L,
+    val managedProfileActive: Boolean = false,
 ) {
+    fun matchesBindingSnapshot(snapshot: WeChatBindingSnapshot): Boolean {
+        if (!snapshot.requiresScopedIngress) {
+            return !managedProfileActive
+        }
+        val snapSub = snapshot.cleanSubscriptionId
+        val snapVer = snapshot.validBindingVersion
+        val selfSub = subscriptionId.trim()
+        val selfVer = bindingVersion?.takeIf { it > 0 }
+        return selfSub == snapSub &&
+            selfVer == snapVer &&
+            (!snapshot.managedProfileActive || managedProfileActive)
+    }
     fun effectiveServerExpiresAtMs(): Long = when {
         serverExpiresAtMs > 0L -> serverExpiresAtMs
         serverVerificationId.isNotBlank() -> verifiedAtMs + SERVER_CONTACT_VERIFICATION_TTL_MS
@@ -392,8 +456,11 @@ data class BackfillAckEvaluation(
     val ok: Boolean,
     val ingestedCount: Int = 0,
     val deduplicatedCount: Int = 0,
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
     val errorCode: String = "",
     val reasonZh: String = "",
+    val staleSessionIgnored: Boolean = false,
 )
 
 data class LiveReceptionStepResult(
