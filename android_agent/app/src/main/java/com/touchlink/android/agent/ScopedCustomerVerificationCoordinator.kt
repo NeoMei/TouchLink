@@ -348,16 +348,29 @@ internal class ScopedCustomerVerificationCoordinator(
         if (verdict !is ConsentHandleVerdict.Accepted) {
             return
         }
+        val genBefore = verdict.genBefore
 
         if (!handle.ok) {
             val code = handle.errorCode.ifBlank { "OCR_CONSENT_CANCELLED" }
-            val (staleSess, oldJob) = synchronized(lock) {
-                generation.incrementAndGet()
-                val j = pendingJob
-                pendingJob = null
-                inScopedRound = false
-                consentHandoffInProgress = false
-                detachSessionLocked() to j
+            var staleSess: ScopedOcrCaptureSession? = null
+            var oldJob: Job? = null
+            val stillCurrent = synchronized(lock) {
+                if (generation.get() != genBefore) {
+                    false
+                } else {
+                    generation.incrementAndGet()
+                    oldJob = pendingJob
+                    pendingJob = null
+                    inScopedRound = false
+                    consentHandoffInProgress = false
+                    activeRoundStepToken = 0L
+                    staleSess = detachSessionLocked()
+                    true
+                }
+            }
+            if (!stillCurrent) {
+                onLog("VFY", "scoped_consent_abort_superseded code=$code")
+                return
             }
             oldJob?.cancel()
             staleSess?.close(code)
@@ -367,7 +380,13 @@ internal class ScopedCustomerVerificationCoordinator(
             return
         }
 
+        if (generation.get() != genBefore) {
+            return
+        }
         val settings = settingsProvider()
+        if (generation.get() != genBefore) {
+            return
+        }
         val bindingSnap = controller.captureBindingSnapshot(settings)
         val managedErr = controller.validateManagedPrimaryForContinuity(settings.deviceId)
         val meta = controller.engine.currentPendingVerificationFlowMeta(wallClockMs())
@@ -375,16 +394,31 @@ internal class ScopedCustomerVerificationCoordinator(
         if (managedErr != null || meta == null || meta.expired ||
             meta.flowId != handle.flowId || curEpoch != handle.epoch
         ) {
-            onLog("VFY", "scoped_consent_stale_context code=${managedErr?.first ?: "CONTACT_VERIFICATION_SUPERSEDED"}")
-            synchronized(lock) {
-                inScopedRound = false
-                consentHandoffInProgress = false
+            val code = managedErr?.first ?: "CONTACT_VERIFICATION_SUPERSEDED"
+            val clearedCurrent = synchronized(lock) {
+                if (generation.get() != genBefore) {
+                    false
+                } else {
+                    generation.incrementAndGet()
+                    inScopedRound = false
+                    consentHandoffInProgress = false
+                    activeRoundStepToken = 0L
+                    true
+                }
             }
+            if (!clearedCurrent) {
+                onLog("VFY", "scoped_consent_context_superseded code=$code")
+                return
+            }
+            onLog("VFY", "scoped_consent_stale_context code=$code")
             setMediaProjectionForeground(false, "核验上下文已变更")
-            emitCodeReceipt("blocked", managedErr?.first ?: "CONTACT_VERIFICATION_SUPERSEDED")
+            emitCodeReceipt("blocked", code)
             return
         }
 
+        if (generation.get() != genBefore) {
+            return
+        }
         val grant = controller.claimScopedConsentGrant(
             claimToken = handle.claimToken,
             expectedFlowId = handle.flowId,
@@ -393,9 +427,19 @@ internal class ScopedCustomerVerificationCoordinator(
             expectedBindingVersion = bindingSnap.validBindingVersion,
         )
         if (grant == null) {
-            synchronized(lock) {
-                inScopedRound = false
-                consentHandoffInProgress = false
+            val clearedCurrent = synchronized(lock) {
+                if (generation.get() != genBefore) {
+                    false
+                } else {
+                    generation.incrementAndGet()
+                    inScopedRound = false
+                    consentHandoffInProgress = false
+                    activeRoundStepToken = 0L
+                    true
+                }
+            }
+            if (!clearedCurrent) {
+                return
             }
             onLog("VFY", "scoped_grant_claim_failed code=SCOPED_GRANT_INVALID")
             setMediaProjectionForeground(false, "单应用授权凭据无效")
@@ -403,42 +447,86 @@ internal class ScopedCustomerVerificationCoordinator(
             return
         }
 
-        val gen = generation.incrementAndGet()
         val myStepToken = stepTokenSeq.incrementAndGet()
-        val (prevSess, prevJob) = synchronized(lock) {
-            val j = pendingJob
-            pendingJob = null
-            inScopedRound = true
-            detachSessionLocked() to j
+        var prevSess: ScopedOcrCaptureSession? = null
+        var prevJob: Job? = null
+        val gen = synchronized(lock) {
+            if (generation.get() != genBefore) {
+                -1L
+            } else if (!activeStepToken.compareAndSet(0L, myStepToken)) {
+                generation.incrementAndGet()
+                inScopedRound = false
+                consentHandoffInProgress = false
+                activeRoundStepToken = 0L
+                -1L
+            } else {
+                val nextGen = generation.incrementAndGet()
+                prevJob = pendingJob
+                pendingJob = null
+                inScopedRound = true
+                consentHandoffInProgress = true
+                activeRoundStepToken = myStepToken
+                prevSess = detachSessionLocked()
+                nextGen
+            }
+        }
+        if (gen < 0L) {
+            onLog("VFY", "scoped_consent_cancelled_before_foreground")
+            return
         }
         prevJob?.cancel()
         prevSess?.close("SESSION_SUPERSEDED")
-        activeStepToken.set(myStepToken)
 
         // Android 14+ requires FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION BEFORE getMediaProjection()
         setMediaProjectionForeground(true, "单应用共享已授权，返回主微信识别第1步...")
+        if (abortHandoffIfSuperseded(gen, myStepToken)) {
+            return
+        }
 
         val sessionConfig = buildSessionConfig(grant)
+        if (abortHandoffIfSuperseded(gen, myStepToken)) {
+            return
+        }
+
         val session = try {
             createCaptureSession(grant, sessionConfig)
         } catch (t: Throwable) {
             val code = classifySafeErrorCode(t)
-            synchronized(lock) {
-                inScopedRound = false
-                consentHandoffInProgress = false
+            var newerActive = false
+            val stillCurrent = synchronized(lock) {
+                if (gen != generation.get()) {
+                    newerActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
+                    false
+                } else {
+                    generation.incrementAndGet()
+                    inScopedRound = false
+                    consentHandoffInProgress = false
+                    if (activeRoundStepToken == myStepToken) {
+                        activeRoundStepToken = 0L
+                    }
+                    true
+                }
             }
             activeStepToken.compareAndSet(myStepToken, 0L)
-            setMediaProjectionForeground(false, "单应用共享启动失败")
-            onLog("VFY", "scoped_session_create_failed code=$code")
-            emitCodeReceipt("blocked", code)
+            if (stillCurrent) {
+                setMediaProjectionForeground(false, "单应用共享启动失败")
+                onLog("VFY", "scoped_session_create_failed code=$code")
+                emitCodeReceipt("blocked", code)
+            } else if (!newerActive) {
+                setMediaProjectionForeground(false, "核验已中止")
+            }
             return
         }
 
         val projId = "proj_${grant.evidence.flowId}_${grant.evidence.promptSeq}"
-        val supersededSession = synchronized(lock) {
+        var newerRoundActive = false
+        val published = synchronized(lock) {
             if (gen != generation.get()) {
-                consentHandoffInProgress = false
-                session
+                newerRoundActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
+                if (activeRoundStepToken == myStepToken) {
+                    activeRoundStepToken = 0L
+                }
+                false
             } else {
                 activeSession = session
                 activeProjectionSessionId = projId
@@ -446,19 +534,21 @@ internal class ScopedCustomerVerificationCoordinator(
                 activeEpoch = grant.evidence.epoch
                 activeRoundStepToken = myStepToken
                 consentHandoffInProgress = false
-                null
+                true
             }
         }
-        if (supersededSession != null) {
+        if (!published) {
             activeStepToken.compareAndSet(myStepToken, 0L)
-            supersededSession.close("SESSION_SUPERSEDED")
+            session.close("SESSION_SUPERSEDED")
+            if (!newerRoundActive) {
+                setMediaProjectionForeground(false, "核验已取消")
+            }
             return
         }
         session.setOnSessionClosedListener { closedReason ->
             onUnderlyingSessionClosed(gen, session, closedReason)
         }
-        if (gen != generation.get()) {
-            activeStepToken.compareAndSet(myStepToken, 0L)
+        if (abortHandoffIfSuperseded(gen, myStepToken)) {
             return
         }
 
@@ -640,6 +730,29 @@ internal class ScopedCustomerVerificationCoordinator(
             activeStepToken.compareAndSet(myStepToken, 0L)
             job.cancel()
         }
+    }
+
+    private fun abortHandoffIfSuperseded(expectedGen: Long, stepToken: Long): Boolean {
+        var newerActive = false
+        val superseded = synchronized(lock) {
+            if (generation.get() == expectedGen) {
+                false
+            } else {
+                newerActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
+                if (activeRoundStepToken == stepToken) {
+                    activeRoundStepToken = 0L
+                }
+                true
+            }
+        }
+        if (!superseded) {
+            return false
+        }
+        activeStepToken.compareAndSet(stepToken, 0L)
+        if (!newerActive) {
+            setMediaProjectionForeground(false, "核验已取消")
+        }
+        return true
     }
 
     private fun validateAndConsumeHandle(handle: ScopedConsentClaimHandle): ConsentHandleVerdict {

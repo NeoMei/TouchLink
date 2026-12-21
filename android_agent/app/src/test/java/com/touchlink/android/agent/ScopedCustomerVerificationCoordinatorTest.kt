@@ -1590,4 +1590,256 @@ class ScopedCustomerVerificationCoordinatorTest {
         assertTrue(uiReceipts.isEmpty())
         assertTrue(verifiedEvents.isEmpty())
     }
+
+    @Test
+    fun emergencyCancelDuringConsentHandoffAtAllFourGapsCleanlyAbortsAndPermitsNextRound() = runBlocking {
+        val settings = baseSettings()
+        val verifiedEvents = mutableListOf<ContactVerificationResult>()
+        WeChatIsolationController.setContactVerificationListener { verifiedEvents += it }
+
+        suspend fun runGapScenario(gapMode: String) {
+            WeChatIsolationController.applyManagedProfile(managedProfile(), settings)
+            var wallNowMs = 9_000_000L
+            var elapsedNowMs = 15_000_000L
+            WeChatIsolationController.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                targetDisplayName = customerTitle,
+                expectedStableContactId = customerWxid,
+                nowMs = wallNowMs,
+            )
+
+            val a11ySnap = cleanPrecondition(windowId = 101, activity = "com.tencent.mm.ui.LauncherUI")
+            val backends = mutableListOf<FakeBackend>()
+            val fgStates = mutableListOf<Boolean>()
+            var lastLaunchedReq: ScopedConsentRequest? = null
+            var buildConfigCalls = 0
+            var createSessionCalls = 0
+            var recognizerCalls = 0
+            var cancelTriggered = false
+            lateinit var coordinator: ScopedCustomerVerificationCoordinator
+
+            coordinator = ScopedCustomerVerificationCoordinator(
+                controller = WeChatIsolationController,
+                wallClockMs = { wallNowMs },
+                monotonicMs = { elapsedNowMs },
+                apiLevelProvider = { 34 },
+                settingsProvider = { settings },
+                a11yProvider = { a11ySnap },
+                launchScopedConsentActivity = { req -> lastLaunchedReq = req },
+                createCaptureSession = { grant, cfg ->
+                    createSessionCalls++
+                    val sess = ScopedOcrCaptureSession(
+                        config = cfg,
+                        promptEvidence = grant.evidence,
+                        isDeviceLocked = { false },
+                        clockMs = { elapsedNowMs },
+                        nanoClock = { elapsedNowMs * 1_000_000L },
+                        backendFactory = { cb ->
+                            FakeBackend(cb).apply {
+                                triggerVisibilityOnAttach = true
+                                repeat(2) { scripted.addLast(false to meTabBlocks()) }
+                            }.also { backends += it }
+                        },
+                        frameRecognizer = { _, _ ->
+                            recognizerCalls++
+                            meTabBlocks()
+                        },
+                    )
+                    if (gapMode == "during_create" && !cancelTriggered) {
+                        cancelTriggered = true
+                        coordinator.cancelOrInvalidate()
+                    }
+                    sess
+                },
+                buildSessionConfig = { grant ->
+                    buildConfigCalls++
+                    if (gapMode == "during_config" && !cancelTriggered) {
+                        cancelTriggered = true
+                        coordinator.cancelOrInvalidate()
+                    }
+                    com.touchlink.android.wechat.ScopedOcrCaptureConfig(
+                        flowId = grant.evidence.flowId,
+                        epoch = grant.evidence.epoch,
+                        subscriptionId = grant.evidence.subscriptionId,
+                        bindingVersion = grant.evidence.bindingVersion,
+                        widthPx = 1080,
+                        heightPx = 2400,
+                        densityDpi = 420,
+                    )
+                },
+                setMediaProjectionForeground = { enabled, _ ->
+                    fgStates += enabled
+                    if (gapMode == "during_fg" && enabled && !cancelTriggered) {
+                        cancelTriggered = true
+                        coordinator.cancelOrInvalidate()
+                    }
+                },
+                onUiReceipt = { _, _, _, _, _ -> },
+                sleepMs = { ms -> elapsedNowMs += ms },
+                transitionWaitTimeoutMs = 100L,
+                transitionSettleMs = 0L,
+                transitionPollMs = 5L,
+            )
+
+            // Wait: trigger cancel on the 2nd settingsProvider() call inside onScopedConsentResult
+            // (1st call is inside validateAndConsumeHandle; 2nd is right after Accepted(genBefore))
+            var consentResultEntered = false
+            var settingsCallsAfterConsent = 0
+            val trackedCoordinator = if (gapMode == "after_validate") {
+                ScopedCustomerVerificationCoordinator(
+                    controller = WeChatIsolationController,
+                    wallClockMs = { wallNowMs },
+                    monotonicMs = { elapsedNowMs },
+                    apiLevelProvider = { 34 },
+                    settingsProvider = {
+                        if (consentResultEntered) {
+                            settingsCallsAfterConsent++
+                            if (settingsCallsAfterConsent == 2 && !cancelTriggered) {
+                                cancelTriggered = true
+                                coordinator.cancelOrInvalidate()
+                            }
+                        }
+                        settings
+                    },
+                    a11yProvider = { a11ySnap },
+                    launchScopedConsentActivity = { req -> lastLaunchedReq = req },
+                    createCaptureSession = { grant, cfg ->
+                        createSessionCalls++
+                        ScopedOcrCaptureSession(
+                            config = cfg,
+                            promptEvidence = grant.evidence,
+                            isDeviceLocked = { false },
+                            clockMs = { elapsedNowMs },
+                            nanoClock = { elapsedNowMs * 1_000_000L },
+                            backendFactory = { cb ->
+                                FakeBackend(cb).apply {
+                                    triggerVisibilityOnAttach = true
+                                    repeat(2) { scripted.addLast(false to meTabBlocks()) }
+                                }.also { backends += it }
+                            },
+                            frameRecognizer = { _, _ ->
+                                recognizerCalls++
+                                meTabBlocks()
+                            },
+                        )
+                    },
+                    buildSessionConfig = { grant ->
+                        buildConfigCalls++
+                        com.touchlink.android.wechat.ScopedOcrCaptureConfig(
+                            flowId = grant.evidence.flowId,
+                            epoch = grant.evidence.epoch,
+                            subscriptionId = grant.evidence.subscriptionId,
+                            bindingVersion = grant.evidence.bindingVersion,
+                            widthPx = 1080,
+                            heightPx = 2400,
+                            densityDpi = 420,
+                        )
+                    },
+                    setMediaProjectionForeground = { enabled, _ -> fgStates += enabled },
+                    onUiReceipt = { _, _, _, _, _ -> },
+                    sleepMs = { ms -> elapsedNowMs += ms },
+                    transitionWaitTimeoutMs = 100L,
+                    transitionSettleMs = 0L,
+                    transitionPollMs = 5L,
+                ).also { coordinator = it }
+            } else {
+                coordinator
+            }
+
+            assertEquals(VerifyTapDispatchOutcome.HANDLED, trackedCoordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
+            val req = lastLaunchedReq!!
+            assertTrue(WeChatIsolationController.markScopedConsentUserChoiceLaunched(req.promptSeq, req.promptNonce, req.flowId, req.epoch, subId, bindingVer))
+            WeChatIsolationController.onScopedConsentForegroundEvent(
+                ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+                ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            )
+            val consentHandle = WeChatIsolationController.completeScopedConsentPromptResult(
+                req.promptSeq, req.promptNonce, req.flowId, req.epoch, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+                notifyListener = false,
+            )
+
+            consentResultEntered = true
+            trackedCoordinator.onScopedConsentResult(testScope, consentHandle)
+            kotlinx.coroutines.delay(40)
+
+            assertFalse(gapMode, trackedCoordinator.isScopedRoundActive())
+            assertFalse(gapMode, trackedCoordinator.isStepInFlight())
+            assertFalse(gapMode, trackedCoordinator.hasActiveCaptureSession())
+            assertFalse(gapMode, fgStates.last())
+            assertEquals(gapMode, 0, recognizerCalls)
+            assertFalse(gapMode, WeChatIsolationController.engine.hasActiveContinuityVerification())
+            if (gapMode == "after_validate") {
+                assertTrue(settingsCallsAfterConsent >= 2)
+            }
+
+            if (gapMode == "after_validate" || gapMode == "during_fg") {
+                assertEquals(gapMode, 0, buildConfigCalls)
+                assertEquals(gapMode, 0, createSessionCalls)
+                assertTrue(gapMode, backends.isEmpty())
+            } else if (gapMode == "during_config") {
+                assertEquals(gapMode, 1, buildConfigCalls)
+                assertEquals(gapMode, 0, createSessionCalls)
+                assertTrue(gapMode, backends.isEmpty())
+            } else {
+                assertEquals(gapMode, 1, createSessionCalls)
+                assertEquals(gapMode, 1, backends.size)
+                assertEquals(gapMode, 1, backends.single().releasedCount)
+                assertEquals(gapMode, 0, backends.single().attachCount)
+            }
+
+            // Replaying the same handle after emergency cancel must be ignored completely
+            val fgCountBeforeReplay = fgStates.size
+            val createCountBeforeReplay = createSessionCalls
+            trackedCoordinator.onScopedConsentResult(testScope, consentHandle)
+            kotlinx.coroutines.delay(20)
+            assertEquals(gapMode, fgCountBeforeReplay, fgStates.size)
+            assertEquals(gapMode, createCountBeforeReplay, createSessionCalls)
+            assertFalse(gapMode, trackedCoordinator.isScopedRoundActive())
+
+            // Subsequent clean round must succeed normally
+            wallNowMs += 1_000L
+            elapsedNowMs += 1_000L
+            WeChatIsolationController.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                targetDisplayName = customerTitle,
+                expectedStableContactId = customerWxid,
+                nowMs = wallNowMs,
+            )
+            assertEquals(VerifyTapDispatchOutcome.HANDLED, trackedCoordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
+            val nextReq = lastLaunchedReq!!
+            assertTrue(WeChatIsolationController.markScopedConsentUserChoiceLaunched(nextReq.promptSeq, nextReq.promptNonce, nextReq.flowId, nextReq.epoch, subId, bindingVer))
+            WeChatIsolationController.onScopedConsentForegroundEvent(
+                ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+                ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            )
+            val nextHandle = WeChatIsolationController.completeScopedConsentPromptResult(
+                nextReq.promptSeq, nextReq.promptNonce, nextReq.flowId, nextReq.epoch, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+                notifyListener = false,
+            )
+            trackedCoordinator.onScopedConsentResult(testScope, nextHandle)
+            withTimeout(3_000) {
+                while (WeChatIsolationController.engine.currentContinuityVerificationSessionInfo()?.stage != ContinuityProofStage.NEED_PRIVATE_CHAT ||
+                    trackedCoordinator.isStepInFlight()
+                ) {
+                    kotlinx.coroutines.delay(10)
+                }
+            }
+            assertTrue(gapMode, trackedCoordinator.isScopedRoundActive())
+            assertTrue(gapMode, fgStates.last())
+            assertEquals(gapMode, 1, recognizerCalls)
+            assertEquals(gapMode, 1, backends.last().attachCount)
+            assertEquals(gapMode, 0, backends.last().releasedCount)
+
+            trackedCoordinator.cancelOrInvalidate()
+            assertFalse(gapMode, trackedCoordinator.isScopedRoundActive())
+            assertFalse(gapMode, fgStates.last())
+            assertTrue(gapMode, verifiedEvents.none { it.eventPayload != null })
+            verifiedEvents.clear()
+        }
+
+        runGapScenario("after_validate")
+        runGapScenario("during_fg")
+        runGapScenario("during_config")
+        runGapScenario("during_create")
+    }
 }
