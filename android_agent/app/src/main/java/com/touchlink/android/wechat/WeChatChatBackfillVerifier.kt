@@ -441,6 +441,17 @@ object WeChatChatBackfillVerifier {
         val hasCorroboratedConfidence: Boolean = hasValidHighConfidence(confidence),
     )
 
+    enum class PrivateChatUncertainDetail {
+        NONE,
+        LOW_CONF_TIME_BAR,
+        RIGHT_SELF_LOW_CONF,
+        CENTERED_NOTICE_UNCERTAIN,
+        BUBBLE_SIDE_AMBIGUOUS,
+        LEFT_INBOUND_LOW_CONF,
+        MANAGER_BOUNDARY_UNCERTAIN,
+        OTHER,
+    }
+
     data class ParsedPrivateChatScreen(
         val ok: Boolean,
         val errorCode: String = "",
@@ -451,6 +462,7 @@ object WeChatChatBackfillVerifier {
         val hasUncertainInboundBoundary: Boolean = false,
         val hasLowConfidenceInbound: Boolean = false,
         val hasUncertainNoticeOrBubble: Boolean = false,
+        val uncertainDetail: PrivateChatUncertainDetail = PrivateChatUncertainDetail.NONE,
     )
 
     private fun isChatInputOcrChromeBlock(b: OcrLineBlock): Boolean {
@@ -3847,6 +3859,7 @@ object WeChatChatBackfillVerifier {
         var currentSectionTime = ""
         var hasLowConfidenceInbound = false
         var hasUncertainNoticeOrBubble = false
+        var uncertainNoticeDetail = PrivateChatUncertainDetail.NONE
 
         for (box in messageCandidates) {
             val txt = box.text.trim()
@@ -3856,6 +3869,9 @@ object WeChatChatBackfillVerifier {
             if (side == ChatBubbleSide.CENTER_SYSTEM && !isBubbleStructureBox(box) && TIME_BAR_REGEX.matches(txt)) {
                 if (!box.isHighConfidenceText) {
                     hasUncertainNoticeOrBubble = true
+                    if (uncertainNoticeDetail == PrivateChatUncertainDetail.NONE) {
+                        uncertainNoticeDetail = PrivateChatUncertainDetail.LOW_CONF_TIME_BAR
+                    }
                     parsedItems.add(
                         ParsedChatItem(
                             text = txt,
@@ -3907,6 +3923,9 @@ object WeChatChatBackfillVerifier {
                 if (normText.isNotEmpty()) {
                     if (!box.isHighConfidenceText) {
                         hasUncertainNoticeOrBubble = true
+                        if (uncertainNoticeDetail == PrivateChatUncertainDetail.NONE) {
+                            uncertainNoticeDetail = PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF
+                        }
                     }
                     parsedItems.add(
                         ParsedChatItem(
@@ -3929,6 +3948,13 @@ object WeChatChatBackfillVerifier {
                 val hasSystemKeyword = SYSTEM_NOTICE_PREFIXES.any { normText.contains(it) }
                 if (!box.isHighConfidenceText || isBubbleStructureBox(box) || hasSystemKeyword) {
                     hasUncertainNoticeOrBubble = true
+                    if (uncertainNoticeDetail == PrivateChatUncertainDetail.NONE) {
+                        uncertainNoticeDetail = if (side == ChatBubbleSide.CENTER_SYSTEM) {
+                            PrivateChatUncertainDetail.CENTERED_NOTICE_UNCERTAIN
+                        } else {
+                            PrivateChatUncertainDetail.BUBBLE_SIDE_AMBIGUOUS
+                        }
+                    }
                 }
                 parsedItems.add(
                     ParsedChatItem(
@@ -3965,6 +3991,13 @@ object WeChatChatBackfillVerifier {
             )
         }
 
+        val resolvedUncertainDetail = when {
+            hasLowConfidenceInbound -> PrivateChatUncertainDetail.LEFT_INBOUND_LOW_CONF
+            hasUncertainNoticeOrBubble -> uncertainNoticeDetail.takeIf { it != PrivateChatUncertainDetail.NONE }
+                ?: PrivateChatUncertainDetail.OTHER
+            hasUncertainInboundBoundary -> PrivateChatUncertainDetail.MANAGER_BOUNDARY_UNCERTAIN
+            else -> PrivateChatUncertainDetail.NONE
+        }
         return ParsedPrivateChatScreen(
             ok = true,
             observedHeaderTitle = primaryHeader,
@@ -3973,6 +4006,7 @@ object WeChatChatBackfillVerifier {
             hasUncertainInboundBoundary = hasUncertainInboundBoundary,
             hasLowConfidenceInbound = hasLowConfidenceInbound,
             hasUncertainNoticeOrBubble = hasUncertainNoticeOrBubble,
+            uncertainDetail = resolvedUncertainDetail,
         )
     }
 

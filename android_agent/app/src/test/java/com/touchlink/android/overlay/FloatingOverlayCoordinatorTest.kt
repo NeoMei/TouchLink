@@ -571,4 +571,41 @@ class FloatingOverlayCoordinatorTest {
         )!!
         assertEquals("请开启无障碍服务", a11yDisabled.subtitle)
     }
+
+    @Test
+    fun uncertainChatNoticeOrBubbleFormatsConcisePromptWithoutTruncation() {
+        val coordinator = FloatingOverlayCoordinator()
+
+        val uncertainNotice = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN: 检测到消息气泡与系统通知混杂",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("气泡不清，调整后重试", uncertainNotice.subtitle)
+
+        val bareUncertainNotice = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("气泡不清，调整后重试", bareUncertainNotice.subtitle)
+
+        val legacyBody = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "检测到消息气泡与系统通知或低置信消息混合，请重试",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("气泡不清，调整后重试", legacyBody.subtitle)
+
+        val managerBoundary = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "OCR_BUBBLE_BOUNDARY_UNCERTAIN: 经理对话气泡边界不清",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("气泡边界不清，请重试", managerBoundary.subtitle)
+    }
 }

@@ -1607,6 +1607,9 @@ object WeChatIsolationController {
         engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
         AgentRuntime.setWechatLiveState(res)
         liveStateListener?.invoke(res)
+        if (com.touchlink.android.BuildConfig.DEBUG && res.debugDiagnostic.isNotBlank()) {
+            AgentRuntime.log("LIVE", res.debugDiagnostic)
+        }
         AgentRuntime.log(
             "LIVE",
             "开启本机识字实时接待基线 state=${res.status.name} role=${contact?.role?.liveWire() ?: "none"}"
@@ -1649,6 +1652,9 @@ object WeChatIsolationController {
         }
         AgentRuntime.setWechatLiveState(res)
         liveStateListener?.invoke(res)
+        if (com.touchlink.android.BuildConfig.DEBUG && res.debugDiagnostic.isNotBlank()) {
+            AgentRuntime.log("LIVE", res.debugDiagnostic)
+        }
         return res
     }
 

@@ -999,6 +999,78 @@ class WeChatLiveReceptionEngine(
         )
     }
 
+    internal enum class LiveDiagPhase {
+        BASELINE,
+        STEP,
+    }
+
+    internal enum class LiveDiagOutcome {
+        OK,
+        REJECT,
+    }
+
+    internal enum class LiveDiagDetail {
+        BASELINE_SET,
+        STEP_COLLECTED,
+        LOW_CONF_TIME_BAR,
+        RIGHT_SELF_LOW_CONF,
+        CENTERED_NOTICE_UNCERTAIN,
+        BUBBLE_SIDE_AMBIGUOUS,
+        LEFT_INBOUND_LOW_CONF,
+        MANAGER_BOUNDARY_UNCERTAIN,
+        SCREEN_LOCKED,
+        CONSENT_REQUIRED,
+        WS_OFFLINE,
+        CONTINUITY_INVALID,
+        CONTACT_UNVERIFIED,
+        PARSE_REJECTED,
+        CONTACT_MISMATCH,
+        SESSION_NOT_ACTIVE,
+        SESSION_CHANGED,
+        ANCHOR_LOST,
+        OTHER,
+    }
+
+    internal fun formatLiveDiagLine(
+        phase: LiveDiagPhase,
+        outcome: LiveDiagOutcome,
+        detail: LiveDiagDetail,
+        debugEnabled: Boolean = com.touchlink.android.BuildConfig.DEBUG,
+    ): String = if (debugEnabled) {
+        "LIVE_DIAG phase=${phase.name} result=${outcome.name} detail=${detail.name}"
+    } else {
+        ""
+    }
+
+    private fun LiveReceptionStepResult.withLiveDiag(
+        phase: LiveDiagPhase,
+        outcome: LiveDiagOutcome,
+        detail: LiveDiagDetail,
+    ): LiveReceptionStepResult = if (com.touchlink.android.BuildConfig.DEBUG) {
+        copy(debugDiagnostic = formatLiveDiagLine(phase, outcome, detail, debugEnabled = true))
+    } else {
+        this
+    }
+
+    private fun resolveUncertainDiagDetail(
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        isManager: Boolean,
+    ): LiveDiagDetail = when {
+        parsed.hasLowConfidenceInbound -> LiveDiagDetail.LEFT_INBOUND_LOW_CONF
+        parsed.hasUncertainNoticeOrBubble -> when (parsed.uncertainDetail) {
+            WeChatChatBackfillVerifier.PrivateChatUncertainDetail.LOW_CONF_TIME_BAR -> LiveDiagDetail.LOW_CONF_TIME_BAR
+            WeChatChatBackfillVerifier.PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF -> LiveDiagDetail.RIGHT_SELF_LOW_CONF
+            WeChatChatBackfillVerifier.PrivateChatUncertainDetail.CENTERED_NOTICE_UNCERTAIN -> LiveDiagDetail.CENTERED_NOTICE_UNCERTAIN
+            WeChatChatBackfillVerifier.PrivateChatUncertainDetail.BUBBLE_SIDE_AMBIGUOUS -> LiveDiagDetail.BUBBLE_SIDE_AMBIGUOUS
+            WeChatChatBackfillVerifier.PrivateChatUncertainDetail.LEFT_INBOUND_LOW_CONF -> LiveDiagDetail.LEFT_INBOUND_LOW_CONF
+            WeChatChatBackfillVerifier.PrivateChatUncertainDetail.MANAGER_BOUNDARY_UNCERTAIN -> LiveDiagDetail.MANAGER_BOUNDARY_UNCERTAIN
+            WeChatChatBackfillVerifier.PrivateChatUncertainDetail.NONE,
+            WeChatChatBackfillVerifier.PrivateChatUncertainDetail.OTHER -> LiveDiagDetail.OTHER
+        }
+        isManager && parsed.hasUncertainInboundBoundary -> LiveDiagDetail.MANAGER_BOUNDARY_UNCERTAIN
+        else -> LiveDiagDetail.OTHER
+    }
+
     fun enableFromOcr(
         ocrBlocks: List<OcrLineBlock>,
         input: WindowObservationInput,
@@ -1011,7 +1083,7 @@ class WeChatLiveReceptionEngine(
     ): LiveReceptionStepResult = synchronized(lock) {
         clearSwitchCheckpointsLocked()
         if (!screenUnlocked) {
-            return if (status == LiveReceptionStatus.IDLE) {
+            val res = if (status == LiveReceptionStatus.IDLE) {
                 LiveReceptionStepResult(
                     status = LiveReceptionStatus.IDLE,
                     errorCode = "SCREEN_LOCKED",
@@ -1025,20 +1097,21 @@ class WeChatLiveReceptionEngine(
                     invalidateSession = true,
                 )
             }
+            return res.withLiveDiag(LiveDiagPhase.BASELINE, LiveDiagOutcome.REJECT, LiveDiagDetail.SCREEN_LOCKED)
         }
         if (!explicitOneTimeUserConsent) {
             return LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
                 errorCode = "SCREEN_CONSENT_REQUIRED",
                 messageZh = "本机屏幕识字建立实时基线必须经过本次系统单次明确授权",
-            )
+            ).withLiveDiag(LiveDiagPhase.BASELINE, LiveDiagOutcome.REJECT, LiveDiagDetail.CONSENT_REQUIRED)
         }
         if (!wsOnline) {
             return LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
                 errorCode = "WS_OFFLINE",
                 messageZh = "当前未连接服务端，请先上线后再开启接待当前会话",
-            )
+            ).withLiveDiag(LiveDiagPhase.BASELINE, LiveDiagOutcome.REJECT, LiveDiagDetail.WS_OFFLINE)
         }
         val preErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true, nowMs = nowMs)
         if (preErr != null) {
@@ -1046,7 +1119,7 @@ class WeChatLiveReceptionEngine(
                 status = LiveReceptionStatus.IDLE,
                 errorCode = preErr.first,
                 messageZh = preErr.second,
-            )
+            ).withLiveDiag(LiveDiagPhase.BASELINE, LiveDiagOutcome.REJECT, LiveDiagDetail.CONTINUITY_INVALID)
         }
         val sess = contactSession!!
         if (sess.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE && sess.sourceProof != SOURCE_PROOF_A11Y_CONTACT_PROFILE) {
@@ -1054,7 +1127,7 @@ class WeChatLiveReceptionEngine(
                 status = LiveReceptionStatus.IDLE,
                 errorCode = "CONTACT_UNVERIFIED",
                 messageZh = "缺少有效的联系人资料页核验凭证，请先完成资料页微信号核验",
-            )
+            ).withLiveDiag(LiveDiagPhase.BASELINE, LiveDiagOutcome.REJECT, LiveDiagDetail.CONTACT_UNVERIFIED)
         }
         val isManager = sess.role == ContactVerificationRole.MANAGER
         val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
@@ -1066,7 +1139,7 @@ class WeChatLiveReceptionEngine(
                 status = LiveReceptionStatus.IDLE,
                 errorCode = parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" },
                 messageZh = parsed.errorReasonZh.ifBlank { "当前窗口不是单人私聊，无法建立实时基线" },
-            )
+            ).withLiveDiag(LiveDiagPhase.BASELINE, LiveDiagOutcome.REJECT, LiveDiagDetail.PARSE_REJECTED)
         }
         if (parsed.hasUncertainNoticeOrBubble || parsed.hasLowConfidenceInbound || (isManager && parsed.hasUncertainInboundBoundary)) {
             val code = when {
@@ -1083,6 +1156,10 @@ class WeChatLiveReceptionEngine(
                 status = LiveReceptionStatus.IDLE,
                 errorCode = code,
                 messageZh = msg,
+            ).withLiveDiag(
+                LiveDiagPhase.BASELINE,
+                LiveDiagOutcome.REJECT,
+                resolveUncertainDiagDetail(parsed, isManager),
             )
         }
         if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
@@ -1090,7 +1167,7 @@ class WeChatLiveReceptionEngine(
                 status = LiveReceptionStatus.IDLE,
                 errorCode = "CHAT_CONTACT_MISMATCH",
                 messageZh = "当前聊天标题「${parsed.observedHeaderTitle}」与已核验联系人「${sess.displayTitle}」不一致，请回到对方私聊",
-            )
+            ).withLiveDiag(LiveDiagPhase.BASELINE, LiveDiagOutcome.REJECT, LiveDiagDetail.CONTACT_MISMATCH)
         }
 
         clearStateLocked(
@@ -1122,7 +1199,7 @@ class WeChatLiveReceptionEngine(
             deliveredCount = deliveredCount,
             messageZh = statusMessageZh,
             sessionToken = activeSessionToken,
-        )
+        ).withLiveDiag(LiveDiagPhase.BASELINE, LiveDiagOutcome.OK, LiveDiagDetail.BASELINE_SET)
     }
 
     fun step(
@@ -1368,7 +1445,7 @@ class WeChatLiveReceptionEngine(
                 deliveredCount = deliveredCount,
                 errorCode = "LIVE_NOT_ACTIVE",
                 messageZh = "尚未建立私聊实时基线，请先返回已核验私聊并点「接待」",
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.SESSION_NOT_ACTIVE)
         }
         if (!explicitOneTimeUserConsent) {
             return LiveReceptionStepResult(
@@ -1377,14 +1454,14 @@ class WeChatLiveReceptionEngine(
                 deliveredCount = deliveredCount,
                 errorCode = "SCREEN_CONSENT_REQUIRED",
                 messageZh = "本机屏幕识字采集增量必须经过本次系统单次明确授权",
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONSENT_REQUIRED)
         }
         if (!screenUnlocked) {
             return pauseAndResetOnInvalidLocked(
                 "屏幕已熄屏或锁定，实时接待已暂停，解锁后请重新核验当前会话",
                 "SCREEN_LOCKED",
                 invalidateSession = true,
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.SCREEN_LOCKED)
         }
         if (guardDecision.source == WeChatWindowSource.CLONE_B ||
             guardDecision.source == WeChatWindowSource.DUAL_APP_CHOOSER ||
@@ -1395,7 +1472,7 @@ class WeChatLiveReceptionEngine(
                 "检测到分身或双开选择窗口，已停止读取并暂停实时接待",
                 if (guardDecision.source == WeChatWindowSource.DUAL_APP_CHOOSER) "DUAL_APP_CHOOSER_ACTIVE" else "CLONE_WINDOW_FORBIDDEN",
                 invalidateSession = true,
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONTINUITY_INVALID)
         }
         if (!WeChatInAppAccountDetector.isWeChatPackage(input.pkg)) {
             val snap = pendingOcrConsentSnapshot
@@ -1419,13 +1496,13 @@ class WeChatLiveReceptionEngine(
                     messageZh = statusMessageZh,
                     contactSessionInvalidated = false,
                     sessionToken = activeSessionToken,
-                )
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONSENT_REQUIRED)
             }
             return pauseAndResetOnInvalidLocked(
                 "已离开微信前台窗口，实时接待已暂停，返回后请重新核验",
                 "LEFT_WECHAT",
                 invalidateSession = true,
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONTINUITY_INVALID)
         }
 
         if (status == LiveReceptionStatus.PAUSED && lastErrorCode == "OCR_CONSENT_SUSPENDED") {
@@ -1435,7 +1512,7 @@ class WeChatLiveReceptionEngine(
                     "单次屏幕识字授权已超时或失效，实时接待已暂停，请重新核验",
                     "OCR_CONSENT_TIMEOUT",
                     invalidateSession = true,
-                )
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONSENT_REQUIRED)
             }
             if (guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCHED" ||
                 guardDecision.errorCode == "IN_APP_ACCOUNT_SWITCH_UI" ||
@@ -1445,7 +1522,7 @@ class WeChatLiveReceptionEngine(
                     "微信窗口或账号状态已变更，实时接待已暂停，请重新核验",
                     guardDecision.errorCode.ifBlank { "WINDOW_CONTEXT_CHANGED" },
                     invalidateSession = true,
-                )
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONTINUITY_INVALID)
             }
             return LiveReceptionStepResult(
                 status = status,
@@ -1455,7 +1532,7 @@ class WeChatLiveReceptionEngine(
                 messageZh = statusMessageZh,
                 contactSessionInvalidated = false,
                 sessionToken = activeSessionToken,
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONSENT_REQUIRED)
         }
         val contErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true, nowMs = nowMs)
         if (contErr != null) {
@@ -1463,7 +1540,7 @@ class WeChatLiveReceptionEngine(
                 contErr.second,
                 contErr.first,
                 invalidateSession = true,
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONTINUITY_INVALID)
         }
         val sess = contactSession!!
         if (sess.serverVerificationId != activeServerVerificationId ||
@@ -1475,7 +1552,7 @@ class WeChatLiveReceptionEngine(
                 "会话窗口或联系人已变更，实时接待已暂停，请重新核验",
                 "CONTACT_SESSION_CHANGED",
                 invalidateSession = true,
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.SESSION_CHANGED)
         }
 
         val isManager = sess.role == ContactVerificationRole.MANAGER
@@ -1491,13 +1568,14 @@ class WeChatLiveReceptionEngine(
                 parsed.errorReasonZh.ifBlank { "当前画面不是已核验私聊，实时接待已暂停，请重新核验" }
             }
             return pauseAndResetOnInvalidLocked(msg, code, invalidateSession = true)
+                .withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.PARSE_REJECTED)
         }
         if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
             return pauseAndResetOnInvalidLocked(
                 "当前聊天对象已切换，实时接待已暂停，请重新核验对方资料页",
                 "CHAT_CONTACT_CHANGED",
                 invalidateSession = true,
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONTACT_MISMATCH)
         }
         if (parsed.hasUncertainNoticeOrBubble || parsed.hasLowConfidenceInbound || (isManager && parsed.hasUncertainInboundBoundary)) {
             val code = when {
@@ -1521,6 +1599,10 @@ class WeChatLiveReceptionEngine(
                 messageZh = statusMessageZh,
                 contactSessionInvalidated = false,
                 sessionToken = activeSessionToken,
+            ).withLiveDiag(
+                LiveDiagPhase.STEP,
+                LiveDiagOutcome.REJECT,
+                resolveUncertainDiagDetail(parsed, isManager),
             )
         }
         if (!wsOnline) {
@@ -1535,7 +1617,7 @@ class WeChatLiveReceptionEngine(
                 messageZh = statusMessageZh,
                 contactSessionInvalidated = false,
                 sessionToken = activeSessionToken,
-            )
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.WS_OFFLINE)
         }
         if (status == LiveReceptionStatus.PAUSED) {
             if (lastErrorCode in RECOVERABLE_CONNECTION_PAUSE_CODES || lastErrorCode in RECOVERABLE_OCR_PAUSE_CODES) {
@@ -1551,16 +1633,23 @@ class WeChatLiveReceptionEngine(
                     messageZh = statusMessageZh,
                     contactSessionInvalidated = false,
                     sessionToken = activeSessionToken,
-                )
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.SESSION_NOT_ACTIVE)
             }
         }
-        return processParsedLiveItemsLocked(
+        val stepRes = processParsedLiveItemsLocked(
             parsed = parsed,
             sess = sess,
             nowMs = nowMs,
             sourceProof = SOURCE_PROOF_OCR_LIVE_CHAT,
             captureConsentMode = if (explicitOneTimeUserConsent) "explicit_one_time_user_consent" else "",
         )
+        val stepDetail = when {
+            stepRes.errorCode == "LIVE_ANCHOR_LOST" -> LiveDiagDetail.ANCHOR_LOST
+            stepRes.errorCode.isNotBlank() -> LiveDiagDetail.OTHER
+            else -> LiveDiagDetail.STEP_COLLECTED
+        }
+        val stepOutcome = if (stepRes.errorCode.isBlank()) LiveDiagOutcome.OK else LiveDiagOutcome.REJECT
+        stepRes.withLiveDiag(LiveDiagPhase.STEP, stepOutcome, stepDetail)
     }
 
     private fun recordBaselineItemsLocked(items: List<WeChatChatBackfillVerifier.ParsedChatItem>) {
