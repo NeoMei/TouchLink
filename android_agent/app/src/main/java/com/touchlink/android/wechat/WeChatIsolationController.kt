@@ -388,12 +388,14 @@ object WeChatIsolationController {
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
         nowMs: Long = System.currentTimeMillis(),
+        expectedPreviousBridgeWindowId: Int = -1,
     ): Boolean {
         val guardOk = engine.confirmAndNoteOcrConsentActivityWindow(
             windowId = windowId,
             expectedFlowId = expectedFlowId,
             expectedVerificationEpoch = expectedVerificationEpoch,
             nowMs = nowMs,
+            expectedPreviousBridgeWindowId = expectedPreviousBridgeWindowId,
         )
         if (!guardOk) {
             return false

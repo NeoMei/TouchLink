@@ -734,12 +734,22 @@ class WeChatConsentProgressTest {
 
         var currentNow = 11_100L
         val coordinator = OneShotOcrConsentCoordinator(
-            isSessionActive = {
-                guard.hasActiveOcrConsentSuspensionFor(flowId, epoch, currentNow)
+            isSessionActive = { requireSuspension ->
+                if (requireSuspension) {
+                    guard.hasActiveOcrConsentSuspensionFor(flowId, epoch, currentNow)
+                } else {
+                    guard.canLaunchStandaloneMeTabConsent()
+                }
             },
-            confirmWindowWithEngine = { winId, fid, ep ->
+            confirmWindowWithEngine = { winId, fid, ep, prevWinId ->
                 events += "confirm:$winId"
-                guard.confirmAndNoteOcrConsentActivityWindow(winId, fid, ep, currentNow)
+                guard.confirmAndNoteOcrConsentActivityWindow(
+                    windowId = winId,
+                    expectedFlowId = fid,
+                    expectedVerificationEpoch = ep,
+                    nowMs = currentNow,
+                    expectedPreviousBridgeWindowId = prevWinId,
+                )
             },
             launchSystemConsent = {
                 events += "launch"
@@ -775,12 +785,22 @@ class WeChatConsentProgressTest {
         assertEquals(listOf("confirm:24", "launch"), events)
 
         val recreated = OneShotOcrConsentCoordinator(
-            isSessionActive = {
-                guard.hasActiveOcrConsentSuspensionFor(flowId, epoch, currentNow)
+            isSessionActive = { requireSuspension ->
+                if (requireSuspension) {
+                    guard.hasActiveOcrConsentSuspensionFor(flowId, epoch, currentNow)
+                } else {
+                    guard.canLaunchStandaloneMeTabConsent()
+                }
             },
-            confirmWindowWithEngine = { winId, fid, ep ->
+            confirmWindowWithEngine = { winId, fid, ep, prevWinId ->
                 events += "recreated_confirm:$winId"
-                guard.confirmAndNoteOcrConsentActivityWindow(winId, fid, ep, currentNow)
+                guard.confirmAndNoteOcrConsentActivityWindow(
+                    windowId = winId,
+                    expectedFlowId = fid,
+                    expectedVerificationEpoch = ep,
+                    nowMs = currentNow,
+                    expectedPreviousBridgeWindowId = prevWinId,
+                )
             },
             launchSystemConsent = { events += "recreated_launch" },
             onAbortBeforeLaunch = { code, _ -> events += "recreated_abort:$code" },
@@ -796,12 +816,16 @@ class WeChatConsentProgressTest {
             )
         )
         recreated.onAttachedToWindow()
-        // Recreated window assigned a different OS windowId must NOT conflict or relaunch.
+        // Recreated window assigned a different OS windowId MUST safely update engine without relaunching.
+        assertEquals(ConfirmLaunchOutcome.NEED_RETRY_WINDOW_ID, recreated.tryConfirmAndLaunch(0))
+        assertEquals(ConfirmLaunchOutcome.ALREADY_HANDLED, recreated.tryConfirmAndLaunch(25))
+        assertEquals(25, recreated.registeredWindowId())
+        // Repeated focus with same synced windowId must NOT call confirm or launch again.
         assertEquals(ConfirmLaunchOutcome.ALREADY_HANDLED, recreated.tryConfirmAndLaunch(25))
         recreated.onStoppedBeforeLaunch(isChangingConfigurations = false)
-        assertEquals(listOf("confirm:24", "launch"), events)
+        assertEquals(listOf("confirm:24", "launch", "recreated_confirm:25"), events)
 
-        // End-to-end return from SystemUI picker + closing own bridge -> WeChat primary restores cleanly.
+        // End-to-end return from SystemUI picker + closing recreated bridge(25) + old closing bridge(24) -> restores cleanly.
         val sysDialogMeta = VisibleWindowMeta(
             pkg = dialog.pkg,
             windowTitle = dialog.windowTitle,
@@ -809,7 +833,7 @@ class WeChatConsentProgressTest {
             isFocused = true,
             isActive = true,
         )
-        val sysDialog = dialog.copy(nowMs = 11_400L, visibleWindows = listOf(sysDialogMeta, closing, wechat))
+        val sysDialog = dialog.copy(nowMs = 11_400L, visibleWindows = listOf(sysDialogMeta, VisibleWindowMeta(windowId = 25, rootReadable = false), closing, wechat))
         guard.foreground(sysDialog)
         guard.onWindowObservation(sysDialog, projectionControlsPresent = true)
         val closingDlg = VisibleWindowMeta(
@@ -830,7 +854,7 @@ class WeChatConsentProgressTest {
         recreated.onActivityResultReceived()
         recreated.onDestroy(isFinishing = true)
         assertTrue(recreated.isResolved())
-        assertEquals(listOf("confirm:24", "launch"), events)
+        assertEquals(listOf("confirm:24", "launch", "recreated_confirm:25"), events)
     }
 
     @Test
@@ -838,8 +862,12 @@ class WeChatConsentProgressTest {
         val guard = beforePrompt(noteActivity = false)
         val events = mutableListOf<String>()
         val coordTimeout = OneShotOcrConsentCoordinator(
-            isSessionActive = { guard.hasActiveOcrConsentSuspension(11_100L) },
-            confirmWindowWithEngine = { w, f, e -> guard.confirmAndNoteOcrConsentActivityWindow(w, f, e, 11_100L) },
+            isSessionActive = { requireSuspension ->
+                if (requireSuspension) guard.hasActiveOcrConsentSuspension(11_100L) else guard.canLaunchStandaloneMeTabConsent()
+            },
+            confirmWindowWithEngine = { w, f, e, prev ->
+                guard.confirmAndNoteOcrConsentActivityWindow(w, f, e, 11_100L, prev)
+            },
             launchSystemConsent = { events += "launch_timeout" },
             onAbortBeforeLaunch = { c, _ -> events += "abort_timeout:$c" },
         )
@@ -852,8 +880,12 @@ class WeChatConsentProgressTest {
 
         events.clear()
         val coordStop = OneShotOcrConsentCoordinator(
-            isSessionActive = { guard.hasActiveOcrConsentSuspension(11_200L) },
-            confirmWindowWithEngine = { w, f, e -> guard.confirmAndNoteOcrConsentActivityWindow(w, f, e, 11_200L) },
+            isSessionActive = { requireSuspension ->
+                if (requireSuspension) guard.hasActiveOcrConsentSuspension(11_200L) else guard.canLaunchStandaloneMeTabConsent()
+            },
+            confirmWindowWithEngine = { w, f, e, prev ->
+                guard.confirmAndNoteOcrConsentActivityWindow(w, f, e, 11_200L, prev)
+            },
             launchSystemConsent = { events += "launch_stop" },
             onAbortBeforeLaunch = { c, _ -> events += "abort_stop:$c" },
         )
@@ -1005,5 +1037,159 @@ class WeChatConsentProgressTest {
         // Fresh suspension clears previous failure attribution.
         guard.beginOcrConsentSuspension(23, 12_000L)
         assertNull(guard.lastOcrConsentFailureAttribution())
+    }
+
+    @Test
+    fun `standalone me tab entry from main screen succeeds without pending suspension while preserving verification and non me_tab guards`() {
+        val guard = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                boundWechatId = "wxid_cs_primary",
+                subscriptionId = "sub_test",
+                bindingVersion = 2,
+            )
+        )
+        val events = mutableListOf<String>()
+        fun makeCoord(): OneShotOcrConsentCoordinator = OneShotOcrConsentCoordinator(
+            isSessionActive = { requireSuspension ->
+                if (requireSuspension) {
+                    guard.hasActiveOcrConsentSuspensionFor("", -1L, 10_000L)
+                } else {
+                    guard.canLaunchStandaloneMeTabConsent()
+                }
+            },
+            confirmWindowWithEngine = { w, f, e, prev ->
+                guard.confirmAndNoteOcrConsentActivityWindow(w, f, e, 10_000L, prev)
+            },
+            launchSystemConsent = { events += "launch_me_tab" },
+            onAbortBeforeLaunch = { code, _ -> events += "abort:$code" },
+        )
+
+        // 1) Standalone "me_tab" from MainActivity (requireActiveSuspension = false, no pending snapshot) attaches and launches once.
+        val meCoord = makeCoord()
+        assertTrue(
+            meCoord.onCreate(
+                ocrMode = "me_tab",
+                expectedFlowId = "",
+                expectedVerificationEpoch = -1L,
+                requireActiveSuspension = false,
+            )
+        )
+        assertFalse(meCoord.requiresActiveSuspension())
+        meCoord.onAttachedToWindow()
+        assertEquals(ConfirmLaunchOutcome.NEED_RETRY_WINDOW_ID, meCoord.tryConfirmAndLaunch(0))
+        assertEquals(ConfirmLaunchOutcome.LAUNCHED, meCoord.tryConfirmAndLaunch(41))
+        assertEquals(ConfirmLaunchOutcome.ALREADY_HANDLED, meCoord.tryConfirmAndLaunch(41))
+        assertEquals(listOf("launch_me_tab"), events)
+
+        // Recreated standalone "me_tab" Activity syncs new windowId without relaunching.
+        val meRecreated = makeCoord()
+        assertTrue(
+            meRecreated.onCreate(
+                ocrMode = "me_tab",
+                expectedFlowId = "",
+                expectedVerificationEpoch = -1L,
+                restoredLaunched = meCoord.hasLaunched(),
+                restoredResolved = meCoord.isResolved(),
+                restoredWindowId = meCoord.registeredWindowId(),
+                requireActiveSuspension = false,
+            )
+        )
+        meRecreated.onAttachedToWindow()
+        assertEquals(ConfirmLaunchOutcome.ALREADY_HANDLED, meRecreated.tryConfirmAndLaunch(42))
+        assertEquals(42, meRecreated.registeredWindowId())
+        assertEquals(listOf("launch_me_tab"), events)
+
+        // Original verification constraints on resulting Me-tab OCR still reject mismatched account and verify bound account.
+        val wrongMe = guard.verifyPrimaryFromLocalOcr("wxid_wrong_other", 23, nowMs = 10_500L)
+        assertFalse(wrongMe.allowed)
+        assertFalse(guard.isOcrPrimaryVerified())
+        val okMe = guard.verifyPrimaryFromLocalOcr("wxid_cs_primary", 23, nowMs = 10_600L)
+        assertTrue(okMe.allowed)
+        assertTrue(guard.isOcrPrimaryVerified())
+
+        // 2) Non-"me_tab" modes or flow/epoch-scoped launches NEVER bypass active-suspension requirement.
+        events.clear()
+        for ((mode, fid, ep) in listOf(
+            Triple("chat", "", -1L),
+            Triple("verify_step", "", -1L),
+            Triple("me_tab", "flow_1", -1L),
+            Triple("me_tab", "", 0L),
+        )) {
+            val strictCoord = makeCoord()
+            assertFalse(
+                strictCoord.onCreate(
+                    ocrMode = mode,
+                    expectedFlowId = fid,
+                    expectedVerificationEpoch = ep,
+                    requireActiveSuspension = false,
+                )
+            )
+            assertTrue(strictCoord.requiresActiveSuspension())
+            assertTrue(strictCoord.isAborted())
+            assertFalse(strictCoord.hasLaunched())
+        }
+        assertTrue(events.all { it == "abort:OCR_CONSENT_EXPIRED" })
+
+        // 3) Clone / chooser state still blocks standalone "me_tab" upfront.
+        events.clear()
+        val cloneGuard = WeChatGuardEngine(WeChatIsolationConfig(boundWechatId = "wxid_cs_primary"))
+        cloneGuard.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowId = 51,
+                nowMs = 10_000L,
+                osWindowUserMatchPrimary = false,
+                visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 51, osWindowUserMatchPrimary = false)),
+            )
+        )
+        val blockedCoord = OneShotOcrConsentCoordinator(
+            isSessionActive = { req -> if (req) cloneGuard.hasActiveOcrConsentSuspension(10_050L) else cloneGuard.canLaunchStandaloneMeTabConsent() },
+            confirmWindowWithEngine = { _, _, _, _ -> false },
+            launchSystemConsent = { events += "should_not_launch" },
+            onAbortBeforeLaunch = { c, _ -> events += "blocked:$c" },
+        )
+        assertFalse(blockedCoord.onCreate("me_tab", "", -1L, requireActiveSuspension = false))
+        assertEquals(listOf("blocked:OCR_CONSENT_WINDOW_REJECTED"), events)
+    }
+
+    @Test
+    fun `recreated bridge updates window on matching flow and epoch while rejecting wrong flow epoch or rogue previous window`() {
+        val guard = beforePrompt(noteActivity = false)
+        guard.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "林女士", nowMs = 11_000L)
+        val flowA = guard.currentPendingVerificationFlowId()
+        val epochA = guard.currentContactVerificationEpoch()
+        guard.beginOcrConsentSuspension(23, 11_100L)
+
+        // Initial confirm registers window 24.
+        assertTrue(guard.confirmAndNoteOcrConsentActivityWindow(24, flowA, epochA, 11_150L))
+
+        // Rogue wrong previous bridge window on same flow/epoch is rejected and marks OWN_WINDOW_CONFLICT.
+        val rogueGuard = beforePrompt(noteActivity = false)
+        rogueGuard.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "林女士", nowMs = 11_000L)
+        val fRogue = rogueGuard.currentPendingVerificationFlowId()
+        val eRogue = rogueGuard.currentContactVerificationEpoch()
+        rogueGuard.beginOcrConsentSuspension(23, 11_100L)
+        assertTrue(rogueGuard.confirmAndNoteOcrConsentActivityWindow(24, fRogue, eRogue, 11_150L))
+        assertFalse(rogueGuard.confirmAndNoteOcrConsentActivityWindow(25, fRogue, eRogue, 11_200L, expectedPreviousBridgeWindowId = 99))
+        assertEquals("OWN_WINDOW_CONFLICT", rogueGuard.lastOcrConsentFailureAttribution()?.reason)
+
+        // Recreated A11y event for 25 before Activity attaches does not destroy 24; Activity update with prev=24 succeeds cleanly.
+        guard.noteOcrConsentActivityWindowIfUnregistered(25, 11_180L)
+        assertTrue(guard.hasActiveOcrConsentSuspensionFor(flowA, epochA, 11_190L))
+        assertTrue(guard.confirmAndNoteOcrConsentActivityWindow(25, flowA, epochA, 11_200L, expectedPreviousBridgeWindowId = 24))
+
+        // Supersede with new flow B & epoch B: stale recreated Activity (flowA, epochA) MUST fail without polluting flow B!
+        guard.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "王经理", nowMs = 11_300L)
+        val flowB = guard.currentPendingVerificationFlowId()
+        val epochB = guard.currentContactVerificationEpoch()
+        guard.beginOcrConsentSuspension(23, 11_350L)
+
+        assertFalse(guard.confirmAndNoteOcrConsentActivityWindow(26, flowA, epochA, 11_400L, expectedPreviousBridgeWindowId = 25))
+        assertFalse(guard.confirmAndNoteOcrConsentActivityWindow(26, "", epochA, 11_410L, expectedPreviousBridgeWindowId = 25))
+        assertTrue(guard.hasActiveOcrConsentSuspensionFor(flowB, epochB, 11_420L))
+
+        // New flow B registers cleanly on its own window 28 and restores cleanly.
+        assertTrue(guard.confirmAndNoteOcrConsentActivityWindow(28, flowB, epochB, 11_450L))
+        assertTrue(guard.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 11_500L))
     }
 }

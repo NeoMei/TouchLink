@@ -41,6 +41,7 @@ class WeChatGuardEngine(
         val createdAtMs: Long,
         val expiresAtMs: Long,
         val consentActivityWindowId: Int? = null,
+        val confirmedBridgeWindowIds: Set<Int> = emptySet(),
         val projectionDialogId: Int? = null,
         val projectionDialogActivity: String = "",
         val confirmedProjectionWindowIds: Set<Int> = emptySet(),
@@ -154,6 +155,10 @@ class WeChatGuardEngine(
         if (firstConsentFailureAttribution != null) return
         val expectedId = snap?.expectedWindowId ?: -1
         val ownId = snap?.consentActivityWindowId
+        val ownBridgeIds = buildSet {
+            if (ownId != null && ownId > 0) add(ownId)
+            snap?.confirmedBridgeWindowIds?.filterTo(this) { it > 0 }
+        }
         val confirmedIds = snap?.confirmedProjectionWindowIds ?: emptySet()
         val unreadable = visible.filter { !it.rootReadable }
         val attribution = OcrConsentFailureAttribution(
@@ -161,16 +166,16 @@ class WeChatGuardEngine(
             ownership = ownership,
             reason = reason.ifBlank { "UNKNOWN" },
             eventKind = eventKind,
-            ownBridgeRegistered = ownId != null && ownId > 0,
+            ownBridgeRegistered = ownBridgeIds.isNotEmpty(),
             confirmedSystemCount = confirmedIds.size,
             visibleCount = visible.size,
             unreadableCount = unreadable.size,
             unreadableMatchesExpectedPrimary = unreadable.any { expectedId > 0 && it.windowId == expectedId },
-            unreadableMatchesOwnBridge = unreadable.any { ownId != null && ownId > 0 && it.windowId == ownId },
+            unreadableMatchesOwnBridge = unreadable.any { it.windowId in ownBridgeIds },
             unreadableMatchesConfirmedSystem = unreadable.any { it.windowId > 0 && it.windowId in confirmedIds },
             unreadableUnregistered = unreadable.any { w ->
                 val matchesWx = expectedId > 0 && w.windowId == expectedId
-                val matchesOwn = ownId != null && ownId > 0 && w.windowId == ownId
+                val matchesOwn = w.windowId in ownBridgeIds
                 val matchesSys = w.windowId > 0 && w.windowId in confirmedIds
                 !matchesWx && !matchesOwn && !matchesSys
             },
@@ -361,11 +366,24 @@ class WeChatGuardEngine(
         confirmAndNoteOcrConsentActivityWindow(windowId = windowId, nowMs = nowMs)
     }
 
+    internal fun noteOcrConsentActivityWindowIfUnregistered(
+        windowId: Int,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        val alreadyRegistered = synchronized(lock) {
+            pendingOcrConsentSnapshot?.consentActivityWindowId != null
+        }
+        if (!alreadyRegistered) {
+            confirmAndNoteOcrConsentActivityWindow(windowId = windowId, nowMs = nowMs)
+        }
+    }
+
     internal fun confirmAndNoteOcrConsentActivityWindow(
         windowId: Int,
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
         nowMs: Long = System.currentTimeMillis(),
+        expectedPreviousBridgeWindowId: Int = -1,
     ): Boolean = synchronized(lock) {
         val snap = pendingOcrConsentSnapshot ?: return@synchronized false
         if (nowMs !in snap.createdAtMs..snap.expiresAtMs) {
@@ -430,15 +448,26 @@ class WeChatGuardEngine(
             return@synchronized false
         }
         if (snap.consentActivityWindowId != null && snap.consentActivityWindowId != windowId) {
-            discardConsentLocked(
-                code = "OWN_WINDOW_CONFLICT",
-                ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
-                eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
-                eventWindowId = windowId,
-            )
-            return@synchronized false
+            val sameFlowForReattach = snap.pendingVerificationFlow?.flowId.orEmpty() == cleanExpectedFlow
+            val validEpochForReattach = expectedVerificationEpoch >= 0L && snap.verificationEpoch == expectedVerificationEpoch
+            val validPreviousBridge = expectedPreviousBridgeWindowId > 0 &&
+                (expectedPreviousBridgeWindowId == snap.consentActivityWindowId ||
+                    expectedPreviousBridgeWindowId in snap.confirmedBridgeWindowIds)
+            val alreadyConfirmedForSnap = validPreviousBridge && windowId in snap.confirmedBridgeWindowIds
+            if (!(sameFlowForReattach && validEpochForReattach && (validPreviousBridge || alreadyConfirmedForSnap))) {
+                discardConsentLocked(
+                    code = "OWN_WINDOW_CONFLICT",
+                    ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
+                    eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
+                    eventWindowId = windowId,
+                )
+                return@synchronized false
+            }
         }
-        pendingOcrConsentSnapshot = snap.copy(consentActivityWindowId = windowId)
+        pendingOcrConsentSnapshot = snap.copy(
+            consentActivityWindowId = windowId,
+            confirmedBridgeWindowIds = snap.confirmedBridgeWindowIds + windowId,
+        )
         if (consentTransitionStage == OcrConsentTransitionStage.SUSPENDED_PENDING) {
             consentTransitionStage = OcrConsentTransitionStage.SUSPENDED_BRIDGE
             consentWindowOwnership = OcrConsentWindowOwnership.REGISTERED_BRIDGE_ONLY
@@ -480,6 +509,12 @@ class WeChatGuardEngine(
             return@synchronized true
         }
         false
+    }
+
+    internal fun canLaunchStandaloneMeTabConsent(): Boolean = synchronized(lock) {
+        currentSource != WeChatWindowSource.CLONE_B &&
+            currentSource != WeChatWindowSource.DUAL_APP_CHOOSER &&
+            !inAppAccountSwitched
     }
 
     internal fun hasActiveOcrConsentSuspensionFor(
@@ -846,7 +881,8 @@ class WeChatGuardEngine(
         if (isWindowCloneSignal(w)) return false
         if (WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(w.windowTitle)) return false
         if (WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = w.windowTitle)) return false
-        val isOwnBridge = snap.consentActivityWindowId != null && w.windowId == snap.consentActivityWindowId
+        val isOwnBridge = (snap.consentActivityWindowId != null && w.windowId == snap.consentActivityWindowId) ||
+            w.windowId in snap.confirmedBridgeWindowIds
         val isConfirmedSys = w.windowId in snap.confirmedProjectionWindowIds
         if (!isOwnBridge && !isConfirmedSys) return false
         if (w.rootReadable) return false
@@ -893,7 +929,7 @@ class WeChatGuardEngine(
                 when {
                     isClosingConfirmedConsentWindowLocked(w, snap) -> true
                     w.pkg == WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE && w.rootReadable ->
-                        w.windowId == snap.consentActivityWindowId
+                        w.windowId == snap.consentActivityWindowId || w.windowId in snap.confirmedBridgeWindowIds
                     w.pkg == "com.android.systemui" && w.rootReadable &&
                         !WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = w.windowTitle) ->
                         w.windowId in snap.confirmedProjectionWindowIds
@@ -986,7 +1022,7 @@ class WeChatGuardEngine(
                     cur.rootReadable &&
                     cur.pkg == expectedOverlayPkg
             }
-        val valid = visible.size <= 3 && visible.distinctBy { it.windowId }.size == visible.size &&
+        val valid = visible.size <= 4 && visible.distinctBy { it.windowId }.size == visible.size &&
             visible.all { w ->
                 w.windowId > 0 && !isWindowCloneSignal(w) && when {
                     isWindowWeChatSignal(w) -> {
@@ -1003,8 +1039,8 @@ class WeChatGuardEngine(
                         ok
                     }
                     w.pkg == WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE && w.rootReadable -> {
-                        snap.consentActivityWindowId != null &&
-                            w.windowId == snap.consentActivityWindowId &&
+                        (snap.consentActivityWindowId != null && w.windowId == snap.consentActivityWindowId ||
+                            w.windowId in snap.confirmedBridgeWindowIds) &&
                             w.windowId != expected &&
                             !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(w.windowTitle)
                     }

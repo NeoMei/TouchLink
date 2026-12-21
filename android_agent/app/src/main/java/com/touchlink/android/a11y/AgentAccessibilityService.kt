@@ -209,7 +209,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 val cls = event.className?.toString().orEmpty()
                 if (cls == WeChatInAppAccountDetector.ONE_SHOT_OCR_CONSENT_ACTIVITY) {
                     if (event.windowId > 0) {
-                        WeChatIsolationController.engine.noteOcrConsentActivityWindow(event.windowId, now)
+                        WeChatIsolationController.engine.noteOcrConsentActivityWindowIfUnregistered(event.windowId, now)
                     }
                     WeChatIsolationController.engine.onForegroundOrWindowChanged(
                         pkg = pkg,

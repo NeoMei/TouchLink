@@ -23,14 +23,20 @@ internal enum class ConfirmLaunchOutcome {
 }
 
 internal class OneShotOcrConsentCoordinator(
-    private val isSessionActive: () -> Boolean,
-    private val confirmWindowWithEngine: (windowId: Int, expectedFlowId: String, expectedEpoch: Long) -> Boolean,
+    private val isSessionActive: (requireActiveSuspension: Boolean) -> Boolean,
+    private val confirmWindowWithEngine: (
+        windowId: Int,
+        expectedFlowId: String,
+        expectedEpoch: Long,
+        expectedPreviousBridgeWindowId: Int,
+    ) -> Boolean,
     private val launchSystemConsent: () -> Unit,
     private val onAbortBeforeLaunch: (reasonCode: String, reasonZh: String) -> Unit,
 ) {
     private var ocrMode: String = "chat"
     private var expectedFlowId: String = ""
     private var expectedVerificationEpoch: Long = -1L
+    private var requireActiveSuspension: Boolean = true
     private var created: Boolean = false
     private var attached: Boolean = false
     private var stoppedBeforeLaunch: Boolean = false
@@ -43,6 +49,7 @@ internal class OneShotOcrConsentCoordinator(
     fun isResolved(): Boolean = resolved
     fun isAborted(): Boolean = aborted
     fun registeredWindowId(): Int = registeredWindowId
+    fun requiresActiveSuspension(): Boolean = requireActiveSuspension
 
     fun onCreate(
         ocrMode: String,
@@ -51,22 +58,32 @@ internal class OneShotOcrConsentCoordinator(
         restoredLaunched: Boolean = false,
         restoredResolved: Boolean = false,
         restoredWindowId: Int = -1,
+        requireActiveSuspension: Boolean = true,
     ): Boolean {
         this.ocrMode = ocrMode.ifBlank { "chat" }
         this.expectedFlowId = expectedFlowId
         this.expectedVerificationEpoch = expectedVerificationEpoch
+        this.requireActiveSuspension = requireActiveSuspension ||
+            this.ocrMode != "me_tab" ||
+            this.expectedFlowId.isNotBlank() ||
+            this.expectedVerificationEpoch >= 0L
         this.created = true
         this.launchStarted = restoredLaunched
         this.resolved = restoredResolved
         if (restoredWindowId > 0) {
             this.registeredWindowId = restoredWindowId
         }
-        if (!restoredLaunched && !restoredResolved && !isSessionActive()) {
+        if (!restoredLaunched && !restoredResolved && !isSessionActive(this.requireActiveSuspension)) {
             aborted = true
             resolved = true
+            val isStandaloneDenied = !this.requireActiveSuspension
             onAbortBeforeLaunch(
-                "OCR_CONSENT_EXPIRED",
-                "OCR_CONSENT_EXPIRED: 单次识字授权会话已失效或已更新，请重新发起",
+                if (isStandaloneDenied) "OCR_CONSENT_WINDOW_REJECTED" else "OCR_CONSENT_EXPIRED",
+                if (isStandaloneDenied) {
+                    "OCR_CONSENT_WINDOW_REJECTED: 当前处于分身或异常微信状态，禁止发起主号识字授权"
+                } else {
+                    "OCR_CONSENT_EXPIRED: 单次识字授权会话已失效或已更新，请重新发起"
+                },
             )
             return false
         }
@@ -78,30 +95,56 @@ internal class OneShotOcrConsentCoordinator(
     }
 
     fun tryConfirmAndLaunch(ownWindowId: Int): ConfirmLaunchOutcome {
-        if (resolved || aborted || launchStarted) return ConfirmLaunchOutcome.ALREADY_HANDLED
+        if (resolved || aborted) return ConfirmLaunchOutcome.ALREADY_HANDLED
+        if (launchStarted) {
+            if (!created || !attached) return ConfirmLaunchOutcome.NOT_READY_OR_STOPPED
+            if (ownWindowId <= 0) {
+                return if (registeredWindowId > 0 || isSessionActive(true)) {
+                    ConfirmLaunchOutcome.NEED_RETRY_WINDOW_ID
+                } else {
+                    ConfirmLaunchOutcome.ALREADY_HANDLED
+                }
+            }
+            if (ownWindowId != registeredWindowId) {
+                if (isSessionActive(true)) {
+                    if (confirmWindowWithEngine(ownWindowId, expectedFlowId, expectedVerificationEpoch, registeredWindowId)) {
+                        registeredWindowId = ownWindowId
+                    }
+                } else if (!requireActiveSuspension) {
+                    registeredWindowId = ownWindowId
+                }
+            }
+            return ConfirmLaunchOutcome.ALREADY_HANDLED
+        }
         if (!created || !attached || stoppedBeforeLaunch) {
             return ConfirmLaunchOutcome.NOT_READY_OR_STOPPED
         }
         if (ownWindowId <= 0) {
             return ConfirmLaunchOutcome.NEED_RETRY_WINDOW_ID
         }
-        if (!isSessionActive()) {
+        if (!isSessionActive(requireActiveSuspension)) {
             aborted = true
             resolved = true
             onAbortBeforeLaunch(
-                "OCR_CONSENT_EXPIRED",
-                "OCR_CONSENT_EXPIRED: 单次识字授权会话已失效或已更新，请重新发起",
+                if (requireActiveSuspension) "OCR_CONSENT_EXPIRED" else "OCR_CONSENT_WINDOW_REJECTED",
+                if (requireActiveSuspension) {
+                    "OCR_CONSENT_EXPIRED: 单次识字授权会话已失效或已更新，请重新发起"
+                } else {
+                    "OCR_CONSENT_WINDOW_REJECTED: 当前处于分身或异常微信状态，已取消拉起"
+                },
             )
             return ConfirmLaunchOutcome.SESSION_INVALID
         }
-        if (!confirmWindowWithEngine(ownWindowId, expectedFlowId, expectedVerificationEpoch)) {
-            aborted = true
-            resolved = true
-            onAbortBeforeLaunch(
-                "OCR_CONSENT_WINDOW_REJECTED",
-                "OCR_CONSENT_WINDOW_REJECTED: 未能确认当前授权桥接窗口归属，已取消拉起",
-            )
-            return ConfirmLaunchOutcome.ENGINE_REJECTED
+        if (requireActiveSuspension || isSessionActive(true)) {
+            if (!confirmWindowWithEngine(ownWindowId, expectedFlowId, expectedVerificationEpoch, -1)) {
+                aborted = true
+                resolved = true
+                onAbortBeforeLaunch(
+                    "OCR_CONSENT_WINDOW_REJECTED",
+                    "OCR_CONSENT_WINDOW_REJECTED: 未能确认当前授权桥接窗口归属，已取消拉起",
+                )
+                return ConfirmLaunchOutcome.ENGINE_REJECTED
+            }
         }
         registeredWindowId = ownWindowId
         launchStarted = true
@@ -167,6 +210,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         const val EXTRA_TARGET_CUSTOMER = "target_customer"
         const val EXTRA_EXPECTED_FLOW_ID = "expected_flow_id"
         const val EXTRA_EXPECTED_VERIFICATION_EPOCH = "expected_verification_epoch"
+        const val EXTRA_REQUIRE_ACTIVE_SUSPENSION = "require_active_suspension"
         private const val KEY_CONSENT_LAUNCHED = "consent_launched"
         private const val KEY_CONSENT_RESOLVED = "consent_resolved"
         private const val KEY_CONSENT_WINDOW_ID = "consent_window_id"
@@ -179,12 +223,14 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             targetCustomer: String = "",
             expectedFlowId: String = "",
             expectedVerificationEpoch: Long = -1L,
+            requireActiveSuspension: Boolean = true,
         ): Intent = Intent(context, OneShotOcrConsentActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
             putExtra(EXTRA_OCR_MODE, ocrMode)
             putExtra(EXTRA_TARGET_CUSTOMER, targetCustomer)
             putExtra(EXTRA_EXPECTED_FLOW_ID, expectedFlowId)
             putExtra(EXTRA_EXPECTED_VERIFICATION_EPOCH, expectedVerificationEpoch)
+            putExtra(EXTRA_REQUIRE_ACTIVE_SUSPENSION, requireActiveSuspension)
         }
     }
 
@@ -221,17 +267,22 @@ class OneShotOcrConsentActivity : ComponentActivity() {
     }
 
     private val coordinator: OneShotOcrConsentCoordinator = OneShotOcrConsentCoordinator(
-        isSessionActive = {
-            WeChatIsolationController.engine.hasActiveOcrConsentSuspensionFor(
-                expectedFlowId = expectedFlowId,
-                expectedVerificationEpoch = expectedVerificationEpoch,
-            )
+        isSessionActive = { requireSuspension ->
+            if (requireSuspension) {
+                WeChatIsolationController.engine.hasActiveOcrConsentSuspensionFor(
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedVerificationEpoch,
+                )
+            } else {
+                WeChatIsolationController.engine.canLaunchStandaloneMeTabConsent()
+            }
         },
-        confirmWindowWithEngine = { winId, flowId, epoch ->
+        confirmWindowWithEngine = { winId, flowId, epoch, prevBridgeWinId ->
             WeChatIsolationController.confirmOcrConsentActivityWindow(
                 windowId = winId,
                 expectedFlowId = flowId,
                 expectedVerificationEpoch = epoch,
+                expectedPreviousBridgeWindowId = prevBridgeWinId,
             )
         },
         launchSystemConsent = {
@@ -312,7 +363,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && !coordinator.hasLaunched() && !isFinishing && !isDestroyed &&
+        if (hasFocus && !coordinator.isResolved() && !coordinator.isAborted() && !isFinishing && !isDestroyed &&
             runCatching { window.decorView.isAttachedToWindow }.getOrDefault(false)
         ) {
             scheduleAttachConfirm(0)
@@ -325,6 +376,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         targetCustomer = intent?.getStringExtra(EXTRA_TARGET_CUSTOMER).orEmpty()
         expectedFlowId = intent?.getStringExtra(EXTRA_EXPECTED_FLOW_ID).orEmpty()
         expectedVerificationEpoch = intent?.getLongExtra(EXTRA_EXPECTED_VERIFICATION_EPOCH, -1L) ?: -1L
+        val extraRequireSuspension = intent?.getBooleanExtra(EXTRA_REQUIRE_ACTIVE_SUSPENSION, true) ?: true
         val restoredLaunched = savedInstanceState?.getBoolean(KEY_CONSENT_LAUNCHED) == true
         val restoredResolved = savedInstanceState?.getBoolean(KEY_CONSENT_RESOLVED) == true
         val restoredWindowId = savedInstanceState?.getInt(KEY_CONSENT_WINDOW_ID, -1) ?: -1
@@ -335,6 +387,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             restoredLaunched = restoredLaunched,
             restoredResolved = restoredResolved,
             restoredWindowId = restoredWindowId,
+            requireActiveSuspension = extraRequireSuspension,
         )
     }
 
