@@ -265,6 +265,95 @@ class _TraceReconcileWs:
                     {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
                 ],
             }
+        if self.mode == "valid_home_with_wechat_pay_row":
+            return {
+                "pkg": "com.tencent.mm",
+                "screen_w": 1080,
+                "screen_h": 2400,
+                "active_clone_slot": "primary",
+                "android_user_id": 0,
+                "logged_in_wechat_id": "wxid_primary_real",
+                "nodes": [
+                    {"cls": "android.widget.TextView", "text": "搜索", "bounds": [780, 40, 860, 100]},
+                    {"cls": "android.widget.TextView", "text": "微信支付", "bounds": [140, 220, 360, 270]},
+                    {"cls": "android.widget.TextView", "text": "陈女士 未读 请问发货吗", "bounds": [140, 320, 900, 390]},
+                    {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                    {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                ],
+            }
+        if self.mode == "valid_home_with_separate_unread_badge":
+            return {
+                "pkg": "com.tencent.mm",
+                "screen_w": 1080,
+                "screen_h": 2400,
+                "active_clone_slot": "primary",
+                "android_user_id": 0,
+                "logged_in_wechat_id": "wxid_primary_real",
+                "nodes": [
+                    {"cls": "android.widget.TextView", "text": "搜索", "bounds": [780, 40, 860, 100]},
+                    {"cls": "android.widget.TextView", "text": "微信支付", "bounds": [140, 220, 360, 270]},
+                    {"cls": "android.widget.TextView", "text": "未读", "bounds": [80, 220, 130, 270]},
+                    {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                    {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                ],
+            }
+        if self.mode == "valid_home_with_moments_and_miniprogram":
+            return {
+                "pkg": "com.tencent.mm",
+                "screen_w": 1080,
+                "screen_h": 2400,
+                "active_clone_slot": "primary",
+                "android_user_id": 0,
+                "logged_in_wechat_id": "wxid_primary_real",
+                "nodes": [
+                    {"cls": "android.widget.TextView", "text": "搜索", "bounds": [780, 40, 860, 100]},
+                    {"cls": "android.widget.TextView", "text": "朋友圈", "bounds": [140, 220, 360, 270]},
+                    {"cls": "android.widget.TextView", "text": "小程序", "bounds": [140, 340, 360, 390]},
+                    {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                    {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                ],
+            }
+        if self.mode == "wechat_discover_tab":
+            return {
+                "pkg": "com.tencent.mm",
+                "screen_w": 1080,
+                "screen_h": 2400,
+                "active_clone_slot": "primary",
+                "android_user_id": 0,
+                "logged_in_wechat_id": "wxid_primary_real",
+                "nodes": [
+                    {"cls": "android.widget.TextView", "text": "发现", "bounds": [440, 40, 640, 100]},
+                    {"cls": "android.widget.TextView", "text": "朋友圈", "bounds": [160, 220, 420, 280]},
+                    {"cls": "android.widget.TextView", "text": "扫一扫", "bounds": [160, 360, 420, 420]},
+                    {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                    {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980]},
+                ],
+            }
+        if self.mode == "wechat_selected_contacts_bottom_tab":
+            return {
+                "pkg": "com.tencent.mm",
+                "screen_w": 1080,
+                "screen_h": 2400,
+                "active_clone_slot": "primary",
+                "android_user_id": 0,
+                "logged_in_wechat_id": "wxid_primary_real",
+                "nodes": [
+                    {"cls": "android.widget.TextView", "text": "微信", "bounds": [50, 920, 200, 980]},
+                    {"cls": "android.widget.TextView", "text": "通讯录", "bounds": [300, 920, 450, 980], "selected": True},
+                ],
+            }
+        if self.mode == "launcher_desktop_shortcuts":
+            return {
+                "pkg": "com.android.launcher",
+                "activity": "com.android.launcher/.Launcher",
+                "wechat_window_source": "non_wechat",
+                "screen_w": 1080,
+                "screen_h": 2400,
+                "nodes": [
+                    {"cls": "android.widget.TextView", "text": "微信", "bounds": [180, 640, 320, 740]},
+                    {"cls": "android.widget.TextView", "text": "双开助手", "bounds": [480, 640, 680, 740]},
+                ],
+            }
         return {"pkg": "com.tencent.mm", "nodes": []}
 
     async def send_json(self, frame: dict[str, Any]) -> None:
@@ -315,7 +404,7 @@ class _TraceReconcileWs:
 
         if method == "action.exec":
             act_type = str(action.get("type") or "")
-            if act_type == "open_app" and self.mode == "non_wechat_launcher":
+            if act_type == "open_app" and self.mode in ("non_wechat_launcher", "launcher_desktop_shortcuts"):
                 if self.open_triggers_chooser and not self.chooser_tap_done:
                     self.mode = "chooser_after_open"
                 else:
@@ -498,6 +587,8 @@ async def test_reconcile_foreground_primary_wechat_skips_open_app_and_rejects_am
                 ("launcher_isolation_blocked", "WECHAT_SOURCE_UNKNOWN"),
                 ("wechat_me_tab", "RECONCILE_WRONG_SCREEN"),
                 ("wechat_contacts_tab", "RECONCILE_WRONG_SCREEN"),
+                ("wechat_discover_tab", "RECONCILE_WRONG_SCREEN"),
+                ("wechat_selected_contacts_bottom_tab", "RECONCILE_WRONG_SCREEN"),
                 ("wechat_wrong_account_with_secret", "IN_APP_ACCOUNT_SWITCHED"),
                 ("rpc_error_leak", "DEVICE_RPC_ERROR"),
                 ("snapshot_result_failed_leak", "DEVICE_RPC_ERROR"),
@@ -637,6 +728,50 @@ async def test_reconcile_foreground_primary_wechat_skips_open_app_and_rejects_am
                 async with app.state.db.session_factory() as session:
                     sub_chk = await session.get(ServiceSubscription, sub_id)
                     assert sub_chk is not None and sub_chk.needs_unread_reconcile is True
+
+            # 6. PR #57 regressions: home list containing "微信支付", separate "未读" badge, or two rows ("朋友圈", "小程序")
+            # MUST NOT be misclassified as non-home tab (returns 200 with 1 read-only snapshot, 0 action.exec).
+            for valid_home_mode in (
+                "valid_home_with_wechat_pay_row",
+                "valid_home_with_separate_unread_badge",
+                "valid_home_with_moments_and_miniprogram",
+            ):
+                sim_ws.mode = valid_home_mode
+                sim_ws.rpc_trace.clear()
+                ok_home = await client.post("/api/v1/services/wechat-cs/channel/reconcile", headers=mcp_hdr, json={})
+                assert ok_home.status_code == 200, f"mode={valid_home_mode} got {ok_home.text}"
+                assert ok_home.json()["needs_unread_reconcile"] is False
+                assert sim_ws.rpc_trace == [
+                    {"method": "observe.snapshot", "action_type": "", "include_screenshot": False},
+                ]
+
+            # 7. Launcher desktop (non_wechat + com.android.launcher/.Launcher) with "微信" and "双开助手" shortcuts
+            # MUST NOT be treated as a system chooser: opens WeChat once via open_app (no shortcut tap) and verifies primary.
+            hub.record_wechat_contact_verification(
+                dev_id,
+                subscription_id=sub_id,
+                binding_version=3,
+                verified_wechat_id="wxid_primary_real",
+                wechat_clone_slot="primary",
+                stable_contact_id="wxid_cust_anchor_1",
+                contact_display_name="锚点客户",
+                live_role="customer",
+                source_proof="a11y_contact_profile",
+            )
+            sim_ws.mode = "launcher_desktop_shortcuts"
+            sim_ws.open_triggers_chooser = False
+            sim_ws.post_open_mode = "valid_primary_home"
+            sim_ws.rpc_trace.clear()
+            launcher_sc_resp = await client.post("/api/v1/services/wechat-cs/channel/reconcile", headers=mcp_hdr, json={})
+            assert launcher_sc_resp.status_code == 200, launcher_sc_resp.text
+            assert launcher_sc_resp.json()["needs_unread_reconcile"] is False
+            assert launcher_sc_resp.json()["wechat_clone_slot"] == "primary"
+            assert [r["method"] + ":" + r["action_type"] for r in sim_ws.rpc_trace] == [
+                "observe.snapshot:",
+                "action.exec:open_app",
+                "observe.snapshot:",
+                "observe.snapshot:",
+            ]
 
 
 @pytest.mark.asyncio

@@ -243,35 +243,12 @@ _WECHAT_HOME_PKG = "com.tencent.mm"
 _RESOLVER_PKG_MARKERS = ("com.oplus.resolver", "com.android.intentresolver", "resolver", "multiapp", "dualapp")
 _RESOLVER_ACTIVITY_MARKERS = ("multiappresolver", "oplusmultiappresolver", "resolveractivity", "chooseractivity", "multiapp", "dualapp")
 _CHAT_PREVIEW_EXCLUDE_MARKERS = ("未读", ":", "：", "?", "？", "!", "！", "。", "，", ",")
-_CHOOSER_PROMPT_LABELS = frozenset({"选择应用", "请选择要打开的应用", "选择要打开的应用", "应用分身", "打开方式"})
-_NON_HOME_TAB_EXCLUSIVE_LABELS = frozenset({
-    "设置",
-    "我的二维码",
-    "二维码名片",
-    "新的朋友",
-    "仅聊天的朋友",
-    "企业微信联系人",
-    "微信支付",
-    "扫一扫",
-    "摇一摇",
-    "看一看",
-    "搜一搜",
-})
-_NON_HOME_TAB_SECONDARY_LABELS = frozenset({
-    "服务",
-    "收藏",
-    "朋友圈",
-    "视频号",
-    "相册",
-    "卡包",
-    "表情",
-    "拍一拍",
-    "状态",
-    "群聊",
-    "标签",
-    "公众号",
-    "小程序",
-})
+_CHOOSER_PROMPT_LABELS = frozenset({"选择应用", "请选择要打开的应用", "选择要打开的应用", "选择双开应用", "应用分身", "打开方式"})
+_CLONE_APP_LAUNCHER_SKIP_KEYWORDS = ("助手", "大师", "有术", "精灵", "管家")
+_ME_TAB_STRONG_LABELS = frozenset({"我的二维码", "二维码名片"})
+_ME_TAB_AUX_LABELS = frozenset({"设置", "服务", "收藏", "相册", "卡包", "表情", "状态", "拍一拍"})
+_CONTACTS_DIRECTORY_LABELS = frozenset({"新的朋友", "仅聊天的朋友", "群聊", "标签", "公众号", "企业微信联系人"})
+_DISCOVER_MENU_LABELS = frozenset({"朋友圈", "视频号", "扫一扫", "摇一摇", "看一看", "搜一搜", "附近", "游戏", "小程序"})
 
 
 def _obs_pkg_and_activity(obs: ObservationEnvelope | dict[str, Any] | None) -> tuple[str, str]:
@@ -310,11 +287,38 @@ def _is_compact_chooser_label(lb: str) -> bool:
     return not any(m in clean for m in _CHAT_PREVIEW_EXCLUDE_MARKERS)
 
 
+def _looks_like_launcher_desktop(obs: ObservationEnvelope | dict[str, Any] | None) -> bool:
+    if _is_resolver_metadata(obs):
+        return False
+    unwrapped = unwrap_observation(obs)
+    src = str(unwrapped.get("wechat_window_source") or "").strip().lower() if isinstance(unwrapped, dict) else ""
+    if src == "dual_app_chooser":
+        return False
+    pkg_l, act_l = _obs_pkg_and_activity(unwrapped)
+    nodes, _, _ = _iter_nodes(unwrapped)
+    if any(_label(n).strip() in _CHOOSER_PROMPT_LABELS for n in nodes):
+        return False
+    if "launcher" in act_l:
+        return True
+    if "launcher" in pkg_l and (not act_l or src == "non_wechat"):
+        return True
+    return False
+
+
+def _is_clone_app_option_label(lb: str) -> bool:
+    clean = lb.strip()
+    if not clean or len(clean) > 16:
+        return False
+    if any(k in clean for k in _CLONE_APP_LAUNCHER_SKIP_KEYWORDS):
+        return False
+    return ("分身" in clean or "双开" in clean or "应用分身" in clean)
+
+
 def is_system_dual_app_chooser(
     obs: ObservationEnvelope | dict[str, Any] | None,
     clone_slot: str = "primary",
 ) -> bool:
-    """Detects OS app/dual-app chooser dialogs without relying on chat previews or contact names."""
+    """Detects OS app/dual-app chooser dialogs without relying on launcher shortcuts or chat previews."""
     unwrapped = unwrap_observation(obs)
     if isinstance(unwrapped, dict):
         src = str(unwrapped.get("wechat_window_source") or "").strip().lower()
@@ -322,6 +326,8 @@ def is_system_dual_app_chooser(
             return True
     if _is_resolver_metadata(unwrapped):
         return True
+    if _looks_like_launcher_desktop(unwrapped):
+        return False
     if find_dual_app_choice(unwrapped, clone_slot=clone_slot) is not None:
         return True
     pkg_l, _ = _obs_pkg_and_activity(unwrapped)
@@ -340,6 +346,8 @@ def find_dual_app_choice(
     clone_slot: str = "primary",
 ) -> tuple[int, int] | None:
     """Detects Android dual-app picker (ColorOS/MIUI/HarmonyOS) and returns normalized tap coords."""
+    if _looks_like_launcher_desktop(obs):
+        return None
     pkg_l, _ = _obs_pkg_and_activity(obs)
     is_resolver = _is_resolver_metadata(obs)
     nodes, sw, sh = _iter_nodes(obs)
@@ -355,7 +363,7 @@ def find_dual_app_choice(
             option_nodes.append((n, lb))
 
     has_wechat = any("微信" in lb and "分身" not in lb and "双开" not in lb and len(lb) <= 12 for _, lb in option_nodes)
-    has_clone = any(("分身" in lb or "双开" in lb or "应用分身" in lb) and len(lb) <= 16 for _, lb in option_nodes)
+    has_clone = any(_is_clone_app_option_label(lb) for _, lb in option_nodes)
     if not (has_wechat and has_clone):
         return None
 
@@ -363,7 +371,7 @@ def find_dual_app_choice(
         c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is None:
             continue
-        if clone_slot == "clone" and ("分身" in lb or "双开" in lb) and len(lb) <= 16:
+        if clone_slot == "clone" and _is_clone_app_option_label(lb):
             return c
         if clone_slot != "clone" and "微信" in lb and "分身" not in lb and "双开" not in lb and len(lb) <= 12 and c[1] > 400:
             return c
@@ -737,11 +745,17 @@ def is_wechat_home_list(obs: ObservationEnvelope | dict[str, Any] | None) -> boo
     raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     has_bottom_nav = False
     has_contacts = False
-    secondary_hits: set[str] = set()
+    has_unread_signal = False
+    has_search_header = False
+    body_labels: set[str] = set()
+    has_me_wxid = False
+
     for n in nodes:
         txt = str(n.get("text") or "").strip()
         desc = str(n.get("desc") or "").strip()
         full_lb = _label(n)
+        if "未读" in full_lb:
+            has_unread_signal = True
         c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is not None and c[1] >= 860:
             if txt == "微信":
@@ -752,18 +766,39 @@ def is_wechat_home_list(obs: ObservationEnvelope | dict[str, Any] | None) -> boo
                 if n.get("selected") is True or "selected" in flags_l:
                     return False
             continue
-        if c is not None and c[1] < 160 and txt in ("通讯录", "发现", "我"):
-            return False
+        if c is not None and c[1] < 160:
+            if txt in ("通讯录", "发现", "我"):
+                return False
+            if txt == "搜索" or desc == "搜索":
+                has_search_header = True
         if "未读" in full_lb:
             continue
-        if txt in _NON_HOME_TAB_EXCLUSIVE_LABELS or desc in _NON_HOME_TAB_EXCLUSIVE_LABELS:
-            return False
         for candidate in (txt, desc):
-            if candidate in _NON_HOME_TAB_SECONDARY_LABELS:
-                secondary_hits.add(candidate)
-    if len(secondary_hits) >= 2:
+            if candidate:
+                body_labels.add(candidate)
+                if candidate.startswith("微信号:") or candidate.startswith("微信号："):
+                    has_me_wxid = True
+
+    if not (has_bottom_nav and has_contacts):
         return False
-    return has_bottom_nav and has_contacts
+
+    # Require structural multi-item / explicit tab evidence rather than single row previews ("微信支付", "朋友圈"+"小程序")
+    has_me_strong = bool(body_labels & _ME_TAB_STRONG_LABELS)
+    me_aux_count = len(body_labels & _ME_TAB_AUX_LABELS)
+    if (has_me_strong and ("设置" in body_labels or has_me_wxid or me_aux_count >= 2)) or (
+        has_me_wxid and me_aux_count >= 1
+    ):
+        return False
+    if not has_unread_signal and not has_search_header and "设置" in body_labels and me_aux_count >= 2:
+        return False
+
+    if len(body_labels & _CONTACTS_DIRECTORY_LABELS) >= 2:
+        return False
+
+    if len(body_labels & _DISCOVER_MENU_LABELS) >= 3:
+        return False
+
+    return True
 
 
 def find_unread_candidates_from_a11y(
