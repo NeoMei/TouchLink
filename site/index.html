@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>灵指 TouchLink｜软硬协同手机智能体与移动任务悬赏平台</title>
-  <meta name="description" content="灵指（TouchLink）是 quukk 旗下软硬协同手机智能体（Mobile Agent）与移动任务悬赏平台。融合 L1 Intent、L2 Android 无障碍感知与操作录制、L3 ESP32-S3 蓝牙物理级 HID 触控，免 Root 驱动真机自动执行微信视频号归档、数据采集与跨 App 工作流，并联动归一（UniHub）实现任务悬赏与双式托管结算。">
-  <meta name="keywords" content="灵指,TouchLink,手机智能体,Mobile Agent,ESP32 BLE HID,手机自动化,免Root自动化,Android无障碍录制,任务悬赏平台,微信视频号自动归档,软硬协同自动化,归一UniHub,quukk">
+  <meta name="description" content="灵指（TouchLink）是 quukk 旗下软硬协同手机智能体（Mobile Agent）与移动任务悬赏平台。融合 L1 Intent、L2 Android 无障碍感知与操作录制、L3 ESP32-S3 蓝牙物理级 HID 触控，免 Root 驱动真机自动执行微信视频号归档、数据采集与跨 App 工作流，并内置任务悬赏与双式托管结算。">
+  <meta name="keywords" content="灵指,TouchLink,手机智能体,Mobile Agent,ESP32 BLE HID,手机自动化,免Root自动化,Android无障碍录制,任务悬赏平台,微信视频号自动归档,软硬协同自动化,托管结算,quukk">
   <meta name="robots" content="index, follow, max-image-preview:large">
   <meta name="theme-color" content="#F5F7FA">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -70,11 +70,11 @@
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Web, Android, ESP32-S3",
         "url": "https://touchlink.quukk.com/",
-        "description": "面向个人与智能组织的软硬协同手机智能体与任务悬赏平台，支持云端任务蓝图编排、手机端无障碍操作录制、ESP32-S3 蓝牙物理级 HID 触控执行、执行过程存证回放及 UniHub 统一账号与托管结算。",
+        "description": "面向个人与智能组织的软硬协同手机智能体与任务悬赏平台，支持云端任务蓝图编排、手机端无障碍操作录制、ESP32-S3 蓝牙物理级 HID 触控执行、执行过程存证回放及统一账号与托管结算。",
         "featureList": [
           "L1 Intent + L2 Android 无障碍感知 + L3 ESP32-S3 蓝牙物理 HID 三层混合执行",
           "手机端一键录制操作流，自动生成可复用的声明式 Workflow DSL 任务蓝图",
-          "支持平台官方发单与用户 C2C 悬赏发单，集成归一 UniHub 充值与双式托管账本",
+          "支持平台官方发单与用户 C2C 悬赏发单，集成站内充值与双式托管账本",
           "关键步骤截图留痕与 attestation_hash 存证校验，支持时间线回放与自动/人工验收",
           "内置微信视频号内容自动提取归档（AgentWiki 联动）、跨 App 巡检与自主 Agent 模板"
         ],
@@ -113,7 +113,7 @@
             "name": "个人用户如何在手机上录制任务、接单执行或发布悬赏？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "在 Android App 内点击「录制工坊」即可记录一次真实操作并上传为可复用任务蓝图；在「任务广场」可直接认领公开或私有任务执行并回传存证结果领取奖励金；也可以使用 UniHub 余额在手机端或 Web 控制台发布悬赏，让其他真机节点协作完成。"
+              "text": "在 Android App 内点击「录制工坊」即可记录一次真实操作并上传为可复用任务蓝图；在「任务广场」可直接认领公开或私有任务执行并回传存证结果领取奖励金；也可以使用灵指账户余额在手机端或 Web 控制台发布悬赏，让其他真机节点协作完成。"
             }
           },
           {
@@ -121,7 +121,7 @@
             "name": "任务悬赏的资金安全与结果真实性如何保障？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "灵指接入归一（UniHub）统一账户与充值体系，并在平台内采用双式托管账本（Escrow Ledger）：发单时按单冻结预算，执行端需上报步骤日志、关键截图与 attestation_hash 存证，经自动验真或发单方复核通过后才释放奖励金，未成交预算随时可退回可用余额。"
+              "text": "灵指内置统一账户与站内充值体系，并在平台内采用双式托管账本（Escrow Ledger）：发单时按单冻结预算，执行端需上报步骤日志、关键截图与 attestation_hash 存证，经自动验真或发单方复核通过后才释放奖励金，未成交预算随时可退回可用余额。"
             }
           },
           {
@@ -161,7 +161,6 @@
       <div class="header-right">
         <span class="status-pill" id="header-health-pill"><i class="status-dot" aria-hidden="true"></i><span id="header-health-text">服务运行中</span></span>
         <a class="lang-pill" href="/en/" lang="en" hreflang="en">EN</a>
-        <a class="btn-outline" href="https://unihub.quukk.com/" target="_blank" rel="noopener noreferrer">UniHub 账号</a>
         <a class="btn-cta" href="/console">进入控制台 →</a>
       </div>
     </div>
@@ -174,7 +173,7 @@
           <div class="hero-copy">
             <span class="eyebrow"><i class="eyebrow-dot" aria-hidden="true"></i>quukk 智能组织移动端执行层 · 软硬协同手机智能体</span>
             <h1>让每一台手机，<br>成为可编程的<span>物理级智能体</span>。</h1>
-            <p>灵指（TouchLink）将 <strong>云端中枢调度、Android 无障碍感知与录制、ESP32-S3 蓝牙物理 HID 触控</strong> 合而为一。免 Root、免数据线即可驱动真机执行复杂跨 App 流程，更支持手机端一键录制蓝图、公开任务悬赏与 <strong>归一（UniHub）</strong> 托管结算。</p>
+            <p>灵指（TouchLink）将 <strong>云端中枢调度、Android 无障碍感知与录制、ESP32-S3 蓝牙物理 HID 触控</strong> 合而为一。免 Root、免数据线即可驱动真机执行复杂跨 App 流程，更支持手机端一键录制蓝图、公开任务悬赏与 <strong>双式账本</strong> 托管结算。</p>
             <div class="hero-actions">
               <a class="btn-cta btn-cta-lg" href="/console">进入中枢控制台 →</a>
               <a class="btn-outline btn-outline-lg" href="#architecture">了解软硬协同架构 ↓</a>
@@ -183,7 +182,7 @@
             <div class="hero-points">
               <span>L1 Intent + L2 无障碍 + L3 蓝牙物理 HID</span>
               <span>免 Root 免数据线 · 关键步骤截图存证</span>
-              <span>接入归一 UniHub 账号与双式托管账本</span>
+              <span>灵指统一账号与双式托管账本</span>
             </div>
           </div>
 
@@ -339,10 +338,10 @@
 
           <article class="card">
             <div class="card-icon">04</div>
-            <h3>存证验真与 UniHub 结算</h3>
-            <p>接入归一（UniHub）统一身份与充值，双式账本实时托管赏金；每步截图可回放，验收通过后秒级领取奖励金。</p>
+            <h3>存证验真与托管结算</h3>
+            <p>内置统一身份与站内充值，双式账本实时托管赏金；每步截图可回放，验收通过后秒级领取奖励金。</p>
             <div class="chip-row">
-              <span class="chip">UniHub 账本</span>
+              <span class="chip">双式托管账本</span>
               <span class="chip">过程防伪哈希</span>
             </div>
           </article>
@@ -414,7 +413,7 @@
           <article class="terminal-showcase">
             <span class="ts-label">01 · WEB CONSOLE</span>
             <h3>云端中枢控制台</h3>
-            <p>面向团队与个人发单方的统一管理面板，支持 UniHub 一键登录。</p>
+            <p>面向团队与个人发单方的统一管理面板，支持灵指账号一键登录。</p>
             <ul class="ts-bullets">
               <li>任务蓝图建立、DSL 上传与公开/私有发单</li>
               <li>真机步骤截图时间线回放与提交审核</li>
@@ -453,7 +452,7 @@
           <div>
             <span class="section-kicker">QUICKSTART</span>
             <h2 id="qs-heading">3 步接入灵指，启动你的第一台物理级手机智能体</h2>
-            <p>使用归一（UniHub）统一账号登录中枢控制台，即可自动签发设备凭据，无需手工配置繁琐 Token。</p>
+            <p>使用灵指账号登录中枢控制台，即可自动签发设备凭据，无需手工配置繁琐 Token。</p>
           </div>
         </div>
 
@@ -462,8 +461,8 @@
             <div class="qs-step">
               <span class="qs-num">1</span>
               <div>
-                <h3>登录中枢控制台（UniHub 统一认证）</h3>
-                <p>访问 <a href="/console" style="color:var(--teal);font-weight:600;">touchlink.quukk.com/console</a>，使用归一（UniHub）手机号或邮箱登录，同步个人余额与任务工作空间。</p>
+                <h3>登录灵指中枢控制台</h3>
+                <p>访问 <a href="/console" style="color:var(--teal);font-weight:600;">touchlink.quukk.com/console</a>，使用手机号或邮箱登录灵指账号，同步个人余额与任务工作空间。</p>
               </div>
             </div>
             <div class="qs-step">
@@ -526,11 +525,11 @@
           </article>
           <article class="faq-item">
             <h3>个人用户如何在手机上录制任务、接单执行或发布悬赏？</h3>
-            <p>在 Android App 点击「录制工坊」即可示范录制并上传为蓝图；在「任务广场」可认领任务、回传存证并领取奖励金；也可以使用 UniHub 余额在手机端或 Web 控制台直接发布悬赏任务。</p>
+            <p>在 Android App 点击「录制工坊」即可示范录制并上传为蓝图；在「任务广场」可认领任务、回传存证并领取奖励金；也可以使用灵指账户余额在手机端或 Web 控制台直接发布悬赏任务。</p>
           </article>
           <article class="faq-item">
             <h3>任务悬赏的资金安全与结果真实性如何保障？</h3>
-            <p>灵指接入归一（UniHub）统一账户与充值体系，并在平台内采用双式托管账本（Escrow Ledger）：发单冻结预算，执行端上报步骤日志、关键截图与 attestation_hash 存证，经自动验真或复核通过后释放奖励金。</p>
+            <p>灵指内置统一账户与站内充值体系，并在平台内采用双式托管账本（Escrow Ledger）：发单冻结预算，执行端上报步骤日志、关键截图与 attestation_hash 存证，经自动验真或复核通过后释放奖励金。</p>
           </article>
           <article class="faq-item">
             <h3>灵指内置了哪些开箱即用的任务模板？</h3>
@@ -584,7 +583,6 @@
         <a href="https://www.xuangene.com/" target="_blank" rel="noopener noreferrer">璇玑 XuanGene</a>
         <a href="https://knowisp.quukk.com/" target="_blank" rel="noopener noreferrer">灵犀 Knowisp</a>
         <a href="https://agentsbb.quukk.com/" target="_blank" rel="noopener noreferrer">虾说 AgentsBB</a>
-        <a href="https://unihub.quukk.com/" target="_blank" rel="noopener noreferrer">归一 UniHub</a>
         <a href="https://llmrouter.quukk.com/" target="_blank" rel="noopener noreferrer">万流 LLMRouter</a>
         <a href="https://apirouter.quukk.com/" target="_blank" rel="noopener noreferrer">百源 APIRouter</a>
       </div>

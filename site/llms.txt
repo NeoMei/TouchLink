@@ -9,7 +9,7 @@
 
 ## 平台核心能力
 - **任务蓝图（Task Blueprint）**：支持内置模板（如微信视频号自动归档至 AgentWiki、跨 App 巡检）、手机端录制上传与 JSON Workflow DSL。
-- **任务悬赏与众包（Task Bounty）**：支持官方运营发单与用户 C2C 悬赏发单，集成归一（UniHub）统一身份与充值体系，双式托管账本按单冻结、验真后秒结奖励金。
+- **任务悬赏与众包（Task Bounty）**：支持官方运营发单与用户 C2C 悬赏发单，灵指账号统一管理与站内充值，双式托管账本按单冻结、验真后秒结奖励金。
 - **执行过程存证（Execution Attestation）**：关键步骤留存现场截图与动作序列哈希（attestation_hash），支持可视化步骤回放、自动验真与人工复核。
 - **三端统一体验**：Web 中枢控制台（/console）、Android 任务与录制 App、ESP32-S3 1.83 英寸瓷白硬件状态仪。
 
@@ -19,4 +19,4 @@
 - 中枢控制台：https://touchlink.quukk.com/console
 - 健康检查：https://touchlink.quukk.com/healthz
 - 设备 WebSocket 网关：wss://touchlink.quukk.com/ws/v1/device
-- 所属生态：quukk（https://www.quukk.com/）· 归一 UniHub（https://unihub.quukk.com/）
+- 所属生态：quukk（https://www.quukk.com/）
