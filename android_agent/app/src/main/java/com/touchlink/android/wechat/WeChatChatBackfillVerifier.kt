@@ -1042,32 +1042,10 @@ object WeChatChatBackfillVerifier {
         val hasHighProfileLandmark = blocks.any {
             resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) != null
         }
-        val observedIds = collectObservedProfileLabeledIds(blocks)
-        var hasWxidLabel = observedIds.sawWechatLabel
-        var hasInvalidFormatOrSplit = observedIds.sawIncompleteLabelOrSplit
-        var hasLowConfWxid = observedIds.hasLowConfidenceCandidate
-        var extractedId = if (!observedIds.hasConflict && observedIds.corroboratedIds.size == 1 &&
-            observedIds.allLabeledFullIds.all { it == observedIds.corroboratedIds.single() }
-        ) {
-            observedIds.corroboratedIds.single()
-        } else {
-            ""
-        }
-        val effectiveLowConfWxid = extractedId.isEmpty() && (hasLowConfWxid || observedIds.hasConflict)
-        if (extractedId.isEmpty()) {
-            val rechecked = blocks.filter { it.recheckedProfileId.isNotEmpty() }.singleOrNull()
-            if (rechecked != null &&
-                !observedIds.hasConflict &&
-                observedIds.allLabeledFullIds.all { it == rechecked.recheckedProfileId } &&
-                rechecked.boundsNorm.size == 4 &&
-                rechecked.boundsNorm[1] <= 760 &&
-                hasValidHighConfidence(rechecked.secondaryConfidence) &&
-                extractConfirmedProfileIdFromSingleLine(rechecked.secondaryText) == rechecked.recheckedProfileId
-            ) {
-                hasWxidLabel = true
-                extractedId = rechecked.recheckedProfileId
-            }
-        }
+        val idRes = resolveProfileIdFromOcr(blocks)
+        var hasWxidLabel = idRes.observed.sawWechatLabel || idRes.fromRecheck
+        val hasInvalidFormatOrSplit = idRes.observed.sawIncompleteLabelOrSplit
+        val effectiveLowConfWxid = idRes.extractedId.isEmpty() && idRes.effectiveLowConfidence
         val detail: ContactProfileFailureDetail = when (cleanErr) {
             "OCR_TEXT_EMPTY" -> ContactProfileFailureDetail.NO_OCR_TEXT
             "WINDOW_NOT_ADVANCED_TO_PROFILE" -> ContactProfileFailureDetail.WINDOW_ID_NOT_ADVANCED
@@ -1185,13 +1163,99 @@ object WeChatChatBackfillVerifier {
         return intArrayOf(nx1, ny1, nx2, ny2)
     }
 
+    private val NON_ID_PROFILE_FIELD_PREFIXES = listOf(
+        "昵称",
+        "Nickname",
+        "备注",
+        "Remark",
+        "地区",
+        "Region",
+        "签名",
+        "个性签名",
+        "Bio",
+        "Signature",
+        "来源",
+        "Source",
+        "朋友权限",
+        "Friend Permissions",
+        "朋友圈",
+        "Moments",
+        "设置备注",
+        "更多信息",
+        "标签",
+        "Tags",
+    )
+
+    internal fun isProfileNonIdText(raw: String): Boolean {
+        val t = raw.trim()
+        if (t.isEmpty()) return false
+        if (t in PROFILE_NON_TITLE_LABELS ||
+            t in PROFILE_ACTION_LANDMARKS ||
+            t in PROFILE_SECTION_STOP_LANDMARKS ||
+            t in ME_TAB_LANDMARKS ||
+            t in CHAT_INPUT_OCR_CHROME ||
+            t in NON_CHAT_PAGE_MARKERS
+        ) {
+            return true
+        }
+        if (TIME_BAR_REGEX.matches(t) || STATUS_BAR_REGEX.matches(t)) return true
+        return NON_ID_PROFILE_FIELD_PREFIXES.any { prefix ->
+            t.equals(prefix, ignoreCase = true) ||
+                t.startsWith("$prefix:", ignoreCase = true) ||
+                t.startsWith("$prefix：", ignoreCase = true) ||
+                t.startsWith("$prefix ", ignoreCase = true)
+        }
+    }
+
+    internal fun isOtherNonIdFieldLabel(raw: String): Boolean {
+        val t = raw.trim().trimEnd(':', '：')
+        if (t.isEmpty()) return false
+        return NON_ID_PROFILE_FIELD_PREFIXES.any { prefix -> t.equals(prefix, ignoreCase = true) }
+    }
+
+    // Require true vertical row overlap (>= 50% of shorter box height), close row centers, comparable line height,
+    // and value positioned to the right of the label on the SAME single horizontal text row.
+    internal fun isSameSplitLabelValueRow(labelBounds: IntArray, valueBounds: IntArray): Boolean {
+        if (labelBounds.size != 4 || valueBounds.size != 4) return false
+        val labelTop = labelBounds[1]
+        val labelBottom = labelBounds[3]
+        val valueTop = valueBounds[1]
+        val valueBottom = valueBounds[3]
+        val labelH = (labelBottom - labelTop).coerceAtLeast(1)
+        val valueH = (valueBottom - valueTop).coerceAtLeast(1)
+        val overlapH = minOf(labelBottom, valueBottom) - maxOf(labelTop, valueTop)
+        val minH = minOf(labelH, valueH)
+        val maxH = maxOf(labelH, valueH)
+        if (overlapH <= 0 || overlapH * 2 < minH) return false
+        if (maxH > minH * 2 + 4) return false
+        val labelCy = (labelTop + labelBottom) / 2
+        val valueCy = (valueTop + valueBottom) / 2
+        val maxCenterDelta = maxOf(4, (maxH * 0.45f).toInt())
+        if (abs(valueCy - labelCy) > maxCenterDelta) return false
+        val minHorizontalLeft = labelBounds[2] - minOf(12, labelH)
+        return valueBounds[0] >= labelBounds[0] &&
+            valueBounds[0] >= minHorizontalLeft &&
+            valueBounds[2] > labelBounds[2]
+    }
+
+    internal data class ProfileIdResolution(
+        val observed: ObservedProfileLabeledIds,
+        val extractedId: String,
+        val effectiveLowConfidence: Boolean,
+        val fromRecheck: Boolean,
+    )
+
     internal fun collectObservedProfileLabeledIds(blocks: List<OcrLineBlock>): ObservedProfileLabeledIds {
         val allIds = LinkedHashSet<String>()
         val corroboratedIds = LinkedHashSet<String>()
         var sawLabel = false
         var sawIncompleteOrSplit = false
         var hasLowConf = false
-        data class SplitLabelAnchor(val cy: Int, val leftX: Int, val confValid: Boolean)
+        val primaryTitle = extractUpperProfileTitleBlock(blocks)
+        val otherFieldLabels = blocks.filter { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] in 0..760 && isOtherNonIdFieldLabel(b.text)
+        }
+        data class SplitLabelAnchor(val bounds: IntArray, val confValid: Boolean)
         val splitLabels = ArrayList<SplitLabelAnchor>()
 
         for (b in blocks) {
@@ -1206,48 +1270,56 @@ object WeChatChatBackfillVerifier {
             }
             val candidate = b.text.trim()
             if (candidate.isEmpty()) continue
-            val inlineMatch = WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(candidate)
-            if (inlineMatch != null) {
-                sawLabel = true
-                val rhs = inlineMatch.groupValues[1].trim()
-                val singleLineId = extractConfirmedProfileIdFromSingleLine(candidate)
-                if (singleLineId != null) {
-                    allIds.add(singleLineId)
-                    if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
-                        corroboratedIds.add(singleLineId)
-                    } else {
-                        hasLowConf = true
-                    }
-                } else {
-                    sawIncompleteOrSplit = true
-                    val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                    val confValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
-                    if (!confValid && rhs.isNotEmpty()) {
-                        hasLowConf = true
-                    }
-                    splitLabels.add(SplitLabelAnchor(cy, b.boundsNorm[0], confValid))
-                }
-            } else if (candidate == "微信号" || candidate == "微信号：" || candidate.equals("WeChat ID", ignoreCase = true) ||
-                candidate.equals("WeChat ID:", ignoreCase = true)
+            if (candidate == "微信号" || candidate == "微信号：" ||
+                candidate.equals("WeChat ID", ignoreCase = true) ||
+                candidate.equals("WeChat ID:", ignoreCase = true) ||
+                WECHAT_ID_LABEL_ONLY_REGEX.matches(candidate)
             ) {
                 sawLabel = true
-                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
                 val confValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
                 if (!confValid) {
                     hasLowConf = true
                 }
-                splitLabels.add(SplitLabelAnchor(cy, b.boundsNorm[0], confValid))
+                splitLabels.add(SplitLabelAnchor(b.boundsNorm, confValid))
+            } else {
+                val inlineMatch = WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(candidate)
+                if (inlineMatch != null) {
+                    sawLabel = true
+                    val rhs = inlineMatch.groupValues[1].trim()
+                    val singleLineId = extractConfirmedProfileIdFromSingleLine(candidate)
+                    if (singleLineId != null) {
+                        allIds.add(singleLineId)
+                        if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
+                            corroboratedIds.add(singleLineId)
+                        } else {
+                            hasLowConf = true
+                        }
+                    } else {
+                        sawIncompleteOrSplit = true
+                        val confValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
+                        if (!confValid && rhs.isNotEmpty()) {
+                            hasLowConf = true
+                        }
+                        splitLabels.add(SplitLabelAnchor(b.boundsNorm, confValid))
+                    }
+                }
             }
         }
 
         for (label in splitLabels) {
             for (b in blocks) {
                 if (b.boundsNorm.size != 4 || b.boundsNorm[1] !in 0..760) continue
-                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                if (abs(cy - label.cy) > 65 || b.boundsNorm[0] < label.leftX) continue
+                if (b === primaryTitle) continue
+                if (!isSameSplitLabelValueRow(label.bounds, b.boundsNorm)) continue
                 val t = b.text.trim()
-                if (t.isEmpty() || t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true) ||
-                    t.equals("WeChat ID:", ignoreCase = true) || WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(t) != null
+                if (t.isEmpty() ||
+                    t == "微信号" ||
+                    t == "微信号：" ||
+                    t.equals("WeChat ID", ignoreCase = true) ||
+                    t.equals("WeChat ID:", ignoreCase = true) ||
+                    WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(t) != null ||
+                    isProfileNonIdText(t) ||
+                    otherFieldLabels.any { other -> other !== b && isSameSplitLabelValueRow(other.boundsNorm, b.boundsNorm) }
                 ) {
                     continue
                 }
@@ -1262,7 +1334,7 @@ object WeChatChatBackfillVerifier {
                     sawIncompleteOrSplit = true
                 }
                 val st = b.secondaryText.trim()
-                if (st.isNotEmpty() && WeChatInAppAccountDetector.isValidFullWechatId(st)) {
+                if (st.isNotEmpty() && !isProfileNonIdText(st) && WeChatInAppAccountDetector.isValidFullWechatId(st)) {
                     allIds.add(st)
                 }
             }
@@ -1276,6 +1348,44 @@ object WeChatChatBackfillVerifier {
             sawIncompleteLabelOrSplit = sawIncompleteOrSplit,
             hasLowConfidenceCandidate = hasLowConf,
             hasConflict = hasConflict,
+        )
+    }
+
+    internal fun resolveProfileIdFromOcr(blocks: List<OcrLineBlock>): ProfileIdResolution {
+        val observed = collectObservedProfileLabeledIds(blocks)
+        if (!observed.hasConflict &&
+            observed.corroboratedIds.size == 1 &&
+            observed.allLabeledFullIds.all { it == observed.corroboratedIds.single() }
+        ) {
+            return ProfileIdResolution(
+                observed = observed,
+                extractedId = observed.corroboratedIds.single(),
+                effectiveLowConfidence = false,
+                fromRecheck = false,
+            )
+        }
+        if (!observed.hasConflict) {
+            val recheckedBlock = blocks.filter { it.recheckedProfileId.isNotEmpty() }.singleOrNull()
+            if (recheckedBlock != null &&
+                observed.allLabeledFullIds.all { it == recheckedBlock.recheckedProfileId } &&
+                recheckedBlock.boundsNorm.size == 4 &&
+                recheckedBlock.boundsNorm[1] <= 760 &&
+                hasValidHighConfidence(recheckedBlock.secondaryConfidence) &&
+                extractConfirmedProfileIdFromSingleLine(recheckedBlock.secondaryText) == recheckedBlock.recheckedProfileId
+            ) {
+                return ProfileIdResolution(
+                    observed = observed,
+                    extractedId = recheckedBlock.recheckedProfileId,
+                    effectiveLowConfidence = false,
+                    fromRecheck = true,
+                )
+            }
+        }
+        return ProfileIdResolution(
+            observed = observed,
+            extractedId = "",
+            effectiveLowConfidence = observed.hasLowConfidenceCandidate || observed.hasConflict,
+            fromRecheck = false,
         )
     }
 
@@ -1743,6 +1853,9 @@ object WeChatChatBackfillVerifier {
         if (candidates.isEmpty()) return blocks
 
         val primaryTitle = extractUpperProfileTitleBlock(blocks)
+        val otherFieldLabels = blocks.filter { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] in 0..760 && isOtherNonIdFieldLabel(b.text)
+        }
         val nonTitlePrimaryFullTokens = blocks
             .asSequence()
             .filter { b ->
@@ -1750,11 +1863,8 @@ object WeChatChatBackfillVerifier {
                     b.boundsNorm.size == 4 &&
                     b.boundsNorm[1] in 0..760 &&
                     b.recheckedProfileId.isEmpty() &&
-                    !b.text.trim().startsWith("昵称") &&
-                    !b.text.trim().startsWith("备注") &&
-                    !b.text.trim().startsWith("签名") &&
-                    !b.text.trim().startsWith("个性签名") &&
-                    !b.text.trim().startsWith("地区")
+                    !isProfileNonIdText(b.text) &&
+                    otherFieldLabels.none { other -> other !== b && isSameSplitLabelValueRow(other.boundsNorm, b.boundsNorm) }
             }
             .mapNotNull { b ->
                 val t = b.text.trim().removePrefix("|")
@@ -2317,15 +2427,7 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        var sawWechatLabel = false
-        var incompleteWechatId = false
-        var lowConfidenceWechatId = false
-        var extractedId = ""
-        var labelRowY: Int? = null
-        var labelRightX = 0
-        var labelConfValid = false
         var extractedNickname = ""
-
         for (b in blocks) {
             if (b.boundsNorm.size != 4) continue
             val candidate = b.text.trim()
@@ -2334,54 +2436,13 @@ object WeChatChatBackfillVerifier {
             if (nickMatch != null && extractedNickname.isEmpty() && hasCorroboratedTextConfidence(b)) {
                 extractedNickname = nickMatch.groupValues[1].trim()
             }
-            if (b.boundsNorm[1] > 760) continue
-            val inlineMatch = WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(candidate)
-            if (inlineMatch != null) {
-                sawWechatLabel = true
-                val rhs = inlineMatch.groupValues[1].trim()
-                if (WeChatInAppAccountDetector.isValidFullWechatId(rhs)) {
-                    if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
-                        extractedId = rhs
-                        break
-                    }
-                    lowConfidenceWechatId = true
-                } else {
-                    incompleteWechatId = true
-                    labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                    labelRightX = b.boundsNorm[0]
-                    labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
-                }
-            } else if (candidate == "微信号" || candidate == "微信号：" || candidate.equals("WeChat ID", ignoreCase = true)) {
-                sawWechatLabel = true
-                labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                labelRightX = b.boundsNorm[0]
-                labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
-                if (!labelConfValid) {
-                    lowConfidenceWechatId = true
-                }
-            }
         }
 
-        if (extractedId.isEmpty() && labelRowY != null) {
-            for (b in blocks) {
-                if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 760) continue
-                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                if (abs(cy - labelRowY) > 65 || b.boundsNorm[0] < labelRightX) continue
-                val t = b.text.trim()
-                if (t.isEmpty() || t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true)) continue
-                if (WeChatInAppAccountDetector.isValidFullWechatId(t)) {
-                    if (labelConfValid && hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
-                        extractedId = t
-                        break
-                    }
-                    lowConfidenceWechatId = true
-                } else {
-                    incompleteWechatId = true
-                }
-            }
-        }
-
-        val observedIds = collectObservedProfileLabeledIds(blocks)
+        val idRes = resolveProfileIdFromOcr(blocks)
+        val observedIds = idRes.observed
+        val sawWechatLabel = observedIds.sawWechatLabel || idRes.fromRecheck
+        val incompleteWechatId = observedIds.sawIncompleteLabelOrSplit
+        val lowConfidenceWechatId = idRes.effectiveLowConfidence
         if (observedIds.hasConflict) {
             return ContactProfileCheckResult(
                 found = false,
@@ -2389,25 +2450,7 @@ object WeChatChatBackfillVerifier {
                 reasonZh = "联系人资料页检测到互相冲突的微信号识别结果，请保持画面清晰后重试",
             )
         }
-
-        if (extractedId.isEmpty()) {
-            val recheckedBlock = blocks.filter { it.recheckedProfileId.isNotEmpty() }.singleOrNull()
-            if (recheckedBlock != null &&
-                observedIds.allLabeledFullIds.all { it == recheckedBlock.recheckedProfileId } &&
-                recheckedBlock.boundsNorm.size == 4 &&
-                recheckedBlock.boundsNorm[1] <= 760 &&
-                hasValidHighConfidence(recheckedBlock.secondaryConfidence) &&
-                extractConfirmedProfileIdFromSingleLine(recheckedBlock.secondaryText) == recheckedBlock.recheckedProfileId
-            ) {
-                extractedId = recheckedBlock.recheckedProfileId
-            }
-        } else if (observedIds.allLabeledFullIds.any { it != extractedId }) {
-            return ContactProfileCheckResult(
-                found = false,
-                errorCode = "OCR_LOW_CONFIDENCE",
-                reasonZh = "联系人资料页存在不一致的微信号识字结果，保持未验证状态",
-            )
-        }
+        val extractedId = idRes.extractedId
 
         if (!sawWechatLabel && extractedId.isEmpty()) {
             return ContactProfileCheckResult(

@@ -1751,4 +1751,63 @@ class LocalScreenOcrCaptureTest {
         }
         assertTrue(crossRowLowConfConflict.none { it.recheckedProfileId.isNotEmpty() })
     }
+
+    @Test
+    fun detectAndDiagnoseProfileSplitLabelRequiresSameRowAndIgnoresRegionNicknameMenuEnglishTokens() {
+        val verifier = WeChatChatBackfillVerifier
+        val footerLandmarks = listOf(
+            OcrLineBlock("朋友资料", intArrayOf(85, 310, 280, 340), 0.99f),
+            OcrLineBlock("Moments", intArrayOf(85, 360, 240, 390), 0.99f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            OcrLineBlock("Audio/Video Call", intArrayOf(350, 760, 650, 800), 0.99f),
+        )
+
+        // 1. Valid split label + value on SAME row (y=165..183), with English region ("Shenzhen") on row below
+        //    (y=191..209), English display title ("Tommy_Lee"), English nickname ("Nick_01"), and English signature
+        //    ("DreamBig") must PASS cleanly and NOT trigger OCR_LOW_CONFIDENCE conflict.
+        val validSplitWithRegion = listOf(
+            OcrLineBlock("Tommy_Lee", intArrayOf(255, 110, 440, 134), 0.99f),
+            OcrLineBlock("微信号：", intArrayOf(256, 165, 340, 183), 0.99f),
+            OcrLineBlock("wxid_split_ok", intArrayOf(345, 165, 583, 183), 0.99f),
+            OcrLineBlock("地区：", intArrayOf(256, 191, 340, 209), 0.99f),
+            OcrLineBlock("Shenzhen", intArrayOf(345, 191, 490, 209), 0.99f),
+            OcrLineBlock("昵称：", intArrayOf(256, 217, 340, 235), 0.99f),
+            OcrLineBlock("Nick_01", intArrayOf(345, 217, 480, 235), 0.99f),
+            OcrLineBlock("签名：", intArrayOf(256, 243, 340, 261), 0.99f),
+            OcrLineBlock("DreamBig", intArrayOf(345, 243, 490, 261), 0.99f),
+        ) + footerLandmarks
+        val okRes = verifier.detectContactProfileFromOcr(validSplitWithRegion, "qa_primary")
+        assertTrue("legal split row with adjacent region/title/nickname/menu must pass: ${okRes.errorCode}", okRes.found)
+        assertEquals("wxid_split_ok", okRes.wechatId)
+        assertEquals("Tommy_Lee", okRes.displayTitle)
+
+        // 2. Standalone label on y=165..183 with candidate ID ONLY on the NEXT line (y=191..209) MUST be rejected
+        //    (both detect and diagnose agree no valid ID was extracted).
+        val nextLineOnlyValue = listOf(
+            OcrLineBlock("Tommy_Lee", intArrayOf(255, 110, 440, 134), 0.99f),
+            OcrLineBlock("微信号：", intArrayOf(256, 165, 340, 183), 0.99f),
+            OcrLineBlock("wxid_next_row_1", intArrayOf(345, 191, 583, 209), 0.99f),
+        ) + footerLandmarks
+        val nextRowFail = verifier.detectContactProfileFromOcr(nextLineOnlyValue, "qa_primary")
+        assertFalse(nextRowFail.found)
+        assertEquals("CONTACT_WECHAT_ID_UNOBSERVABLE", nextRowFail.errorCode)
+        val nextRowDiag = verifier.diagnoseContactProfileFailure(nextLineOnlyValue, nextRowFail.errorCode)
+        assertTrue(nextRowDiag.contains("has_wxid_label=true"))
+        assertTrue(nextRowDiag.contains("wxid_low_conf=false"))
+
+        // 3. Two genuinely different valid IDs on the SAME row as the split label (even when one is 0.60 low-conf)
+        //    MUST still be rejected as a conflict, with extract and diagnose agreeing.
+        val sameRowDualConflict = listOf(
+            OcrLineBlock("Tommy_Lee", intArrayOf(255, 110, 440, 134), 0.99f),
+            OcrLineBlock("微信号：", intArrayOf(256, 165, 340, 183), 0.99f),
+            OcrLineBlock("wxid_one_1", intArrayOf(345, 165, 480, 183), 0.99f),
+            OcrLineBlock("wxid_two_2", intArrayOf(490, 165, 640, 183), 0.60f),
+        ) + footerLandmarks
+        val dualFail = verifier.detectContactProfileFromOcr(sameRowDualConflict, "qa_primary")
+        assertFalse(dualFail.found)
+        assertEquals("OCR_LOW_CONFIDENCE", dualFail.errorCode)
+        val dualDiag = verifier.diagnoseContactProfileFailure(sameRowDualConflict, dualFail.errorCode)
+        assertTrue(dualDiag.contains("has_wxid_label=true"))
+        assertTrue(dualDiag.contains("wxid_low_conf=true"))
+    }
 }
