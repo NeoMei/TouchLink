@@ -14,12 +14,17 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class ScopedOcrCaptureSessionTest {
 
     private class FakeProjectionBackend(
         val callbacks: ScopedProjectionBackend.Callbacks,
+        private val onReleaseHook: (() -> Unit)? = null,
     ) : ScopedProjectionBackend {
         var releasedCount = 0
         var attachCount = 0
@@ -72,6 +77,7 @@ class ScopedOcrCaptureSessionTest {
         override fun release() {
             releasedCount++
             currentlyAttached = false
+            onReleaseHook?.invoke()
         }
     }
 
@@ -199,12 +205,12 @@ class ScopedOcrCaptureSessionTest {
         assertEquals(1, step2.size)
         assertEquals(1, backendCreations.get())
         assertEquals(2, fakeBackend.attachCount)
-        assertEquals(1, session.statusSnapshot(nowMs).discardedStaleFrames)
+        assertEquals(1, session.statusSnapshot().discardedStaleFrames)
         assertTrue(recognizedFrames.last().pixels.all { it == 0 })
 
         // Reaches 120s TTL -> expires and releases backend cleanly
         nowMs = 20_000L + 120_000L
-        assertFalse(session.isActive(nowMs))
+        assertFalse(session.isActive())
         assertEquals(1, fakeBackend.releasedCount)
         try {
             session.captureAndRecognizeStep()
@@ -291,9 +297,9 @@ class ScopedOcrCaptureSessionTest {
         )
         b1.callbacks.onCapturedContentVisibilityChanged(true)
         b1.callbacks.onCapturedContentVisibilityChanged(false)
-        assertFalse(s1.isActive(12_100L))
+        assertFalse(s1.isActive())
         assertEquals(1, b1.releasedCount)
-        assertEquals("TARGET_CONTENT_LOST", s1.statusSnapshot(12_100L).closeReason)
+        assertEquals("TARGET_CONTENT_LOST", s1.statusSnapshot().closeReason)
 
         // 2. Projection revoked (onStop) & screen lock -> closes immediately & rejects capture without attaching
         lateinit var b2: FakeProjectionBackend
@@ -309,8 +315,8 @@ class ScopedOcrCaptureSessionTest {
         )
         b2.callbacks.onCapturedContentVisibilityChanged(true)
         locked = true
-        assertFalse(s2.isActive(12_100L))
-        assertEquals("SCREEN_LOCKED", s2.statusSnapshot(12_100L).closeReason)
+        assertFalse(s2.isActive())
+        assertEquals("SCREEN_LOCKED", s2.statusSnapshot().closeReason)
         assertEquals(1, b2.releasedCount)
 
         // 3. Concurrent call rejected + cancellation cleans up + recognizer exception still clears pixel buffer
@@ -374,8 +380,8 @@ class ScopedOcrCaptureSessionTest {
 
         // 5. Revocation (onStop) cleanly sets revoked
         b3.callbacks.onStop()
-        assertTrue(s3.statusSnapshot(12_200L).revoked)
-        assertEquals("PROJECTION_REVOKED", s3.statusSnapshot(12_200L).closeReason)
+        assertTrue(s3.statusSnapshot().revoked)
+        assertEquals("PROJECTION_REVOKED", s3.statusSnapshot().closeReason)
         assertEquals(1, b3.releasedCount)
 
         // 6. Session context change invalidates and releases backend immediately
@@ -391,8 +397,8 @@ class ScopedOcrCaptureSessionTest {
         )
         b4.callbacks.onCapturedContentVisibilityChanged(true)
         s4.onSessionContextChanged(flowId = "flow_other", epoch = 4L, subscriptionId = "sub_187", bindingVersion = 2)
-        assertFalse(s4.isActive(12_100L))
-        assertEquals("SESSION_CONTEXT_CHANGED", s4.statusSnapshot(12_100L).closeReason)
+        assertFalse(s4.isActive())
+        assertEquals("SESSION_CONTEXT_CHANGED", s4.statusSnapshot().closeReason)
         assertEquals(1, b4.releasedCount)
     }
 
@@ -548,7 +554,7 @@ class ScopedOcrCaptureSessionTest {
             frameRecognizer = { _, _ -> fakeSampleBlocks() },
         )
         assertEquals(1, raceBackend.releasedCount)
-        assertFalse(raceSession.isActive(20_000L))
+        assertFalse(raceSession.isActive())
     }
 
     @Test
@@ -591,7 +597,7 @@ class ScopedOcrCaptureSessionTest {
         assertEquals(2, res.size)
         assertEquals(1, ocrCount)
         assertTrue(sFirst.hasPositiveScopeProof())
-        assertEquals(1, sFirst.statusSnapshot(20_100L).discardedStaleFrames)
+        assertEquals(1, sFirst.statusSnapshot().discardedStaleFrames)
         sFirst.close()
         assertEquals(1, bFirst.releasedCount)
 
@@ -637,12 +643,12 @@ class ScopedOcrCaptureSessionTest {
         )
         bClock.callbacks.onCapturedContentVisibilityChanged(true)
         monoElapsed = 58_000L
-        assertEquals(12_000L, sClock.statusSnapshot(monoElapsed).remainingTtlMs)
+        assertEquals(12_000L, sClock.statusSnapshot().remainingTtlMs)
         // Simulate clock rewind: 58_000 -> 52_000 MUST close cleanly instead of extending lease
         monoElapsed = 52_000L
-        assertFalse(sClock.isActive(monoElapsed))
-        assertEquals("CLOCK_REGRESSION", sClock.statusSnapshot(monoElapsed).closeReason)
-        assertEquals(0L, sClock.statusSnapshot(monoElapsed).remainingTtlMs)
+        assertFalse(sClock.isActive())
+        assertEquals("CLOCK_REGRESSION", sClock.statusSnapshot().closeReason)
+        assertEquals(0L, sClock.statusSnapshot().remainingTtlMs)
         assertEquals(1, bClock.releasedCount)
 
         // 2. Simulating sleep advance: elapsedRealtime advances past expiresElapsedMs -> expires immediately
@@ -659,8 +665,8 @@ class ScopedOcrCaptureSessionTest {
         )
         bSleep.callbacks.onCapturedContentVisibilityChanged(true)
         sleepElapsed += 15_001L // device slept past 15s lease
-        assertFalse(sSleep.isActive(sleepElapsed))
-        assertEquals("SESSION_EXPIRED", sSleep.statusSnapshot(sleepElapsed).closeReason)
+        assertFalse(sSleep.isActive())
+        assertEquals("SESSION_EXPIRED", sSleep.statusSnapshot().closeReason)
         assertEquals(1, bSleep.releasedCount)
 
         // 3. Projection service unavailable or throwing during init releases any created worker thread cleanly
@@ -689,5 +695,82 @@ class ScopedOcrCaptureSessionTest {
             fail("Expected IllegalStateException")
         } catch (_: IllegalStateException) {}
         assertEquals(1, startedAndQuit)
+    }
+
+    @Test
+    fun `deterministic two-thread lock-enclosed clock prevents false rollback and releases outside lock`() = runBlocking {
+        // 1. Two threads hammering isActive() and statusSnapshot() concurrently with strictly monotonic clockMs():
+        // clockMs() executes inside session.lock so thread interleaving cannot trigger spurious CLOCK_REGRESSION.
+        val seqClock = AtomicLong(20_000L)
+        lateinit var bConc: FakeProjectionBackend
+        val sConc = ScopedOcrCaptureSession(
+            config = validConfig(120_000L),
+            promptEvidence = buildValidEvidence(nowMs = 10_000L),
+            isDeviceLocked = { false },
+            clockMs = { seqClock.incrementAndGet() },
+            nanoClock = { 6_000_000_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b -> bConc = b } },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        bConc.callbacks.onCapturedContentVisibilityChanged(true)
+        val barrier = CyclicBarrier(2)
+        val failure = AtomicBoolean(false)
+        val t1 = Thread {
+            repeat(200) {
+                barrier.await(2, TimeUnit.SECONDS)
+                if (!sConc.isActive()) failure.set(true)
+            }
+        }
+        val t2 = Thread {
+            repeat(200) {
+                barrier.await(2, TimeUnit.SECONDS)
+                val snap = sConc.statusSnapshot()
+                if (!snap.active || snap.closeReason.isNotEmpty()) failure.set(true)
+            }
+        }
+        t1.start(); t2.start()
+        t1.join(3000); t2.join(3000)
+        assertFalse(t1.isAlive); assertFalse(t2.isAlive)
+        assertFalse(failure.get())
+        assertTrue(sConc.isActive())
+        assertEquals(0, bConc.releasedCount)
+
+        // 2. When acquireOneFreshFrame returns null due to expiry, release() runs OUTSIDE session lock (second thread acquires lock freely)
+        var expClock = 20_000L
+        lateinit var sReleaseOut: ScopedOcrCaptureSession
+        val releaseSawOtherThreadComplete = AtomicBoolean(false)
+        lateinit var bRel: FakeProjectionBackend
+        sReleaseOut = ScopedOcrCaptureSession(
+            config = validConfig(10_000L),
+            promptEvidence = buildValidEvidence(nowMs = 10_000L),
+            isDeviceLocked = { false },
+            clockMs = { expClock },
+            nanoClock = { 7_000_000_000L },
+            backendFactory = { cb ->
+                FakeProjectionBackend(
+                    cb,
+                    onReleaseHook = {
+                        val probe = Thread {
+                            val snap = sReleaseOut.statusSnapshot()
+                            if (!snap.active && snap.closeReason == "SESSION_EXPIRED") {
+                                releaseSawOtherThreadComplete.set(true)
+                            }
+                        }
+                        probe.start()
+                        probe.join(2000)
+                    },
+                ).also { bRel = it }
+            },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        bRel.callbacks.onCapturedContentVisibilityChanged(true)
+        bRel.scriptedAcquisitions.addLast { _, _, _ ->
+            expClock = 35_000L // expire before frame returns
+            ScopedFrameAcquisition(null, "OCR_NO_FRAME")
+        }
+        val err = runCatching { sReleaseOut.captureAndRecognizeStep() }.exceptionOrNull() as? LocalScreenOcrCapture.OcrCaptureException
+        assertEquals("SESSION_EXPIRED", err?.errorCode)
+        assertTrue(releaseSawOtherThreadComplete.get())
+        assertEquals(1, bRel.releasedCount)
     }
 }

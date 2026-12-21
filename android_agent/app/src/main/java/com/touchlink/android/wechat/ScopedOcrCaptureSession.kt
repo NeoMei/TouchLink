@@ -424,8 +424,8 @@ class ScopedOcrCaptureSession internal constructor(
         if (closed) expiryFuture.getAndSet(null)?.cancel(false)
     }
 
-    fun isActive(nowMs: Long = clockMs()): Boolean {
-        val (err, toRelease) = synchronized(lock) { abortCodeLocked(nowMs) }
+    fun isActive(): Boolean {
+        val (err, toRelease) = synchronized(lock) { abortCodeLocked() }
         toRelease?.release()
         return err == null
     }
@@ -439,13 +439,19 @@ class ScopedOcrCaptureSession internal constructor(
             close("SESSION_CONTEXT_CHANGED")
         }
     }
-    fun statusSnapshot(nowMs: Long = clockMs()): ScopedCaptureStatusSnapshot {
-        val activeNow = isActive(nowMs)
-        val remaining = if (activeNow) (expiresElapsedMs - maxOf(nowMs, lastObservedElapsedMs)).coerceAtLeast(0L) else 0L
-        return ScopedCaptureStatusSnapshot(
-            activeNow, revoked, closeReason, remaining, visibilityCallbacks,
-            currentVisible, resizeCallbacks, captureCount.get(), discardedStaleFramesTotal.get(), hasPositiveScopeProof(),
-        )
+    fun statusSnapshot(): ScopedCaptureStatusSnapshot {
+        val (snap, toRelease) = synchronized(lock) {
+            val (err, rel) = abortCodeLocked()
+            val activeNow = err == null
+            val remaining = if (activeNow) (expiresElapsedMs - lastObservedElapsedMs).coerceAtLeast(0L) else 0L
+            val positiveProof = activeNow && promptEvidence.isValidForSession(config) && visibilityCallbacks > 0 && currentVisible
+            ScopedCaptureStatusSnapshot(
+                activeNow, revoked, closeReason, remaining, visibilityCallbacks,
+                currentVisible, resizeCallbacks, captureCount.get(), discardedStaleFramesTotal.get(), positiveProof,
+            ) to rel
+        }
+        toRelease?.release()
+        return snap
     }
 
     suspend fun captureAndRecognizeStep(
@@ -453,40 +459,46 @@ class ScopedOcrCaptureSession internal constructor(
         overlayGate: CaptureOverlayGate? = null, recheckMeId: Boolean = false,
     ): List<OcrLineBlock> {
         currentCoroutineContext().ensureActive()
-        requireAttachPermitted(clockMs(), "单应用范围核验未就绪")
+        // Before attach: require selector consent & active session; visibility may arrive only after temporary surface attach on real devices.
+        requireAttachPermitted("单应用范围核验未就绪")
         if (!inFlightCapture.compareAndSet(false, true)) throw LocalScreenOcrCapture.OcrCaptureException("CAPTURE_CONCURRENT_REJECTED", "上一帧识字尚未结束")
         var acquired: ScopedDecodedFrame? = null
         try {
             suspend fun captureBlock(): ScopedFrameAcquisition {
-                requireAttachPermitted(clockMs(), "单应用状态失效")
+                requireAttachPermitted("单应用状态失效")
                 beforeCaptureCheck?.invoke()
-                val triggerNs = nanoClock().coerceAtLeast(lastActiveNano.get() + 1L)
-                lastActiveNano.set(triggerNs)
-                return backend?.acquireOneFreshFrame(
+                val (triggerNs, activeBackend, fallbackReason) = synchronized(lock) {
+                    val t = nanoClock().coerceAtLeast(lastActiveNano.get() + 1L)
+                    lastActiveNano.set(t)
+                    Triple(t, backend, closeReason.ifBlank { "SESSION_CLOSED" })
+                }
+                return activeBackend?.acquireOneFreshFrame(
                     timeoutMs = config.captureTimeoutMs,
                     canAcceptFrames = { synchronized(lock) { !closed && !revoked && !targetLost && !unexpectedResize && visibilityCallbacks > 0 && currentVisible } },
                     minAcceptedFrameNs = { synchronized(lock) { maxOf(triggerNs, visibilityConfirmedAtNs) } },
                     shouldAbort = { checkAbortAndRelease() },
-                ) ?: ScopedFrameAcquisition(null, closeReason.ifBlank { "SESSION_CLOSED" }, "单应用核验会话已关闭")
+                ) ?: ScopedFrameAcquisition(null, fallbackReason, "单应用核验会话已关闭")
             }
             val acq = overlayGate?.withOverlayTemporarilyHidden { captureBlock() } ?: captureBlock()
             discardedStaleFramesTotal.addAndGet(acq.discardedStaleFrames)
             acquired = acq.frame
             if (acquired == null) {
-                val scopeErr = synchronized(lock) {
-                    abortCodeLocked(clockMs()).let { (aErr, rel) -> rel?.release(); aErr }
-                        ?: if (visibilityCallbacks <= 0) "SCOPE_VISIBILITY_FEEDBACK_MISSING"
-                        else if (!currentVisible) "TARGET_CONTENT_NOT_VISIBLE" else null
+                val (scopeErr, toRelease) = synchronized(lock) {
+                    val (aErr, rel) = abortCodeLocked()
+                    val err = aErr ?: if (visibilityCallbacks <= 0) "SCOPE_VISIBILITY_FEEDBACK_MISSING"
+                    else if (!currentVisible) "TARGET_CONTENT_NOT_VISIBLE" else null
+                    err to rel
                 }
+                toRelease?.release()
                 val err = scopeErr ?: acq.errorCode.ifBlank { "OCR_NO_FRAME" }
                 LocalScreenOcrCapture.logSafeCaptureTelemetry(err, acq.availableFrames, acq.decodedFrames, acq.blankFrames, acq.decodeFailures, revoked)
                 throw LocalScreenOcrCapture.OcrCaptureException(err, acq.reasonZh.ifBlank { "未确认单应用可见或未取得有效微信帧($err)" })
             }
-            requirePositiveVisibilityState(clockMs(), "取帧后未确认单应用可见")
+            requirePositiveVisibilityState("取帧后未确认单应用可见")
             afterCaptureCheck?.invoke(); currentCoroutineContext().ensureActive()
             val frameForOcr = acquired; acquired = null
             val blocks = try { frameRecognizer(frameForOcr, recheckMeId) } finally { frameForOcr.clearMemory() }
-            requirePositiveVisibilityState(clockMs(), "识别完成前会话已失效"); afterCaptureCheck?.invoke(); currentCoroutineContext().ensureActive()
+            requirePositiveVisibilityState("识别完成前会话已失效"); afterCaptureCheck?.invoke(); currentCoroutineContext().ensureActive()
             captureCount.incrementAndGet()
             LocalScreenOcrCapture.logSafeCaptureTelemetry("SCOPED_OCR_OK", acq.availableFrames, acq.decodedFrames, acq.blankFrames, acq.decodeFailures, revoked)
             return blocks
@@ -494,37 +506,38 @@ class ScopedOcrCaptureSession internal constructor(
         finally { acquired?.clearMemory(); inFlightCapture.set(false) }
     }
 
-    private fun requireAttachPermitted(nowMs: Long, prefix: String) {
+    private fun requireAttachPermitted(prefix: String) {
         val (err, toRelease) = synchronized(lock) {
-            val (aErr, rel) = abortCodeLocked(nowMs)
+            val (aErr, rel) = abortCodeLocked()
             (aErr ?: if (!promptEvidence.isValidForSession(config)) "SCOPE_APP_SELECTOR_MISSING" else null) to rel
         }
         toRelease?.release(); if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
     }
-    private fun requirePositiveVisibilityState(nowMs: Long, prefix: String) {
-        val (err, toRelease) = synchronized(lock) { preflightErrorLocked(nowMs) }
+    private fun requirePositiveVisibilityState(prefix: String) {
+        val (err, toRelease) = synchronized(lock) { preflightErrorLocked() }
         toRelease?.release(); if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
     }
     private fun checkAbortAndRelease(): String? {
-        val (err, toRelease) = synchronized(lock) { abortCodeLocked(clockMs()) }
+        val (err, toRelease) = synchronized(lock) { abortCodeLocked() }
         toRelease?.release(); return err
     }
-    private fun preflightErrorLocked(nowMs: Long): Pair<String?, ScopedProjectionBackend?> {
-        val (abortErr, toRelease) = abortCodeLocked(nowMs)
+    private fun preflightErrorLocked(): Pair<String?, ScopedProjectionBackend?> {
+        val (abortErr, toRelease) = abortCodeLocked()
         if (abortErr != null) return abortErr to toRelease
         if (!promptEvidence.isValidForSession(config)) return "SCOPE_APP_SELECTOR_MISSING" to null
         if (visibilityCallbacks <= 0) return "SCOPE_VISIBILITY_FEEDBACK_MISSING" to null
         if (!currentVisible) return "TARGET_CONTENT_NOT_VISIBLE" to null
         return null to null
     }
-    private fun abortCodeLocked(nowMs: Long): Pair<String?, ScopedProjectionBackend?> {
+    private fun abortCodeLocked(): Pair<String?, ScopedProjectionBackend?> {
         if (revoked) return "PROJECTION_REVOKED" to markClosedLocked("PROJECTION_REVOKED")
         if (closed) return closeReason.ifBlank { "SESSION_CLOSED" } to null
         if (targetLost) return "TARGET_CONTENT_LOST" to markClosedLocked("TARGET_CONTENT_LOST")
         if (unexpectedResize) return "UNEXPECTED_CONTENT_RESIZE" to markClosedLocked("UNEXPECTED_CONTENT_RESIZE")
+        val nowMs = runCatching { clockMs() }.getOrElse { expiresElapsedMs }
         if (nowMs < startedElapsedMs || nowMs < lastObservedElapsedMs) return "CLOCK_REGRESSION" to markClosedLocked("CLOCK_REGRESSION")
         if (nowMs >= expiresElapsedMs) return "SESSION_EXPIRED" to markClosedLocked("SESSION_EXPIRED")
-        if (isDeviceLocked()) return "SCREEN_LOCKED" to markClosedLocked("SCREEN_LOCKED")
+        if (runCatching { isDeviceLocked() }.getOrDefault(true)) return "SCREEN_LOCKED" to markClosedLocked("SCREEN_LOCKED")
         lastObservedElapsedMs = nowMs
         return null to null
     }
