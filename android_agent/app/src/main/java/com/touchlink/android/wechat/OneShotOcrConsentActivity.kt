@@ -76,6 +76,21 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         overridePendingTransition(0, 0)
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // The service's event debounce can coalesce this activity with the
+        // projection dialog. Identify our own attached decor directly instead.
+        val decor = window.decorView
+        decor.post {
+            if (!decor.isAttachedToWindow || isFinishing || isDestroyed) return@post
+            val node = runCatching { decor.createAccessibilityNodeInfo() }.getOrNull() ?: return@post
+            val ownId = node.windowId
+            @Suppress("DEPRECATION")
+            node.recycle()
+            WeChatIsolationController.engine.noteOcrConsentActivityWindow(ownId)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ocrMode = intent?.getStringExtra(EXTRA_OCR_MODE).orEmpty().ifBlank { "chat" }
