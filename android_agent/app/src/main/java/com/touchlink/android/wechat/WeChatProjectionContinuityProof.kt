@@ -1,5 +1,6 @@
 package com.touchlink.android.wechat
 
+import com.touchlink.android.BuildConfig
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -183,6 +184,7 @@ data class ContinuityStepOutcome(
     val anchorCount: Int = 0,
     val matchedReturnAnchorCount: Int = 0,
     val receipt: VerifiedProjectionContinuityReceipt? = null,
+    val diagnosticDetail: String = "",
 ) {
     override fun toString(): String =
         "ContinuityStepOutcome(ok=$ok, stage=$stage, errorCode=$errorCode, actionsAllowed=$actionsAllowed, " +
@@ -268,17 +270,17 @@ class WeChatProjectionContinuityProof(
 
         val envErr = validateEnvironment(env)
         if (envErr != null) {
-            return failAndInvalidate(envErr)
+            return failAndInvalidate(envErr, envFailureDiag(envErr))
         }
         lastObservedAtMs = maxOf(lastObservedAtMs, env.nowMs)
 
         val effectiveWinId = resolveEffectiveWindowId(env)
         if (effectiveWinId <= 0) {
-            return failAndInvalidate("WINDOW_ID_REQUIRED")
+            return failAndInvalidate("WINDOW_ID_REQUIRED", envFailureDiag("WINDOW_ID_REQUIRED"))
         }
 
         WeChatChatBackfillVerifier.detectOcrContextBlock(ocrBlocks)?.let { (code, _) ->
-            return failAndInvalidate(code)
+            return failAndInvalidate(code, contextFailureDiag(code))
         }
 
         return when (stage) {
@@ -299,19 +301,38 @@ class WeChatProjectionContinuityProof(
         ocrBlocks: List<OcrLineBlock>,
     ): ContinuityStepOutcome {
         activityClassRejection(env.observedActivity, expectedSimpleNames = setOf("LauncherUI"))?.let {
-            return failAndInvalidate(it)
+            return failAndInvalidate(it, envFailureDiag(activityRejectionDiagCode(env.observedActivity)))
         }
         val meRes = WeChatChatBackfillVerifier.verifyMeTabFromOcr(ocrBlocks, config.boundPrimaryWechatId.trim())
         if (!meRes.ok) {
+            val err = meRes.errorCode.ifBlank { "NOT_ME_TAB_SCREEN" }
+            val diag = if (BuildConfig.DEBUG) {
+                WeChatChatBackfillVerifier.diagnoseMeTabFailure(
+                    blocks = ocrBlocks,
+                    errorCode = err,
+                    expectedWechatId = config.boundPrimaryWechatId.trim(),
+                )
+            } else {
+                ""
+            }
             val hardErr = meRes.errorCode in setOf("IN_APP_ACCOUNT_SWITCHED", "IN_APP_ACCOUNT_SWITCH_UI", "WECHAT_ACCOUNT_MISMATCH")
             return if (hardErr) {
-                failAndInvalidate(meRes.errorCode)
+                failAndInvalidate(meRes.errorCode, diag)
             } else {
-                outcome(ok = false, err = meRes.errorCode.ifBlank { "NOT_ME_TAB_SCREEN" })
+                outcome(ok = false, err = err, diag = diag)
             }
         }
         if (meRes.observedWechatId != config.boundPrimaryWechatId.trim()) {
-            return failAndInvalidate("WECHAT_ACCOUNT_MISMATCH")
+            val diag = if (BuildConfig.DEBUG) {
+                WeChatChatBackfillVerifier.diagnoseMeTabFailure(
+                    blocks = ocrBlocks,
+                    errorCode = "WECHAT_ACCOUNT_MISMATCH",
+                    expectedWechatId = config.boundPrimaryWechatId.trim(),
+                )
+            } else {
+                ""
+            }
+            return failAndInvalidate("WECHAT_ACCOUNT_MISMATCH", diag)
         }
         if (env.taskId > 0) {
             taskId = env.taskId
@@ -327,43 +348,56 @@ class WeChatProjectionContinuityProof(
         winId: Int,
         ocrBlocks: List<OcrLineBlock>,
     ): ContinuityStepOutcome {
+        val managerMode = config.role == ContactVerificationRole.MANAGER
+        fun failChat(code: String): ContinuityStepOutcome = failAndInvalidate(
+            code,
+            if (BuildConfig.DEBUG) {
+                WeChatChatBackfillVerifier.diagnosePrivateChatFailure(
+                    blocks = ocrBlocks,
+                    errorCode = code,
+                    conservativeManagerMode = managerMode,
+                )
+            } else {
+                ""
+            },
+        )
         activityClassRejection(env.observedActivity, expectedSimpleNames = setOf("LauncherUI"))?.let {
-            return failAndInvalidate(it)
+            return failAndInvalidate(it, envFailureDiag(activityRejectionDiagCode(env.observedActivity)))
         }
         val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
             blocks = ocrBlocks,
-            conservativeManagerMode = (config.role == ContactVerificationRole.MANAGER),
+            conservativeManagerMode = managerMode,
         )
         if (!parsed.ok) {
-            if (parsed.isGroupDetected) return failAndInvalidate("GROUP_CHAT_FORBIDDEN")
-            if (parsed.errorCode in HARD_CONTEXT_BLOCK_CODES) return failAndInvalidate(parsed.errorCode)
-            return failAndInvalidate(parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" })
+            if (parsed.isGroupDetected) return failChat("GROUP_CHAT_FORBIDDEN")
+            if (parsed.errorCode in HARD_CONTEXT_BLOCK_CODES) return failChat(parsed.errorCode)
+            return failChat(parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" })
         }
         val chatTitle = parsed.observedHeaderTitle.trim()
-        if (chatTitle.isBlank()) return failAndInvalidate("CHAT_TITLE_MISSING")
+        if (chatTitle.isBlank()) return failChat("CHAT_TITLE_MISSING")
         if (config.expectedTargetName.isNotBlank() &&
             !WeChatInAppAccountDetector.titlesMatch(chatTitle, config.expectedTargetName)
         ) {
-            return failAndInvalidate("CHAT_TITLE_MISMATCH")
+            return failChat("CHAT_TITLE_MISMATCH")
         }
 
         val anchorRes = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(ocrBlocks)
         if (!anchorRes.isPrivateChat || anchorRes.isGroup) {
-            return failAndInvalidate(if (anchorRes.isGroup) "GROUP_CHAT_FORBIDDEN" else "NOT_IN_PRIVATE_CHAT")
+            return failChat(if (anchorRes.isGroup) "GROUP_CHAT_FORBIDDEN" else "NOT_IN_PRIVATE_CHAT")
         }
         val expectedCode = config.pairingCode.trim().uppercase(Locale.ROOT)
         val observedCode = anchorRes.inboundPairingCode
             .ifBlank { env.verifiedNotificationPairingCode.trim().uppercase(Locale.ROOT) }
         if (config.role == ContactVerificationRole.MANAGER) {
             if (expectedCode.isBlank() || observedCode != expectedCode) {
-                return failAndInvalidate("PAIRING_CODE_MISMATCH_OR_MISSING")
+                return failChat("PAIRING_CODE_MISMATCH_OR_MISSING")
             }
             anchoredPairingCodeMatched = true
         }
 
         val anchors = extractMessageAnchors(parsed)
         if (anchors.isEmpty()) {
-            return failAndInvalidate("CHAT_ANCHOR_INSUFFICIENT")
+            return failChat("CHAT_ANCHOR_INSUFFICIENT")
         }
 
         chatWindowId = winId
@@ -387,15 +421,23 @@ class WeChatProjectionContinuityProof(
         winId: Int,
         ocrBlocks: List<OcrLineBlock>,
     ): ContinuityStepOutcome {
+        fun failInfo(code: String): ContinuityStepOutcome = failAndInvalidate(
+            code,
+            if (BuildConfig.DEBUG) {
+                WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(ocrBlocks, code)
+            } else {
+                ""
+            },
+        )
         activityClassRejection(env.observedActivity, expectedSimpleNames = setOf("SingleChatInfoUI"))?.let {
-            return failAndInvalidate(it)
+            return failAndInvalidate(it, envFailureDiag(activityRejectionDiagCode(env.observedActivity)))
         }
         if (winId == chatWindowId) {
-            return failAndInvalidate("WINDOW_NOT_ADVANCED_TO_CHAT_INFO")
+            return failInfo("WINDOW_NOT_ADVANCED_TO_CHAT_INFO")
         }
         val infoErr = validateSingleChatInfoOcr(ocrBlocks)
         if (infoErr != null) {
-            return failAndInvalidate(infoErr)
+            return failInfo(infoErr)
         }
         chatInfoWindowId = winId
         stage = ContinuityProofStage.NEED_CONTACT_PROFILE
@@ -408,39 +450,47 @@ class WeChatProjectionContinuityProof(
         winId: Int,
         ocrBlocks: List<OcrLineBlock>,
     ): ContinuityStepOutcome {
+        fun failProfile(code: String): ContinuityStepOutcome = failAndInvalidate(
+            code,
+            if (BuildConfig.DEBUG) {
+                WeChatChatBackfillVerifier.diagnoseContactProfileFailure(ocrBlocks, code)
+            } else {
+                ""
+            },
+        )
         activityClassRejection(env.observedActivity, expectedSimpleNames = setOf("ContactInfoUI"))?.let {
-            return failAndInvalidate(it)
+            return failAndInvalidate(it, envFailureDiag(activityRejectionDiagCode(env.observedActivity)))
         }
         if (winId == chatWindowId || winId == chatInfoWindowId) {
-            return failAndInvalidate("WINDOW_NOT_ADVANCED_TO_PROFILE")
+            return failProfile("WINDOW_NOT_ADVANCED_TO_PROFILE")
         }
         val profile = WeChatChatBackfillVerifier.detectContactProfileFromOcr(
             blocks = ocrBlocks,
             ownWechatId = config.boundPrimaryWechatId.trim(),
         )
         if (!profile.found || profile.isOwnAccount) {
-            return failAndInvalidate(profile.errorCode.ifBlank { "CONTACT_PROFILE_INVALID" })
+            return failProfile(profile.errorCode.ifBlank { "CONTACT_PROFILE_INVALID" })
         }
         if (config.expectedStableContactId.isNotBlank() &&
             profile.wechatId != config.expectedStableContactId.trim()
         ) {
-            return failAndInvalidate("CONTACT_WECHAT_ID_MISMATCH")
+            return failProfile("CONTACT_WECHAT_ID_MISMATCH")
         }
         if (config.pairingCode.isNotBlank() &&
             profile.wechatId.equals(config.pairingCode.trim(), ignoreCase = true)
         ) {
-            return failAndInvalidate("STABLE_CONTACT_EVIDENCE_INVALID")
+            return failProfile("STABLE_CONTACT_EVIDENCE_INVALID")
         }
         val titleMatch = WeChatInAppAccountDetector.titlesMatch(profile.displayTitle, anchoredChatTitle) ||
             (profile.nickname.isNotBlank() && WeChatInAppAccountDetector.titlesMatch(profile.nickname, anchoredChatTitle))
         if (!titleMatch) {
-            return failAndInvalidate("CONTACT_PROFILE_TITLE_MISMATCH")
+            return failProfile("CONTACT_PROFILE_TITLE_MISMATCH")
         }
         if (config.expectedTargetName.isNotBlank()) {
             val targetMatch = WeChatInAppAccountDetector.titlesMatch(profile.displayTitle, config.expectedTargetName) ||
                 (profile.nickname.isNotBlank() && WeChatInAppAccountDetector.titlesMatch(profile.nickname, config.expectedTargetName))
             if (!targetMatch) {
-                return failAndInvalidate("CONTACT_PROFILE_TARGET_MISMATCH")
+                return failProfile("CONTACT_PROFILE_TARGET_MISMATCH")
             }
         }
         profileWindowId = winId
@@ -458,15 +508,23 @@ class WeChatProjectionContinuityProof(
         winId: Int,
         ocrBlocks: List<OcrLineBlock>,
     ): ContinuityStepOutcome {
+        fun failReturnInfo(code: String): ContinuityStepOutcome = failAndInvalidate(
+            code,
+            if (BuildConfig.DEBUG) {
+                WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(ocrBlocks, code)
+            } else {
+                ""
+            },
+        )
         activityClassRejection(env.observedActivity, expectedSimpleNames = setOf("SingleChatInfoUI"))?.let {
-            return failAndInvalidate(it)
+            return failAndInvalidate(it, envFailureDiag(activityRejectionDiagCode(env.observedActivity)))
         }
         if (winId != chatInfoWindowId || winId == profileWindowId || winId == chatWindowId) {
-            return failAndInvalidate("RETURN_CHAT_INFO_WINDOW_MISMATCH")
+            return failReturnInfo("RETURN_CHAT_INFO_WINDOW_MISMATCH")
         }
         val infoErr = validateSingleChatInfoOcr(ocrBlocks)
         if (infoErr != null) {
-            return failAndInvalidate(infoErr)
+            return failReturnInfo(infoErr)
         }
         stage = ContinuityProofStage.NEED_RETURN_PRIVATE_CHAT
         lastErrorCode = ""
@@ -478,32 +536,49 @@ class WeChatProjectionContinuityProof(
         winId: Int,
         ocrBlocks: List<OcrLineBlock>,
     ): ContinuityStepOutcome {
+        val managerMode = config.role == ContactVerificationRole.MANAGER
+        fun failReturnChat(
+            code: String,
+            overlapDetail: WeChatChatBackfillVerifier.PrivateChatFailureDetail? = null,
+        ): ContinuityStepOutcome = failAndInvalidate(
+            code,
+            if (BuildConfig.DEBUG) {
+                WeChatChatBackfillVerifier.diagnosePrivateChatFailure(
+                    blocks = ocrBlocks,
+                    errorCode = code,
+                    conservativeManagerMode = managerMode,
+                    returnOverlapDetail = overlapDetail,
+                )
+            } else {
+                ""
+            },
+        )
         activityClassRejection(env.observedActivity, expectedSimpleNames = setOf("LauncherUI"))?.let {
-            return failAndInvalidate(it)
+            return failAndInvalidate(it, envFailureDiag(activityRejectionDiagCode(env.observedActivity)))
         }
         if (winId != chatWindowId) {
-            return failAndInvalidate("RETURN_CHAT_WINDOW_MISMATCH")
+            return failReturnChat("RETURN_CHAT_WINDOW_MISMATCH")
         }
         val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
             blocks = ocrBlocks,
-            conservativeManagerMode = (config.role == ContactVerificationRole.MANAGER),
+            conservativeManagerMode = managerMode,
         )
         if (!parsed.ok) {
-            return failAndInvalidate(if (parsed.isGroupDetected) "GROUP_CHAT_FORBIDDEN" else parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" })
+            return failReturnChat(if (parsed.isGroupDetected) "GROUP_CHAT_FORBIDDEN" else parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" })
         }
         val returnTitle = parsed.observedHeaderTitle.trim()
         if (returnTitle.isBlank() ||
             sha256Short(normalizeForHash(returnTitle)) != anchoredTitleHash ||
             !WeChatInAppAccountDetector.titlesMatch(returnTitle, anchoredChatTitle)
         ) {
-            return failAndInvalidate("RETURN_CHAT_TITLE_MISMATCH")
+            return failReturnChat("RETURN_CHAT_TITLE_MISMATCH")
         }
         if (config.role == ContactVerificationRole.MANAGER) {
-            if (!anchoredPairingCodeMatched) return failAndInvalidate("PAIRING_CODE_MISMATCH_OR_MISSING")
+            if (!anchoredPairingCodeMatched) return failReturnChat("PAIRING_CODE_MISMATCH_OR_MISSING")
             val expectedCode = config.pairingCode.trim().uppercase(Locale.ROOT)
             val returnAnchor = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(ocrBlocks)
             if (returnAnchor.inboundPairingCode.isNotBlank() && returnAnchor.inboundPairingCode != expectedCode) {
-                return failAndInvalidate("RETURN_PAIRING_CODE_MISMATCH")
+                return failReturnChat("RETURN_PAIRING_CODE_MISMATCH")
             }
         }
         val returnHashes = extractMessageAnchorHashes(parsed)
@@ -517,7 +592,13 @@ class WeChatProjectionContinuityProof(
                     anchoredMessageAnchors.size == 1
                 )
         if (!hasStrongDistinctiveOverlap) {
-            return failAndInvalidate("CHAT_MESSAGE_ANCHOR_MISMATCH")
+            val overlapDetail = when {
+                returnHashes.isEmpty() -> WeChatChatBackfillVerifier.PrivateChatFailureDetail.RETURN_NO_QUALIFYING_ANCHORS
+                matchedAnchors.isEmpty() -> WeChatChatBackfillVerifier.PrivateChatFailureDetail.RETURN_ZERO_OVERLAP
+                distinctiveMatches.isEmpty() -> WeChatChatBackfillVerifier.PrivateChatFailureDetail.RETURN_GENERIC_ONLY_OVERLAP
+                else -> WeChatChatBackfillVerifier.PrivateChatFailureDetail.RETURN_WEAK_DISTINCTIVE_OVERLAP
+            }
+            return failReturnChat("CHAT_MESSAGE_ANCHOR_MISMATCH", overlapDetail = overlapDetail)
         }
         val overlapCount = matchedAnchors.size
 
@@ -757,9 +838,96 @@ class WeChatProjectionContinuityProof(
     private fun extractMessageAnchorHashes(parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen): Set<String> =
         extractMessageAnchors(parsed).mapTo(LinkedHashSet()) { it.hash }
 
-    private fun failAndInvalidate(code: String): ContinuityStepOutcome {
+    private enum class ContinuityEnvDiagDetail {
+        SESSION_INVALIDATED,
+        SESSION_EXPIRED,
+        TIMESTAMP_REGRESSION,
+        SESSION_CONTEXT_MISMATCH,
+        PROJECTION_STOPPED_OR_CHANGED,
+        MULTI_WINDOW_OR_RESIZE_FORBIDDEN,
+        SHARED_TASK_NOT_VISIBLE,
+        SINGLE_APP_SCOPE_UNCONFIRMED,
+        SCREEN_LOCKED,
+        TASK_ID_MISMATCH,
+        CLONE_OR_CHOOSER_FORBIDDEN,
+        NON_WECHAT_FOREGROUND,
+        OBSERVED_ACTIVITY_REQUIRED,
+        VISIBLE_WINDOW_REQUIRED,
+        OVERLAY_DIALOG_FORBIDDEN,
+        MULTIPLE_OR_OVERLAY_WINDOWS_FORBIDDEN,
+        WINDOW_ID_REQUIRED,
+        WINDOW_ID_CONTRADICTION,
+        WINDOW_NOT_ACTIVE_OR_FOCUSED,
+        ACTIVITY_EMPTY,
+        ACTIVITY_GROUP_OR_ROOM,
+        ACTIVITY_SEARCH_OR_LIST,
+        ACTIVITY_MISMATCH,
+        ENV_CHECK_FAILED,
+    }
+
+    private enum class ContinuityContextDiagDetail {
+        IN_APP_ACCOUNT_SWITCH_UI,
+        DUAL_APP_CHOOSER_ACTIVE,
+        CONTEXT_BLOCKED,
+    }
+
+    private fun envFailureDiag(code: String): String {
+        if (!BuildConfig.DEBUG) return ""
+        val detail = when (code) {
+            "SESSION_INVALIDATED" -> ContinuityEnvDiagDetail.SESSION_INVALIDATED
+            "SESSION_EXPIRED" -> ContinuityEnvDiagDetail.SESSION_EXPIRED
+            "TIMESTAMP_REGRESSION" -> ContinuityEnvDiagDetail.TIMESTAMP_REGRESSION
+            "SESSION_CONTEXT_MISMATCH" -> ContinuityEnvDiagDetail.SESSION_CONTEXT_MISMATCH
+            "PROJECTION_STOPPED_OR_CHANGED" -> ContinuityEnvDiagDetail.PROJECTION_STOPPED_OR_CHANGED
+            "MULTI_WINDOW_OR_RESIZE_FORBIDDEN" -> ContinuityEnvDiagDetail.MULTI_WINDOW_OR_RESIZE_FORBIDDEN
+            "SHARED_TASK_NOT_VISIBLE" -> ContinuityEnvDiagDetail.SHARED_TASK_NOT_VISIBLE
+            "SINGLE_APP_SCOPE_UNCONFIRMED" -> ContinuityEnvDiagDetail.SINGLE_APP_SCOPE_UNCONFIRMED
+            "SCREEN_LOCKED" -> ContinuityEnvDiagDetail.SCREEN_LOCKED
+            "TASK_ID_MISMATCH" -> ContinuityEnvDiagDetail.TASK_ID_MISMATCH
+            "CLONE_OR_CHOOSER_FORBIDDEN" -> ContinuityEnvDiagDetail.CLONE_OR_CHOOSER_FORBIDDEN
+            "NON_WECHAT_FOREGROUND" -> ContinuityEnvDiagDetail.NON_WECHAT_FOREGROUND
+            "OBSERVED_ACTIVITY_REQUIRED" -> ContinuityEnvDiagDetail.OBSERVED_ACTIVITY_REQUIRED
+            "VISIBLE_WINDOW_REQUIRED" -> ContinuityEnvDiagDetail.VISIBLE_WINDOW_REQUIRED
+            "OVERLAY_DIALOG_FORBIDDEN" -> ContinuityEnvDiagDetail.OVERLAY_DIALOG_FORBIDDEN
+            "MULTIPLE_OR_OVERLAY_WINDOWS_FORBIDDEN" -> ContinuityEnvDiagDetail.MULTIPLE_OR_OVERLAY_WINDOWS_FORBIDDEN
+            "WINDOW_ID_REQUIRED" -> ContinuityEnvDiagDetail.WINDOW_ID_REQUIRED
+            "WINDOW_ID_CONTRADICTION" -> ContinuityEnvDiagDetail.WINDOW_ID_CONTRADICTION
+            "WINDOW_NOT_ACTIVE_OR_FOCUSED" -> ContinuityEnvDiagDetail.WINDOW_NOT_ACTIVE_OR_FOCUSED
+            "ACTIVITY_EMPTY" -> ContinuityEnvDiagDetail.ACTIVITY_EMPTY
+            "ACTIVITY_GROUP_OR_ROOM" -> ContinuityEnvDiagDetail.ACTIVITY_GROUP_OR_ROOM
+            "ACTIVITY_SEARCH_OR_LIST" -> ContinuityEnvDiagDetail.ACTIVITY_SEARCH_OR_LIST
+            "ACTIVITY_MISMATCH" -> ContinuityEnvDiagDetail.ACTIVITY_MISMATCH
+            else -> ContinuityEnvDiagDetail.ENV_CHECK_FAILED
+        }
+        return "env_detail=${detail.name}"
+    }
+
+    private fun contextFailureDiag(code: String): String {
+        if (!BuildConfig.DEBUG) return ""
+        val detail = when (code) {
+            "IN_APP_ACCOUNT_SWITCH_UI" -> ContinuityContextDiagDetail.IN_APP_ACCOUNT_SWITCH_UI
+            "DUAL_APP_CHOOSER_ACTIVE" -> ContinuityContextDiagDetail.DUAL_APP_CHOOSER_ACTIVE
+            else -> ContinuityContextDiagDetail.CONTEXT_BLOCKED
+        }
+        return "context_detail=${detail.name}"
+    }
+
+    private fun activityRejectionDiagCode(observedActivity: String): String {
+        val raw = observedActivity.trim()
+        if (raw.isEmpty()) return "ACTIVITY_EMPTY"
+        val simple = raw.substringAfterLast('.')
+        return when {
+            simple.contains("Chatroom", ignoreCase = true) || simple.contains("Room", ignoreCase = true) ->
+                "ACTIVITY_GROUP_OR_ROOM"
+            simple.contains("FTS", ignoreCase = true) || simple.contains("Search", ignoreCase = true) ->
+                "ACTIVITY_SEARCH_OR_LIST"
+            else -> "ACTIVITY_MISMATCH"
+        }
+    }
+
+    private fun failAndInvalidate(code: String, diag: String = ""): ContinuityStepOutcome {
         invalidate(code)
-        return outcome(ok = false, err = lastErrorCode)
+        return outcome(ok = false, err = lastErrorCode, diag = diag)
     }
 
     private fun invalidate(code: String) {
@@ -778,7 +946,7 @@ class WeChatProjectionContinuityProof(
         emittedReceipt = null
     }
 
-    private fun outcome(ok: Boolean, err: String = ""): ContinuityStepOutcome = ContinuityStepOutcome(
+    private fun outcome(ok: Boolean, err: String = "", diag: String = ""): ContinuityStepOutcome = ContinuityStepOutcome(
         ok = ok,
         stage = stage,
         errorCode = err,
@@ -787,6 +955,7 @@ class WeChatProjectionContinuityProof(
         anchorCount = anchoredMessageHashes.size,
         matchedReturnAnchorCount = 0,
         receipt = null,
+        diagnosticDetail = diag,
     )
 
     companion object {
@@ -803,15 +972,7 @@ class WeChatProjectionContinuityProof(
             "群管理",
             "查看全部群成员",
         )
-        private val SINGLE_CHAT_INFO_LANDMARKS = setOf(
-            "聊天信息",
-            "查找聊天内容",
-            "消息免打扰",
-            "置顶聊天",
-            "设置当前聊天背景",
-            "清空聊天记录",
-            "投诉",
-        )
+        private val SINGLE_CHAT_INFO_LANDMARKS = WeChatChatBackfillVerifier.SINGLE_CHAT_INFO_LANDMARKS
         private val GENERIC_CHAT_PHRASES = setOf(
             "好",
             "好的",
