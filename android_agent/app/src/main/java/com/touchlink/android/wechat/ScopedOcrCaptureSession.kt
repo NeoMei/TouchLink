@@ -844,12 +844,16 @@ class ScopedOcrCaptureSession internal constructor(
     private val closedCallbackDispatched = AtomicBoolean(false)
 
     internal fun setOnSessionClosedListener(listener: ((reasonCode: String) -> Unit)?) {
-        onClosedListener = listener
-        val alreadyClosedReason = synchronized(lock) {
-            if (closed) closeReason.ifBlank { "SESSION_CLOSED" } else null
+        val reasonToDispatch = synchronized(lock) {
+            onClosedListener = listener
+            if (listener != null && closed && closedCallbackDispatched.compareAndSet(false, true)) {
+                closeReason.ifBlank { "SESSION_CLOSED" }
+            } else {
+                null
+            }
         }
-        if (listener != null && alreadyClosedReason != null && closedCallbackDispatched.compareAndSet(false, true)) {
-            listener.invoke(alreadyClosedReason)
+        if (reasonToDispatch != null) {
+            listener?.invoke(reasonToDispatch)
         }
     }
 
@@ -1107,11 +1111,16 @@ class ScopedOcrCaptureSession internal constructor(
 
     private fun finishCloseTransition(toRelease: ScopedProjectionBackend?) {
         toRelease?.release()
-        val closedNowReason = synchronized(lock) {
-            if (closed) closeReason.ifBlank { "SESSION_CLOSED" } else null
+        val dispatch = synchronized(lock) {
+            val listener = onClosedListener
+            if (closed && listener != null && closedCallbackDispatched.compareAndSet(false, true)) {
+                listener to closeReason.ifBlank { "SESSION_CLOSED" }
+            } else {
+                null
+            }
         }
-        if (closedNowReason != null && closedCallbackDispatched.compareAndSet(false, true)) {
-            onClosedListener?.invoke(closedNowReason)
+        dispatch?.let { (listener, reason) ->
+            listener.invoke(reason)
         }
     }
     private fun markClosedLocked(reasonCode: String): ScopedProjectionBackend? {

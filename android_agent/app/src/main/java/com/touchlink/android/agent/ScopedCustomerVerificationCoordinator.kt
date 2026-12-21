@@ -105,6 +105,9 @@ internal class ScopedCustomerVerificationCoordinator(
     private var consentHandoffInProgress: Boolean = false
 
     @Volatile
+    private var activeRoundStepToken: Long = 0L
+
+    @Volatile
     private var pendingJob: Job? = null
 
     fun hasActiveCaptureSession(): Boolean = synchronized(lock) { activeSession != null }
@@ -441,6 +444,7 @@ internal class ScopedCustomerVerificationCoordinator(
                 activeProjectionSessionId = projId
                 activeFlowId = grant.evidence.flowId
                 activeEpoch = grant.evidence.epoch
+                activeRoundStepToken = myStepToken
                 consentHandoffInProgress = false
                 null
             }
@@ -452,6 +456,10 @@ internal class ScopedCustomerVerificationCoordinator(
         }
         session.setOnSessionClosedListener { closedReason ->
             onUnderlyingSessionClosed(gen, session, closedReason)
+        }
+        if (gen != generation.get()) {
+            activeStepToken.compareAndSet(myStepToken, 0L)
+            return
         }
 
         val job = scope.launch {
@@ -620,13 +628,17 @@ internal class ScopedCustomerVerificationCoordinator(
                 }
             }
         }
-        synchronized(lock) {
+        val cancelLaunchedJob = synchronized(lock) {
             if (gen == generation.get()) {
                 pendingJob = job
+                false
             } else {
-                activeStepToken.compareAndSet(myStepToken, 0L)
-                job.cancel()
+                true
             }
+        }
+        if (cancelLaunchedJob) {
+            activeStepToken.compareAndSet(myStepToken, 0L)
+            job.cancel()
         }
     }
 
@@ -723,9 +735,24 @@ internal class ScopedCustomerVerificationCoordinator(
             return
         }
         val gen = generation.get()
-        val projId = synchronized(lock) { activeProjectionSessionId }
-        val expectedFlow = synchronized(lock) { activeFlowId }
-        val expectedEpoch = synchronized(lock) { activeEpoch }
+        var projId = ""
+        var expectedFlow = ""
+        var expectedEpoch = -1L
+        val validForStep = synchronized(lock) {
+            if (gen != generation.get() || activeSession !== session) {
+                false
+            } else {
+                projId = activeProjectionSessionId
+                expectedFlow = activeFlowId
+                expectedEpoch = activeEpoch
+                activeRoundStepToken = myStepToken
+                true
+            }
+        }
+        if (!validForStep) {
+            activeStepToken.compareAndSet(myStepToken, 0L)
+            return
+        }
 
         val job = scope.launch {
             try {
@@ -857,13 +884,17 @@ internal class ScopedCustomerVerificationCoordinator(
                 }
             }
         }
-        synchronized(lock) {
+        val cancelLaunchedJob = synchronized(lock) {
             if (gen == generation.get()) {
                 pendingJob = job
+                false
             } else {
-                activeStepToken.compareAndSet(myStepToken, 0L)
-                job.cancel()
+                true
             }
+        }
+        if (cancelLaunchedJob) {
+            activeStepToken.compareAndSet(myStepToken, 0L)
+            job.cancel()
         }
     }
 
@@ -873,24 +904,29 @@ internal class ScopedCustomerVerificationCoordinator(
         reasonCode: String,
     ) {
         val cleanReason = reasonCode.ifBlank { "PROJECTION_STOPPED_OR_CHANGED" }
-        val (jobToCancel, expectedFlow, expectedEpoch) = synchronized(lock) {
+        var jobToCancel: Job? = null
+        var expectedFlow = ""
+        var expectedEpoch = -1L
+        var snapStepToken = 0L
+        synchronized(lock) {
             if (expectedGen != generation.get() || activeSession !== closedSession) {
                 return
             }
             generation.incrementAndGet()
             inScopedRound = false
-            val f = activeFlowId
-            val e = activeEpoch
+            consentHandoffInProgress = false
+            expectedFlow = activeFlowId
+            expectedEpoch = activeEpoch
+            snapStepToken = activeRoundStepToken
+            activeRoundStepToken = 0L
             detachSessionLocked()
-            val j = pendingJob
+            jobToCancel = pendingJob
             pendingJob = null
-            Triple(j, f, e)
+        }
+        if (snapStepToken > 0L) {
+            activeStepToken.compareAndSet(snapStepToken, 0L)
         }
         jobToCancel?.cancel()
-        if (jobToCancel == null) {
-            // Only clear if no in-flight job is still running its own finally with token ownership
-            activeStepToken.set(0L)
-        }
 
         val receipt = WeChatUiGuidance.verificationReceipt("blocked", cleanReason)
         val curInfo = controller.engine.currentContinuityVerificationSessionInfo()
@@ -1113,23 +1149,29 @@ internal class ScopedCustomerVerificationCoordinator(
             }
         }
 
-        val (toClose, jobToCancel, hadLocalActive) = synchronized(lock) {
-            val localActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
+        var toClose: ScopedOcrCaptureSession? = null
+        var jobToCancel: Job? = null
+        var hadLocalActive = false
+        var snapStepToken = 0L
+        synchronized(lock) {
+            hadLocalActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
             generation.incrementAndGet()
             inScopedRound = false
             consentHandoffInProgress = false
             awaitingPrompt = null
-            val j = pendingJob
+            snapStepToken = activeRoundStepToken
+            activeRoundStepToken = 0L
+            toClose = detachSessionLocked()
+            jobToCancel = pendingJob
             pendingJob = null
-            Triple(detachSessionLocked(), j, localActive)
         }
         jobToCancel?.cancel()
         toClose?.close(cleanCode)
         val hasEngineContinuity = controller.engine.hasActiveContinuityVerification()
         val hadActive = hadLocalActive || hasEngineContinuity || controller.scopedConsentManager.hasAnyPendingPrompt()
         if (hadActive) {
-            if (jobToCancel == null) {
-                activeStepToken.set(0L)
+            if (jobToCancel == null && snapStepToken > 0L) {
+                activeStepToken.compareAndSet(snapStepToken, 0L)
             }
             if (hasEngineContinuity) {
                 controller.cancelContinuityContactVerification(
@@ -1156,21 +1198,27 @@ internal class ScopedCustomerVerificationCoordinator(
     ) {
         val hadControllerState = controller.scopedConsentManager.hasAnyPendingPrompt() ||
             controller.engine.hasActiveContinuityVerification()
-        val (toClose, jobToCancel, hadLocalActive) = synchronized(lock) {
-            val localActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
+        var toClose: ScopedOcrCaptureSession? = null
+        var jobToCancel: Job? = null
+        var hadLocalActive = false
+        var snapStepToken = 0L
+        synchronized(lock) {
+            hadLocalActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
             generation.incrementAndGet()
             inScopedRound = false
             consentHandoffInProgress = false
             awaitingPrompt = null
-            val j = pendingJob
+            snapStepToken = activeRoundStepToken
+            activeRoundStepToken = 0L
+            toClose = detachSessionLocked()
+            jobToCancel = pendingJob
             pendingJob = null
-            Triple(detachSessionLocked(), j, localActive)
         }
         val hadActive = hadLocalActive || hadControllerState
         jobToCancel?.cancel()
         toClose?.close(reasonCode)
-        if (jobToCancel == null) {
-            activeStepToken.set(0L)
+        if (jobToCancel == null && snapStepToken > 0L) {
+            activeStepToken.compareAndSet(snapStepToken, 0L)
         }
         controller.cancelScopedConsentPrompt(
             reasonCode = reasonCode,
