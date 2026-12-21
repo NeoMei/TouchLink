@@ -572,7 +572,7 @@ object WeChatIsolationController {
     internal fun stepContinuityContactVerification(
         env: ContinuityEnvironmentSnapshot,
         ocrBlocks: List<OcrLineBlock>,
-        nowMs: Long = env.nowMs,
+        nowMs: Long = System.currentTimeMillis(),
         deviceId: String? = null,
     ): WeChatGuardEngine.ContinuityStepResult {
         var listenerResult: ContactVerificationResult? = null
@@ -608,7 +608,7 @@ object WeChatIsolationController {
             if (res.terminal && verRes != null) {
                 updateContactRuntimeState(verRes)
                 listenerResult = verRes
-            } else {
+            } else if (res.errorCode != "CONTACT_VERIFICATION_SUPERSEDED") {
                 AgentRuntime.setWechatContactVerifyStatus(
                     WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh)
                 )

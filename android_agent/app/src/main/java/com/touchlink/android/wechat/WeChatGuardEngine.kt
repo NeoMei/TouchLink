@@ -2427,7 +2427,7 @@ class WeChatGuardEngine(
     internal fun stepContinuityContactVerification(
         env: ContinuityEnvironmentSnapshot,
         ocrBlocks: List<OcrLineBlock>,
-        nowMs: Long = env.nowMs,
+        nowMs: Long = System.currentTimeMillis(),
     ): ContinuityStepResult = synchronized(lock) {
         val active = activeContinuityVerification ?: return@synchronized run {
             val code = if (pendingVerificationFlowExpired) "CONTACT_SESSION_EXPIRED" else "CONTINUITY_NOT_STARTED"
@@ -2448,6 +2448,28 @@ class WeChatGuardEngine(
                     errorCode = code,
                     reasonZh = msg,
                 ),
+            )
+        }
+
+        // Drop late deliveries from an older flow/epoch/projection BEFORE calling active.proof.step,
+        // so stale async frames never mutate or invalidate the currently active continuity session.
+        if (env.flowId != active.flowId ||
+            env.epoch != active.epoch ||
+            env.scopeSignals.projectionSessionId != active.projectionSessionId
+        ) {
+            return@synchronized ContinuityStepResult(
+                ok = false,
+                stage = active.proof.currentStage(),
+                errorCode = "CONTACT_VERIFICATION_SUPERSEDED",
+                reasonZh = "丢弃旧连续核验会话的迟到采集结果，当前核验不受影响",
+                terminal = false,
+                verified = false,
+                flowId = active.flowId,
+                epoch = active.epoch,
+                projectionSessionId = active.projectionSessionId,
+                anchorCount = 0,
+                matchedReturnAnchorCount = 0,
+                verificationResult = null,
             )
         }
 
@@ -4038,6 +4060,7 @@ class WeChatGuardEngine(
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
                 visible = visibleWindows,
             )
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             currentPkg = WECHAT_PACKAGE
             currentSource = WeChatWindowSource.CLONE_B
