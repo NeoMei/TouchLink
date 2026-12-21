@@ -262,7 +262,15 @@ class AgentAccessibilityService : AccessibilityService() {
         }?.root ?: return false
         try {
             if (root.packageName?.toString() != "com.android.systemui" || root.windowId != windowId) return false
-            listOf("screen_share_permission_dialog", "screen_share_mode_options", "screen_share_dialog_title").any { id ->
+            listOf(
+                "screen_share_permission_dialog",
+                "screen_share_mode_options",
+                "screen_share_dialog_title",
+                "media_projection_app_selector_content",
+                "media_projection_recent_tasks_recycler",
+                "media_projection_app_selector_icon",
+                "media_projection_app_selector_title",
+            ).any { id ->
                 val matches = root.findAccessibilityNodeInfosByViewId("com.android.systemui:id/$id")
                 val found = matches.any { it.windowId == windowId && it.packageName?.toString() == "com.android.systemui" }
                 @Suppress("DEPRECATION")

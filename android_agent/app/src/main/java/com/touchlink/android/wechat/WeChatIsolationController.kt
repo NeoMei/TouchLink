@@ -1610,6 +1610,17 @@ object WeChatIsolationController {
         if (com.touchlink.android.BuildConfig.DEBUG && res.debugDiagnostic.isNotBlank()) {
             AgentRuntime.log("LIVE", res.debugDiagnostic)
         }
+        if (com.touchlink.android.BuildConfig.DEBUG &&
+            (res.status != LiveReceptionStatus.ACTIVE || res.errorCode.isNotBlank())
+        ) {
+            val guardDiag = engine.formatLiveGuardDiagnostic(
+                nowMs = windowInput.nowMs,
+                windowId = windowInput.windowId,
+            )
+            if (guardDiag.isNotBlank()) {
+                AgentRuntime.log("LIVE", guardDiag)
+            }
+        }
         AgentRuntime.log(
             "LIVE",
             "开启本机识字实时接待基线 state=${res.status.name} role=${contact?.role?.liveWire() ?: "none"}"
@@ -1654,6 +1665,15 @@ object WeChatIsolationController {
         liveStateListener?.invoke(res)
         if (com.touchlink.android.BuildConfig.DEBUG && res.debugDiagnostic.isNotBlank()) {
             AgentRuntime.log("LIVE", res.debugDiagnostic)
+        }
+        if (com.touchlink.android.BuildConfig.DEBUG && res.errorCode.isNotBlank()) {
+            val guardDiag = engine.formatLiveGuardDiagnostic(
+                nowMs = windowInput.nowMs,
+                windowId = windowInput.windowId,
+            )
+            if (guardDiag.isNotBlank()) {
+                AgentRuntime.log("LIVE", guardDiag)
+            }
         }
         return res
     }
