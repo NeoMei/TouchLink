@@ -1,6 +1,7 @@
 package com.touchlink.android.agent
 
 import android.os.Build
+import com.touchlink.android.BuildConfig
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.overlay.CaptureOverlayGate
@@ -741,15 +742,16 @@ internal class ScopedCustomerVerificationCoordinator(
                     deviceId = latestSettings.deviceId,
                 )
                 onLog("VFY", "scoped_step1 ok=${step1.ok} stage=${step1.stage.name} code=${step1.errorCode}")
-                if (!step1.ok) {
-                    val diag = step1.diagnosticDetail.ifBlank {
-                        "guard_detail=${step1.errorCode.ifBlank { "UNKNOWN" }}"
+                if (!step1.ok && BuildConfig.DEBUG) {
+                    runCatching {
+                        buildScopedDiagLogLine(
+                            eventName = "scoped_step1_diag",
+                            attemptStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                            resultStage = step1.stage,
+                            errorCode = step1.errorCode,
+                            diagnosticDetail = step1.diagnosticDetail,
+                        )?.let { onLog("VFY_DIAG", it) }
                     }
-                    onLog(
-                        "VFY_DIAG",
-                        "scoped_step1_diag attempt=${ContinuityProofStage.NEED_PRIMARY_ME_TAB.name} " +
-                            "result_stage=${step1.stage.name} code=${step1.errorCode.ifBlank { "UNKNOWN" }} $diag",
-                    )
                 }
 
                 if (gen != generation.get()) {
@@ -1046,15 +1048,16 @@ internal class ScopedCustomerVerificationCoordinator(
                     deviceId = latestSettings.deviceId,
                 )
                 onLog("VFY", "scoped_manual_step ok=${stepRes.ok} stage=${stepRes.stage.name} code=${stepRes.errorCode} anchors=${stepRes.anchorCount}")
-                if (!stepRes.ok) {
-                    val diag = stepRes.diagnosticDetail.ifBlank {
-                        "guard_detail=${stepRes.errorCode.ifBlank { "UNKNOWN" }}"
+                if (!stepRes.ok && BuildConfig.DEBUG) {
+                    runCatching {
+                        buildScopedDiagLogLine(
+                            eventName = "scoped_manual_step_diag",
+                            attemptStage = currentStage,
+                            resultStage = stepRes.stage,
+                            errorCode = stepRes.errorCode,
+                            diagnosticDetail = stepRes.diagnosticDetail,
+                        )?.let { onLog("VFY_DIAG", it) }
                     }
-                    onLog(
-                        "VFY_DIAG",
-                        "scoped_manual_step_diag attempt=${currentStage.name} " +
-                            "result_stage=${stepRes.stage.name} code=${stepRes.errorCode.ifBlank { "UNKNOWN" }} $diag",
-                    )
                 }
 
                 if (stepRes.terminal && stepRes.verified) {
@@ -1562,5 +1565,127 @@ internal class ScopedCustomerVerificationCoordinator(
         private const val DEFAULT_TRANSITION_SETTLE_MS = 380L
         private const val DEFAULT_TRANSITION_POLL_MS = 60L
         private val SAFE_ERROR_CODE_REGEX = Regex("^[A-Z0-9_]{3,40}$")
+        private val SAFE_DIAG_DETAIL_REGEX = Regex("^[a-z0-9_]+=[A-Za-z0-9_]+(?:\\s+[a-z0-9_]+=[A-Za-z0-9_]+)*$")
+
+        internal enum class ScopedDiagEvent {
+            SCOPED_STEP1_DIAG,
+            SCOPED_MANUAL_STEP_DIAG,
+        }
+
+        internal enum class GuardStepDiagCode {
+            CONTACT_SESSION_EXPIRED,
+            CONTINUITY_NOT_STARTED,
+            CONTINUITY_SESSION_SUPERSEDED,
+            CONTACT_VERIFICATION_SUPERSEDED,
+            MANAGED_PROFILE_REQUIRED,
+            WECHAT_ACCOUNT_CHANGED,
+            BINDING_VERSION_CHANGED,
+            IN_APP_ACCOUNT_SWITCHED,
+            IN_APP_ACCOUNT_SWITCH_UI,
+            CLONE_WINDOW_FORBIDDEN,
+            DUAL_APP_CHOOSER_ACTIVE,
+            DEVICE_MISMATCH,
+            WECHAT_ACCOUNT_MISMATCH,
+            NOT_ME_TAB_SCREEN,
+            NOT_IN_PRIVATE_CHAT,
+            CHAT_ANCHOR_INSUFFICIENT,
+            CHAT_MESSAGE_ANCHOR_MISMATCH,
+            NOT_SINGLE_CHAT_INFO,
+            NOT_CONTACT_PROFILE_PAGE,
+            CONTACT_WECHAT_ID_INCOMPLETE,
+            CONTACT_WECHAT_ID_LABEL_MISSING,
+            CONTACT_WECHAT_ID_UNOBSERVABLE,
+            OCR_TEXT_EMPTY,
+            OCR_LOW_CONFIDENCE,
+            OCR_ME_TAB_NOT_FOUND,
+            GROUP_CHAT_FORBIDDEN,
+            DIAGNOSTIC_ERROR,
+            OTHER_STEP_FAILURE,
+        }
+
+        private fun mapGuardStepDiagCode(rawCode: String): GuardStepDiagCode = when (rawCode.trim()) {
+            "CONTACT_SESSION_EXPIRED" -> GuardStepDiagCode.CONTACT_SESSION_EXPIRED
+            "CONTINUITY_NOT_STARTED" -> GuardStepDiagCode.CONTINUITY_NOT_STARTED
+            "CONTINUITY_SESSION_SUPERSEDED" -> GuardStepDiagCode.CONTINUITY_SESSION_SUPERSEDED
+            "CONTACT_VERIFICATION_SUPERSEDED" -> GuardStepDiagCode.CONTACT_VERIFICATION_SUPERSEDED
+            "MANAGED_PROFILE_REQUIRED" -> GuardStepDiagCode.MANAGED_PROFILE_REQUIRED
+            "WECHAT_ACCOUNT_CHANGED" -> GuardStepDiagCode.WECHAT_ACCOUNT_CHANGED
+            "BINDING_VERSION_CHANGED" -> GuardStepDiagCode.BINDING_VERSION_CHANGED
+            "IN_APP_ACCOUNT_SWITCHED" -> GuardStepDiagCode.IN_APP_ACCOUNT_SWITCHED
+            "IN_APP_ACCOUNT_SWITCH_UI" -> GuardStepDiagCode.IN_APP_ACCOUNT_SWITCH_UI
+            "CLONE_WINDOW_FORBIDDEN" -> GuardStepDiagCode.CLONE_WINDOW_FORBIDDEN
+            "DUAL_APP_CHOOSER_ACTIVE" -> GuardStepDiagCode.DUAL_APP_CHOOSER_ACTIVE
+            "DEVICE_MISMATCH" -> GuardStepDiagCode.DEVICE_MISMATCH
+            "WECHAT_ACCOUNT_MISMATCH" -> GuardStepDiagCode.WECHAT_ACCOUNT_MISMATCH
+            "NOT_ME_TAB_SCREEN" -> GuardStepDiagCode.NOT_ME_TAB_SCREEN
+            "NOT_IN_PRIVATE_CHAT" -> GuardStepDiagCode.NOT_IN_PRIVATE_CHAT
+            "CHAT_ANCHOR_INSUFFICIENT" -> GuardStepDiagCode.CHAT_ANCHOR_INSUFFICIENT
+            "CHAT_MESSAGE_ANCHOR_MISMATCH" -> GuardStepDiagCode.CHAT_MESSAGE_ANCHOR_MISMATCH
+            "NOT_SINGLE_CHAT_INFO" -> GuardStepDiagCode.NOT_SINGLE_CHAT_INFO
+            "NOT_CONTACT_PROFILE_PAGE" -> GuardStepDiagCode.NOT_CONTACT_PROFILE_PAGE
+            "CONTACT_WECHAT_ID_INCOMPLETE" -> GuardStepDiagCode.CONTACT_WECHAT_ID_INCOMPLETE
+            "CONTACT_WECHAT_ID_LABEL_MISSING" -> GuardStepDiagCode.CONTACT_WECHAT_ID_LABEL_MISSING
+            "CONTACT_WECHAT_ID_UNOBSERVABLE" -> GuardStepDiagCode.CONTACT_WECHAT_ID_UNOBSERVABLE
+            "OCR_TEXT_EMPTY" -> GuardStepDiagCode.OCR_TEXT_EMPTY
+            "OCR_LOW_CONFIDENCE" -> GuardStepDiagCode.OCR_LOW_CONFIDENCE
+            "OCR_ME_TAB_NOT_FOUND" -> GuardStepDiagCode.OCR_ME_TAB_NOT_FOUND
+            "GROUP_CHAT_FORBIDDEN" -> GuardStepDiagCode.GROUP_CHAT_FORBIDDEN
+            else -> GuardStepDiagCode.OTHER_STEP_FAILURE
+        }
+
+        private fun isAllowedDiagPair(key: String, value: String): Boolean = when (key) {
+            "env_detail" -> value in setOf(
+                "SESSION_INVALIDATED", "SESSION_EXPIRED", "TIMESTAMP_REGRESSION",
+                "SESSION_CONTEXT_MISMATCH", "PROJECTION_STOPPED_OR_CHANGED",
+                "MULTI_WINDOW_OR_RESIZE_FORBIDDEN", "SHARED_TASK_NOT_VISIBLE",
+                "SINGLE_APP_SCOPE_UNCONFIRMED", "SCREEN_LOCKED", "TASK_ID_MISMATCH",
+                "CLONE_OR_CHOOSER_FORBIDDEN", "NON_WECHAT_FOREGROUND",
+                "OBSERVED_ACTIVITY_REQUIRED", "VISIBLE_WINDOW_REQUIRED",
+                "OVERLAY_DIALOG_FORBIDDEN", "MULTIPLE_OR_OVERLAY_WINDOWS_FORBIDDEN",
+                "WINDOW_ID_REQUIRED", "WINDOW_ID_CONTRADICTION",
+                "WINDOW_NOT_ACTIVE_OR_FOCUSED", "ACTIVITY_EMPTY",
+                "ACTIVITY_GROUP_OR_ROOM", "ACTIVITY_SEARCH_OR_LIST",
+                "ACTIVITY_MISMATCH", "ENV_CHECK_FAILED",
+            )
+            "context_detail" -> value in setOf(
+                "IN_APP_ACCOUNT_SWITCH_UI", "DUAL_APP_CHOOSER_ACTIVE", "CONTEXT_BLOCKED",
+            )
+            "me_cause" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.MeTabFailureCause.entries.any { it.name == value }
+            "bubble_zone" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.MeTabBubbleZone.entries.any { it.name == value }
+            "bubble_class" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.MeTabBubbleCategory.entries.any { it.name == value }
+            "landmarks" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.MeTabLandmarkState.entries.any { it.name == value }
+            "recheck" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.MeTabRecheckState.entries.any { it.name == value }
+            "chat_detail" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.PrivateChatFailureDetail.entries.any { it.name == value }
+            "info_detail" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.ChatInfoFailureDetail.entries.any { it.name == value }
+            "profile_detail" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.ContactProfileFailureDetail.entries.any { it.name == value }
+            "input_chrome", "bubbles", "ambiguous_side", "low_conf",
+            "raw_info_landmarks", "has_wxid_label", "wxid_format_incomplete", "wxid_low_conf" ->
+                value == "true" || value == "false"
+            else -> false
+        }
+
+        internal fun buildScopedDiagLogLine(
+            debugBuild: Boolean = BuildConfig.DEBUG,
+            eventName: String,
+            attemptStage: ContinuityProofStage,
+            resultStage: ContinuityProofStage,
+            errorCode: String,
+            diagnosticDetail: String,
+        ): String? {
+            if (!debugBuild) return null
+            return runCatching {
+                val cleanEvent = if (eventName == "scoped_step1_diag") "scoped_step1_diag" else "scoped_manual_step_diag"
+                val closedCode = mapGuardStepDiagCode(errorCode)
+                val trimmed = diagnosticDetail.trim()
+                val isValidClosedDetail = trimmed.isNotEmpty() && trimmed.split(Regex("\\s+")).all { token ->
+                    val eq = token.indexOf('=')
+                    eq > 0 && eq < token.lastIndex && isAllowedDiagPair(token.substring(0, eq), token.substring(eq + 1))
+                }
+                val safeDetail = if (isValidClosedDetail) trimmed else "guard_detail=${closedCode.name}"
+                "$cleanEvent attempt=${attemptStage.name} result_stage=${resultStage.name} code=${closedCode.name} $safeDetail"
+            }.getOrElse {
+                "scoped_manual_step_diag attempt=${attemptStage.name} result_stage=${resultStage.name} code=${GuardStepDiagCode.DIAGNOSTIC_ERROR.name}"
+            }
+        }
     }
 }

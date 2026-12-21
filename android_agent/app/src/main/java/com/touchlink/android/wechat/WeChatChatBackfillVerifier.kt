@@ -570,6 +570,36 @@ object WeChatChatBackfillVerifier {
         return null
     }
 
+    internal val SINGLE_CHAT_INFO_LANDMARKS = setOf(
+        "聊天信息",
+        "查找聊天内容",
+        "消息免打扰",
+        "置顶聊天",
+        "设置当前聊天背景",
+        "清空聊天记录",
+        "投诉",
+    )
+
+    internal enum class MeTabFailureCause {
+        PROFILE_ACTION,
+        CHAT_INPUT,
+        MENU_BUBBLE,
+        BUBBLE_ON_ME_LAYOUT,
+        BUBBLE_INCOMPLETE_LAYOUT,
+        BUBBLE,
+        CHAT_HEADER,
+        RIGHT_SELF_BUBBLE,
+        OCR_TEXT_EMPTY,
+        LOW_CONFIDENCE,
+        MISSING_LANDMARKS,
+        ID_OR_RECHECK,
+        IN_APP_ACCOUNT_SWITCHED,
+        IN_APP_ACCOUNT_SWITCH_UI,
+        DUAL_APP_CHOOSER_ACTIVE,
+        WECHAT_ACCOUNT_MISMATCH,
+        DIAGNOSTIC_ERROR,
+    }
+
     internal enum class MeTabBubbleZone {
         NONE,
         UPPER_ACCOUNT_ROW,
@@ -611,6 +641,72 @@ object WeChatChatBackfillVerifier {
         MENU_UNCLEAR,
     }
 
+    internal enum class PrivateChatFailureDetail {
+        NO_OCR_TEXT,
+        BUBBLE_BOUNDARY_UNCERTAIN,
+        NO_HEADER_TEXT,
+        GROUP_CHAT_SIGNALS,
+        TITLE_MISMATCH,
+        PAIRING_CODE_MISMATCH,
+        WINDOW_ID_CHANGED_FROM_CHAT,
+        HEADER_OR_BUBBLE_LOW_CONFIDENCE,
+        HOME_BOTTOM_TABS,
+        PROFILE_ACTION,
+        NON_CHAT_MARKERS,
+        ME_TAB_LANDMARKS,
+        ME_OR_PROFILE_WXID_HEADER,
+        NON_CHAT_SCREEN,
+        NO_MESSAGE_ITEMS,
+        SIDE_AMBIGUOUS_ONLY,
+        SYSTEM_OR_TIME_ONLY,
+        MESSAGE_LOW_CONFIDENCE,
+        MESSAGE_TOO_SHORT_OR_EMPTY,
+        RETURN_NO_QUALIFYING_ANCHORS,
+        RETURN_ZERO_OVERLAP,
+        RETURN_GENERIC_ONLY_OVERLAP,
+        RETURN_WEAK_DISTINCTIVE_OVERLAP,
+        CONTEXT_BLOCKED,
+        PRIVATE_CHAT_CHECK_FAILED,
+        DIAGNOSTIC_ERROR,
+    }
+
+    internal enum class ChatInfoFailureDetail {
+        NO_OCR_TEXT,
+        GROUP_INFO_MARKERS,
+        NO_HIGH_CONF_TEXT,
+        HOME_BOTTOM_TABS,
+        WINDOW_ID_NOT_ADVANCED,
+        WINDOW_ID_MISMATCH,
+        PROFILE_MARKERS_ON_INFO,
+        INFO_LANDMARKS_LOW_CONFIDENCE,
+        INFO_LANDMARKS_MISSING,
+        CHAT_INFO_CHECK_FAILED,
+        DIAGNOSTIC_ERROR,
+    }
+
+    internal enum class ContactProfileFailureDetail {
+        NO_OCR_TEXT,
+        WINDOW_ID_NOT_ADVANCED,
+        WXID_MISMATCH,
+        WXID_CONFLICTS_WITH_PAIRING,
+        PROFILE_CHAT_TITLE_MISMATCH,
+        PROFILE_TARGET_TITLE_MISMATCH,
+        WXID_MATCHES_SELF_PRIMARY,
+        WXID_LABEL_MISSING,
+        WXID_FORMAT_OR_SPLIT_INVALID,
+        WXID_VALUE_MISSING,
+        PROFILE_TITLE_MISSING,
+        STILL_ON_ME_TAB,
+        CHAT_OR_BUBBLE_PRESENT,
+        PROFILE_LANDMARKS_MISSING,
+        PROFILE_LANDMARK_LOW_CONFIDENCE,
+        WXID_LOW_CONFIDENCE,
+        PROFILE_TITLE_LOW_CONFIDENCE,
+        CONTEXT_BLOCKED,
+        PROFILE_CHECK_FAILED,
+        DIAGNOSTIC_ERROR,
+    }
+
     // Diagnostic categories only. Never emit sampled text, wxid, nickname, hash, coordinates or exact counts.
     internal fun meTabRejectionCode(blocks: List<OcrLineBlock>): String = when {
         blocks.any {
@@ -627,20 +723,11 @@ object WeChatChatBackfillVerifier {
         else -> "MISSING_LANDMARKS"
     }
 
-    private fun sanitizeFixedDiagCode(rawCode: String, fallback: String): String {
-        val trimmed = rawCode.trim()
-        return if (trimmed.length in 2..64 && trimmed.all { it in 'A'..'Z' || it in '0'..'9' || it == '_' } && trimmed[0] in 'A'..'Z') {
-            trimmed
-        } else {
-            fallback
-        }
-    }
-
     internal fun diagnoseMeTabFailure(
         blocks: List<OcrLineBlock>,
         errorCode: String,
         expectedWechatId: String = "",
-    ): String {
+    ): String = runCatching {
         val cleanErr = errorCode.trim()
         val hasMeTabLandmarks = blocks.any {
             resolveHighConfidenceLayoutText(it, ME_TAB_EXCLUSIVE_LANDMARKS) != null
@@ -716,31 +803,31 @@ object WeChatChatBackfillVerifier {
         }
         val baseReject = meTabRejectionCode(blocks)
         val cause = when {
-            blocks.isEmpty() -> "OCR_TEXT_EMPTY"
-            cleanErr in setOf(
-                "IN_APP_ACCOUNT_SWITCHED",
-                "IN_APP_ACCOUNT_SWITCH_UI",
-                "DUAL_APP_CHOOSER_ACTIVE",
-                "WECHAT_ACCOUNT_MISMATCH",
-            ) -> cleanErr
-            baseReject in setOf(
-                "PROFILE_ACTION",
-                "CHAT_INPUT",
-                "MENU_BUBBLE",
-                "BUBBLE_ON_ME_LAYOUT",
-                "BUBBLE_INCOMPLETE_LAYOUT",
-                "BUBBLE",
-                "CHAT_HEADER",
-            ) -> baseReject
-            hasRightSelfBubble && !hasMeTabLandmarks -> "RIGHT_SELF_BUBBLE"
-            cleanErr == "OCR_LOW_CONFIDENCE" -> "LOW_CONFIDENCE"
-            landmarkState != MeTabLandmarkState.OK -> "MISSING_LANDMARKS"
-            else -> "ID_OR_RECHECK"
+            blocks.isEmpty() -> MeTabFailureCause.OCR_TEXT_EMPTY
+            cleanErr == "IN_APP_ACCOUNT_SWITCHED" -> MeTabFailureCause.IN_APP_ACCOUNT_SWITCHED
+            cleanErr == "IN_APP_ACCOUNT_SWITCH_UI" -> MeTabFailureCause.IN_APP_ACCOUNT_SWITCH_UI
+            cleanErr == "DUAL_APP_CHOOSER_ACTIVE" -> MeTabFailureCause.DUAL_APP_CHOOSER_ACTIVE
+            cleanErr == "WECHAT_ACCOUNT_MISMATCH" -> MeTabFailureCause.WECHAT_ACCOUNT_MISMATCH
+            baseReject == "PROFILE_ACTION" -> MeTabFailureCause.PROFILE_ACTION
+            baseReject == "CHAT_INPUT" -> MeTabFailureCause.CHAT_INPUT
+            baseReject == "MENU_BUBBLE" -> MeTabFailureCause.MENU_BUBBLE
+            baseReject == "BUBBLE_ON_ME_LAYOUT" -> MeTabFailureCause.BUBBLE_ON_ME_LAYOUT
+            baseReject == "BUBBLE_INCOMPLETE_LAYOUT" -> MeTabFailureCause.BUBBLE_INCOMPLETE_LAYOUT
+            baseReject == "BUBBLE" -> MeTabFailureCause.BUBBLE
+            baseReject == "CHAT_HEADER" -> MeTabFailureCause.CHAT_HEADER
+            hasRightSelfBubble && !hasMeTabLandmarks -> MeTabFailureCause.RIGHT_SELF_BUBBLE
+            cleanErr == "OCR_LOW_CONFIDENCE" -> MeTabFailureCause.LOW_CONFIDENCE
+            landmarkState != MeTabLandmarkState.OK -> MeTabFailureCause.MISSING_LANDMARKS
+            else -> MeTabFailureCause.ID_OR_RECHECK
         }
 
         val recheckState = resolveMeRecheckDiagnostic(blocks, expectedWechatId.trim())
-        return "me_cause=$cause bubble_zone=${bubbleZone.name} bubble_class=${bubbleClass.name} " +
+        "me_cause=${cause.name} bubble_zone=${bubbleZone.name} bubble_class=${bubbleClass.name} " +
             "landmarks=${landmarkState.name} recheck=${recheckState.name}"
+    }.getOrElse {
+        "me_cause=${MeTabFailureCause.DIAGNOSTIC_ERROR.name} bubble_zone=${MeTabBubbleZone.NONE.name} " +
+            "bubble_class=${MeTabBubbleCategory.NONE.name} landmarks=${MeTabLandmarkState.MISSING.name} " +
+            "recheck=${MeTabRecheckState.ID_NOT_FOUND.name}"
     }
 
     private fun resolveMeRecheckDiagnostic(
@@ -799,10 +886,11 @@ object WeChatChatBackfillVerifier {
         blocks: List<OcrLineBlock>,
         errorCode: String,
         conservativeManagerMode: Boolean = false,
-        extraDetail: String = "",
-    ): String {
+        returnOverlapDetail: PrivateChatFailureDetail? = null,
+    ): String = runCatching {
         val cleanErr = errorCode.trim()
-        val hasInputChrome = hasChatContextOcr(blocks)
+        // input_chrome must reflect actual input bar chrome blocks, never bubble proof alone.
+        val hasInputChrome = blocks.any { isChatInputOcrChromeBlock(it) }
         val hasBubbles = blocks.any { it.hasBubbleContainerProof }
         val clustered = if (blocks.isNotEmpty()) clusterOcrLineBoxes(blocks, conservativeManagerMode = conservativeManagerMode) else null
         val parsed = if (clustered != null) {
@@ -819,16 +907,21 @@ object WeChatChatBackfillVerifier {
             it.hasLowConfidenceInbound || it.hasUncertainNoticeOrBubble || it.items.any { item -> !item.hasCorroboratedConfidence }
         } ?: false
 
-        val detail = when {
-            extraDetail.isNotBlank() -> extraDetail
-            blocks.isEmpty() || cleanErr == "OCR_TEXT_EMPTY" -> "NO_OCR_TEXT"
-            cleanErr == "OCR_BUBBLE_BOUNDARY_UNCERTAIN" || clustered?.hasUncertainInboundBoundary == true -> "BUBBLE_BOUNDARY_UNCERTAIN"
-            cleanErr == "CHAT_HEADER_MISSING" -> "NO_HEADER_TEXT"
-            cleanErr == "GROUP_CHAT_FORBIDDEN" -> "GROUP_CHAT_SIGNALS"
-            cleanErr == "CHAT_TITLE_MISMATCH" || cleanErr == "RETURN_CHAT_TITLE_MISMATCH" -> "TITLE_MISMATCH"
-            cleanErr == "PAIRING_CODE_MISMATCH_OR_MISSING" || cleanErr == "RETURN_PAIRING_CODE_MISMATCH" -> "PAIRING_CODE_MISMATCH"
-            cleanErr == "RETURN_CHAT_WINDOW_MISMATCH" -> "WINDOW_ID_CHANGED_FROM_CHAT"
-            cleanErr == "OCR_LOW_CONFIDENCE" -> "HEADER_OR_BUBBLE_LOW_CONFIDENCE"
+        val detail: PrivateChatFailureDetail = when {
+            returnOverlapDetail != null -> returnOverlapDetail
+            blocks.isEmpty() || cleanErr == "OCR_TEXT_EMPTY" -> PrivateChatFailureDetail.NO_OCR_TEXT
+            cleanErr == "OCR_BUBBLE_BOUNDARY_UNCERTAIN" || clustered?.hasUncertainInboundBoundary == true ->
+                PrivateChatFailureDetail.BUBBLE_BOUNDARY_UNCERTAIN
+            cleanErr == "CHAT_HEADER_MISSING" -> PrivateChatFailureDetail.NO_HEADER_TEXT
+            cleanErr == "GROUP_CHAT_FORBIDDEN" -> PrivateChatFailureDetail.GROUP_CHAT_SIGNALS
+            cleanErr == "CHAT_TITLE_MISMATCH" || cleanErr == "RETURN_CHAT_TITLE_MISMATCH" ->
+                PrivateChatFailureDetail.TITLE_MISMATCH
+            cleanErr == "PAIRING_CODE_MISMATCH_OR_MISSING" || cleanErr == "RETURN_PAIRING_CODE_MISMATCH" ->
+                PrivateChatFailureDetail.PAIRING_CODE_MISMATCH
+            cleanErr == "RETURN_CHAT_WINDOW_MISMATCH" -> PrivateChatFailureDetail.WINDOW_ID_CHANGED_FROM_CHAT
+            cleanErr == "OCR_LOW_CONFIDENCE" -> PrivateChatFailureDetail.HEADER_OR_BUBBLE_LOW_CONFIDENCE
+            cleanErr in setOf("IN_APP_ACCOUNT_SWITCH_UI", "DUAL_APP_CHOOSER_ACTIVE", "IN_APP_ACCOUNT_SWITCHED", "CLONE_WINDOW_FORBIDDEN") ->
+                PrivateChatFailureDetail.CONTEXT_BLOCKED
             cleanErr == "NOT_IN_PRIVATE_CHAT" -> {
                 val bottomTabHits = blocks.count { b ->
                     b.boundsNorm.size == 4 && b.boundsNorm[1] >= 860 && b.text.trim() in setOf("微信", "通讯录", "发现", "我")
@@ -838,64 +931,68 @@ object WeChatChatBackfillVerifier {
                         (ME_TAB_WXID_REGEX.containsMatchIn(b.text.trim()) || WECHAT_ID_LABEL_PREFIX_REGEX.matches(b.text.trim()))
                 }
                 when {
-                    bottomTabHits >= 2 -> "HOME_BOTTOM_TABS"
-                    blocks.any { (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: it.text.trim()) in PROFILE_ACTION_LANDMARKS } -> "PROFILE_ACTION"
-                    blocks.any { it.text.trim() in NON_CHAT_PAGE_MARKERS } -> "NON_CHAT_MARKERS"
-                    blocks.any { it.text.trim() in ME_TAB_LANDMARKS } -> "ME_TAB_LANDMARKS"
-                    !hasInputChrome && hasMeWxidHeader -> "ME_OR_PROFILE_WXID_HEADER"
-                    else -> "NON_CHAT_SCREEN"
+                    bottomTabHits >= 2 -> PrivateChatFailureDetail.HOME_BOTTOM_TABS
+                    blocks.any { (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: it.text.trim()) in PROFILE_ACTION_LANDMARKS } ->
+                        PrivateChatFailureDetail.PROFILE_ACTION
+                    blocks.any { it.text.trim() in NON_CHAT_PAGE_MARKERS } -> PrivateChatFailureDetail.NON_CHAT_MARKERS
+                    blocks.any { it.text.trim() in ME_TAB_LANDMARKS } -> PrivateChatFailureDetail.ME_TAB_LANDMARKS
+                    !hasChatContextOcr(blocks) && hasMeWxidHeader -> PrivateChatFailureDetail.ME_OR_PROFILE_WXID_HEADER
+                    else -> PrivateChatFailureDetail.NON_CHAT_SCREEN
                 }
             }
             cleanErr == "CHAT_ANCHOR_INSUFFICIENT" -> when {
-                parsed == null || parsed.items.isEmpty() -> "NO_MESSAGE_ITEMS"
-                parsed.hasUncertainInboundBoundary -> "BUBBLE_BOUNDARY_UNCERTAIN"
+                parsed == null || parsed.items.isEmpty() -> PrivateChatFailureDetail.NO_MESSAGE_ITEMS
+                parsed.hasUncertainInboundBoundary -> PrivateChatFailureDetail.BUBBLE_BOUNDARY_UNCERTAIN
                 parsed.items.none { it.side == ChatBubbleSide.LEFT_INBOUND || it.side == ChatBubbleSide.RIGHT_SELF } -> {
-                    if (hasAmbiguousSide) "SIDE_AMBIGUOUS_ONLY" else "SYSTEM_OR_TIME_ONLY"
+                    if (hasAmbiguousSide) PrivateChatFailureDetail.SIDE_AMBIGUOUS_ONLY else PrivateChatFailureDetail.SYSTEM_OR_TIME_ONLY
                 }
-                parsed.items.any { (it.side == ChatBubbleSide.LEFT_INBOUND || it.side == ChatBubbleSide.RIGHT_SELF) && !it.hasCorroboratedConfidence } -> {
-                    "MESSAGE_LOW_CONFIDENCE"
-                }
-                else -> "MESSAGE_TOO_SHORT_OR_EMPTY"
+                parsed.items.any { (it.side == ChatBubbleSide.LEFT_INBOUND || it.side == ChatBubbleSide.RIGHT_SELF) && !it.hasCorroboratedConfidence } ->
+                    PrivateChatFailureDetail.MESSAGE_LOW_CONFIDENCE
+                else -> PrivateChatFailureDetail.MESSAGE_TOO_SHORT_OR_EMPTY
             }
-            else -> sanitizeFixedDiagCode(cleanErr, "PRIVATE_CHAT_CHECK_FAILED")
+            else -> PrivateChatFailureDetail.PRIVATE_CHAT_CHECK_FAILED
         }
-        return "chat_detail=$detail input_chrome=$hasInputChrome bubbles=$hasBubbles " +
+        "chat_detail=${detail.name} input_chrome=$hasInputChrome bubbles=$hasBubbles " +
             "ambiguous_side=$hasAmbiguousSide low_conf=$hasLowConfMsg"
+    }.getOrElse {
+        "chat_detail=${PrivateChatFailureDetail.DIAGNOSTIC_ERROR.name} input_chrome=false bubbles=false ambiguous_side=false low_conf=false"
     }
 
     internal fun diagnoseSingleChatInfoFailure(
         blocks: List<OcrLineBlock>,
         errorCode: String,
-    ): String {
+    ): String = runCatching {
         val cleanErr = errorCode.trim()
         val rawTexts = blocks.mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
         val hasProfileMarkers = rawTexts.any { t ->
             t.startsWith("微信号：") || t.startsWith("微信号:") || t == "发消息" || t == "朋友权限"
         }
-        val rawInfoLandmarkHit = rawTexts.any { t ->
-            t.contains("聊天信息") || t.contains("查找聊天内容") || t.contains("消息免打扰") || t.contains("置顶聊天") || t.contains("清空聊天记录")
+        val rawInfoLandmarkHit = SINGLE_CHAT_INFO_LANDMARKS.any { mark ->
+            rawTexts.any { it.contains(mark) }
         }
-        val infoDetail = when (cleanErr) {
-            "OCR_TEXT_EMPTY" -> "NO_OCR_TEXT"
-            "GROUP_CHAT_FORBIDDEN" -> "GROUP_INFO_MARKERS"
-            "OCR_LOW_CONFIDENCE" -> "NO_HIGH_CONF_TEXT"
-            "RETURNED_TO_CHAT_LIST" -> "HOME_BOTTOM_TABS"
-            "WINDOW_NOT_ADVANCED_TO_CHAT_INFO" -> "WINDOW_ID_NOT_ADVANCED"
-            "RETURN_CHAT_INFO_WINDOW_MISMATCH" -> "WINDOW_ID_MISMATCH"
+        val infoDetail: ChatInfoFailureDetail = when (cleanErr) {
+            "OCR_TEXT_EMPTY" -> ChatInfoFailureDetail.NO_OCR_TEXT
+            "GROUP_CHAT_FORBIDDEN" -> ChatInfoFailureDetail.GROUP_INFO_MARKERS
+            "OCR_LOW_CONFIDENCE" -> ChatInfoFailureDetail.NO_HIGH_CONF_TEXT
+            "RETURNED_TO_CHAT_LIST" -> ChatInfoFailureDetail.HOME_BOTTOM_TABS
+            "WINDOW_NOT_ADVANCED_TO_CHAT_INFO" -> ChatInfoFailureDetail.WINDOW_ID_NOT_ADVANCED
+            "RETURN_CHAT_INFO_WINDOW_MISMATCH" -> ChatInfoFailureDetail.WINDOW_ID_MISMATCH
             "NOT_SINGLE_CHAT_INFO" -> when {
-                hasProfileMarkers -> "PROFILE_MARKERS_ON_INFO"
-                rawInfoLandmarkHit -> "INFO_LANDMARKS_LOW_CONFIDENCE"
-                else -> "INFO_LANDMARKS_MISSING"
+                hasProfileMarkers -> ChatInfoFailureDetail.PROFILE_MARKERS_ON_INFO
+                rawInfoLandmarkHit -> ChatInfoFailureDetail.INFO_LANDMARKS_LOW_CONFIDENCE
+                else -> ChatInfoFailureDetail.INFO_LANDMARKS_MISSING
             }
-            else -> sanitizeFixedDiagCode(cleanErr, "CHAT_INFO_CHECK_FAILED")
+            else -> ChatInfoFailureDetail.CHAT_INFO_CHECK_FAILED
         }
-        return "info_detail=$infoDetail raw_info_landmarks=$rawInfoLandmarkHit"
+        "info_detail=${infoDetail.name} raw_info_landmarks=$rawInfoLandmarkHit"
+    }.getOrElse {
+        "info_detail=${ChatInfoFailureDetail.DIAGNOSTIC_ERROR.name} raw_info_landmarks=false"
     }
 
     internal fun diagnoseContactProfileFailure(
         blocks: List<OcrLineBlock>,
         errorCode: String,
-    ): String {
+    ): String = runCatching {
         val cleanErr = errorCode.trim()
         val hasRawProfileLandmark = blocks.any {
             it.text.trim() in PROFILE_ACTION_LANDMARKS || it.secondaryText.trim() in PROFILE_ACTION_LANDMARKS
@@ -925,31 +1022,34 @@ object WeChatChatBackfillVerifier {
                 }
             }
         }
-        val detail = when (cleanErr) {
-            "OCR_TEXT_EMPTY" -> "NO_OCR_TEXT"
-            "WINDOW_NOT_ADVANCED_TO_PROFILE" -> "WINDOW_ID_NOT_ADVANCED"
-            "CONTACT_WECHAT_ID_MISMATCH" -> "WXID_MISMATCH"
-            "STABLE_CONTACT_EVIDENCE_INVALID" -> "WXID_CONFLICTS_WITH_PAIRING"
-            "CONTACT_PROFILE_TITLE_MISMATCH" -> "PROFILE_CHAT_TITLE_MISMATCH"
-            "CONTACT_PROFILE_TARGET_MISMATCH" -> "PROFILE_TARGET_TITLE_MISMATCH"
-            "CONTACT_IS_SELF_ACCOUNT" -> "WXID_MATCHES_SELF_PRIMARY"
-            "CONTACT_WECHAT_ID_LABEL_MISSING" -> "WXID_LABEL_MISSING"
-            "CONTACT_WECHAT_ID_INCOMPLETE" -> "WXID_FORMAT_OR_SPLIT_INVALID"
-            "CONTACT_WECHAT_ID_UNOBSERVABLE" -> "WXID_VALUE_MISSING"
-            "CONTACT_DISPLAY_NAME_MISSING" -> "PROFILE_TITLE_MISSING"
+        val detail: ContactProfileFailureDetail = when (cleanErr) {
+            "OCR_TEXT_EMPTY" -> ContactProfileFailureDetail.NO_OCR_TEXT
+            "WINDOW_NOT_ADVANCED_TO_PROFILE" -> ContactProfileFailureDetail.WINDOW_ID_NOT_ADVANCED
+            "CONTACT_WECHAT_ID_MISMATCH" -> ContactProfileFailureDetail.WXID_MISMATCH
+            "STABLE_CONTACT_EVIDENCE_INVALID" -> ContactProfileFailureDetail.WXID_CONFLICTS_WITH_PAIRING
+            "CONTACT_PROFILE_TITLE_MISMATCH" -> ContactProfileFailureDetail.PROFILE_CHAT_TITLE_MISMATCH
+            "CONTACT_PROFILE_TARGET_MISMATCH" -> ContactProfileFailureDetail.PROFILE_TARGET_TITLE_MISMATCH
+            "CONTACT_IS_SELF_ACCOUNT" -> ContactProfileFailureDetail.WXID_MATCHES_SELF_PRIMARY
+            "CONTACT_WECHAT_ID_LABEL_MISSING" -> ContactProfileFailureDetail.WXID_LABEL_MISSING
+            "CONTACT_WECHAT_ID_INCOMPLETE" -> ContactProfileFailureDetail.WXID_FORMAT_OR_SPLIT_INVALID
+            "CONTACT_WECHAT_ID_UNOBSERVABLE" -> ContactProfileFailureDetail.WXID_VALUE_MISSING
+            "CONTACT_DISPLAY_NAME_MISSING" -> ContactProfileFailureDetail.PROFILE_TITLE_MISSING
+            "IN_APP_ACCOUNT_SWITCH_UI", "DUAL_APP_CHOOSER_ACTIVE" -> ContactProfileFailureDetail.CONTEXT_BLOCKED
             "NOT_CONTACT_PROFILE_PAGE" -> when {
-                blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS } -> "STILL_ON_ME_TAB"
-                hasChatContextOcr(blocks) -> "CHAT_OR_BUBBLE_PRESENT"
-                else -> "PROFILE_LANDMARKS_MISSING"
+                blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS } -> ContactProfileFailureDetail.STILL_ON_ME_TAB
+                hasChatContextOcr(blocks) -> ContactProfileFailureDetail.CHAT_OR_BUBBLE_PRESENT
+                else -> ContactProfileFailureDetail.PROFILE_LANDMARKS_MISSING
             }
             "OCR_LOW_CONFIDENCE" -> when {
-                !hasHighProfileLandmark && hasRawProfileLandmark -> "PROFILE_LANDMARK_LOW_CONFIDENCE"
-                hasLowConfWxid -> "WXID_LOW_CONFIDENCE"
-                else -> "PROFILE_TITLE_LOW_CONFIDENCE"
+                !hasHighProfileLandmark && hasRawProfileLandmark -> ContactProfileFailureDetail.PROFILE_LANDMARK_LOW_CONFIDENCE
+                hasLowConfWxid -> ContactProfileFailureDetail.WXID_LOW_CONFIDENCE
+                else -> ContactProfileFailureDetail.PROFILE_TITLE_LOW_CONFIDENCE
             }
-            else -> sanitizeFixedDiagCode(cleanErr, "PROFILE_CHECK_FAILED")
+            else -> ContactProfileFailureDetail.PROFILE_CHECK_FAILED
         }
-        return "profile_detail=$detail has_wxid_label=$hasWxidLabel wxid_format_incomplete=$hasInvalidFormatOrSplit wxid_low_conf=$hasLowConfWxid"
+        "profile_detail=${detail.name} has_wxid_label=$hasWxidLabel wxid_format_incomplete=$hasInvalidFormatOrSplit wxid_low_conf=$hasLowConfWxid"
+    }.getOrElse {
+        "profile_detail=${ContactProfileFailureDetail.DIAGNOSTIC_ERROR.name} has_wxid_label=false wxid_format_incomplete=false wxid_low_conf=false"
     }
 
     private fun meAccount(text: String) = ME_TAB_WXID_REGEX.matchEntire(text.trim())?.groupValues?.get(1)

@@ -257,9 +257,83 @@ class WeChatMeTabReceiptTest {
         assertTrue(profileFormatDiag, profileFormatDiag.contains("profile_detail=WXID_FORMAT_OR_SPLIT_INVALID"))
         assertTrue(profileFormatDiag, profileFormatDiag.contains("wxid_format_incomplete=true"))
 
+        // Bubble without input chrome -> input_chrome MUST be false and bubbles MUST be true!
+        val bubbleOnlyChatDiag = WeChatChatBackfillVerifier.diagnosePrivateChatFailure(
+            listOf(
+                row(sensitiveTitle, 380, 75, 580),
+                row(sensitiveMsg, 140, 320, 620).copy(hasBubbleContainerProof = true, confidence = 0.25f),
+            ),
+            "CHAT_ANCHOR_INSUFFICIENT",
+        )
+        assertTrue(bubbleOnlyChatDiag, bubbleOnlyChatDiag.contains("input_chrome=false"))
+        assertTrue(bubbleOnlyChatDiag, bubbleOnlyChatDiag.contains("bubbles=true"))
+        assertTrue(bubbleOnlyChatDiag, bubbleOnlyChatDiag.contains("chat_detail=MESSAGE_LOW_CONFIDENCE"))
+
+        // Input chrome without bubbles -> input_chrome MUST be true and bubbles MUST be false!
+        val inputOnlyChatDiag = WeChatChatBackfillVerifier.diagnosePrivateChatFailure(
+            listOf(
+                row(sensitiveTitle, 380, 75, 580),
+                row("按住 说话", 220, 910, 780),
+            ),
+            "CHAT_ANCHOR_INSUFFICIENT",
+        )
+        assertTrue(inputOnlyChatDiag, inputOnlyChatDiag.contains("input_chrome=true"))
+        assertTrue(inputOnlyChatDiag, inputOnlyChatDiag.contains("bubbles=false"))
+        assertTrue(inputOnlyChatDiag, inputOnlyChatDiag.contains("chat_detail=NO_MESSAGE_ITEMS"))
+
+        // Chat info landmark coverage: including 设置当前聊天背景 / 投诉 low confidence
+        for (mark in listOf("聊天信息", "查找聊天内容", "消息免打扰", "置顶聊天", "设置当前聊天背景", "清空聊天记录", "投诉")) {
+            val markDiag = WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(
+                listOf(row(mark, 120, 320, 420).copy(confidence = 0.2f)),
+                "NOT_SINGLE_CHAT_INFO",
+            )
+            assertTrue("$mark -> $markDiag", markDiag.contains("info_detail=INFO_LANDMARKS_LOW_CONFIDENCE"))
+            assertTrue("$mark -> $markDiag", markDiag.contains("raw_info_landmarks=true"))
+        }
+
+        // Unknown / unexpected errorCode must NEVER pass through verbatim — must fold to closed fallback enum
+        val unknownSecret = "UNEXPECTED_LEAK_TOKEN_XYZ"
+        val nonEmptyBlocks = listOf(row(sensitiveTitle, 380, 75, 580))
+        val unknownChatDiag = WeChatChatBackfillVerifier.diagnosePrivateChatFailure(nonEmptyBlocks, unknownSecret)
+        assertTrue(unknownChatDiag, unknownChatDiag.contains("chat_detail=PRIVATE_CHAT_CHECK_FAILED"))
+        assertFalse(unknownChatDiag, unknownChatDiag.contains(unknownSecret))
+        val unknownInfoDiag = WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(nonEmptyBlocks, unknownSecret)
+        assertTrue(unknownInfoDiag, unknownInfoDiag.contains("info_detail=CHAT_INFO_CHECK_FAILED"))
+        assertFalse(unknownInfoDiag, unknownInfoDiag.contains(unknownSecret))
+        val unknownProfileDiag = WeChatChatBackfillVerifier.diagnoseContactProfileFailure(nonEmptyBlocks, unknownSecret)
+        assertTrue(unknownProfileDiag, unknownProfileDiag.contains("profile_detail=PROFILE_CHECK_FAILED"))
+        assertFalse(unknownProfileDiag, unknownProfileDiag.contains(unknownSecret))
+
+        // BuildConfig.DEBUG & debug-only gating verification
+        assertTrue(com.touchlink.android.BuildConfig.DEBUG)
+        assertEquals(
+            null,
+            com.touchlink.android.agent.ScopedCustomerVerificationCoordinator.buildScopedDiagLogLine(
+                debugBuild = false,
+                eventName = "scoped_manual_step_diag",
+                attemptStage = ContinuityProofStage.NEED_PRIVATE_CHAT,
+                resultStage = ContinuityProofStage.INVALIDATED,
+                errorCode = "CHAT_ANCHOR_INSUFFICIENT",
+                diagnosticDetail = bubbleOnlyChatDiag,
+            ),
+        )
+        val sanitizedUnknownDiag = com.touchlink.android.agent.ScopedCustomerVerificationCoordinator.buildScopedDiagLogLine(
+            debugBuild = true,
+            eventName = "scoped_manual_step_diag",
+            attemptStage = ContinuityProofStage.NEED_PRIVATE_CHAT,
+            resultStage = ContinuityProofStage.INVALIDATED,
+            errorCode = unknownSecret,
+            diagnosticDetail = "chat_detail=$unknownSecret",
+        )!!
+        assertTrue(sanitizedUnknownDiag, sanitizedUnknownDiag.contains("code=OTHER_STEP_FAILURE"))
+        assertTrue(sanitizedUnknownDiag, sanitizedUnknownDiag.contains("guard_detail=OTHER_STEP_FAILURE"))
+        assertFalse(sanitizedUnknownDiag, sanitizedUnknownDiag.contains(unknownSecret))
+
         val allDiags = listOf(
             meProfileAction, meChatInput, meMenuBubble, upperDiag, otherDiag, lowConfDiag,
             emptyChatDiag, ambiguousChatDiag, lowConfChatDiag, infoDiag, profileFormatDiag,
+            bubbleOnlyChatDiag, inputOnlyChatDiag, unknownChatDiag, unknownInfoDiag, unknownProfileDiag,
+            sanitizedUnknownDiag,
         )
         for (d in allDiags) {
             assertFalse(d, d.contains(sensitiveWxid))
