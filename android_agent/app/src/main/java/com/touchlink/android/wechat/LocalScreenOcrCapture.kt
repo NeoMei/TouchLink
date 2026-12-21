@@ -150,30 +150,97 @@ object LocalScreenOcrCapture {
         )
     }
 
+    internal class SingleFrameCaptureState<T> {
+        private val lock = Any()
+        @Volatile
+        private var closed: Boolean = false
+        @Volatile
+        private var captured: T? = null
+
+        fun isClosed(): Boolean = closed
+
+        fun hasCaptured(): Boolean = captured != null
+
+        inline fun withAcceptLock(block: (canAccept: Boolean) -> Unit) {
+            synchronized(lock) {
+                block(!closed && captured == null)
+            }
+        }
+
+        fun tryStore(frame: T, onDiscard: (T) -> Unit): Boolean = synchronized(lock) {
+            if (closed || captured != null) {
+                onDiscard(frame)
+                false
+            } else {
+                captured = frame
+                true
+            }
+        }
+
+        fun closeAndTake(): T? = synchronized(lock) {
+            closed = true
+            val out = captured
+            captured = null
+            out
+        }
+
+        fun closeAndDiscard(onDiscard: (T) -> Unit) {
+            val leftover = synchronized(lock) {
+                closed = true
+                val cur = captured
+                captured = null
+                cur
+            }
+            if (leftover != null) {
+                onDiscard(leftover)
+            }
+        }
+    }
+
     internal fun isNearlyBlackOrBlankPixels(pixels: IntArray, width: Int, height: Int): Boolean {
         if (width <= 0 || height <= 0) return true
         val totalLong = width.toLong() * height.toLong()
         if (totalLong <= 0L || pixels.size.toLong() < totalLong) return true
-        val stepX = max(1, width / 10)
-        val stepY = max(1, height / 12)
-        var sum = 0L
-        var count = 0
+        val stepX = max(1, minOf(2, width / 16))
+        val stepY = max(1, minOf(2, height / 16))
+        var totalSamples = 0
+        var opaqueCount = 0
+        var opaqueLumaSum = 0L
+        var brightSamples = 0
+        var activeRows = 0
         var y = stepY / 2
         while (y < height) {
             var x = stepX / 2
             val rowBase = y * width
+            var rowBright = 0
             while (x < width) {
                 val p = pixels[rowBase + x]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                sum += (r + g + b) / 3
-                count++
+                val a = (p ushr 24) and 0xFF
+                if (a >= 16) {
+                    opaqueCount++
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val luma = (r * 299 + g * 587 + b * 114) / 1000
+                    opaqueLumaSum += luma
+                    if (luma >= 28) {
+                        brightSamples++
+                        rowBright++
+                    }
+                }
+                totalSamples++
                 x += stepX
+            }
+            if (rowBright >= 2) {
+                activeRows++
             }
             y += stepY
         }
-        return count <= 0 || (sum / count) < 4L
+        if (totalSamples <= 0 || opaqueCount == 0) return true
+        if (opaqueCount.toLong() * 10L < totalSamples.toLong()) return true
+        if ((opaqueLumaSum / totalSamples) >= 4L) return false
+        val minBrightSamples = max(24, totalSamples / 2000)
+        return !(brightSamples >= minBrightSamples && activeRows >= 2)
     }
 
     internal fun classifyCaptureTimeoutOutcome(
@@ -289,14 +356,12 @@ object LocalScreenOcrCapture {
         var projection: MediaProjection? = null
         var reader: ImageReader? = null
         var virtualDisplay: VirtualDisplay? = null
-        val capturedRef = AtomicReference<Triple<Bitmap, Int, Int>?>(null)
-        val closed = AtomicBoolean(false)
+        val captureState = SingleFrameCaptureState<Triple<Bitmap, Int, Int>>()
         val projectionStoppedUnexpectedly = AtomicBoolean(false)
         val availableFrames = AtomicInteger(0)
         val decodedFrames = AtomicInteger(0)
         val blankFrames = AtomicInteger(0)
         val decodeFailures = AtomicInteger(0)
-        val captureLock = Any()
 
         try {
             val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -309,7 +374,7 @@ object LocalScreenOcrCapture {
 
             mp.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
-                    if (!closed.get() && capturedRef.get() == null) {
+                    if (!captureState.isClosed() && !captureState.hasCaptured()) {
                         projectionStoppedUnexpectedly.set(true)
                     }
                     logSafeCaptureTelemetry(
@@ -326,16 +391,16 @@ object LocalScreenOcrCapture {
             val imgReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
             reader = imgReader
             imgReader.setOnImageAvailableListener({ r ->
-                synchronized(captureLock) {
-                    if (closed.get() || capturedRef.get() != null) return@setOnImageAvailableListener
-                    val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
+                captureState.withAcceptLock { canAccept ->
+                    if (!canAccept) return@withAcceptLock
+                    val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@withAcceptLock
                     availableFrames.incrementAndGet()
                     var bmp: Bitmap? = null
                     try {
                         val planes = img.planes
                         if (planes.isEmpty()) {
                             decodeFailures.incrementAndGet()
-                            return@setOnImageAvailableListener
+                            return@withAcceptLock
                         }
                         val plane = planes[0]
                         val frameW = if (img.width > 0) img.width else w
@@ -351,19 +416,19 @@ object LocalScreenOcrCapture {
                         val pixels = decoded.pixels
                         if (!decoded.ok || pixels == null) {
                             decodeFailures.incrementAndGet()
-                            return@setOnImageAvailableListener
+                            return@withAcceptLock
                         }
                         decodedFrames.incrementAndGet()
                         if (isNearlyBlackOrBlankPixels(pixels, frameW, frameH)) {
                             blankFrames.incrementAndGet()
-                            return@setOnImageAvailableListener
+                            return@withAcceptLock
                         }
-                        if (closed.get()) {
-                            return@setOnImageAvailableListener
+                        if (captureState.isClosed()) {
+                            return@withAcceptLock
                         }
                         bmp = Bitmap.createBitmap(pixels, frameW, frameH, Bitmap.Config.ARGB_8888)
-                        if (closed.get() || !capturedRef.compareAndSet(null, Triple(bmp, frameW, frameH))) {
-                            bmp.recycle()
+                        captureState.tryStore(Triple(bmp, frameW, frameH)) { rejected ->
+                            runCatching { if (!rejected.first.isRecycled) rejected.first.recycle() }
                         }
                     } catch (_: Throwable) {
                         decodeFailures.incrementAndGet()
@@ -386,14 +451,19 @@ object LocalScreenOcrCapture {
             )
 
             val deadline = System.currentTimeMillis() + timeoutMs
-            while (capturedRef.get() == null &&
+            while (!captureState.hasCaptured() &&
                 !projectionStoppedUnexpectedly.get() &&
                 System.currentTimeMillis() < deadline
             ) {
                 delay(60L)
             }
-            coroutineContext.ensureActive()
-            val captured = capturedRef.getAndSet(null)
+            val captured = captureState.closeAndTake()
+            if (!coroutineContext.isActive) {
+                captured?.first?.let { leftover ->
+                    runCatching { if (!leftover.isRecycled) leftover.recycle() }
+                }
+                coroutineContext.ensureActive()
+            }
             if (captured == null) {
                 val (errCode, errReason) = classifyCaptureTimeoutOutcome(
                     availableFrames = availableFrames.get(),
@@ -413,10 +483,6 @@ object LocalScreenOcrCapture {
                 throw OcrCaptureException(errCode, errReason)
             }
             val (finalBmp, finalW, finalH) = captured
-            if (!coroutineContext.isActive) {
-                runCatching { if (!finalBmp.isRecycled) finalBmp.recycle() }
-                coroutineContext.ensureActive()
-            }
             logSafeCaptureTelemetry(
                 statusCode = "OCR_FRAME_OK",
                 availableFrames = availableFrames.get(),
@@ -427,14 +493,13 @@ object LocalScreenOcrCapture {
             )
             Triple(finalBmp, finalW, finalH)
         } finally {
-            closed.set(true)
+            captureState.closeAndDiscard { leftover ->
+                runCatching { if (!leftover.first.isRecycled) leftover.first.recycle() }
+            }
             runCatching { virtualDisplay?.release() }
-            synchronized(captureLock) {
+            captureState.withAcceptLock {
                 runCatching { reader?.setOnImageAvailableListener(null, null) }
                 runCatching { reader?.close() }
-                capturedRef.getAndSet(null)?.first?.let { leftover ->
-                    runCatching { if (!leftover.isRecycled) leftover.recycle() }
-                }
             }
             runCatching { projection?.stop() }
             runCatching { thread.quitSafely() }

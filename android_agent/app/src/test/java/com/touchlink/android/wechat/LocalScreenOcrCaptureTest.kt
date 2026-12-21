@@ -139,11 +139,84 @@ class LocalScreenOcrCaptureTest {
         assertTrue(hdRes.ok)
         assertEquals(hdW * hdH, hdRes.pixels!!.size)
         assertEquals(0xFF123456.toInt(), hdRes.pixels!![hdW * hdH - 1])
-        assertFalse(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(hdRes.pixels!!, hdW, hdH).let {
-            val nonBlack = hdRes.pixels!!.copyOf()
-            nonBlack[(hdH / 2) * hdW + (hdW / 2)] = 0xFFFFFFFF.toInt()
-            false
-        })
+        assertTrue(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(hdRes.pixels!!, hdW, hdH))
+        val nonBlack = IntArray(hdW * hdH) { 0xFF000000.toInt() }
+        for (y in 200..400) {
+            val rowBase = y * hdW
+            for (x in 100..500) {
+                nonBlack[rowBase + x] = 0xFFFFFFFF.toInt()
+            }
+        }
+        assertFalse(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(nonBlack, hdW, hdH))
+    }
+
+    @Test
+    fun darkScreenWithSparseBrightTextPassesWhileTransparentBrightAndBlackNoiseAreRejected() {
+        val w = 1080
+        val h = 2376
+
+        val darkWithText = IntArray(w * h) { 0xFF000000.toInt() }
+        for (y in listOf(232, 336, 630, 1032)) {
+            for (dx in 0..7) {
+                val x0 = 180 + dx * 52
+                for (j in y..y + 36) {
+                    for (i in x0..x0 + 32) {
+                        if (i - x0 in listOf(0, 1, 2, 26, 27, 28) || j - y in listOf(0, 1, 2, 18, 19, 20, 34, 35, 36)) {
+                            darkWithText[j * w + i] = -1
+                        }
+                    }
+                }
+            }
+        }
+        assertFalse(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(darkWithText, w, h))
+
+        val transparentBright = IntArray(w * h) { 0x00FFFFFF }
+        assertTrue(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(transparentBright, w, h))
+
+        val smallTransparentBright = IntArray(100 * 120) { 0x00FFFFFF }
+        assertTrue(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(smallTransparentBright, 100, 120))
+
+        val blackWithNoise = IntArray(w * h) { 0xFF000000.toInt() }
+        for (k in 0 until 40) {
+            val nx = (k * 97 + 13) % w
+            val ny = (k * 173 + 29) % h
+            blackWithNoise[ny * w + nx] = 0xFFFFFFFF.toInt()
+        }
+        assertTrue(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(blackWithNoise, w, h))
+
+        val smallBlackWithNoise = IntArray(100 * 120) { 0xFF010101.toInt() }
+        smallBlackWithNoise[10 * 100 + 20] = 0xFFFFFFFF.toInt()
+        smallBlackWithNoise[55 * 100 + 70] = 0xFFFFFFFF.toInt()
+        assertTrue(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(smallBlackWithNoise, 100, 120))
+    }
+
+    @Test
+    fun singleFrameCaptureStateAllowsOnlyOneHandoffAndClosesOnTimeoutOrCancel() {
+        val state = LocalScreenOcrCapture.SingleFrameCaptureState<String>()
+        val discarded = mutableListOf<String>()
+
+        assertTrue(state.tryStore("frame1") { discarded.add(it) })
+        assertFalse(state.tryStore("frame2") { discarded.add(it) })
+        assertEquals(listOf("frame2"), discarded)
+
+        assertEquals("frame1", state.closeAndTake())
+        assertTrue(state.isClosed())
+        assertNull(state.closeAndTake())
+        assertFalse(state.tryStore("frame3") { discarded.add(it) })
+        assertEquals(listOf("frame2", "frame3"), discarded)
+
+        var callbackRanAfterClose = false
+        state.withAcceptLock { canAccept ->
+            if (canAccept) callbackRanAfterClose = true
+        }
+        assertFalse(callbackRanAfterClose)
+
+        val cancelState = LocalScreenOcrCapture.SingleFrameCaptureState<String>()
+        assertTrue(cancelState.tryStore("pending") { discarded.add(it) })
+        cancelState.closeAndDiscard { discarded.add(it) }
+        assertTrue(cancelState.isClosed())
+        assertNull(cancelState.closeAndTake())
+        assertEquals(listOf("frame2", "frame3", "pending"), discarded)
     }
 
     @Test
