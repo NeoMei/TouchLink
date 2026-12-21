@@ -40,6 +40,7 @@ from app.services.wechat_cs_channel import (
     WECHAT_PACKAGE,
     append_channel_event,
     apply_customer_takeover_or_release,
+    assert_reconcile_obs_source_and_isolation,
     cancel_stale_outbound_for_binding,
     evaluate_subscription_wechat_login_state,
     execute_idempotent_outbound_send,
@@ -76,7 +77,6 @@ from app.services.wechat_cs_superbots import (
 )
 from app.services.wechat_ui_locator import (
     device_exec_lock,
-    find_dual_app_choice,
     find_unread_candidates_from_a11y,
     unwrap_observation,
 )
@@ -2643,6 +2643,8 @@ class ChannelReconcileRequest(BaseModel):
 
 _SAFE_RECONCILE_PASSTHROUGH_CODES = frozenset({
     "DUAL_APP_CHOOSER_VISIBLE",
+    "WECHAT_SOURCE_UNKNOWN",
+    "WECHAT_ISOLATION_BLOCKED",
     "WS_SESSION_CHANGED",
     "BINDING_VERSION_MISMATCH",
     "CLONE_SLOT_MISMATCH",
@@ -2666,6 +2668,12 @@ def _safe_reconcile_error_detail(raw_msg: str) -> str:
     raw = str(raw_msg or "").strip()
     code, _, msg = raw.partition(":")
     code = code.strip()
+    if code == "WECHAT_SOURCE_UNKNOWN":
+        return "WECHAT_SOURCE_UNKNOWN: 检测到微信窗口来源不明，无法确认绑定主微信，保留待核对状态"
+    if code == "WECHAT_ISOLATION_BLOCKED":
+        return "WECHAT_ISOLATION_BLOCKED: 当前设备处于微信隔离阻断状态，无法确认绑定主微信，保留待核对状态"
+    if code == "DUAL_APP_CHOOSER_VISIBLE":
+        return "DUAL_APP_CHOOSER_VISIBLE: 检测到系统分身选择器，无法确认当前已打开的可信主微信，保留待核对状态"
     if code == "IN_APP_ACCOUNT_SWITCHED":
         return "IN_APP_ACCOUNT_SWITCHED: 检测到应用内微信账号与绑定客服不符，已阻断未读核对"
     if code == "CLONE_SLOT_MISMATCH":
@@ -2786,15 +2794,21 @@ async def reconcile_wechat_cs_channel_unread(
             probe_obs = unwrap_observation(probe_raw)
             obs_dict = probe_obs if isinstance(probe_obs, dict) else {}
 
-            if find_dual_app_choice(obs_dict, clone_slot=expected_slot) is not None:
-                raise RuntimeError(
-                    "DUAL_APP_CHOOSER_VISIBLE: 检测到系统分身选择器，无法确认当前已打开的可信主微信，请先停留在绑定主微信后重试"
-                )
+            try:
+                assert_reconcile_obs_source_and_isolation(obs_dict, sub=locked_sub, ws_hub=ws_hub)
+            except ValueError as exc:
+                raise RuntimeError(str(exc)) from exc
 
             obs_pkg = str(obs_dict.get("pkg") or obs_dict.get("package") or "").strip()
+            win_source = str(obs_dict.get("wechat_window_source") or "").strip().lower()
             obs_nodes = obs_dict.get("nodes")
             has_nodes = isinstance(obs_nodes, list) and len(obs_nodes) > 0
-            is_explicit_non_wechat = bool(obs_pkg) and obs_pkg != WECHAT_PACKAGE and has_nodes
+            is_explicit_non_wechat = (
+                bool(obs_pkg)
+                and obs_pkg != WECHAT_PACKAGE
+                and has_nodes
+                and win_source in ("", "non_wechat")
+            )
             if is_explicit_non_wechat:
                 _assert_same_ws_session()
                 await open_wechat_and_handle_clone(

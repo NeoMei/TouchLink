@@ -239,29 +239,133 @@ def _label(node: dict[str, Any]) -> str:
     return " ".join(p for p in parts if p)
 
 
+_WECHAT_HOME_PKG = "com.tencent.mm"
+_RESOLVER_PKG_MARKERS = ("com.oplus.resolver", "com.android.intentresolver", "resolver", "multiapp", "dualapp")
+_RESOLVER_ACTIVITY_MARKERS = ("multiappresolver", "oplusmultiappresolver", "resolveractivity", "chooseractivity", "multiapp", "dualapp")
+_CHAT_PREVIEW_EXCLUDE_MARKERS = ("未读", ":", "：", "?", "？", "!", "！", "。", "，", ",")
+_CHOOSER_PROMPT_LABELS = frozenset({"选择应用", "请选择要打开的应用", "选择要打开的应用", "应用分身", "打开方式"})
+_NON_HOME_TAB_EXCLUSIVE_LABELS = frozenset({
+    "设置",
+    "我的二维码",
+    "二维码名片",
+    "新的朋友",
+    "仅聊天的朋友",
+    "企业微信联系人",
+    "微信支付",
+    "扫一扫",
+    "摇一摇",
+    "看一看",
+    "搜一搜",
+})
+_NON_HOME_TAB_SECONDARY_LABELS = frozenset({
+    "服务",
+    "收藏",
+    "朋友圈",
+    "视频号",
+    "相册",
+    "卡包",
+    "表情",
+    "拍一拍",
+    "状态",
+    "群聊",
+    "标签",
+    "公众号",
+    "小程序",
+})
+
+
+def _obs_pkg_and_activity(obs: ObservationEnvelope | dict[str, Any] | None) -> tuple[str, str]:
+    unwrapped = unwrap_observation(obs)
+    if unwrapped is None:
+        return "", ""
+    if isinstance(unwrapped, ObservationEnvelope):
+        return (unwrapped.pkg or "").strip().lower(), (unwrapped.activity or "").strip().lower()
+    pkg = str(unwrapped.get("pkg") or unwrapped.get("package") or "").strip().lower()
+    act = str(unwrapped.get("activity") or "").strip().lower()
+    return pkg, act
+
+
+def _is_resolver_metadata(obs: ObservationEnvelope | dict[str, Any] | None) -> bool:
+    pkg_l, act_l = _obs_pkg_and_activity(obs)
+    if any(m in act_l for m in _RESOLVER_ACTIVITY_MARKERS):
+        return True
+    if any(m in pkg_l for m in _RESOLVER_PKG_MARKERS) and pkg_l != _WECHAT_HOME_PKG:
+        return True
+    return False
+
+
+def _is_chat_detail_screen(nodes: list[dict[str, Any]]) -> bool:
+    for n in nodes:
+        cls_l = str(n.get("cls") or "").strip().lower()
+        txt = str(n.get("text") or "").strip()
+        if "edittext" in cls_l or txt in ("发送", "按住 说话"):
+            return True
+    return False
+
+
+def _is_compact_chooser_label(lb: str) -> bool:
+    clean = lb.strip()
+    if not clean or len(clean) > 20:
+        return False
+    return not any(m in clean for m in _CHAT_PREVIEW_EXCLUDE_MARKERS)
+
+
+def is_system_dual_app_chooser(
+    obs: ObservationEnvelope | dict[str, Any] | None,
+    clone_slot: str = "primary",
+) -> bool:
+    """Detects OS app/dual-app chooser dialogs without relying on chat previews or contact names."""
+    unwrapped = unwrap_observation(obs)
+    if isinstance(unwrapped, dict):
+        src = str(unwrapped.get("wechat_window_source") or "").strip().lower()
+        if src == "dual_app_chooser":
+            return True
+    if _is_resolver_metadata(unwrapped):
+        return True
+    if find_dual_app_choice(unwrapped, clone_slot=clone_slot) is not None:
+        return True
+    pkg_l, _ = _obs_pkg_and_activity(unwrapped)
+    if pkg_l != _WECHAT_HOME_PKG:
+        nodes, _, _ = _iter_nodes(unwrapped)
+        if 1 <= len(nodes) <= 10:
+            for n in nodes:
+                lb = _label(n).strip()
+                if lb in _CHOOSER_PROMPT_LABELS:
+                    return True
+    return False
+
+
 def find_dual_app_choice(
     obs: ObservationEnvelope | dict[str, Any] | None,
     clone_slot: str = "primary",
 ) -> tuple[int, int] | None:
     """Detects Android dual-app picker (ColorOS/MIUI/HarmonyOS) and returns normalized tap coords."""
+    pkg_l, _ = _obs_pkg_and_activity(obs)
+    is_resolver = _is_resolver_metadata(obs)
     nodes, sw, sh = _iter_nodes(obs)
+    if not is_resolver and pkg_l == _WECHAT_HOME_PKG:
+        if is_wechat_home_list(obs) or _is_chat_detail_screen(nodes):
+            return None
+
     raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
-    labels = [_label(n) for n in nodes]
-    has_wechat = any("微信" in lb for lb in labels)
-    has_clone = any(("分身" in lb or "双开" in lb or "应用分身" in lb) for lb in labels)
+    option_nodes: list[tuple[dict[str, Any], str]] = []
+    for n in nodes:
+        lb = _label(n)
+        if _is_compact_chooser_label(lb):
+            option_nodes.append((n, lb))
+
+    has_wechat = any("微信" in lb and "分身" not in lb and "双开" not in lb and len(lb) <= 12 for _, lb in option_nodes)
+    has_clone = any(("分身" in lb or "双开" in lb or "应用分身" in lb) and len(lb) <= 16 for _, lb in option_nodes)
     if not (has_wechat and has_clone):
         return None
 
-    for n in nodes:
-        lb = _label(n)
-        if not lb:
-            continue
+    for n, lb in option_nodes:
         c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
         if c is None:
             continue
-        if clone_slot == "clone" and ("分身" in lb or "双开" in lb):
+        if clone_slot == "clone" and ("分身" in lb or "双开" in lb) and len(lb) <= 16:
             return c
-        if clone_slot != "clone" and "微信" in lb and "分身" not in lb and "双开" not in lb and c[1] > 400:
+        if clone_slot != "clone" and "微信" in lb and "分身" not in lb and "双开" not in lb and len(lb) <= 12 and c[1] > 400:
             return c
 
     return (680, 820) if clone_slot == "clone" else (320, 820)
@@ -633,15 +737,32 @@ def is_wechat_home_list(obs: ObservationEnvelope | dict[str, Any] | None) -> boo
     raw_px = _uses_raw_pixel_bounds(nodes, sw, sh)
     has_bottom_nav = False
     has_contacts = False
+    secondary_hits: set[str] = set()
     for n in nodes:
         txt = str(n.get("text") or "").strip()
+        desc = str(n.get("desc") or "").strip()
+        full_lb = _label(n)
         c = _node_norm_center(n, sw, sh, raw_pixels=raw_px)
-        if c is None or c[1] < 860:
+        if c is not None and c[1] >= 860:
+            if txt == "微信":
+                has_bottom_nav = True
+            if txt in ("通讯录", "发现", "我"):
+                has_contacts = True
+                flags_l = {str(f).strip().lower() for f in (n.get("flags") or [])}
+                if n.get("selected") is True or "selected" in flags_l:
+                    return False
             continue
-        if txt == "微信":
-            has_bottom_nav = True
-        if txt in ("通讯录", "发现", "我"):
-            has_contacts = True
+        if c is not None and c[1] < 160 and txt in ("通讯录", "发现", "我"):
+            return False
+        if "未读" in full_lb:
+            continue
+        if txt in _NON_HOME_TAB_EXCLUSIVE_LABELS or desc in _NON_HOME_TAB_EXCLUSIVE_LABELS:
+            return False
+        for candidate in (txt, desc):
+            if candidate in _NON_HOME_TAB_SECONDARY_LABELS:
+                secondary_hits.add(candidate)
+    if len(secondary_hits) >= 2:
+        return False
     return has_bottom_nav and has_contacts
 
 
