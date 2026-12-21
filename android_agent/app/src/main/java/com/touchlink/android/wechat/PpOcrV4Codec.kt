@@ -9,6 +9,7 @@ internal object PpOcrV4Codec {
     const val MIN_PADDED_WIDTH = 320
     const val MAX_RESIZED_WIDTH = 640
     const val DEFAULT_CROP_EXPAND_RATIO = 0.12f
+    const val MAX_SECOND_PASS_LINES = 24
 
     fun computeExpandedCropRect(
         boundsNorm: IntArray,
@@ -42,8 +43,9 @@ internal object PpOcrV4Codec {
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
         cropRect: IntArray,
+        shouldAbort: () -> Boolean = { false },
     ): Pair<Int, FloatArray>? {
-        if (cropRect.size != 4 || widthPx <= 0 || heightPx <= 0) return null
+        if (shouldAbort() || cropRect.size != 4 || widthPx <= 0 || heightPx <= 0) return null
         val left = cropRect[0].coerceIn(0, widthPx - 1)
         val top = cropRect[1].coerceIn(0, heightPx - 1)
         val right = cropRect[2].coerceIn(left + 1, widthPx)
@@ -58,6 +60,7 @@ internal object PpOcrV4Codec {
         val tensor = FloatArray(3 * planeSize)
 
         for (dy in 0 until INPUT_HEIGHT) {
+            if (shouldAbort()) return null
             val srcYPos = ((dy + 0.5) * cropH / INPUT_HEIGHT - 0.5).coerceIn(0.0, (cropH - 1).toDouble())
             val y0 = top + srcYPos.toInt().coerceIn(0, cropH - 1)
             val y1 = (y0 + 1).coerceAtMost(bottom - 1)

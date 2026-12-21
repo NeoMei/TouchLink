@@ -5,6 +5,7 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import java.nio.FloatBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal class PpOcrV4LineVerifier private constructor(
     private val env: OrtEnvironment,
@@ -13,40 +14,79 @@ internal class PpOcrV4LineVerifier private constructor(
     private val dictionary: List<String>,
 ) : LocalScreenOcrCapture.SecondaryLineVerifier {
 
-    override suspend fun recognizeLine(
+    private val cancelLock = Any()
+    private val aborted = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
+    private var activeRunOptions: OrtSession.RunOptions? = null
+
+    override fun cancel() {
+        synchronized(cancelLock) {
+            aborted.set(true)
+            activeRunOptions?.let { opts ->
+                runCatching { opts.setTerminate(true) }
+            }
+        }
+    }
+
+    override fun recognizeLine(
         widthPx: Int,
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
         boundsNorm: IntArray,
     ): LocalScreenOcrCapture.SecondaryLineResult? {
+        if (aborted.get() || closed.get()) return null
         val cropRect = PpOcrV4Codec.computeExpandedCropRect(boundsNorm, widthPx, heightPx) ?: return null
         val (paddedW, tensorData) = PpOcrV4Codec.sampleAndEncodeBgrNchw(
             widthPx = widthPx,
             heightPx = heightPx,
             pixelReader = pixelReader,
             cropRect = cropRect,
+            shouldAbort = { aborted.get() || closed.get() },
         ) ?: return null
+        if (aborted.get() || closed.get()) return null
+
         val shape = longArrayOf(1L, 3L, PpOcrV4Codec.INPUT_HEIGHT.toLong(), paddedW.toLong())
         val inputTensor = OnnxTensor.createTensor(env, FloatBuffer.wrap(tensorData), shape)
-        return inputTensor.use { tensor ->
-            session.run(mapOf(inputName to tensor)).use { results ->
-                val outVal = if (results.size() > 0) results.get(0) else null
-                val outTensor = outVal as? OnnxTensor ?: return null
-                val outShape = outTensor.info.shape
-                if (outShape.size < 3) return null
-                val steps = outShape[1].toInt()
-                val vocab = outShape[2].toInt()
-                if (steps <= 0 || vocab <= 0) return null
-                val buf = outTensor.floatBuffer
-                val rawLogits = FloatArray(buf.remaining())
-                buf.get(rawLogits)
-                PpOcrV4Codec.decodeCtcGreedy(rawLogits, steps, vocab, dictionary)
+        val runOptions = OrtSession.RunOptions()
+        return try {
+            inputTensor.use { tensor ->
+                val runAllowed = synchronized(cancelLock) {
+                    if (aborted.get() || closed.get()) {
+                        false
+                    } else {
+                        activeRunOptions = runOptions
+                        true
+                    }
+                }
+                if (!runAllowed) return null
+                session.run(mapOf(inputName to tensor), runOptions).use { results ->
+                    if (aborted.get() || closed.get()) return null
+                    val outVal = if (results.size() > 0) results.get(0) else null
+                    val outTensor = outVal as? OnnxTensor ?: return null
+                    val outShape = outTensor.info.shape
+                    if (outShape.size < 3) return null
+                    val steps = outShape[1].toInt()
+                    val vocab = outShape[2].toInt()
+                    if (steps <= 0 || vocab <= 0) return null
+                    val buf = outTensor.floatBuffer
+                    val rawLogits = FloatArray(buf.remaining())
+                    buf.get(rawLogits)
+                    PpOcrV4Codec.decodeCtcGreedy(rawLogits, steps, vocab, dictionary)
+                }
             }
+        } finally {
+            synchronized(cancelLock) {
+                activeRunOptions = null
+            }
+            runCatching { runOptions.close() }
         }
     }
 
     override fun close() {
-        runCatching { session.close() }
+        if (closed.compareAndSet(false, true)) {
+            cancel()
+            runCatching { session.close() }
+        }
     }
 
     companion object {
