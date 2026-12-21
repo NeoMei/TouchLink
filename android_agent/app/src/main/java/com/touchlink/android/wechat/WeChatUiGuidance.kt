@@ -1,6 +1,46 @@
 package com.touchlink.android.wechat
 
+internal data class VerificationReceipt(val title: String, val hint: String) {
+    val message: String get() = "$title · $hint"
+}
+
 internal object WeChatUiGuidance {
+    // Only fixed labels may reach a toast, notification, or the last-attempt card.
+    fun verificationReceipt(step: String, code: String): VerificationReceipt {
+        if (code.isBlank()) {
+            when (step) {
+                "need_private_chat" -> return VerificationReceipt("主号核验通过", "去目标单聊点核验")
+                "need_contact_profile" -> return VerificationReceipt("单聊核验通过", "点对方头像再核验")
+                "verified" -> return VerificationReceipt("已核联系人", "等待服务端确认")
+                "confirmed" -> return VerificationReceipt("服务端已确认", "回单聊点接待")
+            }
+        }
+        val hint = when (code) {
+            "SERVER_UNCONFIRMED" -> return VerificationReceipt("服务端未确认", "请检查连接和绑定")
+            "NOT_ME_TAB_SCREEN" -> "未识别出我页"
+            "OCR_BLANK_FRAME" -> "黑屏，请查共享保护"
+            "OCR_CONSENT_CANCELLED" -> return VerificationReceipt("核验已取消", "可重新点核验")
+            "OCR_TEXT_EMPTY" -> "未读到文字，请重试"
+            "OCR_LOW_CONFIDENCE" -> "识字不清，请重试"
+            "OCR_ME_TAB_NOT_FOUND" -> "未读到我页账号"
+            "WINDOW_CONTEXT_CHANGED", "WECHAT_PRIMARY_UNVERIFIED" -> "回我页重新核验"
+            "IN_APP_ACCOUNT_SWITCHED", "IN_APP_ACCOUNT_SWITCH_UI", "WECHAT_ACCOUNT_CHANGED" -> "请切回绑定的主号"
+            "WECHAT_ID_UNCONFIGURED" -> "请先绑定主微信"
+            "A11Y_DISABLED" -> "请开启无障碍"
+            "SCREEN_LOCKED" -> "解锁后重试"
+            "NOT_IN_WECHAT" -> "请切回主微信"
+            "CLONE_WINDOW_FORBIDDEN", "DUAL_APP_CHOOSER_ACTIVE" -> "不支持分身微信"
+            "NOT_CONTACT_PROFILE_PAGE" -> "请打开对方资料"
+            "CHAT_TITLE_MISMATCH", "NOT_IN_PRIVATE_CHAT", "PRIVATE_CHAT_ANCHOR_MISSING" -> "请打开指定单聊"
+            "GROUP_CHAT_FORBIDDEN" -> "群聊无法核验"
+            "OCR_NO_FRAME", "OCR_FRAME_TIMEOUT" -> "未收到共享画面"
+            "OCR_FRAME_DECODE_FAILED" -> "画面解码失败"
+            "WECHAT_SOURCE_UNKNOWN" -> "请单独打开主微信"
+            else -> "请查看灵指核验详情"
+        }
+        return VerificationReceipt("核验失败", hint)
+    }
+
 
     // The floating control has only one short subtitle. Describe the next
     // action without interpolating names, account identifiers or chat text.
@@ -8,7 +48,7 @@ internal object WeChatUiGuidance {
         "OCR_TEXT_EMPTY" -> "未读到文字，请重试"
         "OCR_LOW_CONFIDENCE" -> "识字不清，请重试"
         "OCR_ME_TAB_NOT_FOUND" -> "未读到我页账号"
-        "NOT_ME_TAB_SCREEN" -> "请打开主微信我页"
+        "NOT_ME_TAB_SCREEN" -> "未识别出我页"
         "WINDOW_CONTEXT_CHANGED" -> "核验中断，回我页重验"
         "IN_APP_ACCOUNT_SWITCHED", "WECHAT_ACCOUNT_CHANGED" -> "请切回绑定的主号"
         "CHAT_TITLE_MISMATCH" -> "请打开指定私聊"

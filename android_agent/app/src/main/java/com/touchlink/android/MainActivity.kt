@@ -435,6 +435,7 @@ private fun MainScreen(
     val wechatContactStableId by AgentRuntime.wechatContactStableId.collectAsState()
     val wechatContactDisplayName by AgentRuntime.wechatContactDisplayName.collectAsState()
     val wechatContactVerifyStatus by AgentRuntime.wechatContactVerifyStatus.collectAsState()
+    val lastVerificationReceipt by AgentRuntime.lastVerificationReceipt.collectAsState()
     val wechatContactServerConfirmed by AgentRuntime.wechatContactServerConfirmed.collectAsState()
     val wechatLiveStatus by AgentRuntime.wechatLiveStatus.collectAsState()
     val wechatLiveStatusText by AgentRuntime.wechatLiveStatusText.collectAsState()
@@ -844,6 +845,14 @@ private fun MainScreen(
                             ) {
                                 Text(managedBtnLabel, fontSize = 11.5.sp, maxLines = 1, softWrap = false)
                             }
+                        }
+                        if (lastVerificationReceipt.isNotBlank()) {
+                            Text(
+                                text = "上次核验  $lastVerificationReceipt",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TouchLinkColors.InkPrimary,
+                            )
                         }
                         Text(
                             text = managedNextStep,
