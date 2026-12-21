@@ -320,6 +320,7 @@ object WeChatChatBackfillVerifier {
     private val NON_TEXT_PLACEHOLDERS = setOf("[图片]", "[语音]", "[视频]", "[文件]", "[动画表情]", "[位置]", "[名片]", "[链接]")
     private val ME_TAB_LANDMARKS = setOf("服务", "支付", "收藏", "朋友圈", "卡包", "表情", "设置", "Services", "Pay", "Favorites", "Moments", "Settings")
     private val ME_TAB_EXCLUSIVE_LANDMARKS = setOf("服务", "支付", "卡包", "表情", "设置", "Services", "Pay", "Settings")
+    private val HOME_TAB_SLOTS = listOf("微信", "通讯录", "发现", "我")
     private val CHAT_INPUT_OCR_CHROME = setOf("发送", "Send", "按住 说话", "Hold to Talk", "切换到按住说话", "切换到键盘", "更多功能按钮")
     private val NON_CHAT_HEADER_TITLES = setOf(
         "设置",
@@ -453,6 +454,32 @@ object WeChatChatBackfillVerifier {
         return false
     }
 
+    // A single grey chevron at the sampler's far edge is not a chat canvas.
+    // Only consider re-sampling known rows on a home tab with a visible ID label.
+    internal fun meMenuRows(blocks: List<OcrLineBlock>): Set<OcrLineBlock> {
+        val lines = blocks.filter { it.boundsNorm.size == 4 }
+        if (lines.none { it.boundsNorm[1] < 300 && WECHAT_ID_LABEL_PREFIX_REGEX.matches(it.text.trim()) }) {
+            return emptySet()
+        }
+        val tabs = lines.mapNotNull { line ->
+            val b = line.boundsNorm
+            val slot = HOME_TAB_SLOTS.indexOf(line.text.trim())
+            if (slot >= 0 && b[1] >= 860 && abs((b[0] + b[2]) / 2 - (125 + slot * 250)) <= 95 &&
+                hasCorroboratedTextConfidence(line)
+            ) slot else null
+        }.toSet()
+        if (tabs.size < 2) return emptySet()
+        val rows = lines.filter { line ->
+            val b = line.boundsNorm
+            b[0] in 80..235 && b[2] <= 510 && b[1] in 205..850 &&
+                line.text.trim() in ME_TAB_LANDMARKS && hasCorroboratedTextConfidence(line)
+        }
+        if (rows.map { it.text.trim() }.distinct().size < 2 ||
+            rows.none { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS }
+        ) return emptySet()
+        return rows.toSet()
+    }
+
     private fun hasChatContextOcr(blocks: List<OcrLineBlock>): Boolean {
         if (blocks.any { it.hasBubbleContainerProof }) return true
         if (blocks.any { isChatInputOcrChromeBlock(it) }) return true
@@ -527,6 +554,18 @@ object WeChatChatBackfillVerifier {
             return "DUAL_APP_CHOOSER_ACTIVE" to "本机识字检测到系统分身选择界面，已禁止读取分身或未核验槽位"
         }
         return null
+    }
+
+    // Diagnostic categories only. Never log the sampled text, coordinates or ID.
+    internal fun meTabRejectionCode(blocks: List<OcrLineBlock>): String = when {
+        blocks.any {
+            (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: it.text.trim()) in PROFILE_ACTION_LANDMARKS
+        } -> "PROFILE_ACTION"
+        blocks.any { isChatInputOcrChromeBlock(it) } -> "CHAT_INPUT"
+        blocks.any { it.hasBubbleContainerProof && it.text.trim() in ME_TAB_LANDMARKS } -> "MENU_BUBBLE"
+        blocks.any { it.hasBubbleContainerProof } -> "BUBBLE"
+        hasChatContextOcr(blocks) -> "CHAT_HEADER"
+        else -> "MISSING_LANDMARKS"
     }
 
     fun verifyMeTabFromOcr(

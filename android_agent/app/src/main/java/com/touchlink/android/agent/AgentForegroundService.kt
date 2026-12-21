@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.touchlink.android.MainActivity
@@ -434,12 +435,12 @@ class AgentForegroundService : Service() {
         val svc = AgentAccessibilityService.instance
         if (svc == null) {
             val msg = "请先开启无障碍服务，再使用单次本机识字"
-            reportOcrLaunchError(ocrMode, msg)
+            reportOcrLaunchError(ocrMode, msg, "A11Y_DISABLED")
             return
         }
         if (!svc.isDeviceInteractiveAndUnlocked()) {
             val msg = "屏幕已锁定或熄屏，请解锁后再执行本机识字"
-            reportOcrLaunchError(ocrMode, msg)
+            reportOcrLaunchError(ocrMode, msg, "SCREEN_LOCKED")
             return
         }
         val pre = svc.evaluateOcrWindowPrecondition()
@@ -496,7 +497,7 @@ class AgentForegroundService : Service() {
                 AgentRuntime.setWechatContactVerifyStatus(
                     WeChatPrivacySanitizer.redactStrictWeChatMessage(formattedMsg)
                 )
-                reportVerifyOverlay(formattedMsg)
+                showVerificationReceipt("blocked", resolvedCode)
             }
             "live_baseline", "live_increment" -> {
                 val res = com.touchlink.android.wechat.LiveReceptionStepResult(
@@ -539,6 +540,7 @@ class AgentForegroundService : Service() {
             reportVerifyOverlay("正在本机识字")
         }
 
+        val previousReceipt = AgentRuntime.lastVerificationReceipt.value
         scope.launch {
             try {
                 var capturedPreWinId = -1
@@ -655,6 +657,10 @@ class AgentForegroundService : Service() {
                         windowInput = windowInput,
                         explicitOneTimeUserConsent = true,
                     )
+                    if (!res.ok) showVerificationReceipt(res.step, res.errorCode)
+                    if (res.errorCode == "NOT_ME_TAB_SCREEN") {
+                        AgentRuntime.log("VFY", "我页判定 code=${WeChatChatBackfillVerifier.meTabRejectionCode(blocks)}")
+                    }
                     AgentRuntime.log("VFY", "单次核验 step=${res.step} code=${res.errorCode.ifBlank { "OK" }}")
                     return@launch
                 }
@@ -748,8 +754,12 @@ class AgentForegroundService : Service() {
             } finally {
                 // Drop elevated MediaProjection foreground type immediately once one-shot frame is disposed
                 val activeSettings = SettingsStore(this@AgentForegroundService).load()
+                val receipt = AgentRuntime.lastVerificationReceipt.value
+                val standby = if (AgentRuntime.remoteActive.value) "服务已连接 (${activeSettings.deviceId})" else "微信实时接待就绪"
                 startInForeground(
-                    content = if (AgentRuntime.remoteActive.value) "服务已连接 (${activeSettings.deviceId})" else "微信实时接待就绪",
+                    content = if (ocrMode == "verify_step" && receipt.isNotBlank() && receipt != previousReceipt) {
+                        "上次核验  $receipt"
+                    } else standby,
                     withMediaProjection = capture.isActive(),
                 )
             }
@@ -871,6 +881,8 @@ class AgentForegroundService : Service() {
     }
 
     private fun runContactVerificationStep() {
+        AgentRuntime.log("VFY", "核验点击")
+        reportVerifyOverlay("正在检查当前页面")
         val settings = SettingsStore(this).load()
         WeChatIsolationController.syncSettings(settings)
         scope.launch {
@@ -878,20 +890,20 @@ class AgentForegroundService : Service() {
             if (svc == null) {
                 val msg = "请先开启无障碍服务后再核验微信联系人"
                 AgentRuntime.setWechatContactVerifyStatus(msg)
-                reportVerifyOverlay(msg)
+                showVerificationReceipt("blocked", "A11Y_DISABLED")
                 return@launch
             }
             if (!svc.isDeviceInteractiveAndUnlocked()) {
                 val msg = "SCREEN_LOCKED: 屏幕已锁定或熄屏，请解锁后重试"
                 AgentRuntime.setWechatContactVerifyStatus(msg)
-                reportVerifyOverlay(msg)
+                showVerificationReceipt("blocked", "SCREEN_LOCKED")
                 return@launch
             }
             val (windowInput, decision) = svc.captureRawWeChatTreeForUserBackfill()
             if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg)) {
                 val msg = "请先切到主微信窗口，再点击悬浮条「核验」"
                 AgentRuntime.setWechatContactVerifyStatus(msg)
-                reportVerifyOverlay(msg)
+                showVerificationReceipt("blocked", "NOT_IN_WECHAT")
                 return@launch
             }
             val needsOcr = WeChatIsolationController.needsVerificationOcr(windowInput, decision)
@@ -906,12 +918,17 @@ class AgentForegroundService : Service() {
                 )
                 if (start.step == "blocked") {
                     WeChatIsolationController.updateContactRuntimeState(start)
-                    handleContactVerificationResult(start)
+                    showVerificationReceipt(start.step, start.errorCode)
                     return@launch
                 }
             }
             if (!needsOcr) {
-                WeChatIsolationController.onPassiveContactVerificationStep(windowInput)
+                val result = WeChatIsolationController.onPassiveContactVerificationStep(windowInput)
+                if (result == null) {
+                    showVerificationReceipt("blocked", "WECHAT_SOURCE_UNKNOWN")
+                } else if (!result.ok) {
+                    showVerificationReceipt(result.step, result.errorCode)
+                }
                 return@launch
             }
             AgentRuntime.log("VFY", "核验需要单次识字 primary=${decision.inAppAccountVerified}")
@@ -931,7 +948,7 @@ class AgentForegroundService : Service() {
             return
         }
         val sess = res.session ?: return
-        reportVerifyOverlay("已核联系人，待确认")
+        showVerificationReceipt("verified", "")
         val originSub = sess.subscriptionId.trim()
         val originVer = sess.bindingVersion?.takeIf { it > 0 }
         if (sess.managedProfileActive || originSub.isNotEmpty() || sess.bindingVersion != null) {
@@ -939,7 +956,8 @@ class AgentForegroundService : Service() {
                 payload.optString("subscription_id", "").trim() != originSub ||
                 com.touchlink.android.wechat.parsePositiveBindingVersion(payload, "binding_version") != originVer
             ) {
-                reportVerifyOverlay("BINDING_VERSION_REQUIRED: 缺少有效实例绑定快照，已拒绝降级上报联系人核验")
+                AgentRuntime.setWechatContactVerifyStatus("缺少有效实例绑定快照，无法上报联系人核验")
+                showVerificationReceipt("blocked", "SERVER_UNCONFIRMED")
                 return
             }
         }
@@ -974,13 +992,13 @@ class AgentForegroundService : Service() {
             if (!eval.ok) {
                 AgentRuntime.setWechatContactVerifyStatus(eval.reasonZh)
                 AgentRuntime.log("VFY", "联系人核验未获服务端确认 code=${eval.errorCode}")
-                reportVerifyOverlay(eval.reasonZh)
+                showVerificationReceipt("blocked", "SERVER_UNCONFIRMED")
                 return@launch
             }
             val okMsg = "联系人已核验并获服务端确认，下一步返回私聊后点「接待」"
             AgentRuntime.setWechatContactVerifyStatus(okMsg)
             AgentRuntime.log("VFY", "联系人核验已确认 role=${sess.role.liveWire()}")
-            reportVerifyOverlay("已确认，回私聊接待")
+            showVerificationReceipt("confirmed", "")
         }
     }
 
@@ -1138,17 +1156,26 @@ class AgentForegroundService : Service() {
         }
     }
 
-    private fun reportVerifyOverlay(msg: String) {
+    private fun showVerificationReceipt(step: String, code: String) {
+        val receipt = WeChatUiGuidance.verificationReceipt(step, code)
+        AgentRuntime.recordVerificationReceipt(receipt)
+        reportVerifyOverlay(receipt.hint, receipt.title)
+        mainHandler.post {
+            Toast.makeText(applicationContext, receipt.message, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun reportVerifyOverlay(msg: String, title: String = "联系人核验") {
         val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(msg)
         val render = overlayCoordinator.onReceptionUpdate(
-            title = "联系人核验",
+            title = title,
             subtitle = safeMsg,
             showBackfillActions = true,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
         ) ?: return
         mainHandler.post {
             applyOverlayRenderState(render)
-            updateNotif(render.subtitle.take(64))
+            updateNotif("${render.title} · ${render.subtitle}".take(64))
         }
     }
 

@@ -1726,3 +1726,350 @@ async def test_operator_receipt_redacted_12digit_name_budget_and_history_paginat
             assert db_handle is not None and db_handle.customer_name == raw_name
     finally:
         await phone.detach()
+
+
+@pytest.mark.asyncio
+async def test_issue_relay_handle_serial_lock_task_reentrancy_and_isolation():
+    from app.services.wechat_operator_relay import issue_relay_handle_serial_lock as serial
+
+    # 1. Same task reentrant + child task via create_task waits + different subscription runs in parallel
+    child_entered = asyncio.Event()
+    other_entered = asyncio.Event()
+    nested_entered = False
+    nested_exc_caught = False
+
+    async def same_sub_contender() -> None:
+        async with serial("sub_alpha"):
+            child_entered.set()
+
+    async def other_sub_worker() -> None:
+        async with serial("sub_beta"):
+            other_entered.set()
+
+    async with serial("sub_alpha"):
+        async with serial("sub_alpha"):
+            nested_entered = True
+        try:
+            async with serial("sub_alpha"):
+                raise ValueError("inner_boom")
+        except ValueError:
+            nested_exc_caught = True
+
+        child_task = asyncio.create_task(same_sub_contender())
+        other_task = asyncio.create_task(other_sub_worker())
+        await asyncio.sleep(0.05)
+
+        # Child task MUST NOT inherit parent's lock; other subscription MUST proceed in parallel
+        assert nested_entered is True
+        assert nested_exc_caught is True
+        assert not child_entered.is_set()
+        assert other_entered.is_set()
+
+    await asyncio.wait_for(child_task, timeout=1.0)
+    await asyncio.wait_for(other_task, timeout=1.0)
+    assert child_entered.is_set()
+
+    # 2. Holder exception releases lock for waiting task
+    after_exc_entered = asyncio.Event()
+
+    async def failing_holder() -> None:
+        async with serial("sub_exc"):
+            await asyncio.sleep(0.02)
+            raise RuntimeError("holder_failed")
+
+    async def waiter_after_exc() -> None:
+        async with serial("sub_exc"):
+            after_exc_entered.set()
+
+    h_exc = asyncio.create_task(failing_holder())
+    await asyncio.sleep(0.005)
+    w_exc = asyncio.create_task(waiter_after_exc())
+    with pytest.raises(RuntimeError, match="holder_failed"):
+        await h_exc
+    await asyncio.wait_for(w_exc, timeout=1.0)
+    assert after_exc_entered.is_set()
+
+    # 3. Holder cancellation releases lock; waiter cancellation does not corrupt ownership
+    holder_entered = asyncio.Event()
+    waiter_entered = asyncio.Event()
+    final_entered = asyncio.Event()
+
+    async def cancellable_holder() -> None:
+        async with serial("sub_cancel"):
+            holder_entered.set()
+            await asyncio.sleep(5.0)
+
+    async def cancellable_waiter() -> None:
+        async with serial("sub_cancel"):
+            waiter_entered.set()
+
+    async def final_waiter() -> None:
+        async with serial("sub_cancel"):
+            final_entered.set()
+
+    h_can = asyncio.create_task(cancellable_holder())
+    await asyncio.wait_for(holder_entered.wait(), timeout=1.0)
+    w_can = asyncio.create_task(cancellable_waiter())
+    await asyncio.sleep(0.02)
+    w_can.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await w_can
+    assert not waiter_entered.is_set()
+
+    h_can.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await h_can
+
+    w_final = asyncio.create_task(final_waiter())
+    await asyncio.wait_for(w_final, timeout=1.0)
+    assert final_entered.is_set()
+
+
+def test_issue_relay_handle_serial_lock_across_event_loops():
+    from app.services.wechat_operator_relay import issue_relay_handle_serial_lock as serial
+
+    async def _run_contended() -> None:
+        entered = asyncio.Event()
+
+        async def _contender() -> None:
+            async with serial("sub_loop_reuse"):
+                entered.set()
+
+        async with serial("sub_loop_reuse"):
+            t = asyncio.create_task(_contender())
+            await asyncio.sleep(0.02)
+            assert not entered.is_set()
+        await asyncio.wait_for(t, timeout=1.0)
+        assert entered.is_set()
+
+    asyncio.run(_run_contended())
+    asyncio.run(_run_contended())
+
+
+@pytest.mark.asyncio
+async def test_handle_operator_message_event_releases_subscription_lock_before_receipt_and_ack(relay_env, monkeypatch):
+    from app.services import wechat_operator_relay as relay
+
+    sub_id = relay_env["sub_id"]
+    db: DatabaseManager = relay_env["db"]
+    hub = relay_env["ws_hub"]
+    await _enable_simulated_operator(relay_env, allow_sim=True)
+
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        assert sub is not None
+        cust = WeChatCsCustomer(
+            subscription_id=sub_id,
+            user_id=sub.user_id,
+            customer_name="林女士",
+            customer_key="cust_lin_lock_order",
+            human_takeover=False,
+        )
+        session.add(cust)
+        await session.flush()
+        handle = await issue_relay_handle(session, sub=sub, customer_name="林女士", round_seq_hint=12)
+        assert handle.handle_code == "012"
+        await session.commit()
+
+    phone = _RoutingSimulatedAndroidWs(hub, "dev-cs-01")
+    await phone.attach()
+    try:
+        lock_key = f"{id(db)}:{sub_id}"
+        observed: list[tuple[str, bool]] = []
+        real_send_receipt = relay.send_operator_receipt
+
+        async def _assert_sub_lock_free(stage: str) -> None:
+            free = asyncio.Event()
+
+            async def _competitor() -> None:
+                async with relay.issue_relay_handle_serial_lock(lock_key):
+                    free.set()
+
+            t = asyncio.create_task(_competitor())
+            try:
+                await asyncio.wait_for(free.wait(), timeout=0.5)
+                observed.append((stage, True))
+            except asyncio.TimeoutError:
+                observed.append((stage, False))
+                t.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await t
+            else:
+                await t
+
+        async def _observed_receipt(*args, **kwargs):
+            await _assert_sub_lock_free("send_operator_receipt")
+            return await real_send_receipt(*args, **kwargs)
+
+        async def _observed_ack(_res: dict[str, Any]) -> None:
+            await _assert_sub_lock_free("ack_callback")
+
+        monkeypatch.setattr(relay, "send_operator_receipt", _observed_receipt)
+
+        commands = [
+            ("takeover", "接管 012", False, "cmd_order_tk_1"),
+            ("takeover_idem", "接管 012", False, "cmd_order_tk_2"),
+            ("history", "记录 012", False, "cmd_order_hist_1"),
+            ("reply", "回 012 收到，马上处理", False, "cmd_order_rep_1"),
+            ("release", "交还 012", False, "cmd_order_rel_1"),
+            ("bare_text_blocked", "没有短号的普通消息", False, "cmd_order_bare_1"),
+            ("unknown_command", "无效指令 012", False, "cmd_order_unk_1"),
+            ("quote_blocked", "引用消息测试", True, "cmd_order_quote_1"),
+        ]
+        for label, txt, is_quote, src_id in commands:
+            observed.clear()
+            res = await relay.handle_operator_message_event(
+                db,
+                hub,
+                sub_id=sub_id,
+                text=txt,
+                sender_display_name="王经理",
+                sender_wechat_id="wxid_wang_mgr",
+                device_id="dev-cs-01",
+                clone_slot="primary",
+                source_msg_id=src_id,
+                identity_confidence="simulated",
+                is_quote_reply=is_quote,
+                quoted_msg_id="q_1" if is_quote else "",
+                deliver_receipt_to_device=True,
+                ack_callback=_observed_ack,
+            )
+            assert observed == [("ack_callback", True), ("send_operator_receipt", True)], f"{label} held lock: {observed}"
+            assert res["receipt"]["delivery_status"] == "ui_displayed", f"{label} receipt failed: {res}"
+    finally:
+        await phone.detach()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_opposite_lock_order_notice_and_command_receipt_no_deadlock(relay_env, monkeypatch):
+    from app.services import wechat_operator_relay as relay
+    from app.services.wechat_ui_locator import device_exec_lock
+
+    sub_id = relay_env["sub_id"]
+    db: DatabaseManager = relay_env["db"]
+    hub = relay_env["ws_hub"]
+    await _enable_simulated_operator(relay_env, allow_sim=True)
+
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        assert sub is not None
+        cust = WeChatCsCustomer(
+            subscription_id=sub_id,
+            user_id=sub.user_id,
+            customer_name="林女士",
+            customer_key="cust_lin_opposite_order",
+            human_takeover=False,
+        )
+        session.add(cust)
+        await session.flush()
+        h1 = await issue_relay_handle(session, sub=sub, customer_name="林女士", round_seq_hint=15)
+        h2 = await issue_relay_handle(session, sub=sub, customer_name="林女士", round_seq_hint=16)
+        assert h1.handle_code == "015"
+        assert h2.handle_code == "016"
+        await session.commit()
+
+    phone = _RoutingSimulatedAndroidWs(hub, "dev-cs-01")
+    await phone.attach()
+    try:
+        # 1. Verify DB concurrency serialization is preserved on SQLite
+        db_lock_held = asyncio.Event()
+        release_db_lock = asyncio.Event()
+        cmd_finished_during_db_lock = False
+
+        async def _hold_sub_db_lock() -> None:
+            async with relay._locked_subscription_session(db, sub_id):
+                db_lock_held.set()
+                await release_db_lock.wait()
+
+        holder_task = asyncio.create_task(_hold_sub_db_lock())
+        await asyncio.wait_for(db_lock_held.wait(), timeout=2.0)
+
+        async def _run_serialized_cmd() -> dict[str, Any]:
+            nonlocal cmd_finished_during_db_lock
+            res = await relay.handle_operator_message_event(
+                db,
+                hub,
+                sub_id=sub_id,
+                text="接管 015",
+                sender_display_name="王经理",
+                sender_wechat_id="wxid_wang_mgr",
+                device_id="dev-cs-01",
+                clone_slot="primary",
+                source_msg_id="cmd_serial_check_015",
+                identity_confidence="simulated",
+                deliver_receipt_to_device=True,
+            )
+            cmd_finished_during_db_lock = not release_db_lock.is_set()
+            return res
+
+        cmd_serial_task = asyncio.create_task(_run_serialized_cmd())
+        await asyncio.sleep(0.05)
+        assert not cmd_serial_task.done()
+        release_db_lock.set()
+        await holder_task
+        cmd_serial_res = await asyncio.wait_for(cmd_serial_task, timeout=5.0)
+        assert cmd_finished_during_db_lock is False
+        assert cmd_serial_res["ok"] is True
+        assert cmd_serial_res["receipt"]["delivery_status"] == "ui_displayed"
+
+        # 2. Opposite lock order: notice holds device_exec_lock first, waits until command enters
+        # send_operator_receipt, then acquires subscription lock before finishing device RPC.
+        notice_entered_device_lock = asyncio.Event()
+        cmd_entered_receipt = asyncio.Event()
+        real_send_receipt = relay.send_operator_receipt
+        real_serial_hold = device_exec_lock.serial_hold
+
+        @relay.asynccontextmanager
+        async def _interleaved_serial_hold(device_id: str, owner: str):
+            async with real_serial_hold(device_id, owner):
+                if owner.startswith(f"op_receipt:{sub_id}:016"):
+                    notice_entered_device_lock.set()
+                    await asyncio.wait_for(cmd_entered_receipt.wait(), timeout=3.0)
+                yield
+
+        async def _observed_receipt(*args, **kwargs):
+            if kwargs.get("receipt_source_msg_id") == "rcpt:opsrc:" + sub_id + ":cmd_opp_015_hist:history:p1":
+                cmd_entered_receipt.set()
+            return await real_send_receipt(*args, **kwargs)
+
+        monkeypatch.setattr(device_exec_lock, "serial_hold", _interleaved_serial_hold)
+        monkeypatch.setattr(relay, "send_operator_receipt", _observed_receipt)
+
+        notice_task = asyncio.create_task(
+            relay.send_restricted_operator_notice(
+                db,
+                hub,
+                sub_id=sub_id,
+                kind="handoff_notice",
+                handle_code="016",
+                text="[016] 客户林女士新消息待接管",
+                client_request_id="notice_opp_016",
+                deliver_to_device=True,
+            )
+        )
+        await asyncio.wait_for(notice_entered_device_lock.wait(), timeout=3.0)
+
+        cmd_task = asyncio.create_task(
+            relay.handle_operator_message_event(
+                db,
+                hub,
+                sub_id=sub_id,
+                text="记录 015",
+                sender_display_name="王经理",
+                sender_wechat_id="wxid_wang_mgr",
+                device_id="dev-cs-01",
+                clone_slot="primary",
+                source_msg_id="cmd_opp_015_hist",
+                identity_confidence="simulated",
+                deliver_receipt_to_device=True,
+            )
+        )
+
+        notice_res, cmd_res = await asyncio.wait_for(asyncio.gather(notice_task, cmd_task), timeout=15.0)
+        assert notice_res["ok"] is True
+        assert notice_res["delivery_status"] == "ui_displayed"
+        assert cmd_res["ok"] is True
+        assert cmd_res["receipt"]["delivery_status"] == "ui_displayed"
+        assert cmd_res["receipt"]["error_code"] == ""
+    finally:
+        await phone.detach()
