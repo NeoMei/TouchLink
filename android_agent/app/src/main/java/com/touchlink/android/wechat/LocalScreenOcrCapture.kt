@@ -621,7 +621,7 @@ object LocalScreenOcrCapture {
     ): String =
         "status=$statusCode avail=$availableFrames decoded=$decodedFrames blank=$blankFrames decode_fail=$decodeFailures proj_stop=${if (projectionStopped) 1 else 0}"
 
-    private fun logSafeCaptureTelemetry(
+    internal fun logSafeCaptureTelemetry(
         statusCode: String,
         availableFrames: Int,
         decodedFrames: Int,
@@ -877,7 +877,7 @@ object LocalScreenOcrCapture {
         return recognizeOnDevice(crop, crop.width, crop.height, context, recheckMeId = false)
     }
 
-    private suspend fun recognizeOnDevice(
+    internal suspend fun recognizeOnDevice(
         bitmap: Bitmap,
         widthPx: Int,
         heightPx: Int,
