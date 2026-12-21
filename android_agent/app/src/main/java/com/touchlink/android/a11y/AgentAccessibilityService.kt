@@ -209,7 +209,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 val cls = event.className?.toString().orEmpty()
                 if (cls == WeChatInAppAccountDetector.ONE_SHOT_OCR_CONSENT_ACTIVITY) {
                     if (event.windowId > 0) {
-                        WeChatIsolationController.engine.noteOcrConsentActivityWindow(event.windowId, now)
+                        WeChatIsolationController.engine.noteOcrConsentActivityWindowIfUnregistered(event.windowId, now)
                     }
                     WeChatIsolationController.engine.onForegroundOrWindowChanged(
                         pkg = pkg,
@@ -1000,22 +1000,32 @@ class AgentAccessibilityService : AccessibilityService() {
         val rot = getDisplayRotationDegrees()
         val collected = collectInteractiveWindows(w, h)
         try {
-            val topMeta = collected.visibleMetas.firstOrNull()
-            if (WeChatIsolationController.engine.hasActiveOcrConsentSuspension(nowMs) &&
-                topMeta != null &&
-                (topMeta.pkg == OWN_PACKAGE || topMeta.pkg == "com.android.systemui")
-            ) {
+            val hasFocusedWeChat = collected.visibleMetas.any {
+                it.rootReadable && WeChatInAppAccountDetector.isWeChatPackage(it.pkg) && (it.isFocused || it.isActive)
+            }
+            val overlayMeta = collected.visibleMetas.firstOrNull()?.takeIf {
+                it.rootReadable && (it.pkg == OWN_PACKAGE || it.pkg == "com.android.systemui")
+            } ?: if (!hasFocusedWeChat) {
+                collected.visibleMetas.firstOrNull {
+                    it.rootReadable && (it.pkg == OWN_PACKAGE || it.pkg == "com.android.systemui") && (it.isFocused || it.isActive)
+                } ?: collected.visibleMetas.firstOrNull {
+                    it.rootReadable && (it.pkg == OWN_PACKAGE || it.pkg == "com.android.systemui")
+                }
+            } else {
+                null
+            }
+            if (WeChatIsolationController.engine.hasActiveOcrConsentSuspension(nowMs) && overlayMeta != null) {
                 val windowInput = WindowObservationInput(
-                    pkg = topMeta.pkg,
+                    pkg = overlayMeta.pkg,
                     activity = "",
-                    windowTitle = topMeta.windowTitle,
-                    windowId = topMeta.windowId,
+                    windowTitle = overlayMeta.windowTitle,
+                    windowId = overlayMeta.windowId,
                     nodeCount = 0,
                     nodes = emptyList(),
                     visibleWindows = collected.visibleMetas,
                     nowMs = nowMs,
                 )
-                val projControls = topMeta.pkg == "com.android.systemui" && hasProjectionControls(topMeta.windowId)
+                val projControls = overlayMeta.pkg == "com.android.systemui" && hasProjectionControls(overlayMeta.windowId)
                 val decision = WeChatIsolationController.engine.onWindowObservation(
                     windowInput,
                     projectionControlsPresent = projControls,
