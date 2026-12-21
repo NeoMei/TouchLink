@@ -652,4 +652,223 @@ class ScopedConsentPipelineTest {
         assertFalse(ctrlPreRes.ok)
         assertEquals("SCOPE_APP_SELECTOR_MISSING", ctrlPreRes.errorCode)
     }
+
+    @Test
+    fun singleInstanceOnNewIntentFreezesInFlightPromptPreventsLateResultCrossBindingAndNeverDropsIncomingRequest() {
+        WeChatIsolationController.applyManagedProfile(managedProfile(), baseSettings())
+        val scopedHandles = mutableListOf<ScopedConsentClaimHandle>()
+        WeChatIsolationController.setScopedConsentResultListener { scopedHandles += it }
+
+        // 1. Scoped A launched & in-flight waiting on system UI; incoming Scoped B arrives via onNewIntent
+        val (reqA, errA) = WeChatIsolationController.beginScopedConsentPrompt("f_si_a", 40L, subId, bindingVer, apiLevel = 34)
+        assertNull(errA)
+        val scopedCoordA = ScopedConsentActivityCoordinator(
+            isRequestActive = WeChatIsolationController::isScopedConsentPromptActive,
+            markUserChoiceLaunched = WeChatIsolationController::markScopedConsentUserChoiceLaunched,
+            prepareUserChoiceIntent = { fakeIntent() },
+            launchSystemConsent = { },
+            completeResult = { seq, nonce, fid, ep, sId, ver, code, data ->
+                WeChatIsolationController.completeScopedConsentPromptResult(seq, nonce, fid, ep, sId, ver, code, data, notifyListener = true)
+            },
+            cancelPrompt = { seq, nonce, fid, ep, sId, ver, code, msg ->
+                WeChatIsolationController.cancelScopedConsentPrompt(seq, nonce, fid, ep, sId, ver, code, msg, notifyListener = true)
+            },
+            onTerminalAbort = { _, _ -> },
+        )
+        val legacyCoordIdle = OneShotOcrConsentCoordinator(
+            isSessionActive = { false },
+            confirmWindowWithEngine = { _, _, _, _ -> false },
+            launchSystemConsent = { },
+            onAbortBeforeLaunch = { _, _ -> },
+        )
+        assertTrue(scopedCoordA.onCreate(reqA!!.promptSeq, reqA.promptNonce, "f_si_a", 40L, subId, bindingVer))
+        scopedCoordA.onAttachedToWindow()
+        assertEquals(ConfirmLaunchOutcome.LAUNCHED, scopedCoordA.tryConfirmAndLaunch(24))
+
+        // Service initiates B while A is still in-flight, and Android routes B to existing singleInstance Activity via onNewIntent
+        val (reqB, errB) = WeChatIsolationController.beginScopedConsentPrompt("f_si_b", 41L, subId, bindingVer, apiLevel = 34)
+        assertNull(errB)
+        var attachCancelled = 0
+        var hostFinished = 0
+        val legacyAborts = mutableListOf<String>()
+        val incomingLegacyRejections = mutableListOf<Pair<String, String>>()
+        val router1 = ConsentSingleInstanceRouter(
+            legacyCoordinator = legacyCoordIdle,
+            scopedCoordinator = scopedCoordA,
+            cancelPendingAttach = { attachCancelled++ },
+            onAbortCurrentLegacy = { code, _ -> legacyAborts += code },
+            onRejectIncomingScoped = { req, code, reason ->
+                val cancelled = WeChatIsolationController.cancelScopedConsentPrompt(
+                    promptSeq = req.scopedPromptSeq,
+                    promptNonce = req.scopedPromptNonce,
+                    flowId = req.expectedFlowId,
+                    epoch = req.expectedVerificationEpoch,
+                    subscriptionId = req.expectedSubscriptionId,
+                    bindingVersion = req.expectedBindingVersion,
+                    reasonCode = code,
+                    reasonZh = reason,
+                    notifyListener = true,
+                )
+                if (!cancelled) {
+                    WeChatIsolationController.notifyScopedConsentBusyIfIdle(
+                        promptSeq = req.scopedPromptSeq,
+                        flowId = req.expectedFlowId,
+                        epoch = req.expectedVerificationEpoch,
+                        subscriptionId = req.expectedSubscriptionId,
+                        bindingVersion = req.expectedBindingVersion,
+                        reasonCode = code,
+                        reasonZh = reason,
+                    )
+                }
+            },
+            onRejectIncomingLegacy = { req, code, _ -> incomingLegacyRejections += req.ocrMode to code },
+            finishHost = { hostFinished++ },
+        )
+
+        router1.onNewIntent(
+            currentIsScoped = true,
+            incoming = ParsedConsentRequest(
+                ocrMode = OneShotOcrConsentActivity.OCR_MODE_SCOPED_VERIFY,
+                targetCustomer = "",
+                expectedFlowId = "f_si_b",
+                expectedVerificationEpoch = 41L,
+                requireActiveSuspension = false,
+                scopedPromptSeq = reqB!!.promptSeq,
+                scopedPromptNonce = reqB.promptNonce,
+                expectedSubscriptionId = subId,
+                expectedBindingVersion = bindingVer,
+            ),
+        )
+        assertEquals(1, attachCancelled)
+        assertEquals(1, hostFinished)
+        assertTrue(scopedCoordA.isResolved())
+        assertTrue(scopedCoordA.isAborted())
+        assertFalse(WeChatIsolationController.scopedConsentManager.hasAnyPendingPrompt())
+        // B must NEVER be silently lost: listener explicitly notified with OCR_CONSENT_INSTANCE_BUSY!
+        assertEquals(1, scopedHandles.size)
+        assertFalse(scopedHandles.single().ok)
+        assertEquals("f_si_b", scopedHandles.single().flowId)
+        assertEquals("OCR_CONSENT_INSTANCE_BUSY", scopedHandles.single().errorCode)
+
+        // Late RESULT_OK from A's ActivityResultLauncher must drop completely and NEVER bind to B!
+        assertNull(scopedCoordA.onActivityResultReceived(Activity.RESULT_OK, fakeIntent()))
+        scopedCoordA.onDestroy(isFinishing = true)
+        assertEquals(1, scopedHandles.size)
+
+        // Clean retry C in a fresh Activity succeeds 1-to-1
+        val (reqC, errC) = WeChatIsolationController.beginScopedConsentPrompt("f_si_c", 42L, subId, bindingVer, apiLevel = 34)
+        assertNull(errC)
+        val scopedCoordC = ScopedConsentActivityCoordinator(
+            isRequestActive = WeChatIsolationController::isScopedConsentPromptActive,
+            markUserChoiceLaunched = WeChatIsolationController::markScopedConsentUserChoiceLaunched,
+            prepareUserChoiceIntent = { fakeIntent() },
+            launchSystemConsent = { },
+            completeResult = { seq, nonce, fid, ep, sId, ver, code, data ->
+                WeChatIsolationController.completeScopedConsentPromptResult(seq, nonce, fid, ep, sId, ver, code, data, notifyListener = true)
+            },
+            cancelPrompt = { seq, nonce, fid, ep, sId, ver, code, msg ->
+                WeChatIsolationController.cancelScopedConsentPrompt(seq, nonce, fid, ep, sId, ver, code, msg, notifyListener = true)
+            },
+            onTerminalAbort = { _, _ -> },
+        )
+        assertTrue(scopedCoordC.onCreate(reqC!!.promptSeq, reqC.promptNonce, "f_si_c", 42L, subId, bindingVer))
+        scopedCoordC.onAttachedToWindow()
+        assertEquals(ConfirmLaunchOutcome.LAUNCHED, scopedCoordC.tryConfirmAndLaunch(24))
+        WeChatIsolationController.onScopedConsentForegroundEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+        )
+        val resC = scopedCoordC.onActivityResultReceived(Activity.RESULT_OK, fakeIntent())!!
+        assertTrue(resC.ok)
+        assertNotNull(WeChatIsolationController.claimScopedConsentGrant(resC.claimToken, "f_si_c", 42L, subId, bindingVer))
+
+        // 2. Legacy A in-flight + incoming Legacy B AND incoming Scoped B:
+        //    A frozen so late RESULT_OK returns false (never starts backfill service); B explicitly notified.
+        scopedHandles.clear()
+        val legacyCoordA = OneShotOcrConsentCoordinator(
+            isSessionActive = { true },
+            confirmWindowWithEngine = { _, _, _, _ -> true },
+            launchSystemConsent = { },
+            onAbortBeforeLaunch = { _, _ -> },
+        )
+        assertTrue(legacyCoordA.onCreate("verify_step", "f_leg_a", 50L, requireActiveSuspension = true))
+        legacyCoordA.onAttachedToWindow()
+        assertEquals(ConfirmLaunchOutcome.LAUNCHED, legacyCoordA.tryConfirmAndLaunch(31))
+
+        val router2 = ConsentSingleInstanceRouter(
+            legacyCoordinator = legacyCoordA,
+            scopedCoordinator = scopedCoordC, // already resolved
+            cancelPendingAttach = { attachCancelled++ },
+            onAbortCurrentLegacy = { code, _ -> legacyAborts += code },
+            onRejectIncomingScoped = { req, code, reason ->
+                WeChatIsolationController.notifyScopedConsentBusyIfIdle(
+                    req.scopedPromptSeq, req.expectedFlowId, req.expectedVerificationEpoch,
+                    req.expectedSubscriptionId, req.expectedBindingVersion, code, reason,
+                )
+            },
+            onRejectIncomingLegacy = { req, code, _ -> incomingLegacyRejections += req.ocrMode to code },
+            finishHost = { hostFinished++ },
+        )
+        router2.onNewIntent(
+            currentIsScoped = false,
+            incoming = ParsedConsentRequest(
+                ocrMode = "verify_step",
+                targetCustomer = "",
+                expectedFlowId = "f_leg_b",
+                expectedVerificationEpoch = 51L,
+                requireActiveSuspension = true,
+                scopedPromptSeq = -1L,
+                scopedPromptNonce = "",
+                expectedSubscriptionId = "",
+                expectedBindingVersion = null,
+            ),
+        )
+        assertEquals(listOf("OCR_CONSENT_SUPERSEDED"), legacyAborts)
+        assertEquals(listOf("verify_step" to "OCR_CONSENT_INSTANCE_BUSY"), incomingLegacyRejections)
+        assertFalse(legacyCoordA.onActivityResultReceived())
+
+        // 3. Scoped A BEFORE launch (not yet launched) + incoming Legacy B -> attach cancelled, A aborted, B notified
+        val (reqPreAttach, _) = WeChatIsolationController.beginScopedConsentPrompt("f_pre_att", 60L, subId, bindingVer, apiLevel = 34)
+        val preAttachCoord = ScopedConsentActivityCoordinator(
+            isRequestActive = WeChatIsolationController::isScopedConsentPromptActive,
+            markUserChoiceLaunched = WeChatIsolationController::markScopedConsentUserChoiceLaunched,
+            prepareUserChoiceIntent = { fakeIntent() },
+            launchSystemConsent = { throw AssertionError("Must never launch after onNewIntent") },
+            completeResult = { seq, nonce, fid, ep, sId, ver, code, data ->
+                WeChatIsolationController.completeScopedConsentPromptResult(seq, nonce, fid, ep, sId, ver, code, data, notifyListener = true)
+            },
+            cancelPrompt = { seq, nonce, fid, ep, sId, ver, code, msg ->
+                WeChatIsolationController.cancelScopedConsentPrompt(seq, nonce, fid, ep, sId, ver, code, msg, notifyListener = true)
+            },
+            onTerminalAbort = { _, _ -> },
+        )
+        assertTrue(preAttachCoord.onCreate(reqPreAttach!!.promptSeq, reqPreAttach.promptNonce, "f_pre_att", 60L, subId, bindingVer))
+        preAttachCoord.onAttachedToWindow()
+        val router3 = ConsentSingleInstanceRouter(
+            legacyCoordinator = legacyCoordA,
+            scopedCoordinator = preAttachCoord,
+            cancelPendingAttach = { attachCancelled++ },
+            onAbortCurrentLegacy = { code, _ -> legacyAborts += code },
+            onRejectIncomingScoped = { _, _, _ -> },
+            onRejectIncomingLegacy = { req, code, _ -> incomingLegacyRejections += req.ocrMode to code },
+            finishHost = { hostFinished++ },
+        )
+        router3.onNewIntent(
+            currentIsScoped = true,
+            incoming = ParsedConsentRequest(
+                ocrMode = "chat",
+                targetCustomer = "客户",
+                expectedFlowId = "f_chat_b",
+                expectedVerificationEpoch = 61L,
+                requireActiveSuspension = true,
+                scopedPromptSeq = -1L,
+                scopedPromptNonce = "",
+                expectedSubscriptionId = "",
+                expectedBindingVersion = null,
+            ),
+        )
+        assertFalse(WeChatIsolationController.scopedConsentManager.hasAnyPendingPrompt())
+        assertEquals(ConfirmLaunchOutcome.ALREADY_HANDLED, preAttachCoord.tryConfirmAndLaunch(25))
+        assertEquals("chat" to "OCR_CONSENT_INSTANCE_BUSY", incomingLegacyRejections.last())
+    }
 }

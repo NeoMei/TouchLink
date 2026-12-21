@@ -491,6 +491,31 @@ object WeChatIsolationController {
         return cancelled
     }
 
+    internal fun notifyScopedConsentBusyIfIdle(
+        promptSeq: Long,
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+        reasonCode: String,
+        reasonZh: String,
+    ) {
+        if (!scopedConsentManager.hasAnyPendingPrompt()) {
+            scopedConsentResultListener?.invoke(
+                ScopedConsentClaimHandle(
+                    ok = false,
+                    promptSeq = promptSeq,
+                    flowId = flowId.trim(),
+                    epoch = epoch,
+                    subscriptionId = subscriptionId.trim(),
+                    bindingVersion = bindingVersion?.takeIf { it > 0 },
+                    errorCode = reasonCode,
+                    reasonZh = reasonZh,
+                )
+            )
+        }
+    }
+
     internal fun claimScopedConsentGrant(
         claimToken: String,
         expectedFlowId: String,

@@ -183,8 +183,17 @@ internal class OneShotOcrConsentCoordinator(
         )
     }
 
-    fun onActivityResultReceived() {
+    fun onActivityResultReceived(): Boolean {
+        if (resolved || aborted) return false
         resolved = true
+        return true
+    }
+
+    fun onReplacedByNewIntent(): Boolean {
+        if (resolved || aborted) return false
+        aborted = true
+        resolved = true
+        return true
     }
 
     fun onDestroy(isFinishing: Boolean) {
@@ -501,6 +510,23 @@ internal class ScopedConsentActivityCoordinator(
         )
     }
 
+    fun onReplacedByNewIntent(): Boolean {
+        if (resolved || aborted) return false
+        aborted = true
+        resolved = true
+        cancelPrompt(
+            promptSeq,
+            promptNonce,
+            expectedFlowId,
+            expectedEpoch,
+            expectedSubscriptionId,
+            expectedBindingVersion,
+            "OCR_CONSENT_SUPERSEDED",
+            "已有新的授权请求，已安全终止当前单应用授权窗口",
+        )
+        return true
+    }
+
     fun onDestroy(isFinishing: Boolean) {
         if (!resolved && !aborted && isFinishing) {
             aborted = true
@@ -517,6 +543,62 @@ internal class ScopedConsentActivityCoordinator(
             )
             onTerminalAbort("OCR_CONSENT_CANCELLED", "单应用授权流程已取消或返回，请重试")
         }
+    }
+}
+
+internal data class ParsedConsentRequest(
+    val ocrMode: String,
+    val targetCustomer: String,
+    val expectedFlowId: String,
+    val expectedVerificationEpoch: Long,
+    val requireActiveSuspension: Boolean,
+    val scopedPromptSeq: Long,
+    val scopedPromptNonce: String,
+    val expectedSubscriptionId: String,
+    val expectedBindingVersion: Int?,
+) {
+    val isScopedMode: Boolean get() = ocrMode == OneShotOcrConsentActivity.OCR_MODE_SCOPED_VERIFY
+}
+
+/**
+ * Coordinates singleInstance `onNewIntent` arrivals while an older consent prompt is in flight:
+ * freezes and closes the old request so late ActivityResults cannot bind to the new request, and
+ * emits an explicit retry signal for the new request so it never gets dropped silently.
+ */
+internal class ConsentSingleInstanceRouter(
+    private val legacyCoordinator: OneShotOcrConsentCoordinator,
+    private val scopedCoordinator: ScopedConsentActivityCoordinator,
+    private val cancelPendingAttach: () -> Unit,
+    private val onAbortCurrentLegacy: (code: String, reason: String) -> Unit,
+    private val onRejectIncomingScoped: (request: ParsedConsentRequest, code: String, reason: String) -> Unit,
+    private val onRejectIncomingLegacy: (request: ParsedConsentRequest, code: String, reason: String) -> Unit,
+    private val finishHost: () -> Unit,
+) {
+    fun onNewIntent(currentIsScoped: Boolean, incoming: ParsedConsentRequest) {
+        cancelPendingAttach()
+        if (currentIsScoped) {
+            scopedCoordinator.onReplacedByNewIntent()
+        } else if (legacyCoordinator.onReplacedByNewIntent()) {
+            onAbortCurrentLegacy(
+                "OCR_CONSENT_SUPERSEDED",
+                "OCR_CONSENT_SUPERSEDED: 已有新的授权请求，已安全终止当前识字窗口",
+            )
+        }
+        val busyCode = "OCR_CONSENT_INSTANCE_BUSY"
+        if (incoming.isScopedMode) {
+            onRejectIncomingScoped(
+                incoming,
+                busyCode,
+                "已有授权弹窗正在进行或关闭中，已安全结束旧窗口，请重新发起单应用授权",
+            )
+        } else {
+            onRejectIncomingLegacy(
+                incoming,
+                busyCode,
+                "$busyCode: 已有授权弹窗正在进行或关闭中，已安全结束旧窗口，请重试",
+            )
+        }
+        finishHost()
     }
 }
 
@@ -600,7 +682,11 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             overridePendingTransition(0, 0)
             return@registerForActivityResult
         }
-        coordinator.onActivityResultReceived()
+        if (!coordinator.onActivityResultReceived()) {
+            finish()
+            overridePendingTransition(0, 0)
+            return@registerForActivityResult
+        }
         val data = res.data
         if (res.resultCode == RESULT_OK && data != null) {
             val svc = Intent(this, AgentForegroundService::class.java).apply {
@@ -719,6 +805,70 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         },
     )
 
+    private val singleInstanceRouter: ConsentSingleInstanceRouter by lazy {
+        ConsentSingleInstanceRouter(
+            legacyCoordinator = coordinator,
+            scopedCoordinator = scopedCoordinator,
+            cancelPendingAttach = {
+                pendingAttachRunnable?.let { runCatching { window.decorView.removeCallbacks(it) } }
+                pendingAttachRunnable = null
+            },
+            onAbortCurrentLegacy = { code, reason ->
+                cancelAndRecordTelemetryFor(ocrMode, expectedFlowId, expectedVerificationEpoch, code, reason)
+            },
+            onRejectIncomingScoped = { req, code, reason ->
+                val cancelled = if (req.scopedPromptSeq > 0L && req.scopedPromptNonce.isNotBlank()) {
+                    WeChatIsolationController.cancelScopedConsentPrompt(
+                        promptSeq = req.scopedPromptSeq,
+                        promptNonce = req.scopedPromptNonce,
+                        flowId = req.expectedFlowId,
+                        epoch = req.expectedVerificationEpoch,
+                        subscriptionId = req.expectedSubscriptionId,
+                        bindingVersion = req.expectedBindingVersion,
+                        reasonCode = code,
+                        reasonZh = reason,
+                        notifyListener = true,
+                    )
+                } else {
+                    false
+                }
+                recordSafeScopedTelemetry(code, reason)
+                if (!cancelled) {
+                    WeChatIsolationController.notifyScopedConsentBusyIfIdle(
+                        promptSeq = req.scopedPromptSeq,
+                        flowId = req.expectedFlowId,
+                        epoch = req.expectedVerificationEpoch,
+                        subscriptionId = req.expectedSubscriptionId,
+                        bindingVersion = req.expectedBindingVersion,
+                        reasonCode = code,
+                        reasonZh = reason,
+                    )
+                }
+            },
+            onRejectIncomingLegacy = { req, code, reason ->
+                cancelAndRecordTelemetryFor(req.ocrMode, req.expectedFlowId, req.expectedVerificationEpoch, code, reason)
+            },
+            finishHost = {
+                if (!isFinishing && !isDestroyed) {
+                    finish()
+                    overridePendingTransition(0, 0)
+                }
+            },
+        )
+    }
+
+    private fun parseConsentRequest(intent: Intent?): ParsedConsentRequest = ParsedConsentRequest(
+        ocrMode = intent?.getStringExtra(EXTRA_OCR_MODE).orEmpty().ifBlank { "chat" },
+        targetCustomer = intent?.getStringExtra(EXTRA_TARGET_CUSTOMER).orEmpty(),
+        expectedFlowId = intent?.getStringExtra(EXTRA_EXPECTED_FLOW_ID).orEmpty(),
+        expectedVerificationEpoch = intent?.getLongExtra(EXTRA_EXPECTED_VERIFICATION_EPOCH, -1L) ?: -1L,
+        requireActiveSuspension = intent?.getBooleanExtra(EXTRA_REQUIRE_ACTIVE_SUSPENSION, true) ?: true,
+        scopedPromptSeq = intent?.getLongExtra(EXTRA_SCOPED_PROMPT_SEQ, -1L) ?: -1L,
+        scopedPromptNonce = intent?.getStringExtra(EXTRA_SCOPED_PROMPT_NONCE).orEmpty(),
+        expectedSubscriptionId = intent?.getStringExtra(EXTRA_EXPECTED_SUBSCRIPTION_ID).orEmpty(),
+        expectedBindingVersion = (intent?.getIntExtra(EXTRA_EXPECTED_BINDING_VERSION, 0) ?: 0).takeIf { it > 0 },
+    )
+
     private fun recordSafeScopedTelemetry(errorCode: String, reason: String) {
         val redactedReason = WeChatPrivacySanitizer.redactStrictWeChatMessage(reason)
         AgentRuntime.setWechatContactVerifyStatus(redactedReason)
@@ -735,9 +885,19 @@ class OneShotOcrConsentActivity : ComponentActivity() {
     }
 
     private fun cancelAndRecordTelemetry(errorCode: String, reason: String) {
+        cancelAndRecordTelemetryFor(ocrMode, expectedFlowId, expectedVerificationEpoch, errorCode, reason)
+    }
+
+    private fun cancelAndRecordTelemetryFor(
+        mode: String,
+        flowId: String,
+        epoch: Long,
+        errorCode: String,
+        reason: String,
+    ) {
         if (!WeChatIsolationController.engine.isOcrConsentSupersededByNewerSession(
-                expectedFlowId = expectedFlowId,
-                expectedVerificationEpoch = expectedVerificationEpoch,
+                expectedFlowId = flowId,
+                expectedVerificationEpoch = epoch,
             )
         ) {
             WeChatIsolationController.cancelOcrConsentSuspension(
@@ -746,7 +906,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             )
         }
         AgentRuntime.setWechatBackfillStatus(reason)
-        if (ocrMode == "verify_step") {
+        if (mode == "verify_step") {
             AgentRuntime.setWechatContactVerifyStatus(reason)
         }
         val telemetry = LocalScreenOcrCapture.formatSafeCaptureTelemetry(
@@ -759,7 +919,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         )
         runCatching { Log.i("TouchLinkOcr", telemetry) }
         AgentRuntime.log("OCR", telemetry)
-        AgentForegroundService.activeInstance?.notifyOneShotOcrCancelled(ocrMode, reason)
+        AgentForegroundService.activeInstance?.notifyOneShotOcrCancelled(mode, reason)
     }
 
     private fun scheduleAttachConfirm(attempt: Int) {
@@ -824,22 +984,23 @@ class OneShotOcrConsentActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ocrMode = intent?.getStringExtra(EXTRA_OCR_MODE).orEmpty().ifBlank { "chat" }
-        targetCustomer = intent?.getStringExtra(EXTRA_TARGET_CUSTOMER).orEmpty()
-        expectedFlowId = intent?.getStringExtra(EXTRA_EXPECTED_FLOW_ID).orEmpty()
-        expectedVerificationEpoch = intent?.getLongExtra(EXTRA_EXPECTED_VERIFICATION_EPOCH, -1L) ?: -1L
+        val parsed = parseConsentRequest(intent)
+        ocrMode = parsed.ocrMode
+        targetCustomer = parsed.targetCustomer
+        expectedFlowId = parsed.expectedFlowId
+        expectedVerificationEpoch = parsed.expectedVerificationEpoch
         val restoredLaunched = savedInstanceState?.getBoolean(KEY_CONSENT_LAUNCHED) == true
         val restoredResolved = savedInstanceState?.getBoolean(KEY_CONSENT_RESOLVED) == true
         val restoredWindowId = savedInstanceState?.getInt(KEY_CONSENT_WINDOW_ID, -1) ?: -1
         if (isScopedMode()) {
             scopedPromptSeq = savedInstanceState?.getLong(KEY_SCOPED_PROMPT_SEQ, -1L)
                 ?.takeIf { it > 0L }
-                ?: (intent?.getLongExtra(EXTRA_SCOPED_PROMPT_SEQ, -1L) ?: -1L)
+                ?: parsed.scopedPromptSeq
             scopedPromptNonce = savedInstanceState?.getString(KEY_SCOPED_PROMPT_NONCE)
                 ?.takeIf { it.isNotBlank() }
-                ?: intent?.getStringExtra(EXTRA_SCOPED_PROMPT_NONCE).orEmpty()
-            expectedSubscriptionId = intent?.getStringExtra(EXTRA_EXPECTED_SUBSCRIPTION_ID).orEmpty()
-            expectedBindingVersion = (intent?.getIntExtra(EXTRA_EXPECTED_BINDING_VERSION, 0) ?: 0).takeIf { it > 0 }
+                ?: parsed.scopedPromptNonce
+            expectedSubscriptionId = parsed.expectedSubscriptionId
+            expectedBindingVersion = parsed.expectedBindingVersion
             scopedCoordinator.onCreate(
                 promptSeq = scopedPromptSeq,
                 promptNonce = scopedPromptNonce,
@@ -853,7 +1014,6 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             )
             return
         }
-        val extraRequireSuspension = intent?.getBooleanExtra(EXTRA_REQUIRE_ACTIVE_SUSPENSION, true) ?: true
         coordinator.onCreate(
             ocrMode = ocrMode,
             expectedFlowId = expectedFlowId,
@@ -861,7 +1021,17 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             restoredLaunched = restoredLaunched,
             restoredResolved = restoredResolved,
             restoredWindowId = restoredWindowId,
-            requireActiveSuspension = extraRequireSuspension,
+            requireActiveSuspension = parsed.requireActiveSuspension,
+        )
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // Never overwrite current instance fields while the prior ActivityResultLauncher may still complete;
+        // terminate the old prompt safely and notify the incoming request to retry cleanly.
+        singleInstanceRouter.onNewIntent(
+            currentIsScoped = isScopedMode(),
+            incoming = parseConsentRequest(intent),
         )
     }
 

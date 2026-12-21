@@ -423,6 +423,8 @@ class ScopedConsentPromptSessionManager(
         )
     }
 
+    fun hasAnyPendingPrompt(): Boolean = synchronized(lock) { pending != null }
+
     fun cancelPendingPrompt(
         promptSeq: Long? = null,
         promptNonce: String? = null,
@@ -920,10 +922,10 @@ class ScopedOcrCaptureSession internal constructor(
     }
     fun hasPositiveScopeProof(): Boolean {
         val (positive, toRelease) = synchronized(lock) {
-            val activeNow = (abortCodeLocked().first == null)
-            val rel = if (!activeNow) backend.also { backend = null } else null
+            val (err, abortRelease) = abortCodeLocked()
+            val activeNow = (err == null)
             val ok = computeContinuousVisibilityProofLocked(activeNow)
-            ok to rel
+            ok to abortRelease
         }
         toRelease?.release()
         return positive
