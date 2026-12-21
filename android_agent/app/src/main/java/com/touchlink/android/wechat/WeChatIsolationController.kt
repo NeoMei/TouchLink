@@ -361,6 +361,9 @@ object WeChatIsolationController {
         decision: GuardDecision,
         primaryLost: Boolean = false,
     ): ContactVerificationResult? {
+        // The guard has already checked this observation. A temporary loss of
+        // foreground during consent is not a new contact verification result.
+        if (engine.hasActiveOcrConsentSuspension(windowInput.nowMs)) return null
         if (!primaryLost && needsVerificationOcr(windowInput, decision)) {
             // The guard still runs and revokes invalid proofs. A passive probe
             // with no new evidence must not replace the last explicit result.
