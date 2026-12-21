@@ -17,6 +17,8 @@ data class OcrLineBlock(
     val secondaryConfidence: Float = 0.0f,
     internal val recheckedMeId: String = "",
     internal val recheckedProfileId: String = "",
+    internal val recheckedProfileTitle: String = "",
+    internal val profileTitleRecheckState: String = "",
 )
 
 data class ChatBackfillMessage(
@@ -715,6 +717,13 @@ object WeChatChatBackfillVerifier {
         DIAGNOSTIC_ERROR,
     }
 
+    internal enum class ProfileTitleRecheckState {
+        NOT_ATTEMPTED,
+        CONFIRMED,
+        RECHECK_FAILED,
+        TITLE_CONFLICT,
+    }
+
     // Diagnostic categories only. Never emit sampled text, wxid, nickname, hash, coordinates or exact counts.
     internal fun meTabRejectionCode(blocks: List<OcrLineBlock>): String = when {
         blocks.any {
@@ -1071,9 +1080,10 @@ object WeChatChatBackfillVerifier {
             }
             else -> ContactProfileFailureDetail.PROFILE_CHECK_FAILED
         }
-        "profile_detail=${detail.name} has_wxid_label=$hasWxidLabel wxid_format_incomplete=$hasInvalidFormatOrSplit wxid_low_conf=$effectiveLowConfWxid"
+        val titleRecheckState = resolveProfileTitleRecheckState(blocks)
+        "profile_detail=${detail.name} has_wxid_label=$hasWxidLabel wxid_format_incomplete=$hasInvalidFormatOrSplit wxid_low_conf=$effectiveLowConfWxid title_recheck=${titleRecheckState.name}"
     }.getOrElse {
-        "profile_detail=${ContactProfileFailureDetail.DIAGNOSTIC_ERROR.name} has_wxid_label=false wxid_format_incomplete=false wxid_low_conf=false"
+        "profile_detail=${ContactProfileFailureDetail.DIAGNOSTIC_ERROR.name} has_wxid_label=false wxid_format_incomplete=false wxid_low_conf=false title_recheck=${ProfileTitleRecheckState.NOT_ATTEMPTED.name}"
     }
 
     private fun meAccount(text: String) = ME_TAB_WXID_REGEX.matchEntire(text.trim())?.groupValues?.get(1)
@@ -1389,19 +1399,566 @@ object WeChatChatBackfillVerifier {
         )
     }
 
-    internal fun shouldConsiderProfileIdRecheck(blocks: List<OcrLineBlock>): Boolean {
+    private fun estimateDominantBgRgb(
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        scanLeftPx: Int,
+        scanTopPx: Int,
+        scanRightPx: Int,
+        scanBotPx: Int,
+    ): Pair<Int, Int> {
+        val zoneW = (scanRightPx - scanLeftPx + 1).coerceAtLeast(1)
+        val zoneH = (scanBotPx - scanTopPx + 1).coerceAtLeast(1)
+        val bgSamplesX = 16
+        val bgSamplesY = minOf(12, zoneH).coerceAtLeast(2)
+        val bucketCounts = IntArray(32)
+        val bucketRgbSum = LongArray(32 * 3)
+        for (sy in 0 until bgSamplesY) {
+            val py = (scanTopPx + (sy * (zoneH - 1)) / maxOf(1, bgSamplesY - 1)).coerceIn(scanTopPx, minOf(scanBotPx, heightPx - 1))
+            for (sx in 0 until bgSamplesX) {
+                val px = (scanLeftPx + (sx * (zoneW - 1)) / maxOf(1, bgSamplesX - 1)).coerceIn(scanLeftPx, minOf(scanRightPx, widthPx - 1))
+                val c = pixelReader(px, py)
+                val luma = pixelLuma(c)
+                val bIdx = (luma ushr 3).coerceIn(0, 31)
+                bucketCounts[bIdx]++
+                bucketRgbSum[bIdx * 3] += ((c ushr 16) and 0xFF).toLong()
+                bucketRgbSum[bIdx * 3 + 1] += ((c ushr 8) and 0xFF).toLong()
+                bucketRgbSum[bIdx * 3 + 2] += (c and 0xFF).toLong()
+            }
+        }
+        var bestBucket = 0
+        for (i in 1 until 32) {
+            if (bucketCounts[i] > bucketCounts[bestBucket]) bestBucket = i
+        }
+        val bgCnt = maxOf(1, bucketCounts[bestBucket])
+        val bgR = (bucketRgbSum[bestBucket * 3] / bgCnt).toInt().coerceIn(0, 255)
+        val bgG = (bucketRgbSum[bestBucket * 3 + 1] / bgCnt).toInt().coerceIn(0, 255)
+        val bgB = (bucketRgbSum[bestBucket * 3 + 2] / bgCnt).toInt().coerceIn(0, 255)
+        val bgRgb = (0xFF shl 24) or (bgR shl 16) or (bgG shl 8) or bgB
+        return bgRgb to pixelLuma(bgRgb)
+    }
+
+    private fun isProfileCandidateLayout(blocks: List<OcrLineBlock>): Boolean {
         if (blocks.isEmpty()) return false
         if (detectOcrContextBlock(blocks) != null) return false
         if (hasChatContextOcr(blocks)) return false
         if (blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS || it.secondaryText.trim() in ME_TAB_EXCLUSIVE_LANDMARKS }) {
             return false
         }
-        val hasProfileLandmarkCandidate = blocks.any {
+        return blocks.any {
             val t = it.text.trim()
             val st = it.secondaryText.trim()
             t in PROFILE_ACTION_LANDMARKS || st in PROFILE_ACTION_LANDMARKS
         }
-        if (!hasProfileLandmarkCandidate) return false
+    }
+
+    internal fun shouldConsiderProfileTitleRecheck(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): Boolean {
+        if (!isProfileCandidateLayout(blocks)) return false
+        return detectProfileTitleIconSplitFromPixels(blocks, widthPx, heightPx, pixelReader) != null
+    }
+
+    internal fun shouldRunProfileTitleRecheckAfterSegmentation(blocks: List<OcrLineBlock>): Boolean {
+        if (!isProfileCandidateLayout(blocks)) return false
+        return blocks.any { resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) != null }
+    }
+
+    private fun pixelChromaAndSat255(rgb: Int): Pair<Int, Int> {
+        val r = (rgb ushr 16) and 0xFF
+        val g = (rgb ushr 8) and 0xFF
+        val b = rgb and 0xFF
+        val maxC = maxOf(r, g, b)
+        val minC = minOf(r, g, b)
+        val chroma = maxC - minC
+        val sat255 = if (maxC <= 0) 0 else (chroma * 255) / maxC
+        return chroma to sat255
+    }
+
+    private fun isHighChromaAccentPixel(rgb: Int, bgChroma: Int): Boolean {
+        val (chroma, sat255) = pixelChromaAndSat255(rgb)
+        return chroma >= 64 && sat255 >= 64 && (chroma - bgChroma) >= 48
+    }
+
+    private fun isCompactUniformAccentDecorativeIcon(
+        pixelReader: (px: Int, py: Int) -> Int,
+        bgRgb: Int,
+        bgLuma: Int,
+        bgChroma: Int,
+        minX: Int,
+        minY: Int,
+        maxX: Int,
+        maxY: Int,
+        nameH: Int,
+    ): Boolean {
+        val w = maxX - minX + 1
+        val h = maxY - minY + 1
+        if (w <= 0 || h <= 0 || w > 128 || h > 128) return false
+        // Compact vertically-inset square-ish icon morphology (rejects full-height colored CJK & wide text words).
+        if (h < maxOf(6, (nameH * 0.42f).toInt()) || h > (nameH * 0.86f).toInt()) return false
+        if (w > nameH) return false
+        val aspect = w.toFloat() / h.toFloat()
+        if (aspect < 0.65f || aspect > 1.45f) return false
+
+        val mask = BooleanArray(w * h)
+        var totalInk = 0
+        var highChromaCount = 0
+        var sumR = 0L
+        var sumG = 0L
+        var sumB = 0L
+        for (y in minY..maxY) {
+            val rowBase = (y - minY) * w
+            for (x in minX..maxX) {
+                val c = pixelReader(x, y)
+                if (!isInkPixel(c, bgRgb, bgLuma)) continue
+                mask[rowBase + (x - minX)] = true
+                totalInk++
+                if (isHighChromaAccentPixel(c, bgChroma)) {
+                    highChromaCount++
+                    sumR += ((c ushr 16) and 0xFF)
+                    sumG += ((c ushr 8) and 0xFF)
+                    sumB += (c and 0xFF)
+                }
+            }
+        }
+        if (totalInk < maxOf(8, minOf(w, h))) return false
+        if (highChromaCount * 100 < totalInk * 85) return false
+
+        // Require single uniform accent tint across high-chroma pixels (rejects multicolor emoji).
+        val meanR = (sumR / highChromaCount).toInt()
+        val meanG = (sumG / highChromaCount).toInt()
+        val meanB = (sumB / highChromaCount).toInt()
+        var uniformTintCount = 0
+        for (y in minY..maxY) {
+            val rowBase = (y - minY) * w
+            for (x in minX..maxX) {
+                if (!mask[rowBase + (x - minX)]) continue
+                val c = pixelReader(x, y)
+                if (!isHighChromaAccentPixel(c, bgChroma)) continue
+                val dist = abs(((c ushr 16) and 0xFF) - meanR) +
+                    abs(((c ushr 8) and 0xFF) - meanG) +
+                    abs((c and 0xFF) - meanB)
+                if (dist <= 96) uniformTintCount++
+            }
+        }
+        if (uniformTintCount * 100 < highChromaCount * 85) return false
+
+        // Require a single connected significant stroke shape (rejects multi-component colored text / symbols).
+        val minCompArea = maxOf(3, (totalInk / 24).coerceAtMost(8))
+        val visited = BooleanArray(w * h)
+        val queue = IntArray(w * h)
+        var significantComponents = 0
+        for (start in mask.indices) {
+            if (!mask[start] || visited[start]) continue
+            var head = 0
+            var tail = 0
+            visited[start] = true
+            queue[tail++] = start
+            var area = 0
+            while (head < tail) {
+                val cur = queue[head++]
+                area++
+                val cx = cur % w
+                val cy = cur / w
+                for (dy in -1..1) {
+                    val ny = cy + dy
+                    if (ny !in 0 until h) continue
+                    for (dx in -1..1) {
+                        if (dx == 0 && dy == 0) continue
+                        val nx = cx + dx
+                        if (nx !in 0 until w) continue
+                        val nIdx = ny * w + nx
+                        if (mask[nIdx] && !visited[nIdx]) {
+                            visited[nIdx] = true
+                            queue[tail++] = nIdx
+                        }
+                    }
+                }
+            }
+            if (area >= minCompArea) {
+                significantComponents++
+                if (significantComponents > 1) return false
+            }
+        }
+        return significantComponents == 1
+    }
+
+    internal data class ProfileTitleIconSplitResult(
+        val nameCandidate: ProfileInkStripCandidate,
+        val iconBoundsNorm: IntArray,
+    )
+
+    internal fun detectProfileTitleIconSplitFromPixels(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): ProfileInkStripCandidate? =
+        detectProfileTitleIconCandidateFromPixels(blocks, widthPx, heightPx, pixelReader)?.nameCandidate
+
+    internal fun detectProfileTitleIconCandidateFromPixels(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): ProfileTitleIconSplitResult? {
+        if (widthPx < 64 || heightPx < 64) return null
+        val primaryTitle = extractUpperProfileTitleBlock(blocks) ?: return null
+        val b = primaryTitle.boundsNorm
+        if (b.size != 4 || b[2] <= b[0] || b[3] <= b[1]) return null
+
+        fun normXToPx(nx: Int): Int = ((nx.coerceIn(0, 1000) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        fun normYToPx(ny: Int): Int = ((ny.coerceIn(0, 1000) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        fun pxToNormFloor(p: Int, total: Int): Int = ((p * 1000) / total).coerceIn(0, 1000)
+        fun pxToNormCeil(p: Int, total: Int): Int = ((p * 1000 + total - 1) / total).coerceIn(0, 1000)
+
+        val titleHNorm = (b[3] - b[1]).coerceIn(10, 80)
+        val titleHPx = maxOf(8, ((titleHNorm * heightPx) / 1000).coerceIn(8, heightPx / 4))
+        val vPadPx = maxOf(3, titleHPx / 6)
+
+        val nextRowTopNorm = blocks
+            .asSequence()
+            .filter { it !== primaryTitle && it.boundsNorm.size == 4 && it.boundsNorm[1] >= b[3] - 2 }
+            .minOfOrNull { it.boundsNorm[1] }
+        val maxBotPxByNext = nextRowTopNorm?.let { maxOf(normYToPx(b[3]) + 2, (normYToPx(b[3]) + normYToPx(it)) / 2) } ?: (heightPx - 1)
+
+        val bandTopPx = (normYToPx(b[1]) - vPadPx).coerceIn(0, heightPx - 2)
+        val bandBotPx = minOf(maxBotPxByNext, normYToPx(b[3]) + vPadPx).coerceIn(bandTopPx + 4, heightPx - 1)
+        val anchorLeftPx = normXToPx(b[0])
+        val leftSlackPx = maxOf(4, (titleHPx * 0.35f).toInt())
+        val colScanLeftPx = (anchorLeftPx - leftSlackPx).coerceIn(0, (widthPx - 16).coerceAtLeast(0))
+        val maxRightExtendPx = maxOf(titleHPx * 2, 48)
+        val scanRightPx = minOf(normXToPx(940), maxOf(normXToPx(b[2]) + maxRightExtendPx, colScanLeftPx + titleHPx * 3))
+            .coerceIn(colScanLeftPx + 15, widthPx - 1)
+
+        val (bgRgb, bgLuma) = estimateDominantBgRgb(
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+            scanLeftPx = colScanLeftPx,
+            scanTopPx = bandTopPx,
+            scanRightPx = scanRightPx,
+            scanBotPx = bandBotPx,
+        )
+        val bgChroma = pixelChromaAndSat255(bgRgb).first
+
+        // Measure 1px column activity across band with left avatar vertical-continuation barrier.
+        val scanW = scanRightPx - colScanLeftPx + 1
+        val colHits = IntArray(scanW)
+        val topEdge = (bandTopPx - 1).coerceAtLeast(0)
+        val topOuter = (bandTopPx - maxOf(3, titleHPx / 4)).coerceAtLeast(0)
+        val botEdge = (bandBotPx + 1).coerceAtMost(heightPx - 1)
+        val botOuter = (bandBotPx + maxOf(3, titleHPx / 4)).coerceAtMost(heightPx - 1)
+
+        for (i in 0 until scanW) {
+            val px = colScanLeftPx + i
+            var hits = 0
+            for (py in bandTopPx..bandBotPx) {
+                if (isInkPixel(pixelReader(px, py), bgRgb, bgLuma)) hits++
+            }
+            if (hits > 0 && px < anchorLeftPx) {
+                val bridgesTop = topOuter < topEdge &&
+                    isInkPixel(pixelReader(px, topEdge), bgRgb, bgLuma) &&
+                    isInkPixel(pixelReader(px, topOuter), bgRgb, bgLuma)
+                val bridgesBot = botOuter > botEdge &&
+                    isInkPixel(pixelReader(px, botEdge), bgRgb, bgLuma) &&
+                    isInkPixel(pixelReader(px, botOuter), bgRgb, bgLuma)
+                if (bridgesTop || bridgesBot) {
+                    colHits[i] = -1
+                    continue
+                }
+            }
+            colHits[i] = hits
+        }
+
+        // Segment horizontal glyph clusters; keep tight intra-glyph gaps together and stop before mega-gaps.
+        data class HorizCluster(val startPx: Int, val endPx: Int)
+        val intraGlyphGapPx = maxOf(2, (titleHPx * 0.08f).toInt())
+        val megaRightGapPx = maxOf(16, (titleHPx * 1.50f).toInt())
+        val rawClusters = ArrayList<HorizCluster>()
+        var cStart = -1
+        var lastInk = -1
+        for (i in 0 until scanW) {
+            if (colHits[i] < 0) {
+                if (cStart >= 0 && lastInk >= cStart) {
+                    rawClusters.add(HorizCluster(colScanLeftPx + cStart, colScanLeftPx + lastInk))
+                }
+                cStart = -1
+                lastInk = -1
+                continue
+            }
+            if (colHits[i] > 0) {
+                if (cStart < 0) cStart = i
+                lastInk = i
+            } else if (cStart >= 0 && (i - lastInk) > intraGlyphGapPx) {
+                rawClusters.add(HorizCluster(colScanLeftPx + cStart, colScanLeftPx + lastInk))
+                cStart = -1
+                lastInk = -1
+            }
+        }
+        if (cStart >= 0 && lastInk >= cStart) {
+            rawClusters.add(HorizCluster(colScanLeftPx + cStart, colScanLeftPx + lastInk))
+        }
+        val titleClusters = rawClusters.filter { cl ->
+            cl.startPx >= (anchorLeftPx - leftSlackPx) && !(cl.startPx <= colScanLeftPx + 1 && colScanLeftPx == 0)
+        }
+        if (titleClusters.size < 2) return null
+
+        // Group clusters connected before the trailing icon (stop at any mega gap to far-right icons).
+        val contiguous = ArrayList<HorizCluster>()
+        contiguous.add(titleClusters.first())
+        for (k in 1 until titleClusters.size) {
+            val prev = titleClusters[k - 1]
+            val cur = titleClusters[k]
+            if (cur.startPx - prev.endPx - 1 > megaRightGapPx) break
+            contiguous.add(cur)
+        }
+        if (contiguous.size < 2) return null
+
+        val nameStartPx = contiguous.first().startPx
+        val nameEndPx = contiguous[contiguous.lastIndex - 1].endPx
+        val iconCluster = contiguous.last()
+
+        // Measure exact tight bounds & neutral chroma ratio for the preceding display-name text span.
+        var nameMinX = Int.MAX_VALUE
+        var nameMinY = Int.MAX_VALUE
+        var nameMaxX = Int.MIN_VALUE
+        var nameMaxY = Int.MIN_VALUE
+        var nameInkCount = 0
+        var nameHighChroma = 0
+        for (py in bandTopPx..bandBotPx) {
+            for (px in nameStartPx..nameEndPx) {
+                val c = pixelReader(px, py)
+                if (!isInkPixel(c, bgRgb, bgLuma)) continue
+                nameInkCount++
+                if (isHighChromaAccentPixel(c, bgChroma)) nameHighChroma++
+                if (px < nameMinX) nameMinX = px
+                if (px > nameMaxX) nameMaxX = px
+                if (py < nameMinY) nameMinY = py
+                if (py > nameMaxY) nameMaxY = py
+            }
+        }
+        if (nameMaxX <= nameMinX || nameMaxY <= nameMinY || nameInkCount < 8) return null
+        val nameH = nameMaxY - nameMinY + 1
+        val nameW = nameMaxX - nameMinX + 1
+        if (nameH < 8 || nameW < maxOf(8, (nameH * 0.65f).toInt())) return null
+        // Require left display name text to be predominantly neutral/low-chroma.
+        if (nameHighChroma * 100 > nameInkCount * 12) return null
+
+        // Measure exact tight bounds for trailing cluster & enforce clean gutter before icon.
+        var iconMinX = Int.MAX_VALUE
+        var iconMinY = Int.MAX_VALUE
+        var iconMaxX = Int.MIN_VALUE
+        var iconMaxY = Int.MIN_VALUE
+        for (py in bandTopPx..bandBotPx) {
+            for (px in iconCluster.startPx..iconCluster.endPx) {
+                if (!isInkPixel(pixelReader(px, py), bgRgb, bgLuma)) continue
+                if (px < iconMinX) iconMinX = px
+                if (px > iconMaxX) iconMaxX = px
+                if (py < iconMinY) iconMinY = py
+                if (py > iconMaxY) iconMaxY = py
+            }
+        }
+        if (iconMaxX <= iconMinX || iconMaxY <= iconMinY) return null
+        val gapPx = iconMinX - nameMaxX - 1
+        if (gapPx < maxOf(3, (nameH * 0.12f).toInt()) || gapPx > maxOf(14, (nameH * 1.35f).toInt())) {
+            return null
+        }
+
+        val iconCy = (iconMinY + iconMaxY) / 2
+        val nameCy = (nameMinY + nameMaxY) / 2
+        if (abs(iconCy - nameCy) > maxOf(3, (nameH * 0.20f).toInt())) return null
+
+        if (!isCompactUniformAccentDecorativeIcon(
+                pixelReader = pixelReader,
+                bgRgb = bgRgb,
+                bgLuma = bgLuma,
+                bgChroma = bgChroma,
+                minX = iconMinX,
+                minY = iconMinY,
+                maxX = iconMaxX,
+                maxY = iconMaxY,
+                nameH = nameH,
+            )
+        ) {
+            return null
+        }
+
+        val tightNorm = clampNormalizedRect(
+            pxToNormFloor(nameMinX, widthPx),
+            pxToNormFloor(nameMinY, heightPx),
+            pxToNormCeil(nameMaxX + 1, widthPx),
+            pxToNormCeil(nameMaxY + 1, heightPx),
+        ) ?: return null
+
+        val iconBoundsNorm = clampNormalizedRect(
+            pxToNormFloor(iconMinX, widthPx),
+            pxToNormFloor(iconMinY, heightPx),
+            pxToNormCeil(iconMaxX + 1, widthPx),
+            pxToNormCeil(iconMaxY + 1, heightPx),
+        ) ?: return null
+
+        val gutterWallPx = (iconMinX - maxOf(2, gapPx / 4)).coerceAtLeast(nameMaxX + 1)
+        val safeLeftNorm = pxToNormFloor((anchorLeftPx - leftSlackPx).coerceAtLeast(0), widthPx)
+        val safeTopNorm = pxToNormFloor(bandTopPx, heightPx)
+        val safeRightNorm = pxToNormFloor(gutterWallPx, widthPx).coerceIn(tightNorm[2], 1000)
+        val safeBotNorm = pxToNormCeil(bandBotPx + 1, heightPx).coerceIn(tightNorm[3], 1000)
+        val safeClamp = clampNormalizedRect(
+            minOf(tightNorm[0], safeLeftNorm),
+            minOf(tightNorm[1], safeTopNorm),
+            safeRightNorm,
+            safeBotNorm,
+        ) ?: tightNorm
+
+        return ProfileTitleIconSplitResult(
+            nameCandidate = ProfileInkStripCandidate(
+                tightBoundsNorm = tightNorm,
+                safeClampNorm = safeClamp,
+            ),
+            iconBoundsNorm = iconBoundsNorm,
+        )
+    }
+
+    private val DECORATIVE_ICON_SINGLE_CHAR_ARTIFACTS = setOf('O', 'o', '0', 'Q', 'q', '&', '♂', '♀')
+
+    // Rejects all generic fuzzy matching (substring, subsequence, punctuation stripping, or arbitrary prefixes/suffixes).
+    // High-confidence mismatch is allowed ONLY when primary bounds literally cover almost all of the separated
+    // decorative icon (both X & Y axes within rounding tolerance) AND the primary text is (cleanTitle + a single
+    // trailing character from the explicit gender-icon artifact set).
+    private fun isRecheckedTitleConsistentWithPrimary(
+        primaryTitle: OcrLineBlock,
+        cleanTitle: String,
+        iconBoundsNorm: IntArray,
+    ): Boolean {
+        val clean = cleanTitle.trim()
+        if (clean.isEmpty()) return false
+        if (!hasValidHighConfidence(primaryTitle.confidence)) return true
+        val primary = primaryTitle.text.trim()
+        if (primary == clean) return true
+
+        val p = primaryTitle.boundsNorm
+        if (p.size != 4 || iconBoundsNorm.size != 4) return false
+        val icW = (iconBoundsNorm[2] - iconBoundsNorm[0]).coerceAtLeast(1)
+        val icH = (iconBoundsNorm[3] - iconBoundsNorm[1]).coerceAtLeast(1)
+        val interW = (minOf(p[2], iconBoundsNorm[2]) - maxOf(p[0], iconBoundsNorm[0])).coerceAtLeast(0)
+        val interH = (minOf(p[3], iconBoundsNorm[3]) - maxOf(p[1], iconBoundsNorm[1])).coerceAtLeast(0)
+        val tol = 2
+        val primaryCoversIcon = interW >= (icW * 85) / 100 &&
+            interH >= (icH * 85) / 100 &&
+            p[0] <= iconBoundsNorm[0] + tol &&
+            p[2] >= iconBoundsNorm[2] - tol &&
+            p[1] <= iconBoundsNorm[1] + tol &&
+            p[3] >= iconBoundsNorm[3] - tol
+        if (!primaryCoversIcon) return false
+        if (!primary.startsWith(clean)) return false
+        val suffix = primary.substring(clean.length).trim()
+        return suffix.length == 1 && suffix[0] in DECORATIVE_ICON_SINGLE_CHAR_ARTIFACTS
+    }
+
+    // Re-read only the icon-free neutral display-name ink box on verified Contact Profile pages
+    // when pixels unambiguously prove a compact colored trailing decorative icon.
+    internal fun recheckProfileTitle(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        readStrip: (IntArray) -> ProfileStripReadOutcome,
+    ): List<OcrLineBlock> {
+        if (!shouldRunProfileTitleRecheckAfterSegmentation(blocks)) return blocks
+        val primaryTitle = extractUpperProfileTitleBlock(blocks) ?: return blocks
+        val iconSplit = detectProfileTitleIconCandidateFromPixels(blocks, widthPx, heightPx, pixelReader)
+            ?: return blocks
+        val variants = buildSmallProfilePaddingVariants(iconSplit.nameCandidate)
+        if (variants.isEmpty()) {
+            return blocks.map {
+                if (it === primaryTitle) it.copy(profileTitleRecheckState = ProfileTitleRecheckState.RECHECK_FAILED.name) else it
+            }
+        }
+
+        fun updateTitleState(
+            state: ProfileTitleRecheckState,
+            cleanTitle: String = "",
+        ): List<OcrLineBlock> = blocks.map {
+            if (it === primaryTitle) {
+                it.copy(
+                    recheckedProfileTitle = cleanTitle,
+                    profileTitleRecheckState = state.name,
+                )
+            } else {
+                it
+            }
+        }
+
+        val probedIndices = LinkedHashSet<Int>()
+        val seenTitlesAnyConf = LinkedHashSet<String>()
+        val agreedReads = ArrayList<Pair<String, Float>>()
+
+        fun parseTitleProbe(res: LocalScreenOcrCapture.SecondaryLineResult?): Boolean {
+            if (res == null) return true
+            val t = res.text.trim()
+            if (t.isEmpty()) return true
+            if (hasValidHighConfidence(res.confidence) && ('\n' in t || '\r' in t)) return false
+            if (res.confidence.isFinite() && res.confidence > 0.0f && '\n' !in t && '\r' !in t) {
+                if (WECHAT_ID_LABEL_PREFIX_REGEX.matches(t) || isOtherNonIdFieldLabel(t)) return false
+                seenTitlesAnyConf.add(t)
+                if (seenTitlesAnyConf.size > 1) return false
+            }
+            if (hasValidHighConfidence(res.confidence) && '\n' !in t && '\r' !in t) {
+                agreedReads.add(t to res.confidence)
+            }
+            return true
+        }
+
+        probedIndices.add(0)
+        val firstOutcome = readStrip(variants[0])
+        if (firstOutcome.interrupted) return updateTitleState(ProfileTitleRecheckState.RECHECK_FAILED)
+        if (!parseTitleProbe(firstOutcome.result)) return updateTitleState(ProfileTitleRecheckState.TITLE_CONFLICT)
+
+        if (agreedReads.isEmpty()) {
+            val retryIdx = minOf(2, variants.lastIndex)
+            if (retryIdx > 0 && probedIndices.add(retryIdx)) {
+                val retryOutcome = readStrip(variants[retryIdx])
+                if (retryOutcome.interrupted) return updateTitleState(ProfileTitleRecheckState.RECHECK_FAILED)
+                if (!parseTitleProbe(retryOutcome.result)) return updateTitleState(ProfileTitleRecheckState.TITLE_CONFLICT)
+                if (agreedReads.isEmpty()) return updateTitleState(ProfileTitleRecheckState.RECHECK_FAILED)
+            } else {
+                return updateTitleState(ProfileTitleRecheckState.RECHECK_FAILED)
+            }
+        }
+
+        for (idx in 1 until variants.size) {
+            if (!probedIndices.add(idx)) continue
+            val padOutcome = readStrip(variants[idx])
+            if (padOutcome.interrupted) return updateTitleState(ProfileTitleRecheckState.RECHECK_FAILED)
+            if (!parseTitleProbe(padOutcome.result)) return updateTitleState(ProfileTitleRecheckState.TITLE_CONFLICT)
+        }
+
+        val minRequiredAgreements = if (variants.size >= 4) 3 else 2
+        if (agreedReads.size < minRequiredAgreements) {
+            return updateTitleState(ProfileTitleRecheckState.RECHECK_FAILED)
+        }
+        val cleanTitle = seenTitlesAnyConf.singleOrNull().orEmpty()
+        if (cleanTitle.isEmpty() || !hasValidHighConfidence(agreedReads.minOf { it.second })) {
+            return updateTitleState(ProfileTitleRecheckState.RECHECK_FAILED)
+        }
+        if (!isRecheckedTitleConsistentWithPrimary(primaryTitle, cleanTitle, iconSplit.iconBoundsNorm)) {
+            return updateTitleState(ProfileTitleRecheckState.TITLE_CONFLICT)
+        }
+        return updateTitleState(ProfileTitleRecheckState.CONFIRMED, cleanTitle = cleanTitle)
+    }
+
+    internal fun resolveProfileTitleRecheckState(blocks: List<OcrLineBlock>): ProfileTitleRecheckState {
+        val raw = blocks.firstOrNull { it.profileTitleRecheckState.isNotEmpty() }?.profileTitleRecheckState.orEmpty()
+        return ProfileTitleRecheckState.entries.firstOrNull { it.name == raw }
+            ?: ProfileTitleRecheckState.NOT_ATTEMPTED
+    }
+
+    internal fun shouldConsiderProfileIdRecheck(blocks: List<OcrLineBlock>): Boolean {
+        if (!isProfileCandidateLayout(blocks)) return false
         val observed = collectObservedProfileLabeledIds(blocks)
         if (observed.hasConflict) return false
         return observed.corroboratedIds.isEmpty()
@@ -1780,7 +2337,7 @@ object WeChatChatBackfillVerifier {
 
         return extractedBands
             .sortedWith(compareBy<ExtractedBand>({ bandPriority(it) }, { it.tightNorm[1] }))
-            .take(8)
+            .take(6)
             .map { band ->
                 val midUpNorm = pxToNormFloor((band.topPx + band.prevBandBottomPx) / 2, heightPx)
                 val midDownNorm = pxToNormCeil((band.bottomPxExcl + band.nextBandTopPx + 1) / 2, heightPx)
@@ -2500,12 +3057,29 @@ object WeChatChatBackfillVerifier {
                     !t.startsWith("昵称") &&
                     !t.startsWith("地区")
             }
-        val displayTitle = titleCandidates
-            .filter { hasCorroboratedTextConfidence(it) }
-            .minByOrNull { it.boundsNorm[1] }
-            ?.text
-            ?.trim()
-            .orEmpty()
+        val topTitleBlock = titleCandidates.minByOrNull { it.boundsNorm[1] }
+        val titleState = resolveProfileTitleRecheckState(blocks)
+        if (titleState == ProfileTitleRecheckState.TITLE_CONFLICT) {
+            return ContactProfileCheckResult(
+                found = false,
+                wechatId = extractedId,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                reasonZh = "联系人资料页名称复核结果存在冲突，请保持画面清晰后重试",
+            )
+        }
+        val displayTitle = if (topTitleBlock != null &&
+            topTitleBlock.profileTitleRecheckState == ProfileTitleRecheckState.CONFIRMED.name &&
+            topTitleBlock.recheckedProfileTitle.isNotEmpty()
+        ) {
+            topTitleBlock.recheckedProfileTitle.trim()
+        } else {
+            titleCandidates
+                .filter { hasCorroboratedTextConfidence(it) }
+                .minByOrNull { it.boundsNorm[1] }
+                ?.text
+                ?.trim()
+                .orEmpty()
+        }
 
         if (displayTitle.isEmpty()) {
             if (titleCandidates.isNotEmpty()) {

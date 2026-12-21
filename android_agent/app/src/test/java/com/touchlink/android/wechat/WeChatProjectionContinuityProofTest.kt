@@ -725,4 +725,105 @@ class WeChatProjectionContinuityProofTest {
             assertNull(rBad.receipt)
         }
     }
+
+    @Test
+    fun profileTitleIconRecheckCompletesSixStepVerificationAndRefusesNoFuzzyOrColoredTextBypass() {
+        val w = 1080
+        val h = 2376
+        val namePixelsWithBlueIcon: (Int, Int) -> Int = { px, py ->
+            val nx1 = (257 * w) / 1000
+            val ny1 = (128 * h) / 1000
+            val nx2 = (363 * w) / 1000
+            val ny2 = (152 * h) / 1000
+            val iconX1 = (381 * w) / 1000
+            val iconSide = maxOf(10, ((ny2 - ny1) * 38) / 56)
+            val iconY1 = (ny1 + ny2) / 2 - iconSide / 2
+            when {
+                px in nx1 until nx2 && py in ny1 until ny2 && ((px - nx1) % 4 < 3) -> 0xFF222222.toInt()
+                px in iconX1 until (iconX1 + iconSide) && py in iconY1 until (iconY1 + iconSide) -> 0xFF589BEE.toInt()
+                else -> 0xFFFFFFFF.toInt()
+            }
+        }
+
+        fun advanceToStep4(proof: WeChatProjectionContinuityProof) {
+            assertTrue(proof.step(env(nowMs = 10_200L, reportedWindowId = 101), meBlocks).ok)
+            assertTrue(proof.step(env(nowMs = 10_400L, reportedWindowId = 101), chatBlocks()).ok)
+            val s3 = proof.step(
+                env(nowMs = 10_600L, activity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 102),
+                singleChatInfoBlocks,
+            )
+            assertTrue(s3.ok)
+            assertEquals(ContinuityProofStage.NEED_CONTACT_PROFILE, s3.stage)
+        }
+
+        val pollutedBlocks = listOf(
+            OcrLineBlock("林女士Q", intArrayOf(257, 128, 416, 152), 0.99f),
+            OcrLineBlock("微信号：wxid_cust_alpha_1", intArrayOf(257, 170, 580, 189), 0.99f),
+            OcrLineBlock("朋友资料", intArrayOf(85, 250, 280, 280), 0.98f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f),
+        )
+
+        // 1. Without icon-excluded recheck, Step 4 accurately rejects CONTACT_PROFILE_TITLE_MISMATCH (no blind char trim).
+        val pNoRecheck = WeChatProjectionContinuityProof(spec())
+        advanceToStep4(pNoRecheck)
+        val rFail = pNoRecheck.step(
+            env(nowMs = 10_800L, activity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 103),
+            pollutedBlocks,
+        )
+        assertFalse(rFail.ok)
+        assertEquals("CONTACT_PROFILE_TITLE_MISMATCH", rFail.errorCode)
+
+        // 2. With icon-excluded recheck recovering clean "林女士", Steps 4->5->6 succeed cleanly!
+        val recheckedBlocks = WeChatChatBackfillVerifier.recheckProfileTitle(
+            blocks = pollutedBlocks,
+            widthPx = w,
+            heightPx = h,
+            pixelReader = namePixelsWithBlueIcon,
+        ) { bounds ->
+            val ok = bounds[2] <= 379 && bounds[0] >= 240
+            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                LocalScreenOcrCapture.SecondaryLineResult(if (ok) "林女士" else "林女士Q", if (ok) 0.999f else 0.91f),
+            )
+        }
+        val pOk = WeChatProjectionContinuityProof(spec())
+        advanceToStep4(pOk)
+        val s4 = pOk.step(
+            env(nowMs = 10_800L, activity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 103),
+            recheckedBlocks,
+        )
+        assertTrue(s4.ok)
+        assertEquals(ContinuityProofStage.NEED_RETURN_CHAT_INFO, s4.stage)
+        val s5 = pOk.step(
+            env(nowMs = 11_000L, activity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 102),
+            singleChatInfoBlocks,
+        )
+        assertTrue(s5.ok)
+        assertEquals(ContinuityProofStage.NEED_RETURN_PRIVATE_CHAT, s5.stage)
+        val s6 = pOk.step(env(nowMs = 11_200L, reportedWindowId = 101), chatBlocks())
+        assertTrue(s6.ok)
+        assertTrue(s6.verified)
+        assertEquals("wxid_cust_alpha_1", s6.receipt?.stableContactId)
+
+        // 3. Different person even WITH blue icon (reads "林某") still fails exact title check.
+        val wrongPersonBlocks = WeChatChatBackfillVerifier.recheckProfileTitle(
+            blocks = pollutedBlocks.mapIndexed { idx, b -> if (idx == 0) b.copy(text = "林某Q") else b },
+            widthPx = w,
+            heightPx = h,
+            pixelReader = namePixelsWithBlueIcon,
+        ) {
+            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                LocalScreenOcrCapture.SecondaryLineResult("林某", 0.999f),
+            )
+        }
+        val pWrongTitle = WeChatProjectionContinuityProof(spec())
+        advanceToStep4(pWrongTitle)
+        val rWrongTitle = pWrongTitle.step(
+            env(nowMs = 10_800L, activity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 103),
+            wrongPersonBlocks,
+        )
+        assertFalse(rWrongTitle.ok)
+        assertEquals("CONTACT_PROFILE_TITLE_MISMATCH", rWrongTitle.errorCode)
+        assertNull(rWrongTitle.receipt)
+    }
 }

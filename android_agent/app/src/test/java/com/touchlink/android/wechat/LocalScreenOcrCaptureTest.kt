@@ -1810,4 +1810,476 @@ class LocalScreenOcrCaptureTest {
         assertTrue(dualDiag.contains("has_wxid_label=true"))
         assertTrue(dualDiag.contains("wxid_low_conf=true"))
     }
+
+    private fun buildSyntheticTitleWithAccentIconPixelReader(
+        widthPx: Int,
+        heightPx: Int,
+        darkMode: Boolean = false,
+        nameNorm: IntArray = intArrayOf(257, 128, 363, 152), // 1080x2376 -> x278..392, y304..360
+        iconKind: String = "GENDER_BLUE", // GENDER_BLUE | GENDER_PINK | COLORED_CJK | COLORED_WORD | MULTICOLOR_EMOJI | NEUTRAL_SYMBOL | NONE
+        iconStartNorm: Int = 381, // x=411 on 1080 (~18px gap after 392)
+    ): (Int, Int) -> Int {
+        val bgColor = if (darkMode) 0xFF191919.toInt() else 0xFFFFFFFF.toInt()
+        val neutralInk = if (darkMode) 0xFFEBEBEB.toInt() else 0xFF222222.toInt()
+        val avatarColor = if (darkMode) 0xFF4E6B8A.toInt() else 0xFF2B6CB0.toInt()
+        // Measured BGR=(238,155,88) -> ARGB=(FF,58,9B,EE); Female pink ARGB=(FF,F2,76,9A)
+        val blueAccent = 0xFF589BEE.toInt()
+        val pinkAccent = 0xFFF2769A.toInt()
+        val redAccent = 0xFFE53E3E.toInt()
+        val yellowAccent = 0xFFECC94B.toInt()
+
+        fun normToPxX(nx: Int) = (nx * widthPx) / 1000
+        fun normToPxY(ny: Int) = (ny * heightPx) / 1000
+        val nx1 = normToPxX(nameNorm[0])
+        val ny1 = normToPxY(nameNorm[1])
+        val nx2 = normToPxX(nameNorm[2])
+        val ny2 = normToPxY(nameNorm[3])
+        val nameH = (ny2 - ny1).coerceAtLeast(12)
+        val nameCy = (ny1 + ny2) / 2
+
+        val iconX1 = normToPxX(iconStartNorm)
+        val iconSide = maxOf(10, (nameH * 38) / 56)
+        val iconX2 = iconX1 + iconSide
+        val iconY1 = nameCy - iconSide / 2
+        val iconY2 = iconY1 + iconSide
+
+        // Full-height colored CJK: spans full name height with 2 disconnected horizontal wood radicals
+        val cjkX2 = iconX1 + nameH
+        // Wide colored word: > 1.5x name height
+        val wordX2 = iconX1 + (nameH * 8) / 5
+        // Avatar to the left of name (separated cleanly, tall vertically) and back button in top bar
+        val avX1 = maxOf(4, (widthPx * 48) / 1000)
+        val avX2 = maxOf(avX1 + 20, nx1 - maxOf(12, widthPx / 36))
+        val avY1 = maxOf(0, ny1 - nameH / 4)
+        val avY2 = minOf(heightPx, ny2 + nameH)
+        val backX1 = maxOf(4, (widthPx * 28) / 1000)
+        val backX2 = maxOf(backX1 + 12, (widthPx * 65) / 1000)
+        val backY1 = maxOf(4, (heightPx * 45) / 1000)
+        val backY2 = maxOf(backY1 + 12, (heightPx * 85) / 1000)
+        // WeChat ID row centered around (450, 416) on 1080x2376 -> norm y ~ 170..190
+        val wxX1 = normToPxX(257)
+        val wxX2 = normToPxX(580)
+        val wxY1 = normToPxY(170)
+        val wxY2 = normToPxY(189)
+
+        return { px, py ->
+            when {
+                px in avX1 until avX2 && py in avY1 until avY2 -> avatarColor
+                px in backX1 until backX2 && py in backY1 until backY2 -> neutralInk
+                px in wxX1 until wxX2 && py in wxY1 until wxY2 && ((px - wxX1) % 4 < 3) -> neutralInk
+                px in nx1 until nx2 && py in ny1 until ny2 && (
+                    px == nx1 || px == nx2 - 1 || py == ny1 || py == ny2 - 1 ||
+                        (((px - nx1) % 5 < 3) && ((py - ny1) % 4 < 3))
+                    ) -> neutralInk
+                iconKind == "GENDER_BLUE" && px in iconX1 until iconX2 && py in iconY1 until iconY2 -> {
+                    // Single connected outline/glyph ring + diagonal shaft
+                    val rx = px - iconX1
+                    val ry = py - iconY1
+                    val onRing = rx == 0 || rx == iconSide - 1 || ry == 0 || ry == iconSide - 1 || kotlin.math.abs(rx - ry) <= 1
+                    if (onRing) blueAccent else bgColor
+                }
+                iconKind == "GENDER_PINK" && px in iconX1 until iconX2 && py in iconY1 until iconY2 -> {
+                    val rx = px - iconX1
+                    val ry = py - iconY1
+                    val onGlyph = rx == 0 || rx == iconSide - 1 || ry == 0 || ry == iconSide - 1 || rx == iconSide / 2
+                    if (onGlyph) pinkAccent else bgColor
+                }
+                iconKind == "COLORED_CJK" && px in iconX1 until cjkX2 && py in ny1 until ny2 -> {
+                    // Full-height two separate vertical strokes (left radical + right radical, >1 component & full height)
+                    val rx = px - iconX1
+                    if (rx in 1..(nameH / 3) || rx in ((nameH * 2) / 3) until (nameH - 1)) blueAccent else bgColor
+                }
+                iconKind == "COLORED_WORD" && px in iconX1 until wordX2 && py in iconY1 until iconY2 -> {
+                    val rx = px - iconX1
+                    if ((rx % maxOf(6, nameH / 3)) < maxOf(3, nameH / 5)) blueAccent else bgColor
+                }
+                iconKind == "MULTICOLOR_EMOJI" && px in iconX1 until iconX2 && py in iconY1 until iconY2 -> {
+                    val rx = px - iconX1
+                    when {
+                        rx < iconSide / 3 -> redAccent
+                        rx < (iconSide * 2) / 3 -> yellowAccent
+                        else -> blueAccent
+                    }
+                }
+                iconKind == "NEUTRAL_SYMBOL" && px in iconX1 until iconX2 && py in iconY1 until iconY2 -> {
+                    val rx = px - iconX1
+                    val ry = py - iconY1
+                    if (rx == 0 || rx == iconSide - 1 || ry == 0 || ry == iconSide - 1) neutralInk else bgColor
+                }
+                else -> bgColor
+            }
+        }
+    }
+
+    @Test
+    fun recognizeWithDriverProfileTitleIconRecheckRecoversNameWithoutIconAndExcludesFalsePositives() = runBlocking {
+        data class TitleScenario(val w: Int, val h: Int, val dark: Boolean, val kind: String, val primaryText: String, val primaryConf: Float)
+        val positiveScenarios = listOf(
+            // Exact 1080x2376 measured geometry with trailing icon junk in MLKit ("林女士Q")
+            TitleScenario(1080, 2376, dark = false, kind = "GENDER_BLUE", primaryText = "林女士Q", primaryConf = 0.99f),
+            // Exact 1080x2376 measured geometry with low-confidence dropped char in MLKit ("林")
+            TitleScenario(1080, 2376, dark = false, kind = "GENDER_BLUE", primaryText = "林", primaryConf = 0.65f),
+            // Dark mode 1440x3168 pink female icon with icon junk
+            TitleScenario(1440, 3168, dark = true, kind = "GENDER_PINK", primaryText = "林女士♀", primaryConf = 0.98f),
+            // 720x1584 compact screen with low-confidence dropped char ("林女")
+            TitleScenario(720, 1584, dark = false, kind = "GENDER_BLUE", primaryText = "林女", primaryConf = 0.65f),
+        )
+
+        for (sc in positiveScenarios) {
+            val profileBlocks = listOf(
+                OcrLineBlock(sc.primaryText, intArrayOf(257, 128, 416, 152), sc.primaryConf),
+                OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+                OcrLineBlock("朋友资料", intArrayOf(85, 250, 280, 280), 0.98f),
+                OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+                OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f),
+            )
+            val pixels = buildSyntheticTitleWithAccentIconPixelReader(
+                widthPx = sc.w,
+                heightPx = sc.h,
+                darkMode = sc.dark,
+                iconKind = sc.kind,
+            )
+
+            // Disabled meRowReader must NOT run profile title recheck.
+            var disabledOpens = 0
+            val outDisabled = LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = sc.w,
+                heightPx = sc.h,
+                pixelReader = pixels,
+                recycleBitmap = {},
+                meRowReader = null,
+                secondPassFactory = {
+                    disabledOpens++
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun recognizeLine(w: Int, h: Int, pr: (Int, Int) -> Int, b: IntArray) =
+                            LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                        override fun close() = Unit
+                    }
+                },
+                startRecognition = { _, onTerminal -> onTerminal(Result.success(profileBlocks)) {} },
+            )
+            assertEquals(if (sc.primaryConf <= 0.95f) 1 else 0, disabledOpens)
+            assertEquals(
+                WeChatChatBackfillVerifier.ProfileTitleRecheckState.NOT_ATTEMPTED,
+                WeChatChatBackfillVerifier.resolveProfileTitleRecheckState(outDisabled),
+            )
+
+            // Enabled meRowReader: single recognizer open, frame stays unrecycled, rejects crop if any accent icon pixel
+            // leaks into crop, and succeeds 0.999 only when tightly cropped before gutter & icon.
+            var opens = 0
+            var closes = 0
+            var recycled = 0
+            val titleExactCrops = ArrayList<IntArray>()
+            val outEnabled = LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = sc.w,
+                heightPx = sc.h,
+                pixelReader = pixels,
+                recycleBitmap = { recycled++ },
+                meRowReader = { emptyList() },
+                secondPassFactory = {
+                    opens++
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun recognizeLine(
+                            widthPx: Int,
+                            heightPx: Int,
+                            pixelReader: (Int, Int) -> Int,
+                            boundsNorm: IntArray,
+                        ): LocalScreenOcrCapture.SecondaryLineResult =
+                            // Uncropped / +12% line read simulates 6/6 spurious icon artifact!
+                            LocalScreenOcrCapture.SecondaryLineResult("林女士Q", 0.92f)
+
+                        override fun recognizeLineExact(
+                            widthPx: Int,
+                            heightPx: Int,
+                            pixelReader: (Int, Int) -> Int,
+                            boundsNorm: IntArray,
+                        ): LocalScreenOcrCapture.SecondaryLineResult {
+                            assertEquals(0, recycled)
+                            val crop = PpOcrV4Codec.computeExpandedCropRect(boundsNorm, widthPx, heightPx, 0.0f)
+                                ?: return LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                            // Scan actual cropped pixels: if ANY high-chroma icon pixel is inside crop, fail with artifact!
+                            var sawAccent = false
+                            var sawNeutral = false
+                            for (py in crop[1] until crop[3]) {
+                                for (px in crop[0] until crop[2]) {
+                                    val c = pixelReader(px, py)
+                                    val r = (c ushr 16) and 0xFF
+                                    val g = (c ushr 8) and 0xFF
+                                    val b = c and 0xFF
+                                    val chroma = maxOf(r, g, b) - minOf(r, g, b)
+                                    if (chroma >= 60) sawAccent = true
+                                    if (chroma <= 20 && ((r + g + b) / 3).let { l -> if (sc.dark) l > 180 else l < 80 }) {
+                                        sawNeutral = true
+                                    }
+                                }
+                            }
+                            if (sawAccent) {
+                                return LocalScreenOcrCapture.SecondaryLineResult("林女士Q", 0.92f)
+                            }
+                            if (!sawNeutral) {
+                                return LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                            }
+                            titleExactCrops.add(boundsNorm)
+                            return LocalScreenOcrCapture.SecondaryLineResult("林女士", 0.999f)
+                        }
+
+                        override fun close() {
+                            closes++
+                        }
+                    }
+                },
+                startRecognition = { _, onTerminal -> onTerminal(Result.success(profileBlocks)) {} },
+            )
+            assertEquals(1, opens)
+            assertEquals(1, closes)
+            assertEquals(1, recycled)
+            assertTrue("expected >= 3 tight icon-free crops, got=${titleExactCrops.size}", titleExactCrops.size >= 3)
+            assertEquals(
+                WeChatChatBackfillVerifier.ProfileTitleRecheckState.CONFIRMED,
+                WeChatChatBackfillVerifier.resolveProfileTitleRecheckState(outEnabled),
+            )
+            val checked = WeChatChatBackfillVerifier.detectContactProfileFromOcr(outEnabled, "qa_primary")
+            assertTrue(checked.found)
+            assertEquals("林女士", checked.displayTitle)
+            assertEquals("wxid_Pilot99Ab", checked.wechatId)
+        }
+    }
+
+    @Test
+    fun profileTitleIconRecheckRejectsColoredTextEmojiSymbolsAndDistinguishesDiagnosticStates() {
+        val verifier = WeChatChatBackfillVerifier
+        val w = 1080
+        val h = 2376
+
+        // 1. Colored CJK, wide colored text, multicolor emoji, neutral symbol, and no-icon MUST NOT be treated as icon.
+        for (forbiddenKind in listOf("COLORED_CJK", "COLORED_WORD", "MULTICOLOR_EMOJI", "NEUTRAL_SYMBOL", "NONE")) {
+            val blocks = listOf(
+                OcrLineBlock("张三风", intArrayOf(257, 128, 440, 152), 0.99f),
+                OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+                OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            )
+            val pixels = buildSyntheticTitleWithAccentIconPixelReader(w, h, iconKind = forbiddenKind)
+            assertNull(
+                "forbidden kind $forbiddenKind must NOT trigger icon truncation",
+                verifier.detectProfileTitleIconSplitFromPixels(blocks, w, h, pixels),
+            )
+            val out = verifier.recheckProfileTitle(blocks, w, h, pixels) {
+                error("should not re-read when $forbiddenKind is not a decorative icon")
+            }
+            assertEquals(
+                WeChatChatBackfillVerifier.ProfileTitleRecheckState.NOT_ATTEMPTED,
+                verifier.resolveProfileTitleRecheckState(out),
+            )
+            assertEquals("张三风", verifier.detectContactProfileFromOcr(out, "qa_primary").displayTitle)
+            val noRecheckDiag = verifier.diagnoseContactProfileFailure(out, "CONTACT_PROFILE_TITLE_MISMATCH")
+            assertTrue(noRecheckDiag, noRecheckDiag.contains("profile_detail=PROFILE_CHAT_TITLE_MISMATCH"))
+            assertTrue(noRecheckDiag, noRecheckDiag.contains("title_recheck=NOT_ATTEMPTED"))
+            assertFalse(noRecheckDiag.contains("张三风"))
+        }
+
+        // 2. When decorative icon IS detected and recheck fails/low-conf/interrupted -> RECHECK_FAILED diagnostic state.
+        val iconBlocks = listOf(
+            OcrLineBlock("林女士Q", intArrayOf(257, 128, 416, 152), 0.99f),
+            OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+        )
+        val iconPixels = buildSyntheticTitleWithAccentIconPixelReader(w, h, iconKind = "GENDER_BLUE")
+        val failedRecheck = verifier.recheckProfileTitle(iconBlocks, w, h, iconPixels) {
+            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                LocalScreenOcrCapture.SecondaryLineResult("林女士", 0.40f),
+            )
+        }
+        assertEquals(
+            WeChatChatBackfillVerifier.ProfileTitleRecheckState.RECHECK_FAILED,
+            verifier.resolveProfileTitleRecheckState(failedRecheck),
+        )
+        // Must NOT blindly strip 'Q' when recheck failed.
+        assertEquals("林女士Q", verifier.detectContactProfileFromOcr(failedRecheck, "qa_primary").displayTitle)
+        val failedDiag = verifier.diagnoseContactProfileFailure(failedRecheck, "CONTACT_PROFILE_TITLE_MISMATCH")
+        assertTrue(failedDiag, failedDiag.contains("title_recheck=RECHECK_FAILED"))
+        assertFalse(failedDiag.contains("林女士"))
+
+        // 3. When padding reads disagree OR irreconcilable primary title conflicts -> TITLE_CONFLICT & rejection.
+        var padReadIdx = 0
+        val conflictVariants = verifier.recheckProfileTitle(iconBlocks, w, h, iconPixels) {
+            val txt = if (padReadIdx++ == 0) "林女士" else "王女士"
+            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                LocalScreenOcrCapture.SecondaryLineResult(txt, 0.999f),
+            )
+        }
+        assertEquals(
+            WeChatChatBackfillVerifier.ProfileTitleRecheckState.TITLE_CONFLICT,
+            verifier.resolveProfileTitleRecheckState(conflictVariants),
+        )
+        val conflictCheck = verifier.detectContactProfileFromOcr(conflictVariants, "qa_primary")
+        assertFalse(conflictCheck.found)
+        assertEquals("OCR_LOW_CONFIDENCE", conflictCheck.errorCode)
+        val conflictDiag = verifier.diagnoseContactProfileFailure(conflictVariants, conflictCheck.errorCode)
+        assertTrue(conflictDiag, conflictDiag.contains("profile_detail=PROFILE_TITLE_LOW_CONFIDENCE"))
+        assertTrue(conflictDiag, conflictDiag.contains("title_recheck=TITLE_CONFLICT"))
+        val redactedConflictDiag = WeChatPrivacySanitizer.redactStrictWeChatMessage(conflictDiag)
+        assertTrue(redactedConflictDiag, redactedConflictDiag.contains("profile_detail=PROFILE_TITLE_LOW_CONFIDENCE"))
+        assertTrue(redactedConflictDiag, redactedConflictDiag.contains("title_recheck=TITLE_CONFLICT"))
+
+        val unrelatedPrimary = listOf(
+            OcrLineBlock("张四", intArrayOf(257, 128, 416, 152), 0.99f),
+            OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+        )
+        val unrelatedConflict = verifier.recheckProfileTitle(unrelatedPrimary, w, h, iconPixels) {
+            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                LocalScreenOcrCapture.SecondaryLineResult("李五", 0.999f),
+            )
+        }
+        assertEquals(
+            WeChatChatBackfillVerifier.ProfileTitleRecheckState.TITLE_CONFLICT,
+            verifier.resolveProfileTitleRecheckState(unrelatedConflict),
+        )
+        assertFalse(verifier.detectContactProfileFromOcr(unrelatedConflict, "qa_primary").found)
+
+        // 4. Reject all fuzzy/generic matches on high-confidence primary titles:
+        //    "样例男" (non-artifact trailing CJK), middle diff ("张四明" vs "张五明" with shared subsequence),
+        //    same subsequence ("张三甲" vs "张三乙"), leading/trailing extra chars, high-conf incomplete ("林女" vs "林女士"),
+        //    and trailing 'O' when primary box did NOT cover the separated blue icon!
+        data class ConflictTitleCase(val primaryText: String, val primaryBounds: IntArray, val primaryConf: Float, val cleanRead: String)
+        val fuzzyConflictCases = listOf(
+            ConflictTitleCase("样例男", intArrayOf(255, 126, 418, 153), 0.99f, "样例"),
+            ConflictTitleCase("张四明", intArrayOf(255, 126, 418, 153), 0.99f, "张五明"),
+            ConflictTitleCase("张三甲", intArrayOf(255, 126, 418, 153), 0.99f, "张三乙"),
+            ConflictTitleCase("李张三", intArrayOf(255, 126, 418, 153), 0.99f, "张三"),
+            ConflictTitleCase("张三丰", intArrayOf(255, 126, 418, 153), 0.99f, "张三"),
+            ConflictTitleCase("林女", intArrayOf(255, 126, 418, 153), 0.96f, "林女士"),
+            // Primary box stops before icon (x=365) or only partially covers horizontally (x=398) or vertically (y=120..144)
+            ConflictTitleCase("样例O", intArrayOf(255, 126, 365, 153), 0.99f, "样例"),
+            ConflictTitleCase("样例&", intArrayOf(255, 126, 398, 153), 0.99f, "样例"),
+            ConflictTitleCase("样例&", intArrayOf(255, 120, 418, 144), 0.99f, "样例"),
+            // Generic punctuation / doubled ampersand conflicts stay rejected
+            ConflictTitleCase("样例!", intArrayOf(255, 126, 418, 153), 0.99f, "样例"),
+        )
+        for (c in fuzzyConflictCases) {
+            val cBlocks = listOf(
+                OcrLineBlock(c.primaryText, c.primaryBounds, c.primaryConf),
+                OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+                OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            )
+            val cOut = verifier.recheckProfileTitle(cBlocks, w, h, iconPixels) {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult(c.cleanRead, 0.999f),
+                )
+            }
+            assertEquals(
+                "conflict expected for primary='${c.primaryText}' bounds=${c.primaryBounds.toList()} vs clean='${c.cleanRead}'",
+                WeChatChatBackfillVerifier.ProfileTitleRecheckState.TITLE_CONFLICT,
+                verifier.resolveProfileTitleRecheckState(cOut),
+            )
+            val cCheck = verifier.detectContactProfileFromOcr(cOut, "qa_primary")
+            assertFalse(cCheck.found)
+            assertEquals("OCR_LOW_CONFIDENCE", cCheck.errorCode)
+        }
+
+        // Literal '&' inside a real name WITHOUT any separated blue icon must NEVER have '&' stripped!
+        val noIconPixels = buildSyntheticTitleWithAccentIconPixelReader(w, h, iconKind = "NONE")
+        val literalAmpBlocks = listOf(
+            OcrLineBlock("样例&", intArrayOf(255, 126, 365, 153), 0.99f),
+            OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+        )
+        val literalAmpOut = verifier.recheckProfileTitle(literalAmpBlocks, w, h, noIconPixels) {
+            error("literal '&' name with no icon must not trigger icon recheck")
+        }
+        assertEquals(WeChatChatBackfillVerifier.ProfileTitleRecheckState.NOT_ATTEMPTED, verifier.resolveProfileTitleRecheckState(literalAmpOut))
+        assertEquals("样例&", verifier.detectContactProfileFromOcr(literalAmpOut, "qa_primary").displayTitle)
+
+        // 5. Positive cases from offline model measurements (#228 / #230):
+        //    primary [255,126,418,153] "样例O" and "样例&" covering separated blue icon, clean re-reads "样例" -> CONFIRMED!
+        for (pollutedName in listOf("样例O", "样例&")) {
+            val sampleBlocks = listOf(
+                OcrLineBlock(pollutedName, intArrayOf(255, 126, 418, 153), 0.99f),
+                OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+                OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            )
+            val sampleConfirmed = verifier.recheckProfileTitle(sampleBlocks, w, h, iconPixels) {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult("样例", 0.999f),
+                )
+            }
+            assertEquals(
+                WeChatChatBackfillVerifier.ProfileTitleRecheckState.CONFIRMED,
+                verifier.resolveProfileTitleRecheckState(sampleConfirmed),
+            )
+            val sampleCheck = verifier.detectContactProfileFromOcr(sampleConfirmed, "qa_primary")
+            assertTrue(sampleCheck.found)
+            assertEquals("样例", sampleCheck.displayTitle)
+        }
+    }
+
+    @Test
+    fun recognizeWithDriverHandlesSimultaneousMissingIdAndTitleIconRecheckWithinBudget() = runBlocking {
+        val w = 1080
+        val h = 2376
+        val pixels = buildSyntheticTitleWithAccentIconPixelReader(
+            widthPx = w,
+            heightPx = h,
+            darkMode = false,
+            iconKind = "GENDER_BLUE",
+        )
+        // Profile has BOTH missing WeChat ID label AND "样例O" [255,126,418,153] covering separated blue icon.
+        val bothNeedRecheckBlocks = listOf(
+            OcrLineBlock("样例O", intArrayOf(255, 126, 418, 153), 0.99f),
+            OcrLineBlock("朋友资料", intArrayOf(85, 250, 280, 280), 0.98f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f),
+        )
+        var exactProbeCalls = 0
+        var opens = 0
+        var closes = 0
+        var recycled = 0
+        val out = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = pixels,
+            recycleBitmap = { recycled++ },
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                opens++
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray) =
+                        LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+
+                    override fun recognizeLineExact(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        assertEquals(0, recycled)
+                        exactProbeCalls++
+                        return if (boundsNorm[3] <= 162 && boundsNorm[2] <= 379) {
+                            LocalScreenOcrCapture.SecondaryLineResult("样例", 0.999f)
+                        } else if (boundsNorm[1] >= 166 && boundsNorm[3] <= 194) {
+                            LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_Pilot99Ab", 0.995f)
+                        } else {
+                            LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                        }
+                    }
+
+                    override fun close() {
+                        closes++
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal -> onTerminal(Result.success(bothNeedRecheckBlocks)) {} },
+        )
+        assertEquals(1, opens)
+        assertEquals(1, closes)
+        assertEquals(1, recycled)
+        assertTrue(
+            "simultaneous ID+title recheck must stay within MAX_SECOND_PASS_LINES=${PpOcrV4Codec.MAX_SECOND_PASS_LINES}, got=$exactProbeCalls",
+            exactProbeCalls in 8..PpOcrV4Codec.MAX_SECOND_PASS_LINES,
+        )
+        val verified = WeChatChatBackfillVerifier.detectContactProfileFromOcr(out, "qa_primary")
+        assertTrue(verified.found)
+        assertEquals("样例", verified.displayTitle)
+        assertEquals("wxid_Pilot99Ab", verified.wechatId)
+    }
 }
