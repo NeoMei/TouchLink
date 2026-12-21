@@ -26,6 +26,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -114,6 +115,8 @@ internal class ScopedCustomerVerificationCoordinator(
     @Volatile
     private var activeRoundStepToken: Long = 0L
 
+    private var stepJobLaunchingToken: Long = 0L
+
     @Volatile
     private var pendingJob: Job? = null
 
@@ -124,7 +127,10 @@ internal class ScopedCustomerVerificationCoordinator(
     fun isStepInFlight(): Boolean = activeStepToken.get() != 0L
 
     private fun isBusyLocked(): Boolean =
-        consentHandoffInProgress || activeStepToken.get() != 0L || pendingJob?.isActive == true
+        consentHandoffInProgress ||
+            stepJobLaunchingToken != 0L ||
+            activeStepToken.get() != 0L ||
+            pendingJob?.isActive == true
 
     fun isScopedRoundActive(): Boolean {
         val localActive = synchronized(lock) {
@@ -606,11 +612,20 @@ internal class ScopedCustomerVerificationCoordinator(
             return
         }
 
-        val job = scope.launch {
-            var sessionRetained = false
-            var foregroundHandled = false
-            try {
-                val returnSnap = awaitTransitionReturnToWeChat(gen, session)
+        if (!tryBeginStepJobLaunch(gen, myStepToken, session)) {
+            abortHandoffIfSuperseded(gen, myStepToken)
+            return
+        }
+        val jobEntered = AtomicBoolean(false)
+        val jobExited = AtomicBoolean(false)
+        val job = try {
+            scope.launch {
+                var sessionRetained = false
+                var foregroundHandled = false
+                val selfJob = coroutineContext[Job]
+                try {
+                    jobEntered.set(true)
+                    val returnSnap = awaitTransitionReturnToWeChat(gen, session)
                 if (returnSnap == null || gen != generation.get()) {
                     foregroundHandled = true
                     return@launch
@@ -786,8 +801,11 @@ internal class ScopedCustomerVerificationCoordinator(
                     Triple(r, WeChatUiGuidance.continuityStageStepName(step1.stage), step1.errorCode)
                 }
                 synchronized(lock) {
-                    if (pendingJob === coroutineContext[Job]) {
+                    if (pendingJob === selfJob) {
                         pendingJob = null
+                    }
+                    if (activeRoundStepToken == myStepToken) {
+                        activeRoundStepToken = 0L
                     }
                 }
                 activeStepToken.compareAndSet(myStepToken, 0L)
@@ -819,23 +837,117 @@ internal class ScopedCustomerVerificationCoordinator(
                     }
                 }
                 synchronized(lock) {
-                    if (pendingJob === coroutineContext[Job]) {
+                    jobExited.set(true)
+                    if (pendingJob === selfJob) {
                         pendingJob = null
+                    }
+                    if (activeRoundStepToken == myStepToken) {
+                        activeRoundStepToken = 0L
                     }
                 }
             }
+            }
+        } catch (t: Throwable) {
+            synchronized(lock) {
+                if (stepJobLaunchingToken == myStepToken) {
+                    stepJobLaunchingToken = 0L
+                }
+            }
+            activeStepToken.compareAndSet(myStepToken, 0L)
+            throw t
         }
-        val cancelLaunchedJob = synchronized(lock) {
-            if (gen == generation.get()) {
+        registerAndObserveStepJob(
+            job = job,
+            gen = gen,
+            myStepToken = myStepToken,
+            session = session,
+            jobEntered = jobEntered,
+            jobExited = jobExited,
+            notifyControllerOnAbort = false,
+        )
+    }
+
+    private fun tryBeginStepJobLaunch(
+        gen: Long,
+        myStepToken: Long,
+        session: ScopedOcrCaptureSession,
+    ): Boolean = synchronized(lock) {
+        if (gen != generation.get() || activeSession !== session || activeRoundStepToken != myStepToken) {
+            false
+        } else {
+            stepJobLaunchingToken = myStepToken
+            true
+        }
+    }
+
+    private fun registerAndObserveStepJob(
+        job: Job,
+        gen: Long,
+        myStepToken: Long,
+        session: ScopedOcrCaptureSession,
+        jobEntered: AtomicBoolean,
+        jobExited: AtomicBoolean,
+        notifyControllerOnAbort: Boolean,
+    ) {
+        var shouldCancelJob = false
+        synchronized(lock) {
+            if (stepJobLaunchingToken == myStepToken) {
+                stepJobLaunchingToken = 0L
+            }
+            if (gen == generation.get() && !jobExited.get() && !job.isCompleted) {
                 pendingJob = job
-                false
-            } else {
-                true
+            } else if (!job.isCompleted) {
+                shouldCancelJob = true
             }
         }
-        if (cancelLaunchedJob) {
-            activeStepToken.compareAndSet(myStepToken, 0L)
+        job.invokeOnCompletion { cause ->
+            onStepJobCompleted(
+                job = job,
+                gen = gen,
+                myStepToken = myStepToken,
+                session = session,
+                entered = jobEntered.get(),
+                notifyControllerOnAbort = notifyControllerOnAbort,
+                cause = cause,
+            )
+        }
+        if (shouldCancelJob) {
             job.cancel()
+        }
+    }
+
+    private fun onStepJobCompleted(
+        job: Job,
+        gen: Long,
+        myStepToken: Long,
+        session: ScopedOcrCaptureSession,
+        entered: Boolean,
+        notifyControllerOnAbort: Boolean,
+        cause: Throwable?,
+    ) {
+        activeStepToken.compareAndSet(myStepToken, 0L)
+        val shouldTerminateUnstartedRound = synchronized(lock) {
+            if (stepJobLaunchingToken == myStepToken) {
+                stepJobLaunchingToken = 0L
+            }
+            if (pendingJob === job) {
+                pendingJob = null
+            }
+            !entered &&
+                cause != null &&
+                gen == generation.get() &&
+                activeRoundStepToken == myStepToken &&
+                activeSession === session &&
+                inScopedRound
+        }
+        if (shouldTerminateUnstartedRound) {
+            failCurrentRound(
+                gen = gen,
+                myStepToken = myStepToken,
+                session = session,
+                code = "CONTINUITY_CANCELLED",
+                notifyController = notifyControllerOnAbort,
+            )
         }
     }
 
@@ -932,18 +1044,20 @@ internal class ScopedCustomerVerificationCoordinator(
             emitReceipt("正在识字", "请等待本帧识别完成", "busy", "", null)
             return
         }
-        val gen = generation.get()
+        var gen = -1L
         var projId = ""
         var expectedFlow = ""
         var expectedEpoch = -1L
         val validForStep = synchronized(lock) {
-            if (gen != generation.get() || activeSession !== session) {
+            if (!inScopedRound || activeSession !== session || !session.isActive()) {
                 false
             } else {
+                gen = generation.get()
                 projId = activeProjectionSessionId
                 expectedFlow = activeFlowId
                 expectedEpoch = activeEpoch
                 activeRoundStepToken = myStepToken
+                stepJobLaunchingToken = myStepToken
                 true
             }
         }
@@ -952,9 +1066,14 @@ internal class ScopedCustomerVerificationCoordinator(
             return
         }
 
-        val job = scope.launch {
-            try {
-                val preSnap = a11yProvider()
+        val jobEntered = AtomicBoolean(false)
+        val jobExited = AtomicBoolean(false)
+        val job = try {
+            scope.launch {
+                val selfJob = coroutineContext[Job]
+                try {
+                    jobEntered.set(true)
+                    val preSnap = a11yProvider()
                 if (!preSnap.a11yEnabled || !preSnap.screenInteractive || !preSnap.unlocked) {
                     val code = if (!preSnap.a11yEnabled) "A11Y_DISABLED" else "SCREEN_LOCKED"
                     failCurrentRound(gen, myStepToken, session, code, notifyController = true)
@@ -1077,7 +1196,7 @@ internal class ScopedCustomerVerificationCoordinator(
                     toClose?.close("CONTINUITY_VERIFIED")
                     setMediaProjectionForeground(false, "已核联系人，等待服务端确认")
                     synchronized(lock) {
-                        if (pendingJob === coroutineContext[Job]) {
+                        if (pendingJob === selfJob) {
                             pendingJob = null
                         }
                     }
@@ -1107,8 +1226,11 @@ internal class ScopedCustomerVerificationCoordinator(
                     Triple(r, WeChatUiGuidance.continuityStageStepName(stepRes.stage), stepRes.errorCode)
                 }
                 synchronized(lock) {
-                    if (pendingJob === coroutineContext[Job]) {
+                    if (pendingJob === selfJob) {
                         pendingJob = null
+                    }
+                    if (activeRoundStepToken == myStepToken) {
+                        activeRoundStepToken = 0L
                     }
                 }
                 activeStepToken.compareAndSet(myStepToken, 0L)
@@ -1128,24 +1250,34 @@ internal class ScopedCustomerVerificationCoordinator(
             } finally {
                 activeStepToken.compareAndSet(myStepToken, 0L)
                 synchronized(lock) {
-                    if (pendingJob === coroutineContext[Job]) {
+                    jobExited.set(true)
+                    if (pendingJob === selfJob) {
                         pendingJob = null
+                    }
+                    if (activeRoundStepToken == myStepToken) {
+                        activeRoundStepToken = 0L
                     }
                 }
             }
-        }
-        val cancelLaunchedJob = synchronized(lock) {
-            if (gen == generation.get()) {
-                pendingJob = job
-                false
-            } else {
-                true
             }
-        }
-        if (cancelLaunchedJob) {
+        } catch (t: Throwable) {
+            synchronized(lock) {
+                if (stepJobLaunchingToken == myStepToken) {
+                    stepJobLaunchingToken = 0L
+                }
+            }
             activeStepToken.compareAndSet(myStepToken, 0L)
-            job.cancel()
+            throw t
         }
+        registerAndObserveStepJob(
+            job = job,
+            gen = gen,
+            myStepToken = myStepToken,
+            session = session,
+            jobEntered = jobEntered,
+            jobExited = jobExited,
+            notifyControllerOnAbort = true,
+        )
     }
 
     private fun onUnderlyingSessionClosed(
@@ -1158,6 +1290,7 @@ internal class ScopedCustomerVerificationCoordinator(
         var expectedFlow = ""
         var expectedEpoch = -1L
         var snapStepToken = 0L
+        var launchingSameToken = false
         synchronized(lock) {
             if (expectedGen != generation.get() || activeSession !== closedSession) {
                 return
@@ -1168,12 +1301,13 @@ internal class ScopedCustomerVerificationCoordinator(
             expectedFlow = activeFlowId
             expectedEpoch = activeEpoch
             snapStepToken = activeRoundStepToken
+            launchingSameToken = snapStepToken > 0L && stepJobLaunchingToken == snapStepToken
             activeRoundStepToken = 0L
             detachSessionLocked()
             jobToCancel = pendingJob
             pendingJob = null
         }
-        if (snapStepToken > 0L) {
+        if (jobToCancel == null && !launchingSameToken && snapStepToken > 0L) {
             activeStepToken.compareAndSet(snapStepToken, 0L)
         }
         jobToCancel?.cancel()
@@ -1341,6 +1475,10 @@ internal class ScopedCustomerVerificationCoordinator(
             } else {
                 generation.incrementAndGet()
                 inScopedRound = false
+                consentHandoffInProgress = false
+                if (myStepToken > 0L && activeRoundStepToken == myStepToken) {
+                    activeRoundStepToken = 0L
+                }
                 snapFlow = activeFlowId
                 snapEpoch = activeEpoch
                 if (activeSession === session) {
@@ -1386,6 +1524,7 @@ internal class ScopedCustomerVerificationCoordinator(
             if (gen != generation.get()) null
             else {
                 inScopedRound = false
+                activeRoundStepToken = 0L
                 detachSessionLocked()
             }
         }
@@ -1425,6 +1564,7 @@ internal class ScopedCustomerVerificationCoordinator(
         var jobToCancel: Job? = null
         var hadLocalActive = false
         var snapStepToken = 0L
+        var launchingSameToken = false
         synchronized(lock) {
             hadLocalActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
             generation.incrementAndGet()
@@ -1432,6 +1572,7 @@ internal class ScopedCustomerVerificationCoordinator(
             consentHandoffInProgress = false
             awaitingPrompt = null
             snapStepToken = activeRoundStepToken
+            launchingSameToken = snapStepToken > 0L && stepJobLaunchingToken == snapStepToken
             activeRoundStepToken = 0L
             toClose = detachSessionLocked()
             jobToCancel = pendingJob
@@ -1442,7 +1583,7 @@ internal class ScopedCustomerVerificationCoordinator(
         val hasEngineContinuity = controller.engine.hasActiveContinuityVerification()
         val hadActive = hadLocalActive || hasEngineContinuity || controller.scopedConsentManager.hasAnyPendingPrompt()
         if (hadActive) {
-            if (jobToCancel == null && snapStepToken > 0L) {
+            if (jobToCancel == null && !launchingSameToken && snapStepToken > 0L) {
                 activeStepToken.compareAndSet(snapStepToken, 0L)
             }
             if (hasEngineContinuity) {
@@ -1474,6 +1615,7 @@ internal class ScopedCustomerVerificationCoordinator(
         var jobToCancel: Job? = null
         var hadLocalActive = false
         var snapStepToken = 0L
+        var launchingSameToken = false
         var snapFlow = ""
         var snapEpoch = -1L
         synchronized(lock) {
@@ -1483,6 +1625,7 @@ internal class ScopedCustomerVerificationCoordinator(
             consentHandoffInProgress = false
             awaitingPrompt = null
             snapStepToken = activeRoundStepToken
+            launchingSameToken = snapStepToken > 0L && stepJobLaunchingToken == snapStepToken
             activeRoundStepToken = 0L
             snapFlow = activeFlowId
             snapEpoch = activeEpoch
@@ -1493,7 +1636,7 @@ internal class ScopedCustomerVerificationCoordinator(
         val hadActive = hadLocalActive || hadControllerState
         jobToCancel?.cancel()
         toClose?.close(reasonCode)
-        if (jobToCancel == null && snapStepToken > 0L) {
+        if (jobToCancel == null && !launchingSameToken && snapStepToken > 0L) {
             activeStepToken.compareAndSet(snapStepToken, 0L)
         }
         controller.cancelScopedConsentPrompt(
