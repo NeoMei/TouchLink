@@ -106,6 +106,28 @@ class WeChatLiveReceptionEngine(
     private var activeSessionToken: Long = 0L
     private var activeReceptionSessionId: String = ""
 
+    private data class ActiveHistoryMediaBoundary(
+        val frameWidthPx: Int,
+        val frameHeightPx: Int,
+        val avatarBoundsPx: IntArray,
+        val mediaBoundsPx: IntArray,
+        val avatarBoundsNorm: IntArray,
+        val mediaBoundsNorm: IntArray,
+        val avatarInnerSamples: IntArray,
+        val mediaInnerSamples: IntArray,
+    ) {
+        fun deepCopy(): ActiveHistoryMediaBoundary = ActiveHistoryMediaBoundary(
+            frameWidthPx = frameWidthPx,
+            frameHeightPx = frameHeightPx,
+            avatarBoundsPx = avatarBoundsPx.copyOf(),
+            mediaBoundsPx = mediaBoundsPx.copyOf(),
+            avatarBoundsNorm = avatarBoundsNorm.copyOf(),
+            mediaBoundsNorm = mediaBoundsNorm.copyOf(),
+            avatarInnerSamples = avatarInnerSamples.copyOf(),
+            mediaInnerSamples = mediaInnerSamples.copyOf(),
+        )
+    }
+
     private data class OcrLiveConsentSnapshot(
         val expectedWindowId: Int,
         val sessionToken: Long,
@@ -125,6 +147,7 @@ class WeChatLiveReceptionEngine(
         val activeOcrMode: Boolean,
         val anchorHistory: List<AnchorToken>,
         val lastObservedAnchors: List<ObservedAnchorItem>,
+        val activeHistoryMediaBoundary: ActiveHistoryMediaBoundary? = null,
         val occurrenceCounts: Map<String, Int>,
         val deliveredCount: Int,
         val recentScrollUpAtMs: Long,
@@ -135,6 +158,7 @@ class WeChatLiveReceptionEngine(
 
     private var activeSourceProof: String = SOURCE_PROOF_A11Y_LIVE_CHAT
     private var activeOcrMode: Boolean = false
+    private var activeHistoryMediaBoundary: ActiveHistoryMediaBoundary? = null
     private var pendingOcrConsentSnapshot: OcrLiveConsentSnapshot? = null
 
     fun isActive(): Boolean = synchronized(lock) { status == LiveReceptionStatus.ACTIVE }
@@ -221,6 +245,7 @@ class WeChatLiveReceptionEngine(
             activeOcrMode = activeOcrMode,
             anchorHistory = anchorHistory.toList(),
             lastObservedAnchors = lastObservedAnchors.map { it.copy(bounds = it.bounds.copyOf()) },
+            activeHistoryMediaBoundary = activeHistoryMediaBoundary?.deepCopy(),
             occurrenceCounts = HashMap(occurrenceCounts),
             deliveredCount = deliveredCount,
             recentScrollUpAtMs = recentScrollUpAtMs,
@@ -343,6 +368,7 @@ class WeChatLiveReceptionEngine(
         anchorHistory.addAll(snap.anchorHistory)
         lastObservedAnchors.clear()
         snap.lastObservedAnchors.forEach { lastObservedAnchors.add(it.copy(bounds = it.bounds.copyOf())) }
+        activeHistoryMediaBoundary = snap.activeHistoryMediaBoundary?.deepCopy()
         occurrenceCounts.clear()
         occurrenceCounts.putAll(snap.occurrenceCounts)
         recentScrollUpAtMs = snap.recentScrollUpAtMs
@@ -1141,26 +1167,44 @@ class WeChatLiveReceptionEngine(
                 messageZh = parsed.errorReasonZh.ifBlank { "当前窗口不是单人私聊，无法建立实时基线" },
             ).withLiveDiag(LiveDiagPhase.BASELINE, LiveDiagOutcome.REJECT, LiveDiagDetail.PARSE_REJECTED)
         }
+        var baselineMediaBoundary: ActiveHistoryMediaBoundary? = null
         if (parsed.hasUncertainNoticeOrBubble || parsed.hasLowConfidenceInbound || (isManager && parsed.hasUncertainInboundBoundary)) {
-            val code = when {
-                parsed.hasLowConfidenceInbound -> "OCR_LOW_CONFIDENCE"
-                parsed.hasUncertainNoticeOrBubble -> "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN"
-                else -> "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
+            val matchedTitle = titlesMatchContact(parsed.observedHeaderTitle, sess)
+            val resolvedBoundary = if (!isManager &&
+                sess.role == ContactVerificationRole.CUSTOMER &&
+                explicitOneTimeUserConsent &&
+                matchedTitle
+            ) {
+                tryResolveHistoryMediaBaselineBoundary(
+                    ocrBlocks = ocrBlocks,
+                    parsed = parsed,
+                )
+            } else {
+                null
             }
-            val msg = when (code) {
-                "OCR_LOW_CONFIDENCE" -> "识字置信度不足，已保守拒绝建立基线，请确认画面清晰后重试"
-                "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN" -> "检测到消息气泡与系统通知归属或识字不清，已保守拒绝建立基线，请确认画面清晰后重试"
-                else -> "检测到经理指令存在邻近换行但缺少气泡边界结构证据，已保守拒绝建立基线，请确认画面清晰后重试"
+            if (resolvedBoundary != null) {
+                baselineMediaBoundary = resolvedBoundary
+            } else {
+                val code = when {
+                    parsed.hasLowConfidenceInbound -> "OCR_LOW_CONFIDENCE"
+                    parsed.hasUncertainNoticeOrBubble -> "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN"
+                    else -> "OCR_BUBBLE_BOUNDARY_UNCERTAIN"
+                }
+                val msg = when (code) {
+                    "OCR_LOW_CONFIDENCE" -> "识字置信度不足，已保守拒绝建立基线，请确认画面清晰后重试"
+                    "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN" -> "检测到消息气泡与系统通知归属或识字不清，已保守拒绝建立基线，请确认画面清晰后重试"
+                    else -> "检测到经理指令存在邻近换行但缺少气泡边界结构证据，已保守拒绝建立基线，请确认画面清晰后重试"
+                }
+                return LiveReceptionStepResult(
+                    status = LiveReceptionStatus.IDLE,
+                    errorCode = code,
+                    messageZh = msg,
+                ).withLiveDiag(
+                    LiveDiagPhase.BASELINE,
+                    LiveDiagOutcome.REJECT,
+                    resolveUncertainDiagDetail(parsed, isManager),
+                )
             }
-            return LiveReceptionStepResult(
-                status = LiveReceptionStatus.IDLE,
-                errorCode = code,
-                messageZh = msg,
-            ).withLiveDiag(
-                LiveDiagPhase.BASELINE,
-                LiveDiagOutcome.REJECT,
-                resolveUncertainDiagDetail(parsed, isManager),
-            )
         }
         if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
             return LiveReceptionStepResult(
@@ -1190,7 +1234,11 @@ class WeChatLiveReceptionEngine(
         recentScrollUpAtMs = 0L
         pendingScrollUpWarning = false
 
-        recordBaselineItemsLocked(parsed.items)
+        if (baselineMediaBoundary != null) {
+            activeHistoryMediaBoundary = baselineMediaBoundary
+        } else {
+            recordBaselineItemsLocked(parsed.items)
+        }
 
         LiveReceptionStepResult(
             status = status,
@@ -1577,6 +1625,158 @@ class WeChatLiveReceptionEngine(
                 invalidateSession = true,
             ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.CONTACT_MISMATCH)
         }
+        val currentMediaBoundary = activeHistoryMediaBoundary
+        if (currentMediaBoundary != null) {
+            if (isManager || sess.role != ContactVerificationRole.CUSTOMER) {
+                return pauseAndResetOnInvalidLocked(
+                    "当前会话身份不符合本地历史媒体边界条件，实时接待已暂停，请重新核验",
+                    "LIVE_ANCHOR_LOST",
+                    invalidateSession = true,
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.ANCHOR_LOST)
+            }
+            if (status == LiveReceptionStatus.PAUSED &&
+                lastErrorCode !in RECOVERABLE_CONNECTION_PAUSE_CODES &&
+                lastErrorCode !in RECOVERABLE_OCR_PAUSE_CODES
+            ) {
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.SESSION_NOT_ACTIVE)
+            }
+            val mediaObs = ocrBlocks.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
+            if (mediaObs == null ||
+                mediaObs.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
+                mediaObs.candidateCount != 1 ||
+                !matchesStableHistoryMediaBoundary(currentMediaBoundary, mediaObs)
+            ) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "LIVE_ANCHOR_LOST"
+                statusMessageZh = "本地历史媒体边界消失、重复、位移异常或内容变化，实时接待已暂停，请回到最新消息处重新核对"
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.ANCHOR_LOST)
+            }
+            val boundaryReject = validateItemsAroundMatchedMediaBoundary(
+                ocrBlocks = ocrBlocks,
+                parsed = parsed,
+                mediaObs = mediaObs,
+            )
+            if (boundaryReject != null) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = boundaryReject.errorCode
+                statusMessageZh = boundaryReject.reasonZh
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, boundaryReject.diagDetail)
+            }
+            if (!wsOnline) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "WS_OFFLINE"
+                statusMessageZh = "网络或服务连接已断开，实时接待已暂停，恢复在线后可继续"
+                return LiveReceptionStepResult(
+                    status = status,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.WS_OFFLINE)
+            }
+            if (status == LiveReceptionStatus.PAUSED) {
+                status = LiveReceptionStatus.ACTIVE
+                lastErrorCode = ""
+                statusMessageZh = "连接已恢复，正在采集可见新消息"
+            }
+            val mediaBottomNorm = mediaObs.mediaBoundsNorm[3]
+            val itemsBelowMedia = parsed.items.filter { it.bounds[1] >= mediaBottomNorm - 6 }
+            if (mediaObs.hasUnexplainedContentBelowMedia ||
+                (itemsBelowMedia.isEmpty() && !mediaObs.hasNeutralBottomWhitespace)
+            ) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = "LIVE_ANCHOR_LOST"
+                statusMessageZh = "检测到历史媒体边界下方存在未识别的非空白内容，存在漏收风险，实时接待已暂停"
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.ANCHOR_LOST)
+            }
+            val postMediaPairs = itemsBelowMedia.mapNotNull { item ->
+                toAnchorToken(item)?.let { tok -> tok to item }
+            }
+            val postResolution = resolvePostMediaAppendedItemsLocked(
+                visiblePairs = postMediaPairs,
+                nowMs = nowMs,
+            )
+            if (postResolution is AnchorResolution.Lost) {
+                status = LiveReceptionStatus.PAUSED
+                lastErrorCode = postResolution.errorCode
+                statusMessageZh = postResolution.reasonZh
+                return LiveReceptionStepResult(
+                    status = status,
+                    newlyQueuedCount = 0,
+                    pendingCount = pendingQueue.size,
+                    deliveredCount = deliveredCount,
+                    errorCode = lastErrorCode,
+                    messageZh = statusMessageZh,
+                    contactSessionInvalidated = false,
+                    sessionToken = activeSessionToken,
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.ANCHOR_LOST)
+            }
+            val matchedNewItems = (postResolution as AnchorResolution.Matched).items
+            val stepRes = processParsedLiveItemsLocked(
+                parsed = parsed,
+                sess = sess,
+                nowMs = nowMs,
+                sourceProof = SOURCE_PROOF_OCR_LIVE_CHAT,
+                captureConsentMode = if (explicitOneTimeUserConsent) "explicit_one_time_user_consent" else "",
+                overrideVisiblePairs = postMediaPairs,
+                overrideNewItems = matchedNewItems,
+            )
+            if (stepRes.status == LiveReceptionStatus.ACTIVE && stepRes.errorCode.isBlank()) {
+                activeHistoryMediaBoundary = currentMediaBoundary.copy(
+                    frameWidthPx = mediaObs.frameWidthPx,
+                    frameHeightPx = mediaObs.frameHeightPx,
+                    avatarBoundsPx = mediaObs.avatarBoundsPx.copyOf(),
+                    mediaBoundsPx = mediaObs.mediaBoundsPx.copyOf(),
+                    avatarBoundsNorm = mediaObs.avatarBoundsNorm.copyOf(),
+                    mediaBoundsNorm = mediaObs.mediaBoundsNorm.copyOf(),
+                )
+            }
+            val stepDetail = when {
+                stepRes.errorCode == "LIVE_ANCHOR_LOST" -> LiveDiagDetail.ANCHOR_LOST
+                stepRes.errorCode.isNotBlank() -> LiveDiagDetail.OTHER
+                else -> LiveDiagDetail.STEP_COLLECTED
+            }
+            val stepOutcome = if (stepRes.errorCode.isBlank()) LiveDiagOutcome.OK else LiveDiagOutcome.REJECT
+            return stepRes.withLiveDiag(LiveDiagPhase.STEP, stepOutcome, stepDetail)
+        }
+
         if (parsed.hasUncertainNoticeOrBubble || parsed.hasLowConfidenceInbound || (isManager && parsed.hasUncertainInboundBoundary)) {
             val code = when {
                 parsed.hasLowConfidenceInbound -> "OCR_LOW_CONFIDENCE"
@@ -1674,8 +1874,10 @@ class WeChatLiveReceptionEngine(
         nowMs: Long,
         sourceProof: String,
         captureConsentMode: String = "",
+        overrideVisiblePairs: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>? = null,
+        overrideNewItems: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>? = null,
     ): LiveReceptionStepResult {
-        val visiblePairs = parsed.items.mapNotNull { item ->
+        val visiblePairs = overrideVisiblePairs ?: parsed.items.mapNotNull { item ->
             toAnchorToken(item)?.let { tok -> tok to item }
         }
         if (visiblePairs.isEmpty()) {
@@ -1695,7 +1897,11 @@ class WeChatLiveReceptionEngine(
                 )
             }
             if (sourceProof == SOURCE_PROOF_OCR_LIVE_CHAT) {
-                statusMessageZh = "当前画面未发现新的可见来信，有新消息时再点「识字」"
+                statusMessageZh = if (activeHistoryMediaBoundary != null) {
+                    "当前画面无新增客户来信（基线已保持），有新消息时再点「识字」"
+                } else {
+                    "当前画面未发现新的可见来信，有新消息时再点「识字」"
+                }
             }
             return LiveReceptionStepResult(
                 status = status,
@@ -1706,23 +1912,27 @@ class WeChatLiveReceptionEngine(
             )
         }
 
-        val newItems = when (val resolution = resolveNewlyAppendedItemsLocked(visiblePairs, nowMs)) {
-            is AnchorResolution.Lost -> {
-                status = LiveReceptionStatus.PAUSED
-                lastErrorCode = resolution.errorCode
-                statusMessageZh = resolution.reasonZh
-                return LiveReceptionStepResult(
-                    status = status,
-                    newlyQueuedCount = 0,
-                    pendingCount = pendingQueue.size,
-                    deliveredCount = deliveredCount,
-                    errorCode = lastErrorCode,
-                    messageZh = statusMessageZh,
-                    contactSessionInvalidated = false,
-                    sessionToken = activeSessionToken,
-                )
+        val newItems = if (overrideNewItems != null) {
+            overrideNewItems
+        } else {
+            when (val resolution = resolveNewlyAppendedItemsLocked(visiblePairs, nowMs)) {
+                is AnchorResolution.Lost -> {
+                    status = LiveReceptionStatus.PAUSED
+                    lastErrorCode = resolution.errorCode
+                    statusMessageZh = resolution.reasonZh
+                    return LiveReceptionStepResult(
+                        status = status,
+                        newlyQueuedCount = 0,
+                        pendingCount = pendingQueue.size,
+                        deliveredCount = deliveredCount,
+                        errorCode = lastErrorCode,
+                        messageZh = statusMessageZh,
+                        contactSessionInvalidated = false,
+                        sessionToken = activeSessionToken,
+                    )
+                }
+                is AnchorResolution.Matched -> resolution.items
             }
-            is AnchorResolution.Matched -> resolution.items
         }
         var newlyQueued = 0
         val accountHash = sha256Hex(sess.primaryWechatId).take(12)
@@ -2208,6 +2418,7 @@ class WeChatLiveReceptionEngine(
             activeSessionToken = 0L
             activeReceptionSessionId = ""
             pendingOcrConsentSnapshot = null
+            activeHistoryMediaBoundary = null
             activeServerVerificationId = ""
             activeStableContactId = ""
             activeHeaderTitle = ""
@@ -2259,6 +2470,7 @@ class WeChatLiveReceptionEngine(
         activeWindowId = -1
         activeSourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT
         activeOcrMode = false
+        activeHistoryMediaBoundary = null
         anchorHistory.clear()
         lastObservedAnchors.clear()
         occurrenceCounts.clear()
@@ -2281,6 +2493,301 @@ class WeChatLiveReceptionEngine(
                 break
             }
         }
+    }
+
+    private data class MediaBoundaryStepRejection(
+        val errorCode: String,
+        val reasonZh: String,
+        val diagDetail: LiveDiagDetail,
+    )
+
+    private fun tryResolveHistoryMediaBaselineBoundary(
+        ocrBlocks: List<OcrLineBlock>,
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+    ): ActiveHistoryMediaBoundary? {
+        if (parsed.hasLowConfidenceInbound || !parsed.hasUncertainNoticeOrBubble) return null
+        val mediaObs = ocrBlocks.firstNotNullOfOrNull { it.historyMediaBoundaryObservation } ?: return null
+        if (mediaObs.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
+            mediaObs.candidateCount != 1 ||
+            !mediaObs.hasNeutralBottomWhitespace ||
+            mediaObs.avatarBoundsNorm.size != 4 ||
+            mediaObs.mediaBoundsNorm.size != 4 ||
+            mediaObs.avatarInnerSamples.isEmpty() ||
+            mediaObs.mediaInnerSamples.isEmpty()
+        ) {
+            return null
+        }
+
+        val boundaryTopNorm = minOf(mediaObs.avatarBoundsNorm[1], mediaObs.mediaBoundsNorm[1])
+        var hasBlurredRightAboveBoundary = false
+        for (item in parsed.items) {
+            if (item.side == WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS) return null
+            if (!hasValidBounds(item.bounds)) return null
+            if (item.bounds[3] > boundaryTopNorm + 4 || item.bounds[1] >= boundaryTopNorm) return null
+            if (!item.hasCorroboratedConfidence) {
+                if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) return null
+                if (WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(item.text)) return null
+                hasBlurredRightAboveBoundary = true
+            }
+        }
+        if (!hasBlurredRightAboveBoundary) return null
+
+        if (hasLowConfRiskSignalInMessageBand(ocrBlocks) { it.boundsNorm[3] > boundaryTopNorm + 4 }) {
+            return null
+        }
+
+        return ActiveHistoryMediaBoundary(
+            frameWidthPx = mediaObs.frameWidthPx,
+            frameHeightPx = mediaObs.frameHeightPx,
+            avatarBoundsPx = mediaObs.avatarBoundsPx.copyOf(),
+            mediaBoundsPx = mediaObs.mediaBoundsPx.copyOf(),
+            avatarBoundsNorm = mediaObs.avatarBoundsNorm.copyOf(),
+            mediaBoundsNorm = mediaObs.mediaBoundsNorm.copyOf(),
+            avatarInnerSamples = mediaObs.avatarInnerSamples.copyOf(),
+            mediaInnerSamples = mediaObs.mediaInnerSamples.copyOf(),
+        )
+    }
+
+    private fun validateItemsAroundMatchedMediaBoundary(
+        ocrBlocks: List<OcrLineBlock>,
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        mediaObs: HistoryMediaBoundaryObservation,
+    ): MediaBoundaryStepRejection? {
+        if (parsed.hasLowConfidenceInbound) {
+            return MediaBoundaryStepRejection(
+                errorCode = "OCR_LOW_CONFIDENCE",
+                reasonZh = "识字置信度不足，已保守暂停而不自动入队，请确认画面清晰后重试",
+                diagDetail = LiveDiagDetail.LEFT_INBOUND_LOW_CONF,
+            )
+        }
+        val boundaryTopNorm = minOf(mediaObs.avatarBoundsNorm[1], mediaObs.mediaBoundsNorm[1])
+        val mediaBottomNorm = mediaObs.mediaBoundsNorm[3]
+        for (item in parsed.items) {
+            if (!hasValidBounds(item.bounds)) {
+                return MediaBoundaryStepRejection(
+                    errorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                    reasonZh = "检测到消息边界坐标异常，已保守暂停而不误发送",
+                    diagDetail = LiveDiagDetail.OTHER,
+                )
+            }
+            val strictlyAbove = item.bounds[3] <= boundaryTopNorm + 4 && item.bounds[1] < boundaryTopNorm
+            val strictlyBelow = item.bounds[1] >= mediaBottomNorm - 6
+            if (!strictlyAbove && !strictlyBelow) {
+                return MediaBoundaryStepRejection(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "检测到媒体锚点区域出现重叠文本或错位，实时接待已暂停",
+                    diagDetail = LiveDiagDetail.ANCHOR_LOST,
+                )
+            }
+            if (item.side == WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS) {
+                return MediaBoundaryStepRejection(
+                    errorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                    reasonZh = "检测到消息气泡与系统通知归属或识字不清，已保守暂停而不误发送，请确认画面清晰后重试",
+                    diagDetail = resolveUncertainDiagDetail(parsed, isManager = false),
+                )
+            }
+            if (!item.hasCorroboratedConfidence) {
+                if (strictlyBelow) {
+                    val isLeft = item.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+                    return MediaBoundaryStepRejection(
+                        errorCode = if (isLeft) "OCR_LOW_CONFIDENCE" else "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                        reasonZh = "媒体锚点下方增量消息识字不清，已保守暂停而不自动入队，请确认画面清晰后重试",
+                        diagDetail = if (isLeft) LiveDiagDetail.LEFT_INBOUND_LOW_CONF else LiveDiagDetail.RIGHT_SELF_LOW_CONF,
+                    )
+                }
+                if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF ||
+                    WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(item.text)
+                ) {
+                    val detail = when (item.side) {
+                        WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND -> LiveDiagDetail.LEFT_INBOUND_LOW_CONF
+                        WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM -> LiveDiagDetail.LOW_CONF_TIME_BAR
+                        WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF -> LiveDiagDetail.RIGHT_SELF_LOW_CONF
+                        WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS -> LiveDiagDetail.BUBBLE_SIDE_AMBIGUOUS
+                    }
+                    return MediaBoundaryStepRejection(
+                        errorCode = if (detail == LiveDiagDetail.LEFT_INBOUND_LOW_CONF) "OCR_LOW_CONFIDENCE" else "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                        reasonZh = "检测到风险信号或非右侧历史识字不清，已保守暂停而不自动入队",
+                        diagDetail = detail,
+                    )
+                }
+            }
+        }
+        if (hasLowConfRiskSignalInMessageBand(ocrBlocks)) {
+            return MediaBoundaryStepRejection(
+                errorCode = "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                reasonZh = "检测到低置信风险提示内容，已保守暂停而不自动入队",
+                diagDetail = LiveDiagDetail.RIGHT_SELF_LOW_CONF,
+            )
+        }
+        return null
+    }
+
+    private fun hasLowConfRiskSignalInMessageBand(
+        ocrBlocks: List<OcrLineBlock>,
+        extraRejectPredicate: (OcrLineBlock) -> Boolean = { false },
+    ): Boolean {
+        val inputChromeTop = ocrBlocks.filter { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 520 &&
+                WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(b)
+        }.minOfOrNull { it.boundsNorm[1] } ?: 885
+        val maxBubbleY = minOf(878, inputChromeTop - 6)
+        for (blk in ocrBlocks) {
+            if (blk.boundsNorm.size != 4 || blk.text.trim().isEmpty()) continue
+            val cy = (blk.boundsNorm[1] + blk.boundsNorm[3]) / 2
+            if (cy !in 148..maxBubbleY) continue
+            if (WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(blk)) continue
+            if (!WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(blk) &&
+                WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.text)
+            ) {
+                return true
+            }
+            if (extraRejectPredicate(blk)) return true
+        }
+        return false
+    }
+
+    private fun matchesStableHistoryMediaBoundary(
+        prev: ActiveHistoryMediaBoundary,
+        curr: HistoryMediaBoundaryObservation,
+    ): Boolean {
+        if (curr.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE || curr.candidateCount != 1) return false
+        if (curr.avatarBoundsNorm.size != 4 || curr.mediaBoundsNorm.size != 4) return false
+        if (curr.avatarBoundsPx.size != 4 || curr.mediaBoundsPx.size != 4) return false
+
+        val prevAvW = prev.avatarBoundsNorm[2] - prev.avatarBoundsNorm[0]
+        val prevAvH = prev.avatarBoundsNorm[3] - prev.avatarBoundsNorm[1]
+        val currAvW = curr.avatarBoundsNorm[2] - curr.avatarBoundsNorm[0]
+        val currAvH = curr.avatarBoundsNorm[3] - curr.avatarBoundsNorm[1]
+        if (abs(currAvW - prevAvW) > 8 || abs(currAvH - prevAvH) > 8) return false
+
+        val prevMdW = prev.mediaBoundsNorm[2] - prev.mediaBoundsNorm[0]
+        val prevMdH = prev.mediaBoundsNorm[3] - prev.mediaBoundsNorm[1]
+        val currMdW = curr.mediaBoundsNorm[2] - curr.mediaBoundsNorm[0]
+        val currMdH = curr.mediaBoundsNorm[3] - curr.mediaBoundsNorm[1]
+        if (abs(currMdW - prevMdW) > 10 || abs(currMdH - prevMdH) > 10) return false
+
+        if (prev.frameWidthPx == curr.frameWidthPx && prev.frameHeightPx == curr.frameHeightPx) {
+            val prevAvWPx = prev.avatarBoundsPx[2] - prev.avatarBoundsPx[0] + 1
+            val prevAvHPx = prev.avatarBoundsPx[3] - prev.avatarBoundsPx[1] + 1
+            val currAvWPx = curr.avatarBoundsPx[2] - curr.avatarBoundsPx[0] + 1
+            val currAvHPx = curr.avatarBoundsPx[3] - curr.avatarBoundsPx[1] + 1
+            if (abs(currAvWPx - prevAvWPx) > 6 || abs(currAvHPx - prevAvHPx) > 6) return false
+
+            val prevMdWPx = prev.mediaBoundsPx[2] - prev.mediaBoundsPx[0] + 1
+            val prevMdHPx = prev.mediaBoundsPx[3] - prev.mediaBoundsPx[1] + 1
+            val currMdWPx = curr.mediaBoundsPx[2] - curr.mediaBoundsPx[0] + 1
+            val currMdHPx = curr.mediaBoundsPx[3] - curr.mediaBoundsPx[1] + 1
+            if (abs(currMdWPx - prevMdWPx) > 8 || abs(currMdHPx - prevMdHPx) > 10) return false
+        }
+
+        if (abs(curr.avatarBoundsNorm[0] - prev.avatarBoundsNorm[0]) > 8 ||
+            abs(curr.avatarBoundsNorm[2] - prev.avatarBoundsNorm[2]) > 8 ||
+            abs(curr.mediaBoundsNorm[0] - prev.mediaBoundsNorm[0]) > 8 ||
+            abs(curr.mediaBoundsNorm[2] - prev.mediaBoundsNorm[2]) > 8
+        ) {
+            return false
+        }
+        if (prev.frameWidthPx == curr.frameWidthPx &&
+            (abs(curr.avatarBoundsPx[0] - prev.avatarBoundsPx[0]) > 6 ||
+                abs(curr.mediaBoundsPx[0] - prev.mediaBoundsPx[0]) > 6 ||
+                abs(curr.mediaBoundsPx[2] - prev.mediaBoundsPx[2]) > 6)
+        ) {
+            return false
+        }
+
+        val dyMdTop = curr.mediaBoundsNorm[1] - prev.mediaBoundsNorm[1]
+        val dyMdBot = curr.mediaBoundsNorm[3] - prev.mediaBoundsNorm[3]
+        val dyAvTop = curr.avatarBoundsNorm[1] - prev.avatarBoundsNorm[1]
+        val dyAvBot = curr.avatarBoundsNorm[3] - prev.avatarBoundsNorm[3]
+        if (dyMdTop > 8 || dyMdBot > 8 || dyAvTop > 8 || dyAvBot > 8) return false
+        if (abs(dyMdTop - dyMdBot) > 10 || abs(dyAvTop - dyAvBot) > 10 || abs(dyMdTop - dyAvTop) > 10) return false
+        if (prev.frameHeightPx == curr.frameHeightPx) {
+            val dyMdTopPx = curr.mediaBoundsPx[1] - prev.mediaBoundsPx[1]
+            val dyMdBotPx = curr.mediaBoundsPx[3] - prev.mediaBoundsPx[3]
+            val dyAvTopPx = curr.avatarBoundsPx[1] - prev.avatarBoundsPx[1]
+            if (dyMdTopPx > 10 || dyMdBotPx > 10 || dyAvTopPx > 10) return false
+        }
+
+        if (!pixelSamplesMatch(prev.avatarInnerSamples, curr.avatarInnerSamples, maxMismatchCount = 2)) return false
+        if (!pixelSamplesMatch(prev.mediaInnerSamples, curr.mediaInnerSamples, maxMismatchCount = 3)) return false
+        return true
+    }
+
+    private fun pixelSamplesMatch(
+        prev: IntArray,
+        curr: IntArray,
+        maxMismatchCount: Int,
+    ): Boolean {
+        if (prev.isEmpty() || prev.size != curr.size) return false
+        var totalDist = 0L
+        var mismatchCount = 0
+        for (i in prev.indices) {
+            val c1 = prev[i]
+            val c2 = curr[i]
+            val dist = abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF)) +
+                abs(((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF)) +
+                abs((c1 and 0xFF) - (c2 and 0xFF))
+            totalDist += dist
+            if (dist > 20) mismatchCount++
+        }
+        val meanDist = totalDist.toDouble() / prev.size.toDouble()
+        return mismatchCount <= maxMismatchCount && meanDist <= 10.0
+    }
+
+    private fun resolvePostMediaAppendedItemsLocked(
+        visiblePairs: List<Pair<AnchorToken, WeChatChatBackfillVerifier.ParsedChatItem>>,
+        nowMs: Long,
+    ): AnchorResolution {
+        val recentlyScrolledUp = pendingScrollUpWarning || (nowMs - recentScrollUpAtMs) in 0L..1800L
+        if (anchorHistory.isEmpty()) {
+            if (recentlyScrolledUp && visiblePairs.isNotEmpty()) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "检测到上滑历史且出现新增量，无法唯一判定位置，实时接待已暂停",
+                )
+            }
+            if (visiblePairs.isNotEmpty()) {
+                pendingScrollUpWarning = false
+            }
+            return AnchorResolution.Matched(visiblePairs)
+        }
+        if (visiblePairs.size < anchorHistory.size) {
+            return AnchorResolution.Lost(
+                errorCode = "LIVE_ANCHOR_LOST",
+                reasonZh = "媒体锚点后的历史基准消息缺失，无法确认连续性，实时接待已暂停",
+            )
+        }
+        for (i in anchorHistory.indices) {
+            if (anchorHistory[i] != visiblePairs[i].first) {
+                return AnchorResolution.Lost(
+                    errorCode = "LIVE_ANCHOR_LOST",
+                    reasonZh = "媒体锚点后的历史基准消息发生变化，实时接待已暂停",
+                )
+            }
+        }
+        if (recentlyScrolledUp && visiblePairs.size > anchorHistory.size) {
+            return AnchorResolution.Lost(
+                errorCode = "LIVE_ANCHOR_LOST",
+                reasonZh = "检测到上滑历史且存在新增消息风险，实时接待已暂停",
+            )
+        }
+        val motion = classifyCandidateMotionLocked(
+            k = anchorHistory.size,
+            p = 0,
+            visiblePairs = visiblePairs,
+        )
+        if (motion == AnchorMotion.AMBIGUOUS_OR_DOWN) {
+            return AnchorResolution.Lost(
+                errorCode = "LIVE_ANCHOR_LOST",
+                reasonZh = "媒体锚点后的消息位置发生异常下移或错位，实时接待已暂停",
+            )
+        }
+        if (visiblePairs.size == anchorHistory.size) {
+            pendingScrollUpWarning = false
+            return AnchorResolution.Matched(emptyList())
+        }
+        pendingScrollUpWarning = false
+        return AnchorResolution.Matched(visiblePairs.subList(anchorHistory.size, visiblePairs.size))
     }
 
     private fun newReceptionSessionId(): String =

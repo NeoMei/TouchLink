@@ -1110,12 +1110,23 @@ object LocalScreenOcrCapture {
                                                 rawBlocksForSecondPass = blocks
                                                 deferReleaseToCoroutine = true
                                             } else {
-                                                segmentedDirect = assignBubbleContainersFromSampler(
+                                                val bubbleSegmented = assignBubbleContainersFromSampler(
                                                     blocks = blocks,
                                                     widthPx = widthPx,
                                                     heightPx = heightPx,
                                                     pixelReader = pixelReader,
                                                 )
+                                                segmentedDirect = if (meRowReader == null) {
+                                                    attachHistoryMediaBoundaryObservation(
+                                                        blocks = bubbleSegmented,
+                                                        widthPx = widthPx,
+                                                        heightPx = heightPx,
+                                                        pixelReader = pixelReader,
+                                                        isCancelled = { !isSubscribed() },
+                                                    )
+                                                } else {
+                                                    bubbleSegmented
+                                                }
                                             }
                                         }
                                     },
@@ -1216,11 +1227,19 @@ object LocalScreenOcrCapture {
                     )
                 }
             } else {
-                assignBubbleContainersFromSampler(
+                val bubbleSegmented = assignBubbleContainersFromSampler(
                     blocks = withSecondPass,
                     widthPx = widthPx,
                     heightPx = heightPx,
                     pixelReader = pixelReader,
+                )
+                val callerCtx = coroutineContext
+                attachHistoryMediaBoundaryObservation(
+                    blocks = bubbleSegmented,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    pixelReader = pixelReader,
+                    isCancelled = { !callerCtx.isActive },
                 )
             }
             if (meRowReader == null) segmented else WeChatChatBackfillVerifier.recheckMeId(segmented, meRowReader)
@@ -1429,5 +1448,1101 @@ object LocalScreenOcrCapture {
             }
         }
         return result
+    }
+
+    internal fun sampleChatBlocksWithMediaBoundaryFromSampler(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): List<OcrLineBlock> {
+        val segmented = assignBubbleContainersFromSampler(
+            blocks = blocks,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+        )
+        return attachHistoryMediaBoundaryObservation(
+            blocks = segmented,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+        )
+    }
+
+    internal fun attachHistoryMediaBoundaryObservation(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        isCancelled: () -> Boolean = { false },
+    ): List<OcrLineBlock> {
+        if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) return blocks
+        val obs = detectHistoryMediaBoundaryObservation(
+            blocks = blocks,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+            isCancelled = isCancelled,
+        ) ?: return blocks
+        val out = blocks.toMutableList()
+        out[0] = out[0].copy(historyMediaBoundaryObservation = obs)
+        return out
+    }
+
+    internal fun detectHistoryMediaBoundaryObservation(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        isCancelled: () -> Boolean = { false },
+    ): HistoryMediaBoundaryObservation? {
+        if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) return null
+        if (isCancelled()) return null
+        if (!WeChatChatBackfillVerifier.looksLikeChatScreenForMediaSampling(blocks)) return null
+
+        fun rgbDist(c1: Int, c2: Int): Int {
+            val r = abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF))
+            val g = abs(((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF))
+            val b = abs((c1 and 0xFF) - (c2 and 0xFF))
+            return r + g + b
+        }
+
+        fun isNeutralRgb(c: Int): Boolean {
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            return maxOf(r, g, b) - minOf(r, g, b) <= 24
+        }
+
+        fun toNormX(px: Int): Int = ((px.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
+        fun toNormY(py: Int): Int = ((py.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
+        fun fromNormX(nx: Int): Int = ((nx.coerceIn(0, 1000) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        fun fromNormY(ny: Int): Int = ((ny.coerceIn(0, 1000) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+
+        val headerBottomNorm = blocks.filter { b ->
+            b.boundsNorm.size == 4 && ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) in 25..148
+        }.maxOfOrNull { it.boundsNorm[3] } ?: 135
+        val bandTopNorm = maxOf(148, headerBottomNorm + 4)
+
+        val inputChromeTopNorm = blocks.filter { b ->
+            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 520 &&
+                WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(b)
+        }.minOfOrNull { it.boundsNorm[1] } ?: 885
+        val maxBubbleNorm = minOf(878, inputChromeTopNorm - 6)
+        val bandBottomNorm = minOf(895, inputChromeTopNorm - 2)
+        if (bandBottomNorm <= bandTopNorm + 80) return null
+
+        val bandTopPx = fromNormY(bandTopNorm)
+        val bandBottomPx = fromNormY(bandBottomNorm)
+
+        val marginXs = listOf(
+            max(1, (widthPx * 6) / 1000),
+            max(2, (widthPx * 12) / 1000),
+            widthPx - 1 - max(2, (widthPx * 12) / 1000),
+            widthPx - 1 - max(1, (widthPx * 6) / 1000),
+        ).distinct()
+        val marginSamples = ArrayList<Int>(marginXs.size * 24)
+        for (i in 0 until 24) {
+            if (isCancelled()) return null
+            val py = bandTopPx + ((bandBottomPx - bandTopPx) * i) / 23
+            for (mx in marginXs) {
+                marginSamples.add(pixelReader(mx, py))
+            }
+        }
+        if (marginSamples.isEmpty()) return null
+        var bestCanvasRgb = marginSamples[0]
+        var bestCount = 0
+        for (cand in marginSamples) {
+            val cnt = marginSamples.count { rgbDist(it, cand) <= 14 }
+            if (cnt > bestCount) {
+                bestCount = cnt
+                bestCanvasRgb = cand
+            }
+        }
+        if (bestCount < (marginSamples.size * 3) / 4 || !isNeutralRgb(bestCanvasRgb)) {
+            return null
+        }
+
+        val canvasRgb = bestCanvasRgb
+        fun isCanvas(rgb: Int): Boolean = rgbDist(rgb, canvasRgb) <= 18
+
+        fun rowNonCanvasFraction(
+            y: Int,
+            xStart: Int,
+            xEnd: Int,
+            sampleCount: Int = 11,
+            insetPct: Int = 5,
+        ): Float {
+            if (y < 0 || y >= heightPx || xEnd <= xStart) return 0f
+            val span = (xEnd - xStart).coerceAtLeast(1)
+            val lo = (xStart + (span * insetPct) / 100).coerceIn(0, widthPx - 1)
+            val hi = (xEnd - (span * insetPct) / 100).coerceIn(lo, widthPx - 1)
+            var nonCanvas = 0
+            for (i in 0 until sampleCount) {
+                val px = if (sampleCount == 1) (lo + hi) / 2 else lo + ((hi - lo) * i) / (sampleCount - 1)
+                if (!isCanvas(pixelReader(px, y))) nonCanvas++
+            }
+            return nonCanvas.toFloat() / sampleCount.toFloat()
+        }
+
+        fun colNonCanvasFraction(
+            x: Int,
+            yStart: Int,
+            yEnd: Int,
+            sampleCount: Int = 11,
+            insetPct: Int = 5,
+        ): Float {
+            if (x < 0 || x >= widthPx || yEnd <= yStart) return 0f
+            val span = (yEnd - yStart).coerceAtLeast(1)
+            val lo = (yStart + (span * insetPct) / 100).coerceIn(0, heightPx - 1)
+            val hi = (yEnd - (span * insetPct) / 100).coerceIn(lo, heightPx - 1)
+            var nonCanvas = 0
+            for (i in 0 until sampleCount) {
+                val py = if (sampleCount == 1) (lo + hi) / 2 else lo + ((hi - lo) * i) / (sampleCount - 1)
+                if (!isCanvas(pixelReader(x, py))) nonCanvas++
+            }
+            return nonCanvas.toFloat() / sampleCount.toFloat()
+        }
+
+        val stepX = max(3, widthPx / 120)
+        val stepY = max(3, heightPx / 280)
+        val xScanStart = fromNormX(95)
+        val xScanEnd = fromNormX(795)
+        val gridCols = ((xScanEnd - xScanStart) / stepX) + 1
+        val gridRows = ((bandBottomPx - bandTopPx) / stepY) + 1
+        if (gridCols < 4 || gridRows < 4) return null
+
+        val nonCanvasGrid = BooleanArray(gridRows * gridCols)
+        for (r in 0 until gridRows) {
+            if (r % 16 == 0 && isCancelled()) return null
+            val py = (bandTopPx + r * stepY).coerceAtMost(bandBottomPx)
+            val rowOff = r * gridCols
+            for (c in 0 until gridCols) {
+                val px = (xScanStart + c * stepX).coerceAtMost(xScanEnd)
+                nonCanvasGrid[rowOff + c] = !isCanvas(pixelReader(px, py))
+            }
+        }
+
+        data class CoarseBox(
+            var left: Int,
+            var top: Int,
+            var right: Int,
+            var bottom: Int,
+            var cellCount: Int,
+        )
+
+        val visited = BooleanArray(gridRows * gridCols)
+        val rawComponents = ArrayList<CoarseBox>()
+        val queue = IntArray(gridRows * gridCols)
+
+        for (sr in 0 until gridRows) {
+            for (sc in 0 until gridCols) {
+                val startIdx = sr * gridCols + sc
+                if (!nonCanvasGrid[startIdx] || visited[startIdx]) continue
+                var qHead = 0
+                var qTail = 0
+                queue[qTail++] = startIdx
+                visited[startIdx] = true
+                var minR = sr
+                var maxR = sr
+                var minC = sc
+                var maxC = sc
+                var count = 0
+                while (qHead < qTail) {
+                    val idx = queue[qHead++]
+                    val cr = idx / gridCols
+                    val cc = idx % gridCols
+                    minR = minOf(minR, cr)
+                    maxR = maxOf(maxR, cr)
+                    minC = minOf(minC, cc)
+                    maxC = maxOf(maxC, cc)
+                    count++
+                    for (dr in -1..1) {
+                        val nr = cr + dr
+                        if (nr !in 0 until gridRows) continue
+                        for (dc in -1..1) {
+                            if (dr == 0 && dc == 0) continue
+                            val nc = cc + dc
+                            if (nc !in 0 until gridCols) continue
+                            val nIdx = nr * gridCols + nc
+                            if (nonCanvasGrid[nIdx] && !visited[nIdx]) {
+                                visited[nIdx] = true
+                                queue[qTail++] = nIdx
+                            }
+                        }
+                    }
+                }
+                if (count < 4) continue
+                val cLeft = (xScanStart + minC * stepX).coerceAtMost(xScanEnd)
+                val cRight = (xScanStart + maxC * stepX).coerceAtMost(xScanEnd)
+                val cTop = (bandTopPx + minR * stepY).coerceAtMost(bandBottomPx)
+                val cBottom = (bandTopPx + maxR * stepY).coerceAtMost(bandBottomPx)
+                val ln = toNormX(cLeft)
+                val rn = toNormX(cRight)
+                if (ln in 85..285 && rn <= 800 && (rn - ln) >= 100) {
+                    rawComponents.add(CoarseBox(cLeft, cTop, cRight, cBottom, count))
+                }
+            }
+        }
+
+        val messageOcrBlocks = blocks.filter { b ->
+            if (b.boundsNorm.size != 4 || b.text.trim().isEmpty()) return@filter false
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            cy in 148..maxBubbleNorm && !WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(b)
+        }
+
+        fun overlapsAnyMessageOcr(boxNorm: IntArray, padNorm: Int = 4): Boolean {
+            return messageOcrBlocks.any { blk ->
+                val ob = blk.boundsNorm
+                ob[0] <= boxNorm[2] + padNorm &&
+                    ob[2] >= boxNorm[0] - padNorm &&
+                    ob[1] <= boxNorm[3] + padNorm &&
+                    ob[3] >= boxNorm[1] - padNorm
+            }
+        }
+
+        fun hasEdgeContinuityBetween(upper: CoarseBox, lower: CoarseBox): Boolean {
+            val gap = lower.top - upper.bottom
+            if (gap <= 0) return true
+            if (gap > max(120, (heightPx * 12) / 100)) return false
+            val mergedLeft = minOf(upper.left, lower.left)
+            val mergedRight = maxOf(upper.right, lower.right)
+            val ov = minOf(upper.right, lower.right) - maxOf(upper.left, lower.left)
+            val maxW = maxOf(upper.right - upper.left, lower.right - lower.left).coerceAtLeast(1)
+            if (ov < (maxW * 55) / 100) return false
+            if (abs(upper.left - lower.left) > max(24, widthPx / 30)) return false
+            if (abs(upper.right - lower.right) > max(24, widthPx / 30)) return false
+
+            val upperBotNorm = toNormY(upper.bottom)
+            val lowerTopNorm = toNormY(lower.top)
+            val mergedLeftNorm = toNormX(mergedLeft)
+            val mergedRightNorm = toNormX(mergedRight)
+            if (messageOcrBlocks.any { blk ->
+                    val ob = blk.boundsNorm
+                    ob[0] <= mergedRightNorm + 4 && ob[2] >= mergedLeftNorm - 4 &&
+                        ob[3] >= upperBotNorm && ob[1] <= lowerTopNorm
+                }
+            ) {
+                return false
+            }
+
+            val probeBand = max(14, (mergedRight - mergedLeft) / 10).coerceAtMost(36)
+            val leftProbeStart = max(0, mergedLeft - stepX)
+            val leftProbeEnd = minOf(widthPx - 1, mergedLeft + probeBand)
+            val rightProbeStart = max(0, mergedRight - probeBand)
+            val rightProbeEnd = minOf(widthPx - 1, mergedRight + stepX)
+            val edgeStepX = max(1, minOf(2, widthPx / 500))
+            val gStepY = max(2, stepY / 3)
+
+            var totalRows = 0
+            var bothEdgesHitRows = 0
+            var consecutiveCleanSepRows = 0
+            var gy = upper.bottom
+            while (gy <= lower.top) {
+                if (totalRows % 16 == 0 && isCancelled()) return false
+                totalRows++
+
+                var leftHit = false
+                var px = leftProbeStart
+                while (px <= leftProbeEnd) {
+                    if (!isCanvas(pixelReader(px, gy))) {
+                        leftHit = true
+                        break
+                    }
+                    px += edgeStepX
+                }
+
+                var rightHit = false
+                px = rightProbeStart
+                while (px <= rightProbeEnd) {
+                    if (!isCanvas(pixelReader(px, gy))) {
+                        rightHit = true
+                        break
+                    }
+                    px += edgeStepX
+                }
+
+                val midNonCanvas = rowNonCanvasFraction(gy, mergedLeft, mergedRight, sampleCount = 13, insetPct = 2)
+                if (!leftHit && !rightHit && midNonCanvas <= 0.08f) {
+                    consecutiveCleanSepRows++
+                    if (consecutiveCleanSepRows >= 2) {
+                        return false
+                    }
+                } else {
+                    consecutiveCleanSepRows = 0
+                }
+                if (leftHit && rightHit) {
+                    bothEdgesHitRows++
+                }
+                gy += gStepY
+            }
+            return totalRows > 0 && bothEdgesHitRows * 10 >= totalRows * 8
+        }
+
+        // Sort components top-to-bottom and merge only those bridged by continuous outer vertical edges
+        rawComponents.sortWith(compareBy<CoarseBox> { it.top }.thenBy { it.left })
+        val mergedBoxes = ArrayList<CoarseBox>(rawComponents.size)
+        val mergedFlags = BooleanArray(rawComponents.size)
+        for (i in rawComponents.indices) {
+            if (mergedFlags[i]) continue
+            val curr = rawComponents[i].copy()
+            mergedFlags[i] = true
+            var changed = true
+            while (changed) {
+                changed = false
+                for (j in (i + 1) until rawComponents.size) {
+                    if (mergedFlags[j]) continue
+                    val cand = rawComponents[j]
+                    if (cand.top - curr.bottom > max(120, (heightPx * 12) / 100)) break
+                    if (hasEdgeContinuityBetween(curr, cand)) {
+                        curr.left = minOf(curr.left, cand.left)
+                        curr.right = maxOf(curr.right, cand.right)
+                        curr.top = minOf(curr.top, cand.top)
+                        curr.bottom = maxOf(curr.bottom, cand.bottom)
+                        curr.cellCount += cand.cellCount
+                        mergedFlags[j] = true
+                        changed = true
+                    }
+                }
+            }
+            mergedBoxes.add(curr)
+        }
+
+        fun rowHasMediaSpan(y: Int, xLeft: Int, xRight: Int): Boolean {
+            if (y < 0 || y >= heightPx || xRight <= xLeft) return false
+            if (rowNonCanvasFraction(y, xLeft, xRight, sampleCount = 13, insetPct = 3) >= 0.23f) return true
+            val span = (xRight - xLeft).coerceAtLeast(1)
+            val borderW = max(8, span / 12).coerceAtMost(24)
+            val borderStep = max(1, minOf(2, widthPx / 500))
+            var leftHit = false
+            for (px in max(0, xLeft - 2)..minOf(widthPx - 1, xLeft + borderW) step borderStep) {
+                if (!isCanvas(pixelReader(px, y))) {
+                    leftHit = true
+                    break
+                }
+            }
+            if (!leftHit) return false
+            for (px in max(0, xRight - borderW)..minOf(widthPx - 1, xRight + 2) step borderStep) {
+                if (!isCanvas(pixelReader(px, y))) return true
+            }
+            return false
+        }
+
+        fun colHasMediaSpan(x: Int, yTop: Int, yBottom: Int): Boolean {
+            if (x < 0 || x >= widthPx || yBottom <= yTop) return false
+            if (colNonCanvasFraction(x, yTop, yBottom, sampleCount = 13, insetPct = 3) >= 0.23f) return true
+            val span = (yBottom - yTop).coerceAtLeast(1)
+            val borderH = max(8, span / 12).coerceAtMost(24)
+            val borderStep = max(1, minOf(2, heightPx / 800))
+            var topHit = false
+            for (py in max(0, yTop - 2)..minOf(heightPx - 1, yTop + borderH) step borderStep) {
+                if (!isCanvas(pixelReader(x, py))) {
+                    topHit = true
+                    break
+                }
+            }
+            if (!topHit) return false
+            for (py in max(0, yBottom - borderH)..minOf(heightPx - 1, yBottom + 2) step borderStep) {
+                if (!isCanvas(pixelReader(x, py))) return true
+            }
+            return false
+        }
+
+        data class ValidCandidate(
+            val avatarPx: IntArray,
+            val mediaPx: IntArray,
+            val avatarNorm: IntArray,
+            val mediaNorm: IntArray,
+        )
+
+        val validCandidates = ArrayList<ValidCandidate>()
+        val minMediaHeightPx = max(24, (heightPx * 70) / 1000)
+        val minMediaWidthPx = max(40, (widthPx * 120) / 1000)
+        val maxExpandY = max(120, (heightPx * 12) / 100)
+        val maxExpandX = max(16, widthPx / 50)
+
+        for (coarse in mergedBoxes) {
+            if (isCancelled()) return null
+            if ((coarse.bottom - coarse.top + 1) < minMediaHeightPx / 2) continue
+            if ((coarse.right - coarse.left + 1) < minMediaWidthPx / 2) continue
+
+            // Outward contour expansion up to clean background boundary, then 1px trim
+            var refinedTop = coarse.top
+            var missTop = 0
+            val topExpandLimit = max(bandTopPx, coarse.top - maxExpandY)
+            for (ry in coarse.top downTo topExpandLimit) {
+                if (rowHasMediaSpan(ry, coarse.left, coarse.right)) {
+                    refinedTop = ry
+                    missTop = 0
+                } else if (++missTop >= 3) {
+                    break
+                }
+            }
+            if (!rowHasMediaSpan(refinedTop, coarse.left, coarse.right)) {
+                val topTrimEnd = minOf(coarse.bottom, coarse.top + 2 * stepY)
+                var foundTop = -1
+                for (ry in refinedTop..topTrimEnd) {
+                    if (rowHasMediaSpan(ry, coarse.left, coarse.right)) {
+                        foundTop = ry
+                        break
+                    }
+                }
+                if (foundTop < 0) continue
+                refinedTop = foundTop
+            }
+
+            var refinedBottom = coarse.bottom
+            var missBot = 0
+            val botExpandLimit = minOf(bandBottomPx, coarse.bottom + maxExpandY)
+            for (ry in coarse.bottom..botExpandLimit) {
+                if (rowHasMediaSpan(ry, coarse.left, coarse.right)) {
+                    refinedBottom = ry
+                    missBot = 0
+                } else if (++missBot >= 3) {
+                    break
+                }
+            }
+            if (!rowHasMediaSpan(refinedBottom, coarse.left, coarse.right)) {
+                val botTrimEnd = max(refinedTop, coarse.bottom - 2 * stepY)
+                var foundBot = -1
+                for (ry in refinedBottom downTo botTrimEnd) {
+                    if (rowHasMediaSpan(ry, coarse.left, coarse.right)) {
+                        foundBot = ry
+                        break
+                    }
+                }
+                if (foundBot <= refinedTop) continue
+                refinedBottom = foundBot
+            }
+            if (refinedBottom <= refinedTop) continue
+
+            var refinedLeft = coarse.left
+            var missLeft = 0
+            val leftExpandLimit = max(xScanStart / 2, coarse.left - maxExpandX)
+            for (rx in coarse.left downTo leftExpandLimit) {
+                if (colHasMediaSpan(rx, refinedTop, refinedBottom)) {
+                    refinedLeft = rx
+                    missLeft = 0
+                } else if (++missLeft >= 3) {
+                    break
+                }
+            }
+            if (!colHasMediaSpan(refinedLeft, refinedTop, refinedBottom)) {
+                val leftTrimEnd = minOf(coarse.right, coarse.left + 2 * stepX)
+                var foundLeft = -1
+                for (rx in refinedLeft..leftTrimEnd) {
+                    if (colHasMediaSpan(rx, refinedTop, refinedBottom)) {
+                        foundLeft = rx
+                        break
+                    }
+                }
+                if (foundLeft < 0) continue
+                refinedLeft = foundLeft
+            }
+
+            var refinedRight = coarse.right
+            var missRight = 0
+            val rightExpandLimit = minOf(widthPx - 12, coarse.right + maxExpandX)
+            for (rx in coarse.right..rightExpandLimit) {
+                if (colHasMediaSpan(rx, refinedTop, refinedBottom)) {
+                    refinedRight = rx
+                    missRight = 0
+                } else if (++missRight >= 3) {
+                    break
+                }
+            }
+            if (!colHasMediaSpan(refinedRight, refinedTop, refinedBottom)) {
+                val rightTrimEnd = max(refinedLeft, coarse.right - 2 * stepX)
+                var foundRight = -1
+                for (rx in refinedRight downTo rightTrimEnd) {
+                    if (colHasMediaSpan(rx, refinedTop, refinedBottom)) {
+                        foundRight = rx
+                        break
+                    }
+                }
+                if (foundRight <= refinedLeft) continue
+                refinedRight = foundRight
+            }
+            if (refinedRight <= refinedLeft) continue
+
+            val mW = refinedRight - refinedLeft + 1
+            val mH = refinedBottom - refinedTop + 1
+            if (mW < minMediaWidthPx || mH < minMediaHeightPx) continue
+
+            val mediaNorm = intArrayOf(
+                toNormX(refinedLeft),
+                toNormY(refinedTop),
+                toNormX(refinedRight + 1),
+                toNormY(refinedBottom + 1),
+            )
+            if (mediaNorm[0] !in 105..265 || mediaNorm[2] > 780) continue
+            if ((mediaNorm[2] - mediaNorm[0]) < 135 || (mediaNorm[3] - mediaNorm[1]) < 80) continue
+            if (mediaNorm[1] < bandTopNorm + 2 || mediaNorm[3] > maxBubbleNorm) continue
+
+            // Verify clean canvas borders above and below media (unclipped)
+            val borderOff1 = max(4, heightPx / 450)
+            val borderOff2 = max(8, heightPx / 250)
+            if (refinedTop < borderOff2 || refinedBottom > heightPx - borderOff2 - 1) continue
+            if (rowNonCanvasFraction(refinedTop - borderOff1, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f) continue
+            if (rowNonCanvasFraction(refinedTop - borderOff2, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f) continue
+            if (rowNonCanvasFraction(refinedBottom + borderOff1, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f) continue
+            if (rowNonCanvasFraction(refinedBottom + borderOff2, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f) continue
+
+            // Verify right side of media row is clean canvas
+            val rightCheckXs = listOf(550, 650, 750, 850, 950)
+                .map { fromNormX(it) }
+                .filter { it >= refinedRight + max(12, widthPx / 80) && it <= widthPx - 12 }
+            if (rightCheckXs.isEmpty()) continue
+            var rightCanvasHits = 0
+            var rightTotalChecks = 0
+            for (i in 0 until 7) {
+                val py = refinedTop + ((refinedBottom - refinedTop) * i) / 6
+                for (rx in rightCheckXs) {
+                    rightTotalChecks++
+                    if (isCanvas(pixelReader(rx, py))) rightCanvasHits++
+                }
+            }
+            if (rightCanvasHits * 10 < rightTotalChecks * 9) continue
+
+            // Verify interior & inner-edge structure (tolerant of light interior texture / white blocks)
+            var interiorNonCanvas = 0
+            for (iy in 0 until 8) {
+                val py = refinedTop + ((mH * (12 + iy * 10)) / 100).coerceIn(0, mH - 1)
+                for (ix in 0 until 8) {
+                    val px = refinedLeft + ((mW * (12 + ix * 10)) / 100).coerceIn(0, mW - 1)
+                    if (!isCanvas(pixelReader(px, py))) interiorNonCanvas++
+                }
+            }
+            if (interiorNonCanvas < 16) continue // >= 25% of 64 interior points
+
+            val edgeInsetX1 = max(2, minOf(3, mW / 60))
+            val edgeInsetX2 = max(3, minOf(5, mW / 40))
+            val edgeInsetY1 = max(2, minOf(3, mH / 60))
+            val edgeInsetY2 = max(3, minOf(5, mH / 40))
+            var topEdgeHits = 0
+            var botEdgeHits = 0
+            var leftEdgeHits = 0
+            var rightEdgeHits = 0
+            for (k in 0 until 8) {
+                val frac = 12 + k * 10
+                val hx = refinedLeft + (mW * frac) / 100
+                val vy = refinedTop + (mH * frac) / 100
+                if (!isCanvas(pixelReader(hx, (refinedTop + edgeInsetY1).coerceAtMost(refinedBottom))) ||
+                    !isCanvas(pixelReader(hx, (refinedTop + edgeInsetY2).coerceAtMost(refinedBottom)))
+                ) topEdgeHits++
+                if (!isCanvas(pixelReader(hx, (refinedBottom - edgeInsetY1).coerceAtLeast(refinedTop))) ||
+                    !isCanvas(pixelReader(hx, (refinedBottom - edgeInsetY2).coerceAtLeast(refinedTop)))
+                ) botEdgeHits++
+                if (!isCanvas(pixelReader((refinedLeft + edgeInsetX1).coerceAtMost(refinedRight), vy)) ||
+                    !isCanvas(pixelReader((refinedLeft + edgeInsetX2).coerceAtMost(refinedRight), vy))
+                ) leftEdgeHits++
+                if (!isCanvas(pixelReader((refinedRight - edgeInsetX1).coerceAtLeast(refinedLeft), vy)) ||
+                    !isCanvas(pixelReader((refinedRight - edgeInsetX2).coerceAtLeast(refinedLeft), vy))
+                ) rightEdgeHits++
+            }
+            val innerEdgeTotal = topEdgeHits + botEdgeHits + leftEdgeHits + rightEdgeHits
+            val perimeterOk = innerEdgeTotal >= 18 ||
+                (topEdgeHits >= 4 && botEdgeHits >= 4 && leftEdgeHits >= 5 && rightEdgeHits >= 5)
+            if (!perimeterOk) continue
+
+            if (overlapsAnyMessageOcr(mediaNorm)) continue
+
+            // Detect paired independent square left avatar aligned with media top
+            val minGapPx = max(8, widthPx / 100)
+            val axSearchStart = max(4, fromNormX(10))
+            val axSearchEnd = refinedLeft - minGapPx
+            if (axSearchEnd <= axSearchStart + max(16, (widthPx * 5) / 100)) continue
+            val aySearchStart = max(bandTopPx, refinedTop - max(12, (heightPx * 8) / 1000))
+            val aySearchEnd = minOf(refinedBottom, refinedTop + (widthPx * 220) / 1000)
+            if (aySearchEnd <= aySearchStart + 16) continue
+
+            val aStep = max(2, widthPx / 260)
+            var aCoarseLeft = Int.MAX_VALUE
+            var aCoarseRight = Int.MIN_VALUE
+            var aCoarseTop = Int.MAX_VALUE
+            var aCoarseBottom = Int.MIN_VALUE
+            var ay = aySearchStart
+            while (ay <= aySearchEnd) {
+                var ax = axSearchStart
+                while (ax <= axSearchEnd) {
+                    if (!isCanvas(pixelReader(ax, ay))) {
+                        aCoarseLeft = minOf(aCoarseLeft, ax)
+                        aCoarseRight = maxOf(aCoarseRight, ax)
+                        aCoarseTop = minOf(aCoarseTop, ay)
+                        aCoarseBottom = maxOf(aCoarseBottom, ay)
+                    }
+                    ax += aStep
+                }
+                ay += aStep
+            }
+            if (aCoarseLeft > aCoarseRight || aCoarseTop > aCoarseBottom) continue
+
+            var aTop = aCoarseTop
+            for (ry in max(0, aCoarseTop - aStep)..minOf(aCoarseBottom, aCoarseTop + aStep)) {
+                if (rowNonCanvasFraction(ry, aCoarseLeft, aCoarseRight, 7) >= 0.25f) {
+                    aTop = ry
+                    break
+                }
+            }
+            var aBottom = aCoarseBottom
+            for (ry in minOf(heightPx - 1, aCoarseBottom + aStep) downTo max(aTop, aCoarseBottom - aStep)) {
+                if (rowNonCanvasFraction(ry, aCoarseLeft, aCoarseRight, 7) >= 0.25f) {
+                    aBottom = ry
+                    break
+                }
+            }
+            var aLeft = aCoarseLeft
+            for (rx in max(0, aCoarseLeft - aStep)..minOf(aCoarseRight, aCoarseLeft + aStep)) {
+                if (colNonCanvasFraction(rx, aTop, aBottom, 7) >= 0.25f) {
+                    aLeft = rx
+                    break
+                }
+            }
+            var aRight = aCoarseRight
+            for (rx in minOf(widthPx - 1, aCoarseRight + aStep) downTo max(aLeft, aCoarseRight - aStep)) {
+                if (colNonCanvasFraction(rx, aTop, aBottom, 7) >= 0.25f) {
+                    aRight = rx
+                    break
+                }
+            }
+
+            val aW = aRight - aLeft + 1
+            val aH = aBottom - aTop + 1
+            val minAvatarPx = max(16, (widthPx * 50) / 1000)
+            val maxAvatarPx = (widthPx * 180) / 1000
+            if (aW !in minAvatarPx..maxAvatarPx || aH !in minAvatarPx..maxAvatarPx) continue
+            if (abs(aW - aH) > max(6, (maxOf(aW, aH) * 18) / 100)) continue
+            if (mH < (aH * 12) / 10) continue
+            if (abs(aTop - refinedTop) > max(6, (aH * 14) / 100)) continue
+
+            val avatarNorm = intArrayOf(
+                toNormX(aLeft),
+                toNormY(aTop),
+                toNormX(aRight + 1),
+                toNormY(aBottom + 1),
+            )
+            if (avatarNorm[0] !in 8..95 || avatarNorm[2] > 210) continue
+            if (overlapsAnyMessageOcr(avatarNorm)) continue
+
+            // Check avatar isolation: left, right gap to media, above, and below down to mediaBottom
+            if (aLeft < 4 || aTop < 8) continue
+            val leftGapX = max(1, aLeft - 4)
+            if (colNonCanvasFraction(leftGapX, aTop, aBottom, 7) > 0.15f) continue
+            if (rowNonCanvasFraction(aTop - 4, aLeft, aRight, 7) > 0.15f) continue
+
+            val gapWidth = refinedLeft - aRight - 1
+            if (gapWidth < minGapPx) continue
+            val gapMidX = (aRight + 1 + refinedLeft - 1) / 2
+            if (colNonCanvasFraction(gapMidX, aTop, aBottom, 7) > 0.12f) continue
+
+            // Space below avatar and left of media must be neutral canvas
+            val belowAvatarStart = aBottom + 4
+            if (belowAvatarStart < refinedBottom - 4) {
+                var belowNonCanvas = 0
+                var belowTotal = 0
+                for (i in 0 until 6) {
+                    val py = belowAvatarStart + ((refinedBottom - belowAvatarStart) * i) / 5
+                    for (j in 0 until 4) {
+                        val px = aLeft + ((refinedLeft - 3 - aLeft) * j) / 3
+                        belowTotal++
+                        if (!isCanvas(pixelReader(px, py))) belowNonCanvas++
+                    }
+                }
+                if (belowTotal > 0 && belowNonCanvas * 10 > belowTotal) continue
+            }
+
+            // Avatar interior fill check
+            var avatarNonCanvas = 0
+            for (iy in 0 until 6) {
+                val py = aTop + ((aH * (15 + iy * 14)) / 100).coerceIn(0, aH - 1)
+                for (ix in 0 until 6) {
+                    val px = aLeft + ((aW * (15 + ix * 14)) / 100).coerceIn(0, aW - 1)
+                    if (!isCanvas(pixelReader(px, py))) avatarNonCanvas++
+                }
+            }
+            if (avatarNonCanvas < 14) continue // >= ~39% of 36 samples
+
+            validCandidates.add(
+                ValidCandidate(
+                    avatarPx = intArrayOf(aLeft, aTop, aRight, aBottom),
+                    mediaPx = intArrayOf(refinedLeft, refinedTop, refinedRight, refinedBottom),
+                    avatarNorm = avatarNorm,
+                    mediaNorm = mediaNorm,
+                )
+            )
+        }
+
+        if (validCandidates.isEmpty()) {
+            return HistoryMediaBoundaryObservation(
+                status = HistoryMediaBoundaryStatus.NONE,
+                candidateCount = 0,
+                frameWidthPx = widthPx,
+                frameHeightPx = heightPx,
+                avatarBoundsPx = IntArray(0),
+                mediaBoundsPx = IntArray(0),
+                avatarBoundsNorm = IntArray(0),
+                mediaBoundsNorm = IntArray(0),
+                hasNeutralBottomWhitespace = false,
+                bottomWhitespacePx = 0,
+                avatarInnerSamples = IntArray(0),
+                mediaInnerSamples = IntArray(0),
+            )
+        }
+        if (validCandidates.size > 1) {
+            return HistoryMediaBoundaryObservation(
+                status = HistoryMediaBoundaryStatus.DUPLICATE_OR_AMBIGUOUS,
+                candidateCount = validCandidates.size,
+                frameWidthPx = widthPx,
+                frameHeightPx = heightPx,
+                avatarBoundsPx = IntArray(0),
+                mediaBoundsPx = IntArray(0),
+                avatarBoundsNorm = IntArray(0),
+                mediaBoundsNorm = IntArray(0),
+                hasNeutralBottomWhitespace = false,
+                bottomWhitespacePx = 0,
+                avatarInnerSamples = IntArray(0),
+                mediaInnerSamples = IntArray(0),
+            )
+        }
+
+        val unique = validCandidates[0]
+        val av = unique.avatarPx
+        val md = unique.mediaPx
+        val mLeft = md[0]
+        val mTop = md[1]
+        val mRight = md[2]
+        val mBottom = md[3]
+        val mW = mRight - mLeft + 1
+        val mH = mBottom - mTop + 1
+
+        // Locate input bar top without hardcoding coordinates
+        val inputChromeTopPx = fromNormY(inputChromeTopNorm)
+        val inputSearchStartPx = max(mBottom + 2, fromNormY(minOf(845, inputChromeTopNorm - 45)))
+        val wsStepY = max(2, heightPx / 600)
+        var detectedInputBarTopPx: Int? = null
+        var sy = inputSearchStartPx
+        while (sy <= inputChromeTopPx) {
+            var nonCanvasCols = 0
+            for (i in 0 until 24) {
+                val px = fromNormX(40 + (920 * i) / 23)
+                if (!isCanvas(pixelReader(px, sy))) nonCanvasCols++
+            }
+            if (nonCanvasCols >= 20) {
+                detectedInputBarTopPx = sy
+                break
+            }
+            sy += wsStepY
+        }
+        val inputBarTopPx = if (detectedInputBarTopPx != null) {
+            detectedInputBarTopPx
+        } else {
+            // Walk up from OCR input chrome text across contiguous button box if present
+            val btnTopLimit = max(mBottom + 2, inputChromeTopPx - max(24, heightPx / 60))
+            var btnTop = inputChromeTopPx
+            var by = inputChromeTopPx
+            while (by >= btnTopLimit) {
+                var hitCols = 0
+                for (i in 0 until 8) {
+                    val px = fromNormX(180 + (640 * i) / 7)
+                    if (!isCanvas(pixelReader(px, by))) hitCols++
+                }
+                if (hitCols >= 5) {
+                    btnTop = by
+                    by -= wsStepY
+                } else {
+                    break
+                }
+            }
+            btnTop
+        }
+
+        // Build tight evidence-backed exclusion rects ONLY for corroborated OCR messages & their paired avatars below media
+        val coveredRects = ArrayList<IntArray>()
+        val belowOcrBlocks = messageOcrBlocks.filter { it.boundsNorm[1] >= unique.mediaNorm[3] - 6 }
+        val belowGroups = LinkedHashMap<String, MutableList<OcrLineBlock>>()
+        for ((idx, blk) in belowOcrBlocks.withIndex()) {
+            if (!WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(blk)) continue
+            val key = if (blk.hasBubbleContainerProof && blk.bubbleId.isNotBlank()) {
+                "bid:${blk.bubbleId}"
+            } else {
+                "idx:$idx"
+            }
+            belowGroups.getOrPut(key) { ArrayList() }.add(blk)
+        }
+
+        val avW = av[2] - av[0] + 1
+        val avH = av[3] - av[1] + 1
+        val minGapPx = max(6, widthPx / 120)
+        val aStep = max(2, widthPx / 260)
+
+        for (group in belowGroups.values) {
+            var tLeft = Int.MAX_VALUE
+            var tTop = Int.MAX_VALUE
+            var tRight = Int.MIN_VALUE
+            var tBottom = Int.MIN_VALUE
+            var normLeft = Int.MAX_VALUE
+            var normRight = Int.MIN_VALUE
+            var allTimeBar = true
+            for (blk in group) {
+                val b = blk.boundsNorm
+                normLeft = minOf(normLeft, b[0])
+                normRight = maxOf(normRight, b[2])
+                tLeft = minOf(tLeft, fromNormX(b[0]))
+                tTop = minOf(tTop, fromNormY(b[1]))
+                tRight = maxOf(tRight, fromNormX(b[2]))
+                tBottom = maxOf(tBottom, fromNormY(b[3]))
+                val ml = b[0].coerceIn(0, 1000)
+                val mr = 1000 - b[2].coerceIn(0, 1000)
+                val cx = (b[0] + b[2]) / 2
+                val isCentered = abs(ml - mr) <= 45 && cx in 310..690
+                if (!isCentered) allTimeBar = false
+            }
+            if (tLeft > tRight || tTop > tBottom) continue
+
+            if (allTimeBar) {
+                coveredRects.add(
+                    intArrayOf(
+                        max(0, tLeft - 4),
+                        max(0, tTop - 4),
+                        minOf(widthPx - 1, tRight + 4),
+                        minOf(heightPx - 1, tBottom + 4),
+                    )
+                )
+                continue
+            }
+
+            // Determine bubble background color adjacent to text if drawn
+            val cyMid = ((tTop + tBottom) / 2).coerceIn(0, heightPx - 1)
+            val cxMid = ((tLeft + tRight) / 2).coerceIn(0, widthPx - 1)
+            val bubbleProbes = listOf(
+                pixelReader((tLeft - 6).coerceIn(0, widthPx - 1), cyMid),
+                pixelReader((tRight + 6).coerceIn(0, widthPx - 1), cyMid),
+                pixelReader(cxMid, (tTop - 4).coerceIn(0, heightPx - 1)),
+                pixelReader(cxMid, (tBottom + 4).coerceIn(0, heightPx - 1)),
+            ).filter { !isCanvas(it) }
+            val bubbleRgb = bubbleProbes.firstOrNull { cand ->
+                bubbleProbes.count { rgbDist(it, cand) <= 24 } >= 2
+            }
+
+            fun isPartOfBubble(px: Int, py: Int): Boolean {
+                val c = pixelReader(px, py)
+                if (isCanvas(c)) return false
+                return bubbleRgb == null || rgbDist(c, bubbleRgb) <= 32
+            }
+
+            val maxPadX = if (bubbleRgb != null) max(28, widthPx / 16) else max(12, widthPx / 60)
+            val maxPadY = if (bubbleRgb != null) max(28, heightPx / 30) else max(10, heightPx / 100)
+
+            var bubLeft = tLeft
+            for (rx in tLeft downTo max(0, tLeft - maxPadX)) {
+                var hits = 0
+                for (i in 0 until 5) {
+                    val py = tTop + ((tBottom - tTop) * i) / 4
+                    if (isPartOfBubble(rx, py)) hits++
+                }
+                if (hits >= 2) bubLeft = rx else if (rx < tLeft - 2) break
+            }
+            var bubRight = tRight
+            for (rx in tRight..minOf(widthPx - 1, tRight + maxPadX)) {
+                var hits = 0
+                for (i in 0 until 5) {
+                    val py = tTop + ((tBottom - tTop) * i) / 4
+                    if (isPartOfBubble(rx, py)) hits++
+                }
+                if (hits >= 2) bubRight = rx else if (rx > tRight + 2) break
+            }
+            var bubTop = tTop
+            for (ry in tTop downTo max(mBottom + 2, tTop - maxPadY)) {
+                var hits = 0
+                for (i in 0 until 5) {
+                    val px = bubLeft + ((bubRight - bubLeft) * i) / 4
+                    if (isPartOfBubble(px, ry)) hits++
+                }
+                if (hits >= 2) bubTop = ry else if (ry < tTop - 2) break
+            }
+            var bubBottom = tBottom
+            for (ry in tBottom..minOf(inputBarTopPx - 1, tBottom + maxPadY)) {
+                var hits = 0
+                for (i in 0 until 5) {
+                    val px = bubLeft + ((bubRight - bubLeft) * i) / 4
+                    if (isPartOfBubble(px, ry)) hits++
+                }
+                if (hits >= 2) bubBottom = ry else if (ry > tBottom + 2) break
+            }
+
+            coveredRects.add(
+                intArrayOf(
+                    max(0, bubLeft - 2),
+                    max(mBottom + 1, bubTop - 2),
+                    minOf(widthPx - 1, bubRight + 2),
+                    minOf(inputBarTopPx - 1, bubBottom + 2),
+                )
+            )
+
+            // Also cover ONLY a valid square avatar top-aligned with this corroborated bubble
+            val ml = normLeft.coerceIn(0, 1000)
+            val mr = 1000 - normRight.coerceIn(0, 1000)
+            val isLeftBubble = ml <= 245 && mr >= ml + 45 && normRight <= 855
+            val isRightBubble = mr <= 245 && ml >= mr + 45 && normLeft >= 145
+            if (isLeftBubble || isRightBubble) {
+                val axS = if (isLeftBubble) {
+                    max(2, av[0] - max(12, avW / 4))
+                } else {
+                    max(bubRight + minGapPx, widthPx - av[2] - max(16, avW / 3))
+                }
+                val axE = if (isLeftBubble) {
+                    minOf(bubLeft - minGapPx, av[2] + max(12, avW / 4))
+                } else {
+                    minOf(widthPx - 3, widthPx - av[0] + max(12, avW / 4))
+                }
+                val ayS = max(mBottom + 2, bubTop - max(14, avH / 3))
+                val ayE = minOf(inputBarTopPx - 1, bubTop + avH + max(14, avH / 3))
+                if (axE > axS + 12 && ayE > ayS + 12) {
+                    var cL = Int.MAX_VALUE
+                    var cR = Int.MIN_VALUE
+                    var cT = Int.MAX_VALUE
+                    var cB = Int.MIN_VALUE
+                    var ay2 = ayS
+                    while (ay2 <= ayE) {
+                        var ax2 = axS
+                        while (ax2 <= axE) {
+                            if (!isCanvas(pixelReader(ax2, ay2))) {
+                                cL = minOf(cL, ax2)
+                                cR = maxOf(cR, ax2)
+                                cT = minOf(cT, ay2)
+                                cB = maxOf(cB, ay2)
+                            }
+                            ax2 += aStep
+                        }
+                        ay2 += aStep
+                    }
+                    if (cL <= cR && cT <= cB) {
+                        val cw = cR - cL + 1
+                        val ch = cB - cT + 1
+                        val sizeOk = cw in (avW * 75) / 100..(avW * 125) / 100 + aStep * 2 &&
+                            ch in (avH * 75) / 100..(avH * 125) / 100 + aStep * 2 &&
+                            abs(cw - ch) <= max(8, (maxOf(cw, ch) * 24) / 100)
+                        val alignedOk = abs(cT - bubTop) <= max(16, avH / 2)
+                        val gapOk = if (isLeftBubble) {
+                            bubLeft - cR >= minGapPx && colNonCanvasFraction((cR + bubLeft) / 2, cT, cB, 5) <= 0.2f
+                        } else {
+                            cL - bubRight >= minGapPx && colNonCanvasFraction((bubRight + cL) / 2, cT, cB, 5) <= 0.2f
+                        }
+                        if (sizeOk && alignedOk && gapOk) {
+                            coveredRects.add(
+                                intArrayOf(
+                                    max(0, cL - aStep),
+                                    max(mBottom + 1, cT - aStep),
+                                    minOf(widthPx - 1, cR + aStep),
+                                    minOf(inputBarTopPx - 1, cB + aStep),
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dense local scan over [mBottom + 2 .. inputBarTopPx - 1] so narrow (e.g. 36px) stickers anywhere cannot pass
+        val denseStepX = max(4, minOf(10, widthPx / 100))
+        val denseStepY = max(4, minOf(9, heightPx / 260))
+        val scanLeft = max(2, fromNormX(10))
+        val scanRight = minOf(widthPx - 3, widthPx - 1 - fromNormX(10))
+        fun isCoveredByValidOcr(px: Int, py: Int): Boolean =
+            coveredRects.any { r -> px in r[0]..r[2] && py in r[1]..r[3] }
+
+        var firstUncoveredY: Int? = null
+        var wy = mBottom + 2
+        var scanRowIdx = 0
+        while (wy < inputBarTopPx && firstUncoveredY == null) {
+            if (scanRowIdx % 16 == 0 && isCancelled()) return null
+            scanRowIdx++
+            var wx = scanLeft
+            while (wx <= scanRight) {
+                if (!isCoveredByValidOcr(wx, wy) && !isCanvas(pixelReader(wx, wy))) {
+                    // Confirm at least 2 local samples to ignore single-pixel noise
+                    var clusterHits = 1
+                    val nx = minOf(scanRight, wx + max(2, denseStepX / 2))
+                    val ny = minOf(inputBarTopPx - 1, wy + max(2, denseStepY / 2))
+                    if (nx != wx && !isCoveredByValidOcr(nx, wy) && !isCanvas(pixelReader(nx, wy))) clusterHits++
+                    if (ny != wy && !isCoveredByValidOcr(wx, ny) && !isCanvas(pixelReader(wx, ny))) clusterHits++
+                    if (clusterHits >= 2) {
+                        firstUncoveredY = wy
+                        break
+                    }
+                }
+                wx += denseStepX
+            }
+            wy += denseStepY
+        }
+
+        val hasUnexplainedContentBelowMedia = firstUncoveredY != null
+        val bottomWhitespacePx = (firstUncoveredY ?: inputBarTopPx) - (mBottom + 1)
+        val minWhitespacePx = max(8, (heightPx * 6) / 1000)
+        val hasOcrMsgBelowMedia = messageOcrBlocks.any { it.boundsNorm[1] >= unique.mediaNorm[3] - 4 }
+        val hasNeutralBottomWhitespace =
+            !hasUnexplainedContentBelowMedia &&
+                bottomWhitespacePx >= minWhitespacePx &&
+                !hasOcrMsgBelowMedia
+
+        // Sample compact inner-edge & interior pixel signatures before Bitmap recycling
+        val avSamples = IntArray(48)
+        var avIdx = 0
+        for (iy in 0 until 6) {
+            val py = av[1] + ((avH * (15 + iy * 14)) / 100).coerceIn(0, avH - 1)
+            for (ix in 0 until 6) {
+                val px = av[0] + ((avW * (15 + ix * 14)) / 100).coerceIn(0, avW - 1)
+                avSamples[avIdx++] = pixelReader(px, py)
+            }
+        }
+        val avInX = max(3, minOf(8, avW / 10))
+        val avInY = max(3, minOf(8, avH / 10))
+        for (k in 0 until 3) {
+            val frac = 25 + k * 25
+            val hx = av[0] + (avW * frac) / 100
+            val vy = av[1] + (avH * frac) / 100
+            avSamples[avIdx++] = pixelReader(hx, (av[1] + avInY).coerceAtMost(av[3]))
+            avSamples[avIdx++] = pixelReader(hx, (av[3] - avInY).coerceAtLeast(av[1]))
+            avSamples[avIdx++] = pixelReader((av[0] + avInX).coerceAtMost(av[2]), vy)
+            avSamples[avIdx++] = pixelReader((av[2] - avInX).coerceAtLeast(av[0]), vy)
+        }
+
+        val mdSamples = IntArray(80)
+        var mdIdx = 0
+        for (iy in 0 until 8) {
+            val py = mTop + ((mH * (12 + iy * 10)) / 100).coerceIn(0, mH - 1)
+            for (ix in 0 until 8) {
+                val px = mLeft + ((mW * (12 + ix * 10)) / 100).coerceIn(0, mW - 1)
+                mdSamples[mdIdx++] = pixelReader(px, py)
+            }
+        }
+        val mdInX = max(3, minOf(10, mW / 18))
+        val mdInY = max(3, minOf(10, mH / 18))
+        for (k in 0 until 4) {
+            val frac = 20 + k * 20
+            val hx = mLeft + (mW * frac) / 100
+            val vy = mTop + (mH * frac) / 100
+            mdSamples[mdIdx++] = pixelReader(hx, (mTop + mdInY).coerceAtMost(mBottom))
+            mdSamples[mdIdx++] = pixelReader(hx, (mBottom - mdInY).coerceAtLeast(mTop))
+            mdSamples[mdIdx++] = pixelReader((mLeft + mdInX).coerceAtMost(mRight), vy)
+            mdSamples[mdIdx++] = pixelReader((mRight - mdInX).coerceAtLeast(mLeft), vy)
+        }
+
+        return HistoryMediaBoundaryObservation(
+            status = HistoryMediaBoundaryStatus.UNIQUE_COMPLETE,
+            candidateCount = 1,
+            frameWidthPx = widthPx,
+            frameHeightPx = heightPx,
+            avatarBoundsPx = av,
+            mediaBoundsPx = md,
+            avatarBoundsNorm = unique.avatarNorm,
+            mediaBoundsNorm = unique.mediaNorm,
+            hasNeutralBottomWhitespace = hasNeutralBottomWhitespace,
+            bottomWhitespacePx = bottomWhitespacePx,
+            hasUnexplainedContentBelowMedia = hasUnexplainedContentBelowMedia,
+            avatarInnerSamples = avSamples,
+            mediaInnerSamples = mdSamples,
+        )
     }
 }

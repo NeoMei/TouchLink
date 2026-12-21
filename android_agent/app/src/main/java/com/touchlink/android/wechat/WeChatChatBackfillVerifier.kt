@@ -6,6 +6,28 @@ import org.json.JSONObject
 import java.security.MessageDigest
 import kotlin.math.abs
 
+enum class HistoryMediaBoundaryStatus {
+    UNIQUE_COMPLETE,
+    NONE,
+    DUPLICATE_OR_AMBIGUOUS,
+}
+
+data class HistoryMediaBoundaryObservation(
+    val status: HistoryMediaBoundaryStatus,
+    val candidateCount: Int,
+    val frameWidthPx: Int,
+    val frameHeightPx: Int,
+    val avatarBoundsPx: IntArray,
+    val mediaBoundsPx: IntArray,
+    val avatarBoundsNorm: IntArray,
+    val mediaBoundsNorm: IntArray,
+    val hasNeutralBottomWhitespace: Boolean,
+    val bottomWhitespacePx: Int,
+    val avatarInnerSamples: IntArray,
+    val mediaInnerSamples: IntArray,
+    val hasUnexplainedContentBelowMedia: Boolean = false,
+)
+
 data class OcrLineBlock(
     val text: String,
     val boundsNorm: IntArray, // [x1, y1, x2, y2] normalized 0..1000
@@ -19,6 +41,7 @@ data class OcrLineBlock(
     internal val recheckedProfileId: String = "",
     internal val recheckedProfileTitle: String = "",
     internal val profileTitleRecheckState: String = "",
+    internal val historyMediaBoundaryObservation: HistoryMediaBoundaryObservation? = null,
 )
 
 data class ChatBackfillMessage(
@@ -464,6 +487,63 @@ object WeChatChatBackfillVerifier {
         val hasUncertainNoticeOrBubble: Boolean = false,
         val uncertainDetail: PrivateChatUncertainDetail = PrivateChatUncertainDetail.NONE,
     )
+
+    private val MEDIA_BYPASS_RISK_KEYWORDS = listOf(
+        "验证码",
+        "校验码",
+        "动态码",
+        "安全码",
+        "订单",
+        "付款",
+        "收款",
+        "转账",
+        "退款",
+        "微信支付",
+        "密码",
+        "登录",
+        "切换账号",
+        "切换微信号",
+        "分身",
+        "双开",
+        "冻结",
+        "风控",
+        "群聊",
+        "群公告",
+        "撤回",
+        "拍了拍",
+        "朋友验证",
+        "以下为新消息",
+    )
+
+    internal fun isRiskSignalTextForMediaBypass(rawText: String): Boolean {
+        val clean = rawText.trim()
+        if (clean.isEmpty()) return false
+        return MEDIA_BYPASS_RISK_KEYWORDS.any { clean.contains(it, ignoreCase = true) }
+    }
+
+    internal fun isChatInputChromeBlockForSampling(b: OcrLineBlock): Boolean =
+        isChatInputOcrChromeBlock(b)
+
+    internal fun looksLikeChatScreenForMediaSampling(blocks: List<OcrLineBlock>): Boolean {
+        if (blocks.isEmpty()) return false
+        if (detectOcrContextBlock(blocks) != null) return false
+        if (detectNonPrivateChatOcrReason(blocks, requiredTargetName = null) != null) return false
+        val headerCandidates = blocks.filter { b ->
+            if (b.boundsNorm.size != 4) return@filter false
+            val t = b.text.trim()
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
+            t.isNotEmpty() && cy in 25..148 && cx in 100..875 &&
+                t !in NON_HEADER_LABELS &&
+                !TIME_BAR_REGEX.matches(t) &&
+                !STATUS_BAR_REGEX.matches(t)
+        }
+        if (headerCandidates.isEmpty()) return false
+        if (headerCandidates.any { isGroupHeaderTitle(it.text) || GROUP_HEADER_SUBTITLE_REGEX.matches(it.text.trim()) }) {
+            return false
+        }
+        return true
+    }
 
     private fun isChatInputOcrChromeBlock(b: OcrLineBlock): Boolean {
         if (b.boundsNorm.size != 4 || b.boundsNorm[1] < 520) return false
