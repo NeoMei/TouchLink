@@ -773,4 +773,64 @@ class ScopedOcrCaptureSessionTest {
         assertTrue(releaseSawOtherThreadComplete.get())
         assertEquals(1, bRel.releasedCount)
     }
+
+    @Test
+    fun `hasPositiveScopeProof releases backend outside lock exactly once across all first abort detections`() {
+        for (abortMode in listOf("lock", "expiry", "clock_regress", "target_lost", "resize", "revoked")) {
+            var now = 20_000L
+            var locked = false
+            lateinit var backend: FakeProjectionBackend
+            lateinit var session: ScopedOcrCaptureSession
+            val releasedOutsideLock = AtomicBoolean(false)
+            session = ScopedOcrCaptureSession(
+                config = validConfig(10_000L),
+                promptEvidence = buildValidEvidence(nowMs = 10_000L),
+                isDeviceLocked = { locked },
+                clockMs = { now },
+                nanoClock = { 8_000_000_000L },
+                backendFactory = { cb ->
+                    FakeProjectionBackend(
+                        cb,
+                        onReleaseHook = {
+                            val probe = Thread {
+                                if (!session.isActive()) {
+                                    releasedOutsideLock.set(true)
+                                }
+                            }
+                            probe.start()
+                            probe.join(2000)
+                        },
+                    ).also { backend = it }
+                },
+                frameRecognizer = { _, _ -> fakeSampleBlocks() },
+            )
+            backend.callbacks.onCapturedContentVisibilityChanged(true)
+            assertTrue("case=$abortMode should be positive before abort", session.hasPositiveScopeProof())
+            assertEquals(0, backend.releasedCount)
+
+            when (abortMode) {
+                "lock" -> locked = true
+                "expiry" -> now = 30_000L
+                "clock_regress" -> now = 19_500L
+                "target_lost" -> session.setBooleanFieldForTest("targetLost", true)
+                "resize" -> session.setBooleanFieldForTest("unexpectedResize", true)
+                "revoked" -> session.setBooleanFieldForTest("revoked", true)
+            }
+
+            assertFalse("case=$abortMode must return false", session.hasPositiveScopeProof())
+            assertEquals("case=$abortMode must release backend once", 1, backend.releasedCount)
+            assertTrue("case=$abortMode must release backend outside session lock", releasedOutsideLock.get())
+
+            // Repeated queries and close() remain idempotent
+            assertFalse(session.hasPositiveScopeProof())
+            session.close()
+            assertEquals("case=$abortMode must never release twice", 1, backend.releasedCount)
+        }
+    }
+
+    private fun ScopedOcrCaptureSession.setBooleanFieldForTest(fieldName: String, value: Boolean) {
+        // Flip internal flag directly so hasPositiveScopeProof() is the first path to hit abortCodeLocked().
+        val f = ScopedOcrCaptureSession::class.java.getDeclaredField(fieldName).apply { isAccessible = true }
+        f.setBoolean(this, value)
+    }
 }
