@@ -78,6 +78,18 @@ object LocalScreenOcrCapture {
             pixelReader: (px: Int, py: Int) -> Int,
             boundsNorm: IntArray,
         ): SecondaryLineResult?
+
+        fun recognizeLineExact(
+            widthPx: Int,
+            heightPx: Int,
+            pixelReader: (px: Int, py: Int) -> Int,
+            boundsNorm: IntArray,
+        ): SecondaryLineResult? = recognizeLine(
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+            boundsNorm = boundsNorm,
+        )
     }
 
     private class RefCountedResource(
@@ -353,22 +365,36 @@ object LocalScreenOcrCapture {
                                             pixelReader = pixelReader,
                                         )
                                         var remainingProfileProbes = PpOcrV4Codec.MAX_SECOND_PASS_LINES
-                                        output = WeChatChatBackfillVerifier.recheckProfileId(segmentedOutput) { stripBounds ->
+                                        output = WeChatChatBackfillVerifier.recheckProfileId(
+                                            blocks = segmentedOutput,
+                                            widthPx = widthPx,
+                                            heightPx = heightPx,
+                                            pixelReader = pixelReader,
+                                        ) { stripBounds ->
                                             if (aborted.get() || System.nanoTime() >= deadlineNs || remainingProfileProbes <= 0) {
-                                                null
+                                                WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
                                             } else {
                                                 remainingProfileProbes--
-                                                runCatching {
-                                                    openedVerifier.recognizeLine(
+                                                val callResult = runCatching {
+                                                    openedVerifier.recognizeLineExact(
                                                         widthPx = widthPx,
                                                         heightPx = heightPx,
                                                         pixelReader = pixelReader,
                                                         boundsNorm = stripBounds,
                                                     )
-                                                }.getOrNull()?.let { sec ->
-                                                    SecondaryLineResult(
-                                                        text = sec.text.trim(),
-                                                        confidence = sanitizeOcrConfidence(sec.confidence),
+                                                }
+                                                if (aborted.get() || System.nanoTime() >= deadlineNs || callResult.isFailure) {
+                                                    WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                                } else {
+                                                    val sec = callResult.getOrNull()
+                                                    WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                                                        result = sec?.let {
+                                                            SecondaryLineResult(
+                                                                text = it.text.trim(),
+                                                                confidence = sanitizeOcrConfidence(it.confidence),
+                                                            )
+                                                        },
+                                                        interrupted = false,
                                                     )
                                                 }
                                             }

@@ -619,13 +619,23 @@ class WeChatProjectionContinuityProofTest {
     @Test
     fun profileSecondPassRecheckCompletesSixStepVerificationAndRefusesMismatches() {
         val profileMissingLabel = listOf(
-            OcrLineBlock("林女士", intArrayOf(249, 100, 380, 145), 0.99f),
-            OcrLineBlock("地区：广东 深圳", intArrayOf(249, 198, 520, 222), 0.98f),
-            OcrLineBlock("设置备注和标签", intArrayOf(85, 270, 390, 300), 0.98f),
-            OcrLineBlock("朋友权限", intArrayOf(85, 330, 280, 360), 0.99f),
+            OcrLineBlock("林女士", intArrayOf(255, 110, 408, 134), 0.99f),
+            OcrLineBlock("朋友资料", intArrayOf(85, 250, 280, 280), 0.98f),
+            OcrLineBlock("设置备注和标签", intArrayOf(85, 320, 390, 350), 0.98f),
+            OcrLineBlock("朋友权限", intArrayOf(85, 390, 280, 420), 0.99f),
             OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
             OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f),
         )
+        val w = 1080
+        val h = 2400
+        val profilePixels: (Int, Int) -> Int = { px, py ->
+            val nx1 = (256 * w) / 1000
+            val ny1 = (165 * h) / 1000
+            val nx2 = (583 * w + 999) / 1000
+            val ny2 = (183 * h + 999) / 1000
+            if (px in nx1 until nx2 && py in ny1 until ny2 && ((px - nx1) % 4 < 3)) 0xFF333333.toInt()
+            else 0xFFFFFFFF.toInt()
+        }
 
         fun advanceToStep4(proof: WeChatProjectionContinuityProof) {
             assertTrue(proof.step(env(nowMs = 10_200L, reportedWindowId = 101), meBlocks).ok)
@@ -653,12 +663,18 @@ class WeChatProjectionContinuityProofTest {
         )
 
         // 2. Multi-padding high-confidence profile recheck recovers exact target ID and completes Steps 4->5->6.
-        val recoveredBlocks = WeChatChatBackfillVerifier.recheckProfileId(profileMissingLabel) { bounds ->
-            if (bounds[1] <= 178 && bounds[3] >= 172) {
+        val recoveredBlocks = WeChatChatBackfillVerifier.recheckProfileId(
+            blocks = profileMissingLabel,
+            widthPx = w,
+            heightPx = h,
+            pixelReader = profilePixels,
+        ) { bounds ->
+            val res = if (bounds[1] <= 178 && bounds[3] >= 172 && bounds[2] - bounds[0] < 400) {
                 LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_cust_alpha_1", 0.99f)
             } else {
                 LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
             }
+            WeChatChatBackfillVerifier.ProfileStripReadOutcome(res)
         }
         val proofOk = WeChatProjectionContinuityProof(spec())
         advanceToStep4(proofOk)
@@ -685,12 +701,18 @@ class WeChatProjectionContinuityProofTest {
             "wxid_other_2" to "CONTACT_WECHAT_ID_MISMATCH",
             boundWechatId to "CONTACT_IS_SELF_ACCOUNT",
         )) {
-            val badBlocks = WeChatChatBackfillVerifier.recheckProfileId(profileMissingLabel) { bounds ->
-                if (bounds[1] <= 178 && bounds[3] >= 172) {
+            val badBlocks = WeChatChatBackfillVerifier.recheckProfileId(
+                blocks = profileMissingLabel,
+                widthPx = w,
+                heightPx = h,
+                pixelReader = profilePixels,
+            ) { bounds ->
+                val res = if (bounds[1] <= 178 && bounds[3] >= 172 && bounds[2] - bounds[0] < 400) {
                     LocalScreenOcrCapture.SecondaryLineResult("微信号：$badId", 0.99f)
                 } else {
                     LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
                 }
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(res)
             }
             val pBad = WeChatProjectionContinuityProof(spec(expectedStableContactId = "wxid_cust_alpha_1"))
             advanceToStep4(pBad)

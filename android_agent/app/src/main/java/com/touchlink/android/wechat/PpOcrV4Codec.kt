@@ -18,8 +18,8 @@ internal object PpOcrV4Codec {
         expandRatio: Float = DEFAULT_CROP_EXPAND_RATIO,
     ): IntArray? {
         if (boundsNorm.size != 4 || widthPx <= 0 || heightPx <= 0) return null
-        val x1Px = ((boundsNorm[0].coerceIn(0, 1000) * widthPx) / 1000).coerceIn(0, widthPx)
-        val y1Px = ((boundsNorm[1].coerceIn(0, 1000) * heightPx) / 1000).coerceIn(0, heightPx)
+        val x1Px = ((boundsNorm[0].coerceIn(0, 1000) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        val y1Px = ((boundsNorm[1].coerceIn(0, 1000) * heightPx) / 1000).coerceIn(0, heightPx - 1)
         val x2Px = ((boundsNorm[2].coerceIn(0, 1000) * widthPx) / 1000).coerceIn(0, widthPx)
         val y2Px = ((boundsNorm[3].coerceIn(0, 1000) * heightPx) / 1000).coerceIn(0, heightPx)
         if (x2Px <= x1Px || y2Px <= y1Px) return null

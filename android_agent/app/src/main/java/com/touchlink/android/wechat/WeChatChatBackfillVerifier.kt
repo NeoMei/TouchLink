@@ -359,6 +359,7 @@ object WeChatChatBackfillVerifier {
         "Add to Contacts",
     )
     private val PROFILE_SECTION_STOP_LANDMARKS = PROFILE_ACTION_LANDMARKS + setOf(
+        "朋友资料",
         "朋友圈",
         "个性签名",
         "来源",
@@ -1041,66 +1042,23 @@ object WeChatChatBackfillVerifier {
         val hasHighProfileLandmark = blocks.any {
             resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) != null
         }
-        // Mirror detectContactProfileFromOcr: track both inline and split-row adjacent wxid value confidence.
-        var hasWxidLabel = false
-        var hasInvalidFormatOrSplit = false
-        var hasLowConfWxid = false
-        var extractedId = ""
-        var labelRowY: Int? = null
-        var labelRightX = 0
-        var labelConfValid = false
-        for (b in blocks) {
-            if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 760) continue
-            val t = b.text.trim()
-            if (t.isEmpty()) continue
-            val inlineMatch = WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(t)
-            if (inlineMatch != null) {
-                hasWxidLabel = true
-                val rhs = inlineMatch.groupValues[1].trim()
-                if (WeChatInAppAccountDetector.isValidFullWechatId(rhs)) {
-                    if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
-                        extractedId = rhs
-                        break
-                    }
-                    hasLowConfWxid = true
-                } else {
-                    hasInvalidFormatOrSplit = true
-                    labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                    labelRightX = b.boundsNorm[0]
-                    labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
-                }
-            } else if (t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true)) {
-                hasWxidLabel = true
-                labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                labelRightX = b.boundsNorm[0]
-                labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
-                if (!labelConfValid) {
-                    hasLowConfWxid = true
-                }
-            }
+        val observedIds = collectObservedProfileLabeledIds(blocks)
+        var hasWxidLabel = observedIds.sawWechatLabel
+        var hasInvalidFormatOrSplit = observedIds.sawIncompleteLabelOrSplit
+        var hasLowConfWxid = observedIds.hasLowConfidenceCandidate
+        var extractedId = if (!observedIds.hasConflict && observedIds.corroboratedIds.size == 1 &&
+            observedIds.allLabeledFullIds.all { it == observedIds.corroboratedIds.single() }
+        ) {
+            observedIds.corroboratedIds.single()
+        } else {
+            ""
         }
-        if (extractedId.isEmpty() && labelRowY != null) {
-            for (b in blocks) {
-                if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 760) continue
-                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                if (abs(cy - labelRowY) > 65 || b.boundsNorm[0] < labelRightX) continue
-                val t = b.text.trim()
-                if (t.isEmpty() || t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true)) continue
-                if (WeChatInAppAccountDetector.isValidFullWechatId(t)) {
-                    if (labelConfValid && hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
-                        extractedId = t
-                        break
-                    }
-                    hasLowConfWxid = true
-                } else {
-                    hasInvalidFormatOrSplit = true
-                }
-            }
-        }
-        val effectiveLowConfWxid = extractedId.isEmpty() && hasLowConfWxid
+        val effectiveLowConfWxid = extractedId.isEmpty() && (hasLowConfWxid || observedIds.hasConflict)
         if (extractedId.isEmpty()) {
             val rechecked = blocks.filter { it.recheckedProfileId.isNotEmpty() }.singleOrNull()
             if (rechecked != null &&
+                !observedIds.hasConflict &&
+                observedIds.allLabeledFullIds.all { it == rechecked.recheckedProfileId } &&
                 rechecked.boundsNorm.size == 4 &&
                 rechecked.boundsNorm[1] <= 760 &&
                 hasValidHighConfidence(rechecked.secondaryConfidence) &&
@@ -1199,65 +1157,125 @@ object WeChatChatBackfillVerifier {
         return rhs
     }
 
-    private data class PrimaryProfileIdScan(
-        val resolvedId: String = "",
-        val hasPrimaryValidDisagreement: Boolean = false,
+    internal data class ProfileInkStripCandidate(
+        val tightBoundsNorm: IntArray,
+        val safeClampNorm: IntArray,
     )
 
-    private fun scanPrimaryProfileId(blocks: List<OcrLineBlock>): PrimaryProfileIdScan {
-        var extractedId = ""
-        var labelRowY: Int? = null
-        var labelRightX = 0
-        var labelConfValid = false
-        var hasDisagreement = false
+    internal data class ProfileStripReadOutcome(
+        val result: LocalScreenOcrCapture.SecondaryLineResult? = null,
+        val interrupted: Boolean = false,
+    )
+
+    internal data class ObservedProfileLabeledIds(
+        val allLabeledFullIds: Set<String>,
+        val corroboratedIds: Set<String>,
+        val sawWechatLabel: Boolean,
+        val sawIncompleteLabelOrSplit: Boolean,
+        val hasLowConfidenceCandidate: Boolean,
+        val hasConflict: Boolean,
+    )
+
+    internal fun clampNormalizedRect(x1: Int, y1: Int, x2: Int, y2: Int): IntArray? {
+        val nx1 = x1.coerceIn(0, 999)
+        val ny1 = y1.coerceIn(0, 999)
+        val nx2 = x2.coerceIn(0, 1000)
+        val ny2 = y2.coerceIn(0, 1000)
+        if (nx2 <= nx1 || ny2 <= ny1) return null
+        return intArrayOf(nx1, ny1, nx2, ny2)
+    }
+
+    internal fun collectObservedProfileLabeledIds(blocks: List<OcrLineBlock>): ObservedProfileLabeledIds {
+        val allIds = LinkedHashSet<String>()
+        val corroboratedIds = LinkedHashSet<String>()
+        var sawLabel = false
+        var sawIncompleteOrSplit = false
+        var hasLowConf = false
+        data class SplitLabelAnchor(val cy: Int, val leftX: Int, val confValid: Boolean)
+        val splitLabels = ArrayList<SplitLabelAnchor>()
 
         for (b in blocks) {
-            if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 760) continue
+            if (b.boundsNorm.size != 4 || b.boundsNorm[1] !in 0..760) continue
+            // Exclude synthesized recheck block from being treated as an independent primary observation.
+            val isSyntheticRecheck = b.recheckedProfileId.isNotEmpty() && b.text.isBlank()
+            if (!isSyntheticRecheck) {
+                val secId = extractConfirmedProfileIdFromSingleLine(b.secondaryText)
+                if (secId != null) {
+                    allIds.add(secId)
+                }
+            }
             val candidate = b.text.trim()
             if (candidate.isEmpty()) continue
             val inlineMatch = WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(candidate)
             if (inlineMatch != null) {
+                sawLabel = true
                 val rhs = inlineMatch.groupValues[1].trim()
-                if (WeChatInAppAccountDetector.isValidFullWechatId(rhs)) {
+                val singleLineId = extractConfirmedProfileIdFromSingleLine(candidate)
+                if (singleLineId != null) {
+                    allIds.add(singleLineId)
                     if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
-                        extractedId = rhs
-                        break
-                    }
-                    if (b.secondaryText.isNotBlank()) {
-                        hasDisagreement = true
+                        corroboratedIds.add(singleLineId)
+                    } else {
+                        hasLowConf = true
                     }
                 } else {
-                    labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                    labelRightX = b.boundsNorm[0]
-                    labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
+                    sawIncompleteOrSplit = true
+                    val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                    val confValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
+                    if (!confValid && rhs.isNotEmpty()) {
+                        hasLowConf = true
+                    }
+                    splitLabels.add(SplitLabelAnchor(cy, b.boundsNorm[0], confValid))
                 }
-            } else if (candidate == "微信号" || candidate == "微信号：" || candidate.equals("WeChat ID", ignoreCase = true)) {
-                labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                labelRightX = b.boundsNorm[0]
-                labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
-            }
-        }
-        if (extractedId.isEmpty() && labelRowY != null) {
-            for (b in blocks) {
-                if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 760) continue
+            } else if (candidate == "微信号" || candidate == "微信号：" || candidate.equals("WeChat ID", ignoreCase = true) ||
+                candidate.equals("WeChat ID:", ignoreCase = true)
+            ) {
+                sawLabel = true
                 val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                if (abs(cy - labelRowY) > 65 || b.boundsNorm[0] < labelRightX) continue
+                val confValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
+                if (!confValid) {
+                    hasLowConf = true
+                }
+                splitLabels.add(SplitLabelAnchor(cy, b.boundsNorm[0], confValid))
+            }
+        }
+
+        for (label in splitLabels) {
+            for (b in blocks) {
+                if (b.boundsNorm.size != 4 || b.boundsNorm[1] !in 0..760) continue
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                if (abs(cy - label.cy) > 65 || b.boundsNorm[0] < label.leftX) continue
                 val t = b.text.trim()
-                if (t.isEmpty() || t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true)) continue
+                if (t.isEmpty() || t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true) ||
+                    t.equals("WeChat ID:", ignoreCase = true) || WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(t) != null
+                ) {
+                    continue
+                }
                 if (WeChatInAppAccountDetector.isValidFullWechatId(t)) {
-                    if (labelConfValid && hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
-                        extractedId = t
-                        break
+                    allIds.add(t)
+                    if (label.confValid && hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
+                        corroboratedIds.add(t)
+                    } else {
+                        hasLowConf = true
                     }
-                    if (b.secondaryText.isNotBlank()) {
-                        hasDisagreement = true
-                    }
+                } else {
+                    sawIncompleteOrSplit = true
+                }
+                val st = b.secondaryText.trim()
+                if (st.isNotEmpty() && WeChatInAppAccountDetector.isValidFullWechatId(st)) {
+                    allIds.add(st)
                 }
             }
         }
-        return PrimaryProfileIdScan(
-            resolvedId = extractedId,
-            hasPrimaryValidDisagreement = hasDisagreement,
+
+        val hasConflict = allIds.size > 1 || (corroboratedIds.size == 1 && allIds.any { it != corroboratedIds.single() })
+        return ObservedProfileLabeledIds(
+            allLabeledFullIds = allIds,
+            corroboratedIds = corroboratedIds,
+            sawWechatLabel = sawLabel,
+            sawIncompleteLabelOrSplit = sawIncompleteOrSplit,
+            hasLowConfidenceCandidate = hasLowConf,
+            hasConflict = hasConflict,
         )
     }
 
@@ -1274,8 +1292,9 @@ object WeChatChatBackfillVerifier {
             t in PROFILE_ACTION_LANDMARKS || st in PROFILE_ACTION_LANDMARKS
         }
         if (!hasProfileLandmarkCandidate) return false
-        val primaryScan = scanPrimaryProfileId(blocks)
-        return primaryScan.resolvedId.isEmpty() && !primaryScan.hasPrimaryValidDisagreement
+        val observed = collectObservedProfileLabeledIds(blocks)
+        if (observed.hasConflict) return false
+        return observed.corroboratedIds.isEmpty()
     }
 
     internal fun shouldRunProfileIdRecheckAfterSegmentation(blocks: List<OcrLineBlock>): Boolean {
@@ -1283,18 +1302,8 @@ object WeChatChatBackfillVerifier {
         return blocks.any { resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) != null }
     }
 
-    internal fun buildProfileIdCropCandidates(blocks: List<OcrLineBlock>): List<IntArray> {
-        val stopTopY = blocks
-            .filter { b ->
-                b.boundsNorm.size == 4 &&
-                    b.boundsNorm[1] >= 180 &&
-                    ((resolveHighConfidenceLayoutText(b, PROFILE_SECTION_STOP_LANDMARKS) ?: b.text.trim()) in PROFILE_SECTION_STOP_LANDMARKS)
-            }
-            .minOfOrNull { it.boundsNorm[1] }
-            ?.coerceIn(200, 760)
-            ?: 600
-
-        val titleCandidates = blocks
+    private fun extractUpperProfileTitleBlock(blocks: List<OcrLineBlock>): OcrLineBlock? =
+        blocks
             .filter { b ->
                 if (b.boundsNorm.size != 4) return@filter false
                 val t = b.text.trim()
@@ -1309,162 +1318,529 @@ object WeChatChatBackfillVerifier {
                     !t.startsWith("昵称") &&
                     !t.startsWith("地区")
             }
-        val primaryTitle = titleCandidates.minByOrNull { it.boundsNorm[1] }
+            .minByOrNull { it.boundsNorm[1] }
 
-        val heights = blocks.mapNotNull { b ->
-            if (b.boundsNorm.size == 4) (b.boundsNorm[3] - b.boundsNorm[1]).takeIf { it in 10..80 } else null
-        }.sorted()
-        val medH = (if (heights.isEmpty()) 24 else heights[heights.size / 2]).coerceIn(18, 42)
+    private fun pixelLuma(rgb: Int): Int {
+        val r = (rgb ushr 16) and 0xFF
+        val g = (rgb ushr 8) and 0xFF
+        val b = rgb and 0xFF
+        return (r * 77 + g * 150 + b * 29) ushr 8
+    }
+
+    private fun isInkPixel(rgb: Int, bgRgb: Int, bgLuma: Int): Boolean {
+        val dLuma = abs(pixelLuma(rgb) - bgLuma)
+        if (dLuma >= 28) return true
+        val dr = abs(((rgb ushr 16) and 0xFF) - ((bgRgb ushr 16) and 0xFF))
+        val dg = abs(((rgb ushr 8) and 0xFF) - ((bgRgb ushr 8) and 0xFF))
+        val db = abs((rgb and 0xFF) - (bgRgb and 0xFF))
+        return maxOf(dr, dg, db) >= 36
+    }
+
+    internal fun extractProfileIdInkCandidatesFromPixels(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): List<ProfileInkStripCandidate> {
+        if (widthPx < 64 || heightPx < 64) return emptyList()
+        val primaryTitle = extractUpperProfileTitleBlock(blocks)
+        val stopMinTop = ((primaryTitle?.boundsNorm?.get(3)?.plus(6)) ?: 160).coerceIn(120, 740)
+        val stopTopNorm = blocks
+            .filter { b ->
+                b.boundsNorm.size == 4 &&
+                    b.boundsNorm[1] >= stopMinTop &&
+                    ((resolveHighConfidenceLayoutText(b, PROFILE_SECTION_STOP_LANDMARKS) ?: b.text.trim()) in PROFILE_SECTION_STOP_LANDMARKS)
+            }
+            .minOfOrNull { it.boundsNorm[1] }
+            ?.coerceIn(stopMinTop.coerceAtLeast(160), 760)
+            ?: 600
 
         val upperBlocks = blocks.filter { b ->
-            b.boundsNorm.size == 4 && b.boundsNorm[1] in 40..minOf(stopTopY, 620)
+            b.boundsNorm.size == 4 && b.boundsNorm[1] in 40 until stopTopNorm
         }
-        val leftAlignedCandidates = upperBlocks.map { it.boundsNorm[0] }.filter { it >= 120 }
-        val textLeftX = ((leftAlignedCandidates.minOrNull() ?: (primaryTitle?.boundsNorm?.get(0) ?: 180)) - 30)
-            .coerceIn(40, 320)
-        val textRightX = maxOf(
-            upperBlocks.maxOfOrNull { it.boundsNorm[2] } ?: 720,
-            860,
-        ).coerceIn(textLeftX + 240, 960)
+        val titleHeightNorm = if (primaryTitle != null) {
+            (primaryTitle.boundsNorm[3] - primaryTitle.boundsNorm[1]).coerceIn(10, 80)
+        } else {
+            val heights = upperBlocks.mapNotNull { b ->
+                (b.boundsNorm[3] - b.boundsNorm[1]).takeIf { it in 10..80 }
+            }.sorted()
+            if (heights.isEmpty()) 22 else heights[heights.size / 2]
+        }
+        val estLineHNorm = ((titleHeightNorm * 0.80f).toInt()).coerceIn(10, 56)
 
-        val candidates = ArrayList<IntArray>()
-        fun addStrip(strip: IntArray) {
-            if (strip.size != 4) return
-            val x1 = strip[0].coerceIn(0, 998)
-            val y1 = strip[1].coerceIn(0, 998)
-            val x2 = strip[2].coerceIn(x1 + 20, 1000)
-            val y2 = strip[3].coerceIn(y1 + 10, 1000)
-            if (candidates.none { prev ->
-                    abs(prev[0] - x1) <= 6 && abs(prev[1] - y1) <= 4 &&
-                        abs(prev[2] - x2) <= 6 && abs(prev[3] - y2) <= 4
+        val anchorLeftNorm = primaryTitle?.boundsNorm?.get(0)?.coerceIn(60, 700)
+            ?: upperBlocks.map { it.boundsNorm[0] }.filter { it >= 120 && it <= 700 }.minOrNull()
+            ?: return emptyList()
+
+        val searchTopNorm = if (primaryTitle != null) {
+            (primaryTitle.boundsNorm[3] + 1).coerceIn(40, (stopTopNorm - 8).coerceAtLeast(41))
+        } else {
+            70.coerceIn(40, (stopTopNorm - 8).coerceAtLeast(41))
+        }
+        val searchBottomNorm = (stopTopNorm - 2).coerceIn((searchTopNorm + 8).coerceAtMost(999), 999)
+        if (searchBottomNorm <= searchTopNorm + 4) return emptyList()
+
+        fun normXToPx(nx: Int): Int = ((nx.coerceIn(0, 1000) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        fun normYToPx(ny: Int): Int = ((ny.coerceIn(0, 1000) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        fun pxToNormFloor(p: Int, total: Int): Int = ((p * 1000) / total).coerceIn(0, 1000)
+        fun pxToNormCeil(p: Int, total: Int): Int = ((p * 1000 + total - 1) / total).coerceIn(0, 1000)
+
+        val anchorLeftPx = normXToPx(anchorLeftNorm)
+        val estLineHPx = maxOf(8, ((estLineHNorm * heightPx) / 1000).coerceIn(8, heightPx / 4))
+        val leftSlackPx = maxOf(4, (estLineHPx * 0.45f).toInt())
+        val probeLeftPx = (anchorLeftPx - leftSlackPx).coerceIn(0, (widthPx - 16).coerceAtLeast(0))
+        val scanRightPx = maxOf(probeLeftPx + 15, normXToPx(960)).coerceAtMost(widthPx - 1)
+        val searchTopPx = normYToPx(searchTopNorm)
+        val searchBottomPx = normYToPx(searchBottomNorm).coerceIn(searchTopPx, heightPx - 1)
+        val zoneH = searchBottomPx - searchTopPx + 1
+        val zoneW = scanRightPx - probeLeftPx + 1
+        if (zoneH < 8 || zoneW < 24) return emptyList()
+
+        // Estimate dominant background color across a sparse grid in the profile header column (works on light & dark themes).
+        val bgSamplesX = 16
+        val bgSamplesY = 12
+        val bucketCounts = IntArray(32)
+        val bucketRgbSum = LongArray(32 * 3)
+        for (sy in 0 until bgSamplesY) {
+            val py = (searchTopPx + (sy * (zoneH - 1)) / maxOf(1, bgSamplesY - 1)).coerceIn(searchTopPx, searchBottomPx)
+            for (sx in 0 until bgSamplesX) {
+                val px = (probeLeftPx + (sx * (zoneW - 1)) / maxOf(1, bgSamplesX - 1)).coerceIn(probeLeftPx, scanRightPx)
+                val c = pixelReader(px, py)
+                val luma = pixelLuma(c)
+                val bIdx = (luma ushr 3).coerceIn(0, 31)
+                bucketCounts[bIdx]++
+                bucketRgbSum[bIdx * 3] += ((c ushr 16) and 0xFF).toLong()
+                bucketRgbSum[bIdx * 3 + 1] += ((c ushr 8) and 0xFF).toLong()
+                bucketRgbSum[bIdx * 3 + 2] += (c and 0xFF).toLong()
+            }
+        }
+        var bestBucket = 0
+        for (i in 1 until 32) {
+            if (bucketCounts[i] > bucketCounts[bestBucket]) bestBucket = i
+        }
+        val bgCnt = maxOf(1, bucketCounts[bestBucket])
+        val bgR = (bucketRgbSum[bestBucket * 3] / bgCnt).toInt().coerceIn(0, 255)
+        val bgG = (bucketRgbSum[bestBucket * 3 + 1] / bgCnt).toInt().coerceIn(0, 255)
+        val bgB = (bucketRgbSum[bestBucket * 3 + 2] / bgCnt).toInt().coerceIn(0, 255)
+        val bgRgb = (0xFF shl 24) or (bgR shl 16) or (bgG shl 8) or bgB
+        val bgLuma = pixelLuma(bgRgb)
+
+        // Vertical row projection at 1px vertical resolution to isolate every individual horizontal row cleanly.
+        val stepX = maxOf(1, estLineHPx / 10).coerceAtMost(3)
+        val rowCounts = IntArray(zoneH)
+        for (ry in 0 until zoneH) {
+            val py = searchTopPx + ry
+            var cnt = 0
+            var minInkX = -1
+            var maxInkX = -1
+            var px = probeLeftPx
+            while (px <= scanRightPx) {
+                if (isInkPixel(pixelReader(px, py), bgRgb, bgLuma)) {
+                    cnt++
+                    if (minInkX < 0) minInkX = px
+                    maxInkX = px
                 }
-            ) {
-                candidates.add(intArrayOf(x1, y1, x2, y2))
+                px += stepX
             }
+            // Suppress full-width solid horizontal divider lines.
+            val totalColsSampled = (zoneW + stepX - 1) / stepX
+            val isDividerHairline = minInkX >= 0 &&
+                (maxInkX - minInkX) > (zoneW * 7) / 10 &&
+                cnt > (totalColsSampled * 65) / 100
+            rowCounts[ry] = if (isDividerHairline) 0 else cnt
         }
 
-        // Priority 1: existing partial/garbled/label-only/unlabelled upper blocks expanded to full row width.
-        val padY = (medH / 4).coerceIn(4, 10)
-        val partialCandidates = upperBlocks.filter { b ->
-            if (b === primaryTitle) return@filter false
-            val t = b.text.trim()
-            if (t.isEmpty() || TIME_BAR_REGEX.matches(t) || STATUS_BAR_REGEX.matches(t)) return@filter false
-            val resolvedAction = resolveHighConfidenceLayoutText(b, PROFILE_SECTION_STOP_LANDMARKS) ?: t
-            if (resolvedAction in PROFILE_SECTION_STOP_LANDMARKS) return@filter false
-            if (t in PROFILE_NON_TITLE_LABELS || resolveHighConfidenceLayoutText(b, PROFILE_NON_TITLE_LABELS) != null) {
-                return@filter false
-            }
-            b.boundsNorm[1] >= (primaryTitle?.boundsNorm?.get(1) ?: 40) && b.boundsNorm[3] <= stopTopY
-        }.sortedBy { b ->
-            val t = b.text.trim()
-            when {
-                t.contains("微信号") || t.contains("WeChat", ignoreCase = true) -> 0
-                WeChatInAppAccountDetector.isValidFullWechatId(t.removePrefix("|")) -> 1
-                !hasValidHighConfidence(b.confidence) -> 2
-                else -> 3
+        // Group contiguous active rows into vertical line bands; tolerate 0..1px horizontal stroke break inside a glyph,
+        // and split tall multi-line bands at internal horizontal projection valleys if present.
+        val minRowHits = maxOf(1, (2 / stepX).coerceAtLeast(1))
+        val rawBands = ArrayList<IntRange>()
+        var bandStart = -1
+        var gapRows = 0
+        for (ry in 0 until zoneH) {
+            if (rowCounts[ry] >= minRowHits) {
+                if (bandStart < 0) bandStart = ry
+                gapRows = 0
+            } else if (bandStart >= 0) {
+                gapRows++
+                if (gapRows > 1) {
+                    val bandEnd = (ry - gapRows).coerceAtLeast(bandStart)
+                    rawBands.add(bandStart..bandEnd)
+                    bandStart = -1
+                    gapRows = 0
+                }
             }
         }
-        for (b in partialCandidates) {
-            addStrip(
-                intArrayOf(
-                    minOf(textLeftX, (b.boundsNorm[0] - 40).coerceAtLeast(40)),
-                    b.boundsNorm[1] - padY,
-                    maxOf(textRightX, b.boundsNorm[2] + 40),
-                    b.boundsNorm[3] + padY,
-                )
+        if (bandStart >= 0) {
+            var end = zoneH - 1
+            while (end > bandStart && rowCounts[end] < minRowHits) end--
+            rawBands.add(bandStart..end)
+        }
+
+        val minBandH = maxOf(6, (estLineHPx * 0.35f).toInt())
+        val maxSingleBandH = maxOf(minBandH + 4, (estLineHPx * 1.80f).toInt())
+        val singleLineBands = ArrayList<IntRange>()
+        for (band in rawBands) {
+            val h = band.last - band.first + 1
+            if (h < minBandH) continue
+            if (h <= maxSingleBandH) {
+                singleLineBands.add(band)
+            } else {
+                // Attempt to split at clear internal horizontal valleys; otherwise reject merged multi-line/block blobs.
+                val subThreshold = maxOf(minRowHits, (band.maxOf { rowCounts[it] } * 15) / 100)
+                var sStart = -1
+                for (ry in band) {
+                    if (rowCounts[ry] > subThreshold) {
+                        if (sStart < 0) sStart = ry
+                    } else if (sStart >= 0) {
+                        val sh = (ry - 1) - sStart + 1
+                        if (sh in minBandH..maxSingleBandH) {
+                            singleLineBands.add(sStart until ry)
+                        }
+                        sStart = -1
+                    }
+                }
+                if (sStart >= 0) {
+                    val sh = band.last - sStart + 1
+                    if (sh in minBandH..maxSingleBandH) {
+                        singleLineBands.add(sStart..band.last)
+                    }
+                }
+            }
+        }
+        if (singleLineBands.isEmpty()) return emptyList()
+
+        // For each single-line band, measure exact 1px column ink projection from anchorLeft, excluding left avatar & far icons.
+        val maxIntraGapPx = maxOf(8, (estLineHPx * 1.50f).toInt())
+        val minTextWidthPx = maxOf(minBandH * 3, estLineHPx * 3)
+        val avatarProbeSlackPx = maxOf(4, (estLineHPx * 0.65f).toInt())
+        val colScanLeftPx = (anchorLeftPx - avatarProbeSlackPx).coerceIn(0, (widthPx - 16).coerceAtLeast(0))
+
+        data class ExtractedBand(
+            val topPx: Int,
+            val bottomPxExcl: Int,
+            val tightNorm: IntArray,
+            val prevBandBottomPx: Int,
+            val nextBandTopPx: Int,
+            val hasAvatarLeftBarrierPx: Int,
+        )
+
+        val extractedBands = ArrayList<ExtractedBand>()
+        for ((bandIdx, band) in singleLineBands.withIndex()) {
+            val bTopPx = searchTopPx + band.first
+            val bBottomPx = searchTopPx + band.last
+            val bH = bBottomPx - bTopPx + 1
+            val scanW = scanRightPx - colScanLeftPx + 1
+            if (scanW <= 0) continue
+
+            // Also check vertical continuation outside this row to detect any tall avatar image touching left edge.
+            val colHits = IntArray(scanW)
+            for (i in 0 until scanW) {
+                val px = colScanLeftPx + i
+                var hits = 0
+                for (py in bTopPx..bBottomPx) {
+                    if (isInkPixel(pixelReader(px, py), bgRgb, bgLuma)) hits++
+                }
+                if (hits > 0 && px < anchorLeftPx) {
+                    val topEdge = (bTopPx - 1).coerceAtLeast(0)
+                    val topOuter = (bTopPx - maxOf(3, bH / 4)).coerceAtLeast(0)
+                    val botEdge = (bBottomPx + 1).coerceAtMost(heightPx - 1)
+                    val botOuter = (bBottomPx + maxOf(3, bH / 4)).coerceAtMost(heightPx - 1)
+                    val bridgesTop = topOuter < topEdge &&
+                        isInkPixel(pixelReader(px, topEdge), bgRgb, bgLuma) &&
+                        isInkPixel(pixelReader(px, topOuter), bgRgb, bgLuma)
+                    val bridgesBot = botOuter > botEdge &&
+                        isInkPixel(pixelReader(px, botEdge), bgRgb, bgLuma) &&
+                        isInkPixel(pixelReader(px, botOuter), bgRgb, bgLuma)
+                    if (bridgesTop || bridgesBot) {
+                        colHits[i] = -1
+                        continue
+                    }
+                }
+                colHits[i] = hits
+            }
+
+            // Find horizontal contiguous runs separated by gaps > maxIntraGapPx (and broken by avatar barriers colHits == -1).
+            data class HorizRun(val startPx: Int, val endPx: Int)
+            val runs = ArrayList<HorizRun>()
+            var rStart = -1
+            var lastActive = -1
+            for (i in 0 until scanW) {
+                if (colHits[i] < 0) {
+                    if (rStart >= 0 && lastActive >= rStart) {
+                        runs.add(HorizRun(colScanLeftPx + rStart, colScanLeftPx + lastActive))
+                    }
+                    rStart = -1
+                    lastActive = -1
+                    continue
+                }
+                if (colHits[i] > 0) {
+                    if (rStart < 0) rStart = i
+                    lastActive = i
+                } else if (rStart >= 0 && (i - lastActive) > maxIntraGapPx) {
+                    runs.add(HorizRun(colScanLeftPx + rStart, colScanLeftPx + lastActive))
+                    rStart = -1
+                    lastActive = -1
+                }
+            }
+            if (rStart >= 0 && lastActive >= rStart) {
+                runs.add(HorizRun(colScanLeftPx + rStart, colScanLeftPx + lastActive))
+            }
+
+            // Select the run aligned with the text column start (near anchorLeftPx) rather than left avatar or right icons.
+            val maxStartJitterPx = maxOf(6, (estLineHPx * 1.1f).toInt())
+            val alignedRun = runs.firstOrNull { run ->
+                val touchesLeftMargin = run.startPx <= colScanLeftPx + 1 && colScanLeftPx == 0
+                !touchesLeftMargin &&
+                    run.startPx >= (anchorLeftPx - leftSlackPx) &&
+                    run.startPx <= (anchorLeftPx + maxStartJitterPx * 2) &&
+                    (run.endPx - run.startPx + 1) >= maxOf(bH * 3, minTextWidthPx / 2)
+            } ?: continue
+
+            // Recompute exact 1px tight ink box inside [alignedRun.startPx..alignedRun.endPx] x [bTopPx..bBottomPx].
+            var minX = Int.MAX_VALUE
+            var minY = Int.MAX_VALUE
+            var maxX = Int.MIN_VALUE
+            var maxY = Int.MIN_VALUE
+            for (py in bTopPx..bBottomPx) {
+                for (px in alignedRun.startPx..alignedRun.endPx) {
+                    if (isInkPixel(pixelReader(px, py), bgRgb, bgLuma)) {
+                        if (px < minX) minX = px
+                        if (px > maxX) maxX = px
+                        if (py < minY) minY = py
+                        if (py > maxY) maxY = py
+                    }
+                }
+            }
+            if (maxX <= minX || maxY <= minY) continue
+            val tightH = maxY - minY + 1
+            val tightW = maxX - minX + 1
+            if (tightH < minBandH || tightH > maxSingleBandH || tightW < maxOf(tightH * 3, estLineHPx * 2)) continue
+
+            val tightNorm = clampNormalizedRect(
+                pxToNormFloor(minX, widthPx),
+                pxToNormFloor(minY, heightPx),
+                pxToNormCeil(maxX + 1, widthPx),
+                pxToNormCeil(maxY + 1, heightPx),
+            ) ?: continue
+
+            // Skip if candidate somehow overlaps primary title body.
+            if (primaryTitle != null && tightNorm[1] < primaryTitle.boundsNorm[3] && tightNorm[3] <= primaryTitle.boundsNorm[3] + 2) {
+                continue
+            }
+
+            val prevBottom = if (bandIdx > 0) searchTopPx + singleLineBands[bandIdx - 1].last + 1 else (searchTopPx - 2).coerceAtLeast(0)
+            val nextTop = if (bandIdx + 1 < singleLineBands.size) searchTopPx + singleLineBands[bandIdx + 1].first else normYToPx(stopTopNorm)
+            extractedBands.add(
+                ExtractedBand(
+                    topPx = minY,
+                    bottomPxExcl = maxY + 1,
+                    tightNorm = tightNorm,
+                    prevBandBottomPx = prevBottom,
+                    nextBandTopPx = nextTop,
+                    hasAvatarLeftBarrierPx = (anchorLeftPx - leftSlackPx).coerceAtLeast(0),
+                ),
             )
         }
 
-        // Priority 2: sliding structural full-row strips in the gap below display title & above section/action landmarks.
-        val gapTop = ((primaryTitle?.boundsNorm?.get(3)?.minus(4)) ?: 70).coerceIn(50, 400)
-        val gapBottom = (stopTopY - 4).coerceIn(gapTop + 32, 620)
-        val stripH = (medH * 1.45f).toInt().coerceIn(24, 44)
-        val stepY = (stripH * 0.55f).toInt().coerceIn(14, 24)
-        val titleTopCut = if (primaryTitle != null) {
-            primaryTitle.boundsNorm[1] + ((primaryTitle.boundsNorm[3] - primaryTitle.boundsNorm[1]) * 7) / 10
-        } else {
-            -1
+        // Order extracted rows cleanly: any row overlapping an existing upper OCR candidate block first (e.g. garbled/label row),
+        // then remaining single-line pixel rows in top-to-bottom order.
+        val hintBlocks = upperBlocks.filter { b ->
+            if (b === primaryTitle) return@filter false
+            val t = b.text.trim()
+            t.isNotEmpty() &&
+                !TIME_BAR_REGEX.matches(t) &&
+                !STATUS_BAR_REGEX.matches(t) &&
+                t !in PROFILE_NON_TITLE_LABELS &&
+                resolveHighConfidenceLayoutText(b, PROFILE_NON_TITLE_LABELS) == null
         }
-        var y = gapTop
-        while (y < gapBottom && candidates.size < 16) {
-            val y2 = minOf(y + stripH, gapBottom + padY)
-            val cy = (y + y2) / 2
-            val overlapsTitleBody = titleTopCut >= 0 && cy <= titleTopCut
-            if (!overlapsTitleBody && y2 - y >= 14) {
-                addStrip(intArrayOf(textLeftX, y, textRightX, y2))
+
+        fun bandPriority(cand: ExtractedBand): Int {
+            val cy = (cand.tightNorm[1] + cand.tightNorm[3]) / 2
+            val matchingHint = hintBlocks.firstOrNull { hb ->
+                cy in (hb.boundsNorm[1] - 12)..(hb.boundsNorm[3] + 12)
+            } ?: return 10
+            val ht = matchingHint.text.trim()
+            return when {
+                ht.contains("微信号") || ht.contains("WeChat", ignoreCase = true) -> 0
+                WeChatInAppAccountDetector.isValidFullWechatId(ht.removePrefix("|")) -> 1
+                !hasValidHighConfidence(matchingHint.confidence) -> 2
+                else -> 5
             }
-            if (y + stripH >= gapBottom) break
-            y += stepY
         }
-        return candidates.take(16)
+
+        return extractedBands
+            .sortedWith(compareBy<ExtractedBand>({ bandPriority(it) }, { it.tightNorm[1] }))
+            .take(8)
+            .map { band ->
+                val midUpNorm = pxToNormFloor((band.topPx + band.prevBandBottomPx) / 2, heightPx)
+                val midDownNorm = pxToNormCeil((band.bottomPxExcl + band.nextBandTopPx + 1) / 2, heightPx)
+                val minLeftNorm = pxToNormFloor(band.hasAvatarLeftBarrierPx, widthPx)
+                val safeClamp = clampNormalizedRect(
+                    x1 = minOf(band.tightNorm[0], minLeftNorm),
+                    y1 = minOf(band.tightNorm[1], midUpNorm),
+                    x2 = maxOf(band.tightNorm[2], 980),
+                    y2 = maxOf(band.tightNorm[3], midDownNorm),
+                ) ?: band.tightNorm
+                ProfileInkStripCandidate(
+                    tightBoundsNorm = band.tightNorm,
+                    safeClampNorm = safeClamp,
+                )
+            }
     }
 
-    internal fun buildMultiPaddingVariants(stripBounds: IntArray): List<IntArray> {
-        if (stripBounds.size != 4) return emptyList()
-        val x1 = stripBounds[0]
-        val y1 = stripBounds[1]
-        val x2 = stripBounds[2]
-        val y2 = stripBounds[3]
-        return listOf(
-            intArrayOf((x1 - 24).coerceIn(0, 998), (y1 - 5).coerceIn(0, 998), (x2 + 24).coerceIn(x1 + 20, 1000), (y2 + 5).coerceIn(y1 + 12, 1000)),
-            intArrayOf((x1 + 16).coerceIn(0, 998), (y1 - 2).coerceIn(0, 998), (x2 - 16).coerceIn(x1 + 40, 1000), (y2 + 2).coerceIn(y1 + 10, 1000)),
-            intArrayOf((x1 - 12).coerceIn(0, 998), (y1 - 7).coerceIn(0, 998), (x2 + 36).coerceIn(x1 + 20, 1000), (y2 + 7).coerceIn(y1 + 12, 1000)),
+    // Derive tight small multi-padding variants from actual ink line height & neighbor clearances:
+    // produces (dx,dy) = (0,0), (3,0), (6,1), (8,2), (9,3) when line height ~18 norm units, never wide blobs.
+    internal fun buildSmallProfilePaddingVariants(candidate: ProfileInkStripCandidate): List<IntArray> {
+        val b = candidate.tightBoundsNorm
+        val safe = candidate.safeClampNorm
+        if (b.size != 4 || safe.size != 4) return emptyList()
+        val x1 = b[0]
+        val y1 = b[1]
+        val x2 = b[2]
+        val y2 = b[3]
+        if (x2 <= x1 || y2 <= y1) return emptyList()
+        val hNorm = (y2 - y1).coerceIn(8, 80)
+
+        val pairs = listOf(
+            0 to 0,
+            (hNorm / 6).coerceIn(2, 5) to 0,
+            (hNorm / 3).coerceIn(4, 8) to (hNorm / 14).coerceIn(1, 2),
+            ((hNorm * 4) / 9).coerceIn(5, 10) to (hNorm / 9).coerceIn(1, 3),
+            (hNorm / 2).coerceIn(6, 12) to (hNorm / 6).coerceIn(2, 4),
         )
+        val out = ArrayList<IntArray>(pairs.size)
+        for ((dx, dy) in pairs) {
+            val nx1 = (x1 - dx).coerceIn(safe[0].coerceIn(0, x1), x1)
+            val ny1 = (y1 - dy).coerceIn(safe[1].coerceIn(0, y1), y1)
+            val nx2 = (x2 + dx).coerceIn(x2, safe[2].coerceIn(x2, 1000))
+            val ny2 = (y2 + dy).coerceIn(y2, safe[3].coerceIn(y2, 1000))
+            val rect = clampNormalizedRect(nx1, ny1, nx2, ny2) ?: continue
+            if (out.none { prev -> prev.contentEquals(rect) }) {
+                out.add(rect)
+            }
+        }
+        return out
     }
 
-    // Profile-only independent second-pass local line recheck using the exact same consented frame & PP-OCRv4 verifier.
-    // Never predicts from target, relaxes case, crosses lines, or bypasses structure/conflict/ambiguity guards.
+    // Profile-only independent second-pass local line recheck using exact pixel ink bounds + small padding variants.
+    // Rejects any conflict with primary/low-conf IDs, unresolved remaining candidates, interruptions, pseudo-labels, or ambiguity.
     internal fun recheckProfileId(
         blocks: List<OcrLineBlock>,
-        readStrip: (IntArray) -> LocalScreenOcrCapture.SecondaryLineResult?,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        readStrip: (IntArray) -> ProfileStripReadOutcome,
     ): List<OcrLineBlock> {
         if (!shouldRunProfileIdRecheckAfterSegmentation(blocks)) return blocks
-        val candidates = buildProfileIdCropCandidates(blocks)
+        val observedPrimary = collectObservedProfileLabeledIds(blocks)
+        if (observedPrimary.hasConflict) return blocks
+        val candidates = extractProfileIdInkCandidatesFromPixels(
+            blocks = blocks,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+        )
         if (candidates.isEmpty()) return blocks
+
+        val primaryTitle = extractUpperProfileTitleBlock(blocks)
+        val nonTitlePrimaryFullTokens = blocks
+            .asSequence()
+            .filter { b ->
+                b !== primaryTitle &&
+                    b.boundsNorm.size == 4 &&
+                    b.boundsNorm[1] in 0..760 &&
+                    b.recheckedProfileId.isEmpty() &&
+                    !b.text.trim().startsWith("昵称") &&
+                    !b.text.trim().startsWith("备注") &&
+                    !b.text.trim().startsWith("签名") &&
+                    !b.text.trim().startsWith("个性签名") &&
+                    !b.text.trim().startsWith("地区")
+            }
+            .mapNotNull { b ->
+                val t = b.text.trim().removePrefix("|")
+                if (WeChatInAppAccountDetector.isValidFullWechatId(t)) b to t else null
+            }
+            .toList()
 
         val distinctConfirmedIds = LinkedHashSet<String>()
         var confirmedBounds: IntArray? = null
         var confirmedLine = ""
         var confirmedMinConf = 0.0f
 
-        for (strip in candidates) {
+        for (candidate in candidates) {
+            val strip = candidate.tightBoundsNorm
             if (confirmedBounds != null &&
                 !(strip[3] < confirmedBounds[1] || strip[1] > confirmedBounds[3])
             ) {
-                // Skip strips overlapping the already-confirmed row; still check disjoint strips for conflicts.
                 continue
             }
-            val firstRes = readStrip(strip) ?: continue
-            if (!hasValidHighConfidence(firstRes.confidence)) continue
-            val firstText = firstRes.text.trim()
-            if ('\n' in firstText || '\r' in firstText) return blocks
-            val firstId = extractConfirmedProfileIdFromSingleLine(firstText)
-            if (firstId == null) {
-                if (WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(firstText) != null) {
-                    // Corrupted or incomplete high-confidence label read -> refuse ambiguously.
-                    return blocks
+            val variants = buildSmallProfilePaddingVariants(candidate)
+            if (variants.isEmpty()) continue
+
+            val firstOutcome = readStrip(variants[0])
+            if (firstOutcome.interrupted) return blocks
+            var probeIdxStart = 1
+            var firstRes = firstOutcome.result
+            var firstId = firstRes?.takeIf { hasValidHighConfidence(it.confidence) }?.let { res ->
+                val t = res.text.trim()
+                if ('\n' in t || '\r' in t) return blocks
+                extractConfirmedProfileIdFromSingleLine(t).also { extracted ->
+                    if (extracted == null && WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(t) != null) {
+                        return blocks
+                    }
                 }
-                continue
             }
 
-            // Reject if any overlapping existing high-confidence unlabelled token has a different full ID.
-            val overlappingPrimaryConflict = blocks.any { b ->
-                b.boundsNorm.size == 4 &&
-                    !(b.boundsNorm[3] < strip[1] || b.boundsNorm[1] > strip[3]) &&
-                    hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false) &&
-                    WeChatInAppAccountDetector.isValidFullWechatId(b.text.trim()) &&
-                    b.text.trim() != firstId
+            // If tightest (0,0) happened to miss silently (empty or low-conf), allow one small-pad retry (e.g. (6,1))
+            // before skipping non-ID rows, without wasting multi-padding probes on clean rows like "地区：...".
+            if (firstId == null && (firstRes == null || !hasValidHighConfidence(firstRes.confidence) || firstRes.text.isBlank())) {
+                val retryIdx = minOf(2, variants.lastIndex)
+                if (retryIdx > 0) {
+                    val retryOutcome = readStrip(variants[retryIdx])
+                    if (retryOutcome.interrupted) return blocks
+                    val retryRes = retryOutcome.result
+                    if (retryRes != null && hasValidHighConfidence(retryRes.confidence)) {
+                        val rt = retryRes.text.trim()
+                        if ('\n' in rt || '\r' in rt) return blocks
+                        val rId = extractConfirmedProfileIdFromSingleLine(rt)
+                        if (rId == null) {
+                            if (WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(rt) != null) return blocks
+                            continue
+                        }
+                        firstRes = retryRes
+                        firstId = rId
+                        probeIdxStart = 1
+                    } else {
+                        continue
+                    }
+                } else {
+                    continue
+                }
             }
-            if (overlappingPrimaryConflict) return blocks
 
-            if (distinctConfirmedIds.isNotEmpty() && firstId !in distinctConfirmedIds) {
+            val resolvedFirstId = firstId ?: continue
+            val resolvedFirstRes = firstRes ?: continue
+
+            // Reject any conflict with already observed labeled primary IDs (including low-confidence 0.6 reads).
+            if (observedPrimary.allLabeledFullIds.any { it != resolvedFirstId }) {
+                return blocks
+            }
+            // Reject any conflict with overlapping non-title primary full-ID tokens on this row.
+            if (nonTitlePrimaryFullTokens.any { (b, token) ->
+                    !(b.boundsNorm[3] < strip[1] || b.boundsNorm[1] > strip[3]) && token != resolvedFirstId
+                }
+            ) {
+                return blocks
+            }
+            if (distinctConfirmedIds.isNotEmpty() && resolvedFirstId !in distinctConfirmedIds) {
                 return blocks
             }
 
-            // Require multi-padding agreement from independent local crop reads.
-            val agreedReads = mutableListOf(firstText to firstRes.confidence)
-            for (variant in buildMultiPaddingVariants(strip)) {
-                val padRes = readStrip(variant) ?: continue
+            val agreedReads = mutableListOf(resolvedFirstRes.text.trim() to resolvedFirstRes.confidence)
+            for (idx in probeIdxStart until variants.size) {
+                val padOutcome = readStrip(variants[idx])
+                if (padOutcome.interrupted) return blocks
+                val padRes = padOutcome.result ?: continue
                 if (!hasValidHighConfidence(padRes.confidence)) continue
                 val padText = padRes.text.trim()
                 if ('\n' in padText || '\r' in padText) return blocks
@@ -1475,16 +1851,17 @@ object WeChatChatBackfillVerifier {
                     }
                     continue
                 }
-                if (padId != firstId) {
+                if (padId != resolvedFirstId) {
                     return blocks
                 }
                 agreedReads.add(padText to padRes.confidence)
             }
 
-            if (agreedReads.size < 2) {
+            val minRequiredAgreements = if (variants.size >= 4) 3 else 2
+            if (agreedReads.size < minRequiredAgreements) {
                 continue
             }
-            distinctConfirmedIds.add(firstId)
+            distinctConfirmedIds.add(resolvedFirstId)
             if (distinctConfirmedIds.size > 1) {
                 return blocks
             }
@@ -1498,6 +1875,7 @@ object WeChatChatBackfillVerifier {
         val finalId = distinctConfirmedIds.singleOrNull() ?: return blocks
         val finalBounds = confirmedBounds ?: return blocks
         if (confirmedLine.isEmpty() || !hasValidHighConfidence(confirmedMinConf)) return blocks
+        if (observedPrimary.allLabeledFullIds.any { it != finalId }) return blocks
         return blocks + OcrLineBlock(
             text = "",
             boundsNorm = finalBounds,
@@ -1973,17 +2351,32 @@ object WeChatChatBackfillVerifier {
             }
         }
 
+        val observedIds = collectObservedProfileLabeledIds(blocks)
+        if (observedIds.hasConflict) {
+            return ContactProfileCheckResult(
+                found = false,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                reasonZh = "联系人资料页检测到互相冲突的微信号识别结果，请保持画面清晰后重试",
+            )
+        }
+
         if (extractedId.isEmpty()) {
             val recheckedBlock = blocks.filter { it.recheckedProfileId.isNotEmpty() }.singleOrNull()
             if (recheckedBlock != null &&
+                observedIds.allLabeledFullIds.all { it == recheckedBlock.recheckedProfileId } &&
                 recheckedBlock.boundsNorm.size == 4 &&
                 recheckedBlock.boundsNorm[1] <= 760 &&
                 hasValidHighConfidence(recheckedBlock.secondaryConfidence) &&
-                extractConfirmedProfileIdFromSingleLine(recheckedBlock.secondaryText) == recheckedBlock.recheckedProfileId &&
-                !scanPrimaryProfileId(blocks).hasPrimaryValidDisagreement
+                extractConfirmedProfileIdFromSingleLine(recheckedBlock.secondaryText) == recheckedBlock.recheckedProfileId
             ) {
                 extractedId = recheckedBlock.recheckedProfileId
             }
+        } else if (observedIds.allLabeledFullIds.any { it != extractedId }) {
+            return ContactProfileCheckResult(
+                found = false,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                reasonZh = "联系人资料页存在不一致的微信号识字结果，保持未验证状态",
+            )
         }
 
         if (!sawWechatLabel && extractedId.isEmpty()) {
