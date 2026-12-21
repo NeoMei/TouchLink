@@ -292,6 +292,7 @@ class WeChatGuardEngine(
         val anchorCount: Int = 0,
         val matchedReturnAnchorCount: Int = 0,
         val verificationResult: ContactVerificationResult? = null,
+        val diagnosticDetail: String = "",
     ) {
         override fun toString(): String =
             "ContinuityStepResult(ok=$ok, stage=$stage, errorCode=$errorCode, terminal=$terminal, " +
@@ -2619,6 +2620,7 @@ class WeChatGuardEngine(
                     errorCode = errCode,
                     reasonZh = msg,
                 ),
+                diagnosticDetail = outcome.diagnosticDetail,
             )
         }
 
@@ -2640,6 +2642,7 @@ class WeChatGuardEngine(
                 projectionSessionId = active.projectionSessionId,
                 anchorCount = outcome.anchorCount,
                 matchedReturnAnchorCount = outcome.matchedReturnAnchorCount,
+                diagnosticDetail = outcome.diagnosticDetail,
             )
         }
 

@@ -741,6 +741,16 @@ internal class ScopedCustomerVerificationCoordinator(
                     deviceId = latestSettings.deviceId,
                 )
                 onLog("VFY", "scoped_step1 ok=${step1.ok} stage=${step1.stage.name} code=${step1.errorCode}")
+                if (!step1.ok) {
+                    val diag = step1.diagnosticDetail.ifBlank {
+                        "guard_detail=${step1.errorCode.ifBlank { "UNKNOWN" }}"
+                    }
+                    onLog(
+                        "VFY_DIAG",
+                        "scoped_step1_diag attempt=${ContinuityProofStage.NEED_PRIMARY_ME_TAB.name} " +
+                            "result_stage=${step1.stage.name} code=${step1.errorCode.ifBlank { "UNKNOWN" }} $diag",
+                    )
+                }
 
                 if (gen != generation.get()) {
                     if (!step1.verified) {
@@ -1036,6 +1046,16 @@ internal class ScopedCustomerVerificationCoordinator(
                     deviceId = latestSettings.deviceId,
                 )
                 onLog("VFY", "scoped_manual_step ok=${stepRes.ok} stage=${stepRes.stage.name} code=${stepRes.errorCode} anchors=${stepRes.anchorCount}")
+                if (!stepRes.ok) {
+                    val diag = stepRes.diagnosticDetail.ifBlank {
+                        "guard_detail=${stepRes.errorCode.ifBlank { "UNKNOWN" }}"
+                    }
+                    onLog(
+                        "VFY_DIAG",
+                        "scoped_manual_step_diag attempt=${currentStage.name} " +
+                            "result_stage=${stepRes.stage.name} code=${stepRes.errorCode.ifBlank { "UNKNOWN" }} $diag",
+                    )
+                }
 
                 if (stepRes.terminal && stepRes.verified) {
                     val toClose = synchronized(lock) {

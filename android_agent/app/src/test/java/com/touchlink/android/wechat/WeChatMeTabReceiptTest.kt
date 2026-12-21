@@ -162,4 +162,113 @@ class WeChatMeTabReceiptTest {
             assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(sampled, expected).ok)
         }
     }
+
+    @Test
+    fun continuityFailureDiagnosticsEmitOnlyFixedEnumsAndRedactAllSensitiveValues() {
+        val sensitiveWxid = "wxid_secret_9981"
+        val sensitiveTitle = "张敏感客户"
+        val sensitiveMsg = "秘密聊天正文不要进日志"
+
+        val meProfileAction = WeChatChatBackfillVerifier.diagnoseMeTabFailure(
+            screen + row("朋友权限", 150, 610, 320),
+            "NOT_ME_TAB_SCREEN",
+            sensitiveWxid,
+        )
+        assertTrue(meProfileAction, meProfileAction.contains("me_cause=PROFILE_ACTION"))
+
+        val meChatInput = WeChatChatBackfillVerifier.diagnoseMeTabFailure(
+            screen + row("输入消息", 140, 817, 315),
+            "NOT_ME_TAB_SCREEN",
+            sensitiveWxid,
+        )
+        assertTrue(meChatInput, meChatInput.contains("me_cause=CHAT_INPUT"))
+
+        val menuBubble = sample(screen.dropLast(4))
+        val meMenuBubble = WeChatChatBackfillVerifier.diagnoseMeTabFailure(menuBubble, "NOT_ME_TAB_SCREEN", sensitiveWxid)
+        assertTrue(meMenuBubble, meMenuBubble.contains("me_cause=MENU_BUBBLE"))
+        assertTrue(meMenuBubble, meMenuBubble.contains("bubble_zone=MENU_ROW"))
+        assertTrue(meMenuBubble, meMenuBubble.contains("bubble_class=MENU_LANDMARK_MISCLASS"))
+
+        val upperAccountBubbleBlocks = screen.mapIndexed { idx, blk ->
+            if (idx == 0) row("微信号：$sensitiveWxid", 270, 130, 680).copy(hasBubbleContainerProof = true) else blk
+        }
+        val upperDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(upperAccountBubbleBlocks, "NOT_ME_TAB_SCREEN", sensitiveWxid)
+        assertTrue(upperDiag, upperDiag.contains("bubble_zone=UPPER_ACCOUNT_ROW"))
+        assertTrue(upperDiag, upperDiag.contains("bubble_class=UPPER_ACCOUNT_ROW_MISCLASS"))
+
+        val otherBubbleBlocks = listOf(row(sensitiveMsg, 137, 463, 519).copy(hasBubbleContainerProof = true))
+        val otherDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(otherBubbleBlocks, "NOT_ME_TAB_SCREEN", sensitiveWxid)
+        assertTrue(otherDiag, otherDiag.contains("me_cause=BUBBLE"))
+        assertTrue(otherDiag, otherDiag.contains("bubble_zone=OTHER"))
+        assertTrue(otherDiag, otherDiag.contains("bubble_class=CHAT_BUBBLE_SUSPECTED"))
+
+        val lowConfIdBlocks = screen.mapIndexed { idx, blk ->
+            if (idx == 0) row("微信号：$sensitiveWxid", 270, 130, 680).copy(confidence = 0.25f) else blk
+        }
+        val lowConfDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(lowConfIdBlocks, "OCR_LOW_CONFIDENCE", sensitiveWxid)
+        assertTrue(lowConfDiag, lowConfDiag.contains("me_cause=LOW_CONFIDENCE"))
+        assertTrue(lowConfDiag, lowConfDiag.contains("landmarks=OK"))
+        assertTrue(lowConfDiag, lowConfDiag.contains("recheck=ID_SECOND_UNCLEAR"))
+
+        val invalidScoreIdBlocks = screen.mapIndexed { idx, blk ->
+            if (idx == 0) row("微信号：$sensitiveWxid", 270, 130, 680).copy(confidence = 0.0f) else blk
+        }
+        val invalidScoreDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(invalidScoreIdBlocks, "OCR_LOW_CONFIDENCE", sensitiveWxid)
+        assertTrue(invalidScoreDiag, invalidScoreDiag.contains("recheck=ID_INVALID_SCORE"))
+
+        val emptyChatDiag = WeChatChatBackfillVerifier.diagnosePrivateChatFailure(emptyList(), "OCR_TEXT_EMPTY")
+        assertTrue(emptyChatDiag, emptyChatDiag.contains("chat_detail=NO_OCR_TEXT"))
+
+        val ambiguousChatDiag = WeChatChatBackfillVerifier.diagnosePrivateChatFailure(
+            listOf(
+                row(sensitiveTitle, 380, 75, 580),
+                row("语音输入", 120, 910, 320),
+                row(sensitiveMsg, 360, 420, 640),
+            ),
+            "CHAT_ANCHOR_INSUFFICIENT",
+        )
+        assertTrue(ambiguousChatDiag, ambiguousChatDiag.contains("chat_detail=SIDE_AMBIGUOUS_ONLY"))
+        assertTrue(ambiguousChatDiag, ambiguousChatDiag.contains("ambiguous_side=true"))
+
+        val lowConfChatDiag = WeChatChatBackfillVerifier.diagnosePrivateChatFailure(
+            listOf(
+                row(sensitiveTitle, 380, 75, 580),
+                row("输入消息", 140, 910, 320),
+                row(sensitiveMsg, 140, 420, 620).copy(confidence = 0.2f),
+            ),
+            "CHAT_ANCHOR_INSUFFICIENT",
+        )
+        assertTrue(lowConfChatDiag, lowConfChatDiag.contains("chat_detail=MESSAGE_LOW_CONFIDENCE"))
+        assertTrue(lowConfChatDiag, lowConfChatDiag.contains("low_conf=true"))
+
+        val infoDiag = WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(
+            listOf(row("消息免打扰", 120, 320, 360).copy(confidence = 0.2f)),
+            "NOT_SINGLE_CHAT_INFO",
+        )
+        assertTrue(infoDiag, infoDiag.contains("info_detail=INFO_LANDMARKS_LOW_CONFIDENCE"))
+
+        val profileFormatDiag = WeChatChatBackfillVerifier.diagnoseContactProfileFailure(
+            listOf(
+                row("发消息", 360, 780, 560),
+                row("微信号：ab", 140, 420, 420),
+            ),
+            "CONTACT_WECHAT_ID_INCOMPLETE",
+        )
+        assertTrue(profileFormatDiag, profileFormatDiag.contains("profile_detail=WXID_FORMAT_OR_SPLIT_INVALID"))
+        assertTrue(profileFormatDiag, profileFormatDiag.contains("wxid_format_incomplete=true"))
+
+        val allDiags = listOf(
+            meProfileAction, meChatInput, meMenuBubble, upperDiag, otherDiag, lowConfDiag,
+            emptyChatDiag, ambiguousChatDiag, lowConfChatDiag, infoDiag, profileFormatDiag,
+        )
+        for (d in allDiags) {
+            assertFalse(d, d.contains(sensitiveWxid))
+            assertFalse(d, d.contains(sensitiveTitle))
+            assertFalse(d, d.contains(sensitiveMsg))
+            assertFalse(d, d.contains("137"))
+            assertFalse(d, d.contains("463"))
+            assertFalse(d, d.contains("519"))
+            assertFalse(d, d.any { it.isDigit() })
+        }
+    }
 }

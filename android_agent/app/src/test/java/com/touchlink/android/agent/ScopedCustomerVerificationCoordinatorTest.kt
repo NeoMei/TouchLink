@@ -2325,4 +2325,170 @@ class ScopedCustomerVerificationCoordinatorTest {
         assertFalse(fgStates.last())
         assertTrue(verifiedEvents.none { it.eventPayload != null })
     }
+
+    @Test
+    fun scopedStep1MeRetryAndFollowupStepFailuresEmitSanitizedDiagnosticsWithoutAlteringVerdicts() = runBlocking {
+        val settings = baseSettings()
+        WeChatIsolationController.applyManagedProfile(managedProfile(), settings)
+        var wallNowMs = 15_000_000L
+        var elapsedNowMs = 21_000_000L
+        val secretWxid = primaryWxid
+        val secretCustomerWxid = customerWxid
+        val secretCustomerName = customerTitle
+        val secretMessage = "这是绝对禁止进日志的私聊原话1379"
+
+        WeChatIsolationController.engine.startContactVerificationFlow(
+            role = ContactVerificationRole.CUSTOMER,
+            targetDisplayName = secretCustomerName,
+            expectedStableContactId = secretCustomerWxid,
+            nowMs = wallNowMs,
+        )
+
+        var a11ySnap = cleanPrecondition(windowId = 101, activity = "com.tencent.mm.ui.LauncherUI")
+        val fgStates = mutableListOf<Boolean>()
+        val uiReceipts = mutableListOf<Pair<String, String>>()
+        val capturedLogs = mutableListOf<Pair<String, String>>()
+        val launchReqs = mutableListOf<ScopedConsentRequest>()
+        var ocrBlocksOverride: List<OcrLineBlock> = emptyList()
+
+        val coordinator = ScopedCustomerVerificationCoordinator(
+            controller = WeChatIsolationController,
+            wallClockMs = { wallNowMs },
+            monotonicMs = { elapsedNowMs },
+            apiLevelProvider = { 34 },
+            settingsProvider = { settings },
+            a11yProvider = { a11ySnap },
+            launchScopedConsentActivity = { req -> launchReqs += req },
+            createCaptureSession = { grant, cfg ->
+                ScopedOcrCaptureSession(
+                    config = cfg,
+                    promptEvidence = grant.evidence,
+                    isDeviceLocked = { false },
+                    clockMs = { elapsedNowMs },
+                    nanoClock = { elapsedNowMs * 1_000_000L },
+                    backendFactory = { cb ->
+                        FakeBackend(cb).apply {
+                            triggerVisibilityOnAttach = true
+                            repeat(6) { scripted.addLast(false to ocrBlocksOverride) }
+                        }
+                    },
+                    frameRecognizer = { _, _ -> ocrBlocksOverride },
+                )
+            },
+            buildSessionConfig = { grant ->
+                com.touchlink.android.wechat.ScopedOcrCaptureConfig(
+                    flowId = grant.evidence.flowId,
+                    epoch = grant.evidence.epoch,
+                    subscriptionId = grant.evidence.subscriptionId,
+                    bindingVersion = grant.evidence.bindingVersion,
+                    widthPx = 1080,
+                    heightPx = 2400,
+                    densityDpi = 420,
+                )
+            },
+            setMediaProjectionForeground = { enabled, _ -> fgStates += enabled },
+            onUiReceipt = { _, _, step, code, _ -> uiReceipts += (step to code) },
+            onLog = { tag, msg -> capturedLogs += (tag to msg) },
+            sleepMs = { ms -> elapsedNowMs += ms },
+            transitionWaitTimeoutMs = 100L,
+            transitionSettleMs = 0L,
+            transitionPollMs = 5L,
+        )
+
+        // 1. Step 1 first frame fails Me tab due to menu bubble -> stays in NEED_PRIMARY_ME_TAB and emits VFY_DIAG
+        ocrBlocksOverride = meTabBlocks().map { blk ->
+            if (blk.text == "服务") blk.copy(hasBubbleContainerProof = true) else blk
+        }
+        assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
+        val req1 = launchReqs.last()
+        assertTrue(WeChatIsolationController.markScopedConsentUserChoiceLaunched(req1.promptSeq, req1.promptNonce, req1.flowId, req1.epoch, subId, bindingVer))
+        WeChatIsolationController.onScopedConsentForegroundEvent(
+            ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+        )
+        val handle1 = WeChatIsolationController.completeScopedConsentPromptResult(
+            req1.promptSeq, req1.promptNonce, req1.flowId, req1.epoch, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+            notifyListener = false,
+        )
+        coordinator.onScopedConsentResult(testScope, handle1)
+        withTimeout(3_000) {
+            while (coordinator.isStepInFlight() ||
+                capturedLogs.none { it.first == "VFY_DIAG" && it.second.startsWith("scoped_step1_diag") }
+            ) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        assertTrue(coordinator.isScopedRoundActive())
+        assertEquals(ContinuityProofStage.NEED_PRIMARY_ME_TAB, WeChatIsolationController.engine.currentContinuityVerificationSessionInfo()?.stage)
+        val vfyStep1 = capturedLogs.last { it.first == "VFY" && it.second.startsWith("scoped_step1 ") }.second
+        assertEquals("scoped_step1 ok=false stage=NEED_PRIMARY_ME_TAB code=NOT_ME_TAB_SCREEN", vfyStep1)
+        val step1Diag = capturedLogs.last { it.first == "VFY_DIAG" && it.second.startsWith("scoped_step1_diag ") }.second
+        assertTrue(step1Diag, step1Diag.contains("me_cause=MENU_BUBBLE"))
+        assertTrue(step1Diag, step1Diag.contains("bubble_zone=MENU_ROW"))
+        assertTrue(step1Diag, step1Diag.contains("bubble_class=MENU_LANDMARK_MISCLASS"))
+
+        // 2. Retry on Me tab fails due to upper account row bubble -> emits scoped_manual_step_diag
+        wallNowMs += 200L; elapsedNowMs += 200L
+        ocrBlocksOverride = meTabBlocks().map { blk ->
+            if (blk.text.startsWith("微信号")) blk.copy(hasBubbleContainerProof = true) else blk
+        }
+        assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
+        withTimeout(3_000) {
+            while (coordinator.isStepInFlight() ||
+                capturedLogs.none { it.first == "VFY_DIAG" && it.second.startsWith("scoped_manual_step_diag") }
+            ) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        val meRetryDiag = capturedLogs.last { it.first == "VFY_DIAG" && it.second.startsWith("scoped_manual_step_diag ") }.second
+        assertTrue(meRetryDiag, meRetryDiag.contains("attempt=NEED_PRIMARY_ME_TAB"))
+        assertTrue(meRetryDiag, meRetryDiag.contains("bubble_zone=UPPER_ACCOUNT_ROW"))
+        assertTrue(meRetryDiag, meRetryDiag.contains("bubble_class=UPPER_ACCOUNT_ROW_MISCLASS"))
+
+        // 3. Succeed Me tab retry, then fail Step 2 private chat on CHAT_ANCHOR_INSUFFICIENT (low confidence message)
+        wallNowMs += 200L; elapsedNowMs += 200L
+        ocrBlocksOverride = meTabBlocks()
+        assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
+        withTimeout(3_000) {
+            while (WeChatIsolationController.engine.currentContinuityVerificationSessionInfo()?.stage != ContinuityProofStage.NEED_PRIVATE_CHAT ||
+                coordinator.isStepInFlight()
+            ) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        wallNowMs += 200L; elapsedNowMs += 200L
+        ocrBlocksOverride = listOf(
+            block(secretCustomerName, 50, 110, 120, 620),
+            block(secretMessage, 220, 300, 100, 720, bubbleId = "b_low_1", bubbleBounds = intArrayOf(90, 210, 740, 310), bubbleContainerProof = true).copy(confidence = 0.25f),
+            block("按住 说话", 890, 960, 220, 780),
+        )
+        assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
+        withTimeout(3_000) {
+            while (coordinator.isScopedRoundActive() || coordinator.isStepInFlight()) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        val chatVfy = capturedLogs.last { it.first == "VFY" && it.second.startsWith("scoped_manual_step ") }.second
+        assertEquals("scoped_manual_step ok=false stage=INVALIDATED code=CHAT_ANCHOR_INSUFFICIENT anchors=0", chatVfy)
+        val chatDiag = capturedLogs.last { it.first == "VFY_DIAG" && it.second.startsWith("scoped_manual_step_diag ") }.second
+        assertTrue(chatDiag, chatDiag.contains("attempt=NEED_PRIVATE_CHAT"))
+        assertTrue(chatDiag, chatDiag.contains("code=CHAT_ANCHOR_INSUFFICIENT"))
+        assertTrue(chatDiag, chatDiag.contains("chat_detail=MESSAGE_LOW_CONFIDENCE"))
+        assertTrue(chatDiag, chatDiag.contains("low_conf=true"))
+
+        // 4. Verify zero leakage across all VFY & VFY_DIAG logs and UI receipts
+        for ((tag, msg) in capturedLogs) {
+            if (tag == "VFY" || tag == "VFY_DIAG") {
+                assertFalse(msg, msg.contains(secretWxid))
+                assertFalse(msg, msg.contains(secretCustomerWxid))
+                assertFalse(msg, msg.contains(secretCustomerName))
+                assertFalse(msg, msg.contains(secretMessage))
+                assertFalse(msg, msg.contains("1379"))
+            }
+        }
+        for ((_, code) in uiReceipts) {
+            assertFalse(code.contains(secretWxid))
+            assertFalse(code.contains(secretMessage))
+        }
+    }
 }
