@@ -65,6 +65,7 @@ def _live_chat_lock(sub_id: str, target_key: str) -> asyncio.Lock:
     return lock
 
 WECHAT_PACKAGE = "com.tencent.mm"
+SCOPED_INGRESS_CAPABILITY = "wechat_scoped_ingress_v1"
 _UI_TREE_MAX_UTF16_UNITS = 240
 
 
@@ -595,6 +596,62 @@ async def apply_customer_takeover_or_release(
     return cust, cancelled_cnt, ev
 
 
+def _resolve_notification_source_slot(
+    raw_payload: dict[str, Any],
+) -> tuple[str, int | None, str]:
+    slot_values: list[str] = []
+    for key in ("clone_slot", "wechat_clone_slot"):
+        if key not in raw_payload or raw_payload[key] is None:
+            continue
+        raw_val = raw_payload[key]
+        if not isinstance(raw_val, str):
+            return "", None, "INVALID_SLOT_FORMAT"
+        cleaned = raw_val.strip()
+        if cleaned not in ("primary", "clone"):
+            return "", None, "UNKNOWN_CLONE_SLOT"
+        slot_values.append(cleaned)
+    if len(set(slot_values)) > 1:
+        return "", None, "CONFLICTING_CLONE_SLOTS"
+
+    parsed_uids: list[int] = []
+    for uid_key in ("android_user_id", "user_id"):
+        if uid_key not in raw_payload or raw_payload[uid_key] is None:
+            continue
+        raw_uid = raw_payload[uid_key]
+        if type(raw_uid) is bool:
+            return "", None, "INVALID_ANDROID_USER_ID"
+        if type(raw_uid) is int:
+            if raw_uid < 0:
+                return "", None, "INVALID_ANDROID_USER_ID"
+            parsed_uids.append(raw_uid)
+        elif isinstance(raw_uid, str) and re.fullmatch(r"[0-9]+", raw_uid.strip()):
+            parsed_uids.append(int(raw_uid.strip()))
+        else:
+            return "", None, "INVALID_ANDROID_USER_ID"
+    if len(set(parsed_uids)) > 1:
+        return "", None, "CONFLICTING_ANDROID_USER_IDS"
+    resolved_uid = parsed_uids[0] if parsed_uids else None
+
+    resolved_is_clone: bool | None = None
+    if "is_clone" in raw_payload and raw_payload["is_clone"] is not None:
+        raw_is_clone = raw_payload["is_clone"]
+        if type(raw_is_clone) is not bool:
+            return "", None, "INVALID_IS_CLONE"
+        resolved_is_clone = raw_is_clone
+
+    implied_slots: list[str] = []
+    if slot_values:
+        implied_slots.append(slot_values[0])
+    if resolved_uid is not None:
+        implied_slots.append("clone" if resolved_uid > 0 else "primary")
+    if resolved_is_clone is not None:
+        implied_slots.append("clone" if resolved_is_clone else "primary")
+
+    if len(set(implied_slots)) > 1:
+        return "", None, "CONFLICTING_SOURCE_SIGNALS"
+    return (implied_slots[0] if implied_slots else ""), resolved_uid, ""
+
+
 async def record_device_notification_event(
     db,
     *,
@@ -616,16 +673,14 @@ async def record_device_notification_event(
         return []
 
     raw_payload = payload or {}
-    hint_slot = str(raw_payload.get("clone_slot") or raw_payload.get("wechat_clone_slot") or "").strip()
-    if not hint_slot:
-        try:
-            android_uid = raw_payload.get("android_user_id") if "android_user_id" in raw_payload else raw_payload.get("user_id")
-            if bool(raw_payload.get("is_clone")):
-                hint_slot = "clone"
-            elif android_uid is not None and str(android_uid).strip().isdigit() and int(str(android_uid).strip()) > 0:
-                hint_slot = "clone"
-        except Exception:
-            pass
+    hint_slot, resolved_uid, source_err = _resolve_notification_source_slot(raw_payload)
+    if source_err:
+        logger.warning(
+            "WECHAT_NOTIFICATION rejected device=%s reason=%s",
+            device_id,
+            source_err,
+        )
+        return []
     wake_sub_ids: list[str] = []
 
     async with db.session_factory() as session:
@@ -643,23 +698,48 @@ async def record_device_notification_event(
         if not subs:
             return []
 
-        dev_row = await session.get(Device, device_id)
-        dev_caps = set(str(x) for x in (dev_row.capabilities or [])) if dev_row is not None else set()
-        dual_on_device = "dual_wechat_present" in dev_caps or len(subs) > 1
+        now = utcnow()
+        valid_subs = [
+            s
+            for s in subs
+            if _as_utc(s.expires_at) is None or _as_utc(s.expires_at) >= now
+        ]
+        if not valid_subs:
+            return []
 
-        # Strictly isolate by WeChat slot! A notification from `clone` (e.g. manager's system clone)
-        # MUST NEVER enter `primary` CS subscription A's queue or mark it dirty.
+        dev_row = await session.get(Device, device_id)
+        dev_caps = {str(x) for x in (dev_row.capabilities or [])} if dev_row is not None else set()
+        ws_sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
+        sess_caps = (
+            {str(x) for x in (getattr(ws_sess, "capabilities", None) or [])}
+            if (ws_sess is not None and getattr(ws_sess, "registered", False))
+            else set()
+        )
+        dual_on_device = "dual_wechat_present" in (dev_caps | sess_caps) or len(subs) > 1
+
         if hint_slot:
-            matched_subs = [s for s in subs if (s.wechat_clone_slot or "primary") == hint_slot]
+            slot_subs = [s for s in valid_subs if (s.wechat_clone_slot or "primary") == hint_slot]
+            if len(slot_subs) > 1:
+                for s in slot_subs:
+                    s.needs_unread_reconcile = True
+                await session.commit()
+                return []
+            matched_subs = slot_subs
             ambiguous_multi = False
         elif dual_on_device:
             matched_subs = []
             ambiguous_multi = True
         else:
-            matched_subs = subs
+            matched_subs = valid_subs
             ambiguous_multi = False
 
-        now = utcnow()
+        if not matched_subs:
+            if ambiguous_multi:
+                for s in valid_subs:
+                    s.needs_unread_reconcile = True
+                await session.commit()
+            return []
+
         occ = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc) if ts_ms and ts_ms > 1_000_000_000_000 else now
         digest = hashlib.sha256(f"{title.strip()}|{text.strip()}".encode("utf-8")).hexdigest()[:16]
         operator_diverts: list[dict[str, Any]] = []
@@ -671,13 +751,6 @@ async def record_device_notification_event(
             is_operator_private_chat,
             parse_pairing_code,
         )
-
-        if ambiguous_multi and not matched_subs and len(subs) > 1:
-            # Device-wide multi-subscription ambiguity when OS omits slot tag
-            for s in subs:
-                s.needs_unread_reconcile = True
-            await session.commit()
-            return []
 
         for sub in matched_subs:
             sender_wxid = str(raw_payload.get("sender_wechat_id") or "").strip()
@@ -785,7 +858,7 @@ async def record_device_notification_event(
                     "clone_slot": hint_slot or sub.wechat_clone_slot or "primary",
                     "wechat_clone_slot": hint_slot or sub.wechat_clone_slot or "primary",
                     "binding_version": int(sub.binding_version or 1),
-                    "android_user_id": int(raw_payload.get("android_user_id") or 0),
+                    "android_user_id": resolved_uid if resolved_uid is not None else 0,
                     "is_group": bool(raw_payload.get("is_group", False)),
                     "source_proof": str(raw_payload.get("source_proof") or ""),
                     "stable_contact_id": "",
@@ -2540,6 +2613,154 @@ async def ingest_unread_candidates_from_obs(
     return recorded
 
 
+def _extract_scoped_ingress_claims(
+    ws_hub,
+    device_id: str,
+    payload: dict[str, Any],
+) -> tuple[bool, str, int, str, str]:
+    sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
+    sess_registered = bool(sess is not None and getattr(sess, "registered", False))
+    sess_caps = (
+        {str(c).strip() for c in (getattr(sess, "capabilities", None) or []) if str(c).strip()}
+        if sess_registered
+        else set()
+    )
+    declared_scoped = SCOPED_INGRESS_CAPABILITY in sess_caps
+
+    has_sub_key = "subscription_id" in payload
+    has_bv_key = "binding_version" in payload
+    scoped_required = declared_scoped or has_sub_key or has_bv_key
+    if not scoped_required:
+        return False, "", 0, "", ""
+
+    raw_sub = payload.get("subscription_id")
+    if not isinstance(raw_sub, str) or not raw_sub.strip():
+        return (
+            True,
+            "",
+            0,
+            "SUBSCRIPTION_ID_REQUIRED",
+            "缺少有效的 subscription_id，拒绝受理当前微信入站事件",
+        )
+    req_sub_id = raw_sub.strip()
+
+    raw_bv = payload.get("binding_version")
+    if type(raw_bv) is not int or raw_bv <= 0:
+        return (
+            True,
+            req_sub_id,
+            0,
+            "BINDING_VERSION_REQUIRED",
+            "缺少有效的正整数 binding_version，拒绝受理当前微信入站事件",
+        )
+
+    return True, req_sub_id, raw_bv, "", ""
+
+
+async def _resolve_device_primary_ingress_subscription(
+    session: AsyncSession,
+    *,
+    ws_hub,
+    device_id: str,
+    payload: dict[str, Any],
+    verified_wxid: str,
+    require_wechat_id_configured: bool,
+    now: datetime | None = None,
+) -> tuple[ServiceSubscription | None, str, str, bool]:
+    scoped_required, req_sub_id, req_bv, claim_err_code, claim_err_detail = _extract_scoped_ingress_claims(
+        ws_hub,
+        device_id,
+        payload,
+    )
+    if claim_err_code:
+        return None, claim_err_code, claim_err_detail, False
+
+    cur_now = _as_utc(now) or utcnow()
+    subs = list(
+        (
+            await session.execute(
+                select(ServiceSubscription).where(
+                    ServiceSubscription.service_code == "wechat_cs",
+                    ServiceSubscription.status == "active",
+                    ServiceSubscription.channel_type == "device_wechat",
+                    ServiceSubscription.bound_device_id == device_id,
+                ).order_by(ServiceSubscription.id)
+            )
+        ).scalars().all()
+    )
+    primary_candidates = [
+        s for s in subs if (s.wechat_clone_slot or "primary") == "primary"
+    ]
+    active_primary = [
+        s
+        for s in primary_candidates
+        if _as_utc(s.expires_at) is None or _as_utc(s.expires_at) >= cur_now
+    ]
+
+    if len(active_primary) > 1:
+        return (
+            None,
+            "AMBIGUOUS_DEVICE_SUBSCRIPTION",
+            f"设备 {device_id} 主微信槽位存在 {len(active_primary)} 个有效客服订阅，存在绑定歧义，已拒绝处理",
+            False,
+        )
+
+    if not active_primary:
+        if scoped_required:
+            if any(s.id == req_sub_id for s in primary_candidates):
+                return None, "SUBSCRIPTION_INACTIVE", "当前客服订阅已过期，禁止处理", False
+            target_sub = await session.get(ServiceSubscription, req_sub_id)
+            if target_sub is not None:
+                if (target_sub.bound_device_id or "").strip() != device_id:
+                    return None, "SUBSCRIPTION_MISMATCH", "目标订阅与当前绑定设备不匹配，已拒绝处理", False
+                if (target_sub.wechat_clone_slot or "primary") != "primary":
+                    return None, "ACCOUNT_SLOT_MISMATCH", "目标订阅非主微信槽位，已拒绝处理", False
+                return None, "SUBSCRIPTION_INACTIVE", "当前客服订阅未启用或已过期，禁止处理", False
+        elif primary_candidates:
+            return None, "SUBSCRIPTION_INACTIVE", "当前客服订阅已过期，禁止核验联系人", False
+        return (
+            None,
+            "DEVICE_SUBSCRIPTION_NOT_FOUND",
+            f"未找到绑定设备 {device_id} (primary) 的有效客服订阅",
+            False,
+        )
+
+    sub = active_primary[0]
+    if scoped_required:
+        if req_sub_id != sub.id:
+            return (
+                None,
+                "SUBSCRIPTION_MISMATCH",
+                "事件中的 subscription_id 与设备当前绑定订阅不一致，已拒绝处理",
+                False,
+            )
+        cur_bv = int(sub.binding_version or 1)
+        if req_bv != cur_bv:
+            return (
+                None,
+                "BINDING_VERSION_MISMATCH",
+                f"事件中的 binding_version (v{req_bv}) 与当前订阅绑定版本 (v{cur_bv}) 不一致，已拒绝处理",
+                False,
+            )
+
+    exp_wxid = (sub.wechat_id or "").strip()
+    if require_wechat_id_configured and not exp_wxid:
+        return (
+            None,
+            "WECHAT_ID_UNCONFIGURED",
+            "客服订阅尚未绑定主微信号(wechat_id)，无法校验同号一致性",
+            False,
+        )
+    if exp_wxid and exp_wxid != verified_wxid:
+        return (
+            sub,
+            "IN_APP_ACCOUNT_SWITCHED",
+            "设备核验主微信号与当前绑定客服微信号不符，请切回绑定账号后重新核验",
+            True,
+        )
+    return sub, "", "", False
+
+
 async def record_device_chat_backfill_event(
     db,
     *,
@@ -2641,43 +2862,24 @@ async def record_device_chat_backfill_event(
     consent_mode = str(payload.get("capture_consent_mode") or ("explicit_one_time_user_consent" if source_mode == "real_device_ocr" else "a11y_visible")).strip()
 
     async with db.session_factory() as session:
-        subs = list(
-            (
-                await session.execute(
-                    select(ServiceSubscription).where(
-                        ServiceSubscription.service_code == "wechat_cs",
-                        ServiceSubscription.status == "active",
-                        ServiceSubscription.channel_type == "device_wechat",
-                        ServiceSubscription.bound_device_id == device_id,
-                    )
-                )
-            ).scalars().all()
+        sub, resolve_err, resolve_detail, clear_ws = await _resolve_device_primary_ingress_subscription(
+            session,
+            ws_hub=ws_hub,
+            device_id=device_id,
+            payload=payload,
+            verified_wxid=verified_wxid,
+            require_wechat_id_configured=False,
         )
-        matched = [s for s in subs if (s.wechat_clone_slot or "primary") == "primary"]
-        if not matched:
-            return {
-                "ok": False,
-                "error_code": "DEVICE_SUBSCRIPTION_NOT_FOUND",
-                "error_detail": f"未找到绑定设备 {device_id} (primary) 的有效客服订阅",
-            }
-        sub = matched[0]
-        sub_exp = _as_utc(sub.expires_at)
-        if sub_exp is not None and sub_exp < utcnow():
-            return {
-                "ok": False,
-                "error_code": "SUBSCRIPTION_INACTIVE",
-                "error_detail": "当前客服订阅已过期，禁止核验联系人",
-            }
-        exp_wxid = (sub.wechat_id or "").strip()
-        if exp_wxid and exp_wxid != verified_wxid:
-            if ws_hub is not None:
+        if resolve_err:
+            if clear_ws and sub is not None and ws_hub is not None:
                 ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
-            logger.warning("WECHAT_CHAT_BACKFILL rejected device=%s error_code=IN_APP_ACCOUNT_SWITCHED", device_id)
+            logger.warning("WECHAT_CHAT_BACKFILL rejected device=%s error_code=%s", device_id, resolve_err)
             return {
                 "ok": False,
-                "error_code": "IN_APP_ACCOUNT_SWITCHED",
-                "error_detail": "设备核验主微信号与绑定客服微信号不符，已拒绝补收",
+                "error_code": resolve_err,
+                "error_detail": resolve_detail,
             }
+        assert sub is not None
 
         dev_row = await session.get(Device, device_id)
         simulated = is_simulated_device(dev_row, ws_hub, device_id)
@@ -2946,6 +3148,7 @@ async def record_device_chat_backfill_event(
         return {
             "ok": True,
             "subscription_id": sub.id,
+            "binding_version": cur_bv,
             "customer_name": cname,
             "source_mode": source_mode,
             "capture_consent_mode": consent_mode,
@@ -3036,48 +3239,19 @@ async def record_device_contact_verified_event(
         if is_simulated_device(dev_row, ws_hub, device_id):
             return _ctv_reject("SIMULATED_IDENTITY_FORBIDDEN", "模拟测试设备严禁升级为真机已核验身份 (verified_device)")
 
-        subs = list(
-            (
-                await session.execute(
-                    select(ServiceSubscription).where(
-                        ServiceSubscription.service_code == "wechat_cs",
-                        ServiceSubscription.status == "active",
-                        ServiceSubscription.channel_type == "device_wechat",
-                        ServiceSubscription.bound_device_id == device_id,
-                    )
-                )
-            ).scalars().all()
+        sub, resolve_err, resolve_detail, clear_ws = await _resolve_device_primary_ingress_subscription(
+            session,
+            ws_hub=ws_hub,
+            device_id=device_id,
+            payload=payload,
+            verified_wxid=verified_wxid,
+            require_wechat_id_configured=True,
         )
-        matched = [s for s in subs if (s.wechat_clone_slot or "primary") == "primary"]
-        if not matched:
-            return {
-                "ok": False,
-                "error_code": "DEVICE_SUBSCRIPTION_NOT_FOUND",
-                "error_detail": f"未找到绑定设备 {device_id} (primary) 的有效客服订阅",
-            }
-        sub = matched[0]
-        sub_exp = _as_utc(sub.expires_at)
-        if sub_exp is not None and sub_exp < utcnow():
-            return {
-                "ok": False,
-                "error_code": "SUBSCRIPTION_INACTIVE",
-                "error_detail": "当前客服订阅已过期，禁止核验联系人",
-            }
-        exp_wxid = (sub.wechat_id or "").strip()
-        if not exp_wxid:
-            return {
-                "ok": False,
-                "error_code": "WECHAT_ID_UNCONFIGURED",
-                "error_detail": "客服订阅尚未绑定主微信号(wechat_id)，无法校验同号一致性",
-            }
-        if exp_wxid != verified_wxid:
-            ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
-            logger.warning("WECHAT_CONTACT_VERIFIED rejected device=%s error_code=IN_APP_ACCOUNT_SWITCHED", device_id)
-            return {
-                "ok": False,
-                "error_code": "IN_APP_ACCOUNT_SWITCHED",
-                "error_detail": "设备核验主微信号与当前绑定客服微信号不符，请切回绑定账号后重新核验",
-            }
+        if resolve_err:
+            if clear_ws and sub is not None and ws_hub is not None:
+                ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
+            return _ctv_reject(resolve_err, resolve_detail)
+        assert sub is not None
 
         cur_bv = int(sub.binding_version or 1)
         cur_slot = sub.wechat_clone_slot or "primary"
