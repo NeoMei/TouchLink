@@ -1192,4 +1192,128 @@ class WeChatConsentProgressTest {
         assertTrue(guard.confirmAndNoteOcrConsentActivityWindow(28, flowB, epochB, 11_450L))
         assertTrue(guard.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 11_500L))
     }
+
+    @Test
+    fun `passive fade of confirmed picker and brief primary unreadable defer safely while blocking actions and requiring readable restore`() {
+        // 1) Confirmed SystemUI picker(27) transiently unreadable & focused during PASSIVE_OBSERVATION as sole window.
+        val guardB = openPicker(noteActivity = true)
+        val fadingSysSole = VisibleWindowMeta(
+            pkg = "",
+            windowId = 27,
+            isFocused = true,
+            isActive = true,
+            rootReadable = false,
+        )
+        val passiveDecision = guardB.onWindowObservation(
+            picker.copy(windowId = -1, nowMs = 12_100L, visibleWindows = listOf(fadingSysSole)),
+            projectionControlsPresent = false,
+        )
+        assertFalse(passiveDecision.allowed)
+        assertEquals("OCR_CONSENT_SUSPENDED", passiveDecision.errorCode)
+        assertTrue(guardB.hasActiveOcrConsentSuspension(12_200L))
+        assertFalse(guardB.isOcrPrimaryVerified())
+        assertFalse(guardB.checkScreenshotAllowed(12_200L).allowed)
+        assertFalse(guardB.checkActionAllowed(org.json.JSONObject().put("type", "click"), 12_200L).allowed)
+        assertFalse(guardB.checkActionAllowed(org.json.JSONObject().put("type", "send_message"), 12_200L).allowed)
+
+        // Cannot restore or verify identity while primary window is still unreadable.
+        val guardLockedRestore = openPicker(noteActivity = true)
+        guardLockedRestore.onWindowObservation(
+            picker.copy(windowId = -1, nowMs = 12_100L, visibleWindows = listOf(fadingSysSole)),
+            projectionControlsPresent = false,
+        )
+        assertFalse(
+            guardLockedRestore.restoreOcrConsentIfMatching(
+                WECHAT_PACKAGE,
+                "微信",
+                23,
+                nowMs = 12_250L,
+                visibleWindows = listOf(wechat.copy(rootReadable = false)),
+            )
+        )
+        assertFalse(guardLockedRestore.isOcrPrimaryVerified())
+
+        // Once readable primary window(23) returns within grace, restore succeeds and clears attribution.
+        guardB.onWindowObservation(returning.copy(nowMs = 12_400L, visibleWindows = listOf(wechat)))
+        assertTrue(guardB.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 12_450L, visibleWindows = listOf(wechat)))
+        assertTrue(guardB.isOcrPrimaryVerified())
+        assertEquals("stage=RESTORED ownership=PRIMARY_SOLE_READABLE reason=OK", guardB.lastOcrConsentDiagnosticSummary())
+
+        // 2) Expected original primary window(23) briefly unreadable & focused as sole window during transition.
+        val guardA = beforePrompt(noteActivity = true)
+        val unreadablePrimary = VisibleWindowMeta(
+            pkg = "",
+            windowId = 23,
+            isFocused = true,
+            isActive = true,
+            rootReadable = false,
+        )
+        val fgDefer = guardA.onForegroundOrWindowChanged(
+            pkg = WECHAT_PACKAGE,
+            activity = "com.tencent.mm.ui.LauncherUI",
+            windowId = 23,
+            nowMs = 11_400L,
+            visibleWindows = listOf(unreadablePrimary),
+        )
+        assertFalse(fgDefer.allowed)
+        assertEquals("OCR_CONSENT_SUSPENDED", fgDefer.errorCode)
+        assertTrue(guardA.hasActiveOcrConsentSuspension(11_600L))
+        assertFalse(guardA.checkScreenshotAllowed(11_600L).allowed)
+        assertFalse(guardA.checkActionAllowed(org.json.JSONObject().put("type", "click"), 11_600L).allowed)
+        assertFalse(guardA.isOcrPrimaryVerified())
+
+        // Readable primary(23) returns -> restore succeeds.
+        assertTrue(guardA.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 11_800L, visibleWindows = listOf(wechat)))
+        assertTrue(guardA.isOcrPrimaryVerified())
+    }
+
+    @Test
+    fun `transient unreadable deferral fails on timeout explicit nonpassive other app clone suspicious title unknown id or multi window`() {
+        val fadingSysSole = VisibleWindowMeta(pkg = "", windowId = 27, isFocused = true, isActive = true, rootReadable = false)
+        val unreadablePrimary = VisibleWindowMeta(pkg = "", windowId = 23, isFocused = true, isActive = true, rootReadable = false)
+
+        // 1) Transient grace timeout (> 1500ms) invalidates.
+        val timeoutGuard = openPicker(noteActivity = true)
+        timeoutGuard.onWindowObservation(picker.copy(nowMs = 12_100L, visibleWindows = listOf(fadingSysSole)))
+        assertTrue(timeoutGuard.hasActiveOcrConsentSuspension(12_200L))
+        timeoutGuard.onWindowObservation(picker.copy(nowMs = 13_700L, visibleWindows = listOf(fadingSysSole)))
+        assertFalse(timeoutGuard.hasActiveOcrConsentSuspension(13_710L))
+
+        // 2) Original suspension expiresAtMs (36_000L) is never extended by transient deferral.
+        val ttlGuard = beforePrompt(noteActivity = true)
+        ttlGuard.foreground(returning.copy(nowMs = 35_800L, visibleWindows = listOf(unreadablePrimary)))
+        assertTrue(ttlGuard.hasActiveOcrConsentSuspension(35_900L))
+        assertFalse(ttlGuard.hasActiveOcrConsentSuspension(36_100L))
+
+        // 3) Explicit onForegroundOrWindowChanged (non-passive) of unreadable SystemUI MUST fail immediately.
+        val explicitSysGuard = openPicker(noteActivity = true)
+        explicitSysGuard.foreground(picker.copy(nowMs = 12_100L, visibleWindows = listOf(fadingSysSole)))
+        assertFalse(explicitSysGuard.hasActiveOcrConsentSuspension(12_110L))
+        assertEquals("UNREADABLE_OVERLAY", explicitSysGuard.lastOcrConsentFailureAttribution()?.reason)
+
+        // 4) Explicit other foreground app invalidates immediately.
+        val otherAppGuard = openPicker(noteActivity = true)
+        otherAppGuard.onWindowObservation(picker.copy(nowMs = 12_100L, visibleWindows = listOf(fadingSysSole)))
+        otherAppGuard.foreground(WindowObservationInput(pkg = "com.android.settings", windowId = 77, nowMs = 12_200L))
+        assertFalse(otherAppGuard.hasActiveOcrConsentSuspension(12_210L))
+
+        // 5) Clone, suspicious title, unknown windowId, multi-window, and switched unreadable ID all fail immediately.
+        for (badVisible in listOf(
+            listOf(fadingSysSole.copy(osWindowUserMatchPrimary = false)),
+            listOf(fadingSysSole.copy(windowTitle = "微信分身")),
+            listOf(fadingSysSole.copy(windowId = 99)),
+            listOf(fadingSysSole, VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 23, rootReadable = true)),
+        )) {
+            val badGuard = openPicker(noteActivity = true)
+            badGuard.onWindowObservation(picker.copy(nowMs = 12_100L, visibleWindows = badVisible))
+            assertFalse(badGuard.hasActiveOcrConsentSuspension(12_110L))
+        }
+
+        // Changing unreadable primary ID from 23 to 44 fails immediately.
+        val badPrimarySwitch = beforePrompt(noteActivity = true)
+        badPrimarySwitch.foreground(returning.copy(windowId = 23, nowMs = 11_400L, visibleWindows = listOf(unreadablePrimary)))
+        assertTrue(badPrimarySwitch.hasActiveOcrConsentSuspension(11_450L))
+        badPrimarySwitch.foreground(returning.copy(windowId = 44, nowMs = 11_500L, visibleWindows = listOf(unreadablePrimary.copy(windowId = 44))))
+        assertFalse(badPrimarySwitch.hasActiveOcrConsentSuspension(11_510L))
+    }
 }
