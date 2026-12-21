@@ -118,6 +118,8 @@ internal class ScopedCustomerVerificationCoordinator(
 
     fun hasActiveCaptureSession(): Boolean = synchronized(lock) { activeSession != null }
 
+    fun isCaptureStartedVolatile(): Boolean = activeSession != null || consentHandoffInProgress
+
     fun isStepInFlight(): Boolean = activeStepToken.get() != 0L
 
     private fun isBusyLocked(): Boolean =

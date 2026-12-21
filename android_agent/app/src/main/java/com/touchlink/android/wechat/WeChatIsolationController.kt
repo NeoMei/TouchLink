@@ -49,6 +49,9 @@ object WeChatIsolationController {
     @Volatile
     private var scopedContinuityInvalidationListener: ((code: String, reasonZh: String) -> Unit)? = null
 
+    @Volatile
+    private var scopedCaptureActiveProbe: (() -> Boolean)? = null
+
     internal val scopedConsentManager = ScopedConsentPromptSessionManager()
 
     @Volatile
@@ -342,6 +345,75 @@ object WeChatIsolationController {
 
     internal fun setScopedContinuityInvalidationListener(listener: ((code: String, reasonZh: String) -> Unit)?) {
         scopedContinuityInvalidationListener = listener
+    }
+
+    internal fun setScopedCaptureActiveProbe(probe: (() -> Boolean)?) {
+        scopedCaptureActiveProbe = probe
+    }
+
+    internal fun hasActiveScopedCaptureOrContinuity(): Boolean =
+        engine.hasActiveContinuityVerification() || (scopedCaptureActiveProbe?.invoke() == true)
+
+    internal fun onLocalAppActivityForeground(
+        activityClass: String,
+        reasonZh: String = "已切回灵指主界面，单应用核验已释放，请切回主微信重新点「核验」",
+    ): Boolean {
+        val cleanAct = activityClass.trim()
+        if (cleanAct.isEmpty()) return false
+        if (cleanAct.endsWith("OneShotOcrConsentActivity") ||
+            cleanAct.contains("Floating", ignoreCase = true) ||
+            cleanAct.contains("Overlay", ignoreCase = true)
+        ) {
+            return false
+        }
+        return onConfirmedForegroundLeftWeChat(
+            pkg = WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE,
+            activity = cleanAct,
+            reasonCode = "NOT_IN_WECHAT",
+            reasonZh = reasonZh,
+        )
+    }
+
+    internal fun onConfirmedForegroundLeftWeChat(
+        pkg: String,
+        activity: String = "",
+        reasonCode: String = "NOT_IN_WECHAT",
+        reasonZh: String = "已离开主微信前台，单应用核验已释放，请切回主微信重新点「核验」",
+    ): Boolean {
+        val cleanCode = reasonCode.ifBlank { "NOT_IN_WECHAT" }
+        val isRisk = cleanCode == "CLONE_WINDOW_FORBIDDEN" ||
+            cleanCode == "DUAL_APP_CHOOSER_ACTIVE" ||
+            cleanCode == "IN_APP_ACCOUNT_SWITCHED"
+        val liveCaptureActive = scopedCaptureActiveProbe?.invoke() == true
+        var notice: ContinuityInvalidationNotice? = null
+        var liveResToPublish: LiveReceptionStepResult? = null
+        var handled = false
+        synchronized(managedLock) {
+            val hasContinuity = engine.hasActiveContinuityVerification()
+            val hasStartedCapture = hasContinuity || liveCaptureActive
+            val hasConsentPendingRisk = isRisk && scopedConsentManager.hasAnyPendingPrompt()
+            if (!hasStartedCapture && !hasConsentPendingRisk) {
+                return@synchronized
+            }
+            handled = true
+            liveSessionEpoch++
+            scopedConsentManager.invalidateAll()
+            liveEngine.clearSwitchCheckpoints()
+            engine.setLiveReceptionContinuity(false)
+            engine.invalidateOnConfirmedForegroundLeave(cleanCode, reasonZh)
+            updateRuntimeVerification(engine.checkScreenshotAllowed())
+            AgentRuntime.setWechatContactVerifyStatus(WeChatPrivacySanitizer.redactStrictWeChatMessage(reasonZh))
+            notice = buildContinuityInvalidationNoticeLocked(cleanCode, reasonZh)
+            if (liveEngine.getStatus() != LiveReceptionStatus.IDLE) {
+                liveEngine.onSessionInvalidated(reasonZh, cleanCode)
+                liveResToPublish = liveEngine.snapshotState().also { AgentRuntime.setWechatLiveState(it) }
+            }
+        }
+        if (liveResToPublish != null) {
+            liveStateListener?.invoke(liveResToPublish!!)
+        }
+        dispatchContinuityInvalidation(notice)
+        return handled
     }
 
     internal fun evaluateContinuousCustomerOcrEligibility(
@@ -1626,6 +1698,8 @@ object WeChatIsolationController {
         screenUnlocked: Boolean,
         expectedSessionEpoch: Long? = null,
     ) {
+        val liveCaptureActive = scopedCaptureActiveProbe?.invoke() == true
+        var leaveNotice: ContinuityInvalidationNotice? = null
         val liveResToPublish = synchronized(managedLock) {
             if (prepareFlowActive) {
                 return@synchronized null
@@ -1635,6 +1709,40 @@ object WeChatIsolationController {
             }
             val wasVerified = AgentRuntime.wechatPrimaryVerified.value
             updateRuntimeVerification(decision)
+            val cloneOrChooserRisk = decision.source == WeChatWindowSource.CLONE_B ||
+                decision.source == WeChatWindowSource.DUAL_APP_CHOOSER ||
+                decision.errorCode == "IN_APP_ACCOUNT_SWITCHED" ||
+                windowInput.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(windowInput.windowTitle)
+            val confirmedNonWeChatForeground = decision.source == WeChatWindowSource.NON_WECHAT &&
+                windowInput.pkg.trim() != ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE &&
+                windowInput.visibleWindows.isNotEmpty() &&
+                windowInput.visibleWindows.none {
+                    WeChatInAppAccountDetector.isWeChatPackage(it.pkg) || !it.rootReadable || it.pkg.isBlank()
+                } &&
+                windowInput.visibleWindows.any {
+                    (it.isFocused || it.isActive) &&
+                        it.rootReadable &&
+                        it.pkg.isNotBlank() &&
+                        it.pkg != ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE
+                }
+            if ((cloneOrChooserRisk && (engine.hasActiveContinuityVerification() || liveCaptureActive || scopedConsentManager.hasAnyPendingPrompt())) ||
+                (confirmedNonWeChatForeground && (engine.hasActiveContinuityVerification() || liveCaptureActive))
+            ) {
+                val leaveCode = when {
+                    decision.source == WeChatWindowSource.DUAL_APP_CHOOSER -> "DUAL_APP_CHOOSER_ACTIVE"
+                    decision.errorCode == "IN_APP_ACCOUNT_SWITCHED" -> "IN_APP_ACCOUNT_SWITCHED"
+                    cloneOrChooserRisk -> "CLONE_WINDOW_FORBIDDEN"
+                    else -> "NOT_IN_WECHAT"
+                }
+                val leaveReason = decision.reasonZh.ifBlank {
+                    if (cloneOrChooserRisk) "检测到分身微信或切换账号风险，已中止连续核验" else "已离开主微信前台，单应用核验已释放，请切回主微信重新点「核验」"
+                }
+                scopedConsentManager.invalidateAll()
+                engine.invalidateOnConfirmedForegroundLeave(leaveCode, leaveReason)
+                updateRuntimeVerification(engine.checkScreenshotAllowed(windowInput.nowMs))
+                leaveNotice = buildContinuityInvalidationNoticeLocked(leaveCode, leaveReason)
+            }
             if (!screenUnlocked ||
                 !wsOnline ||
                 !WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg) ||
@@ -1684,6 +1792,7 @@ object WeChatIsolationController {
         if (liveResToPublish != null) {
             liveStateListener?.invoke(liveResToPublish)
         }
+        dispatchContinuityInvalidation(leaveNotice)
     }
 
     fun onConnectionStateChanged(
