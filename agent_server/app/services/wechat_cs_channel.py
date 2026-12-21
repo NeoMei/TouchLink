@@ -1185,17 +1185,21 @@ async def open_wechat_and_handle_clone(
     *,
     expected_wechat_id: str = "",
     expected_wechat_account_name: str = "",
+    session: Any = None,
 ) -> dict[str, Any]:
     """Opens WeChat on the bound device via `call_rpc`, verifies slot & in-app account isolation, and unwraps `observation`."""
-    open_res = await ws_hub.call_rpc(
-        dev_id,
+    async def _call_dev_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if session is not None:
+            return await ws_hub.call_rpc(dev_id, method, params, session=session)
+        return await ws_hub.call_rpc(dev_id, method, params)
+
+    open_res = await _call_dev_rpc(
         "action.exec",
         {"action": {"type": "open_app", "package": WECHAT_PACKAGE, "clone_slot": clone_slot}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
     )
     _assert_action_ok(open_res, "open_app")
     await asyncio.sleep(0.9)
-    snap_raw = await ws_hub.call_rpc(
-        dev_id,
+    snap_raw = await _call_dev_rpc(
         "observe.snapshot",
         {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 100},
     )
@@ -1203,15 +1207,13 @@ async def open_wechat_and_handle_clone(
     obs_dict = obs if isinstance(obs, dict) else {}
     dual_tap = find_dual_app_choice(obs_dict, clone_slot=clone_slot)
     if dual_tap is not None:
-        tap_res = await ws_hub.call_rpc(
-            dev_id,
+        tap_res = await _call_dev_rpc(
             "action.exec",
             {"action": {"type": "tap", "x": dual_tap[0], "y": dual_tap[1]}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
         )
         _assert_action_ok(tap_res, "select_dual_app")
         await asyncio.sleep(1.0)
-        snap_raw = await ws_hub.call_rpc(
-            dev_id,
+        snap_raw = await _call_dev_rpc(
             "observe.snapshot",
             {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 100},
         )
@@ -2437,6 +2439,10 @@ def validate_reconcile_home_observation(
     if not isinstance(nodes, list) or len(nodes) == 0:
         raise ValueError("RECONCILE_EMPTY_UI_TREE: 未采集到有效界面节点，无法确认微信主会话列表，保留待核对状态")
 
+    expected_slot = (sub.wechat_clone_slot or "primary").strip() or "primary"
+    if find_dual_app_choice(obs_dict, clone_slot=expected_slot) is not None:
+        raise ValueError("DUAL_APP_CHOOSER_VISIBLE: 检测到系统分身选择器，无法确认当前已打开的可信主微信，保留待核对状态")
+
     obs_pkg = str(obs_dict.get("pkg") or obs_dict.get("package") or "").strip()
     if obs_pkg != WECHAT_PACKAGE:
         raise ValueError(f"RECONCILE_WRONG_APP: 当前前台应用（{obs_pkg or 'unknown'}）不是微信主程序，无法确认未读状态")
@@ -2444,7 +2450,6 @@ def validate_reconcile_home_observation(
     if not is_wechat_home_list(obs_dict):
         raise ValueError("RECONCILE_WRONG_SCREEN: 当前界面不是微信主会话列表页，无法确认未读状态")
 
-    expected_slot = (sub.wechat_clone_slot or "primary").strip() or "primary"
     expected_wxid = (sub.wechat_id or "").strip()
     expected_wxname = (sub.wechat_account_name or "").strip()
     dev_id = (sub.bound_device_id or "").strip()

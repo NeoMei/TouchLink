@@ -5,6 +5,7 @@ from collections import deque
 import csv
 import io
 import json
+import re
 import time
 from typing import Any
 
@@ -36,6 +37,7 @@ from app.db.models import (
 )
 from app.services.wechat_cs_channel import (
     RESERVED_CHANNEL_CAPABILITIES,
+    WECHAT_PACKAGE,
     append_channel_event,
     apply_customer_takeover_or_release,
     cancel_stale_outbound_for_binding,
@@ -74,6 +76,7 @@ from app.services.wechat_cs_superbots import (
 )
 from app.services.wechat_ui_locator import (
     device_exec_lock,
+    find_dual_app_choice,
     find_unread_candidates_from_a11y,
     unwrap_observation,
 )
@@ -2638,6 +2641,49 @@ class ChannelReconcileRequest(BaseModel):
     include_screenshot: bool = False
 
 
+_SAFE_RECONCILE_PASSTHROUGH_CODES = frozenset({
+    "DUAL_APP_CHOOSER_VISIBLE",
+    "WS_SESSION_CHANGED",
+    "BINDING_VERSION_MISMATCH",
+    "CLONE_SLOT_MISMATCH",
+    "IN_APP_ACCOUNT_SWITCHED",
+    "ACCOUNT_SLOT_MISSING",
+    "WECHAT_PRIMARY_UNVERIFIED",
+    "DEVICE_OFFLINE",
+    "DEVICE_UNBOUND",
+    "DEVICE_OWNERSHIP_MISMATCH",
+    "SUBSCRIPTION_INACTIVE",
+    "IDENTITY_UNKNOWN",
+    "CHANNEL_NOT_ENABLED",
+    "RECONCILE_EMPTY_UI_TREE",
+    "RECONCILE_WRONG_APP",
+    "RECONCILE_WRONG_SCREEN",
+    "DEVICE_BUSY",
+})
+
+
+def _safe_reconcile_error_detail(raw_msg: str) -> str:
+    raw = str(raw_msg or "").strip()
+    code, _, msg = raw.partition(":")
+    code = code.strip()
+    if code == "IN_APP_ACCOUNT_SWITCHED":
+        return "IN_APP_ACCOUNT_SWITCHED: 检测到应用内微信账号与绑定客服不符，已阻断未读核对"
+    if code == "CLONE_SLOT_MISMATCH":
+        return "CLONE_SLOT_MISMATCH: 当前微信分身槽位与绑定槽位不符，禁止跨分身核对"
+    if code == "RECONCILE_WRONG_APP":
+        return "RECONCILE_WRONG_APP: 当前前台应用不是微信主程序，无法确认未读状态"
+    if code in _SAFE_RECONCILE_PASSTHROUGH_CODES:
+        clean_msg = msg.strip().replace("\r", " ").replace("\n", " ")[:240]
+        return f"{code}: {clean_msg}" if clean_msg else code
+    if code == "DEVICE_RPC_ERROR":
+        return "DEVICE_RPC_ERROR: 设备通信或快照采集异常，未能完成核对"
+    if re.fullmatch(r"[A-Z][A-Z0-9_]{2,48}", code) and (
+        code.startswith("RECONCILE_") or code.startswith("ACTION_") or code.startswith("APP_")
+    ):
+        return f"{code}: 设备未能确认或拉起绑定主微信列表，保留待核对状态"
+    return "DEVICE_EXEC_ERROR: 设备执行阶段异常，保留待核对状态"
+
+
 @router.post("/api/v1/services/wechat-cs/channel/reconcile")
 async def reconcile_wechat_cs_channel_unread(
     req: ChannelReconcileRequest,
@@ -2667,39 +2713,134 @@ async def reconcile_wechat_cs_channel_unread(
     expected_slot = (fresh.wechat_clone_slot or "primary").strip() or "primary"
     expected_wxid = (fresh.wechat_id or "").strip()
     expected_wxname = (fresh.wechat_account_name or "").strip()
+
+    has_session_lookup = ws_hub is not None and hasattr(ws_hub, "get_session")
+    initial_sess = ws_hub.get_session(dev_id) if has_session_lookup else None
+    initial_ws_session_id = getattr(initial_sess, "ws_session_id", "") if initial_sess is not None else ""
+    if has_session_lookup and (
+        initial_sess is None
+        or not getattr(initial_sess, "registered", False)
+        or getattr(initial_sess, "closed", False)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=f"DEVICE_OFFLINE: 绑定客服手机 {dev_id} 当前离线，已暂停该账号收发（禁止改用其他在线手机）",
+        )
+
+    def _matches_expected_binding(sub_row: ServiceSubscription | None) -> bool:
+        if sub_row is None or sub_row.status != "active":
+            return False
+        exp = _as_utc(sub_row.expires_at)
+        if exp is not None and exp < utcnow():
+            return False
+        return (
+            (sub_row.bound_device_id or "").strip() == dev_id
+            and ((sub_row.wechat_clone_slot or "primary").strip() or "primary") == expected_slot
+            and int(sub_row.binding_version or 1) == expected_bv
+            and (sub_row.wechat_id or "").strip() == expected_wxid
+            and (sub_row.wechat_account_name or "").strip() == expected_wxname
+        )
+
+    def _assert_same_ws_session() -> None:
+        if not has_session_lookup:
+            return
+        cur_sess = ws_hub.get_session(dev_id)
+        if (
+            initial_sess is None
+            or cur_sess is not initial_sess
+            or getattr(cur_sess, "ws_session_id", "") != initial_ws_session_id
+            or not getattr(cur_sess, "registered", False)
+            or getattr(cur_sess, "closed", False)
+        ):
+            raise RuntimeError(
+                "WS_SESSION_CHANGED: 核对期间设备 WebSocket 会话已断开或重连，请重新核对"
+            )
+
+    async def _call_reconcile_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if initial_sess is not None:
+            return await ws_hub.call_rpc(dev_id, method, params, session=initial_sess)
+        return await ws_hub.call_rpc(dev_id, method, params)
+
     try:
         async with device_exec_lock.serial_hold(dev_id, f"reconcile:{fresh.id}"):
-            await open_wechat_and_handle_clone(
-                ws_hub,
-                dev_id,
-                expected_slot,
-                expected_wechat_id=expected_wxid,
-                expected_wechat_account_name=expected_wxname,
-            )
-            snap_raw = await ws_hub.call_rpc(
-                dev_id,
+            _assert_same_ws_session()
+            async with request.app.state.db.session_factory() as session:
+                locked_sub = await session.get(ServiceSubscription, fresh.id)
+                if not _matches_expected_binding(locked_sub):
+                    raise RuntimeError(
+                        "BINDING_VERSION_MISMATCH: 等待设备锁期间账号或绑定版本已变更，请重新核对"
+                    )
+                valid_locked, lock_err_code, lock_err_detail = await validate_bound_device_for_sub(
+                    session, ws_hub, locked_sub, require_identity=True
+                )
+                if not valid_locked:
+                    raise RuntimeError(f"{lock_err_code}: {lock_err_detail}")
+                dev_row = await session.get(Device, dev_id) if dev_id else dev_row
+
+            probe_raw = await _call_reconcile_rpc(
                 "observe.snapshot",
-                {"include_tree": True, "include_screenshot": req.include_screenshot, "som_overlay": False, "max_nodes": 120},
+                {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
             )
-    except (RuntimeError, RpcCallError) as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    obs_dict = unwrap_observation(snap_raw)
-    obs_dict = obs_dict if isinstance(obs_dict, dict) else {}
+            if isinstance(probe_raw, dict) and probe_raw.get("ok") is False:
+                raise RuntimeError("DEVICE_RPC_ERROR: 设备快照采集失败，未能完成核对")
+            probe_obs = unwrap_observation(probe_raw)
+            obs_dict = probe_obs if isinstance(probe_obs, dict) else {}
+
+            if find_dual_app_choice(obs_dict, clone_slot=expected_slot) is not None:
+                raise RuntimeError(
+                    "DUAL_APP_CHOOSER_VISIBLE: 检测到系统分身选择器，无法确认当前已打开的可信主微信，请先停留在绑定主微信后重试"
+                )
+
+            obs_pkg = str(obs_dict.get("pkg") or obs_dict.get("package") or "").strip()
+            obs_nodes = obs_dict.get("nodes")
+            has_nodes = isinstance(obs_nodes, list) and len(obs_nodes) > 0
+            is_explicit_non_wechat = bool(obs_pkg) and obs_pkg != WECHAT_PACKAGE and has_nodes
+            if is_explicit_non_wechat:
+                _assert_same_ws_session()
+                await open_wechat_and_handle_clone(
+                    ws_hub,
+                    dev_id,
+                    expected_slot,
+                    expected_wechat_id=expected_wxid,
+                    expected_wechat_account_name=expected_wxname,
+                    session=initial_sess,
+                )
+                _assert_same_ws_session()
+                snap_raw = await _call_reconcile_rpc(
+                    "observe.snapshot",
+                    {"include_tree": True, "include_screenshot": req.include_screenshot, "som_overlay": False, "max_nodes": 120},
+                )
+                if isinstance(snap_raw, dict) and snap_raw.get("ok") is False:
+                    raise RuntimeError("DEVICE_RPC_ERROR: 设备快照采集失败，未能完成核对")
+                obs_unwrapped = unwrap_observation(snap_raw)
+                obs_dict = obs_unwrapped if isinstance(obs_unwrapped, dict) else {}
+            _assert_same_ws_session()
+    except RpcCallError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="DEVICE_RPC_ERROR: 设备通信或快照采集异常，未能完成核对",
+        ) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=_safe_reconcile_error_detail(str(exc))) from exc
+
     async with request.app.state.db.session_factory() as session:
         db_sub = await session.get(ServiceSubscription, fresh.id)
-        if (
-            db_sub is None
-            or db_sub.status != "active"
-            or (db_sub.bound_device_id or "").strip() != dev_id
-            or ((db_sub.wechat_clone_slot or "primary").strip() or "primary") != expected_slot
-            or int(db_sub.binding_version or 1) != expected_bv
-            or (db_sub.wechat_id or "").strip() != expected_wxid
-            or (db_sub.wechat_account_name or "").strip() != expected_wxname
-        ):
+        if not _matches_expected_binding(db_sub):
             raise HTTPException(
                 status_code=409,
                 detail="BINDING_VERSION_MISMATCH: 核对期间账号或绑定版本已变更，请重新核对",
             )
+        assert db_sub is not None
+        valid_post, post_err_code, post_err_detail = await validate_bound_device_for_sub(
+            session, ws_hub, db_sub, require_identity=True
+        )
+        if not valid_post:
+            raise HTTPException(status_code=409, detail=f"{post_err_code}: {post_err_detail}")
+        dev_row = await session.get(Device, dev_id) if dev_id else dev_row
+        try:
+            _assert_same_ws_session()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=_safe_reconcile_error_detail(str(exc))) from exc
         try:
             items = await ingest_unread_candidates_from_obs(
                 session,
@@ -2711,7 +2852,7 @@ async def reconcile_wechat_cs_channel_unread(
                 require_account_proof=True,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(status_code=409, detail=_safe_reconcile_error_detail(str(exc))) from exc
         await session.commit()
         needs_unread_reconcile = bool(db_sub.needs_unread_reconcile)
     return {
