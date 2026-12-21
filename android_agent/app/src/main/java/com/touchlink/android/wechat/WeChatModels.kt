@@ -474,6 +474,7 @@ data class LiveReceptionStepResult(
     val contactSessionInvalidated: Boolean = false,
     val sessionToken: Long = 0L,
     val restoredFromCheckpoint: Boolean = false,
+    val debugDiagnostic: String = "",
 )
 
 data class ContactVerificationResult(

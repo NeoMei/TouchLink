@@ -3121,4 +3121,414 @@ class WeChatLiveReceptionTest {
         }
         assertTrue(threwFrameLimit)
     }
+
+    private fun prepareVerifiedOcrSession(
+        role: ContactVerificationRole,
+        primaryWechatId: String,
+        contactTitle: String,
+        contactWechatId: String,
+        verificationId: String,
+        subscriptionId: String,
+        baseTimeMs: Long,
+    ): Pair<GuardDecision, VerifiedContactSession> {
+        val guardDecision = GuardDecision(
+            allowed = true,
+            source = WeChatWindowSource.PRIMARY_VERIFIED,
+            activeCloneSlot = WeChatSlot.PRIMARY.wire,
+            observedWechatId = primaryWechatId,
+            inAppAccountVerified = true,
+        )
+        val contactSession = VerifiedContactSession(
+            verificationId = "v_$verificationId",
+            role = role,
+            stableContactId = contactWechatId,
+            displayTitle = contactTitle,
+            primaryWechatId = primaryWechatId,
+            chatWindowTitle = contactTitle,
+            sourceProof = SOURCE_PROOF_OCR_CONTACT_PROFILE,
+            serverVerificationId = verificationId,
+            subscriptionId = subscriptionId,
+            verifiedAtMs = baseTimeMs,
+            expiresAtMs = baseTimeMs + 600_000L,
+        )
+        return guardDecision to contactSession
+    }
+
+    private fun assertStrictLiveDiagFormatAndNoSensitiveText(
+        diag: String,
+        expectedPhase: String,
+        expectedOutcome: String,
+        expectedDetail: String,
+        forbiddenLiterals: List<String>,
+    ) {
+        assertEquals(
+            "LIVE_DIAG phase=$expectedPhase result=$expectedOutcome detail=$expectedDetail",
+            diag,
+        )
+        assertTrue(
+            Regex("^LIVE_DIAG phase=(BASELINE|STEP) result=(OK|REJECT) detail=[A-Z0-9_]+$").matches(diag)
+        )
+        for (secret in forbiddenLiterals) {
+            assertFalse("LIVE_DIAG leaked forbidden literal '$secret': $diag", diag.contains(secret))
+        }
+    }
+
+    @Test
+    fun testOcrLiveDiagBaselineAndStepCoversUncertainCategoriesWithZeroEnqueueOnReject() {
+        val (guardDec, sess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_diag_01",
+            contactTitle = "诊断客户甲",
+            contactWechatId = "wxid_diag_cust_a",
+            verificationId = "cv_diag_1",
+            subscriptionId = "sub_diag_1",
+            baseTimeMs = 1_766_500_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 501, nowMs = 1_766_500_000_500L)
+        val secrets = listOf(
+            "诊断客户甲",
+            "wxid_cs_diag_01",
+            "wxid_diag_cust_a",
+            "15:10",
+            "右气泡低置",
+            "居中验证提示",
+            "模糊方向文本",
+            "左气泡低置",
+            "正常入站消息",
+            "420",
+        )
+
+        val cases = listOf(
+            Triple(
+                "LOW_CONF_TIME_BAR",
+                "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                listOf(
+                    OcrLineBlock("诊断客户甲", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("15:10", intArrayOf(420, 175, 580, 210), confidence = 0.4f),
+                    OcrLineBlock("正常入站消息", intArrayOf(150, 240, 480, 285)),
+                    OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                ),
+            ),
+            Triple(
+                "RIGHT_SELF_LOW_CONF",
+                "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                listOf(
+                    OcrLineBlock("诊断客户甲", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("右气泡低置", intArrayOf(500, 320, 845, 365), confidence = 0.4f),
+                    OcrLineBlock("正常入站消息", intArrayOf(150, 240, 480, 285)),
+                    OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                ),
+            ),
+            Triple(
+                "CENTERED_NOTICE_UNCERTAIN",
+                "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                listOf(
+                    OcrLineBlock("诊断客户甲", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("居中验证提示", intArrayOf(320, 320, 680, 365), confidence = 0.4f),
+                    OcrLineBlock("正常入站消息", intArrayOf(150, 240, 480, 285)),
+                    OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                ),
+            ),
+            Triple(
+                "BUBBLE_SIDE_AMBIGUOUS",
+                "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                listOf(
+                    OcrLineBlock("诊断客户甲", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("模糊方向文本", intArrayOf(260, 320, 640, 365), confidence = 0.4f),
+                    OcrLineBlock("正常入站消息", intArrayOf(150, 240, 480, 285)),
+                    OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                ),
+            ),
+            Triple(
+                "LEFT_INBOUND_LOW_CONF",
+                "OCR_LOW_CONFIDENCE",
+                listOf(
+                    OcrLineBlock("诊断客户甲", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("左气泡低置", intArrayOf(150, 320, 480, 365), confidence = 0.4f),
+                    OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                ),
+            ),
+        )
+
+        // 1. BASELINE phase rejections
+        for ((expectedDetail, expectedErrorCode, blocks) in cases) {
+            val engine = WeChatLiveReceptionEngine()
+            val res = engine.enableFromOcr(
+                ocrBlocks = blocks,
+                input = obs,
+                guardDecision = guardDec,
+                contactSession = sess,
+                wsOnline = true,
+                screenUnlocked = true,
+                nowMs = obs.nowMs,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertEquals(expectedErrorCode, res.errorCode)
+            assertEquals(0, res.newlyQueuedCount)
+            assertEquals(0, engine.getPendingCount())
+            assertStrictLiveDiagFormatAndNoSensitiveText(
+                diag = res.debugDiagnostic,
+                expectedPhase = "BASELINE",
+                expectedOutcome = "REJECT",
+                expectedDetail = expectedDetail,
+                forbiddenLiterals = secrets,
+            )
+        }
+
+        // 2. Successful BASELINE -> STEP rejections -> Successful STEP
+        val live = WeChatLiveReceptionEngine()
+        val okBase = live.enableFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("诊断客户甲", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("初始清晰基线", intArrayOf(150, 220, 480, 265)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = obs,
+            guardDecision = guardDec,
+            contactSession = sess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, okBase.status)
+        assertEquals(0, live.getPendingCount())
+        assertStrictLiveDiagFormatAndNoSensitiveText(
+            diag = okBase.debugDiagnostic,
+            expectedPhase = "BASELINE",
+            expectedOutcome = "OK",
+            expectedDetail = "BASELINE_SET",
+            forbiddenLiterals = secrets,
+        )
+
+        for ((idx, caseTriple) in cases.withIndex()) {
+            val (expectedDetail, expectedErrorCode, blocks) = caseTriple
+            val stepRes = live.stepFromOcr(
+                ocrBlocks = blocks,
+                input = obs.copy(nowMs = obs.nowMs + (idx + 1) * 200L),
+                guardDecision = guardDec,
+                contactSession = sess,
+                wsOnline = true,
+                screenUnlocked = true,
+                nowMs = obs.nowMs + (idx + 1) * 200L,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.PAUSED, stepRes.status)
+            assertEquals(expectedErrorCode, stepRes.errorCode)
+            assertEquals(0, stepRes.newlyQueuedCount)
+            assertEquals(0, live.getPendingCount())
+            assertStrictLiveDiagFormatAndNoSensitiveText(
+                diag = stepRes.debugDiagnostic,
+                expectedPhase = "STEP",
+                expectedOutcome = "REJECT",
+                expectedDetail = expectedDetail,
+                forbiddenLiterals = secrets,
+            )
+        }
+
+        val okStep = live.stepFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("诊断客户甲", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("初始清晰基线", intArrayOf(150, 220, 480, 265)),
+                OcrLineBlock("正常入站消息", intArrayOf(150, 320, 480, 365)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = obs.copy(nowMs = obs.nowMs + 2_000L),
+            guardDecision = guardDec,
+            contactSession = sess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs + 2_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, okStep.status)
+        assertEquals(1, okStep.newlyQueuedCount)
+        assertEquals(1, live.getPendingCount())
+        assertStrictLiveDiagFormatAndNoSensitiveText(
+            diag = okStep.debugDiagnostic,
+            expectedPhase = "STEP",
+            expectedOutcome = "OK",
+            expectedDetail = "STEP_COLLECTED",
+            forbiddenLiterals = secrets,
+        )
+    }
+
+    @Test
+    fun testOcrLiveDiagManagerBoundaryUncertainInBaselineAndStepWithZeroEnqueue() {
+        val (guardDec, sess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.MANAGER,
+            primaryWechatId = "wxid_cs_diag_mgr",
+            contactTitle = "值班经理",
+            contactWechatId = "wxid_mgr_diag",
+            verificationId = "cv_diag_mgr_1",
+            subscriptionId = "sub_diag_mgr_1",
+            baseTimeMs = 1_766_510_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 502, nowMs = 1_766_510_000_500L)
+        val secrets = listOf("值班经理", "wxid_mgr_diag", "第一行经理指令", "第二行紧邻指令")
+        val ambiguousMgrBlocks = listOf(
+            OcrLineBlock("值班经理", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("第一行经理指令", intArrayOf(150, 290, 480, 335)),
+            OcrLineBlock("第二行紧邻指令", intArrayOf(150, 345, 480, 390)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+
+        val baseEngine = WeChatLiveReceptionEngine()
+        val baseReject = baseEngine.enableFromOcr(
+            ocrBlocks = ambiguousMgrBlocks,
+            input = obs,
+            guardDecision = guardDec,
+            contactSession = sess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.IDLE, baseReject.status)
+        assertEquals("OCR_BUBBLE_BOUNDARY_UNCERTAIN", baseReject.errorCode)
+        assertEquals(0, baseReject.newlyQueuedCount)
+        assertEquals(0, baseEngine.getPendingCount())
+        assertStrictLiveDiagFormatAndNoSensitiveText(
+            diag = baseReject.debugDiagnostic,
+            expectedPhase = "BASELINE",
+            expectedOutcome = "REJECT",
+            expectedDetail = "MANAGER_BOUNDARY_UNCERTAIN",
+            forbiddenLiterals = secrets,
+        )
+
+        val stepEngine = WeChatLiveReceptionEngine()
+        val baseOk = stepEngine.enableFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("值班经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("清晰经理基线", intArrayOf(150, 220, 480, 265)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = obs,
+            guardDecision = guardDec,
+            contactSession = sess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, baseOk.status)
+        val stepReject = stepEngine.stepFromOcr(
+            ocrBlocks = ambiguousMgrBlocks,
+            input = obs.copy(nowMs = obs.nowMs + 500L),
+            guardDecision = guardDec,
+            contactSession = sess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs + 500L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, stepReject.status)
+        assertEquals("OCR_BUBBLE_BOUNDARY_UNCERTAIN", stepReject.errorCode)
+        assertEquals(0, stepReject.newlyQueuedCount)
+        assertEquals(0, stepEngine.getPendingCount())
+        assertStrictLiveDiagFormatAndNoSensitiveText(
+            diag = stepReject.debugDiagnostic,
+            expectedPhase = "STEP",
+            expectedOutcome = "REJECT",
+            expectedDetail = "MANAGER_BOUNDARY_UNCERTAIN",
+            forbiddenLiterals = secrets,
+        )
+    }
+
+    @Test
+    fun testOcrLiveDiagStrippedInReleaseBuildAndPrechecksKeepRuntimeLogsClean() {
+        val live = WeChatLiveReceptionEngine()
+        assertEquals(
+            "",
+            live.formatLiveDiagLine(
+                WeChatLiveReceptionEngine.LiveDiagPhase.BASELINE,
+                WeChatLiveReceptionEngine.LiveDiagOutcome.REJECT,
+                WeChatLiveReceptionEngine.LiveDiagDetail.LOW_CONF_TIME_BAR,
+                debugEnabled = false,
+            ),
+        )
+        assertEquals(
+            "LIVE_DIAG phase=STEP result=REJECT detail=MANAGER_BOUNDARY_UNCERTAIN",
+            live.formatLiveDiagLine(
+                WeChatLiveReceptionEngine.LiveDiagPhase.STEP,
+                WeChatLiveReceptionEngine.LiveDiagOutcome.REJECT,
+                WeChatLiveReceptionEngine.LiveDiagDetail.MANAGER_BOUNDARY_UNCERTAIN,
+                debugEnabled = true,
+            ),
+        )
+
+        val (guardDec, sess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_diag_rel",
+            contactTitle = "保密客户",
+            contactWechatId = "wxid_secret_rel",
+            verificationId = "cv_diag_rel_1",
+            subscriptionId = "sub_diag_rel_1",
+            baseTimeMs = 1_766_520_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 503, nowMs = 1_766_520_000_500L)
+        val noConsent = live.enableFromOcr(
+            ocrBlocks = listOf(OcrLineBlock("保密客户", intArrayOf(380, 55, 620, 110))),
+            input = obs,
+            guardDecision = guardDec,
+            contactSession = sess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs,
+            explicitOneTimeUserConsent = false,
+        )
+        assertEquals("SCREEN_CONSENT_REQUIRED", noConsent.errorCode)
+        assertEquals(0, noConsent.newlyQueuedCount)
+        assertEquals(0, live.getPendingCount())
+        assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=CONSENT_REQUIRED", noConsent.debugDiagnostic)
+
+        val parseRejected = live.enableFromOcr(
+            ocrBlocks = listOf(OcrLineBlock("普通群聊(12)", intArrayOf(380, 55, 620, 110))),
+            input = obs,
+            guardDecision = guardDec,
+            contactSession = sess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals("GROUP_CHAT_FORBIDDEN", parseRejected.errorCode)
+        assertEquals(0, live.getPendingCount())
+        assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=PARSE_REJECTED", parseRejected.debugDiagnostic)
+    }
+
+    @Test
+    fun testIsolationControllerOcrLiveDiagRuntimePathLogsClosedSetOnly() {
+        val controller = WeChatIsolationController
+        controller.liveEngine.resetSession("test_reset")
+        AgentRuntime.clearLogs()
+        try {
+            val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 504, nowMs = 1_766_530_000_000L)
+            val guardDec = controller.engine.checkScreenshotAllowed(obs.nowMs)
+            val res = controller.enableLiveReceptionFromOcr(
+                ocrBlocks = listOf(
+                    OcrLineBlock("未核实隐私客户", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("私密原文消息", intArrayOf(150, 240, 480, 285)),
+                    OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                ),
+                windowInput = obs,
+                guardDecision = guardDec,
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = false,
+            )
+            assertEquals("SCREEN_CONSENT_REQUIRED", res.errorCode)
+            assertEquals(0, res.newlyQueuedCount)
+            assertEquals(0, controller.liveEngine.getPendingCount())
+            assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=CONSENT_REQUIRED", res.debugDiagnostic)
+
+            val liveLogs = AgentRuntime.logs.value.filter { it.tag == "LIVE" }
+            assertTrue(liveLogs.any { it.message == "LIVE_DIAG phase=BASELINE result=REJECT detail=CONSENT_REQUIRED" })
+            assertTrue(liveLogs.none { it.message.contains("未核实隐私客户") || it.message.contains("私密原文消息") })
+        } finally {
+            controller.liveEngine.resetSession("test_cleanup")
+            AgentRuntime.clearLogs()
+        }
+    }
 }

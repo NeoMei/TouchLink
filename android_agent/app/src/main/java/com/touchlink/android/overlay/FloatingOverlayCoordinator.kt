@@ -226,6 +226,10 @@ class FloatingOverlayCoordinator {
             return "界面文本受限，改用单次识字"
         }
 
+        if (code.isEmpty() && body.contains("检测到消息气泡与系统通知")) {
+            return "气泡不清，调整后重试"
+        }
+
         return null
     }
 
@@ -360,9 +364,16 @@ class FloatingOverlayCoordinator {
             "OCR_CONSENT_TIMEOUT" to "授权超时，请重试",
             "MEDIA_PROJECTION_UNAVAILABLE" to "录屏授权初始化失败",
             "OCR_RECOGNITION_FAILED" to "本机识字失败，请重试",
+            "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN" to "气泡不清，调整后重试",
+            "OCR_BUBBLE_BOUNDARY_UNCERTAIN" to "气泡边界不清，请重试",
         )
 
         private val BARE_CODE_HINTS = mapOf(
+            "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN" to "气泡不清，调整后重试",
+            "OCR_BUBBLE_BOUNDARY_UNCERTAIN" to "气泡边界不清，请重试",
+            "CHAT_CONTACT_MISMATCH" to "非已核联系人私聊",
+            "CHAT_CONTACT_CHANGED" to "聊天对象已切换，请重验",
+            "LIVE_NOT_ACTIVE" to "请先开启实时接待",
             "CONTACT_UNVERIFIED" to "请先核验联系人",
             "STABLE_CONTACT_UNVERIFIED" to "请先核验联系人",
             "VERIFICATION_NOT_STARTED" to "请先核验联系人",
