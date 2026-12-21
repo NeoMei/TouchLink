@@ -1,3 +1,5 @@
+import { sanitizeUserMessage } from './formatters'
+
 export interface AuthConfig {
   unihub_enabled: boolean
   web_sso_enabled: boolean
@@ -551,7 +553,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (resp.status === 401) {
       setToken('')
     }
-    throw new Error(data.detail || data.message || `HTTP ${resp.status}`)
+    const rawMsg = data.detail || data.message || `HTTP ${resp.status}`
+    throw new Error(sanitizeUserMessage(rawMsg) || `HTTP ${resp.status}`)
   }
   return data as T
 }

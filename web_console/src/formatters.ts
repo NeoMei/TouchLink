@@ -84,3 +84,32 @@ export function fmtTime(iso: string | null | undefined): string {
     return iso.slice(0, 16).replace('T', ' ')
   }
 }
+
+export function sanitizeUserMessage(raw: string | null | undefined): string {
+  const msg = (raw || '').trim()
+  if (!msg) return ''
+  if (/not configured|credentials missing|UNIHUB_[A-Z0-9_]+/i.test(msg)) {
+    return '灵指账号服务暂未就绪，请稍后重试或联系管理员'
+  }
+  if (/token does not match current TouchLink user/i.test(msg)) {
+    return '当前账号会话已变更，请重新登录灵指账号'
+  }
+  if (/device session missing user\.id|exchange response missing userId/i.test(msg)) {
+    return '账号会话校验失败，请重新登录灵指账号'
+  }
+  if (/Invalid or expired.*login state/i.test(msg)) {
+    return '登录状态已失效，请重新登录'
+  }
+  if (/dev-topup is disabled in prod/i.test(msg)) {
+    return '生产环境不支持演示充值，请在灵指商城完成扫码支付'
+  }
+  if (/请使用\s*TouchLink\s*重新登录\s*UniHub/i.test(msg)) {
+    return '请重新登录灵指账号'
+  }
+  return msg
+    .replace(/https?:\/\/[^\s]*unihub[^\s]*/gi, '灵指账号服务')
+    .replace(/归一\s*[（(]?\s*UniHub\s*[）)]?/gi, '灵指账号')
+    .replace(/unihub(?:\.[a-z0-9.-]+)*/gi, '灵指账号')
+    .replace(/归一/g, '灵指')
+    .trim()
+}

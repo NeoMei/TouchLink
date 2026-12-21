@@ -7,7 +7,6 @@ import {
   Bot,
   CheckCircle2,
   Cpu,
-  ExternalLink,
   Layers,
   LogOut,
   Pause,
@@ -47,6 +46,7 @@ import {
   fmtTime,
   LEDGER_TYPE_LABEL,
   ROLE_LABEL,
+  sanitizeUserMessage,
   SOURCE_TYPE_LABEL,
   VERIFY_LABEL,
   VISIBILITY_LABEL,
@@ -265,31 +265,6 @@ export default function App() {
     }
   }, [user?.id, section, bountyScope])
 
-  const handleUniHubLogin = async (intent: 'login' | 'register' = 'login') => {
-    setLoginErr('')
-    try {
-      const p = new URLSearchParams(window.location.search)
-      p.delete('token')
-      p.delete('device_code')
-      p.delete('channel_token')
-      p.delete('mcp_token')
-      if (superbotsCode && !p.get('superbots_code')) {
-        p.set('section', 'wechat_cs')
-        p.set('superbots_code', superbotsCode)
-      }
-      if (managerSubscriptionId && !p.get('manager_subscription')) {
-        p.set('section', 'wechat_cs')
-        p.set('manager_subscription', managerSubscriptionId)
-      }
-      const qs = p.toString()
-      const returnTo = qs ? `${window.location.pathname}?${qs}` : window.location.pathname || '/console'
-      const { login_url } = await api.unihubLoginUrl(intent, returnTo)
-      window.location.href = login_url
-    } catch (e: any) {
-      setLoginErr(e.message || '无法发起 UniHub 登录')
-    }
-  }
-
   const handleUniHubNativeLogin = async () => {
     setLoginErr('')
     setUhBusy(true)
@@ -303,7 +278,7 @@ export default function App() {
       setUser(res.user)
       setWallet(res.wallet)
     } catch (e: any) {
-      setLoginErr(e.message || 'UniHub 登录失败')
+      setLoginErr(sanitizeUserMessage(e.message) || '灵指登录失败，请检查账号或验证码')
     } finally {
       setUhBusy(false)
     }
@@ -317,7 +292,7 @@ export default function App() {
       setUhVerifId(res.verificationId)
       notify('验证码已发送，请查收')
     } catch (e: any) {
-      setLoginErr(e.message || '发送验证码失败')
+      setLoginErr(sanitizeUserMessage(e.message) || '发送验证码失败')
     } finally {
       setUhBusy(false)
     }
@@ -331,7 +306,7 @@ export default function App() {
       setUser(res.user)
       setWallet(res.wallet)
     } catch (e: any) {
-      setLoginErr(e.message || '演示登录失败')
+      setLoginErr(sanitizeUserMessage(e.message) || '演示登录失败')
     }
   }
 
@@ -373,7 +348,7 @@ export default function App() {
           <div className="max-w-lg space-y-6">
             <div className="inline-flex items-center gap-2 rounded-full border border-emerald-200 bg-white/80 px-3.5 py-1.5 text-xs font-medium text-emerald-700 shadow-xs backdrop-blur">
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              Server 中枢已就绪 · 已接入 UniHub 统一账号与结算
+              Server 中枢已就绪 · 统一账号与托管结算
             </div>
             <h1 className="text-4xl font-bold leading-tight tracking-tight text-slate-900">
               把每一次手机操作，
@@ -390,7 +365,7 @@ export default function App() {
               {[
                 { title: '软硬双驱防风控', desc: 'ESP32 物理触控兜底' },
                 { title: '示教录制即蓝图', desc: '操作一遍自动编译' },
-                { title: 'UniHub 托管结算', desc: '复式记账秒领赏金' },
+                { title: '双式托管结算', desc: '复式记账秒领赏金' },
               ].map((f) => (
                 <div key={f.title} className="rounded-2xl border border-white/80 bg-white/75 p-3.5 shadow-xs backdrop-blur">
                   <div className="text-xs font-semibold text-slate-900">{f.title}</div>
@@ -413,7 +388,7 @@ export default function App() {
 
             <div className="mb-6">
               <h2 className="text-xl font-bold text-slate-900">欢迎回到灵指控制台</h2>
-              <p className="mt-1 text-xs text-slate-500">使用 UniHub 统一账号登录，自动同步钱包余额与设备池</p>
+              <p className="mt-1 text-xs text-slate-500">登录灵指账号，自动同步钱包余额与设备池</p>
               {superbotsCode && (
                 <div className="mt-3 rounded-2xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-xs text-emerald-900">
                   正在进行 SuperBots 微信客服授权（核对码 <code className="font-mono font-bold">{superbotsCode}</code>），登录后将自动进入确认界面。
@@ -451,7 +426,7 @@ export default function App() {
 
                 <div>
                   <label className="tl-label">
-                    {uhIdType === 'email' ? 'UniHub 邮箱' : 'UniHub 手机号'}
+                    {uhIdType === 'email' ? '邮箱账号' : '手机号'}
                   </label>
                   <input
                     value={uhIdentifier}
@@ -468,7 +443,7 @@ export default function App() {
                       type="password"
                       value={uhPassword}
                       onChange={(e) => setUhPassword(e.target.value)}
-                      placeholder="请输入 UniHub 登录密码"
+                      placeholder="请输入登录密码"
                       className="tl-input"
                     />
                   </div>
@@ -499,18 +474,9 @@ export default function App() {
                   className="tl-btn-brand flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm disabled:opacity-40"
                 >
                   <ShieldCheck className="h-4 w-4" />
-                  {uhBusy ? '正在验证身份...' : '登录 UniHub 账号'}
+                  {uhBusy ? '正在验证身份...' : '登录灵指账号'}
                 </button>
               </div>
-            )}
-
-            {authCfg?.web_sso_enabled && (
-              <button
-                onClick={() => handleUniHubLogin('login')}
-                className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white py-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-              >
-                <ExternalLink className="h-3.5 w-3.5" /> 前往 UniHub 门户页 SSO 登录
-              </button>
             )}
 
             {authCfg?.dev_login_enabled && (
@@ -708,7 +674,7 @@ export default function App() {
           <div className="min-w-0">
             <h2 className="text-lg font-bold tracking-tight text-slate-900">{activeNav?.label}</h2>
             <p className="truncate text-xs text-slate-400">
-              软硬双驱任务调度中枢 · 实时同步 UniHub 账号与托管账本
+              软硬双驱任务调度中枢 · 实时同步灵指账号与托管账本
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-2.5">
@@ -1346,7 +1312,7 @@ export default function App() {
             </div>
           )}
 
-          {/* ==================== 7. WALLET & UNIHUB RECHARGE ==================== */}
+          {/* ==================== 7. WALLET & STORE RECHARGE ==================== */}
           {section === 'wallet' && walletDetail && (
             <div className="space-y-6">
               {/* Executive Obsidian-Mint Jewel Asset Card on Light Canvas */}
