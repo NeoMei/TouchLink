@@ -580,6 +580,7 @@ object LocalScreenOcrCapture {
             projectionStopped = projectionStopped,
         )
         runCatching { Log.i(LOG_TAG, line) }
+        AgentRuntime.log("OCR", line)
     }
 
     suspend fun captureSingleFrameAndRecognize(

@@ -1,5 +1,7 @@
 package com.touchlink.android.wechat
 
+import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.agent.AgentRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -496,6 +498,88 @@ class LocalScreenOcrCaptureTest {
         assertNotNull(blockedRes)
         assertEquals("CLONE_WINDOW_FORBIDDEN", blockedRes!!.errorCode)
         assertEquals(1, emitted.size)
+    }
+
+    @Test
+    fun passiveProbeWithNoOsUserSignalPreservesTheLastExplicitOcrFailure() {
+        val controller = WeChatIsolationController
+        controller.engine.updateConfig(WeChatIsolationConfig(boundWechatId = "wxid_test_01"))
+        controller.engine.startContactVerificationFlow(ContactVerificationRole.CUSTOMER)
+        val emitted = mutableListOf<ContactVerificationResult>()
+        controller.setContactVerificationListener { emitted.add(it) }
+        val window = WindowObservationInput(
+            pkg = WECHAT_PACKAGE,
+            windowId = 42,
+            visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 42)),
+        )
+        AgentRuntime.setWechatVerification(false, "")
+        val failure = "OCR_NO_FRAME: 未收到屏幕画面"
+        AgentRuntime.setWechatContactVerifyStatus(failure)
+        val decision = controller.engine.onWindowObservation(window)
+        controller.onWeChatWindowEvaluated(window, decision, wsOnline = true, screenUnlocked = true)
+        assertFalse(decision.allowed)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", decision.errorCode)
+        assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+        assertEquals(failure, AgentRuntime.wechatContactVerifyStatus.value)
+        assertTrue(emitted.isEmpty())
+        // A real loss of previously verified identity still needs a new prompt.
+        AgentRuntime.setWechatVerification(true, "wxid_test_01")
+        controller.onWeChatWindowEvaluated(window, decision, wsOnline = true, screenUnlocked = true)
+        assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+        assertEquals("WECHAT_PRIMARY_UNVERIFIED", emitted.single().errorCode)
+        emitted.clear()
+        val mixed = window.copy(visibleWindows = window.visibleWindows + VisibleWindowMeta(pkg = "other.app"))
+        assertNotNull(controller.onPassiveContactVerificationStep(mixed))
+        assertFalse(controller.engine.checkScreenshotAllowed().allowed)
+        assertEquals(1, emitted.size)
+    }
+
+    @Test
+    fun partialTreeNeedsExplicitOcrOnlyForAnIsolatedUnverifiedWeChatWindow() {
+        val controller = WeChatIsolationController
+        val win = VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 42)
+        val partial = WindowObservationInput(
+            pkg = WECHAT_PACKAGE,
+            windowId = 42,
+            visibleWindows = listOf(win),
+            nodes = listOf(UiNodeSummary(
+                id = 1, cls = "TextView", res = "", text = "我", desc = "",
+                bounds = intArrayOf(750, 910, 950, 960), flags = emptyList(),
+            )),
+        )
+        val unknown = WeChatGuardEngine(WeChatIsolationConfig(boundWechatId = "wxid_test_01"))
+            .onWindowObservation(partial)
+        assertFalse(unknown.allowed)
+        assertTrue(controller.needsVerificationOcr(partial, unknown))
+        val verified = GuardDecision(allowed = true, source = WeChatWindowSource.PRIMARY_VERIFIED,
+            inAppAccountVerified = true)
+        assertFalse(controller.needsVerificationOcr(partial, verified))
+        assertTrue(controller.needsVerificationOcr(partial.copy(nodes = emptyList()), verified))
+        for (unsafe in listOf(
+            partial.copy(visibleWindows = listOf(win, win.copy(windowId = 99))),
+            partial.copy(visibleWindows = listOf(win.copy(rootReadable = false))),
+            partial.copy(visibleWindows = listOf(win.copy(windowId = 99))),
+            partial.copy(visibleWindows = listOf(win.copy(osWindowUserMatchPrimary = false))),
+            partial.copy(windowTitle = "微信(分身)"),
+            partial.copy(osWindowUserMatchPrimary = false),
+            partial.copy(pkg = "other.app"),
+        )) assertFalse(controller.needsVerificationOcr(unsafe, unknown))
+        for (code in listOf("IN_APP_ACCOUNT_SWITCH_UI", "IN_APP_ACCOUNT_SWITCHED", "MANAGER_INPUT_SOURCE_UNKNOWN")) {
+            assertFalse(controller.needsVerificationOcr(partial, unknown.copy(errorCode = code)))
+        }
+    }
+
+    @Test
+    fun verificationPromptsShowProgressOrSpecificFailureWithoutIdentity() {
+        fun prompt(step: String, code: String = "") = WeChatUiGuidance.verificationPrompt(
+            ContactVerificationResult(false, step, code, "wxid_test_01")
+        )
+        assertEquals("已核主号，去私聊核验", prompt("need_private_chat"))
+        assertEquals("点对方头像再核验", prompt("need_contact_profile"))
+        assertEquals("未读到我页账号", prompt("need_primary_me_tab", "OCR_ME_TAB_NOT_FOUND"))
+        assertEquals("识字不清，请重试", prompt("need_primary_me_tab", "OCR_LOW_CONFIDENCE"))
+        assertEquals("请切回绑定的主号", prompt("need_primary_me_tab", "IN_APP_ACCOUNT_SWITCHED"))
+        assertFalse(prompt("blocked", "BAD_INPUT").contains("wxid_test_01"))
     }
 
     @Test

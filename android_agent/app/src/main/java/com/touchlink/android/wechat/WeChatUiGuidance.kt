@@ -2,6 +2,25 @@ package com.touchlink.android.wechat
 
 internal object WeChatUiGuidance {
 
+    // The floating control has only one short subtitle. Describe the next
+    // action without interpolating names, account identifiers or chat text.
+    fun verificationPrompt(result: ContactVerificationResult): String = when (result.errorCode) {
+        "OCR_TEXT_EMPTY" -> "未读到文字，请重试"
+        "OCR_LOW_CONFIDENCE" -> "识字不清，请重试"
+        "OCR_ME_TAB_NOT_FOUND" -> "未读到我页账号"
+        "NOT_ME_TAB_SCREEN" -> "请打开主微信我页"
+        "IN_APP_ACCOUNT_SWITCHED", "WECHAT_ACCOUNT_CHANGED" -> "请切回绑定的主号"
+        "CHAT_TITLE_MISMATCH" -> "请打开指定私聊"
+        "NOT_CONTACT_PROFILE_PAGE" -> "请打开对方资料"
+        "WECHAT_ID_UNCONFIGURED" -> "请先绑定主微信"
+        "" -> when (result.step) {
+            "need_private_chat" -> "已核主号，去私聊核验"
+            "need_contact_profile" -> "点对方头像再核验"
+            else -> WeChatPrivacySanitizer.redactStrictWeChatMessage(result.reasonZh)
+        }
+        else -> "${result.errorCode}: ${WeChatPrivacySanitizer.redactStrictWeChatMessage(result.reasonZh)}"
+    }
+
     fun managedCardTitle(
         wechatPrimaryVerified: Boolean,
         wechatContactVerified: Boolean,
