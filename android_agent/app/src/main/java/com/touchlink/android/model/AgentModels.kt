@@ -26,16 +26,46 @@ fun appForAuthority(origin: String, configured: String): String =
     if (origin.trim().trimEnd('/').equals(UNIHUB_ORIGIN, ignoreCase = true)) TOUCHLINK_APP_ID
     else configured.trim()
 
-private val UNIHUB_URL_REGEX = Regex("https?://\\S*unihub\\S*", RegexOption.IGNORE_CASE)
-private val UNIHUB_GUIVI_REGEX = Regex("归一\\s*[（(]?\\s*UniHub\\s*[）)]?", RegexOption.IGNORE_CASE)
-private val UNIHUB_WORD_REGEX = Regex("unihub(?:\\.[a-z0-9.-]+)*", RegexOption.IGNORE_CASE)
-private val UNIHUB_ENV_REGEX = Regex("UNIHUB_[A-Z0-9_]+", RegexOption.IGNORE_CASE)
+private val UNIHUB_URL_REGEX = Regex(
+    "https?://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]*uni[ ._-]*hub[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]*",
+    RegexOption.IGNORE_CASE,
+)
+private val UNIHUB_GUIVI_REGEX = Regex("归一\\s*[（(]?\\s*uni[ ._-]*hub\\s*[）)]?", RegexOption.IGNORE_CASE)
+private val UNIHUB_WORD_REGEX = Regex("uni[ ._-]*hub(?:\\.[a-z0-9.-]+)*", RegexOption.IGNORE_CASE)
+private val CONFIG_ERR_REGEX = Regex(
+    "not configured|credentials missing|unihub_not_configured|unihub_origin|unihub_app_id|unihub_client_secret",
+    RegexOption.IGNORE_CASE,
+)
+private val CODE_PREFIX_REGEX = Regex("^([A-Za-z][A-Za-z0-9_]{2,})\\s*[:：\\-]\\s*(.+)$")
+private val SNAKE_CODE_REGEX = Regex("\\b[A-Za-z0-9]+_[A-Za-z0-9_]+\\b")
+private val ERROR_CODE_FALLBACKS: List<Pair<Regex, String>> = listOf(
+    Regex("auth_expired|token_expired|expired_token|session_expired|unauthorized|invalid_token", RegexOption.IGNORE_CASE) to "登录状态已过期，请重新登录",
+    Regex("insufficient_credits|insufficient_balance|balance_insufficient|quota_exceeded", RegexOption.IGNORE_CASE) to "账户余额不足，请先充值",
+    Regex("invalid_credentials|wrong_password|bad_credentials", RegexOption.IGNORE_CASE) to "账号或密码错误，请核对后重试",
+    Regex("code_expired|verification_expired", RegexOption.IGNORE_CASE) to "验证码已过期，请重新获取",
+    Regex("invalid_code|code_invalid|wrong_code", RegexOption.IGNORE_CASE) to "验证码错误，请核对后重试",
+    Regex("rate_limited|too_many_requests", RegexOption.IGNORE_CASE) to "请求过于频繁，请稍后重试",
+    Regex("mfa_required", RegexOption.IGNORE_CASE) to "该账号开启了两步验证，请使用验证码或网页完成验证",
+    Regex("account_required", RegexOption.IGNORE_CASE) to "请确认个人账号后重试登录",
+    Regex("config_missing|not_configured", RegexOption.IGNORE_CASE) to "灵指账号服务暂未就绪，请联系管理员",
+    Regex("user_not_found|account_not_found", RegexOption.IGNORE_CASE) to "账号不存在，请检查后重试",
+)
+
+fun formatAuthStatusError(status: String?): String = when (status?.trim()?.lowercase()) {
+    "mfa_required" -> "该账号开启了两步验证(MFA)，请使用网页端或验证码完成验证"
+    "account_required" -> "请确认个人账号后重试登录"
+    "code_expired", "expired" -> "验证码已过期，请重新获取"
+    "invalid_code", "code_invalid" -> "验证码错误，请核对后重试"
+    "locked", "disabled", "suspended" -> "账号状态受限，请联系管理员"
+    "pending", "challenge_required" -> "登录尚未完成，请按提示完成验证后重试"
+    else -> "灵指登录未完成，请检查账号状态后重试"
+}
 
 fun sanitizePlatformErrorMessage(raw: String?): String {
-    val msg = raw?.trim().orEmpty()
+    var msg = raw?.trim().orEmpty()
     if (msg.isEmpty()) return ""
     val lower = msg.lowercase()
-    if ("not configured" in lower || "credentials missing" in lower || UNIHUB_ENV_REGEX.containsMatchIn(msg)) {
+    if (CONFIG_ERR_REGEX.containsMatchIn(msg)) {
         return "灵指账号服务暂未就绪，请稍后重试"
     }
     if ("token does not match current touchlink user" in lower) {
@@ -47,12 +77,34 @@ fun sanitizePlatformErrorMessage(raw: String?): String {
     if ("请使用" in msg && "touchlink" in lower && "unihub" in lower) {
         return "请重新登录灵指账号"
     }
-    return msg
-        .let { UNIHUB_URL_REGEX.replace(it, "灵指账号服务") }
-        .let { UNIHUB_GUIVI_REGEX.replace(it, "灵指账号") }
-        .let { UNIHUB_WORD_REGEX.replace(it, "灵指账号") }
-        .replace("归一", "灵指")
-        .trim()
+
+    msg = UNIHUB_URL_REGEX.replace(msg) { m ->
+        val trailing = Regex("[:,.;!?]+$").find(m.value)?.value.orEmpty()
+        "灵指账号服务$trailing"
+    }
+
+    val prefixMatch = CODE_PREFIX_REGEX.matchEntire(msg)
+    if (prefixMatch != null && '_' in prefixMatch.groupValues[1]) {
+        val code = prefixMatch.groupValues[1]
+        val rest = prefixMatch.groupValues[2].trim()
+        if (rest.isNotEmpty() && !Regex("^[A-Za-z0-9_]+$").matches(rest)) {
+            msg = rest
+        } else {
+            return ERROR_CODE_FALLBACKS.firstOrNull { (re, _) ->
+                re.containsMatchIn(code) || re.containsMatchIn(rest)
+            }?.second ?: "灵指账号服务请求失败，请稍后重试"
+        }
+    } else if (Regex("^[A-Za-z][A-Za-z0-9_]+$").matches(msg) && '_' in msg) {
+        return ERROR_CODE_FALLBACKS.firstOrNull { (re, _) -> re.containsMatchIn(msg) }?.second
+            ?: "灵指账号服务请求失败，请稍后重试"
+    }
+
+    msg = SNAKE_CODE_REGEX.replace(msg, "").trim()
+    msg = UNIHUB_GUIVI_REGEX.replace(msg, "灵指账号")
+    msg = UNIHUB_WORD_REGEX.replace(msg, "灵指账号")
+    msg = msg.replace("归一", "灵指")
+    msg = msg.replace(Regex("^[:：\\-\\s]+"), "").replace(Regex("\\s{2,}"), " ").trim()
+    return msg.ifEmpty { "灵指账号服务请求失败，请稍后重试" }
 }
 
 data class AgentSettings(
