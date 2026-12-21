@@ -224,4 +224,146 @@ class WeChatConsentProgressTest {
         assertEquals("WINDOW_CONTEXT_CHANGED", result.errorCode)
         assertFalse(guard.isOcrPrimaryVerified())
     }
+
+    @Test
+    fun asyncConsentOverlapAndReturningWeChatWithClosingRegisteredWindowsRestoreWithoutWeakeningGuards() {
+        val ownMeta = VisibleWindowMeta(
+            pkg = "com.touchlink.android",
+            windowId = 24,
+            isActive = false,
+            isFocused = false,
+            rootReadable = true,
+        )
+        val dlgMeta = VisibleWindowMeta(
+            pkg = "com.android.systemui",
+            windowId = 26,
+            isActive = true,
+            isFocused = true,
+            rootReadable = true,
+        )
+        val closingDlg = VisibleWindowMeta(windowId = 26, rootReadable = false)
+
+        // 1) Bridge -> System dialog over [sys(26), closingOwn(24), wechat(23)] -> returning [wechat(23), closingDlg(26)] -> clean [wechat(23)].
+        val guard = beforePrompt()
+        guard.foreground(bridge.copy(visibleWindows = listOf(ownMeta, wechat)))
+        assertEquals(
+            WeChatGuardEngine.OcrConsentTransitionStage.SUSPENDED_BRIDGE,
+            guard.lastOcrConsentTransitionStage(),
+        )
+        assertEquals(
+            WeChatGuardEngine.OcrConsentWindowOwnership.REGISTERED_BRIDGE_AND_PRIMARY,
+            guard.lastOcrConsentWindowOwnership(),
+        )
+
+        // System dialog with OEM screen-share controls (no title) + detaching registered bridge + primary chat.
+        guard.onForegroundOrWindowChanged(
+            pkg = dlgMeta.pkg,
+            activity = "com.android.systemui.media.ShareHostActivity",
+            windowId = dlgMeta.windowId,
+            nowMs = 11_600L,
+            visibleWindows = listOf(dlgMeta, closing, wechat),
+            projectionControlsPresent = true,
+        )
+        assertEquals(
+            WeChatGuardEngine.OcrConsentTransitionStage.SUSPENDED_SYSTEM_PROMPT,
+            guard.lastOcrConsentTransitionStage(),
+        )
+        assertEquals(
+            WeChatGuardEngine.OcrConsentWindowOwnership.CONFIRMED_SYSTEM_WITH_CLOSING_BRIDGE,
+            guard.lastOcrConsentWindowOwnership(),
+        )
+
+        // All 3 readable windows present simultaneously ([sys(26), own(24), wechat(23)]) on TYPE_WINDOWS_CHANGED.
+        guard.onWindowObservation(
+            WindowObservationInput(
+                pkg = dlgMeta.pkg,
+                windowId = dlgMeta.windowId,
+                nowMs = 11_700L,
+                visibleWindows = listOf(dlgMeta, ownMeta, wechat),
+            )
+        )
+        assertTrue(guard.hasActiveOcrConsentSuspension(11_750L))
+        assertFalse(guard.isOcrPrimaryVerified())
+        assertFalse(guard.checkScreenshotAllowed(11_750L).allowed)
+
+        // Original primary WeChat reappears BEFORE closing registered bridge(24) & dialog(26) finish vanishing.
+        for (closingWindows in listOf(
+            listOf(wechat, closing),
+            listOf(wechat, closingDlg),
+            listOf(wechat, closing, closingDlg),
+            listOf(wechat, dlgMeta.copy(isFocused = false, isActive = false)),
+        )) {
+            val returningDecision = guard.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = ".ui.LauncherUI",
+                    windowId = 23,
+                    nowMs = 12_000L,
+                    visibleWindows = closingWindows,
+                    nodes = listOf(com.touchlink.android.a11y.UiNodeSummary(1, "TextView", "", "林女士", "", intArrayOf(100, 100, 400, 160), emptyList())),
+                )
+            )
+            assertFalse(returningDecision.allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", returningDecision.errorCode)
+            assertEquals(
+                WeChatGuardEngine.OcrConsentTransitionStage.SUSPENDED_RETURNING,
+                guard.lastOcrConsentTransitionStage(),
+            )
+            assertEquals(
+                WeChatGuardEngine.OcrConsentWindowOwnership.PRIMARY_WITH_CLOSING_REGISTERED,
+                guard.lastOcrConsentWindowOwnership(),
+            )
+            assertFalse(guard.isOcrPrimaryVerified())
+            assertFalse(guard.checkActionAllowed(org.json.JSONObject().put("type", "click"), 12_050L).allowed)
+        }
+
+        // Previously confirmed dialog window (26) remains recognized even after intermediate WeChat passive observation.
+        guard.onWindowObservation(
+            WindowObservationInput(
+                pkg = dlgMeta.pkg,
+                windowId = dlgMeta.windowId,
+                nowMs = 12_100L,
+                visibleWindows = listOf(dlgMeta, wechat),
+            )
+        )
+        assertTrue(guard.hasActiveOcrConsentSuspension(12_150L))
+
+        guard.resumeChat()
+        assertEquals(WeChatGuardEngine.OcrConsentTransitionStage.RESTORED, guard.lastOcrConsentTransitionStage())
+        assertEquals(WeChatGuardEngine.OcrConsentWindowOwnership.PRIMARY_SOLE_READABLE, guard.lastOcrConsentWindowOwnership())
+        assertEquals("stage=RESTORED ownership=PRIMARY_SOLE_READABLE reason=OK", guard.lastOcrConsentDiagnosticSummary())
+
+        // Negative controls: unregistered closing window alongside WeChat or changed WeChat ID must NEVER survive.
+        val unregistered = beforePrompt()
+        unregistered.foreground(bridge.copy(visibleWindows = listOf(ownMeta, wechat)))
+        unregistered.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowId = 23,
+                nowMs = 12_000L,
+                visibleWindows = listOf(wechat, closing.copy(windowId = 99)),
+            )
+        )
+        assertFalse(unregistered.hasActiveOcrConsentSuspension(12_100L))
+        assertEquals(
+            WeChatGuardEngine.OcrConsentWindowOwnership.UNREGISTERED_UNREADABLE,
+            unregistered.lastOcrConsentWindowOwnership(),
+        )
+        val diag = unregistered.lastOcrConsentDiagnosticSummary()
+        assertFalse(diag.contains("wxid"))
+        assertFalse(diag.contains("23"))
+        assertFalse(diag.contains("com."))
+
+        val wrongWxReturn = beforePrompt()
+        wrongWxReturn.foreground(bridge.copy(visibleWindows = listOf(ownMeta, wechat)))
+        wrongWxReturn.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowId = 44,
+                nowMs = 12_000L,
+                visibleWindows = listOf(wechat.copy(windowId = 44), closing),
+            )
+        )
+        assertFalse(wrongWxReturn.hasActiveOcrConsentSuspension(12_100L))
+    }
 }
