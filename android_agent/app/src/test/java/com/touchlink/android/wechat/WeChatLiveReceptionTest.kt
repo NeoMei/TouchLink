@@ -4416,4 +4416,189 @@ class WeChatLiveReceptionTest {
             }
         }
     }
+
+    @Test
+    fun testComplexPhotoTexturesAndInternalLightBandsReconstructWithoutMergingAcrossCleanGaps() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_media_tex",
+            contactTitle = "纹理客户",
+            contactWechatId = "wxid_cust_media_tex",
+            verificationId = "cv_media_tex_1",
+            subscriptionId = "sub_media_tex_1",
+            baseTimeMs = 1_766_800_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 602, nowMs = 1_766_800_001_000L)
+        val canvas = 0xFFEDEDED.toInt()
+        val inputRgb = 0xFFF7F7F7.toInt()
+        val avatarRect = SyntheticRect(32, 1512, 109, 109, 0xFF3A7BD5.toInt(), 0xFF9AC4F8.toInt())
+
+        val headerOnlyBlocks = listOf(
+            OcrLineBlock("纹理客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+
+        // 1. Scattered light texture inside media (canvas-like speckles/streaks)
+        val scatteredPixels: (Int, Int) -> Int = { px, py ->
+            when {
+                py >= 2090 -> inputRgb
+                avatarRect.contains(px, py) -> avatarRect.colorAt(px, py)
+                px in 171 until 471 && py in 1512 until 2052 -> {
+                    val onBorder = px < 180 || px >= 462 || py < 1521 || py >= 2043
+                    val textured = ((px * 7 + py * 13) % 11) < 5
+                    if (onBorder || textured) 0xFF34495E.toInt() else canvas
+                }
+                else -> canvas
+            }
+        }
+
+        // 2. Near-bottom light horizontal band with solid vertical side borders (70px band matching canvas)
+        val lightBandPixels: (Int, Int) -> Int = { px, py ->
+            when {
+                py >= 2090 -> inputRgb
+                avatarRect.contains(px, py) -> avatarRect.colorAt(px, py)
+                px in 171 until 471 && py in 1512 until 2052 -> {
+                    val inNearBottomBand = py in 1920..1990 && px in 182..459
+                    if (inNearBottomBand) canvas else 0xFF2C5F2D.toInt()
+                }
+                else -> canvas
+            }
+        }
+
+        // 3. Large internal light/white block inside media (covering middle 70% of interior)
+        val internalWhiteBlockPixels: (Int, Int) -> Int = { px, py ->
+            when {
+                py >= 2090 -> inputRgb
+                avatarRect.contains(px, py) -> avatarRect.colorAt(px, py)
+                px in 171 until 471 && py in 1512 until 2052 -> {
+                    val inWhiteBlock = px in 210..431 && py in 1620..1950
+                    if (inWhiteBlock) canvas else 0xFF5D4037.toInt()
+                }
+                else -> canvas
+            }
+        }
+
+        // 3b. Near-bottom light band with thin 3px vertical side borders & thin 5px bottom border
+        val thinBorderLightBandPixels: (Int, Int) -> Int = { px, py ->
+            when {
+                py >= 2090 -> inputRgb
+                avatarRect.contains(px, py) -> avatarRect.colorAt(px, py)
+                px in 171 until 471 && py in 1512 until 2052 -> {
+                    val inNearBottomBand = py in 2010..2046 && px in 174..467
+                    if (inNearBottomBand) canvas else 0xFF2C5F2D.toInt()
+                }
+                else -> canvas
+            }
+        }
+
+        for ((label, reader) in listOf(
+            "scattered_light" to scatteredPixels,
+            "near_bottom_light_band_with_vertical_sides" to lightBandPixels,
+            "thin_border_near_bottom_light_band" to thinBorderLightBandPixels,
+            "internal_white_block" to internalWhiteBlockPixels,
+        )) {
+            val directObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = headerOnlyBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = reader,
+            )
+            assertNotNull(label, directObs)
+            assertEquals(label, HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, directObs!!.status)
+            assertEquals(label, 1, directObs.candidateCount)
+            assertTrue(label, directObs.hasNeutralBottomWhitespace)
+            assertTrue(label, directObs.avatarBoundsPx[0] in 30..34)
+            assertTrue(label, directObs.avatarBoundsPx[1] in 1510..1514)
+            assertTrue(label, directObs.avatarBoundsPx[2] in 138..142)
+            assertTrue(label, directObs.avatarBoundsPx[3] in 1618..1622)
+            assertTrue(label, directObs.mediaBoundsPx[0] in 169..173)
+            assertTrue(label, directObs.mediaBoundsPx[1] in 1510..1514)
+            assertTrue(label, directObs.mediaBoundsPx[2] in 468..472)
+            assertTrue(label, directObs.mediaBoundsPx[3] in 2049..2053)
+
+            // Full baseline + append-one flow with blurred right history above
+            val flowBaseBlocks = listOf(
+                OcrLineBlock("纹理客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            )
+            val sampledBase = recognizeSyntheticChatFrame(flowBaseBlocks, pixelReader = reader)
+            val engine = WeChatLiveReceptionEngine()
+            val baseRes = engine.enableFromOcr(
+                sampledBase, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.ACTIVE, baseRes.status)
+            assertEquals(label, 0, baseRes.newlyQueuedCount)
+
+            val shift = -180
+            val shiftedReader: (Int, Int) -> Int = { px, py ->
+                when {
+                    py >= 2090 -> inputRgb
+                    px in 32 until 141 && py in 1920 until 2029 -> avatarRect.colorAt(px, py - 408)
+                    px in 171 until 560 && py in 1920 until 2030 -> 0xFFFFFFFF.toInt()
+                    py in 1332 until 1872 -> reader(px, py - shift)
+                    else -> canvas
+                }
+            }
+            val stepBlocks = listOf(
+                OcrLineBlock("纹理客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 275, 845, 320), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 485, 560, 520), confidence = 0.96f),
+                OcrLineBlock("纹理写真图已确认收到", intArrayOf(175, 815, 530, 855), confidence = 0.95f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            )
+            val sampledStep = recognizeSyntheticChatFrame(stepBlocks, pixelReader = shiftedReader)
+            val stepRes = engine.stepFromOcr(
+                sampledStep, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.ACTIVE, stepRes.status)
+            assertEquals(label, 1, stepRes.newlyQueuedCount)
+            assertEquals(label, "纹理写真图已确认收到", engine.peekNextPending()!!.contentText)
+        }
+
+        // 4. Negative: NEVER merge two distinct media blocks separated by a clean background gap (32px)
+        val twoDistinctMediaPixels: (Int, Int) -> Int = { px, py ->
+            when {
+                py >= 2090 -> inputRgb
+                px in 32 until 141 && py in 940 until 1049 -> avatarRect.colorAt(px, py)
+                px in 171 until 471 && py in 940 until 1480 -> 0xFF3A5A40.toInt()
+                px in 32 until 141 && py in 1512 until 1621 -> avatarRect.colorAt(px, py)
+                px in 171 until 471 && py in 1512 until 2052 -> 0xFF2D6A4F.toInt()
+                else -> canvas
+            }
+        }
+        val twoObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+            blocks = headerOnlyBlocks,
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = twoDistinctMediaPixels,
+        )
+        assertNotNull(twoObs)
+        assertEquals(HistoryMediaBoundaryStatus.DUPLICATE_OR_AMBIGUOUS, twoObs!!.status)
+        assertEquals(2, twoObs.candidateCount)
+
+        // 5. Negative: even when upper media has NO avatar, clean 16px background gap MUST NOT merge it with lower media
+        val unmergedUpperNoAvatarPixels: (Int, Int) -> Int = { px, py ->
+            when {
+                py >= 2090 -> inputRgb
+                px in 171 until 471 && py in 1180 until 1496 -> 0xFF8D5524.toInt()
+                px in 32 until 141 && py in 1512 until 1621 -> avatarRect.colorAt(px, py)
+                px in 171 until 471 && py in 1512 until 2052 -> 0xFF2D6A4F.toInt()
+                else -> canvas
+            }
+        }
+        val unmergedObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+            blocks = headerOnlyBlocks,
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = unmergedUpperNoAvatarPixels,
+        )
+        assertNotNull(unmergedObs)
+        assertEquals(HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, unmergedObs!!.status)
+        assertTrue(unmergedObs.mediaBoundsPx[1] in 1510..1514)
+        assertTrue(unmergedObs.mediaBoundsPx[3] in 2049..2053)
+    }
 }
