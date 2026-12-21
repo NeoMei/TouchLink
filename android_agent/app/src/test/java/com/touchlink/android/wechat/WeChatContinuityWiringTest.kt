@@ -1395,4 +1395,185 @@ class WeChatContinuityWiringTest {
         assertEquals(0, deniedApplied.envelope.getJSONArray("nodes").length())
         assertEquals(0, deniedApplied.envelope.getInt("node_count"))
     }
+
+    @Test
+    fun windowIdConflictAndAccountContradictionImmediatelyInvalidateContinuityAcrossPassiveAndForegroundPathsWhileConsistentCrossWindowPasses() {
+        val settings = baseSettings()
+        WeChatIsolationController.applyManagedProfile(managedProfile(), settings)
+
+        val listenerEvents = mutableListOf<ContactVerificationResult>()
+        WeChatIsolationController.setContactVerificationListener { listenerEvents += it }
+
+        fun advanceToStep2(tag: String, baseTs: Long): WeChatGuardEngine.ContinuityVerificationSessionInfo {
+            val primaryObs = WeChatIsolationController.engine.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.LauncherUI",
+                    windowId = 101,
+                    visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 101, isFocused = true, isActive = true, rootReadable = true)),
+                    osWindowUserMatchPrimary = true,
+                    nowMs = baseTs,
+                )
+            )
+            assertTrue(primaryObs.allowed)
+            WeChatIsolationController.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                targetDisplayName = customerTitle,
+                expectedStableContactId = customerWechatId,
+                nowMs = baseTs + 10L,
+            )
+            val begin = WeChatIsolationController.beginContinuityContactVerification(
+                projectionSessionId = "proj_$tag",
+                startedAtMs = baseTs + 20L,
+                nowMs = baseTs + 20L,
+                deviceId = deviceId,
+            )
+            assertTrue(begin.reasonZh, begin.ok)
+            val s = begin.session!!
+            assertTrue(WeChatIsolationController.stepContinuityContactVerification(envSnapshot(s, baseTs + 30L, reportedWindowId = 101), meTabBlocks(), baseTs + 30L).ok)
+            val step2 = WeChatIsolationController.stepContinuityContactVerification(envSnapshot(s, baseTs + 40L, reportedWindowId = 101), privateChatBlocks(), baseTs + 40L)
+            assertTrue(step2.ok)
+            assertEquals(ContinuityProofStage.NEED_CHAT_INFO, step2.stage)
+            return s
+        }
+
+        val conflictingVisible = listOf(
+            VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 109, isFocused = true, isActive = true, rootReadable = true, osWindowUserMatchPrimary = true)
+        )
+        val recoveringVisible = listOf(
+            VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 101, isFocused = true, isActive = true, rootReadable = true, osWindowUserMatchPrimary = true)
+        )
+
+        // 1. Passive observation (`onWindowObservation` -> `detectWeChatWindowIdConflictLocked`)
+        val sPassive = advanceToStep2("conflict_passive", 5_000_000L)
+        val passiveEpoch = sPassive.epoch
+        val passiveConflict = WeChatIsolationController.engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = "com.tencent.mm.ui.LauncherUI",
+                windowId = 101,
+                visibleWindows = conflictingVisible,
+                osWindowUserMatchPrimary = true,
+                nowMs = 5_000_100L,
+            )
+        )
+        assertFalse(passiveConflict.allowed)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", passiveConflict.errorCode)
+        assertFalse(WeChatIsolationController.engine.hasActiveContinuityVerification())
+        assertTrue(WeChatIsolationController.engine.currentContactVerificationEpoch() > passiveEpoch)
+        // Recover to consistent windowId = 101: old continuity session MUST remain terminated & never emit verified
+        assertTrue(
+            WeChatIsolationController.engine.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.LauncherUI",
+                    windowId = 101,
+                    visibleWindows = recoveringVisible,
+                    osWindowUserMatchPrimary = true,
+                    nowMs = 5_000_200L,
+                )
+            ).allowed
+        )
+        val afterPassiveRecover = WeChatIsolationController.stepContinuityContactVerification(
+            env = envSnapshot(sPassive, 5_000_250L, reportedWindowId = 101),
+            ocrBlocks = singleChatInfoBlocks(),
+            nowMs = 5_000_250L,
+        )
+        assertFalse(afterPassiveRecover.ok)
+        assertTrue(afterPassiveRecover.terminal)
+        assertEquals("CONTINUITY_NOT_STARTED", afterPassiveRecover.errorCode)
+        assertTrue(listenerEvents.none { it.step == "verified" })
+        assertEquals("CONTINUITY_NOT_STARTED", listenerEvents.last().errorCode)
+        listenerEvents.clear()
+
+        // 2. Foreground change (`onForegroundOrWindowChanged` -> `detectWeChatWindowIdConflictLocked`)
+        val sFg = advanceToStep2("conflict_fg", 5_100_000L)
+        val fgEpoch = sFg.epoch
+        val fgConflict = WeChatIsolationController.engine.onForegroundOrWindowChanged(
+            pkg = WECHAT_PACKAGE,
+            activity = "com.tencent.mm.ui.LauncherUI",
+            windowId = 101,
+            nowMs = 5_100_100L,
+            visibleWindows = conflictingVisible,
+        )
+        assertFalse(fgConflict.allowed)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", fgConflict.errorCode)
+        assertFalse(WeChatIsolationController.engine.hasActiveContinuityVerification())
+        assertTrue(WeChatIsolationController.engine.currentContactVerificationEpoch() > fgEpoch)
+        assertTrue(
+            WeChatIsolationController.engine.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.LauncherUI",
+                    windowId = 101,
+                    visibleWindows = recoveringVisible,
+                    osWindowUserMatchPrimary = true,
+                    nowMs = 5_100_200L,
+                )
+            ).allowed
+        )
+        val afterFgRecover = WeChatIsolationController.stepContinuityContactVerification(
+            env = envSnapshot(sFg, 5_100_250L, reportedWindowId = 101),
+            ocrBlocks = singleChatInfoBlocks(),
+            nowMs = 5_100_250L,
+        )
+        assertFalse(afterFgRecover.ok)
+        assertTrue(afterFgRecover.terminal)
+        assertEquals("CONTINUITY_NOT_STARTED", afterFgRecover.errorCode)
+        assertTrue(listenerEvents.none { it.step == "verified" })
+        assertEquals("CONTINUITY_NOT_STARTED", listenerEvents.last().errorCode)
+        listenerEvents.clear()
+
+        // 3. Explicit account switch contradiction via verifyPrimaryFromLocalOcr invalidates active continuity too
+        val sAcct = advanceToStep2("conflict_acct", 5_200_000L)
+        val acctEpoch = sAcct.epoch
+        val acctConflict = WeChatIsolationController.engine.verifyPrimaryFromLocalOcr("wxid_other_manager", windowId = 101, nowMs = 5_200_100L)
+        assertFalse(acctConflict.allowed)
+        assertEquals("IN_APP_ACCOUNT_SWITCHED", acctConflict.errorCode)
+        assertFalse(WeChatIsolationController.engine.hasActiveContinuityVerification())
+        assertTrue(WeChatIsolationController.engine.currentContactVerificationEpoch() > acctEpoch)
+        // Restore expected primary account state before clean pass-through check
+        assertTrue(WeChatIsolationController.engine.verifyPrimaryFromLocalOcr(boundWechatId, windowId = 101, nowMs = 5_200_150L).allowed)
+
+        // 4. Positive control: matching windowId + temporary single unreadable transition + cross-window (101->102->103->102->101) completes all 6 steps
+        val sOk = advanceToStep2("consistent_ok", 5_300_000L)
+        val crossWinDec = WeChatIsolationController.engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = "com.tencent.mm.ui.chatting.SingleChatInfoUI",
+                windowId = 102,
+                visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 102, isFocused = true, isActive = true, rootReadable = true, osWindowUserMatchPrimary = true)),
+                osWindowUserMatchPrimary = true,
+                nowMs = 5_300_050L,
+            )
+        )
+        assertTrue(crossWinDec.allowed)
+        WeChatIsolationController.engine.onForegroundOrWindowChanged(
+            pkg = WECHAT_PACKAGE,
+            activity = "com.tencent.mm.ui.chatting.SingleChatInfoUI",
+            windowId = 102,
+            nowMs = 5_300_060L,
+            visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 102, isFocused = true, isActive = true, rootReadable = true, osWindowUserMatchPrimary = true)),
+        )
+        assertEquals("", WeChatIsolationController.engine.lastOcrConsentFailureCode())
+        assertTrue(WeChatIsolationController.engine.hasActiveContinuityVerification())
+        assertFalse(
+            WeChatIsolationController.engine.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.chatting.SingleChatInfoUI",
+                    windowId = 102,
+                    visibleWindows = listOf(VisibleWindowMeta(pkg = "", windowId = 102, isFocused = true, isActive = true, rootReadable = false)),
+                    nowMs = 5_300_070L,
+                )
+            ).allowed
+        )
+        assertTrue(WeChatIsolationController.engine.hasActiveContinuityVerification())
+        assertTrue(WeChatIsolationController.stepContinuityContactVerification(envSnapshot(sOk, 5_300_100L, "com.tencent.mm.ui.chatting.SingleChatInfoUI", 102), singleChatInfoBlocks(), 5_300_100L).ok)
+        assertTrue(WeChatIsolationController.stepContinuityContactVerification(envSnapshot(sOk, 5_300_150L, "com.tencent.mm.plugin.profile.ui.ContactInfoUI", 103), contactProfileBlocks(), 5_300_150L).ok)
+        assertTrue(WeChatIsolationController.stepContinuityContactVerification(envSnapshot(sOk, 5_300_200L, "com.tencent.mm.ui.chatting.SingleChatInfoUI", 102), singleChatInfoBlocks(), 5_300_200L).ok)
+        val step6Ok = WeChatIsolationController.stepContinuityContactVerification(envSnapshot(sOk, 5_300_250L, reportedWindowId = 101), privateChatBlocks(), 5_300_250L)
+        assertTrue(step6Ok.reasonZh, step6Ok.verified)
+        assertEquals(1, listenerEvents.count { it.step == "verified" })
+    }
 }

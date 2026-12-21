@@ -594,6 +594,7 @@ class WeChatGuardEngine(
             visible = visible,
             eventWindowId = eventWindowId,
         )
+        invalidateContinuityVerificationLocked(bumpEpoch = true)
         clearPrimaryVerificationLocked()
         markIsolationBlockedLocked(nowMs)
         currentSource = WeChatWindowSource.UNKNOWN
@@ -1354,6 +1355,7 @@ class WeChatGuardEngine(
             consentTransitionStage = OcrConsentTransitionStage.FAILED
             consentWindowOwnership = OcrConsentWindowOwnership.CHANGED_PRIMARY_WINDOW
         }
+        invalidateContinuityVerificationLocked(bumpEpoch = true)
         clearPrimaryVerificationLocked()
         lastObservedNodes = emptyList()
         currentPkg = WECHAT_PACKAGE
@@ -1463,7 +1465,7 @@ class WeChatGuardEngine(
             }
         }
 
-        if (switchedScreen) {
+        if (switchedScreen || WeChatInAppAccountDetector.hasCloneTitleMarker(effectiveWindowTitle)) {
             invalidateContinuityVerificationLocked(bumpEpoch = true)
         }
         if (pkgChanged || winChanged || switchedScreen || !WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) {
@@ -1864,10 +1866,12 @@ class WeChatGuardEngine(
             )
         }
         if (currentSource == WeChatWindowSource.CLONE_B || currentSource == WeChatWindowSource.DUAL_APP_CHOOSER) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             return evaluateCurrentWindowDecisionLocked(nowMs)
         }
         if (cleanId != expected) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             inAppAccountSwitched = true
             switchedObservedWechatId = cleanId
@@ -3071,6 +3075,7 @@ class WeChatGuardEngine(
             WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle) ||
             currentSource == WeChatWindowSource.CLONE_B
         ) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             return ContactVerificationResult(
                 ok = false,
@@ -3080,6 +3085,7 @@ class WeChatGuardEngine(
             )
         }
         if (currentSource == WeChatWindowSource.DUAL_APP_CHOOSER) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             return ContactVerificationResult(
                 ok = false,
@@ -3089,6 +3095,7 @@ class WeChatGuardEngine(
             )
         }
         WeChatChatBackfillVerifier.detectOcrContextBlock(ocrBlocks)?.let { (code, reason) ->
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             if (code == "IN_APP_ACCOUNT_SWITCH_UI") {
                 inAppAccountSwitched = true
@@ -3101,6 +3108,7 @@ class WeChatGuardEngine(
             )
         }
         if (inAppAccountSwitched) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             return ContactVerificationResult(
                 ok = false,
