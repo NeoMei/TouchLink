@@ -6,9 +6,12 @@ import android.os.Build
 import android.os.PowerManager
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import com.touchlink.android.BuildConfig
 import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.a11y.ObserveTreeDiagStage
 import com.touchlink.android.a11y.ScreenshotCaptureResult
 import com.touchlink.android.a11y.SomAnnotator
+import com.touchlink.android.a11y.UiTreeExtractDiagStats
 import com.touchlink.android.a11y.UiTreeExtractor
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.capture.ScreenCaptureManager
@@ -105,7 +108,43 @@ data class CollectedObservation(
     val screenshotB64: String?,
     val screenshotBlocked: Boolean,
     val somApplied: Boolean,
+    internal val treeDiagStats: UiTreeExtractDiagStats? = null,
+    internal val debugDiagnostic: String = "",
 )
+
+internal fun formatObserveTreeDiagnostic(
+    stats: UiTreeExtractDiagStats?,
+    includeTree: Boolean,
+    bridgeNull: Boolean,
+    guardAllowed: Boolean,
+    postGuardAllowed: Boolean,
+    guardStrippedNodes: Boolean,
+    envelopeNodeCount: Int,
+    rpcNodeCount: Int,
+    debugEnabled: Boolean = BuildConfig.DEBUG,
+): String {
+    if (!BuildConfig.DEBUG || !debugEnabled) return ""
+    val eff = (stats ?: UiTreeExtractDiagStats()).copy(
+        guardAllowed = guardAllowed,
+        postGuardAllowed = postGuardAllowed,
+        guardStrippedNodes = guardStrippedNodes || stats?.guardStrippedNodes == true,
+    )
+    val stage = eff.resolveStage(
+        includeTree = includeTree,
+        bridgeNull = bridgeNull,
+        envelopeNodeCount = envelopeNodeCount,
+        rpcNodeCount = rpcNodeCount,
+    )
+    return "OBS_TREE_DIAG stage=${stage.name} raw_win=${eff.rawWindowCount} app_win=${eff.appWindowCount} " +
+        "meta=${eff.visibleMetaCount}/${eff.readableMetaCount} root_ok=${eff.rootNonNullCount} " +
+        "root_ref=${eff.rootRefreshedCount} zero_child=${eff.rootZeroChildCount} " +
+        "active_fb=${eff.usedActiveRootFallback} visit=${eff.visitedNodeCount} bounds=${eff.validBoundsCount} " +
+        "mean=${eff.meaningfulCount} ime_eff=${eff.imeEffective} ime_drop=${eff.imeOccludedCount} " +
+        "modal_drop=${eff.modalOccludedCount} dedup=${eff.dedupedCount} ext=${eff.extractedNodeCount} " +
+        "ext_blk=${eff.extractorBlocked} guard=${eff.guardAllowed}/${eff.postGuardAllowed} " +
+        "guard_strip=${eff.guardStrippedNodes} inc_tree=$includeTree " +
+        "env_n=$envelopeNodeCount rpc_n=$rpcNodeCount"
+}
 
 internal object ObservationGuardHelper {
     fun resolveGuardDecision(
@@ -672,14 +711,33 @@ class ObservationCollector internal constructor(
         fun returnBlocked(
             blockedDecision: GuardDecision,
             rawEnvelope: JSONObject,
+            postGuardAllowedValue: Boolean = guardDecision.allowed && blockedDecision.allowed,
         ): CollectedObservation {
             previousObservedSnapshot = null
             bridge.clearObservationCaches()
             bridge.clearScreenCaptureCache()
+            val preGuardCount = rawEnvelope.optJSONArray("nodes")?.length() ?: 0
             val filtered = engine.applyDecisionToObservation(
                 decision = blockedDecision,
                 rawEnvelope = rawEnvelope,
                 rawScreenshotB64 = null,
+            )
+            val postCount = filtered.envelope.optJSONArray("nodes")?.length() ?: 0
+            val stripped = (capturedForGuard?.debugStats?.guardStrippedNodes == true) || preGuardCount > postCount
+            val baseStats = (capturedForGuard?.debugStats ?: UiTreeExtractDiagStats()).copy(
+                guardAllowed = guardDecision.allowed,
+                postGuardAllowed = postGuardAllowedValue,
+                guardStrippedNodes = stripped,
+            )
+            val diagLine = formatObserveTreeDiagnostic(
+                stats = baseStats,
+                includeTree = includeTree,
+                bridgeNull = includeTree && capturedForGuard == null,
+                guardAllowed = guardDecision.allowed,
+                postGuardAllowed = postGuardAllowedValue,
+                guardStrippedNodes = stripped,
+                envelopeNodeCount = postCount,
+                rpcNodeCount = postCount,
             )
             return CollectedObservation(
                 snapshot = null,
@@ -687,6 +745,8 @@ class ObservationCollector internal constructor(
                 screenshotB64 = null,
                 screenshotBlocked = true,
                 somApplied = false,
+                treeDiagStats = baseStats,
+                debugDiagnostic = diagLine,
             )
         }
 
@@ -847,6 +907,24 @@ class ObservationCollector internal constructor(
             rawEnvelope = envelope,
             rawScreenshotB64 = finalB64,
         )
+        val envNodes = annotated.envelope.optJSONArray("nodes")?.length() ?: 0
+        val preAnnotatedCount = envelope.optJSONArray("nodes")?.length() ?: 0
+        val stripped = (capturedForGuard?.debugStats?.guardStrippedNodes == true) || preAnnotatedCount > envNodes
+        val finalStats = (capturedForGuard?.debugStats ?: UiTreeExtractDiagStats()).copy(
+            guardAllowed = guardDecision.allowed,
+            postGuardAllowed = true,
+            guardStrippedNodes = stripped,
+        )
+        val diagLine = formatObserveTreeDiagnostic(
+            stats = finalStats,
+            includeTree = includeTree,
+            bridgeNull = includeTree && capturedForGuard == null,
+            guardAllowed = guardDecision.allowed,
+            postGuardAllowed = true,
+            guardStrippedNodes = stripped,
+            envelopeNodeCount = envNodes,
+            rpcNodeCount = envNodes,
+        )
 
         return CollectedObservation(
             snapshot = snap,
@@ -854,6 +932,8 @@ class ObservationCollector internal constructor(
             screenshotB64 = annotated.screenshotB64,
             screenshotBlocked = annotated.screenshotBlocked,
             somApplied = somApplied,
+            treeDiagStats = finalStats,
+            debugDiagnostic = diagLine,
         )
     }
 

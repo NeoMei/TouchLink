@@ -1,8 +1,11 @@
 package com.touchlink.android.exec
 
+import com.touchlink.android.a11y.ObserveTreeDiagStage
 import com.touchlink.android.a11y.ScreenshotCaptureResult
 import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.a11y.UiTreeExtractDiagStats
 import com.touchlink.android.a11y.UiTreeSnapshot
+import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.ContactVerificationRole
 import com.touchlink.android.wechat.GuardDecision
@@ -444,5 +447,124 @@ class ObservationGuardHelperTest {
         assertTrue(projWinChanged.screenshotBlocked)
         assertTrue(projWinChanged.envelope.getBoolean("isolation_blocked"))
         assertTrue(bridge.invalidatedBeforeCutoffs.isNotEmpty())
+    }
+
+    @Test
+    fun observeTreeDiagnosticsClassifyAllStagesContainCountsAndEnumsOnlyAndExcludeRelease() {
+        val engine = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundAccountName = "客服A",
+                boundWechatId = "wxid_cs_primary",
+            )
+        )
+        val bridge = FakeObservationBridge(engine)
+        val collector = ObservationCollector(engine, bridge)
+
+        // 1. Positive: primary verified WeChat session returns non-empty nodes & OK stage
+        bridge.pkg = WECHAT_PACKAGE
+        bridge.activity = ".ui.LauncherUI"
+        bridge.windowId = 41
+        bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(2)", windowId = 41, zOrder = 0))
+        bridge.nodes = meNodes("wxid_cs_primary")
+        val okObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false, maxNodes = 120) }
+        assertTrue(okObs.envelope.getJSONArray("nodes").length() > 0)
+        assertEquals("primary_verified", okObs.envelope.getString("wechat_window_source"))
+        assertFalse(okObs.envelope.getBoolean("isolation_blocked"))
+        assertEquals(ObserveTreeDiagStage.OK, okObs.treeDiagStats?.resolveStage(true, false, okObs.envelope.getJSONArray("nodes").length(), okObs.envelope.getJSONArray("nodes").length()))
+        assertTrue(okObs.debugDiagnostic.startsWith("OBS_TREE_DIAG stage=OK "))
+
+        // 2. Empty nodes while source verified via OCR fallback (simulated verifiedPrimaryByOcr -> empty tree):
+        // verify each failure stage classification without leaking secrets or touching guards.
+        val forbiddenTokens = listOf("微信(2)", "wxid_cs_primary", "林女士", "客服A", "41", "com.tencent.mm")
+        val stageCases = listOf(
+            ObserveTreeDiagStage.EMPTY_WINDOWS to UiTreeExtractDiagStats(
+                rawWindowCount = 0, appWindowCount = 0, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.NO_APP_ROOT to UiTreeExtractDiagStats(
+                rawWindowCount = 2, appWindowCount = 0, visibleMetaCount = 1, readableMetaCount = 1, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.ZERO_CHILD_ROOT to UiTreeExtractDiagStats(
+                rawWindowCount = 1, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, rootZeroChildCount = 1, visitedNodeCount = 1, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.IME_OCCLUDED_ALL to UiTreeExtractDiagStats(
+                rawWindowCount = 2, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, visitedNodeCount = 24, validBoundsCount = 18, meaningfulCount = 8,
+                imeEffective = true, imeOccludedCount = 8, extractedNodeCount = 0, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.FILTERED_EMPTY to UiTreeExtractDiagStats(
+                rawWindowCount = 1, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, visitedNodeCount = 15, validBoundsCount = 0, meaningfulCount = 0,
+                extractedNodeCount = 0, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.BLOCKED_EXTRACTOR to UiTreeExtractDiagStats(
+                rawWindowCount = 2, appWindowCount = 2, extractorBlocked = true, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.GUARD_BLOCKED to UiTreeExtractDiagStats(
+                rawWindowCount = 1, appWindowCount = 1, extractedNodeCount = 5, guardAllowed = false, postGuardAllowed = false, guardStrippedNodes = true,
+            ),
+        )
+        val diagPattern = Regex(
+            "^OBS_TREE_DIAG stage=[A-Z_]+ raw_win=\\d+ app_win=\\d+ meta=\\d+/\\d+ " +
+                "root_ok=\\d+ root_ref=\\d+ zero_child=\\d+ active_fb=(true|false) " +
+                "visit=\\d+ bounds=\\d+ mean=\\d+ ime_eff=(true|false) ime_drop=\\d+ " +
+                "modal_drop=\\d+ dedup=\\d+ ext=\\d+ ext_blk=(true|false) " +
+                "guard=(true|false)/(true|false) guard_strip=(true|false) inc_tree=(true|false) env_n=\\d+ rpc_n=\\d+$"
+        )
+        for ((expectedStage, stats) in stageCases) {
+            val line = formatObserveTreeDiagnostic(
+                stats = stats,
+                includeTree = true,
+                bridgeNull = false,
+                guardAllowed = stats.guardAllowed,
+                postGuardAllowed = stats.postGuardAllowed,
+                guardStrippedNodes = stats.guardStrippedNodes,
+                envelopeNodeCount = 0,
+                rpcNodeCount = 0,
+                debugEnabled = true,
+            )
+            assertTrue("$expectedStage bad format: $line", diagPattern.matches(line))
+            assertTrue("$expectedStage wrong stage: $line", line.contains("stage=${expectedStage.name} "))
+            for (secret in forbiddenTokens) {
+                assertFalse("Diagnostic leaked '$secret': $line", line.contains(secret))
+            }
+            // Release exclusion: debugEnabled=false MUST emit empty string
+            assertEquals(
+                "",
+                formatObserveTreeDiagnostic(
+                    stats = stats,
+                    includeTree = true,
+                    bridgeNull = false,
+                    guardAllowed = stats.guardAllowed,
+                    postGuardAllowed = stats.postGuardAllowed,
+                    guardStrippedNodes = stats.guardStrippedNodes,
+                    envelopeNodeCount = 0,
+                    rpcNodeCount = 0,
+                    debugEnabled = false,
+                ),
+            )
+        }
+
+        // 3. OCR-verified primary session + empty nodes reproduces "source allowed, empty nodes" with exact debug classification (never cache substitution)
+        val ocrEngine = WeChatGuardEngine(WeChatIsolationConfig(boundWechatId = "wxid_cs_primary")).also { eng ->
+            eng.verifyPrimaryFromLocalOcr("wxid_cs_primary", windowId = 41, nowMs = bridge.nowMs)
+        }
+        val verifiedCollector = ObservationCollector(ocrEngine, bridge)
+        bridge.pkg = WECHAT_PACKAGE
+        bridge.activity = ".ui.LauncherUI"
+        bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(2)", windowId = 41, zOrder = 0))
+        bridge.nodes = emptyList()
+        bridge.windowId = 41
+        val emptyLive = runBlocking { verifiedCollector.collectDetailed(includeTree = true, includeScreenshot = false, maxNodes = 120) }
+        assertEquals("primary_verified", emptyLive.envelope.getString("wechat_window_source"))
+        assertFalse(emptyLive.envelope.getBoolean("isolation_blocked"))
+        assertEquals(0, emptyLive.envelope.getJSONArray("nodes").length())
+        assertEquals(0, emptyLive.envelope.getInt("node_count"))
+        assertTrue(emptyLive.debugDiagnostic.contains("guard=true/true"))
+        assertTrue(emptyLive.debugDiagnostic.contains("stage="))
+        // Wire envelope MUST NOT contain debug diagnostic fields
+        assertFalse(emptyLive.envelope.has("debugStats"))
+        assertFalse(emptyLive.envelope.has("debug_tree_diag"))
     }
 }
