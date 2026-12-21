@@ -1709,7 +1709,9 @@ class WeChatLiveReceptionEngine(
             }
             val mediaBottomNorm = mediaObs.mediaBoundsNorm[3]
             val itemsBelowMedia = parsed.items.filter { it.bounds[1] >= mediaBottomNorm - 6 }
-            if (itemsBelowMedia.isEmpty() && !mediaObs.hasNeutralBottomWhitespace) {
+            if (mediaObs.hasUnexplainedContentBelowMedia ||
+                (itemsBelowMedia.isEmpty() && !mediaObs.hasNeutralBottomWhitespace)
+            ) {
                 status = LiveReceptionStatus.PAUSED
                 lastErrorCode = "LIVE_ANCHOR_LOST"
                 statusMessageZh = "检测到历史媒体边界下方存在未识别的非空白内容，存在漏收风险，实时接待已暂停"

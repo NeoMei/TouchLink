@@ -4601,4 +4601,310 @@ class WeChatLiveReceptionTest {
         assertTrue(unmergedObs.mediaBoundsPx[1] in 1510..1514)
         assertTrue(unmergedObs.mediaBoundsPx[3] in 2049..2053)
     }
+
+    @Test
+    fun testNarrowStickersAndMixedTextWithStickerBelowMediaRejectedWhileValidTextAndTextureControlsPass() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_sticker_01",
+            contactTitle = "纹理客户",
+            contactWechatId = "wxid_cust_sticker_1",
+            verificationId = "cv_sticker_1",
+            subscriptionId = "sub_sticker_1",
+            baseTimeMs = 1_766_750_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 701, nowMs = 1_766_750_001_000L)
+        val canvas = 0xFFEDEDED.toInt()
+        val inputRgb = 0xFFF7F7F7.toInt()
+        val avatarFill = 0xFF3A7BD5.toInt()
+        val avatarStripe = 0xFF2B5EA8.toInt()
+        val bubbleRgb = 0xFFFFFFFF.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+
+        val headerOnlyBlocks = listOf(
+            OcrLineBlock("纹理客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val rightCardRect = SyntheticRect(520, 620, 400, 260, 0xFFFFFFFF.toInt(), 0xFFD9E2EC.toInt())
+        val rightAvatarRect = SyntheticRect(939, 620, 109, 109, 0xFF8C52FF.toInt())
+        val baselineBlocks = listOf(
+            OcrLineBlock("纹理客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 290, 845, 335), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 505, 560, 540), confidence = 0.96f),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val cleanBaselinePixels = buildSyntheticMediaChatPixelReader(
+            avatar = SyntheticRect(32, 1350, 109, 109, avatarFill, avatarStripe),
+            media = SyntheticRect(171, 1350, 300, 540, mediaFill, mediaStripe),
+            extraRects = listOf(rightCardRect, rightAvatarRect),
+        )
+        val cleanBaselineSampled = recognizeSyntheticChatFrame(baselineBlocks, pixelReader = cleanBaselinePixels)
+
+        // 1. Negative repro: narrow stickers (w = 36 / 60 / 110, white #FFFFFF & orange #E67E22) at left/center/right
+        // below media MUST trigger hasUnexplainedContentBelowMedia and reject BASELINE & STEP.
+        val stickerPositions = listOf(
+            "left" to 32,
+            "center" to 510,
+            "right" to 960,
+        )
+        val stickerWidths = listOf(36, 60, 110)
+        val stickerColors = listOf(
+            "white" to 0xFFFFFFFF.toInt(),
+            "orange" to 0xFFE67E22.toInt(),
+        )
+        for ((posLabel, sx) in stickerPositions) {
+            for (sw in stickerWidths) {
+                for ((colorLabel, sRgb) in stickerColors) {
+                    val label = "sticker_${posLabel}_w${sw}_${colorLabel}"
+                    val stickerRect = SyntheticRect(sx, 1930, sw, 110, sRgb)
+                    val stickerPixels = buildSyntheticMediaChatPixelReader(
+                        avatar = SyntheticRect(32, 1350, 109, 109, avatarFill, avatarStripe),
+                        media = SyntheticRect(171, 1350, 300, 540, mediaFill, mediaStripe),
+                        extraRects = listOf(rightCardRect, rightAvatarRect, stickerRect),
+                    )
+                    val rawObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                        blocks = headerOnlyBlocks,
+                        widthPx = 1080,
+                        heightPx = 2376,
+                        pixelReader = stickerPixels,
+                    )
+                    assertNotNull(label, rawObs)
+                    assertEquals(
+                        "$label status=${rawObs!!.status} cnt=${rawObs.candidateCount} bottomWs=${rawObs.bottomWhitespacePx}",
+                        HistoryMediaBoundaryStatus.UNIQUE_COMPLETE,
+                        rawObs.status,
+                    )
+                    assertTrue(
+                        "$label status=${rawObs.status} unexplained=${rawObs.hasUnexplainedContentBelowMedia} neutral=${rawObs.hasNeutralBottomWhitespace} bottomWs=${rawObs.bottomWhitespacePx}",
+                        rawObs.hasUnexplainedContentBelowMedia,
+                    )
+                    assertFalse(label, rawObs.hasNeutralBottomWhitespace)
+
+                    val baseEngine = WeChatLiveReceptionEngine()
+                    val baseSampled = recognizeSyntheticChatFrame(baselineBlocks, pixelReader = stickerPixels)
+                    val baseRes = baseEngine.enableFromOcr(
+                        ocrBlocks = baseSampled,
+                        input = obs,
+                        guardDecision = guardDec,
+                        contactSession = custSess,
+                        wsOnline = true,
+                        screenUnlocked = true,
+                        explicitOneTimeUserConsent = true,
+                    )
+                    assertEquals(label, LiveReceptionStatus.IDLE, baseRes.status)
+                    assertEquals(label, 0, baseRes.newlyQueuedCount)
+                    assertEquals(label, 0, baseEngine.getPendingCount())
+
+                    val stepEngine = WeChatLiveReceptionEngine()
+                    assertEquals(
+                        label,
+                        LiveReceptionStatus.ACTIVE,
+                        stepEngine.enableFromOcr(
+                            ocrBlocks = cleanBaselineSampled,
+                            input = obs,
+                            guardDecision = guardDec,
+                            contactSession = custSess,
+                            wsOnline = true,
+                            screenUnlocked = true,
+                            explicitOneTimeUserConsent = true,
+                        ).status,
+                    )
+                    val stepSampled = recognizeSyntheticChatFrame(headerOnlyBlocks, pixelReader = stickerPixels)
+                    val stepRes = stepEngine.stepFromOcr(
+                        ocrBlocks = stepSampled,
+                        input = obs.copy(nowMs = obs.nowMs + 1_000L),
+                        guardDecision = guardDec,
+                        contactSession = custSess,
+                        wsOnline = true,
+                        screenUnlocked = true,
+                        nowMs = obs.nowMs + 1_000L,
+                        explicitOneTimeUserConsent = true,
+                    )
+                    assertEquals(label, LiveReceptionStatus.PAUSED, stepRes.status)
+                    assertEquals(label, "LIVE_ANCHOR_LOST", stepRes.errorCode)
+                    assertEquals(label, 0, stepRes.newlyQueuedCount)
+                    assertEquals(label, 0, stepEngine.getPendingCount())
+                }
+            }
+        }
+
+        // 2. Mixed frame in STEP: 1 corroborated new customer text bubble + paired avatar PLUS narrow sticker
+        // either above the text, below the text, or on the right side MUST STILL reject (0 queued).
+        data class MixedPlacement(
+            val label: String,
+            val mediaY: Int,
+            val textBubbleY: Int,
+            val stickerX: Int,
+            val stickerY: Int,
+        )
+        val mixedPlacements = listOf(
+            MixedPlacement("sticker_above_text", mediaY = 1150, textBubbleY = 1910, stickerX = 32, stickerY = 1720),
+            MixedPlacement("sticker_below_text", mediaY = 1150, textBubbleY = 1720, stickerX = 510, stickerY = 1930),
+            MixedPlacement("sticker_right_of_text", mediaY = 1150, textBubbleY = 1720, stickerX = 960, stickerY = 1930),
+        )
+        for (placement in mixedPlacements) {
+            for (sw in stickerWidths) {
+                for ((colorLabel, sRgb) in stickerColors) {
+                    val label = "${placement.label}_w${sw}_${colorLabel}"
+                    val textTopNorm = (placement.textBubbleY * 1000) / 2376 + 8
+                    val textBottomNorm = ((placement.textBubbleY + 90) * 1000) / 2376 - 8
+                    val mixedBlocks = listOf(
+                        OcrLineBlock("纹理客户", intArrayOf(380, 55, 620, 110)),
+                        OcrLineBlock("请问这款还有黑色L码吗", intArrayOf(185, textTopNorm, 610, textBottomNorm), confidence = 0.96f),
+                        OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                    )
+                    val mixedPixels = buildSyntheticMediaChatPixelReader(
+                        avatar = SyntheticRect(32, placement.mediaY, 109, 109, avatarFill, avatarStripe),
+                        media = SyntheticRect(171, placement.mediaY, 300, 540, mediaFill, mediaStripe),
+                        extraRects = listOf(
+                            SyntheticRect(32, placement.textBubbleY, 109, 109, avatarFill, avatarStripe),
+                            SyntheticRect(171, placement.textBubbleY, 520, 90, bubbleRgb),
+                            SyntheticRect(placement.stickerX, placement.stickerY, sw, 110, sRgb),
+                        ),
+                    )
+                    val e = WeChatLiveReceptionEngine()
+                    assertEquals(
+                        label,
+                        LiveReceptionStatus.ACTIVE,
+                        e.enableFromOcr(
+                            ocrBlocks = cleanBaselineSampled,
+                            input = obs,
+                            guardDecision = guardDec,
+                            contactSession = custSess,
+                            wsOnline = true,
+                            screenUnlocked = true,
+                            explicitOneTimeUserConsent = true,
+                        ).status,
+                    )
+                    val mixedSampled = recognizeSyntheticChatFrame(mixedBlocks, pixelReader = mixedPixels)
+                    val stepRes = e.stepFromOcr(
+                        ocrBlocks = mixedSampled,
+                        input = obs.copy(nowMs = obs.nowMs + 1_000L),
+                        guardDecision = guardDec,
+                        contactSession = custSess,
+                        wsOnline = true,
+                        screenUnlocked = true,
+                        nowMs = obs.nowMs + 1_000L,
+                        explicitOneTimeUserConsent = true,
+                    )
+                    assertEquals(label, LiveReceptionStatus.PAUSED, stepRes.status)
+                    assertEquals(label, "LIVE_ANCHOR_LOST", stepRes.errorCode)
+                    assertEquals(label, 0, stepRes.newlyQueuedCount)
+                    assertEquals(label, 0, e.getPendingCount())
+                }
+            }
+        }
+
+        // 3. Control A: Clean corroborated new text bubble + paired avatar + input bar (no extra sticker) MUST pass.
+        run {
+            val e = WeChatLiveReceptionEngine()
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                e.enableFromOcr(
+                    ocrBlocks = cleanBaselineSampled,
+                    input = obs,
+                    guardDecision = guardDec,
+                    contactSession = custSess,
+                    wsOnline = true,
+                    screenUnlocked = true,
+                    explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val textTopNorm = (1910 * 1000) / 2376 + 8
+            val textBottomNorm = (2000 * 1000) / 2376 - 8
+            val validTextBlocks = listOf(
+                OcrLineBlock("纹理客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("请问这款还有黑色L码吗", intArrayOf(185, textTopNorm, 610, textBottomNorm), confidence = 0.96f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            )
+            val validTextPixels = buildSyntheticMediaChatPixelReader(
+                avatar = SyntheticRect(32, 1350, 109, 109, avatarFill, avatarStripe),
+                media = SyntheticRect(171, 1350, 300, 540, mediaFill, mediaStripe),
+                extraRects = listOf(
+                    SyntheticRect(32, 1910, 109, 109, avatarFill, avatarStripe),
+                    SyntheticRect(171, 1910, 520, 90, bubbleRgb),
+                ),
+            )
+            val sampled = recognizeSyntheticChatFrame(validTextBlocks, pixelReader = validTextPixels)
+            val stepRes = e.stepFromOcr(
+                ocrBlocks = sampled,
+                input = obs.copy(nowMs = obs.nowMs + 2_000L),
+                guardDecision = guardDec,
+                contactSession = custSess,
+                wsOnline = true,
+                screenUnlocked = true,
+                nowMs = obs.nowMs + 2_000L,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, stepRes.status)
+            assertEquals(1, stepRes.newlyQueuedCount)
+            assertEquals(1, e.getPendingCount())
+            assertEquals("请问这款还有黑色L码吗", e.peekNextPending()?.contentText)
+        }
+
+        // 4. Control B: Complex photo with scattered internal light texture + valid text bubble + paired avatar MUST pass.
+        run {
+            val texturePhotoPixels: (Int, Int) -> Int = { px, py ->
+                when {
+                    py >= 2090 -> inputRgb
+                    px in 520 until 920 && py in 620 until 880 -> rightCardRect.colorAt(px, py)
+                    px in 939 until 1048 && py in 620 until 729 -> rightAvatarRect.colorAt(px, py)
+                    px in 32 until 141 && py in 1350 until 1459 ->
+                        if ((px + py) % 24 < 8) avatarStripe else avatarFill
+                    px in 171 until 471 && py in 1350 until 1890 -> when {
+                        px in 179..463 && (py in 1430..1465 || py in 1610..1650 || py in 1760..1788) ->
+                            if ((px * 5 + py * 3) % 19 < 11) 0xFFEDEDED.toInt() else 0xFFD8E2DC.toInt()
+                        (px * 7 + py * 11) % 37 < 7 -> 0xFFF4F1DE.toInt()
+                        (px + py) % 29 < 10 -> mediaStripe
+                        else -> mediaFill
+                    }
+                    else -> canvas
+                }
+            }
+            val e = WeChatLiveReceptionEngine()
+            val textureBaseSampled = recognizeSyntheticChatFrame(baselineBlocks, pixelReader = texturePhotoPixels)
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                e.enableFromOcr(
+                    ocrBlocks = textureBaseSampled,
+                    input = obs,
+                    guardDecision = guardDec,
+                    contactSession = custSess,
+                    wsOnline = true,
+                    screenUnlocked = true,
+                    explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val textTopNorm = (1910 * 1000) / 2376 + 8
+            val textBottomNorm = (2000 * 1000) / 2376 - 8
+            val textureStepBlocks = listOf(
+                OcrLineBlock("纹理客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("请问这款还有黑色L码吗", intArrayOf(185, textTopNorm, 610, textBottomNorm), confidence = 0.96f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            )
+            val textureStepPixels: (Int, Int) -> Int = { px, py ->
+                when {
+                    px in 32 until 141 && py in 1910 until 2019 ->
+                        if ((px + py) % 24 < 8) avatarStripe else avatarFill
+                    px in 171 until 691 && py in 1910 until 2000 -> bubbleRgb
+                    else -> texturePhotoPixels(px, py)
+                }
+            }
+            val textureStepSampled = recognizeSyntheticChatFrame(textureStepBlocks, pixelReader = textureStepPixels)
+            val stepRes = e.stepFromOcr(
+                ocrBlocks = textureStepSampled,
+                input = obs.copy(nowMs = obs.nowMs + 2_000L),
+                guardDecision = guardDec,
+                contactSession = custSess,
+                wsOnline = true,
+                screenUnlocked = true,
+                nowMs = obs.nowMs + 2_000L,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, stepRes.status)
+            assertEquals(1, stepRes.newlyQueuedCount)
+            assertEquals(1, e.getPendingCount())
+        }
+    }
 }

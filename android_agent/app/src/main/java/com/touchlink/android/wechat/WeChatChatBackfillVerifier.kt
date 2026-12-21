@@ -25,6 +25,7 @@ data class HistoryMediaBoundaryObservation(
     val bottomWhitespacePx: Int,
     val avatarInnerSamples: IntArray,
     val mediaInnerSamples: IntArray,
+    val hasUnexplainedContentBelowMedia: Boolean = false,
 )
 
 data class OcrLineBlock(

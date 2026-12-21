@@ -2216,58 +2216,277 @@ object LocalScreenOcrCapture {
         val mW = mRight - mLeft + 1
         val mH = mBottom - mTop + 1
 
-        // Measure neutral bottom whitespace from mediaBottom+2 down toward input chrome
+        // Locate input bar top without hardcoding coordinates
         val inputChromeTopPx = fromNormY(inputChromeTopNorm)
-        val searchEndPx = minOf(heightPx - 1, fromNormY(minOf(960, inputChromeTopNorm + 10)))
+        val inputSearchStartPx = max(mBottom + 2, fromNormY(minOf(845, inputChromeTopNorm - 45)))
         val wsStepY = max(2, heightPx / 600)
-        var firstNonCanvasY: Int? = null
-        var wy = mBottom + 2
-        while (wy <= searchEndPx) {
-            var canvasCount = 0
-            for (i in 0 until 12) {
-                val px = av[0] + (((widthPx - 20 - av[0]).coerceAtLeast(12)) * i) / 11
-                if (isCanvas(pixelReader(px, wy))) canvasCount++
+        var detectedInputBarTopPx: Int? = null
+        var sy = inputSearchStartPx
+        while (sy <= inputChromeTopPx) {
+            var nonCanvasCols = 0
+            for (i in 0 until 24) {
+                val px = fromNormX(40 + (920 * i) / 23)
+                if (!isCanvas(pixelReader(px, sy))) nonCanvasCols++
             }
-            if (canvasCount < 10) {
-                firstNonCanvasY = wy
+            if (nonCanvasCols >= 20) {
+                detectedInputBarTopPx = sy
                 break
             }
-            wy += wsStepY
+            sy += wsStepY
         }
-        val bottomWhitespacePx = (firstNonCanvasY ?: searchEndPx) - (mBottom + 1)
-        val minWhitespacePx = max(8, (heightPx * 6) / 1000)
+        val inputBarTopPx = if (detectedInputBarTopPx != null) {
+            detectedInputBarTopPx
+        } else {
+            // Walk up from OCR input chrome text across contiguous button box if present
+            val btnTopLimit = max(mBottom + 2, inputChromeTopPx - max(24, heightPx / 60))
+            var btnTop = inputChromeTopPx
+            var by = inputChromeTopPx
+            while (by >= btnTopLimit) {
+                var hitCols = 0
+                for (i in 0 until 8) {
+                    val px = fromNormX(180 + (640 * i) / 7)
+                    if (!isCanvas(pixelReader(px, by))) hitCols++
+                }
+                if (hitCols >= 5) {
+                    btnTop = by
+                    by -= wsStepY
+                } else {
+                    break
+                }
+            }
+            btnTop
+        }
 
-        var noUnexplainedGapBelow = true
-        if (firstNonCanvasY != null && firstNonCanvasY < inputChromeTopPx - 4) {
-            val firstNonCanvasNorm = toNormY(firstNonCanvasY)
-            // If a non-canvas object starts significantly above the input bar, or isn't full-width,
-            // or reverts back to a canvas gap before the input bar, reject bottom whitespace!
-            if (firstNonCanvasNorm < minOf(845, inputChromeTopNorm - 45)) {
-                noUnexplainedGapBelow = false
+        // Build tight evidence-backed exclusion rects ONLY for corroborated OCR messages & their paired avatars below media
+        val coveredRects = ArrayList<IntArray>()
+        val belowOcrBlocks = messageOcrBlocks.filter { it.boundsNorm[1] >= unique.mediaNorm[3] - 6 }
+        val belowGroups = LinkedHashMap<String, MutableList<OcrLineBlock>>()
+        for ((idx, blk) in belowOcrBlocks.withIndex()) {
+            if (!WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(blk)) continue
+            val key = if (blk.hasBubbleContainerProof && blk.bubbleId.isNotBlank()) {
+                "bid:${blk.bubbleId}"
             } else {
-                // Reject if a partial-width bubble/sticker sits between firstNonCanvasY and inputChromeTopPx
-                var checkY = firstNonCanvasY
-                while (checkY < inputChromeTopPx) {
-                    var nonCanvasCols = 0
-                    for (i in 0 until 10) {
-                        val px = fromNormX(50 + i * 100)
-                        if (!isCanvas(pixelReader(px, checkY))) nonCanvasCols++
+                "idx:$idx"
+            }
+            belowGroups.getOrPut(key) { ArrayList() }.add(blk)
+        }
+
+        val avW = av[2] - av[0] + 1
+        val avH = av[3] - av[1] + 1
+        val minGapPx = max(6, widthPx / 120)
+        val aStep = max(2, widthPx / 260)
+
+        for (group in belowGroups.values) {
+            var tLeft = Int.MAX_VALUE
+            var tTop = Int.MAX_VALUE
+            var tRight = Int.MIN_VALUE
+            var tBottom = Int.MIN_VALUE
+            var normLeft = Int.MAX_VALUE
+            var normRight = Int.MIN_VALUE
+            var allTimeBar = true
+            for (blk in group) {
+                val b = blk.boundsNorm
+                normLeft = minOf(normLeft, b[0])
+                normRight = maxOf(normRight, b[2])
+                tLeft = minOf(tLeft, fromNormX(b[0]))
+                tTop = minOf(tTop, fromNormY(b[1]))
+                tRight = maxOf(tRight, fromNormX(b[2]))
+                tBottom = maxOf(tBottom, fromNormY(b[3]))
+                val ml = b[0].coerceIn(0, 1000)
+                val mr = 1000 - b[2].coerceIn(0, 1000)
+                val cx = (b[0] + b[2]) / 2
+                val isCentered = abs(ml - mr) <= 45 && cx in 310..690
+                if (!isCentered) allTimeBar = false
+            }
+            if (tLeft > tRight || tTop > tBottom) continue
+
+            if (allTimeBar) {
+                coveredRects.add(
+                    intArrayOf(
+                        max(0, tLeft - 4),
+                        max(0, tTop - 4),
+                        minOf(widthPx - 1, tRight + 4),
+                        minOf(heightPx - 1, tBottom + 4),
+                    )
+                )
+                continue
+            }
+
+            // Determine bubble background color adjacent to text if drawn
+            val cyMid = ((tTop + tBottom) / 2).coerceIn(0, heightPx - 1)
+            val cxMid = ((tLeft + tRight) / 2).coerceIn(0, widthPx - 1)
+            val bubbleProbes = listOf(
+                pixelReader((tLeft - 6).coerceIn(0, widthPx - 1), cyMid),
+                pixelReader((tRight + 6).coerceIn(0, widthPx - 1), cyMid),
+                pixelReader(cxMid, (tTop - 4).coerceIn(0, heightPx - 1)),
+                pixelReader(cxMid, (tBottom + 4).coerceIn(0, heightPx - 1)),
+            ).filter { !isCanvas(it) }
+            val bubbleRgb = bubbleProbes.firstOrNull { cand ->
+                bubbleProbes.count { rgbDist(it, cand) <= 24 } >= 2
+            }
+
+            fun isPartOfBubble(px: Int, py: Int): Boolean {
+                val c = pixelReader(px, py)
+                if (isCanvas(c)) return false
+                return bubbleRgb == null || rgbDist(c, bubbleRgb) <= 32
+            }
+
+            val maxPadX = if (bubbleRgb != null) max(28, widthPx / 16) else max(12, widthPx / 60)
+            val maxPadY = if (bubbleRgb != null) max(28, heightPx / 30) else max(10, heightPx / 100)
+
+            var bubLeft = tLeft
+            for (rx in tLeft downTo max(0, tLeft - maxPadX)) {
+                var hits = 0
+                for (i in 0 until 5) {
+                    val py = tTop + ((tBottom - tTop) * i) / 4
+                    if (isPartOfBubble(rx, py)) hits++
+                }
+                if (hits >= 2) bubLeft = rx else if (rx < tLeft - 2) break
+            }
+            var bubRight = tRight
+            for (rx in tRight..minOf(widthPx - 1, tRight + maxPadX)) {
+                var hits = 0
+                for (i in 0 until 5) {
+                    val py = tTop + ((tBottom - tTop) * i) / 4
+                    if (isPartOfBubble(rx, py)) hits++
+                }
+                if (hits >= 2) bubRight = rx else if (rx > tRight + 2) break
+            }
+            var bubTop = tTop
+            for (ry in tTop downTo max(mBottom + 2, tTop - maxPadY)) {
+                var hits = 0
+                for (i in 0 until 5) {
+                    val px = bubLeft + ((bubRight - bubLeft) * i) / 4
+                    if (isPartOfBubble(px, ry)) hits++
+                }
+                if (hits >= 2) bubTop = ry else if (ry < tTop - 2) break
+            }
+            var bubBottom = tBottom
+            for (ry in tBottom..minOf(inputBarTopPx - 1, tBottom + maxPadY)) {
+                var hits = 0
+                for (i in 0 until 5) {
+                    val px = bubLeft + ((bubRight - bubLeft) * i) / 4
+                    if (isPartOfBubble(px, ry)) hits++
+                }
+                if (hits >= 2) bubBottom = ry else if (ry > tBottom + 2) break
+            }
+
+            coveredRects.add(
+                intArrayOf(
+                    max(0, bubLeft - 2),
+                    max(mBottom + 1, bubTop - 2),
+                    minOf(widthPx - 1, bubRight + 2),
+                    minOf(inputBarTopPx - 1, bubBottom + 2),
+                )
+            )
+
+            // Also cover ONLY a valid square avatar top-aligned with this corroborated bubble
+            val ml = normLeft.coerceIn(0, 1000)
+            val mr = 1000 - normRight.coerceIn(0, 1000)
+            val isLeftBubble = ml <= 245 && mr >= ml + 45 && normRight <= 855
+            val isRightBubble = mr <= 245 && ml >= mr + 45 && normLeft >= 145
+            if (isLeftBubble || isRightBubble) {
+                val axS = if (isLeftBubble) {
+                    max(2, av[0] - max(12, avW / 4))
+                } else {
+                    max(bubRight + minGapPx, widthPx - av[2] - max(16, avW / 3))
+                }
+                val axE = if (isLeftBubble) {
+                    minOf(bubLeft - minGapPx, av[2] + max(12, avW / 4))
+                } else {
+                    minOf(widthPx - 3, widthPx - av[0] + max(12, avW / 4))
+                }
+                val ayS = max(mBottom + 2, bubTop - max(14, avH / 3))
+                val ayE = minOf(inputBarTopPx - 1, bubTop + avH + max(14, avH / 3))
+                if (axE > axS + 12 && ayE > ayS + 12) {
+                    var cL = Int.MAX_VALUE
+                    var cR = Int.MIN_VALUE
+                    var cT = Int.MAX_VALUE
+                    var cB = Int.MIN_VALUE
+                    var ay2 = ayS
+                    while (ay2 <= ayE) {
+                        var ax2 = axS
+                        while (ax2 <= axE) {
+                            if (!isCanvas(pixelReader(ax2, ay2))) {
+                                cL = minOf(cL, ax2)
+                                cR = maxOf(cR, ax2)
+                                cT = minOf(cT, ay2)
+                                cB = maxOf(cB, ay2)
+                            }
+                            ax2 += aStep
+                        }
+                        ay2 += aStep
                     }
-                    if (nonCanvasCols in 1..7) {
-                        noUnexplainedGapBelow = false
-                        break
+                    if (cL <= cR && cT <= cB) {
+                        val cw = cR - cL + 1
+                        val ch = cB - cT + 1
+                        val sizeOk = cw in (avW * 75) / 100..(avW * 125) / 100 + aStep * 2 &&
+                            ch in (avH * 75) / 100..(avH * 125) / 100 + aStep * 2 &&
+                            abs(cw - ch) <= max(8, (maxOf(cw, ch) * 24) / 100)
+                        val alignedOk = abs(cT - bubTop) <= max(16, avH / 2)
+                        val gapOk = if (isLeftBubble) {
+                            bubLeft - cR >= minGapPx && colNonCanvasFraction((cR + bubLeft) / 2, cT, cB, 5) <= 0.2f
+                        } else {
+                            cL - bubRight >= minGapPx && colNonCanvasFraction((bubRight + cL) / 2, cT, cB, 5) <= 0.2f
+                        }
+                        if (sizeOk && alignedOk && gapOk) {
+                            coveredRects.add(
+                                intArrayOf(
+                                    max(0, cL - aStep),
+                                    max(mBottom + 1, cT - aStep),
+                                    minOf(widthPx - 1, cR + aStep),
+                                    minOf(inputBarTopPx - 1, cB + aStep),
+                                )
+                            )
+                        }
                     }
-                    checkY += wsStepY
                 }
             }
         }
+
+        // Dense local scan over [mBottom + 2 .. inputBarTopPx - 1] so narrow (e.g. 36px) stickers anywhere cannot pass
+        val denseStepX = max(4, minOf(10, widthPx / 100))
+        val denseStepY = max(4, minOf(9, heightPx / 260))
+        val scanLeft = max(2, fromNormX(10))
+        val scanRight = minOf(widthPx - 3, widthPx - 1 - fromNormX(10))
+        fun isCoveredByValidOcr(px: Int, py: Int): Boolean =
+            coveredRects.any { r -> px in r[0]..r[2] && py in r[1]..r[3] }
+
+        var firstUncoveredY: Int? = null
+        var wy = mBottom + 2
+        var scanRowIdx = 0
+        while (wy < inputBarTopPx && firstUncoveredY == null) {
+            if (scanRowIdx % 16 == 0 && isCancelled()) return null
+            scanRowIdx++
+            var wx = scanLeft
+            while (wx <= scanRight) {
+                if (!isCoveredByValidOcr(wx, wy) && !isCanvas(pixelReader(wx, wy))) {
+                    // Confirm at least 2 local samples to ignore single-pixel noise
+                    var clusterHits = 1
+                    val nx = minOf(scanRight, wx + max(2, denseStepX / 2))
+                    val ny = minOf(inputBarTopPx - 1, wy + max(2, denseStepY / 2))
+                    if (nx != wx && !isCoveredByValidOcr(nx, wy) && !isCanvas(pixelReader(nx, wy))) clusterHits++
+                    if (ny != wy && !isCoveredByValidOcr(wx, ny) && !isCanvas(pixelReader(wx, ny))) clusterHits++
+                    if (clusterHits >= 2) {
+                        firstUncoveredY = wy
+                        break
+                    }
+                }
+                wx += denseStepX
+            }
+            wy += denseStepY
+        }
+
+        val hasUnexplainedContentBelowMedia = firstUncoveredY != null
+        val bottomWhitespacePx = (firstUncoveredY ?: inputBarTopPx) - (mBottom + 1)
+        val minWhitespacePx = max(8, (heightPx * 6) / 1000)
         val hasOcrMsgBelowMedia = messageOcrBlocks.any { it.boundsNorm[1] >= unique.mediaNorm[3] - 4 }
         val hasNeutralBottomWhitespace =
-            bottomWhitespacePx >= minWhitespacePx && noUnexplainedGapBelow && !hasOcrMsgBelowMedia
+            !hasUnexplainedContentBelowMedia &&
+                bottomWhitespacePx >= minWhitespacePx &&
+                !hasOcrMsgBelowMedia
 
         // Sample compact inner-edge & interior pixel signatures before Bitmap recycling
-        val avW = av[2] - av[0] + 1
-        val avH = av[3] - av[1] + 1
         val avSamples = IntArray(48)
         var avIdx = 0
         for (iy in 0 until 6) {
@@ -2321,6 +2540,7 @@ object LocalScreenOcrCapture {
             mediaBoundsNorm = unique.mediaNorm,
             hasNeutralBottomWhitespace = hasNeutralBottomWhitespace,
             bottomWhitespacePx = bottomWhitespacePx,
+            hasUnexplainedContentBelowMedia = hasUnexplainedContentBelowMedia,
             avatarInnerSamples = avSamples,
             mediaInnerSamples = mdSamples,
         )
