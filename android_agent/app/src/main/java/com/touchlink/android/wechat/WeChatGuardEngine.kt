@@ -681,8 +681,9 @@ class WeChatGuardEngine(
             effectiveEventId > 0 &&
             (effectiveEventId == snap.projectionDialogId || effectiveEventId in snap.confirmedProjectionWindowIds) &&
             (activity.isBlank() || snap.projectionDialogActivity.isBlank() || activity == snap.projectionDialogActivity)
-        val system = sameConfirmedSystemWindow ||
+        val trustedNewSystemWindow = (!passive || windowId > 0) &&
             WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(pkg, activity, title, projectionControlsPresent)
+        val system = sameConfirmedSystemWindow || trustedNewSystemWindow
         val own = WeChatInAppAccountDetector.isTrustedOwnOcrConsentActivityWindow(
             pkg = pkg,
             activity = activity,
@@ -775,7 +776,24 @@ class WeChatGuardEngine(
             return null
         }
 
-        if (!passive && system && effectiveEventId > 0) {
+        val matchingSysInVisible = visible.none { it.pkg == "com.android.systemui" } ||
+            visible.any { it.pkg == "com.android.systemui" && it.rootReadable && it.windowId == effectiveEventId }
+        val passiveProvenProjection = windowId > 0 &&
+            windowId == effectiveEventId &&
+            windowId != expected &&
+            windowId != snap.consentActivityWindowId &&
+            !closingOwn &&
+            matchingSysInVisible &&
+            projectionControlsPresent &&
+            WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                pkg = pkg,
+                activity = activity,
+                windowTitle = title,
+                projectionControlsPresent = true,
+            )
+        if (system && effectiveEventId > 0 && effectiveEventId != expected && effectiveEventId != snap.consentActivityWindowId &&
+            matchingSysInVisible && (!passive || passiveProvenProjection)
+        ) {
             pendingOcrConsentSnapshot = snap.copy(
                 projectionDialogId = effectiveEventId,
                 projectionDialogActivity = activity.ifBlank { snap.projectionDialogActivity },
