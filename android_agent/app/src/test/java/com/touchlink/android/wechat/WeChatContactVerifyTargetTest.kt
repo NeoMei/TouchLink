@@ -548,12 +548,30 @@ class WeChatContactVerifyTargetTest {
         assertFalse(expiredOcr.ok)
         assertEquals("CONTACT_SESSION_EXPIRED", expiredOcr.errorCode)
 
-        // Verify Manager isolation: even if an external caller passes expectedStableContactId, manager ignores it.
-        val startManager = engine.startContactVerificationFlow(
-            role = ContactVerificationRole.MANAGER,
-            targetDisplayName = "",
+        // Verify manual manager pairing via helper-sanitized UI/Intent inputs strips customer target/ID.
+        val mgrSpecFromUi = WeChatContactVerifyTargetHelper.buildLaunchSpec(
+            roleWire = "manager",
+            customerWechatId = "wxid_cust_b_2",
             pairingCode = "AB12CD",
+        )
+        assertEquals(ContactVerificationRole.MANAGER, mgrSpecFromUi.role)
+        assertEquals("", mgrSpecFromUi.targetDisplayName)
+        assertEquals("", mgrSpecFromUi.expectedStableContactId)
+        assertEquals("AB12CD", mgrSpecFromUi.pairingCode)
+
+        val mgrSpecFromIntent = WeChatContactVerifyTargetHelper.fromIntentExtras(
+            roleWire = "manager",
+            targetDisplayName = "旧客户备注",
             expectedStableContactId = "wxid_cust_b_2",
+            pairingCode = "AB12CD",
+        )
+        assertEquals(mgrSpecFromUi, mgrSpecFromIntent)
+
+        val startManager = engine.startContactVerificationFlow(
+            role = mgrSpecFromIntent.role,
+            targetDisplayName = mgrSpecFromIntent.targetDisplayName,
+            pairingCode = mgrSpecFromIntent.pairingCode,
+            expectedStableContactId = mgrSpecFromIntent.expectedStableContactId,
             nowMs = 3_000_000L,
         )
         assertFalse(startManager.ok)
@@ -598,5 +616,114 @@ class WeChatContactVerifyTargetTest {
         assertEquals(ContactVerificationRole.MANAGER, mgrProfile.session?.role)
         assertEquals("wxid_mgr_real_7", mgrProfile.session?.stableContactId)
         assertNotNull(engine.getActiveVerifiedContact(nowMs = 3_000_200L))
+    }
+
+    @Test
+    fun managerAutoSwitchAndOcrEnforceExpectedManagerWechatId() {
+        val ocrEngine = newGuardEngine()
+        val ocrStart = ocrEngine.startContactVerificationFlow(
+            role = ContactVerificationRole.MANAGER,
+            targetDisplayName = "运营经理",
+            expectedStableContactId = "wxid_mgr_real_7",
+            nowMs = 10_000L,
+        )
+        assertEquals("need_primary_me_tab", ocrStart.step)
+        assertEquals(
+            "need_private_chat",
+            ocrEngine.stepContactVerificationFromOcr(
+                ocrBlocks = listOf(
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 720, 270)),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+                ),
+                input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 10_100L),
+                explicitOneTimeUserConsent = true,
+            ).step,
+        )
+        assertEquals(
+            "need_contact_profile",
+            ocrEngine.stepContactVerificationFromOcr(
+                ocrBlocks = listOf(
+                    OcrLineBlock("运营经理", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("收到，正在处理", intArrayOf(150, 230, 560, 290)),
+                ),
+                input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 10_200L),
+                explicitOneTimeUserConsent = true,
+            ).step,
+        )
+
+        val ocrWrongMgr = ocrEngine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("运营经理", intArrayOf(240, 150, 620, 205)),
+                OcrLineBlock("微信号：wxid_mgr_other_9", intArrayOf(240, 220, 720, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 10_300L),
+            explicitOneTimeUserConsent = true,
+        )
+        assertFalse(ocrWrongMgr.ok)
+        assertEquals("CONTACT_WECHAT_ID_MISMATCH", ocrWrongMgr.errorCode)
+        assertNull(ocrWrongMgr.eventPayload)
+        assertNull(ocrEngine.getActiveVerifiedContact(nowMs = 10_300L))
+
+        val ocrRightMgr = ocrEngine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("运营经理", intArrayOf(240, 150, 620, 205)),
+                OcrLineBlock("微信号：wxid_mgr_real_7", intArrayOf(240, 220, 720, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            ),
+            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 71, nowMs = 10_400L),
+            explicitOneTimeUserConsent = true,
+        )
+        assertTrue(ocrRightMgr.reasonZh, ocrRightMgr.ok)
+        assertEquals(ContactVerificationRole.MANAGER, ocrRightMgr.session?.role)
+        assertEquals("wxid_mgr_real_7", ocrRightMgr.session?.stableContactId)
+
+        // A11y manager auto-switch target check (e.g., from WeChatPrivateChatPreparer) must also reject wrong IDs.
+        val a11yEngine = newGuardEngine()
+        a11yEngine.startContactVerificationFlow(
+            role = ContactVerificationRole.MANAGER,
+            targetDisplayName = "运营经理",
+            expectedStableContactId = "wxid_mgr_real_7",
+            nowMs = 20_000L,
+        )
+        assertEquals(
+            "need_private_chat",
+            a11yEngine.stepContactVerification(
+                WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 72, nodeCount = 4, nodes = meTabNodes(), nowMs = 20_100L)
+            ).step,
+        )
+        assertEquals(
+            "need_contact_profile",
+            a11yEngine.stepContactVerification(
+                WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 72, nodeCount = 4, nodes = privateChatNodes("运营经理", "请处理"), nowMs = 20_200L)
+            ).step,
+        )
+        val a11yWrongMgr = a11yEngine.stepContactVerification(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".plugin.profile.ui.ContactInfoUI",
+                windowId = 72,
+                nodeCount = 5,
+                nodes = contactProfileNodes("运营经理", "wxid_mgr_other_9"),
+                nowMs = 20_300L,
+            )
+        )
+        assertFalse(a11yWrongMgr.ok)
+        assertEquals("CONTACT_WECHAT_ID_MISMATCH", a11yWrongMgr.errorCode)
+        assertNull(a11yEngine.getActiveVerifiedContact(nowMs = 20_300L))
+
+        val a11yRightMgr = a11yEngine.stepContactVerification(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".plugin.profile.ui.ContactInfoUI",
+                windowId = 72,
+                nodeCount = 5,
+                nodes = contactProfileNodes("运营经理", "wxid_mgr_real_7"),
+                nowMs = 20_400L,
+            )
+        )
+        assertTrue(a11yRightMgr.reasonZh, a11yRightMgr.ok)
+        assertEquals(ContactVerificationRole.MANAGER, a11yRightMgr.session?.role)
+        assertEquals("wxid_mgr_real_7", a11yRightMgr.session?.stableContactId)
     }
 }

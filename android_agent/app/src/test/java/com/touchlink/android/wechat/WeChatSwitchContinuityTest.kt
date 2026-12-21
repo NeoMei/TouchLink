@@ -1202,4 +1202,46 @@ class WeChatSwitchContinuityTest {
             WeChatIsolationController.liveEngine.peekAllPending().map { it.contentText },
         )
     }
+
+    @Test
+    fun managerAutoSwitchRejectsSameNameWrongProfileWechatIdAndAcceptsOwnId() = runBlocking {
+        val custA = TargetSpec(
+            stableId = "wxid_cust_a_01",
+            displayName = "客户甲",
+            role = ContactVerificationRole.CUSTOMER,
+            bodyNodes = listOf(inboundBubble(10, "你好", 220, 280)),
+        )
+        val mgrM = TargetSpec(
+            stableId = "wxid_mgr_m_01",
+            displayName = "张经理",
+            role = ContactVerificationRole.MANAGER,
+            bodyNodes = listOf(inboundBubble(10, "历史经理消息", 220, 280)),
+            profileWechatIdOverride = "wxid_mgr_imposter_99",
+        )
+        seedInitialLive(custA, "cv_cust_init")
+
+        val host = MultiTargetPrepareHost(
+            targets = mapOf(custA.stableId to custA, mgrM.stableId to mgrM),
+            initialTargetId = custA.stableId,
+        )
+        val preparer = WeChatPrivateChatPreparer(WeChatIsolationController, host)
+
+        val wrongProfileRes = preparer.prepare(prepareParams(mgrM))
+        assertFalse(wrongProfileRes.ok)
+        assertEquals("CONTACT_WECHAT_ID_MISMATCH", wrongProfileRes.errorCode)
+        assertTrue(host.issuedReceipts.isEmpty())
+        assertNull(WeChatIsolationController.engine.getActiveVerifiedContact(nowMs = host.nowMs))
+
+        mgrM.profileWechatIdOverride = null
+        seedInitialLive(custA, "cv_cust_init_2", nowMs = host.nowMs + 100L)
+        host.nowMs += 500L
+        host.currentTargetId = custA.stableId
+        host.screen = ScreenMode.CHAT
+        val rightProfileRes = preparer.prepare(prepareParams(mgrM))
+        assertTrue(rightProfileRes.errorCode, rightProfileRes.ok)
+        assertEquals(1, host.issuedReceipts.size)
+        val activeMgr = WeChatIsolationController.engine.getActiveVerifiedContact(nowMs = host.nowMs)
+        assertEquals(ContactVerificationRole.MANAGER, activeMgr?.role)
+        assertEquals("wxid_mgr_m_01", activeMgr?.stableContactId)
+    }
 }

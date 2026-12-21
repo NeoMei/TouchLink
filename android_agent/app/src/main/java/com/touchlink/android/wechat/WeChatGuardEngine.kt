@@ -1136,24 +1136,26 @@ class WeChatGuardEngine(
         }
         val cleanTarget = targetDisplayName.trim()
         val cleanCode = if (role == ContactVerificationRole.MANAGER) pairingCode.trim().uppercase() else ""
-        val cleanExpectedContactId = if (role == ContactVerificationRole.CUSTOMER) expectedStableContactId.trim() else ""
+        val cleanExpectedContactId = expectedStableContactId.trim()
         clearContactVerificationLocked()
         if (cleanExpectedContactId.isNotEmpty() && !WeChatInAppAccountDetector.isValidFullWechatId(cleanExpectedContactId)) {
             pendingVerificationFlow = null
+            val roleLabel = if (role == ContactVerificationRole.MANAGER) "经理" else "客户"
             return ContactVerificationResult(
                 ok = false,
                 step = "blocked",
                 errorCode = "CONTACT_WECHAT_ID_INVALID",
-                reasonZh = "指定的客户微信号格式无效，请输入完整微信号或留空由私聊与资料页核验",
+                reasonZh = "指定的${roleLabel}微信号格式无效，请输入完整微信号或留空由私聊与资料页核验",
             )
         }
         if (cleanExpectedContactId.isNotEmpty() && cleanExpectedContactId == boundId) {
             pendingVerificationFlow = null
+            val roleLabel = if (role == ContactVerificationRole.MANAGER) "经理" else "客户"
             return ContactVerificationResult(
                 ok = false,
                 step = "blocked",
                 errorCode = "CONTACT_IS_SELF_ACCOUNT",
-                reasonZh = "不可将客服自身微信号作为客户核验目标",
+                reasonZh = "不可将客服自身微信号作为${roleLabel}核验目标",
             )
         }
         val flowId = "vf_${nowMs}_${++verificationFlowSeq}_${role.wire}"
