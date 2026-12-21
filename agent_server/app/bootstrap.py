@@ -365,7 +365,7 @@ async def _ensure_platform_blueprints_and_samples(session, tenant_id: str) -> No
         entry_type="dev_topup",
         ref_type="bootstrap",
         ref_id="seed",
-        memo="初始化演示管理员余额（接入 UniHub 后由真实充值同步）",
+        memo="初始化演示管理员余额（后续由站内充值同步）",
     )
 
     builtin_blueprints = [

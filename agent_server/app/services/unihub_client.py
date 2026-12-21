@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
@@ -8,6 +9,35 @@ from urllib.parse import urlencode
 import httpx
 
 from app.config import settings
+
+_UNIHUB_URL_RE = re.compile(r"https?://\S*unihub\S*", re.IGNORECASE)
+_UNIHUB_GUIVI_RE = re.compile(r"归一\s*[（(]?\s*UniHub\s*[）)]?", re.IGNORECASE)
+_UNIHUB_WORD_RE = re.compile(r"unihub(?:\.[a-z0-9.-]+)*", re.IGNORECASE)
+
+
+def sanitize_upstream_message(raw: str | None, fallback: str = "") -> str:
+    """Strip upstream UniHub/归一 branding from user-visible messages while keeping actionable hints."""
+    msg = (raw or "").strip()
+    if not msg:
+        msg = (fallback or "").strip()
+    if not msg:
+        return ""
+    lower = msg.lower()
+    if "not configured" in lower or "credentials missing" in lower or "unihub_origin" in lower or "unihub_app_id" in lower:
+        return "灵指账号服务暂未就绪，请联系管理员"
+    if "token does not match current touchlink user" in lower:
+        return "当前登录凭证与 TouchLink 账号不匹配，请重新登录"
+    if "device session missing user.id" in lower or "exchange response missing userid" in lower:
+        return "登录会话校验失败，请重新登录"
+    if "invalid or expired" in lower and "login state" in lower:
+        return "登录状态无效或已过期，请重试"
+    if "dev-topup is disabled in prod" in lower:
+        return "生产环境不支持演示充值，请在灵指商城完成支付"
+    msg = _UNIHUB_URL_RE.sub("灵指账号服务", msg)
+    msg = _UNIHUB_GUIVI_RE.sub("灵指账号", msg)
+    msg = _UNIHUB_WORD_RE.sub("灵指账号", msg)
+    msg = msg.replace("归一", "灵指").strip()
+    return msg or "灵指账号服务请求失败，请稍后重试"
 
 
 class UniHubError(RuntimeError):
@@ -68,7 +98,7 @@ class UniHubClient:
         ref: str = "",
     ) -> str:
         if not self.is_configured:
-            raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         path = "/register" if intent == "register" else "/login"
         params: dict[str, str] = {
             "app_id": self.app_id,
@@ -90,7 +120,7 @@ class UniHubClient:
         ref: str = "",
     ) -> str:
         if not self.is_configured:
-            raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         if action not in ("checkout", "recharge", "issue_key", "models"):
             raise UniHubError(400, "invalid_handoff_action", f"Unsupported handoff action: {action}")
         params: dict[str, str] = {
@@ -109,7 +139,7 @@ class UniHubClient:
 
     async def exchange_web_code(self, code: str, redirect_uri: str | None = None) -> dict[str, Any]:
         if not self.is_web_sso_configured:
-            raise UniHubError(503, "unihub_not_configured", "UniHub Web SSO credentials missing")
+            raise UniHubError(503, "unihub_not_configured", "灵指网页授权登录暂未就绪")
         raw_basic = f"{self.app_id}:{self.client_secret}".encode("utf-8")
         headers = {
             "Authorization": f"Basic {base64.b64encode(raw_basic).decode('ascii')}",
@@ -125,7 +155,7 @@ class UniHubClient:
 
     async def get_device_session(self, device_bearer: str) -> UniHubDeviceSession:
         if not self.is_configured:
-            raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         headers = {"Authorization": f"Bearer {device_bearer.strip()}"}
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
             resp = await client.get(
@@ -133,11 +163,11 @@ class UniHubClient:
             )
         data = self._parse_json_response(resp)
         if data.get("appId") != self.app_id:
-            raise UniHubError(403, "invalid_app", "请使用 TouchLink 重新登录 UniHub")
+            raise UniHubError(403, "invalid_app", "请使用 TouchLink 重新登录")
         user = data.get("user") if isinstance(data.get("user"), dict) else {}
         uid = str(user.get("id") or "").strip()
         if not uid:
-            raise UniHubError(401, "invalid_token", "UniHub device session missing user.id")
+            raise UniHubError(401, "invalid_token", "登录会话校验失败，请重新登录")
         return UniHubDeviceSession(
             user_id=uid,
             name=str(user.get("name") or "").strip(),
@@ -152,11 +182,11 @@ class UniHubClient:
     async def require_device_owner(self, device_bearer: str, user_id: str | None) -> None:
         session = await self.get_device_session(device_bearer)
         if not user_id or user_id != session.user_id:
-            raise UniHubError(403, "invalid_user", "UniHub token does not match current TouchLink user")
+            raise UniHubError(403, "invalid_user", "当前登录凭证与 TouchLink 账号不匹配，请重新登录")
 
     async def get_device_store(self, device_bearer: str) -> dict[str, Any]:
         if not self.is_configured:
-            raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         headers = {"Authorization": f"Bearer {device_bearer.strip()}"}
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
             resp = await client.get(f"{self.origin}/api/device/store", headers=headers)
@@ -171,7 +201,7 @@ class UniHubClient:
         idempotency_key: str,
     ) -> dict[str, Any]:
         if not self.is_configured:
-            raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         headers = {
             "Authorization": f"Bearer {device_bearer.strip()}",
             "Content-Type": "application/json",
@@ -187,7 +217,7 @@ class UniHubClient:
 
     async def get_device_topup(self, *, device_bearer: str, topup_id: str) -> dict[str, Any]:
         if not self.is_configured:
-            raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         headers = {"Authorization": f"Bearer {device_bearer.strip()}"}
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
             resp = await client.get(f"{self.origin}/api/device/topups/{topup_id}", headers=headers)
@@ -201,7 +231,7 @@ class UniHubClient:
         password: str,
     ) -> dict[str, Any]:
         if not self.is_configured:
-            raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         payload = {
             "appId": self.app_id,
             "identifierType": identifier_type,
@@ -240,7 +270,7 @@ class UniHubClient:
         identifier: str,
     ) -> dict[str, Any]:
         if not self.is_configured:
-            raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
             resp = await client.post(
                 f"{self.origin}/api/device/native/code/send",
@@ -261,7 +291,7 @@ class UniHubClient:
         password: str = "",
     ) -> dict[str, Any]:
         if not self.is_configured:
-            raise UniHubError(503, "unihub_not_configured", "UNIHUB_ORIGIN / UNIHUB_APP_ID not configured")
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
         body: dict[str, Any] = {
             "appId": self.app_id,
             "verificationId": verification_id.strip(),
@@ -302,5 +332,5 @@ class UniHubClient:
         if resp.status_code >= 400:
             err = str(body.get("error") or f"http_{resp.status_code}") if isinstance(body, dict) else f"http_{resp.status_code}"
             msg = str(body.get("message") or err) if isinstance(body, dict) else err
-            raise UniHubError(resp.status_code, err, msg)
+            raise UniHubError(resp.status_code, err, sanitize_upstream_message(msg, fallback=err))
         return body if isinstance(body, dict) else {}
