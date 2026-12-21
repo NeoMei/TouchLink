@@ -1518,14 +1518,19 @@ object WeChatIsolationController {
     }
 
     fun onAccessibilityAuthorizationLost() {
+        var notice: ContinuityInvalidationNotice? = null
         val resToPublish = synchronized(managedLock) {
             liveSessionEpoch++
+            scopedConsentManager.invalidateAll()
             liveEngine.clearSwitchCheckpoints()
             engine.setLiveReceptionContinuity(false)
             engine.onScreenLockedOrOff()
             val wasIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
             liveEngine.onSessionInvalidated("无障碍授权已断开，实时接待已暂停，请重新核验", "A11Y_DISABLED")
             updateRuntimeVerification(engine.checkScreenshotAllowed())
+            AgentRuntime.setWechatVerification(false, "")
+            AgentRuntime.setWechatContactVerifyStatus("无障碍授权已断开，请开启无障碍后重新核验")
+            notice = buildContinuityInvalidationNoticeLocked("A11Y_DISABLED", "无障碍授权已断开，请开启无障碍后重新核验")
             if (!wasIdle) {
                 liveEngine.snapshotState().also { AgentRuntime.setWechatLiveState(it) }
             } else {
@@ -1535,6 +1540,7 @@ object WeChatIsolationController {
         if (resToPublish != null) {
             liveStateListener?.invoke(resToPublish)
         }
+        dispatchContinuityInvalidation(notice)
     }
 
     fun onWeChatWindowEvaluated(
