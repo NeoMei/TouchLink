@@ -300,6 +300,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     activity = cls,
                     windowTitle = systemUiTitleForScoped,
                     hasCloneOrChooser = cloneOrChooserForScoped,
+                    eventUptimeMs = event.eventTime.takeIf { it > 0L },
                 )
                 val effectivePkg = if (!fgDecision.allowed && hasWeChatVisible) WECHAT_PACKAGE else pkg
                 val pkgChanged = effectivePkg != _currentPackage.value

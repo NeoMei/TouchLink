@@ -97,6 +97,17 @@ private fun defaultScopedMonotonicMs(): Long {
     return (1_000L + ((System.nanoTime() - SCOPED_FALLBACK_MONOTONIC_BASE_NS) / 1_000_000L)).coerceAtLeast(1L)
 }
 
+/** Returns system uptimeMillis (A11y eventTime domain) on Android, falling back cleanly on unmocked host tests. */
+private fun defaultScopedUptimeMs(): Long {
+    val sys = try {
+        SystemClock.uptimeMillis()
+    } catch (_: Throwable) {
+        0L
+    }
+    if (sys > 0L) return sys
+    return (1_000L + ((System.nanoTime() - SCOPED_FALLBACK_MONOTONIC_BASE_NS) / 1_000_000L)).coerceAtLeast(1L)
+}
+
 private val SCOPED_FULLSCREEN_CONSENT_MARKERS = listOf(
     "整个屏幕",
     "共享整屏",
@@ -105,12 +116,19 @@ private val SCOPED_FULLSCREEN_CONSENT_MARKERS = listOf(
     "fullscreen",
 )
 
-/** Tracks whether the current consent prompt opened and completed the system single-app selector using monotonic elapsed ms. */
-class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { defaultScopedMonotonicMs() }) {
+/**
+ * Tracks whether the current consent prompt opened and completed the system single-app selector.
+ * Keeps prompt duration in [elapsedRealtime] (`clockMs`) strictly separate from A11y `eventTime` (`uptimeClockMs`).
+ */
+class ScopedConsentEvidenceTracker(
+    private val clockMs: () -> Long = { defaultScopedMonotonicMs() },
+    private val uptimeClockMs: () -> Long = { defaultScopedUptimeMs() },
+) {
     private val lock = Any()
     private var seq = 0L; private var active = false; private var flowId = ""; private var epoch = -1L
     private var subscriptionId = ""; private var bindingVersion: Int? = null; private var apiLevel = 0
     private var registeredElapsedMs = -1L; private var lastEventElapsedMs = -1L; private var userChoiceConfigUsed = false
+    private var userChoiceLaunchedElapsedMs = -1L; private var userChoiceLaunchedUptimeMs = -1L; private var lastAcceptedEventUptimeMs = -1L
     private var selectorObservedElapsedMs = -1L; private var selectorActivity = ""; private var backedOut = false
 
     fun beginPrompt(
@@ -122,22 +140,55 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { defaultSc
             flowId.isNotBlank() && epoch >= 0L && subscriptionId.isNotBlank() && (bindingVersion ?: -1) > 0 && nowMs > 0L
         this.flowId = flowId.trim(); this.epoch = epoch; this.subscriptionId = subscriptionId.trim()
         this.bindingVersion = bindingVersion; this.apiLevel = apiLevel; this.registeredElapsedMs = nowMs; this.lastEventElapsedMs = nowMs
-        this.userChoiceConfigUsed = false; this.selectorObservedElapsedMs = -1L; this.selectorActivity = ""; this.backedOut = !active; seq
+        this.userChoiceConfigUsed = false; this.userChoiceLaunchedElapsedMs = -1L; this.userChoiceLaunchedUptimeMs = -1L
+        this.lastAcceptedEventUptimeMs = -1L; this.selectorObservedElapsedMs = -1L; this.selectorActivity = ""; this.backedOut = !active; seq
     }
 
-    fun markUserChoiceConfigUsed(expectedSeq: Long? = null): Boolean = synchronized(lock) {
+    fun markUserChoiceConfigUsed(
+        expectedSeq: Long? = null,
+        launchElapsedMs: Long = clockMs(),
+        launchUptimeMs: Long = uptimeClockMs(),
+    ): Boolean = synchronized(lock) {
         if (!active || backedOut || (expectedSeq != null && expectedSeq != seq)) return@synchronized false
-        userChoiceConfigUsed = true; true
+        if (launchElapsedMs <= 0L || launchElapsedMs < registeredElapsedMs) return@synchronized false
+        userChoiceConfigUsed = true
+        userChoiceLaunchedElapsedMs = launchElapsedMs
+        userChoiceLaunchedUptimeMs = launchUptimeMs
+        lastAcceptedEventUptimeMs = -1L
+        selectorObservedElapsedMs = -1L
+        selectorActivity = ""
+        true
     }
 
-    fun onForegroundEvent(pkg: String?, activity: String?, windowTitle: String = "", nowMs: Long = clockMs()) = synchronized(lock) {
+    fun onForegroundEvent(
+        pkg: String?,
+        activity: String?,
+        windowTitle: String = "",
+        nowMs: Long = clockMs(),
+        eventUptimeMs: Long? = null,
+    ) = synchronized(lock) {
         if (!active || backedOut) return@synchronized
         if (nowMs < registeredElapsedMs || nowMs < lastEventElapsedMs || (nowMs - registeredElapsedMs) > ScopedConsentPromptEvidence.MAX_CONSENT_DURATION_MS) {
             backedOut = true; return@synchronized
         }
         lastEventElapsedMs = nowMs
         val cleanPkg = pkg?.trim().orEmpty(); val cleanAct = activity?.trim().orEmpty()
+        // Reject delayed/out-of-order A11y events using strictly the uptimeMillis domain (never cross-compared with elapsedRealtime).
+        if (userChoiceConfigUsed && eventUptimeMs != null && eventUptimeMs > 0L) {
+            if (userChoiceLaunchedUptimeMs > 0L && eventUptimeMs < userChoiceLaunchedUptimeMs) {
+                return@synchronized
+            }
+            if (lastAcceptedEventUptimeMs > 0L && eventUptimeMs < lastAcceptedEventUptimeMs) {
+                return@synchronized
+            }
+        }
         if (ScopedMediaProjectionConsentHelper.isSystemAppSelectorComponent(cleanPkg, cleanAct)) {
+            if (!userChoiceConfigUsed || userChoiceLaunchedElapsedMs <= 0L || nowMs < userChoiceLaunchedElapsedMs) {
+                return@synchronized
+            }
+            if (eventUptimeMs != null && eventUptimeMs > 0L) {
+                lastAcceptedEventUptimeMs = eventUptimeMs
+            }
             selectorObservedElapsedMs = nowMs; selectorActivity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY; return@synchronized
         }
         if (cleanPkg != ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE &&
@@ -150,6 +201,10 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { defaultSc
                 !WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(cleanAct, emptyList())
             if (!isSafePrimaryWeChatTransition) {
                 backedOut = true
+                return@synchronized
+            }
+            if (userChoiceConfigUsed && eventUptimeMs != null && eventUptimeMs > 0L) {
+                lastAcceptedEventUptimeMs = eventUptimeMs
             }
             return@synchronized
         }
@@ -159,6 +214,10 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { defaultSc
         ) { backedOut = true; return@synchronized }
         if (selectorObservedElapsedMs > 0L && cleanPkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE && cleanAct.contains("Permission", ignoreCase = true)) {
             selectorObservedElapsedMs = -1L; selectorActivity = ""; backedOut = true
+            return@synchronized
+        }
+        if (userChoiceConfigUsed && eventUptimeMs != null && eventUptimeMs > 0L) {
+            lastAcceptedEventUptimeMs = eventUptimeMs
         }
     }
 
@@ -168,14 +227,18 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { defaultSc
         return SCOPED_FULLSCREEN_CONSENT_MARKERS.any { actLower.contains(it) || titleLower.contains(it) }
     }
 
-    fun cancelOrBackOut() = synchronized(lock) { backedOut = true; active = false }
+    fun cancelOrBackOut() = synchronized(lock) {
+        backedOut = true; active = false
+        userChoiceLaunchedElapsedMs = -1L; userChoiceLaunchedUptimeMs = -1L; lastAcceptedEventUptimeMs = -1L
+    }
 
     fun completeConsentResult(resultCodeOk: Boolean, hasData: Boolean, expectedSeq: Long? = null, nowMs: Long = clockMs()): ScopedConsentPromptEvidence? = synchronized(lock) {
         if (expectedSeq != null && expectedSeq != seq) return@synchronized null
         val timingOk = nowMs >= registeredElapsedMs && nowMs >= lastEventElapsedMs &&
             nowMs >= selectorObservedElapsedMs && (nowMs - registeredElapsedMs) <= ScopedConsentPromptEvidence.MAX_CONSENT_DURATION_MS
         val evidence = if (active && !backedOut && resultCodeOk && hasData && userChoiceConfigUsed &&
-            selectorObservedElapsedMs > 0L && selectorObservedElapsedMs >= registeredElapsedMs &&
+            userChoiceLaunchedElapsedMs > 0L && userChoiceLaunchedElapsedMs >= registeredElapsedMs &&
+            selectorObservedElapsedMs > 0L && selectorObservedElapsedMs >= userChoiceLaunchedElapsedMs &&
             selectorActivity == ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY && timingOk
         ) ScopedConsentPromptEvidence(seq, flowId, epoch, subscriptionId, bindingVersion, apiLevel, registeredElapsedMs,
             userChoiceConfigUsed, selectorObservedElapsedMs, selectorActivity, false, nowMs, true) else null
@@ -229,6 +292,7 @@ data class ClaimedScopedConsentGrant(
  */
 class ScopedConsentPromptSessionManager(
     private val clockMs: () -> Long = { defaultScopedMonotonicMs() },
+    private val uptimeClockMs: () -> Long = { defaultScopedUptimeMs() },
 ) {
     private data class PendingRequest(
         val request: ScopedConsentRequest,
@@ -242,7 +306,7 @@ class ScopedConsentPromptSessionManager(
     )
 
     private val lock = Any()
-    private val tracker = ScopedConsentEvidenceTracker(clockMs)
+    private val tracker = ScopedConsentEvidenceTracker(clockMs = clockMs, uptimeClockMs = uptimeClockMs)
     private var pending: PendingRequest? = null
     private val grants = LinkedHashMap<String, StoredGrant>()
 
@@ -343,6 +407,7 @@ class ScopedConsentPromptSessionManager(
         activity: String?,
         windowTitle: String = "",
         hasCloneOrChooser: Boolean = false,
+        eventUptimeMs: Long? = null,
     ) = synchronized(lock) {
         if (pending == null) return@synchronized
         if (hasCloneOrChooser) {
@@ -350,7 +415,12 @@ class ScopedConsentPromptSessionManager(
             pending = null
             return@synchronized
         }
-        tracker.onForegroundEvent(pkg = pkg, activity = activity, windowTitle = windowTitle)
+        tracker.onForegroundEvent(
+            pkg = pkg,
+            activity = activity,
+            windowTitle = windowTitle,
+            eventUptimeMs = eventUptimeMs,
+        )
     }
 
     fun cancelPendingPrompt(
@@ -364,12 +434,12 @@ class ScopedConsentPromptSessionManager(
                 cur != null && cur.request.promptSeq == promptSeq && cur.request.promptNonce == promptNonce.trim()
             promptSeq != null ->
                 cur != null && cur.request.promptSeq == promptSeq
-            else -> true
+            else -> promptNonce == null
         }
+        if (!matches) return@synchronized false
         if (clearGrants) {
             grants.clear()
         }
-        if (!matches) return@synchronized false
         tracker.cancelOrBackOut()
         pending = null
         true

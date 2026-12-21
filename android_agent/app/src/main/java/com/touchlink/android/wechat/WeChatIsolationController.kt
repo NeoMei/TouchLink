@@ -414,12 +414,14 @@ object WeChatIsolationController {
         activity: String?,
         windowTitle: String = "",
         hasCloneOrChooser: Boolean = false,
+        eventUptimeMs: Long? = null,
     ) {
         scopedConsentManager.onForegroundWindowEvent(
             pkg = pkg,
             activity = activity,
             windowTitle = windowTitle,
             hasCloneOrChooser = hasCloneOrChooser,
+            eventUptimeMs = eventUptimeMs,
         )
     }
 

@@ -508,4 +508,148 @@ class ScopedConsentPipelineTest {
             )
         )
     }
+
+    @Test
+    fun beforeVsAfterSelectorTimingSeparatesUptimeFromElapsedAndIgnoresPreLaunchOrLateEventsAndOldCancels() {
+        // Deliberately separate elapsedRealtime (~5_000_000ms, including deep sleep) from A11y eventTime uptimeMillis (~120_000ms).
+        var elapsedNowMs = 5_000_000L
+        var uptimeNowMs = 120_000L
+        val mgr = ScopedConsentPromptSessionManager(
+            clockMs = { elapsedNowMs },
+            uptimeClockMs = { uptimeNowMs },
+        )
+
+        // 1A (BEFORE): Premature selector arrives after beginScopedConsentRequest BEFORE markUserChoiceConfigLaunched;
+        // then launch runs and NO post-launch selector arrives -> MUST reject with SCOPE_APP_SELECTOR_MISSING!
+        val (rPreOnly, errPre) = mgr.beginScopedConsentRequest("f_pre", 20L, subId, bindingVer, apiLevel = 34)
+        assertNull(errPre)
+        elapsedNowMs += 20L
+        uptimeNowMs += 20L
+        mgr.onForegroundWindowEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            eventUptimeMs = uptimeNowMs,
+        )
+        elapsedNowMs += 30L
+        uptimeNowMs += 30L
+        assertTrue(mgr.markUserChoiceConfigLaunched(rPreOnly!!.promptSeq, rPreOnly.promptNonce, "f_pre", 20L, subId, bindingVer))
+        elapsedNowMs += 80L
+        val preOnlyRes = mgr.completeConsentResult(
+            rPreOnly.promptSeq, rPreOnly.promptNonce, "f_pre", 20L, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+        )
+        assertFalse(preOnlyRes.ok)
+        assertEquals("SCOPE_APP_SELECTOR_MISSING", preOnlyRes.errorCode)
+        assertNull(mgr.claimGrant(preOnlyRes.claimToken, "f_pre", 20L, subId, bindingVer))
+
+        // 1B (AFTER comparison): Same premature selector before launch, THEN launch, THEN genuine post-launch selector -> SUCCEEDS!
+        elapsedNowMs += 500L
+        uptimeNowMs += 100L
+        val (rPreThenPost, errAfter) = mgr.beginScopedConsentRequest("f_after", 21L, subId, bindingVer, apiLevel = 34)
+        assertNull(errAfter)
+        elapsedNowMs += 15L
+        uptimeNowMs += 15L
+        mgr.onForegroundWindowEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            eventUptimeMs = uptimeNowMs,
+        )
+        elapsedNowMs += 25L
+        uptimeNowMs += 25L
+        assertTrue(mgr.markUserChoiceConfigLaunched(rPreThenPost!!.promptSeq, rPreThenPost.promptNonce, "f_after", 21L, subId, bindingVer))
+        elapsedNowMs += 40L
+        uptimeNowMs += 40L
+        mgr.onForegroundWindowEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            eventUptimeMs = uptimeNowMs,
+        )
+        elapsedNowMs += 100L
+        val preThenPostRes = mgr.completeConsentResult(
+            rPreThenPost.promptSeq, rPreThenPost.promptNonce, "f_after", 21L, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+        )
+        assertTrue(preThenPostRes.reasonZh, preThenPostRes.ok)
+        assertNotNull(mgr.claimGrant(preThenPostRes.claimToken, "f_after", 21L, subId, bindingVer))
+
+        // 2A (Delayed stale A11y event): event occurred in uptimeMillis BEFORE launchUptimeMs, delivered AFTER launch -> REJECTED!
+        elapsedNowMs += 500L
+        uptimeNowMs += 100L
+        val (rLateOnly, _) = mgr.beginScopedConsentRequest("f_late_only", 22L, subId, bindingVer, apiLevel = 34)
+        elapsedNowMs += 10L
+        uptimeNowMs += 10L
+        val stalePreLaunchUptime = uptimeNowMs - 40L
+        assertTrue(mgr.markUserChoiceConfigLaunched(rLateOnly!!.promptSeq, rLateOnly.promptNonce, "f_late_only", 22L, subId, bindingVer))
+        elapsedNowMs += 50L
+        mgr.onForegroundWindowEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            eventUptimeMs = stalePreLaunchUptime,
+        )
+        elapsedNowMs += 50L
+        val lateOnlyRes = mgr.completeConsentResult(
+            rLateOnly.promptSeq, rLateOnly.promptNonce, "f_late_only", 22L, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+        )
+        assertFalse(lateOnlyRes.ok)
+        assertEquals("SCOPE_APP_SELECTOR_MISSING", lateOnlyRes.errorCode)
+
+        // 2B (Out-of-order stale event ignored + real post-launch selector accepted, even when uptimeMillis << elapsedRealtime):
+        elapsedNowMs += 500L
+        uptimeNowMs += 100L
+        val (rDisjoint, _) = mgr.beginScopedConsentRequest("f_disjoint", 23L, subId, bindingVer, apiLevel = 34)
+        val launchUptime = uptimeNowMs
+        assertTrue(mgr.markUserChoiceConfigLaunched(rDisjoint!!.promptSeq, rDisjoint.promptNonce, "f_disjoint", 23L, subId, bindingVer))
+        elapsedNowMs += 20L
+        // Stale delayed selector from before launch (uptime < launchUptime) is ignored cleanly
+        mgr.onForegroundWindowEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            eventUptimeMs = launchUptime - 15L,
+        )
+        // Also stale full-screen/permission event from before launch must not poison new launch
+        mgr.onForegroundWindowEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = "MediaProjectionPermissionActivity",
+            windowTitle = "共享整个屏幕",
+            eventUptimeMs = launchUptime - 10L,
+        )
+        // Real post-launch selector arrives cleanly (uptime >= launchUptime, despite uptime << registeredElapsedMs)
+        elapsedNowMs += 30L
+        uptimeNowMs += 30L
+        mgr.onForegroundWindowEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            eventUptimeMs = uptimeNowMs,
+        )
+        // Delayed older PermissionActivity (uptime between launch and selector) must not count as backing out from selector
+        mgr.onForegroundWindowEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = "MediaProjectionPermissionActivity",
+            eventUptimeMs = launchUptime + 5L,
+        )
+        elapsedNowMs += 80L
+        val disjointRes = mgr.completeConsentResult(
+            rDisjoint.promptSeq, rDisjoint.promptNonce, "f_disjoint", 23L, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+        )
+        assertTrue(disjointRes.reasonZh, disjointRes.ok)
+
+        // 3. Old cancel from earlier request MUST NOT clear new valid grant even with clearGrants = true!
+        assertFalse(mgr.cancelPendingPrompt(rPreOnly.promptSeq, rPreOnly.promptNonce, clearGrants = true))
+        assertFalse(mgr.cancelPendingPrompt(promptSeq = null, promptNonce = rPreOnly.promptNonce, clearGrants = true))
+        val preservedGrant = mgr.claimGrant(disjointRes.claimToken, "f_disjoint", 23L, subId, bindingVer)
+        assertNotNull(preservedGrant)
+        assertEquals("f_disjoint", preservedGrant!!.evidence.flowId)
+
+        // 4. Controller integration: premature selector before markScopedConsentUserChoiceLaunched also rejected
+        WeChatIsolationController.applyManagedProfile(managedProfile(), baseSettings())
+        val (ctrlPre, _) = WeChatIsolationController.beginScopedConsentPrompt("f_ctrl_pre", 30L, subId, bindingVer, apiLevel = 34)
+        WeChatIsolationController.onScopedConsentForegroundEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+        )
+        assertTrue(WeChatIsolationController.markScopedConsentUserChoiceLaunched(ctrlPre!!.promptSeq, ctrlPre.promptNonce, "f_ctrl_pre", 30L, subId, bindingVer))
+        val ctrlPreRes = WeChatIsolationController.completeScopedConsentPromptResult(
+            ctrlPre.promptSeq, ctrlPre.promptNonce, "f_ctrl_pre", 30L, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+        )
+        assertFalse(ctrlPreRes.ok)
+        assertEquals("SCOPE_APP_SELECTOR_MISSING", ctrlPreRes.errorCode)
+    }
 }
