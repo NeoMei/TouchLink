@@ -18,6 +18,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -72,6 +73,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -758,6 +760,7 @@ private fun MainScreen(
                     wechatContactVerified = wechatContactVerified,
                     wechatContactServerConfirmed = wechatContactServerConfirmed,
                 )
+                val managedAccountLine = WeChatUiGuidance.managedCardAccountLine(wechatManagedProfile)
                 val managedNextStep = WeChatUiGuidance.managedCardNextStep(
                     a11yConnected = a11yConnected,
                     canOverlay = canOverlay,
@@ -766,12 +769,11 @@ private fun MainScreen(
                     wechatContactServerConfirmed = wechatContactServerConfirmed,
                     wsConnected = managedWsConnected,
                 )
-                val managedBtnLabel = when {
-                    !a11yConnected -> "开启无障碍"
-                    !canOverlay -> "开启悬浮窗"
-                    !wechatPrimaryVerified -> "去核验"
-                    else -> "微信面板"
-                }
+                val managedBtnLabel = WeChatUiGuidance.managedCardActionLabel(
+                    a11yConnected = a11yConnected,
+                    canOverlay = canOverlay,
+                    wechatPrimaryVerified = wechatPrimaryVerified,
+                )
                 val managedCardReady = wechatPrimaryVerified && wechatContactVerified && wechatContactServerConfirmed
                 Card(
                     modifier = Modifier.fillMaxWidth(),
@@ -784,55 +786,75 @@ private fun MainScreen(
                         if (managedCardReady) TouchLinkColors.MintSoftBorder else TouchLinkColors.CardBorder
                     ),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text(
-                                text = managedTitle,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 13.sp,
-                                color = if (managedCardReady) TouchLinkColors.BrandDark else TouchLinkColors.CyanText,
-                            )
-                            Text(
-                                text = WeChatUiGuidance.managedCardMeta(wechatManagedProfile),
-                                fontSize = 11.sp,
-                                color = TouchLinkColors.InkSecondary,
-                            )
-                            Text(
-                                text = managedNextStep,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = TouchLinkColors.InkPrimary,
-                            )
-                        }
-                        Button(
-                            onClick = {
-                                when {
-                                    !a11yConnected -> onOpenA11ySettings()
-                                    !canOverlay -> onRequestOverlay()
-                                    !wechatPrimaryVerified -> {
-                                        val svc = Intent(context, AgentForegroundService::class.java).apply {
-                                            action = AgentForegroundService.ACTION_START_CONTACT_VERIFY
-                                            putExtra(AgentForegroundService.EXTRA_VERIFY_ROLE, verifyContactRole)
-                                            putExtra(AgentForegroundService.EXTRA_VERIFY_TARGET, backfillTargetCustomer.trim())
-                                            putExtra(AgentForegroundService.EXTRA_VERIFY_PAIRING_CODE, verifyPairingCode.trim())
-                                        }
-                                        ContextCompat.startForegroundService(context, svc)
-                                        bannerMsg = WeChatUiGuidance.managedGoVerifyBannerPrompt()
-                                    }
-                                    else -> selectedTab = 3
-                                }
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(managedBtnLabel, fontSize = 11.5.sp)
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = managedTitle,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = if (managedCardReady) TouchLinkColors.BrandDark else TouchLinkColors.CyanText,
+                                )
+                                Text(
+                                    text = managedAccountLine,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = TouchLinkColors.InkSecondary,
+                                )
+                            }
+                            Button(
+                                onClick = {
+                                    when {
+                                        !a11yConnected -> onOpenA11ySettings()
+                                        !canOverlay -> onRequestOverlay()
+                                        !wechatPrimaryVerified -> {
+                                            val svc = Intent(context, AgentForegroundService::class.java).apply {
+                                                action = AgentForegroundService.ACTION_START_CONTACT_VERIFY
+                                                putExtra(AgentForegroundService.EXTRA_VERIFY_ROLE, verifyContactRole)
+                                                putExtra(AgentForegroundService.EXTRA_VERIFY_TARGET, backfillTargetCustomer.trim())
+                                                putExtra(AgentForegroundService.EXTRA_VERIFY_PAIRING_CODE, verifyPairingCode.trim())
+                                            }
+                                            ContextCompat.startForegroundService(context, svc)
+                                            bannerMsg = WeChatUiGuidance.managedGoVerifyBannerPrompt()
+                                        }
+                                        else -> selectedTab = 3
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
+                            ) {
+                                Text(managedBtnLabel, fontSize = 11.5.sp, maxLines = 1, softWrap = false)
+                            }
                         }
+                        Text(
+                            text = managedNextStep,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TouchLinkColors.InkPrimary,
+                        )
+                        Text(
+                            text = WeChatUiGuidance.managedConsentHint(),
+                            fontSize = 10.5.sp,
+                            color = TouchLinkColors.InkMuted,
+                        )
                     }
                 }
             }
@@ -1178,7 +1200,7 @@ private fun MainScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(Modifier.weight(1f)) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
                             Text("微信实时接待与安全隔离", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TouchLinkColors.InkPrimary)
                             Text(
                                 text = WeChatUiGuidance.managedPanelAssignmentSummary(
@@ -1188,6 +1210,8 @@ private fun MainScreen(
                                     manualId = csWechatId,
                                 ),
                                 fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 color = if (effectiveCsWechatId.isNotBlank()) TouchLinkColors.BrandDark else TouchLinkColors.InkMuted,
                             )
                         }
@@ -1207,17 +1231,25 @@ private fun MainScreen(
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 Text(
                                     text = WeChatUiGuidance.managedPanelBannerTitle(
-                                        bindingVersion = wechatManagedProfile.bindingVersion,
                                         wechatPrimaryVerified = wechatPrimaryVerified,
                                         wechatContactVerified = wechatContactVerified,
                                         wechatContactServerConfirmed = wechatContactServerConfirmed,
                                     ),
-                                    fontSize = 11.5.sp,
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                     color = if (panelReady) TouchLinkColors.BrandDark else TouchLinkColors.CyanText,
+                                )
+                                Text(
+                                    text = WeChatUiGuidance.managedCardAccountLine(wechatManagedProfile),
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = TouchLinkColors.InkSecondary,
                                 )
                                 Text(
                                     text = WeChatUiGuidance.managedPanelBannerBody(
@@ -1227,7 +1259,12 @@ private fun MainScreen(
                                         wsConnected = panelWsConnected,
                                     ),
                                     fontSize = 11.sp,
-                                    color = TouchLinkColors.InkSecondary,
+                                    color = TouchLinkColors.InkPrimary,
+                                )
+                                Text(
+                                    text = WeChatUiGuidance.managedConsentHint(),
+                                    fontSize = 10.5.sp,
+                                    color = TouchLinkColors.InkMuted,
                                 )
                             }
                         }
