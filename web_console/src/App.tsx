@@ -46,6 +46,7 @@ import {
   fmtTime,
   LEDGER_TYPE_LABEL,
   ROLE_LABEL,
+  formatLedgerMemo,
   sanitizeUserMessage,
   SOURCE_TYPE_LABEL,
   VERIFY_LABEL,
@@ -1449,7 +1450,7 @@ export default function App() {
                           {e.amount_cents >= 0 ? '+' : ''}
                           {fmtYuan(e.amount_cents)}
                         </td>
-                        <td className="px-4 py-3 text-slate-600">{e.memo}</td>
+                        <td className="px-4 py-3 text-slate-600">{formatLedgerMemo(e.memo)}</td>
                         <td className="px-6 py-3 text-right text-slate-400">{fmtTime(e.created_at)}</td>
                       </tr>
                     ))}

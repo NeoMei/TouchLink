@@ -553,7 +553,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     if (resp.status === 401) {
       setToken('')
     }
-    const rawMsg = data.detail || data.message || `HTTP ${resp.status}`
+    const rawMsg = data.detail ?? data.message ?? `HTTP ${resp.status}`
     throw new Error(sanitizeUserMessage(rawMsg) || `HTTP ${resp.status}`)
   }
   return data as T

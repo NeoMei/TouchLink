@@ -85,10 +85,65 @@ export function fmtTime(iso: string | null | undefined): string {
   }
 }
 
-export function sanitizeUserMessage(raw: string | null | undefined): string {
-  const msg = (raw || '').trim()
+const SENSITIVE_ERROR_KEYS = new Set([
+  'input',
+  'token',
+  'access_token',
+  'unihub_access_token',
+  'refresh_token',
+  'secret',
+  'password',
+  'authorization',
+  'cookie',
+  'headers',
+  'stack',
+  'trace',
+])
+
+const ERROR_CODE_FALLBACKS: Array<[RegExp, string]> = [
+  [/auth_expired|token_expired|expired_token|session_expired|unauthorized|invalid_token/i, '登录状态已过期，请重新登录'],
+  [/insufficient_credits|insufficient_balance|balance_insufficient|quota_exceeded/i, '账户余额不足，请先充值'],
+  [/invalid_credentials|wrong_password|bad_credentials/i, '账号或密码错误，请核对后重试'],
+  [/code_expired|verification_expired/i, '验证码已过期，请重新获取'],
+  [/invalid_code|code_invalid|wrong_code/i, '验证码错误，请核对后重试'],
+  [/rate_limited|too_many_requests/i, '请求过于频繁，请稍后重试'],
+  [/mfa_required/i, '该账号开启了两步验证，请使用验证码或网页完成验证'],
+  [/account_required/i, '请确认个人账号后重试登录'],
+  [/config_missing|not_configured/i, '灵指账号服务暂未就绪，请联系管理员'],
+  [/user_not_found|account_not_found/i, '账号不存在，请检查后重试'],
+]
+
+function extractErrorText(raw: unknown, depth = 0): string {
+  if (raw == null || depth > 4) return ''
+  if (typeof raw === 'string') return raw
+  if (typeof raw === 'number' || typeof raw === 'boolean') return String(raw)
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => extractErrorText(item, depth + 1).trim())
+      .filter(Boolean)
+      .join('；')
+  }
+  if (typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>
+    for (const key of ['message', 'detail', 'msg', 'error_description', 'error']) {
+      if (key in rec && !SENSITIVE_ERROR_KEYS.has(key.toLowerCase())) {
+        const extracted = extractErrorText(rec[key], depth + 1).trim()
+        if (extracted) return extracted
+      }
+    }
+    return ''
+  }
+  return ''
+}
+
+export function sanitizeUserMessage(raw: unknown): string {
+  let msg = extractErrorText(raw).trim()
   if (!msg) return ''
-  if (/not configured|credentials missing|UNIHUB_[A-Z0-9_]+/i.test(msg)) {
+  if (
+    /not configured|credentials missing|unihub_not_configured|unihub_origin|unihub_app_id|unihub_client_secret/i.test(
+      msg,
+    )
+  ) {
     return '灵指账号服务暂未就绪，请稍后重试或联系管理员'
   }
   if (/token does not match current TouchLink user/i.test(msg)) {
@@ -106,10 +161,68 @@ export function sanitizeUserMessage(raw: string | null | undefined): string {
   if (/请使用\s*TouchLink\s*重新登录\s*UniHub/i.test(msg)) {
     return '请重新登录灵指账号'
   }
-  return msg
-    .replace(/https?:\/\/[^\s]*unihub[^\s]*/gi, '灵指账号服务')
-    .replace(/归一\s*[（(]?\s*UniHub\s*[）)]?/gi, '灵指账号')
-    .replace(/unihub(?:\.[a-z0-9.-]+)*/gi, '灵指账号')
+
+  // Replace ASCII URLs containing UniHub variants while preserving trailing Chinese/fullwidth text
+  msg = msg.replace(
+    /https?:\/\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]*uni[ ._-]*hub[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]*/gi,
+    (m) => {
+      const trailing = m.match(/[:,.;!?]+$/)?.[0] || ''
+      return `灵指账号服务${trailing}`
+    },
+  )
+
+  // Handle upstream error code prefix like "UNIHUB_AUTH_EXPIRED: 请重新登录"
+  const prefixMatch = msg.match(/^([A-Za-z][A-Za-z0-9_]{2,})\s*[:：\-]\s*(.+)$/)
+  if (prefixMatch && prefixMatch[1].includes('_')) {
+    const code = prefixMatch[1]
+    const rest = prefixMatch[2].trim()
+    if (rest && !/^[A-Za-z0-9_]+$/.test(rest)) {
+      msg = rest
+    } else {
+      for (const [re, mapped] of ERROR_CODE_FALLBACKS) {
+        if (re.test(code) || re.test(rest)) return mapped
+      }
+      return '灵指账号服务请求失败，请稍后重试'
+    }
+  } else if (/^[A-Za-z][A-Za-z0-9_]+$/.test(msg) && msg.includes('_')) {
+    for (const [re, mapped] of ERROR_CODE_FALLBACKS) {
+      if (re.test(msg)) return mapped
+    }
+    return '灵指账号服务请求失败，请稍后重试'
+  }
+
+  // Remove any remaining embedded uppercase/snake_case error codes (e.g. UNIHUB_FOO)
+  msg = msg.replace(/\b[A-Za-z0-9]+_[A-Za-z0-9_]+\b/g, '').trim()
+
+  msg = msg
+    .replace(/归一\s*[（(]?\s*uni[ ._-]*hub\s*[）)]?/gi, '灵指账号')
+    .replace(/uni[ ._-]*hub(?:\.[a-z0-9.-]+)*/gi, '灵指账号')
     .replace(/归一/g, '灵指')
+    .replace(/^[:：\-\s]+/, '')
+    .replace(/\s{2,}/g, ' ')
     .trim()
+
+  return msg || '灵指账号服务请求失败，请稍后重试'
+}
+
+export function formatLedgerMemo(memo: string | null | undefined): string {
+  const raw = typeof memo === 'string' ? memo.trim() : ''
+  if (!raw) return ''
+  const topupMatch = raw.match(/^UniHub\s*扫码充值同步入账\s*\(([^)]+)\)$/i)
+  if (topupMatch) {
+    const rawChannel = topupMatch[1].trim()
+    const channel = /unihub/i.test(rawChannel) ? 'TouchLink' : rawChannel
+    return `灵指站内充值同步入账 (${channel})`
+  }
+  const orderMatch = raw.match(/^UniHub\s*悬赏预算包订单同步\s*\(([^)]+)\)$/i)
+  if (orderMatch) {
+    return `悬赏预算包订单同步 (${orderMatch[1].trim()})`
+  }
+  if (/^初始化演示管理员余额[（(]接入\s*UniHub\s*后由真实充值同步[）)]$/i.test(raw)) {
+    return '初始化演示管理员余额（后续由站内充值同步）'
+  }
+  if (/^开发环境模拟\s*UniHub\s*充值$/i.test(raw)) {
+    return '开发环境模拟充值'
+  }
+  return raw
 }
