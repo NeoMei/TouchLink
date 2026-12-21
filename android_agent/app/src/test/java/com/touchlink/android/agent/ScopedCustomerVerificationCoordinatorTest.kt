@@ -2089,8 +2089,15 @@ class ScopedCustomerVerificationCoordinatorTest {
     @Test
     fun staleStep1BuildSignalsRaceAndManualStaleSignalsAndCompletedVerificationPreservation() = runBlocking {
         val settings = baseSettings()
-        val verifiedEvents = mutableListOf<ContactVerificationResult>()
-        WeChatIsolationController.setContactVerificationListener { verifiedEvents += it }
+        val verifiedEvents = java.util.concurrent.CopyOnWriteArrayList<ContactVerificationResult>()
+        val part2VerifiedDone = kotlinx.coroutines.CompletableDeferred<ContactVerificationResult>()
+        var activePhase = 1
+        WeChatIsolationController.setContactVerificationListener { res ->
+            verifiedEvents.add(res)
+            if (activePhase == 2 && !res.ok) {
+                part2VerifiedDone.complete(res)
+            }
+        }
 
         // Part 1: Step 1 interrupted RIGHT AFTER buildProjectionScopeSignals & BEFORE beginContinuityContactVerification
         // (via cancelOrInvalidate OR onStop) must NEVER leave CONTINUITY_VERIFICATION_ACTIVE or disturb next round!
@@ -2105,11 +2112,14 @@ class ScopedCustomerVerificationCoordinatorTest {
                 nowMs = wallNowMs,
             )
             val a11ySnap = cleanPrecondition(windowId = 101, activity = "com.tencent.mm.ui.LauncherUI")
-            val backends = mutableListOf<FakeBackend>()
-            val fgStates = mutableListOf<Boolean>()
+            val backends = java.util.concurrent.CopyOnWriteArrayList<FakeBackend>()
+            val fgStates = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+            val part1BlockedDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val roundBReadyDone = kotlinx.coroutines.CompletableDeferred<Unit>()
             var lastLaunchedReq: ScopedConsentRequest? = null
             var injectAfterSignals = false
             var injected = false
+            var expectRoundBReady = false
             lateinit var coordinator: ScopedCustomerVerificationCoordinator
 
             coordinator = ScopedCustomerVerificationCoordinator(
@@ -2141,7 +2151,7 @@ class ScopedCustomerVerificationCoordinatorTest {
                             FakeBackend(cb).apply {
                                 triggerVisibilityOnAttach = true
                                 repeat(2) { scripted.addLast(false to meTabBlocks()) }
-                            }.also { backends += it }
+                            }.also { backends.add(it) }
                         },
                         frameRecognizer = { _, _ ->
                             // wallClockMs() is next called right after buildProjectionScopeSignals & before beginContinuityContactVerification
@@ -2161,8 +2171,14 @@ class ScopedCustomerVerificationCoordinatorTest {
                         densityDpi = 420,
                     )
                 },
-                setMediaProjectionForeground = { enabled, _ -> fgStates += enabled },
-                onUiReceipt = { _, _, _, _, _ -> },
+                setMediaProjectionForeground = { enabled, _ -> fgStates.add(enabled) },
+                onUiReceipt = { _, _, step, _, _ ->
+                    if (injected && !expectRoundBReady && step == "blocked") {
+                        part1BlockedDone.complete(Unit)
+                    } else if (expectRoundBReady && step == "need_private_chat") {
+                        roundBReadyDone.complete(Unit)
+                    }
+                },
                 sleepMs = { ms -> elapsedNowMs += ms },
                 transitionWaitTimeoutMs = 100L,
                 transitionSettleMs = 0L,
@@ -2182,8 +2198,9 @@ class ScopedCustomerVerificationCoordinatorTest {
             )
             coordinator.onScopedConsentResult(testScope, handle)
             withTimeout(3_000) {
+                part1BlockedDone.await()
                 while (!injected || coordinator.isScopedRoundActive() || coordinator.isStepInFlight() || fgStates.lastOrNull() == true) {
-                    kotlinx.coroutines.delay(10)
+                    kotlinx.coroutines.yield()
                 }
             }
 
@@ -2210,6 +2227,7 @@ class ScopedCustomerVerificationCoordinatorTest {
 
             // Subsequent fresh round B completes Step 1 cleanly without interference
             injectAfterSignals = false
+            expectRoundBReady = true
             wallNowMs += 500L
             elapsedNowMs += 500L
             assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
@@ -2225,10 +2243,11 @@ class ScopedCustomerVerificationCoordinatorTest {
             )
             coordinator.onScopedConsentResult(testScope, handleB)
             withTimeout(3_000) {
+                roundBReadyDone.await()
                 while (WeChatIsolationController.engine.currentContinuityVerificationSessionInfo()?.stage != ContinuityProofStage.NEED_PRIVATE_CHAT ||
                     coordinator.isStepInFlight()
                 ) {
-                    kotlinx.coroutines.delay(10)
+                    kotlinx.coroutines.yield()
                 }
             }
             assertTrue(mode, coordinator.isScopedRoundActive())
@@ -2239,6 +2258,7 @@ class ScopedCustomerVerificationCoordinatorTest {
 
         // Part 2: Manual Step 2 must NOT consume stale/revoked signals;
         // and completed verification must NEVER be revoked by trailing session close or supersedeUnstartedPendingEpoch
+        activePhase = 2
         WeChatIsolationController.applyManagedProfile(managedProfile(), settings)
         var wallNowMs = 12_000_000L
         var elapsedNowMs = 18_000_000L
@@ -2249,8 +2269,10 @@ class ScopedCustomerVerificationCoordinatorTest {
             nowMs = wallNowMs,
         )
         val a11ySnap = cleanPrecondition(windowId = 101, activity = "com.tencent.mm.ui.LauncherUI")
-        val backends = mutableListOf<FakeBackend>()
-        val fgStates = mutableListOf<Boolean>()
+        val backends = java.util.concurrent.CopyOnWriteArrayList<FakeBackend>()
+        val fgStates = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        val part2Step1ReadyDone = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val part2BlockedDone = kotlinx.coroutines.CompletableDeferred<Unit>()
         var lastLaunchedReq: ScopedConsentRequest? = null
         var ocrStep = 0
         var revokeManualAtCommit = false
@@ -2282,7 +2304,7 @@ class ScopedCustomerVerificationCoordinatorTest {
                         FakeBackend(cb).apply {
                             triggerVisibilityOnAttach = true
                             repeat(6) { scripted.addLast(false to meTabBlocks()) }
-                        }.also { backends += it }
+                        }.also { backends.add(it) }
                     },
                     frameRecognizer = { _, _ ->
                         ocrStep++
@@ -2307,8 +2329,14 @@ class ScopedCustomerVerificationCoordinatorTest {
                     densityDpi = 420,
                 )
             },
-            setMediaProjectionForeground = { enabled, _ -> fgStates += enabled },
-            onUiReceipt = { _, _, _, _, _ -> },
+            setMediaProjectionForeground = { enabled, _ -> fgStates.add(enabled) },
+            onUiReceipt = { _, _, step, _, _ ->
+                if (!manualRevoked && step == "need_private_chat") {
+                    part2Step1ReadyDone.complete(Unit)
+                } else if (manualRevoked && step == "blocked") {
+                    part2BlockedDone.complete(Unit)
+                }
+            },
             sleepMs = { ms -> elapsedNowMs += ms },
             transitionWaitTimeoutMs = 100L,
             transitionSettleMs = 0L,
@@ -2328,17 +2356,20 @@ class ScopedCustomerVerificationCoordinatorTest {
         )
         coordinator.onScopedConsentResult(testScope, hManual)
         withTimeout(3_000) {
+            part2Step1ReadyDone.await()
             while (WeChatIsolationController.engine.currentContinuityVerificationSessionInfo()?.stage != ContinuityProofStage.NEED_PRIVATE_CHAT ||
                 coordinator.isStepInFlight()
             ) {
-                kotlinx.coroutines.delay(10)
+                kotlinx.coroutines.yield()
             }
         }
         // Step 2 revoked right after buildProjectionScopeSignals -> must NOT consume stale signals into stepContinuityContactVerification!
         assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
         withTimeout(3_000) {
+            part2VerifiedDone.await()
+            part2BlockedDone.await()
             while (!manualRevoked || coordinator.isScopedRoundActive() || coordinator.isStepInFlight() || fgStates.lastOrNull() == true) {
-                kotlinx.coroutines.delay(10)
+                kotlinx.coroutines.yield()
             }
         }
         assertFalse(coordinator.isScopedRoundActive())
