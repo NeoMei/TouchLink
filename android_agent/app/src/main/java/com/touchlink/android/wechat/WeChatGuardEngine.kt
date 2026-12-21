@@ -237,6 +237,67 @@ class WeChatGuardEngine(
     private var verificationFlowSeq: Long = 0L
     private var contactVerificationEpoch: Long = 0L
     private var lastIsolationBlockedAtMs: Long = 0L
+    private var activeContinuityVerification: ActiveContinuityVerification? = null
+
+    private data class ActiveContinuityVerification(
+        val flowId: String,
+        val epoch: Long,
+        val projectionSessionId: String,
+        val boundPrimaryWechatId: String,
+        val bindingSnapshot: WeChatBindingSnapshot,
+        val expectedStableContactId: String,
+        val expectedTargetName: String,
+        val proof: WeChatProjectionContinuityProof,
+        val startedAtMs: Long,
+        val ttlMs: Long,
+    )
+
+    internal data class ContinuityVerificationSessionInfo(
+        val flowId: String,
+        val epoch: Long,
+        val projectionSessionId: String,
+        val role: ContactVerificationRole,
+        val subscriptionId: String,
+        val bindingVersion: Int?,
+        val stage: ContinuityProofStage,
+        val startedAtMs: Long,
+        val ttlMs: Long,
+    ) {
+        override fun toString(): String =
+            "ContinuityVerificationSessionInfo(flowId=$flowId, epoch=$epoch, " +
+                "projectionSessionId=$projectionSessionId, role=$role, subscriptionId=$subscriptionId, " +
+                "bindingVersion=$bindingVersion, stage=$stage, startedAtMs=$startedAtMs, ttlMs=$ttlMs)"
+    }
+
+    internal data class ContinuityBeginOutcome(
+        val ok: Boolean,
+        val errorCode: String = "",
+        val reasonZh: String = "",
+        val session: ContinuityVerificationSessionInfo? = null,
+    ) {
+        override fun toString(): String =
+            "ContinuityBeginOutcome(ok=$ok, errorCode=$errorCode, session=$session)"
+    }
+
+    internal data class ContinuityStepResult(
+        val ok: Boolean,
+        val stage: ContinuityProofStage,
+        val errorCode: String = "",
+        val reasonZh: String = "",
+        val terminal: Boolean = false,
+        val verified: Boolean = false,
+        val flowId: String = "",
+        val epoch: Long = -1L,
+        val projectionSessionId: String = "",
+        val anchorCount: Int = 0,
+        val matchedReturnAnchorCount: Int = 0,
+        val verificationResult: ContactVerificationResult? = null,
+    ) {
+        override fun toString(): String =
+            "ContinuityStepResult(ok=$ok, stage=$stage, errorCode=$errorCode, terminal=$terminal, " +
+                "verified=$verified, flowId=$flowId, epoch=$epoch, projectionSessionId=$projectionSessionId, " +
+                "anchorCount=$anchorCount, matchedReturnAnchorCount=$matchedReturnAnchorCount)"
+    }
 
     fun updateConfig(newConfig: WeChatIsolationConfig): Boolean = synchronized(lock) {
         val changed = newConfig.boundWechatId != config.boundWechatId ||
@@ -247,6 +308,7 @@ class WeChatGuardEngine(
             newConfig.managedProfileActive != config.managedProfileActive
         if (changed) {
             pendingOcrConsentSnapshot = null
+            invalidateContinuityVerificationLocked()
             clearPrimaryVerificationLocked()
             pendingVerificationFlow = null
             pendingVerificationFlowExpired = false
@@ -278,6 +340,7 @@ class WeChatGuardEngine(
         consentFailureCode = ""
         consentTransitionStage = OcrConsentTransitionStage.NONE
         consentWindowOwnership = OcrConsentWindowOwnership.NONE
+        invalidateContinuityVerificationLocked()
         clearPrimaryVerificationLocked()
         lastObservedNodes = emptyList()
         markIsolationBlockedLocked(System.currentTimeMillis())
@@ -309,6 +372,7 @@ class WeChatGuardEngine(
 
     fun onScreenLockedOrOff() = synchronized(lock) {
         pendingOcrConsentSnapshot = null
+        invalidateContinuityVerificationLocked()
         contactVerificationEpoch++
         clearPrimaryVerificationLocked()
         lastObservedNodes = emptyList()
@@ -530,6 +594,7 @@ class WeChatGuardEngine(
             visible = visible,
             eventWindowId = eventWindowId,
         )
+        invalidateContinuityVerificationLocked(bumpEpoch = true)
         clearPrimaryVerificationLocked()
         markIsolationBlockedLocked(nowMs)
         currentSource = WeChatWindowSource.UNKNOWN
@@ -1290,6 +1355,7 @@ class WeChatGuardEngine(
             consentTransitionStage = OcrConsentTransitionStage.FAILED
             consentWindowOwnership = OcrConsentWindowOwnership.CHANGED_PRIMARY_WINDOW
         }
+        invalidateContinuityVerificationLocked(bumpEpoch = true)
         clearPrimaryVerificationLocked()
         lastObservedNodes = emptyList()
         currentPkg = WECHAT_PACKAGE
@@ -1399,6 +1465,9 @@ class WeChatGuardEngine(
             }
         }
 
+        if (switchedScreen || WeChatInAppAccountDetector.hasCloneTitleMarker(effectiveWindowTitle)) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
+        }
         if (pkgChanged || winChanged || switchedScreen || !WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) {
             clearPrimaryVerificationLocked()
         }
@@ -1455,6 +1524,7 @@ class WeChatGuardEngine(
     }
 
     fun clearContactVerificationForPrepare() = synchronized(lock) {
+        invalidateContinuityVerificationLocked()
         clearContactVerificationLocked()
         pendingVerificationFlow = null
         pendingVerificationFlowExpired = false
@@ -1562,6 +1632,7 @@ class WeChatGuardEngine(
         if (isChooser) {
             dualAppChooserObserved = true
             pendingOcrConsentSnapshot = null
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             lastObservedNodes = emptyList()
             markIsolationBlockedLocked(input.nowMs)
@@ -1615,6 +1686,7 @@ class WeChatGuardEngine(
 
         if (effectiveOsMatch == false || WeChatInAppAccountDetector.hasCloneTitleMarker(effectiveWindowTitle)) {
             pendingOcrConsentSnapshot = null
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             lastObservedNodes = emptyList()
             markIsolationBlockedLocked(input.nowMs)
@@ -1644,6 +1716,7 @@ class WeChatGuardEngine(
         when (acct.status) {
             InAppAccountStatus.SWITCH_UI_ACTIVE -> {
                 pendingOcrConsentSnapshot = null
+                invalidateContinuityVerificationLocked(bumpEpoch = true)
                 clearPrimaryVerificationLocked()
                 lastObservedNodes = emptyList()
                 markIsolationBlockedLocked(input.nowMs)
@@ -1658,6 +1731,7 @@ class WeChatGuardEngine(
             }
             InAppAccountStatus.SWITCHED -> {
                 pendingOcrConsentSnapshot = null
+                invalidateContinuityVerificationLocked(bumpEpoch = true)
                 clearPrimaryVerificationLocked()
                 lastObservedNodes = emptyList()
                 markIsolationBlockedLocked(input.nowMs)
@@ -1792,10 +1866,12 @@ class WeChatGuardEngine(
             )
         }
         if (currentSource == WeChatWindowSource.CLONE_B || currentSource == WeChatWindowSource.DUAL_APP_CHOOSER) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             return evaluateCurrentWindowDecisionLocked(nowMs)
         }
         if (cleanId != expected) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             inAppAccountSwitched = true
             switchedObservedWechatId = cleanId
@@ -1884,7 +1960,9 @@ class WeChatGuardEngine(
     }
 
     fun checkScreenshotAllowed(nowMs: Long = System.currentTimeMillis()): GuardDecision = synchronized(lock) {
-        suspendedDecisionLocked(nowMs) ?: evaluateCurrentWindowDecisionLocked(nowMs)
+        suspendedDecisionLocked(nowMs)
+            ?: continuityActiveBlockDecisionLocked()
+            ?: evaluateCurrentWindowDecisionLocked(nowMs)
     }
 
     fun checkActionAllowed(
@@ -1903,6 +1981,7 @@ class WeChatGuardEngine(
         }
 
         suspendedDecisionLocked(nowMs)?.let { return it }
+        continuityActiveBlockDecisionLocked()?.let { return it }
         val kind = classifyActionKind(action)
         if (kind == WeChatActionKind.SAFE_READONLY) {
             return GuardDecision(allowed = true, source = currentSource)
@@ -2074,6 +2153,7 @@ class WeChatGuardEngine(
         val cleanExpectedContactId = expectedStableContactId.trim()
         pendingVerificationFlowExpired = false
         pendingOcrConsentSnapshot = null
+        invalidateContinuityVerificationLocked()
         contactVerificationEpoch++
         clearContactVerificationLocked()
         if (cleanExpectedContactId.isNotEmpty() && !WeChatInAppAccountDetector.isValidFullWechatId(cleanExpectedContactId)) {
@@ -2129,6 +2209,537 @@ class WeChatGuardEngine(
         pendingVerificationFlow != null
     }
 
+    fun hasActiveContinuityVerification(): Boolean = synchronized(lock) {
+        activeContinuityVerification != null
+    }
+
+    internal fun currentContinuityVerificationSessionInfo(): ContinuityVerificationSessionInfo? = synchronized(lock) {
+        activeContinuityVerification?.let {
+            ContinuityVerificationSessionInfo(
+                flowId = it.flowId,
+                epoch = it.epoch,
+                projectionSessionId = it.projectionSessionId,
+                role = ContactVerificationRole.CUSTOMER,
+                subscriptionId = it.bindingSnapshot.cleanSubscriptionId,
+                bindingVersion = it.bindingSnapshot.validBindingVersion,
+                stage = it.proof.currentStage(),
+                startedAtMs = it.startedAtMs,
+                ttlMs = it.ttlMs,
+            )
+        }
+    }
+
+    internal fun beginContinuityContactVerification(
+        projectionSessionId: String,
+        startedAtMs: Long,
+        ttlMs: Long = ContinuitySessionConfig.DEFAULT_TTL_MS,
+        nowMs: Long = System.currentTimeMillis(),
+        expectedFlowId: String? = null,
+        expectedEpoch: Long? = null,
+    ): ContinuityBeginOutcome = synchronized(lock) {
+        val cleanProjId = projectionSessionId.trim()
+        if (cleanProjId.isEmpty()) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "PROJECTION_SESSION_ID_REQUIRED",
+                reasonZh = "缺少有效的单应用屏幕共享会话标识",
+            )
+        }
+        val flow = pendingVerificationFlow ?: pendingFlowBlockedResultLocked().let { blocked ->
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = blocked.errorCode,
+                reasonZh = blocked.reasonZh,
+            )
+        }
+        if (isPendingVerificationFlowExpiredLocked(flow, nowMs)) {
+            val expired = markPendingFlowExpiredLocked()
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = expired.errorCode,
+                reasonZh = expired.reasonZh,
+            )
+        }
+        val cleanExpectedFlowId = expectedFlowId?.trim().orEmpty()
+        if ((cleanExpectedFlowId.isNotEmpty() && cleanExpectedFlowId != flow.flowId) ||
+            (expectedEpoch != null && expectedEpoch >= 0L && expectedEpoch != contactVerificationEpoch)
+        ) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "CONTACT_VERIFICATION_SUPERSEDED",
+                reasonZh = "核验流程或代际已更新，无法绑定过时会话",
+            )
+        }
+        if (flow.role != ContactVerificationRole.CUSTOMER) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "CONTINUITY_CUSTOMER_ONLY",
+                reasonZh = "连续核验仅限客户角色，经理请使用原配对核验流程",
+            )
+        }
+        val targetStableId = flow.expectedStableContactId.trim()
+        if (targetStableId.isEmpty()) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "TARGET_STABLE_ID_REQUIRED",
+                reasonZh = "连续核验必须明确指定客户目标微信号",
+            )
+        }
+        if (!WeChatInAppAccountDetector.isValidFullWechatId(targetStableId)) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "CONTACT_WECHAT_ID_INVALID",
+                reasonZh = "指定的客户目标微信号格式无效，已阻断发起连续核验",
+            )
+        }
+        val boundId = config.boundWechatId.trim()
+        if (boundId.isEmpty()) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "WECHAT_ID_UNCONFIGURED",
+                reasonZh = "未配置受管主微信客服微信号，无法发起连续核验",
+            )
+        }
+        if (targetStableId == boundId) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "CONTACT_IS_SELF_ACCOUNT",
+                reasonZh = "不可将客服自身微信号作为客户核验目标",
+            )
+        }
+        if (!config.managedProfileActive) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "MANAGED_PROFILE_REQUIRED",
+                reasonZh = "连续核验仅限已配置的托管主微信账号",
+            )
+        }
+        if (config.normalizedCsSlot() != WeChatSlot.PRIMARY.wire) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "PRIMARY_SLOT_REQUIRED",
+                reasonZh = "连续核验仅允许托管主微信(u0)，禁止在分身槽位发起",
+            )
+        }
+        val cfgSnap = config.toBindingSnapshot()
+        cfgSnap.validationError()?.let { (errCode, errReason) ->
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = errCode,
+                reasonZh = errReason,
+            )
+        }
+        val flowSnap = WeChatBindingSnapshot(
+            subscriptionId = flow.subscriptionId.trim(),
+            bindingVersion = flow.bindingVersion?.takeIf { it > 0 },
+            managedProfileActive = flow.managedProfileActive,
+        )
+        if (!flowSnap.matches(cfgSnap)) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
+            clearContactVerificationLocked()
+            pendingVerificationFlow = null
+            pendingVerificationFlowExpired = false
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "BINDING_VERSION_CHANGED",
+                reasonZh = "发起核验后实例绑定或受管主号配置已变更，请重新发起核验",
+            )
+        }
+        if (inAppAccountSwitched) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "IN_APP_ACCOUNT_SWITCHED",
+                reasonZh = "检测到当前主微信应用内已切换账号，已阻断发起连续核验",
+            )
+        }
+        if (currentSource == WeChatWindowSource.CLONE_B) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "CLONE_WINDOW_FORBIDDEN",
+                reasonZh = "当前前台为分身微信(u999)，禁止发起客服连续核验",
+            )
+        }
+        if (currentSource == WeChatWindowSource.DUAL_APP_CHOOSER) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "DUAL_APP_CHOOSER_ACTIVE",
+                reasonZh = "当前处于系统双开选择器，禁止发起连续核验",
+            )
+        }
+        if (activeContinuityVerification != null) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = "CONTINUITY_VERIFICATION_ACTIVE",
+                reasonZh = "已有连续核验会话正在进行，请先完成或取消当前会话",
+            )
+        }
+
+        clearContactVerificationLocked()
+        pendingOcrConsentSnapshot = null
+        val boundedTtlMs = ttlMs.coerceIn(ContinuitySessionConfig.MIN_TTL_MS, ContinuitySessionConfig.MAX_TTL_MS)
+        val sessionEpoch = contactVerificationEpoch
+        val proofConfig = ContinuitySessionConfig(
+            flowId = flow.flowId,
+            role = ContactVerificationRole.CUSTOMER,
+            epoch = sessionEpoch,
+            boundPrimaryWechatId = boundId,
+            bindingSnapshot = cfgSnap,
+            projectionSessionId = cleanProjId,
+            startedAtMs = startedAtMs,
+            ttlMs = boundedTtlMs,
+            expectedTargetName = flow.targetDisplayName.trim(),
+            pairingCode = "",
+            expectedStableContactId = targetStableId,
+        )
+        val proof = WeChatProjectionContinuityProof(proofConfig)
+        if (proof.currentStage() == ContinuityProofStage.INVALIDATED) {
+            return@synchronized ContinuityBeginOutcome(
+                ok = false,
+                errorCode = proof.lastErrorCode().ifBlank { "INVALID_SESSION_CONFIG" },
+                reasonZh = "连续核验会话初始化失败，请确认主微信与目标配置",
+            )
+        }
+        activeContinuityVerification = ActiveContinuityVerification(
+            flowId = flow.flowId,
+            epoch = sessionEpoch,
+            projectionSessionId = cleanProjId,
+            boundPrimaryWechatId = boundId,
+            bindingSnapshot = cfgSnap,
+            expectedStableContactId = targetStableId,
+            expectedTargetName = flow.targetDisplayName.trim(),
+            proof = proof,
+            startedAtMs = startedAtMs,
+            ttlMs = boundedTtlMs,
+        )
+        ContinuityBeginOutcome(
+            ok = true,
+            reasonZh = continuityStageHintZh(proof.currentStage()),
+            session = ContinuityVerificationSessionInfo(
+                flowId = flow.flowId,
+                epoch = sessionEpoch,
+                projectionSessionId = cleanProjId,
+                role = ContactVerificationRole.CUSTOMER,
+                subscriptionId = cfgSnap.cleanSubscriptionId,
+                bindingVersion = cfgSnap.validBindingVersion,
+                stage = proof.currentStage(),
+                startedAtMs = startedAtMs,
+                ttlMs = boundedTtlMs,
+            ),
+        )
+    }
+
+    internal fun stepContinuityContactVerification(
+        env: ContinuityEnvironmentSnapshot,
+        ocrBlocks: List<OcrLineBlock>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): ContinuityStepResult = synchronized(lock) {
+        val active = activeContinuityVerification ?: return@synchronized run {
+            val code = if (pendingVerificationFlowExpired) "CONTACT_SESSION_EXPIRED" else "CONTINUITY_NOT_STARTED"
+            val msg = if (pendingVerificationFlowExpired) {
+                "联系人连续核验流程已过期，请重新发起核验"
+            } else {
+                "连续核验会话尚未启动或已结束，请重新发起核验"
+            }
+            ContinuityStepResult(
+                ok = false,
+                stage = ContinuityProofStage.INVALIDATED,
+                errorCode = code,
+                reasonZh = msg,
+                terminal = true,
+                verificationResult = ContactVerificationResult(
+                    ok = false,
+                    step = "blocked",
+                    errorCode = code,
+                    reasonZh = msg,
+                ),
+            )
+        }
+
+        // Drop late deliveries from an older flow/epoch/projection BEFORE calling active.proof.step,
+        // so stale async frames never mutate or invalidate the currently active continuity session.
+        if (env.flowId != active.flowId ||
+            env.epoch != active.epoch ||
+            env.scopeSignals.projectionSessionId != active.projectionSessionId
+        ) {
+            return@synchronized ContinuityStepResult(
+                ok = false,
+                stage = active.proof.currentStage(),
+                errorCode = "CONTACT_VERIFICATION_SUPERSEDED",
+                reasonZh = "丢弃旧连续核验会话的迟到采集结果，当前核验不受影响",
+                terminal = false,
+                verified = false,
+                flowId = active.flowId,
+                epoch = active.epoch,
+                projectionSessionId = active.projectionSessionId,
+                anchorCount = 0,
+                matchedReturnAnchorCount = 0,
+                verificationResult = null,
+            )
+        }
+
+        val flow = pendingVerificationFlow
+        if (flow == null || flow.flowId != active.flowId || contactVerificationEpoch != active.epoch) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
+            val msg = "核验流程或代际已变更，已中止旧连续核验会话"
+            return@synchronized ContinuityStepResult(
+                ok = false,
+                stage = ContinuityProofStage.INVALIDATED,
+                errorCode = "CONTINUITY_SESSION_SUPERSEDED",
+                reasonZh = msg,
+                terminal = true,
+                flowId = active.flowId,
+                epoch = active.epoch,
+                projectionSessionId = active.projectionSessionId,
+                verificationResult = ContactVerificationResult(
+                    ok = false,
+                    step = "blocked",
+                    errorCode = "CONTINUITY_SESSION_SUPERSEDED",
+                    reasonZh = msg,
+                ),
+            )
+        }
+        if (isPendingVerificationFlowExpiredLocked(flow, nowMs)) {
+            val expired = markPendingFlowExpiredLocked()
+            return@synchronized ContinuityStepResult(
+                ok = false,
+                stage = ContinuityProofStage.INVALIDATED,
+                errorCode = expired.errorCode,
+                reasonZh = expired.reasonZh,
+                terminal = true,
+                flowId = active.flowId,
+                epoch = active.epoch,
+                projectionSessionId = active.projectionSessionId,
+                verificationResult = expired,
+            )
+        }
+        val cfgSnap = config.toBindingSnapshot()
+        val boundId = config.boundWechatId.trim()
+        val flowSnap = WeChatBindingSnapshot(
+            subscriptionId = flow.subscriptionId.trim(),
+            bindingVersion = flow.bindingVersion?.takeIf { it > 0 },
+            managedProfileActive = flow.managedProfileActive,
+        )
+        if (!config.managedProfileActive ||
+            config.normalizedCsSlot() != WeChatSlot.PRIMARY.wire ||
+            boundId != active.boundPrimaryWechatId ||
+            cfgSnap.validationError() != null ||
+            !active.bindingSnapshot.matches(cfgSnap) ||
+            !flowSnap.matches(cfgSnap) ||
+            flow.role != ContactVerificationRole.CUSTOMER ||
+            flow.expectedStableContactId.trim() != active.expectedStableContactId
+        ) {
+            val errCode = if (!config.managedProfileActive) {
+                "MANAGED_PROFILE_REQUIRED"
+            } else if (boundId != active.boundPrimaryWechatId) {
+                "WECHAT_ACCOUNT_CHANGED"
+            } else {
+                "BINDING_VERSION_CHANGED"
+            }
+            val msg = "连续核验期间主微信、目标或实例绑定已变更，已中止核验"
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
+            clearContactVerificationLocked()
+            return@synchronized ContinuityStepResult(
+                ok = false,
+                stage = ContinuityProofStage.INVALIDATED,
+                errorCode = errCode,
+                reasonZh = msg,
+                terminal = true,
+                flowId = active.flowId,
+                epoch = active.epoch,
+                projectionSessionId = active.projectionSessionId,
+                verificationResult = ContactVerificationResult(
+                    ok = false,
+                    step = "blocked",
+                    errorCode = errCode,
+                    reasonZh = msg,
+                ),
+            )
+        }
+        if (inAppAccountSwitched ||
+            currentSource == WeChatWindowSource.CLONE_B ||
+            currentSource == WeChatWindowSource.DUAL_APP_CHOOSER
+        ) {
+            val errCode = when {
+                inAppAccountSwitched -> "IN_APP_ACCOUNT_SWITCHED"
+                currentSource == WeChatWindowSource.CLONE_B -> "CLONE_WINDOW_FORBIDDEN"
+                else -> "DUAL_APP_CHOOSER_ACTIVE"
+            }
+            val msg = "检测到切号、分身或双开选择器状态异常，已立即中止连续核验"
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
+            clearPrimaryVerificationLocked()
+            return@synchronized ContinuityStepResult(
+                ok = false,
+                stage = ContinuityProofStage.INVALIDATED,
+                errorCode = errCode,
+                reasonZh = msg,
+                terminal = true,
+                flowId = active.flowId,
+                epoch = active.epoch,
+                projectionSessionId = active.projectionSessionId,
+                verificationResult = ContactVerificationResult(
+                    ok = false,
+                    step = "blocked",
+                    errorCode = errCode,
+                    reasonZh = msg,
+                ),
+            )
+        }
+
+        val outcome = active.proof.step(env, ocrBlocks)
+        if (outcome.stage == ContinuityProofStage.INVALIDATED) {
+            val errCode = outcome.errorCode.ifBlank { "SESSION_INVALIDATED" }
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
+            if (errCode == "IN_APP_ACCOUNT_SWITCH_UI" || errCode == "IN_APP_ACCOUNT_SWITCHED") {
+                inAppAccountSwitched = true
+                clearPrimaryVerificationLocked()
+            } else if (errCode == "CLONE_WINDOW_FORBIDDEN" || errCode == "CLONE_OR_CHOOSER_FORBIDDEN") {
+                clearPrimaryVerificationLocked()
+            } else if (errCode == "SESSION_EXPIRED") {
+                pendingVerificationFlow = null
+                pendingVerificationFlowExpired = true
+                clearContactVerificationLocked()
+            } else {
+                clearContactVerificationLocked()
+            }
+            val msg = continuityFailureReasonZh(errCode)
+            return@synchronized ContinuityStepResult(
+                ok = false,
+                stage = ContinuityProofStage.INVALIDATED,
+                errorCode = errCode,
+                reasonZh = msg,
+                terminal = true,
+                flowId = active.flowId,
+                epoch = active.epoch,
+                projectionSessionId = active.projectionSessionId,
+                anchorCount = outcome.anchorCount,
+                matchedReturnAnchorCount = outcome.matchedReturnAnchorCount,
+                verificationResult = ContactVerificationResult(
+                    ok = false,
+                    step = "blocked",
+                    errorCode = errCode,
+                    reasonZh = msg,
+                ),
+            )
+        }
+
+        if (!outcome.verified || outcome.stage != ContinuityProofStage.VERIFIED) {
+            val msg = if (outcome.ok) {
+                continuityStageHintZh(outcome.stage)
+            } else {
+                continuityRetryReasonZh(outcome.errorCode, outcome.stage)
+            }
+            return@synchronized ContinuityStepResult(
+                ok = outcome.ok,
+                stage = outcome.stage,
+                errorCode = outcome.errorCode,
+                reasonZh = msg,
+                terminal = false,
+                verified = false,
+                flowId = active.flowId,
+                epoch = active.epoch,
+                projectionSessionId = active.projectionSessionId,
+                anchorCount = outcome.anchorCount,
+                matchedReturnAnchorCount = outcome.matchedReturnAnchorCount,
+            )
+        }
+
+        val receipt = outcome.receipt
+        if (receipt == null ||
+            receipt.flowId != active.flowId ||
+            receipt.epoch != active.epoch ||
+            receipt.projectionSessionId != active.projectionSessionId ||
+            receipt.role != ContactVerificationRole.CUSTOMER ||
+            receipt.stableContactId.isBlank() ||
+            receipt.stableContactId != active.expectedStableContactId ||
+            receipt.stableContactId == active.boundPrimaryWechatId
+        ) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
+            clearContactVerificationLocked()
+            val msg = "连续核验完成回执上下文不匹配，已拒绝上报"
+            return@synchronized ContinuityStepResult(
+                ok = false,
+                stage = ContinuityProofStage.INVALIDATED,
+                errorCode = "CONTINUITY_RECEIPT_INVALID",
+                reasonZh = msg,
+                terminal = true,
+                flowId = active.flowId,
+                epoch = active.epoch,
+                projectionSessionId = active.projectionSessionId,
+                verificationResult = ContactVerificationResult(
+                    ok = false,
+                    step = "blocked",
+                    errorCode = "CONTINUITY_RECEIPT_INVALID",
+                    reasonZh = msg,
+                ),
+            )
+        }
+
+        // All 6 continuity steps passed cleanly with unbroken primary MeTab + single-app scope + return chat match.
+        inAppAccountSwitched = false
+        switchedObservedWechatId = ""
+        currentPkg = WECHAT_PACKAGE
+        if (receipt.chatWindowId > 0) {
+            currentWindowId = receipt.chatWindowId
+        }
+        verifiedPrimaryWindowId = receipt.chatWindowId
+        verifiedPrimaryWechatId = active.boundPrimaryWechatId
+        verifiedPrimaryAtMs = nowMs
+        verifiedPrimaryByOcr = true
+        currentSource = WeChatWindowSource.PRIMARY_VERIFIED
+        activeContinuityVerification = null
+
+        val verifiedRes = recordVerifiedContactSessionLocked(
+            flow = flow,
+            flowSnap = cfgSnap,
+            observedPrimaryWechatId = active.boundPrimaryWechatId,
+            stableContactId = receipt.stableContactId,
+            displayTitle = receipt.contactDisplayName,
+            profileDisplayTitle = receipt.contactProfileTitle,
+            profileNickname = receipt.contactProfileNickname,
+            inboundConfirmed = receipt.inboundConfirmed,
+            observedPairingCode = "",
+            windowId = receipt.chatWindowId,
+            nowMs = nowMs,
+            sourceProof = receipt.sourceProof,
+            captureConsentMode = receipt.captureConsentMode,
+            reasonZh = "已完成主微信(u0)六步连续核验，正在等待服务端回执确认",
+        )
+        ContinuityStepResult(
+            ok = true,
+            stage = ContinuityProofStage.VERIFIED,
+            reasonZh = verifiedRes.reasonZh,
+            terminal = true,
+            verified = true,
+            flowId = active.flowId,
+            epoch = active.epoch,
+            projectionSessionId = active.projectionSessionId,
+            anchorCount = outcome.anchorCount,
+            matchedReturnAnchorCount = outcome.matchedReturnAnchorCount,
+            verificationResult = verifiedRes,
+        )
+    }
+
+    internal fun cancelContinuityContactVerification(
+        reasonCode: String = "CONTINUITY_CANCELLED",
+        reasonZh: String = "已取消客户连续核验，请重新发起核验",
+        clearPendingFlow: Boolean = false,
+    ): ContactVerificationResult = synchronized(lock) {
+        val cleanCode = reasonCode.ifBlank { "CONTINUITY_CANCELLED" }
+        val cleanMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(reasonZh.ifBlank { "已取消客户连续核验，请重新发起核验" })
+        invalidateContinuityVerificationLocked(bumpEpoch = true)
+        clearContactVerificationLocked()
+        if (clearPendingFlow) {
+            pendingVerificationFlow = null
+            pendingVerificationFlowExpired = false
+        }
+        ContactVerificationResult(
+            ok = false,
+            step = "blocked",
+            errorCode = cleanCode,
+            reasonZh = cleanMsg,
+        )
+    }
+
     fun currentPendingVerificationFlowId(): String = synchronized(lock) {
         pendingVerificationFlow?.flowId.orEmpty()
     }
@@ -2154,6 +2765,7 @@ class WeChatGuardEngine(
         pendingVerificationFlow = null
         pendingVerificationFlowExpired = false
         pendingOcrConsentSnapshot = null
+        invalidateContinuityVerificationLocked()
         contactVerificationEpoch++
     }
 
@@ -2176,6 +2788,7 @@ class WeChatGuardEngine(
 
     private fun markPendingFlowExpiredLocked(): ContactVerificationResult {
         pendingVerificationFlow = null
+        invalidateContinuityVerificationLocked()
         clearContactVerificationLocked()
         pendingVerificationFlowExpired = true
         pendingOcrConsentSnapshot = null
@@ -2233,6 +2846,14 @@ class WeChatGuardEngine(
 
     fun stepContactVerification(input: WindowObservationInput): ContactVerificationResult = synchronized(lock) {
         val decision = onWindowObservation(input)
+        continuityActiveBlockDecisionLocked()?.let { blocked ->
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = blocked.errorCode,
+                reasonZh = "正在执行客户连续核验，已禁用旧单步无障碍核验",
+            )
+        }
         val flow = pendingVerificationFlow ?: return pendingFlowBlockedResultLocked()
         if (isPendingVerificationFlowExpiredLocked(flow, input.nowMs)) {
             return markPendingFlowExpiredLocked()
@@ -2392,6 +3013,14 @@ class WeChatGuardEngine(
         expectedFlowId: String? = null,
         expectedVerificationEpoch: Long? = null,
     ): ContactVerificationResult = synchronized(lock) {
+        continuityActiveBlockDecisionLocked()?.let { blocked ->
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = blocked.errorCode,
+                reasonZh = "正在执行客户连续核验，已禁用旧单步识字核验",
+            )
+        }
         val cleanExpectedFlowId = expectedFlowId?.trim().orEmpty()
         if (cleanExpectedFlowId.isNotEmpty() || (expectedVerificationEpoch != null && expectedVerificationEpoch >= 0L)) {
             val active = pendingVerificationFlow
@@ -2446,6 +3075,7 @@ class WeChatGuardEngine(
             WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle) ||
             currentSource == WeChatWindowSource.CLONE_B
         ) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             return ContactVerificationResult(
                 ok = false,
@@ -2455,6 +3085,7 @@ class WeChatGuardEngine(
             )
         }
         if (currentSource == WeChatWindowSource.DUAL_APP_CHOOSER) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             return ContactVerificationResult(
                 ok = false,
@@ -2464,6 +3095,7 @@ class WeChatGuardEngine(
             )
         }
         WeChatChatBackfillVerifier.detectOcrContextBlock(ocrBlocks)?.let { (code, reason) ->
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             if (code == "IN_APP_ACCOUNT_SWITCH_UI") {
                 inAppAccountSwitched = true
@@ -2476,6 +3108,7 @@ class WeChatGuardEngine(
             )
         }
         if (inAppAccountSwitched) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             return ContactVerificationResult(
                 ok = false,
@@ -2758,6 +3391,41 @@ class WeChatGuardEngine(
             )
         }
 
+        val reasonZh = "已完成主微信(u0)联系人核验：${flow.chatAnchorTitle}（微信号：${profile.wechatId}）。下一步：请返回对方私聊并点「接待」"
+        return recordVerifiedContactSessionLocked(
+            flow = flow,
+            flowSnap = flowSnap,
+            observedPrimaryWechatId = observedPrimaryWechatId,
+            stableContactId = profile.wechatId,
+            displayTitle = flow.chatAnchorTitle,
+            profileDisplayTitle = profile.displayTitle,
+            profileNickname = profile.nickname,
+            inboundConfirmed = flow.chatInboundConfirmed,
+            observedPairingCode = flow.observedPairingCode,
+            windowId = windowId,
+            nowMs = nowMs,
+            sourceProof = sourceProof,
+            captureConsentMode = captureConsentMode,
+            reasonZh = reasonZh,
+        )
+    }
+
+    private fun recordVerifiedContactSessionLocked(
+        flow: PendingVerificationFlow,
+        flowSnap: WeChatBindingSnapshot,
+        observedPrimaryWechatId: String,
+        stableContactId: String,
+        displayTitle: String,
+        profileDisplayTitle: String,
+        profileNickname: String,
+        inboundConfirmed: Boolean,
+        observedPairingCode: String,
+        windowId: Int,
+        nowMs: Long,
+        sourceProof: String,
+        captureConsentMode: String,
+        reasonZh: String,
+    ): ContactVerificationResult {
         val resolvedConsentMode = if (
             sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
             captureConsentMode == "explicit_one_time_user_consent"
@@ -2766,21 +3434,21 @@ class WeChatGuardEngine(
         } else {
             ""
         }
-        val verId = "ctv_${flow.flowId}_${profile.wechatId}"
-        val dedupeKey = "ctv:${flow.role.wire}:$observedPrimaryWechatId:${profile.wechatId}:${flow.observedPairingCode}:${flow.flowId}"
+        val verId = "ctv_${flow.flowId}_$stableContactId"
+        val dedupeKey = "ctv:${flow.role.wire}:$observedPrimaryWechatId:$stableContactId:$observedPairingCode:${flow.flowId}"
         val session = VerifiedContactSession(
             verificationId = verId,
             role = flow.role,
-            stableContactId = profile.wechatId,
-            displayTitle = flow.chatAnchorTitle,
-            profileNickname = profile.nickname,
+            stableContactId = stableContactId,
+            displayTitle = displayTitle,
+            profileNickname = profileNickname,
             primaryWechatId = observedPrimaryWechatId,
             androidUserId = 0,
             cloneSlot = WeChatSlot.PRIMARY.wire,
             windowId = windowId,
-            chatWindowTitle = flow.chatAnchorTitle,
-            inboundConfirmed = flow.chatInboundConfirmed,
-            pairingCode = flow.observedPairingCode,
+            chatWindowTitle = displayTitle,
+            inboundConfirmed = inboundConfirmed,
+            pairingCode = observedPairingCode,
             sourceProof = sourceProof,
             verifiedAtMs = nowMs,
             expiresAtMs = nowMs + 300_000L,
@@ -2822,7 +3490,7 @@ class WeChatGuardEngine(
                 put("stable_contact_id", session.stableContactId)
                 put("stable_contact_id_verified", true)
                 put("contact_display_name", session.displayTitle)
-                put("contact_profile_title", profile.displayTitle)
+                put("contact_profile_title", profileDisplayTitle)
                 if (session.profileNickname.isNotBlank()) put("contact_profile_nickname", session.profileNickname)
                 if (session.pairingCode.isNotBlank()) put("pairing_code", session.pairingCode)
                 put("inbound_confirmed", session.inboundConfirmed)
@@ -2845,10 +3513,66 @@ class WeChatGuardEngine(
         return ContactVerificationResult(
             ok = true,
             step = "verified",
-            reasonZh = "已完成主微信(u0)联系人核验：${session.displayTitle}（微信号：${session.stableContactId}）。下一步：请返回对方私聊并点「接待」",
+            reasonZh = reasonZh,
             session = session,
             eventPayload = emitPayload,
         )
+    }
+
+    private fun invalidateContinuityVerificationLocked(bumpEpoch: Boolean = false) {
+        if (activeContinuityVerification != null) {
+            activeContinuityVerification = null
+            if (bumpEpoch) {
+                contactVerificationEpoch++
+            }
+        }
+    }
+
+    private fun continuityActiveBlockDecisionLocked(): GuardDecision? {
+        if (activeContinuityVerification == null) return null
+        return GuardDecision(
+            allowed = false,
+            source = currentSource,
+            errorCode = "CONTINUITY_VERIFICATION_ACTIVE",
+            reasonZh = "连续核验跨窗进行中，已暂停其他采集、操作与旧单步流程",
+        )
+    }
+
+    private fun continuityStageHintZh(stage: ContinuityProofStage): String = when (stage) {
+        ContinuityProofStage.NEED_PRIMARY_ME_TAB -> "请切到主微信(u0)「我」页并点击核验"
+        ContinuityProofStage.NEED_PRIVATE_CHAT -> "主微信身份已确认，请打开目标客户单人私聊并点击核验"
+        ContinuityProofStage.NEED_CHAT_INFO -> "私聊已锚定，请进入右上角「聊天信息」页并点击核验"
+        ContinuityProofStage.NEED_CONTACT_PROFILE -> "聊天信息已确认，请点击客户头像进入「个人资料」页并点击核验"
+        ContinuityProofStage.NEED_RETURN_CHAT_INFO -> "资料页微信号已核对，请返回「聊天信息」页并点击核验"
+        ContinuityProofStage.NEED_RETURN_PRIVATE_CHAT -> "请退回原客户单人私聊页并点击核验完成闭环"
+        ContinuityProofStage.VERIFIED -> "已完成主微信(u0)六步连续核验，正在等待服务端回执确认"
+        ContinuityProofStage.INVALIDATED -> "连续核验已中止，请重新发起核验"
+    }
+
+    private fun continuityRetryReasonZh(errorCode: String, stage: ContinuityProofStage): String = when (errorCode) {
+        "NOT_ME_TAB_SCREEN", "OCR_ME_TAB_NOT_FOUND" -> "当前不是主微信「我」页，请切到「我」页后再点核验"
+        else -> continuityStageHintZh(stage)
+    }
+
+    private fun continuityFailureReasonZh(errorCode: String): String = when (errorCode) {
+        "SESSION_EXPIRED", "CONTACT_SESSION_EXPIRED" -> "连续核验超时失效，请重新发起核验"
+        "WINDOW_ID_CONTRADICTION" -> "检测到前后台窗口标识冲突，已立即中止连续核验"
+        "SINGLE_APP_SCOPE_UNCONFIRMED" -> "未确认系统单应用共享范围，已中止连续核验"
+        "CONTACT_WECHAT_ID_MISMATCH" -> "资料页客户微信号与指定目标不一致，已阻断核验"
+        "CHAT_TITLE_MISMATCH", "CONTACT_PROFILE_TITLE_MISMATCH", "CONTACT_PROFILE_TARGET_MISMATCH", "RETURN_CHAT_TITLE_MISMATCH" ->
+            "跨窗过程中聊天标题或联系人目标不一致，已中止核验"
+        "CHAT_MESSAGE_ANCHOR_MISMATCH", "CHAT_ANCHOR_INSUFFICIENT" ->
+            "返回私聊消息锚点不匹配，无法排除同名联系人串号，已阻断"
+        "GROUP_CHAT_FORBIDDEN" -> "连续核验仅支持客户单人私聊，禁止群聊"
+        "CLONE_WINDOW_FORBIDDEN", "CLONE_OR_CHOOSER_FORBIDDEN", "DUAL_APP_CHOOSER_ACTIVE" ->
+            "检测到分身微信或双开选择器，已中止客户连续核验"
+        "IN_APP_ACCOUNT_SWITCHED", "IN_APP_ACCOUNT_SWITCH_UI", "WECHAT_ACCOUNT_MISMATCH" ->
+            "检测到主微信登录账号不符或切号界面，已中止核验"
+        "SCREEN_LOCKED" -> "屏幕锁定或熄屏，连续核验已自动中止"
+        "MULTIPLE_OR_OVERLAY_WINDOWS_FORBIDDEN", "OVERLAY_DIALOG_FORBIDDEN" ->
+            "检测到多窗口或浮窗遮挡，已中止连续核验"
+        "NON_WECHAT_FOREGROUND" -> "已离开主微信前台，连续核验已中止"
+        else -> "连续核验已中止（$errorCode），请回到客服应用重新发起"
     }
 
     fun evaluateNotification(signal: WeChatNotificationSignal): NotificationFilterResult = synchronized(lock) {
@@ -3025,7 +3749,10 @@ class WeChatGuardEngine(
         rawEnvelope: JSONObject,
         rawScreenshotB64: String?,
     ): FilteredObservationResult = synchronized(lock) {
-        val decision = onWindowObservation(input)
+        val rawDecision = onWindowObservation(input)
+        val decision = continuityActiveBlockDecisionLocked()?.let { blocked ->
+            if (rawDecision.allowed) blocked else rawDecision
+        } ?: rawDecision
         applyDecisionToObservationLocked(decision, rawEnvelope, rawScreenshotB64, input.nowMs)
     }
 
@@ -3045,17 +3772,6 @@ class WeChatGuardEngine(
         nowMs: Long,
     ): FilteredObservationResult {
         val out = JSONObject(rawEnvelope.toString())
-
-        if (decision.source == WeChatWindowSource.NON_WECHAT) {
-            out.put("wechat_window_source", decision.source.wire)
-            out.put("isolation_blocked", false)
-            return FilteredObservationResult(
-                decision = decision,
-                envelope = out,
-                screenshotB64 = rawScreenshotB64,
-                screenshotBlocked = out.optBoolean("screenshot_blocked", false),
-            )
-        }
 
         if (!decision.allowed) {
             out.put("activity", "")
@@ -3097,6 +3813,17 @@ class WeChatGuardEngine(
                 envelope = out,
                 screenshotB64 = null,
                 screenshotBlocked = true,
+            )
+        }
+
+        if (decision.source == WeChatWindowSource.NON_WECHAT) {
+            out.put("wechat_window_source", decision.source.wire)
+            out.put("isolation_blocked", false)
+            return FilteredObservationResult(
+                decision = decision,
+                envelope = out,
+                screenshotB64 = rawScreenshotB64,
+                screenshotBlocked = out.optBoolean("screenshot_blocked", false),
             )
         }
 
@@ -3341,6 +4068,7 @@ class WeChatGuardEngine(
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
                 visible = visibleWindows,
             )
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             currentPkg = WECHAT_PACKAGE
             currentSource = WeChatWindowSource.CLONE_B
@@ -3413,6 +4141,11 @@ class WeChatGuardEngine(
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
                 visible = visibleWindows,
             )
+            // Single unreadable window may be a legitimate WeChat activity transition;
+            // multi-window / WeChat+overlay combinations must terminate active continuity immediately.
+            if (visibleWindows.size > 1 || wechatWindows.size > 1) {
+                invalidateContinuityVerificationLocked(bumpEpoch = true)
+            }
             clearPrimaryVerificationLocked()
             if (wechatWindows.isNotEmpty()) currentPkg = WECHAT_PACKAGE
             currentSource = WeChatWindowSource.UNKNOWN
@@ -3432,6 +4165,7 @@ class WeChatGuardEngine(
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
                 visible = visibleWindows,
             )
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             currentPkg = WECHAT_PACKAGE
             currentSource = WeChatWindowSource.UNKNOWN
@@ -3451,6 +4185,7 @@ class WeChatGuardEngine(
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
                 visible = visibleWindows,
             )
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             currentPkg = WECHAT_PACKAGE
             currentSource = WeChatWindowSource.UNKNOWN
@@ -3622,6 +4357,7 @@ class WeChatGuardEngine(
     }
 
     private fun hasValidContactVerificationLocked(nowMs: Long, windowId: Int): VerifiedContactSession? {
+        if (activeContinuityVerification != null) return null
         if (inAppAccountSwitched || currentSource != WeChatWindowSource.PRIMARY_VERIFIED) return null
         if (!hasFreshMeTabProofLocked(nowMs, windowId)) return null
         val session = verifiedContactSession ?: return null

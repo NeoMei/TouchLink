@@ -164,6 +164,12 @@ object WeChatIsolationController {
                     errorCode = "CONSENT_DIALOG_ACTIVE",
                 )
             }
+            if (engine.hasActiveContinuityVerification()) {
+                return@synchronized ControlledSwitchOutOutcome(
+                    ok = false,
+                    errorCode = "CONTINUITY_VERIFICATION_ACTIVE",
+                )
+            }
             val windowDraft = windowInput != null &&
                 !WeChatInAppAccountDetector.isSearchScreenNodes(windowInput.nodes) &&
                 windowInput.nodes.any { WeChatInAppAccountDetector.hasNonHintEditableDraft(it) }
@@ -625,6 +631,7 @@ object WeChatIsolationController {
         // The guard has already checked this observation. A temporary loss of
         // foreground during consent is not a new contact verification result.
         if (engine.hasActiveOcrConsentSuspension(windowInput.nowMs)) return null
+        if (engine.hasActiveContinuityVerification()) return null
         if (!primaryLost && needsVerificationOcr(windowInput, decision)) {
             // The guard still runs and revokes invalid proofs. A passive probe
             // with no new evidence must not replace the last explicit result.
@@ -777,6 +784,157 @@ object WeChatIsolationController {
         updateContactRuntimeState(res)
         contactVerifyListener?.invoke(res)
         return res
+    }
+
+    internal fun beginContinuityContactVerification(
+        projectionSessionId: String,
+        startedAtMs: Long,
+        ttlMs: Long = ContinuitySessionConfig.DEFAULT_TTL_MS,
+        nowMs: Long = System.currentTimeMillis(),
+        deviceId: String? = null,
+        expectedFlowId: String? = null,
+        expectedEpoch: Long? = null,
+    ): WeChatGuardEngine.ContinuityBeginOutcome {
+        val outcome = synchronized(managedLock) {
+            val managedError = validateManagedPrimaryForContinuityLocked(deviceId)
+            if (managedError != null) {
+                WeChatGuardEngine.ContinuityBeginOutcome(
+                    ok = false,
+                    errorCode = managedError.first,
+                    reasonZh = managedError.second,
+                )
+            } else {
+                engine.beginContinuityContactVerification(
+                    projectionSessionId = projectionSessionId,
+                    startedAtMs = startedAtMs,
+                    ttlMs = ttlMs,
+                    nowMs = nowMs,
+                    expectedFlowId = expectedFlowId,
+                    expectedEpoch = expectedEpoch,
+                )
+            }
+        }
+        AgentRuntime.setWechatContactVerifyStatus(
+            WeChatPrivacySanitizer.redactStrictWeChatMessage(outcome.reasonZh)
+        )
+        updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+        if (outcome.ok) {
+            val sess = outcome.session
+            AgentRuntime.log(
+                "VFY",
+                "continuity_begin flow=${sess?.flowId.orEmpty()} epoch=${sess?.epoch ?: -1L} stage=${sess?.stage?.name.orEmpty()}",
+            )
+        } else {
+            AgentRuntime.log("VFY", "continuity_begin_blocked code=${outcome.errorCode}")
+        }
+        return outcome
+    }
+
+    internal fun stepContinuityContactVerification(
+        env: ContinuityEnvironmentSnapshot,
+        ocrBlocks: List<OcrLineBlock>,
+        nowMs: Long = System.currentTimeMillis(),
+        deviceId: String? = null,
+    ): WeChatGuardEngine.ContinuityStepResult {
+        var listenerResult: ContactVerificationResult? = null
+        val stepRes = synchronized(managedLock) {
+            val activeInfo = engine.currentContinuityVerificationSessionInfo()
+            val managedError = if (activeInfo != null) validateManagedPrimaryForContinuityLocked(deviceId) else null
+            val res = if (managedError != null) {
+                val cancelled = engine.cancelContinuityContactVerification(
+                    reasonCode = managedError.first,
+                    reasonZh = managedError.second,
+                    clearPendingFlow = false,
+                )
+                WeChatGuardEngine.ContinuityStepResult(
+                    ok = false,
+                    stage = ContinuityProofStage.INVALIDATED,
+                    errorCode = cancelled.errorCode,
+                    reasonZh = cancelled.reasonZh,
+                    terminal = true,
+                    verified = false,
+                    flowId = activeInfo?.flowId.orEmpty(),
+                    epoch = activeInfo?.epoch ?: -1L,
+                    projectionSessionId = activeInfo?.projectionSessionId.orEmpty(),
+                    verificationResult = cancelled,
+                )
+            } else {
+                engine.stepContinuityContactVerification(
+                    env = env,
+                    ocrBlocks = ocrBlocks,
+                    nowMs = nowMs,
+                )
+            }
+            val verRes = res.verificationResult
+            if (res.terminal && verRes != null) {
+                updateContactRuntimeState(verRes)
+                listenerResult = verRes
+            } else if (res.errorCode != "CONTACT_VERIFICATION_SUPERSEDED") {
+                AgentRuntime.setWechatContactVerifyStatus(
+                    WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh)
+                )
+            }
+            updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+            res
+        }
+        AgentRuntime.log(
+            "VFY",
+            "continuity_step ok=${stepRes.ok} stage=${stepRes.stage.name} code=${stepRes.errorCode} anchors=${stepRes.anchorCount} ret=${stepRes.matchedReturnAnchorCount}",
+        )
+        listenerResult?.let { contactVerifyListener?.invoke(it) }
+        return stepRes
+    }
+
+    internal fun cancelContinuityContactVerification(
+        reasonCode: String = "CONTINUITY_CANCELLED",
+        reasonZh: String = "已取消客户连续核验，请重新发起核验",
+        clearPendingFlow: Boolean = false,
+        notifyListener: Boolean = true,
+    ): ContactVerificationResult {
+        val cancelled = synchronized(managedLock) {
+            val res = engine.cancelContinuityContactVerification(
+                reasonCode = reasonCode,
+                reasonZh = reasonZh,
+                clearPendingFlow = clearPendingFlow,
+            )
+            updateContactRuntimeState(res)
+            updateRuntimeVerification(engine.checkScreenshotAllowed())
+            res
+        }
+        AgentRuntime.log("VFY", "continuity_cancelled code=${cancelled.errorCode}")
+        if (notifyListener) {
+            contactVerifyListener?.invoke(cancelled)
+        }
+        return cancelled
+    }
+
+    private fun validateManagedPrimaryForContinuityLocked(deviceId: String?): Pair<String, String>? {
+        val managed = activeManagedProfile
+        if (!managed.active ||
+            managed.subscriptionId.isBlank() ||
+            managed.bindingVersion <= 0 ||
+            managed.wechatId.isBlank() ||
+            managed.cloneSlot != WeChatSlot.PRIMARY.wire
+        ) {
+            return "MANAGED_PROFILE_REQUIRED" to "连续核验仅限已配置的托管主微信账号"
+        }
+        if (deviceId != null && deviceId.trim() != managed.deviceId) {
+            return "DEVICE_MISMATCH" to "设备与当前托管主微信配置不一致，已中止连续核验"
+        }
+        val settings = lastManualSettings
+        if (settings != null && !hasValidManagedProfileLocked(settings)) {
+            return "MANAGED_PROFILE_REQUIRED" to "当前设备受管配置已失效或变更，已中止连续核验"
+        }
+        val cfg = engine.getConfig()
+        if (!cfg.managedProfileActive ||
+            cfg.normalizedCsSlot() != WeChatSlot.PRIMARY.wire ||
+            cfg.subscriptionId.trim() != managed.subscriptionId.trim() ||
+            cfg.bindingVersion != managed.bindingVersion ||
+            cfg.boundWechatId.trim() != managed.wechatId.trim()
+        ) {
+            return "BINDING_VERSION_CHANGED" to "实例绑定或受管主号配置已变更，已中止连续核验"
+        }
+        return null
     }
 
     fun updateContactRuntimeState(res: ContactVerificationResult) {
