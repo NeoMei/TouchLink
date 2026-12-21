@@ -1036,7 +1036,7 @@ class WeChatLiveReceptionEngine(
         outcome: LiveDiagOutcome,
         detail: LiveDiagDetail,
         debugEnabled: Boolean = com.touchlink.android.BuildConfig.DEBUG,
-    ): String = if (debugEnabled) {
+    ): String = if (com.touchlink.android.BuildConfig.DEBUG && debugEnabled) {
         "LIVE_DIAG phase=${phase.name} result=${outcome.name} detail=${detail.name}"
     } else {
         ""
