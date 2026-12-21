@@ -940,4 +940,281 @@ class ScopedCustomerVerificationCoordinatorTest {
         assertEquals(1, backends.last().releasedCount)
         assertFalse(fgStates.last())
     }
+
+    @Test
+    fun invalidationListenerDoesNotHoldManagedLockAcrossPathsAndStaleCallbackCannotRevokeNewRound() = runBlocking {
+        val managedMutex = WeChatIsolationController.javaClass
+            .getDeclaredField("managedLock")
+            .apply { isAccessible = true }
+            .get(WeChatIsolationController)!!
+        val settings = baseSettings()
+        val hookObservations = mutableListOf<Pair<String, Boolean>>()
+        WeChatIsolationController.setScopedContinuityInvalidationListener { code, _ ->
+            hookObservations += (code to Thread.holdsLock(managedMutex))
+        }
+
+        // 1. clearManagedProfile notifies once without holding managedLock; repeated clear is a no-op
+        WeChatIsolationController.applyManagedProfile(managedProfile(), settings)
+        assertTrue(WeChatIsolationController.clearManagedProfile(settings = baseSettings(sub = "", ver = 0)))
+        assertFalse(WeChatIsolationController.clearManagedProfile(settings = baseSettings(sub = "", ver = 0)))
+        assertEquals(listOf("MANAGED_PROFILE_REQUIRED" to false), hookObservations)
+
+        // 2. syncSettings with mismatched device clears managed profile and notifies ONCE without holding managedLock
+        hookObservations.clear()
+        WeChatIsolationController.applyManagedProfile(managedProfile(), settings)
+        WeChatIsolationController.syncSettings(settings.copy(deviceId = "other_dev"))
+        assertEquals(listOf("MANAGED_PROFILE_REQUIRED" to false), hookObservations)
+
+        // 3. onScreenLockedOrOff and invalidateIssuedWeChatIdentity release managedLock before listener callback
+        hookObservations.clear()
+        WeChatIsolationController.applyManagedProfile(managedProfile(), settings)
+        WeChatIsolationController.engine.startContactVerificationFlow(
+            role = ContactVerificationRole.CUSTOMER,
+            targetDisplayName = customerTitle,
+            expectedStableContactId = customerWxid,
+            nowMs = 5_000_000L,
+        )
+        val meta = WeChatIsolationController.engine.currentPendingVerificationFlowMeta(5_000_000L)!!
+        val ep = WeChatIsolationController.engine.currentContactVerificationEpoch()
+        WeChatIsolationController.beginScopedConsentPrompt(meta.flowId, ep, subId, bindingVer, apiLevel = 34, deviceId = deviceId)
+        WeChatIsolationController.onScreenLockedOrOff()
+        assertEquals(listOf("SCREEN_LOCKED" to false), hookObservations)
+
+        hookObservations.clear()
+        WeChatIsolationController.beginScopedConsentPrompt(meta.flowId, ep, subId, bindingVer, apiLevel = 34, deviceId = deviceId)
+        WeChatIsolationController.invalidateIssuedWeChatIdentity()
+        assertEquals(listOf("WECHAT_PRIMARY_UNVERIFIED" to false), hookObservations)
+
+        // 4. Stale invalidation callback arriving after a newer round starts MUST NOT revoke the new round,
+        //    and real clearManagedProfile releases coordinator immediately with coordinator wired via listener.
+        var wallNowMs = 5_001_000L
+        var elapsedNowMs = 11_000_000L
+        val a11ySnap = cleanPrecondition(windowId = 101, activity = "com.tencent.mm.ui.LauncherUI")
+        val backends = mutableListOf<FakeBackend>()
+        val fgStates = mutableListOf<Boolean>()
+        var lastLaunchedReq: ScopedConsentRequest? = null
+
+        val coordinator = ScopedCustomerVerificationCoordinator(
+            controller = WeChatIsolationController,
+            wallClockMs = { wallNowMs },
+            monotonicMs = { elapsedNowMs },
+            apiLevelProvider = { 34 },
+            settingsProvider = { settings },
+            a11yProvider = { a11ySnap },
+            launchScopedConsentActivity = { req -> lastLaunchedReq = req },
+            createCaptureSession = { grant, cfg ->
+                ScopedOcrCaptureSession(
+                    config = cfg,
+                    promptEvidence = grant.evidence,
+                    isDeviceLocked = { false },
+                    clockMs = { elapsedNowMs },
+                    nanoClock = { elapsedNowMs * 1_000_000L },
+                    backendFactory = { cb ->
+                        FakeBackend(cb).apply {
+                            triggerVisibilityOnAttach = true
+                            repeat(2) { scripted.addLast(false to meTabBlocks()) }
+                        }.also { backends += it }
+                    },
+                    frameRecognizer = { _, _ -> meTabBlocks() },
+                )
+            },
+            buildSessionConfig = { grant ->
+                com.touchlink.android.wechat.ScopedOcrCaptureConfig(
+                    flowId = grant.evidence.flowId,
+                    epoch = grant.evidence.epoch,
+                    subscriptionId = grant.evidence.subscriptionId,
+                    bindingVersion = grant.evidence.bindingVersion,
+                    widthPx = 1080,
+                    heightPx = 2400,
+                    densityDpi = 420,
+                )
+            },
+            setMediaProjectionForeground = { enabled, _ -> fgStates += enabled },
+            onUiReceipt = { _, _, _, _, _ -> },
+            sleepMs = { ms -> elapsedNowMs += ms },
+            transitionWaitTimeoutMs = 10L,
+            transitionSettleMs = 0L,
+            transitionPollMs = 5L,
+        )
+        WeChatIsolationController.setScopedContinuityInvalidationListener { c, r ->
+            assertFalse(Thread.holdsLock(managedMutex))
+            coordinator.onControllerInvalidated(c, r)
+        }
+        WeChatIsolationController.applyManagedProfile(managedProfile(), settings)
+        WeChatIsolationController.engine.startContactVerificationFlow(
+            role = ContactVerificationRole.CUSTOMER,
+            targetDisplayName = customerTitle,
+            expectedStableContactId = customerWxid,
+            nowMs = wallNowMs,
+        )
+        assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
+        val req = lastLaunchedReq!!
+        assertTrue(WeChatIsolationController.markScopedConsentUserChoiceLaunched(req.promptSeq, req.promptNonce, req.flowId, req.epoch, subId, bindingVer))
+        WeChatIsolationController.onScopedConsentForegroundEvent(
+            ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+        )
+        val handle = WeChatIsolationController.completeScopedConsentPromptResult(
+            req.promptSeq, req.promptNonce, req.flowId, req.epoch, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+            notifyListener = false,
+        )
+        coordinator.onScopedConsentResult(testScope, handle)
+        withTimeout(3_000) {
+            while (WeChatIsolationController.engine.currentContinuityVerificationSessionInfo()?.stage != ContinuityProofStage.NEED_PRIVATE_CHAT ||
+                coordinator.isStepInFlight()
+            ) {
+                kotlinx.coroutines.delay(10)
+            }
+        }
+        assertTrue(coordinator.isScopedRoundActive())
+        // Stale invalidation callback while active round is healthy in controller must be ignored!
+        coordinator.onControllerInvalidated("MANAGED_PROFILE_REQUIRED", "stale callback")
+        assertTrue(coordinator.isScopedRoundActive())
+        assertEquals(0, backends.last().releasedCount)
+        assertTrue(WeChatIsolationController.engine.hasActiveContinuityVerification())
+
+        // Genuine clearManagedProfile immediately releases coordinator and engine without holding managedLock
+        WeChatIsolationController.clearManagedProfile(settings = baseSettings(sub = "", ver = 0))
+        assertFalse(coordinator.isScopedRoundActive())
+        assertEquals(1, backends.last().releasedCount)
+        assertFalse(fgStates.last())
+    }
+
+    @Test
+    fun firstStepReTapDuringReturnWaitAndOcrShowsBusyWithoutCancellingWhileRevokedLockedUnboundStillFailClosed() = runBlocking {
+        val settings = baseSettings()
+        val verifiedEvents = mutableListOf<ContactVerificationResult>()
+        WeChatIsolationController.setContactVerificationListener { verifiedEvents += it }
+
+        suspend fun runFirstStepScenario(scenario: String) {
+            WeChatIsolationController.applyManagedProfile(managedProfile(), settings)
+            WeChatIsolationController.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                targetDisplayName = customerTitle,
+                expectedStableContactId = customerWxid,
+                nowMs = 6_000_000L,
+            )
+            var wallNowMs = 6_000_100L
+            var elapsedNowMs = 12_000_000L
+            var a11ySnap = cleanPrecondition(windowId = 101, activity = "com.tencent.mm.ui.LauncherUI")
+            val backends = mutableListOf<FakeBackend>()
+            val fgStates = mutableListOf<Boolean>()
+            val uiSteps = mutableListOf<Pair<String, String>>()
+            var lastLaunchedReq: ScopedConsentRequest? = null
+            var retapInsideOcrDone = false
+            lateinit var coordinator: ScopedCustomerVerificationCoordinator
+
+            coordinator = ScopedCustomerVerificationCoordinator(
+                controller = WeChatIsolationController,
+                wallClockMs = { wallNowMs },
+                monotonicMs = { elapsedNowMs },
+                apiLevelProvider = { 34 },
+                settingsProvider = { settings },
+                a11yProvider = { a11ySnap },
+                launchScopedConsentActivity = { req -> lastLaunchedReq = req },
+                createCaptureSession = { grant, cfg ->
+                    ScopedOcrCaptureSession(
+                        config = cfg,
+                        promptEvidence = grant.evidence,
+                        isDeviceLocked = { !a11ySnap.unlocked },
+                        clockMs = { elapsedNowMs },
+                        nanoClock = { elapsedNowMs * 1_000_000L },
+                        backendFactory = { cb ->
+                            FakeBackend(cb).apply {
+                                triggerVisibilityOnAttach = true
+                                repeat(2) { scripted.addLast(false to meTabBlocks()) }
+                            }.also { backends += it }
+                        },
+                        frameRecognizer = { _, _ ->
+                            if (scenario == "retap_ocr" && !retapInsideOcrDone) {
+                                retapInsideOcrDone = true
+                                assertEquals(
+                                    VerifyTapDispatchOutcome.HANDLED,
+                                    coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true),
+                                )
+                            } else if (scenario == "lock_ocr") {
+                                a11ySnap = a11ySnap.copy(unlocked = false)
+                                assertEquals(
+                                    VerifyTapDispatchOutcome.HANDLED,
+                                    coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true),
+                                )
+                            } else if (scenario == "revoke_ocr") {
+                                backends.last().cb.onStop()
+                            }
+                            meTabBlocks()
+                        },
+                    )
+                },
+                buildSessionConfig = { grant ->
+                    com.touchlink.android.wechat.ScopedOcrCaptureConfig(
+                        flowId = grant.evidence.flowId,
+                        epoch = grant.evidence.epoch,
+                        subscriptionId = grant.evidence.subscriptionId,
+                        bindingVersion = grant.evidence.bindingVersion,
+                        widthPx = 1080,
+                        heightPx = 2400,
+                        densityDpi = 420,
+                    )
+                },
+                setMediaProjectionForeground = { enabled, _ -> fgStates += enabled },
+                onUiReceipt = { _, _, step, code, _ -> uiSteps += (step to code) },
+                sleepMs = { ms -> elapsedNowMs += ms },
+            )
+
+            assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
+            val req = lastLaunchedReq!!
+            assertTrue(WeChatIsolationController.markScopedConsentUserChoiceLaunched(req.promptSeq, req.promptNonce, req.flowId, req.epoch, subId, bindingVer))
+            WeChatIsolationController.onScopedConsentForegroundEvent(
+                ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+                ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            )
+            val consentHandle = WeChatIsolationController.completeScopedConsentPromptResult(
+                req.promptSeq, req.promptNonce, req.flowId, req.epoch, subId, bindingVer, Activity.RESULT_OK, fakeIntent(),
+                notifyListener = false,
+            )
+
+            coordinator.onScopedConsentResult(testScope, consentHandle)
+            if (scenario == "retap_start") {
+                assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
+            } else if (scenario == "unbind_start") {
+                WeChatIsolationController.clearManagedProfile(settings = baseSettings(sub = "", ver = 0))
+                coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true)
+            }
+
+            if (scenario == "retap_start" || scenario == "retap_ocr") {
+                withTimeout(3_000) {
+                    while (WeChatIsolationController.engine.currentContinuityVerificationSessionInfo()?.stage != ContinuityProofStage.NEED_PRIVATE_CHAT ||
+                        coordinator.isStepInFlight()
+                    ) {
+                        kotlinx.coroutines.delay(10)
+                    }
+                }
+                assertTrue(scenario, coordinator.isScopedRoundActive())
+                assertEquals(scenario, 1, backends.last().attachCount)
+                assertTrue(scenario, fgStates.last())
+                assertEquals(scenario, ContinuityProofStage.NEED_PRIVATE_CHAT, WeChatIsolationController.engine.currentContinuityVerificationSessionInfo()?.stage)
+                assertTrue(scenario, uiSteps.any { it.first == "busy" })
+                assertTrue(scenario, uiSteps.none { it.second == "PROJECTION_STOPPED_OR_CHANGED" })
+                coordinator.cancelOrInvalidate()
+            } else {
+                withTimeout(3_000) {
+                    while (coordinator.isScopedRoundActive() || coordinator.isStepInFlight()) {
+                        kotlinx.coroutines.delay(10)
+                    }
+                }
+                assertFalse(scenario, coordinator.isScopedRoundActive())
+                assertEquals(scenario, 1, backends.last().releasedCount)
+                assertFalse(scenario, fgStates.last())
+                assertFalse(scenario, WeChatIsolationController.engine.hasActiveContinuityVerification())
+            }
+            assertTrue(scenario, verifiedEvents.none { it.eventPayload != null })
+            verifiedEvents.clear()
+        }
+
+        runFirstStepScenario("retap_start")
+        runFirstStepScenario("retap_ocr")
+        runFirstStepScenario("revoke_ocr")
+        runFirstStepScenario("lock_ocr")
+        runFirstStepScenario("unbind_start")
+    }
 }

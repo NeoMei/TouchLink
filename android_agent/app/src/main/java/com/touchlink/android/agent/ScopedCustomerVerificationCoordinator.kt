@@ -102,30 +102,32 @@ internal class ScopedCustomerVerificationCoordinator(
     private var inScopedRound: Boolean = false
 
     @Volatile
+    private var consentHandoffInProgress: Boolean = false
+
+    @Volatile
     private var pendingJob: Job? = null
 
     fun hasActiveCaptureSession(): Boolean = synchronized(lock) { activeSession != null }
 
     fun isStepInFlight(): Boolean = activeStepToken.get() != 0L
 
-    fun isScopedRoundActive(): Boolean = synchronized(lock) {
-        inScopedRound ||
-            awaitingPrompt != null ||
-            activeSession != null ||
+    private fun isBusyLocked(): Boolean =
+        consentHandoffInProgress || activeStepToken.get() != 0L || pendingJob?.isActive == true
+
+    fun isScopedRoundActive(): Boolean {
+        val localActive = synchronized(lock) {
+            inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
+        }
+        return localActive ||
             controller.scopedConsentManager.hasAnyPendingPrompt() ||
             controller.engine.hasActiveContinuityVerification()
     }
 
-    fun shouldHandleVerifyTap(needsOcr: Boolean, isWeChatPkg: Boolean): Boolean = synchronized(lock) {
-        if (inScopedRound ||
-            awaitingPrompt != null ||
-            activeSession != null ||
-            controller.scopedConsentManager.hasAnyPendingPrompt() ||
-            controller.engine.hasActiveContinuityVerification()
-        ) {
-            return@synchronized true
+    fun shouldHandleVerifyTap(needsOcr: Boolean, isWeChatPkg: Boolean): Boolean {
+        if (isScopedRoundActive()) {
+            return true
         }
-        needsOcr &&
+        return needsOcr &&
             isWeChatPkg &&
             controller.evaluateContinuousCustomerOcrEligibility(
                 apiLevel = apiLevelProvider(),
@@ -143,7 +145,42 @@ internal class ScopedCustomerVerificationCoordinator(
             return VerifyTapDispatchOutcome.NOT_APPLICABLE
         }
 
-        if (controller.scopedConsentManager.hasAnyPendingPrompt()) {
+        val (currentSess, busyNow, awaiting) = synchronized(lock) {
+            Triple(activeSession, inScopedRound && isBusyLocked(), awaitingPrompt)
+        }
+        val hasPendingPrompt = controller.scopedConsentManager.hasAnyPendingPrompt()
+        val activeEngineInfo = controller.engine.currentContinuityVerificationSessionInfo()
+        val hasAnyRoundState = busyNow || currentSess != null || awaiting != null || hasPendingPrompt || activeEngineInfo != null
+
+        // Safety fail-closed even if Step 1 or consent handoff is in flight: revoked, locked/a11y-off, or unbound.
+        if (currentSess != null && !currentSess.isActive()) {
+            return VerifyTapDispatchOutcome.HANDLED
+        }
+        if (hasAnyRoundState) {
+            if (!initialSnapshot.a11yEnabled || !initialSnapshot.screenInteractive || !initialSnapshot.unlocked) {
+                val code = if (!initialSnapshot.a11yEnabled) "A11Y_DISABLED" else "SCREEN_LOCKED"
+                val msg = if (!initialSnapshot.a11yEnabled) "无障碍服务已断开，核验已中止" else "屏幕已锁定或熄屏，请解锁后重试"
+                cancelOrInvalidate(reasonCode = code, reasonZh = msg, notifyListener = true, emitUi = true)
+                return VerifyTapDispatchOutcome.HANDLED
+            }
+            val managedErr = controller.validateManagedPrimaryForContinuity(settingsProvider().deviceId)
+            if (managedErr != null) {
+                cancelOrInvalidate(
+                    reasonCode = managedErr.first,
+                    reasonZh = managedErr.second,
+                    notifyListener = true,
+                    emitUi = true,
+                )
+                return VerifyTapDispatchOutcome.HANDLED
+            }
+        }
+
+        if (busyNow) {
+            emitReceipt("正在识字", "请等待本帧识别完成", "busy", "", null)
+            return VerifyTapDispatchOutcome.HANDLED
+        }
+
+        if (awaiting != null || hasPendingPrompt) {
             emitReceipt(
                 title = "请选主微信单应用",
                 hint = WeChatUiGuidance.scopedConsentDisclosure(),
@@ -154,10 +191,17 @@ internal class ScopedCustomerVerificationCoordinator(
             return VerifyTapDispatchOutcome.HANDLED
         }
 
-        val currentSess = synchronized(lock) { activeSession }
+        val (sessNow, recheckedBusy) = synchronized(lock) {
+            activeSession to (inScopedRound && isBusyLocked())
+        }
+        if (recheckedBusy) {
+            emitReceipt("正在识字", "请等待本帧识别完成", "busy", "", null)
+            return VerifyTapDispatchOutcome.HANDLED
+        }
+
         val activeInfo = controller.engine.currentContinuityVerificationSessionInfo()
-        if (activeInfo != null || currentSess != null) {
-            if (activeInfo == null || currentSess == null) {
+        if (activeInfo != null || sessNow != null) {
+            if (activeInfo == null || sessNow == null) {
                 cancelOrInvalidate(
                     reasonCode = "PROJECTION_STOPPED_OR_CHANGED",
                     reasonZh = "单应用共享会话已结束，请重新点「核验」发起",
@@ -165,14 +209,10 @@ internal class ScopedCustomerVerificationCoordinator(
                 )
                 return VerifyTapDispatchOutcome.HANDLED
             }
-            launchManualStep(scope, currentSess, activeInfo.stage)
+            launchManualStep(scope, sessNow, activeInfo.stage)
             return VerifyTapDispatchOutcome.HANDLED
         }
 
-        synchronized(lock) {
-            inScopedRound = false
-            awaitingPrompt = null
-        }
         startNewScopedConsentPrompt(initialSnapshot)
         return VerifyTapDispatchOutcome.HANDLED
     }
@@ -212,13 +252,25 @@ internal class ScopedCustomerVerificationCoordinator(
 
         val staleToClose: ScopedOcrCaptureSession?
         val jobToCancel: Job?
-        synchronized(lock) {
-            generation.incrementAndGet()
-            jobToCancel = pendingJob
-            pendingJob = null
-            awaitingPrompt = null
-            staleToClose = detachSessionLocked()
-            inScopedRound = true
+        val alreadyClaimed = synchronized(lock) {
+            if (inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null) {
+                staleToClose = null
+                jobToCancel = null
+                true
+            } else {
+                generation.incrementAndGet()
+                jobToCancel = pendingJob
+                pendingJob = null
+                awaitingPrompt = null
+                consentHandoffInProgress = false
+                staleToClose = detachSessionLocked()
+                inScopedRound = true
+                false
+            }
+        }
+        if (alreadyClaimed) {
+            emitReceipt("正在启动核验", "请勿重复点击", "busy", "", null)
+            return
         }
         jobToCancel?.cancel()
         staleToClose?.close("SESSION_SUPERSEDED")
@@ -301,6 +353,7 @@ internal class ScopedCustomerVerificationCoordinator(
                 val j = pendingJob
                 pendingJob = null
                 inScopedRound = false
+                consentHandoffInProgress = false
                 detachSessionLocked() to j
             }
             oldJob?.cancel()
@@ -320,7 +373,10 @@ internal class ScopedCustomerVerificationCoordinator(
             meta.flowId != handle.flowId || curEpoch != handle.epoch
         ) {
             onLog("VFY", "scoped_consent_stale_context code=${managedErr?.first ?: "CONTACT_VERIFICATION_SUPERSEDED"}")
-            synchronized(lock) { inScopedRound = false }
+            synchronized(lock) {
+                inScopedRound = false
+                consentHandoffInProgress = false
+            }
             setMediaProjectionForeground(false, "核验上下文已变更")
             emitCodeReceipt("blocked", managedErr?.first ?: "CONTACT_VERIFICATION_SUPERSEDED")
             return
@@ -334,7 +390,10 @@ internal class ScopedCustomerVerificationCoordinator(
             expectedBindingVersion = bindingSnap.validBindingVersion,
         )
         if (grant == null) {
-            synchronized(lock) { inScopedRound = false }
+            synchronized(lock) {
+                inScopedRound = false
+                consentHandoffInProgress = false
+            }
             onLog("VFY", "scoped_grant_claim_failed code=SCOPED_GRANT_INVALID")
             setMediaProjectionForeground(false, "单应用授权凭据无效")
             emitCodeReceipt("blocked", "SCOPED_GRANT_INVALID")
@@ -361,7 +420,10 @@ internal class ScopedCustomerVerificationCoordinator(
             createCaptureSession(grant, sessionConfig)
         } catch (t: Throwable) {
             val code = classifySafeErrorCode(t)
-            synchronized(lock) { inScopedRound = false }
+            synchronized(lock) {
+                inScopedRound = false
+                consentHandoffInProgress = false
+            }
             activeStepToken.compareAndSet(myStepToken, 0L)
             setMediaProjectionForeground(false, "单应用共享启动失败")
             onLog("VFY", "scoped_session_create_failed code=$code")
@@ -370,16 +432,23 @@ internal class ScopedCustomerVerificationCoordinator(
         }
 
         val projId = "proj_${grant.evidence.flowId}_${grant.evidence.promptSeq}"
-        synchronized(lock) {
+        val supersededSession = synchronized(lock) {
             if (gen != generation.get()) {
-                activeStepToken.compareAndSet(myStepToken, 0L)
-                session.close("SESSION_SUPERSEDED")
-                return
+                consentHandoffInProgress = false
+                session
+            } else {
+                activeSession = session
+                activeProjectionSessionId = projId
+                activeFlowId = grant.evidence.flowId
+                activeEpoch = grant.evidence.epoch
+                consentHandoffInProgress = false
+                null
             }
-            activeSession = session
-            activeProjectionSessionId = projId
-            activeFlowId = grant.evidence.flowId
-            activeEpoch = grant.evidence.epoch
+        }
+        if (supersededSession != null) {
+            activeStepToken.compareAndSet(myStepToken, 0L)
+            supersededSession.close("SESSION_SUPERSEDED")
+            return
         }
         session.setOnSessionClosedListener { closedReason ->
             onUnderlyingSessionClosed(gen, session, closedReason)
@@ -576,6 +645,9 @@ internal class ScopedCustomerVerificationCoordinator(
         val currentSettings = settingsProvider()
         val currentMeta = controller.engine.currentPendingVerificationFlowMeta(wallClockMs())
         val currentEpoch = controller.engine.currentContactVerificationEpoch()
+        val hasContinuity = controller.engine.hasActiveContinuityVerification()
+        val managedErr = controller.validateManagedPrimaryForContinuity(currentSettings.deviceId)
+        val hasPendingPrompt = controller.scopedConsentManager.hasAnyPendingPrompt()
 
         return synchronized(lock) {
             if (seq in consumedPromptSeqs) {
@@ -593,12 +665,16 @@ internal class ScopedCustomerVerificationCoordinator(
                     return@synchronized ConsentHandleVerdict.Ignore
                 }
                 awaitingPrompt = null
+                if (handle.ok) {
+                    inScopedRound = true
+                    consentHandoffInProgress = true
+                }
                 recordConsumedHandleLocked(seq, if (handle.ok) cleanToken else "")
                 return@synchronized ConsentHandleVerdict.Accepted(generation.get())
             }
 
             // No awaiting prompt recorded in coordinator: NEVER touch an active/retained session!
-            if (activeSession != null || inScopedRound || controller.engine.hasActiveContinuityVerification()) {
+            if (activeSession != null || inScopedRound || consentHandoffInProgress || hasContinuity) {
                 return@synchronized ConsentHandleVerdict.Ignore
             }
             if (currentMeta == null || currentMeta.expired ||
@@ -606,11 +682,15 @@ internal class ScopedCustomerVerificationCoordinator(
             ) {
                 return@synchronized ConsentHandleVerdict.Ignore
             }
-            if (controller.validateManagedPrimaryForContinuity(currentSettings.deviceId) != null) {
+            if (managedErr != null) {
                 return@synchronized ConsentHandleVerdict.Ignore
             }
-            if (!handle.ok && controller.scopedConsentManager.hasAnyPendingPrompt()) {
+            if (!handle.ok && hasPendingPrompt) {
                 return@synchronized ConsentHandleVerdict.Ignore
+            }
+            if (handle.ok) {
+                inScopedRound = true
+                consentHandoffInProgress = true
             }
             recordConsumedHandleLocked(seq, if (handle.ok) cleanToken else "")
             ConsentHandleVerdict.Accepted(generation.get())
@@ -1015,22 +1095,43 @@ internal class ScopedCustomerVerificationCoordinator(
 
     fun onControllerInvalidated(code: String, reasonZh: String) {
         val cleanCode = code.ifBlank { "WECHAT_CONFIG_CHANGED" }
-        val (toClose, jobToCancel, hadActive) = synchronized(lock) {
-            val active = isScopedRoundActive()
+        val (snapAwaiting, snapSession, snapFlow, snapEpoch) = synchronized(lock) {
+            Tuple4(awaitingPrompt, activeSession, activeFlowId, activeEpoch)
+        }
+        val managedHealthy = controller.validateManagedPrimaryForContinuity(settingsProvider().deviceId) == null
+        if (snapAwaiting != null && managedHealthy && controller.scopedConsentManager.hasAnyPendingPrompt()) {
+            return
+        }
+        if (snapSession != null) {
+            val curInfo = controller.engine.currentContinuityVerificationSessionInfo()
+            if (curInfo != null &&
+                curInfo.flowId == snapFlow &&
+                curInfo.epoch == snapEpoch &&
+                (cleanCode != "MANAGED_PROFILE_REQUIRED" || managedHealthy)
+            ) {
+                return
+            }
+        }
+
+        val (toClose, jobToCancel, hadLocalActive) = synchronized(lock) {
+            val localActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
             generation.incrementAndGet()
             inScopedRound = false
+            consentHandoffInProgress = false
             awaitingPrompt = null
             val j = pendingJob
             pendingJob = null
-            Triple(detachSessionLocked(), j, active)
+            Triple(detachSessionLocked(), j, localActive)
         }
         jobToCancel?.cancel()
         toClose?.close(cleanCode)
+        val hasEngineContinuity = controller.engine.hasActiveContinuityVerification()
+        val hadActive = hadLocalActive || hasEngineContinuity || controller.scopedConsentManager.hasAnyPendingPrompt()
         if (hadActive) {
             if (jobToCancel == null) {
                 activeStepToken.set(0L)
             }
-            if (controller.engine.hasActiveContinuityVerification()) {
+            if (hasEngineContinuity) {
                 controller.cancelContinuityContactVerification(
                     reasonCode = cleanCode,
                     reasonZh = WeChatPrivacySanitizer.redactStrictWeChatMessage(reasonZh),
@@ -1044,6 +1145,8 @@ internal class ScopedCustomerVerificationCoordinator(
         }
     }
 
+    private data class Tuple4<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
     fun cancelOrInvalidate(
         reasonCode: String = "CONTINUITY_CANCELLED",
         reasonZh: String = "已取消单应用连续核验，可重新点核验",
@@ -1051,15 +1154,19 @@ internal class ScopedCustomerVerificationCoordinator(
         notifyListener: Boolean = true,
         emitUi: Boolean = true,
     ) {
-        val (toClose, jobToCancel, hadActive) = synchronized(lock) {
-            val active = isScopedRoundActive()
+        val hadControllerState = controller.scopedConsentManager.hasAnyPendingPrompt() ||
+            controller.engine.hasActiveContinuityVerification()
+        val (toClose, jobToCancel, hadLocalActive) = synchronized(lock) {
+            val localActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
             generation.incrementAndGet()
             inScopedRound = false
+            consentHandoffInProgress = false
             awaitingPrompt = null
             val j = pendingJob
             pendingJob = null
-            Triple(detachSessionLocked(), j, active)
+            Triple(detachSessionLocked(), j, localActive)
         }
+        val hadActive = hadLocalActive || hadControllerState
         jobToCancel?.cancel()
         toClose?.close(reasonCode)
         if (jobToCancel == null) {
