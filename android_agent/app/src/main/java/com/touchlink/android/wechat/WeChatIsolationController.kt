@@ -2,6 +2,7 @@ package com.touchlink.android.wechat
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.LauncherApps
 import android.os.Build
 import android.os.Process
@@ -41,6 +42,11 @@ object WeChatIsolationController {
 
     @Volatile
     private var liveStateListener: ((LiveReceptionStepResult) -> Unit)? = null
+
+    @Volatile
+    private var scopedConsentResultListener: ((ScopedConsentClaimHandle) -> Unit)? = null
+
+    internal val scopedConsentManager = ScopedConsentPromptSessionManager()
 
     @Volatile
     private var prepareFlowActive: Boolean = false
@@ -285,6 +291,234 @@ object WeChatIsolationController {
 
     fun setLiveStateListener(listener: ((LiveReceptionStepResult) -> Unit)?) {
         liveStateListener = listener
+    }
+
+    internal fun setScopedConsentResultListener(listener: ((ScopedConsentClaimHandle) -> Unit)?) {
+        scopedConsentResultListener = listener
+    }
+
+    internal fun beginScopedConsentPrompt(
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+        apiLevel: Int = Build.VERSION.SDK_INT,
+        deviceId: String? = null,
+    ): Pair<ScopedConsentRequest?, ScopedConsentClaimHandle?> = synchronized(managedLock) {
+        val guard = engine.checkScreenshotAllowed()
+        if (guard.source == WeChatWindowSource.CLONE_B ||
+            guard.source == WeChatWindowSource.DUAL_APP_CHOOSER ||
+            guard.errorCode == "IN_APP_ACCOUNT_SWITCHED"
+        ) {
+            return@synchronized null to ScopedConsentClaimHandle(
+                ok = false,
+                flowId = flowId.trim(),
+                epoch = epoch,
+                subscriptionId = subscriptionId.trim(),
+                bindingVersion = bindingVersion?.takeIf { it > 0 },
+                errorCode = guard.errorCode.ifBlank { "WECHAT_SOURCE_UNSAFE" },
+                reasonZh = guard.reasonZh.ifBlank { "当前微信隔离或切号状态异常，禁止发起单应用授权" },
+            )
+        }
+        val cleanFlow = flowId.trim()
+        val cleanSub = subscriptionId.trim()
+        val validVer = bindingVersion?.takeIf { it > 0 }
+        val activeFlow = engine.currentPendingVerificationFlowId()
+        if (activeFlow.isNotBlank() && cleanFlow != activeFlow) {
+            return@synchronized null to ScopedConsentClaimHandle(
+                ok = false,
+                flowId = cleanFlow,
+                epoch = epoch,
+                subscriptionId = cleanSub,
+                bindingVersion = validVer,
+                errorCode = "SCOPED_FLOW_MISMATCH",
+                reasonZh = "待授权流程标识与当前引擎流程不一致，已拒绝发起",
+            )
+        }
+        val cfg = engine.getConfig()
+        val managed = activeManagedProfile
+        if (managed.active) {
+            if ((deviceId != null && deviceId.trim() != managed.deviceId) ||
+                managed.cloneSlot != WeChatSlot.PRIMARY.wire ||
+                managed.subscriptionId.trim() != cleanSub ||
+                managed.bindingVersion != validVer
+            ) {
+                return@synchronized null to ScopedConsentClaimHandle(
+                    ok = false,
+                    flowId = cleanFlow,
+                    epoch = epoch,
+                    subscriptionId = cleanSub,
+                    bindingVersion = validVer,
+                    errorCode = "BINDING_VERSION_CHANGED",
+                    reasonZh = "受管主微信绑定配置已变更，请重新同步后再发起单应用授权",
+                )
+            }
+        } else if (cfg.subscriptionId.isNotBlank() || (cfg.bindingVersion ?: 0) > 0) {
+            if (cfg.subscriptionId.trim() != cleanSub || cfg.bindingVersion != validVer) {
+                return@synchronized null to ScopedConsentClaimHandle(
+                    ok = false,
+                    flowId = cleanFlow,
+                    epoch = epoch,
+                    subscriptionId = cleanSub,
+                    bindingVersion = validVer,
+                    errorCode = "BINDING_VERSION_CHANGED",
+                    reasonZh = "当前实例绑定版本不匹配，已拒绝发起单应用授权",
+                )
+            }
+        }
+        scopedConsentManager.beginScopedConsentRequest(
+            flowId = cleanFlow,
+            epoch = epoch,
+            subscriptionId = cleanSub,
+            bindingVersion = validVer,
+            apiLevel = apiLevel,
+        )
+    }
+
+    internal fun isScopedConsentPromptActive(
+        promptSeq: Long,
+        promptNonce: String,
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+        allowAlreadyLaunched: Boolean = false,
+    ): Boolean = scopedConsentManager.isPendingRequestActive(
+        promptSeq = promptSeq,
+        promptNonce = promptNonce,
+        flowId = flowId,
+        epoch = epoch,
+        subscriptionId = subscriptionId,
+        bindingVersion = bindingVersion,
+        allowAlreadyLaunched = allowAlreadyLaunched,
+    )
+
+    internal fun markScopedConsentUserChoiceLaunched(
+        promptSeq: Long,
+        promptNonce: String,
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+    ): Boolean = scopedConsentManager.markUserChoiceConfigLaunched(
+        promptSeq = promptSeq,
+        promptNonce = promptNonce,
+        flowId = flowId,
+        epoch = epoch,
+        subscriptionId = subscriptionId,
+        bindingVersion = bindingVersion,
+    )
+
+    internal fun onScopedConsentForegroundEvent(
+        pkg: String?,
+        activity: String?,
+        windowTitle: String = "",
+        hasCloneOrChooser: Boolean = false,
+    ) {
+        scopedConsentManager.onForegroundWindowEvent(
+            pkg = pkg,
+            activity = activity,
+            windowTitle = windowTitle,
+            hasCloneOrChooser = hasCloneOrChooser,
+        )
+    }
+
+    internal fun completeScopedConsentPromptResult(
+        promptSeq: Long,
+        promptNonce: String,
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+        resultCode: Int,
+        projectionData: Intent?,
+        notifyListener: Boolean = true,
+    ): ScopedConsentClaimHandle {
+        val handle = scopedConsentManager.completeConsentResult(
+            promptSeq = promptSeq,
+            promptNonce = promptNonce,
+            flowId = flowId,
+            epoch = epoch,
+            subscriptionId = subscriptionId,
+            bindingVersion = bindingVersion,
+            resultCode = resultCode,
+            projectionData = projectionData,
+        )
+        AgentRuntime.log(
+            "VFY",
+            "scoped_consent_complete ok=${handle.ok} seq=${handle.promptSeq} code=${handle.errorCode}",
+        )
+        if (notifyListener && handle.errorCode != "SCOPED_PROMPT_SUPERSEDED") {
+            scopedConsentResultListener?.invoke(handle)
+        }
+        return handle
+    }
+
+    internal fun cancelScopedConsentPrompt(
+        promptSeq: Long? = null,
+        promptNonce: String? = null,
+        flowId: String = "",
+        epoch: Long = -1L,
+        subscriptionId: String = "",
+        bindingVersion: Int? = null,
+        reasonCode: String = "OCR_CONSENT_CANCELLED",
+        reasonZh: String = "已取消单应用屏幕共享授权",
+        notifyListener: Boolean = false,
+    ): Boolean {
+        val cancelled = scopedConsentManager.cancelPendingPrompt(
+            promptSeq = promptSeq,
+            promptNonce = promptNonce,
+        )
+        if (cancelled) {
+            AgentRuntime.log("VFY", "scoped_consent_cancelled seq=${promptSeq ?: -1L} code=$reasonCode")
+            if (notifyListener) {
+                scopedConsentResultListener?.invoke(
+                    ScopedConsentClaimHandle(
+                        ok = false,
+                        promptSeq = promptSeq ?: -1L,
+                        flowId = flowId.trim(),
+                        epoch = epoch,
+                        subscriptionId = subscriptionId.trim(),
+                        bindingVersion = bindingVersion?.takeIf { it > 0 },
+                        errorCode = reasonCode,
+                        reasonZh = reasonZh,
+                    )
+                )
+            }
+        }
+        return cancelled
+    }
+
+    internal fun claimScopedConsentGrant(
+        claimToken: String,
+        expectedFlowId: String,
+        expectedEpoch: Long,
+        expectedSubscriptionId: String,
+        expectedBindingVersion: Int?,
+    ): ClaimedScopedConsentGrant? = synchronized(managedLock) {
+        val cfg = engine.getConfig()
+        val managed = activeManagedProfile
+        val cleanSub = expectedSubscriptionId.trim()
+        val validVer = expectedBindingVersion?.takeIf { it > 0 } ?: return@synchronized null
+        if (managed.active &&
+            (managed.subscriptionId.trim() != cleanSub || managed.bindingVersion != validVer || managed.cloneSlot != WeChatSlot.PRIMARY.wire)
+        ) {
+            scopedConsentManager.invalidateAll()
+            return@synchronized null
+        }
+        if (!managed.active && (cfg.subscriptionId.isNotBlank() || (cfg.bindingVersion ?: 0) > 0) &&
+            (cfg.subscriptionId.trim() != cleanSub || cfg.bindingVersion != validVer)
+        ) {
+            scopedConsentManager.invalidateAll()
+            return@synchronized null
+        }
+        scopedConsentManager.claimGrant(
+            claimToken = claimToken,
+            expectedFlowId = expectedFlowId,
+            expectedEpoch = expectedEpoch,
+            expectedSubscriptionId = cleanSub,
+            expectedBindingVersion = validVer,
+        )
     }
 
     fun pushDeviceEvent(eventType: String, payload: JSONObject) {
@@ -1123,6 +1357,7 @@ object WeChatIsolationController {
     fun onScreenLockedOrOff() {
         val resToPublish = synchronized(managedLock) {
             liveSessionEpoch++
+            scopedConsentManager.invalidateAll()
             engine.onScreenLockedOrOff()
             liveEngine.clearSwitchCheckpoints()
             val wasIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
@@ -1302,6 +1537,7 @@ object WeChatIsolationController {
 
     private fun stopAndClearVerificationLocked(reasonZh: String) {
         liveSessionEpoch++
+        scopedConsentManager.invalidateAll()
         engine.resetAllVerificationForManagedChange()
         val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
         liveEngine.resetSession(reasonZh)
@@ -1327,6 +1563,7 @@ object WeChatIsolationController {
         errorCode: String,
     ) {
         liveSessionEpoch++
+        scopedConsentManager.invalidateAll()
         engine.onScreenLockedOrOff()
         liveEngine.clearSwitchCheckpoints()
         val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
@@ -1471,6 +1708,7 @@ object WeChatIsolationController {
         val invalidated = engine.updateConfig(effectiveConfigLocked(settings))
         refreshSensitiveContextLocked(settings)
         if (invalidated) {
+            scopedConsentManager.invalidateAll()
             val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
             liveEngine.onSessionInvalidated("主微信配置已变更，实时接待已暂停，请重新核验", "WECHAT_CONFIG_CHANGED")
             updateRuntimeVerification(engine.checkScreenshotAllowed())

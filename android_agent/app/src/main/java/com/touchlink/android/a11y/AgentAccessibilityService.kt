@@ -22,6 +22,7 @@ import com.touchlink.android.exec.TouchPoint
 import com.touchlink.android.model.WsConnState
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.ScopedMediaProjectionConsentHelper
 import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
@@ -281,6 +282,24 @@ class AgentAccessibilityService : AccessibilityService() {
                     projectionControlsPresent = pkg == "com.android.systemui" &&
                         WeChatIsolationController.engine.hasActiveOcrConsentSuspension(now) &&
                         hasProjectionControls(event.windowId),
+                )
+                val systemUiTitleForScoped = if (pkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE) {
+                    event.text?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }?.joinToString(" ").orEmpty()
+                } else {
+                    ""
+                }
+                val cloneOrChooserForScoped = fgDecision.source == WeChatWindowSource.CLONE_B ||
+                    fgDecision.source == WeChatWindowSource.DUAL_APP_CHOOSER ||
+                    visibleMetas.any {
+                        it.osWindowUserMatchPrimary == false ||
+                            WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
+                    } ||
+                    WeChatInAppAccountDetector.hasCloneTitleMarker(nonWeChatWindowTitle)
+                WeChatIsolationController.onScopedConsentForegroundEvent(
+                    pkg = pkg,
+                    activity = cls,
+                    windowTitle = systemUiTitleForScoped,
+                    hasCloneOrChooser = cloneOrChooserForScoped,
                 )
                 val effectivePkg = if (!fgDecision.allowed && hasWeChatVisible) WECHAT_PACKAGE else pkg
                 val pkgChanged = effectivePkg != _currentPackage.value

@@ -22,6 +22,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import java.util.UUID
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -83,8 +84,29 @@ data class ScopedConsentPromptEvidence(
     }
 }
 
+private val SCOPED_FALLBACK_MONOTONIC_BASE_NS = System.nanoTime()
+
+/** Returns system elapsed realtime on Android, falling back to a monotonic JVM clock when unmocked on host tests. */
+private fun defaultScopedMonotonicMs(): Long {
+    val sys = try {
+        SystemClock.elapsedRealtime()
+    } catch (_: Throwable) {
+        0L
+    }
+    if (sys > 0L) return sys
+    return (1_000L + ((System.nanoTime() - SCOPED_FALLBACK_MONOTONIC_BASE_NS) / 1_000_000L)).coerceAtLeast(1L)
+}
+
+private val SCOPED_FULLSCREEN_CONSENT_MARKERS = listOf(
+    "整个屏幕",
+    "共享整屏",
+    "entire screen",
+    "full screen",
+    "fullscreen",
+)
+
 /** Tracks whether the current consent prompt opened and completed the system single-app selector using monotonic elapsed ms. */
-class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { SystemClock.elapsedRealtime() }) {
+class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { defaultScopedMonotonicMs() }) {
     private val lock = Any()
     private var seq = 0L; private var active = false; private var flowId = ""; private var epoch = -1L
     private var subscriptionId = ""; private var bindingVersion: Int? = null; private var apiLevel = 0
@@ -118,15 +140,32 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { SystemClo
         if (ScopedMediaProjectionConsentHelper.isSystemAppSelectorComponent(cleanPkg, cleanAct)) {
             selectorObservedElapsedMs = nowMs; selectorActivity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY; return@synchronized
         }
-        if (cleanPkg != ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE && cleanPkg != WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE) {
-            backedOut = true; return@synchronized
+        if (cleanPkg != ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE &&
+            cleanPkg != WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE
+        ) {
+            // Allow transient primary WeChat overlap when SystemUI selector closes back into WeChat (~0.36s),
+            // while rejecting third-party apps, WeChat clone markers, and switch/login screens.
+            val isSafePrimaryWeChatTransition = WeChatInAppAccountDetector.isWeChatPackage(cleanPkg) &&
+                !WeChatInAppAccountDetector.hasCloneTitleMarker(windowTitle) &&
+                !WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(cleanAct, emptyList())
+            if (!isSafePrimaryWeChatTransition) {
+                backedOut = true
+            }
+            return@synchronized
         }
         if (cleanPkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE &&
-            WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(cleanAct, windowTitle)
+            (WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(cleanAct, windowTitle) ||
+                hasScopedFullscreenConsentMarker(cleanAct, windowTitle))
         ) { backedOut = true; return@synchronized }
         if (selectorObservedElapsedMs > 0L && cleanPkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE && cleanAct.contains("Permission", ignoreCase = true)) {
             selectorObservedElapsedMs = -1L; selectorActivity = ""; backedOut = true
         }
+    }
+
+    private fun hasScopedFullscreenConsentMarker(activity: String, windowTitle: String): Boolean {
+        val actLower = activity.lowercase()
+        val titleLower = windowTitle.trim().lowercase()
+        return SCOPED_FULLSCREEN_CONSENT_MARKERS.any { actLower.contains(it) || titleLower.contains(it) }
     }
 
     fun cancelOrBackOut() = synchronized(lock) { backedOut = true; active = false }
@@ -142,6 +181,381 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { SystemClo
             userChoiceConfigUsed, selectorObservedElapsedMs, selectorActivity, false, nowMs, true) else null
         active = false; evidence
     }
+}
+
+/** Pending in-process authorization metadata bound strictly to one launch of [OneShotOcrConsentActivity]. */
+data class ScopedConsentRequest(
+    val promptSeq: Long,
+    val promptNonce: String,
+    val flowId: String,
+    val epoch: Long,
+    val subscriptionId: String,
+    val bindingVersion: Int,
+    val apiLevel: Int,
+) {
+    override fun toString(): String =
+        "ScopedConsentRequest(seq=$promptSeq, flowId=$flowId, epoch=$epoch, sub=$subscriptionId, ver=$bindingVersion, api=$apiLevel)"
+}
+
+/** Redacted completion outcome carrying only an unforgeable single-use claim token on success. */
+data class ScopedConsentClaimHandle(
+    val ok: Boolean,
+    val claimToken: String = "",
+    val promptSeq: Long = -1L,
+    val flowId: String = "",
+    val epoch: Long = -1L,
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+    val errorCode: String = "",
+    val reasonZh: String = "",
+) {
+    override fun toString(): String =
+        "ScopedConsentClaimHandle(ok=$ok, hasToken=${claimToken.isNotBlank()}, seq=$promptSeq, flowId=$flowId, epoch=$epoch, sub=$subscriptionId, ver=$bindingVersion, code=$errorCode)"
+}
+
+/** One-shot in-process grant claimed atomically against exact flow/epoch/subscription/binding. */
+data class ClaimedScopedConsentGrant(
+    val evidence: ScopedConsentPromptEvidence,
+    val resultCode: Int,
+    val projectionData: Intent,
+) {
+    override fun toString(): String =
+        "ClaimedScopedConsentGrant(evidence=$evidence, resultOk=${resultCode == Activity.RESULT_OK})"
+}
+
+/**
+ * Coordinates single-use, in-process binding between a scoped consent request, A11y foreground selector
+ * observations, MediaProjection ActivityResult, and atomic 1-to-1 claiming by the next stage.
+ */
+class ScopedConsentPromptSessionManager(
+    private val clockMs: () -> Long = { defaultScopedMonotonicMs() },
+) {
+    private data class PendingRequest(
+        val request: ScopedConsentRequest,
+        val launchStarted: Boolean = false,
+    )
+
+    private data class StoredGrant(
+        val claimToken: String,
+        val grant: ClaimedScopedConsentGrant,
+        val createdElapsedMs: Long,
+    )
+
+    private val lock = Any()
+    private val tracker = ScopedConsentEvidenceTracker(clockMs)
+    private var pending: PendingRequest? = null
+    private val grants = LinkedHashMap<String, StoredGrant>()
+
+    fun beginScopedConsentRequest(
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+        apiLevel: Int = Build.VERSION.SDK_INT,
+    ): Pair<ScopedConsentRequest?, ScopedConsentClaimHandle?> = synchronized(lock) {
+        val cleanFlow = flowId.trim()
+        val cleanSub = subscriptionId.trim()
+        val validVer = bindingVersion?.takeIf { it > 0 }
+        if (apiLevel < ScopedMediaProjectionConsentHelper.MIN_SCOPED_API_LEVEL) {
+            return@synchronized null to ScopedConsentClaimHandle(
+                ok = false,
+                flowId = cleanFlow,
+                epoch = epoch,
+                subscriptionId = cleanSub,
+                bindingVersion = validVer,
+                errorCode = "SCOPE_API_LEVEL_UNSUPPORTED",
+                reasonZh = "仅 Android 14+ 支持单应用屏幕共享选择，禁止降级整屏授权",
+            )
+        }
+        if (cleanFlow.isEmpty() || epoch < 0L || cleanSub.isEmpty() || validVer == null) {
+            return@synchronized null to ScopedConsentClaimHandle(
+                ok = false,
+                flowId = cleanFlow,
+                epoch = epoch,
+                subscriptionId = cleanSub,
+                bindingVersion = validVer,
+                errorCode = "SCOPED_PROMPT_INVALID_CONTEXT",
+                reasonZh = "缺少有效的核验流程或实例绑定上下文，拒绝发起单应用授权",
+            )
+        }
+        tracker.cancelOrBackOut()
+        pending = null
+        grants.clear()
+
+        val seq = tracker.beginPrompt(
+            flowId = cleanFlow,
+            epoch = epoch,
+            subscriptionId = cleanSub,
+            bindingVersion = validVer,
+            apiLevel = apiLevel,
+        )
+        val req = ScopedConsentRequest(
+            promptSeq = seq,
+            promptNonce = UUID.randomUUID().toString(),
+            flowId = cleanFlow,
+            epoch = epoch,
+            subscriptionId = cleanSub,
+            bindingVersion = validVer,
+            apiLevel = apiLevel,
+        )
+        pending = PendingRequest(req, launchStarted = false)
+        req to null
+    }
+
+    fun isPendingRequestActive(
+        promptSeq: Long,
+        promptNonce: String,
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+        allowAlreadyLaunched: Boolean = false,
+    ): Boolean = synchronized(lock) {
+        val cur = pending ?: return@synchronized false
+        val matches = matchesRequestLocked(cur.request, promptSeq, promptNonce, flowId, epoch, subscriptionId, bindingVersion)
+        matches && (allowAlreadyLaunched || !cur.launchStarted)
+    }
+
+    fun markUserChoiceConfigLaunched(
+        promptSeq: Long,
+        promptNonce: String,
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+    ): Boolean = synchronized(lock) {
+        val cur = pending ?: return@synchronized false
+        if (cur.launchStarted ||
+            !matchesRequestLocked(cur.request, promptSeq, promptNonce, flowId, epoch, subscriptionId, bindingVersion)
+        ) {
+            return@synchronized false
+        }
+        if (!tracker.markUserChoiceConfigUsed(promptSeq)) {
+            pending = null
+            return@synchronized false
+        }
+        pending = cur.copy(launchStarted = true)
+        true
+    }
+
+    fun onForegroundWindowEvent(
+        pkg: String?,
+        activity: String?,
+        windowTitle: String = "",
+        hasCloneOrChooser: Boolean = false,
+    ) = synchronized(lock) {
+        if (pending == null) return@synchronized
+        if (hasCloneOrChooser) {
+            tracker.cancelOrBackOut()
+            pending = null
+            return@synchronized
+        }
+        tracker.onForegroundEvent(pkg = pkg, activity = activity, windowTitle = windowTitle)
+    }
+
+    fun cancelPendingPrompt(
+        promptSeq: Long? = null,
+        promptNonce: String? = null,
+        clearGrants: Boolean = false,
+    ): Boolean = synchronized(lock) {
+        val cur = pending
+        val matches = when {
+            promptSeq != null && promptNonce != null ->
+                cur != null && cur.request.promptSeq == promptSeq && cur.request.promptNonce == promptNonce.trim()
+            promptSeq != null ->
+                cur != null && cur.request.promptSeq == promptSeq
+            else -> true
+        }
+        if (clearGrants) {
+            grants.clear()
+        }
+        if (!matches) return@synchronized false
+        tracker.cancelOrBackOut()
+        pending = null
+        true
+    }
+
+    fun completeConsentResult(
+        promptSeq: Long,
+        promptNonce: String,
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+        resultCode: Int,
+        projectionData: Intent?,
+    ): ScopedConsentClaimHandle = synchronized(lock) {
+        val cur = pending ?: return@synchronized ScopedConsentClaimHandle(
+            ok = false,
+            promptSeq = promptSeq,
+            flowId = flowId.trim(),
+            epoch = epoch,
+            subscriptionId = subscriptionId.trim(),
+            bindingVersion = bindingVersion?.takeIf { it > 0 },
+            errorCode = "SCOPED_PROMPT_MISSING_OR_REBUILT",
+            reasonZh = "授权请求已失效或进程重建，请重新发起单应用授权",
+        )
+        val req = cur.request
+        if (req.promptSeq != promptSeq || req.promptNonce != promptNonce.trim()) {
+            return@synchronized ScopedConsentClaimHandle(
+                ok = false,
+                promptSeq = promptSeq,
+                flowId = flowId.trim(),
+                epoch = epoch,
+                subscriptionId = subscriptionId.trim(),
+                bindingVersion = bindingVersion?.takeIf { it > 0 },
+                errorCode = "SCOPED_PROMPT_SUPERSEDED",
+                reasonZh = "过时或错序的授权结果已忽略",
+            )
+        }
+        if (!matchesRequestLocked(req, promptSeq, promptNonce, flowId, epoch, subscriptionId, bindingVersion)) {
+            tracker.cancelOrBackOut()
+            pending = null
+            return@synchronized ScopedConsentClaimHandle(
+                ok = false,
+                promptSeq = promptSeq,
+                flowId = req.flowId,
+                epoch = req.epoch,
+                subscriptionId = req.subscriptionId,
+                bindingVersion = req.bindingVersion,
+                errorCode = "SCOPED_CONTEXT_MISMATCH",
+                reasonZh = "授权回执上下文与当前核验不匹配，已拒绝",
+            )
+        }
+        if (!cur.launchStarted) {
+            tracker.cancelOrBackOut()
+            pending = null
+            return@synchronized ScopedConsentClaimHandle(
+                ok = false,
+                promptSeq = promptSeq,
+                flowId = req.flowId,
+                epoch = req.epoch,
+                subscriptionId = req.subscriptionId,
+                bindingVersion = req.bindingVersion,
+                errorCode = "SCOPED_PROMPT_ORDER_INVALID",
+                reasonZh = "授权启动顺序异常，已拒绝领取凭据",
+            )
+        }
+
+        pending = null
+        val evidence = tracker.completeConsentResult(
+            resultCodeOk = (resultCode == Activity.RESULT_OK),
+            hasData = (projectionData != null),
+            expectedSeq = promptSeq,
+        )
+        if (resultCode != Activity.RESULT_OK || projectionData == null) {
+            return@synchronized ScopedConsentClaimHandle(
+                ok = false,
+                promptSeq = promptSeq,
+                flowId = req.flowId,
+                epoch = req.epoch,
+                subscriptionId = req.subscriptionId,
+                bindingVersion = req.bindingVersion,
+                errorCode = "OCR_CONSENT_CANCELLED",
+                reasonZh = "用户取消或返回，未授予单应用屏幕共享",
+            )
+        }
+        if (evidence == null) {
+            return@synchronized ScopedConsentClaimHandle(
+                ok = false,
+                promptSeq = promptSeq,
+                flowId = req.flowId,
+                epoch = req.epoch,
+                subscriptionId = req.subscriptionId,
+                bindingVersion = req.bindingVersion,
+                errorCode = "SCOPE_APP_SELECTOR_MISSING",
+                reasonZh = "未确认本次通过系统单应用选择器完成授权，拒绝使用",
+            )
+        }
+        purgeExpiredGrantsLocked(clockMs())
+        val token = UUID.randomUUID().toString()
+        grants[token] = StoredGrant(
+            claimToken = token,
+            grant = ClaimedScopedConsentGrant(
+                evidence = evidence,
+                resultCode = resultCode,
+                projectionData = projectionData,
+            ),
+            createdElapsedMs = clockMs(),
+        )
+        while (grants.size > 4) {
+            val oldest = grants.keys.firstOrNull() ?: break
+            grants.remove(oldest)
+        }
+        ScopedConsentClaimHandle(
+            ok = true,
+            claimToken = token,
+            promptSeq = evidence.promptSeq,
+            flowId = evidence.flowId,
+            epoch = evidence.epoch,
+            subscriptionId = evidence.subscriptionId,
+            bindingVersion = evidence.bindingVersion,
+            reasonZh = "单应用屏幕共享系统选择已确认",
+        )
+    }
+
+    fun claimGrant(
+        claimToken: String,
+        expectedFlowId: String,
+        expectedEpoch: Long,
+        expectedSubscriptionId: String,
+        expectedBindingVersion: Int?,
+    ): ClaimedScopedConsentGrant? = synchronized(lock) {
+        val cleanToken = claimToken.trim()
+        if (cleanToken.isEmpty()) return@synchronized null
+        val nowMs = clockMs()
+        purgeExpiredGrantsLocked(nowMs)
+        val stored = grants.remove(cleanToken) ?: return@synchronized null
+        if (nowMs < stored.createdElapsedMs || (nowMs - stored.createdElapsedMs) > ScopedConsentPromptEvidence.MAX_CONSENT_DURATION_MS) {
+            return@synchronized null
+        }
+        val ev = stored.grant.evidence
+        val cleanVer = expectedBindingVersion?.takeIf { it > 0 } ?: return@synchronized null
+        val checkConfig = ScopedOcrCaptureConfig(
+            flowId = expectedFlowId.trim(),
+            epoch = expectedEpoch,
+            subscriptionId = expectedSubscriptionId.trim(),
+            bindingVersion = cleanVer,
+            widthPx = 1,
+            heightPx = 1,
+            densityDpi = 160,
+        )
+        if (stored.grant.resultCode != Activity.RESULT_OK || !ev.isValidForSession(checkConfig)) {
+            return@synchronized null
+        }
+        stored.grant
+    }
+
+    fun invalidateAll() = synchronized(lock) {
+        tracker.cancelOrBackOut()
+        pending = null
+        grants.clear()
+    }
+
+    private fun purgeExpiredGrantsLocked(nowMs: Long) {
+        val it = grants.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next().value
+            if (nowMs < e.createdElapsedMs || (nowMs - e.createdElapsedMs) > ScopedConsentPromptEvidence.MAX_CONSENT_DURATION_MS) {
+                it.remove()
+            }
+        }
+    }
+
+    private fun matchesRequestLocked(
+        req: ScopedConsentRequest,
+        promptSeq: Long,
+        promptNonce: String,
+        flowId: String,
+        epoch: Long,
+        subscriptionId: String,
+        bindingVersion: Int?,
+    ): Boolean = req.promptSeq == promptSeq &&
+        req.promptNonce == promptNonce.trim() &&
+        req.flowId == flowId.trim() &&
+        req.epoch == epoch &&
+        req.subscriptionId == subscriptionId.trim() &&
+        req.bindingVersion == bindingVersion?.takeIf { it > 0 }
 }
 
 data class ScopedOcrCaptureConfig(
@@ -350,6 +764,8 @@ class ScopedOcrCaptureSession internal constructor(
     @Volatile private var visibilityCallbacks = 0; @Volatile private var resizeCallbacks = 0
     @Volatile private var hasBecomeVisible = false; @Volatile private var currentVisible = false
     @Volatile private var visibilityConfirmedAtNs = 0L
+    @Volatile private var initialOcclusionDropObserved = false
+    @Volatile private var backendRegistered = false
     @Volatile private var targetLost = false; @Volatile private var unexpectedResize = false
     private var backend: ScopedProjectionBackend? = null
 
@@ -376,7 +792,10 @@ class ScopedOcrCaptureSession internal constructor(
                             null
                         } else if (hasBecomeVisible) {
                             targetLost = true; markClosedLocked("TARGET_CONTENT_LOST")
-                        } else null
+                        } else {
+                            initialOcclusionDropObserved = true
+                            null
+                        }
                     }
                     toRelease?.release()
                 }
@@ -392,11 +811,11 @@ class ScopedOcrCaptureSession internal constructor(
                     toRelease?.release()
                 }
                 override fun onStop() {
-                    val toRelease = synchronized(lock) { revoked = true; markClosedLocked("PROJECTION_REVOKED") }
+                    val toRelease = synchronized(lock) { revoked = true; backendRegistered = false; markClosedLocked("PROJECTION_REVOKED") }
                     toRelease?.release()
                 }
             })
-            val releaseEarly = synchronized(lock) { if (closed) created else { backend = created; null } }
+            val releaseEarly = synchronized(lock) { if (closed) created else { backend = created; backendRegistered = true; null } }
             if (releaseEarly != null) releaseEarly.release() else scheduleExpiryCheck(config.boundedTtlMs)
         } catch (t: Throwable) {
             val stale = synchronized(lock) { closed = true; expiryFuture.getAndSet(null)?.cancel(false); val b = backend; backend = null; b ?: created }
@@ -429,9 +848,63 @@ class ScopedOcrCaptureSession internal constructor(
         toRelease?.release()
         return err == null
     }
-    fun hasPositiveScopeProof(): Boolean = synchronized(lock) {
-        !closed && !revoked && !targetLost && !unexpectedResize && promptEvidence.isValidForSession(config) && visibilityCallbacks > 0 && currentVisible
+    fun hasPositiveScopeProof(): Boolean {
+        val (positive, toRelease) = synchronized(lock) {
+            val activeNow = (abortCodeLocked().first == null)
+            val rel = if (!activeNow) backend.also { backend = null } else null
+            val ok = computeContinuousVisibilityProofLocked(activeNow)
+            ok to rel
+        }
+        toRelease?.release()
+        return positive
     }
+
+    /**
+     * Constructs [ProjectionScopeSignals] from real selector consent evidence and live callback/lifecycle state.
+     * Never synthesizes or hardcodes `occludedVisibilityDropObserved = true`.
+     */
+    fun buildProjectionScopeSignals(projectionSessionId: String): ProjectionScopeSignals {
+        val (signals, toRelease) = synchronized(lock) {
+            val cleanProjId = projectionSessionId.trim()
+            val (err, abortRelease) = abortCodeLocked()
+            val activeNow = (err == null)
+            val promptValid = promptEvidence.isValidForSession(config)
+            val continuousVis = computeContinuousVisibilityProofLocked(activeNow)
+            ProjectionScopeSignals(
+                projectionSessionId = cleanProjId,
+                userChoiceConfigUsed = promptValid && promptEvidence.userChoiceConfigUsed,
+                callbackRegistered = backendRegistered && activeNow,
+                projectionActive = activeNow,
+                projectionStopped = closed || revoked,
+                capturedContentVisible = currentVisible,
+                occludedVisibilityDropObserved = initialOcclusionDropObserved,
+                unexpectedResizeObserved = unexpectedResize,
+                systemAppSelectorSucceeded = promptValid && !promptEvidence.selectorBackedOut && promptEvidence.consentResultOk,
+                selectorBackedOut = promptEvidence.selectorBackedOut,
+                selectorActivityName = promptEvidence.selectorActivity,
+                selectorPromptFlowId = promptEvidence.flowId,
+                selectorPromptEpoch = promptEvidence.epoch,
+                visibilityCallbackCount = visibilityCallbacks,
+                targetDisappearedObserved = targetLost,
+                continuousSurfaceVisibilityConfirmed = continuousVis,
+            ) to abortRelease
+        }
+        toRelease?.release()
+        return signals
+    }
+
+    private fun computeContinuousVisibilityProofLocked(activeNow: Boolean): Boolean =
+        activeNow &&
+            backendRegistered &&
+            !closed &&
+            !revoked &&
+            !targetLost &&
+            !unexpectedResize &&
+            promptEvidence.isValidForSession(config) &&
+            visibilityCallbacks > 0 &&
+            hasBecomeVisible &&
+            currentVisible &&
+            visibilityConfirmedAtNs > 0L
     fun onDeviceScreenLocked() = close("SCREEN_LOCKED")
     fun onTargetLost() { val b = synchronized(lock) { targetLost = true; markClosedLocked("TARGET_CONTENT_LOST") }; b?.release() }
     fun onSessionContextChanged(flowId: String, epoch: Long, subscriptionId: String, bindingVersion: Int?) {
@@ -444,7 +917,7 @@ class ScopedOcrCaptureSession internal constructor(
             val (err, rel) = abortCodeLocked()
             val activeNow = err == null
             val remaining = if (activeNow) (expiresElapsedMs - lastObservedElapsedMs).coerceAtLeast(0L) else 0L
-            val positiveProof = activeNow && promptEvidence.isValidForSession(config) && visibilityCallbacks > 0 && currentVisible
+            val positiveProof = computeContinuousVisibilityProofLocked(activeNow)
             ScopedCaptureStatusSnapshot(
                 activeNow, revoked, closeReason, remaining, visibilityCallbacks,
                 currentVisible, resizeCallbacks, captureCount.get(), discardedStaleFramesTotal.get(), positiveProof,
@@ -549,7 +1022,7 @@ class ScopedOcrCaptureSession internal constructor(
     private fun markClosedLocked(reasonCode: String): ScopedProjectionBackend? {
         if (closeReason.isBlank()) closeReason = reasonCode.ifBlank { "SESSION_CLOSED" }
         if (closed) return null
-        closed = true; expiryFuture.getAndSet(null)?.cancel(false)
+        closed = true; backendRegistered = false; expiryFuture.getAndSet(null)?.cancel(false)
         return backend.also { backend = null }
     }
 

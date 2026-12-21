@@ -46,11 +46,13 @@ data class ProjectionScopeSignals(
     val selectorPromptEpoch: Long = -1L,
     val visibilityCallbackCount: Int = 0,
     val targetDisappearedObserved: Boolean = false,
+    val continuousSurfaceVisibilityConfirmed: Boolean = false,
 ) {
     /**
      * Positive proof requires Android 14+ user-choice config, positive system single-app selector
      * completion bound to this authorization session, active callback, real visibility feedback,
-     * current visibility = true, no target loss, and no unexpected resize.
+     * current visibility = true, no target loss, no unexpected resize, and either continuous
+     * positive surface visibility proof from [ScopedOcrCaptureSession] or observed initial occlusion drop.
      * None of the selector or visibility-feedback proofs may default to true.
      */
     fun isSingleAppScopePositivelyConfirmed(): Boolean =
@@ -66,7 +68,7 @@ data class ProjectionScopeSignals(
             !projectionStopped &&
             visibilityCallbackCount > 0 &&
             capturedContentVisible &&
-            occludedVisibilityDropObserved &&
+            (occludedVisibilityDropObserved || continuousSurfaceVisibilityConfirmed) &&
             !targetDisappearedObserved &&
             !unexpectedResizeObserved
 
