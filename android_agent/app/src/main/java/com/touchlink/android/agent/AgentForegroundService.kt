@@ -449,7 +449,7 @@ class AgentForegroundService : Service() {
             return
         }
         var capturedFlowId = ""
-        var capturedEpoch = -1L
+        val capturedEpoch = WeChatIsolationController.engine.currentContactVerificationEpoch()
         if (ocrMode == "verify_step") {
             val blocked = WeChatIsolationController.engine.expirePendingContactVerificationIfNeeded()
             if (blocked != null) {
@@ -459,7 +459,6 @@ class AgentForegroundService : Service() {
                 return
             }
             capturedFlowId = WeChatIsolationController.engine.currentPendingVerificationFlowId()
-            capturedEpoch = WeChatIsolationController.engine.currentContactVerificationEpoch()
         }
         WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = pre.windowId)
         try {
@@ -514,7 +513,8 @@ class AgentForegroundService : Service() {
         }
         when (ocrMode) {
             "verify_step" -> {
-                AgentRuntime.log("VFY", "单次核验未完成 code=$resolvedCode")
+                val diag = WeChatIsolationController.engine.lastOcrConsentDiagnosticSummary()
+                AgentRuntime.log("VFY", "单次核验未完成 code=$resolvedCode $diag")
                 AgentRuntime.setWechatContactVerifyStatus(
                     WeChatPrivacySanitizer.redactStrictWeChatMessage(formattedMsg)
                 )

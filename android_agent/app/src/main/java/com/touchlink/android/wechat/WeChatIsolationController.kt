@@ -383,11 +383,39 @@ object WeChatIsolationController {
         liveEngine.beginOcrConsentSuspension(expectedWindowId, nowMs)
     }
 
+    fun confirmOcrConsentActivityWindow(
+        windowId: Int,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val guardOk = engine.confirmAndNoteOcrConsentActivityWindow(
+            windowId = windowId,
+            expectedFlowId = expectedFlowId,
+            expectedVerificationEpoch = expectedVerificationEpoch,
+            nowMs = nowMs,
+        )
+        if (!guardOk) {
+            return false
+        }
+        if (liveEngine.expireOcrConsentSuspensionIfNeeded(nowMs)) {
+            engine.cancelOcrConsentSuspension("OCR_CONSENT_TIMEOUT")
+            engine.setLiveReceptionContinuity(false)
+            engine.onScreenLockedOrOff()
+            updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
+            return false
+        }
+        return true
+    }
+
     fun cancelOcrConsentSuspension(
         reasonZh: String = "用户取消单次屏幕识字授权，实时接待已暂停，请重新核验",
         errorCode: String = "OCR_CONSENT_CANCELLED",
     ) {
-        engine.cancelOcrConsentSuspension()
+        engine.cancelOcrConsentSuspension(errorCode)
         val invalidated = liveEngine.cancelOcrConsentSuspension(reasonZh, errorCode)
         if (invalidated) {
             engine.setLiveReceptionContinuity(false)
