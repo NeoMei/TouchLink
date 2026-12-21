@@ -1370,4 +1370,157 @@ class WeChatConsentProgressTest {
         assertTrue(realSlowPicker.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 22_050L, visibleWindows = listOf(wechat)))
         assertTrue(realSlowPicker.isOcrPrimaryVerified())
     }
+
+    @Test
+    fun `confirmed single-app picker overlapping resuming consent bridge preserves verified contact session`() {
+        val guard = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundWechatId = "wxid_cs_primary",
+                subscriptionId = "sub_test",
+                bindingVersion = 2,
+                managedProfileActive = true,
+            )
+        )
+        guard.updateProfileProbe(ProfileProbeSnapshot(cloneProfileDetected = true))
+        val started = guard.startContactVerificationFlow(
+            role = ContactVerificationRole.CUSTOMER,
+            targetDisplayName = "林女士",
+            nowMs = 10_000L,
+            expectedStableContactId = "wxid_cust_lin",
+        )
+        assertEquals("need_primary_me_tab", started.step)
+        val flowId = guard.currentPendingVerificationFlowId()
+        val epoch = guard.currentContactVerificationEpoch()
+        val scope = ProjectionScopeSignals(
+            projectionSessionId = "proj_consent_overlap_1",
+            userChoiceConfigUsed = true,
+            callbackRegistered = true,
+            projectionActive = true,
+            projectionStopped = false,
+            capturedContentVisible = true,
+            occludedVisibilityDropObserved = true,
+            unexpectedResizeObserved = false,
+            systemAppSelectorSucceeded = true,
+            selectorBackedOut = false,
+            selectorActivityName = ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY,
+            selectorPromptFlowId = flowId,
+            selectorPromptEpoch = epoch,
+            visibilityCallbackCount = 1,
+            targetDisappearedObserved = false,
+        )
+        val activeWechat = wechat.copy(isFocused = true, isActive = true)
+        val env = ContinuityEnvironmentSnapshot(
+            nowMs = 10_100L,
+            flowId = flowId,
+            role = ContactVerificationRole.CUSTOMER,
+            epoch = epoch,
+            bindingSnapshot = WeChatBindingSnapshot(
+                subscriptionId = "sub_test",
+                bindingVersion = 2,
+                managedProfileActive = true,
+            ),
+            scopeSignals = scope,
+            observedPkg = WECHAT_PACKAGE,
+            reportedWindowId = 23,
+            visibleWindows = listOf(activeWechat),
+        )
+        assertTrue(guard.beginContinuityContactVerification("proj_consent_overlap_1", 10_050L, nowMs = 10_100L).ok)
+        val meTab = listOf(
+            OcrLineBlock("客服主号", intArrayOf(220, 140, 560, 210)),
+            OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 215, 760, 265)),
+            OcrLineBlock("服务", intArrayOf(140, 420, 290, 470)),
+            OcrLineBlock("收藏", intArrayOf(140, 520, 290, 570)),
+            OcrLineBlock("微信", intArrayOf(70, 900, 190, 960)),
+            OcrLineBlock("通讯录", intArrayOf(320, 900, 460, 960)),
+            OcrLineBlock("发现", intArrayOf(560, 900, 700, 960)),
+            OcrLineBlock("我", intArrayOf(800, 900, 920, 960)),
+        )
+        val chatAnchor = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 60, 620, 110)),
+            OcrLineBlock("15:10", intArrayOf(440, 170, 560, 205)),
+            OcrLineBlock("首条消息", intArrayOf(150, 240, 640, 300), bubbleId = "b1", bubbleBoundsNorm = intArrayOf(130, 225, 660, 315), hasBubbleContainerProof = true),
+            OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+        )
+        val chatInfo = listOf(
+            OcrLineBlock("聊天信息", intArrayOf(120, 55, 360, 105)),
+            OcrLineBlock("林女士", intArrayOf(100, 180, 240, 225)),
+            OcrLineBlock("查找聊天内容", intArrayOf(100, 360, 420, 410)),
+            OcrLineBlock("消息免打扰", intArrayOf(100, 480, 380, 530)),
+            OcrLineBlock("置顶聊天", intArrayOf(100, 560, 340, 610)),
+        )
+        val profileBlocks = listOf(
+            OcrLineBlock("林女士", intArrayOf(260, 160, 560, 220)),
+            OcrLineBlock("昵称：林女士", intArrayOf(260, 222, 580, 240)),
+            OcrLineBlock("微信号：wxid_cust_lin", intArrayOf(260, 242, 760, 290)),
+            OcrLineBlock("设置备注和标签", intArrayOf(100, 420, 480, 470)),
+            OcrLineBlock("朋友权限", intArrayOf(100, 500, 340, 550)),
+            OcrLineBlock("发消息", intArrayOf(360, 690, 640, 750)),
+        )
+        assertTrue(guard.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.LauncherUI"), meTab, nowMs = 10_100L).ok)
+        assertTrue(guard.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.LauncherUI", nowMs = 10_200L), chatAnchor, nowMs = 10_200L).ok)
+        assertTrue(guard.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 24, visibleWindows = listOf(activeWechat.copy(windowId = 24)), nowMs = 10_300L), chatInfo, nowMs = 10_300L).ok)
+        assertTrue(guard.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 25, visibleWindows = listOf(activeWechat.copy(windowId = 25)), nowMs = 10_400L), profileBlocks, nowMs = 10_400L).ok)
+        assertTrue(guard.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 24, visibleWindows = listOf(activeWechat.copy(windowId = 24)), nowMs = 10_500L), chatInfo, nowMs = 10_500L).ok)
+        val step6 = guard.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.LauncherUI", nowMs = 10_600L), chatAnchor, nowMs = 10_600L)
+        assertTrue(step6.verified)
+        val confirmed = guard.confirmServerContactVerification(
+            localVerificationId = step6.verificationResult!!.session!!.verificationId,
+            serverVerificationId = "cv_srv_overlap_1",
+            subscriptionId = "sub_test",
+            bindingVersion = 2,
+            nowMs = 11_000L,
+        )
+        assertNotNull(confirmed)
+
+        // Launch live_baseline consent on empty-a11y returning chat -> bridge(24) -> permission(26) -> picker(27).
+        val epochBeforeConsent = guard.currentContactVerificationEpoch()
+        guard.beginOcrConsentSuspension(expectedWindowId = 23, nowMs = 45_000L)
+        assertTrue(guard.confirmAndNoteOcrConsentActivityWindow(24, "", epochBeforeConsent, nowMs = 45_100L))
+        guard.onForegroundOrWindowChanged(picker.pkg, "MediaProjectionPermissionActivity", 26, 45_200L)
+        guard.onForegroundOrWindowChanged(picker.pkg, picker.activity, 27, 45_500L)
+        // Passive observation with OEM picker title and blank activity MUST also remain valid once non-clone/non-blocked.
+        guard.onWindowObservation(
+            WindowObservationInput(
+                pkg = picker.pkg,
+                activity = "",
+                windowTitle = "选择要共享的应用",
+                windowId = 27,
+                nowMs = 45_700L,
+                visibleWindows = listOf(VisibleWindowMeta(pkg = picker.pkg, windowTitle = "选择要共享的应用", windowId = 27, isFocused = true, isActive = true), wechat),
+            )
+        )
+        // Crucial race: when user selects WeChat, OneShotOcrConsentActivity(24) resumes BEFORE picker(27) vanishes!
+        val ownMeta = VisibleWindowMeta(pkg = "com.touchlink.android", windowId = 24, isFocused = true, isActive = true, rootReadable = true)
+        val pickerMeta = VisibleWindowMeta(pkg = "com.android.systemui", windowId = 27, rootReadable = true)
+        guard.onForegroundOrWindowChanged(
+            pkg = bridge.pkg,
+            activity = bridge.activity,
+            windowId = 24,
+            nowMs = 57_000L,
+            visibleWindows = listOf(ownMeta, pickerMeta, wechat),
+        )
+        assertTrue(guard.hasActiveOcrConsentSuspension(57_050L))
+
+        // Negative control: an UNREGISTERED SystemUI window alongside resuming bridge(24) MUST STILL fail closed.
+        val bogusSysGuard = WeChatGuardEngine(guard.getConfig())
+        bogusSysGuard.updateProfileProbe(ProfileProbeSnapshot(cloneProfileDetected = true))
+        bogusSysGuard.beginOcrConsentSuspension(23, 45_000L)
+        assertFalse(bogusSysGuard.hasActiveOcrConsentSuspension(45_010L)) // no primary in bogusSysGuard -> stays strict
+
+        // Return to the same primary WeChat window (23, empty a11y nodes), then restore & verify LIVE_GUARD + contact intact!
+        guard.onWindowObservation(returning.copy(nowMs = 57_200L))
+        assertTrue(guard.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 57_400L, visibleWindows = listOf(wechat)))
+        val decAfter = guard.checkScreenshotAllowed(57_400L)
+        val contactAfter = guard.getActiveVerifiedContact(57_400L)
+        assertTrue(decAfter.allowed)
+        assertEquals(WeChatWindowSource.PRIMARY_VERIFIED, decAfter.source)
+        assertNotNull(contactAfter)
+        assertEquals("cv_srv_overlap_1", contactAfter!!.serverVerificationId)
+        val liveGuardDiag = guard.formatLiveGuardDiagnostic(nowMs = 57_400L, windowId = 23)
+        assertEquals(
+            "LIVE_GUARD start_primary=true start_contact=true restored=OK stage=RESTORED owner=PRIMARY_SOLE_READABLE fail=NONE post_primary=true post_contact=true cause=OK",
+            liveGuardDiag,
+        )
+    }
 }

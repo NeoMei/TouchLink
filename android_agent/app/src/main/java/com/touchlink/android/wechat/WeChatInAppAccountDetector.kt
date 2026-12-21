@@ -172,7 +172,7 @@ object WeChatInAppAccountDetector {
         if (projectionActivityMarkers.any { actLower.contains(it) }) {
             return true
         }
-        if (actLower.contains("dialog")) {
+        if (actLower.isEmpty() || actLower.contains("dialog") || actLower.contains("appselector")) {
             val projectionTitleMarkers = listOf(
                 "投屏",
                 "录屏",
@@ -184,6 +184,8 @@ object WeChatInAppAccountDetector {
                 "共享你的屏幕",
                 "共享一个应用",
                 "共享单个应用",
+                "分享单个应用",
+                "选择要共享的应用",
                 "单个应用",
                 "整个屏幕",
                 "mediaprojection",
@@ -193,6 +195,9 @@ object WeChatInAppAccountDetector {
                 "cast your screen",
                 "capture your screen",
                 "share your screen",
+                "share a single app",
+                "share one app",
+                "single app",
             )
             return projectionTitleMarkers.any { titleLower.contains(it) }
         }

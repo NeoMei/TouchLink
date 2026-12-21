@@ -3531,4 +3531,226 @@ class WeChatLiveReceptionTest {
             AgentRuntime.clearLogs()
         }
     }
+
+    @Test
+    fun testSixStepVerifiedEmptyTreeLiveBaselineRestoreAndLiveGuardDiagnostics() {
+        val controller = WeChatIsolationController
+        val savedSettings = AgentSettings(
+            deviceId = "dev_6step_live_1",
+            deviceToken = "tok_6step_live_1",
+            wechatDualModeSameDevice = true,
+            wechatCsCloneSlot = "primary",
+            wechatCsBoundId = "wxid_cs_6step",
+            wechatCsBoundName = "客服主号",
+            wechatCsSubscriptionId = "sub_6step_live",
+            wechatCsBindingVersion = 3,
+        )
+        val managed = WeChatManagedProfileState(
+            active = true,
+            syncStatus = ManagedProfileSyncStatus.SYNCED_PENDING_VERIFY,
+            deviceId = "dev_6step_live_1",
+            subscriptionId = "sub_6step_live",
+            bindingVersion = 3,
+            cloneSlot = "primary",
+            wechatId = "wxid_cs_6step",
+            wechatAccountName = "客服主号",
+            syncedAtMs = 1_766_599_990_000L,
+        )
+        controller.applyManagedProfile(managed, savedSettings)
+        controller.liveEngine.resetSession("test_reset")
+        AgentRuntime.clearLogs()
+        try {
+            val t0 = 1_766_600_000_000L
+            val winId = 71
+            val wechatMeta = VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = winId, rootReadable = true, isFocused = true, isActive = true)
+            val emptyObs = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowId = winId,
+                nodes = emptyList(),
+                visibleWindows = listOf(wechatMeta),
+                nowMs = t0,
+            )
+
+            // 1) Six-step verification (Me -> Chat -> ChatInfo -> Profile -> ChatInfo -> Chat) + server confirm
+            val engine = controller.engine
+            assertEquals(
+                "need_primary_me_tab",
+                engine.startContactVerificationFlow(
+                    role = ContactVerificationRole.CUSTOMER,
+                    targetDisplayName = "陈女士",
+                    nowMs = t0,
+                    expectedStableContactId = "wxid_cust_chen",
+                ).step,
+            )
+            val flowId = engine.currentPendingVerificationFlowId()
+            val epoch = engine.currentContactVerificationEpoch()
+            val scope = ProjectionScopeSignals(
+                projectionSessionId = "proj_6step_1",
+                userChoiceConfigUsed = true,
+                callbackRegistered = true,
+                projectionActive = true,
+                projectionStopped = false,
+                capturedContentVisible = true,
+                occludedVisibilityDropObserved = true,
+                unexpectedResizeObserved = false,
+                systemAppSelectorSucceeded = true,
+                selectorBackedOut = false,
+                selectorActivityName = ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY,
+                selectorPromptFlowId = flowId,
+                selectorPromptEpoch = epoch,
+                visibilityCallbackCount = 1,
+                targetDisappearedObserved = false,
+            )
+            val baseEnv = ContinuityEnvironmentSnapshot(
+                nowMs = t0 + 100L,
+                flowId = flowId,
+                role = ContactVerificationRole.CUSTOMER,
+                epoch = epoch,
+                bindingSnapshot = WeChatBindingSnapshot(
+                    subscriptionId = "sub_6step_live",
+                    bindingVersion = 3,
+                    managedProfileActive = true,
+                ),
+                scopeSignals = scope,
+                observedPkg = WECHAT_PACKAGE,
+                reportedWindowId = winId,
+                visibleWindows = listOf(wechatMeta),
+            )
+            assertTrue(engine.beginContinuityContactVerification("proj_6step_1", t0 + 50L, nowMs = t0 + 100L).ok)
+            val meTabBlocks = listOf(
+                OcrLineBlock("客服主号", intArrayOf(220, 140, 560, 210)),
+                OcrLineBlock("微信号：wxid_cs_6step", intArrayOf(220, 215, 760, 265)),
+                OcrLineBlock("服务", intArrayOf(140, 420, 290, 470)),
+                OcrLineBlock("收藏", intArrayOf(140, 520, 290, 570)),
+                OcrLineBlock("微信", intArrayOf(70, 900, 190, 960)),
+                OcrLineBlock("通讯录", intArrayOf(320, 900, 460, 960)),
+                OcrLineBlock("发现", intArrayOf(560, 900, 700, 960)),
+                OcrLineBlock("我", intArrayOf(800, 900, 920, 960)),
+            )
+            val chatBlocks = listOf(
+                OcrLineBlock("陈女士", intArrayOf(380, 60, 620, 110)),
+                OcrLineBlock("15:10", intArrayOf(440, 170, 560, 205)),
+                OcrLineBlock("历史消息一条", intArrayOf(150, 240, 640, 300), bubbleId = "b_h1", bubbleBoundsNorm = intArrayOf(130, 225, 660, 315), hasBubbleContainerProof = true),
+                OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+            )
+            val chatInfoBlocks = listOf(
+                OcrLineBlock("聊天信息", intArrayOf(120, 55, 360, 105)),
+                OcrLineBlock("陈女士", intArrayOf(100, 180, 240, 225)),
+                OcrLineBlock("查找聊天内容", intArrayOf(100, 360, 420, 410)),
+                OcrLineBlock("消息免打扰", intArrayOf(100, 480, 380, 530)),
+                OcrLineBlock("置顶聊天", intArrayOf(100, 560, 340, 610)),
+            )
+            val profileBlocks = listOf(
+                OcrLineBlock("陈女士", intArrayOf(260, 160, 560, 220)),
+                OcrLineBlock("昵称：陈女士", intArrayOf(260, 222, 580, 240)),
+                OcrLineBlock("微信号：wxid_cust_chen", intArrayOf(260, 242, 760, 290)),
+                OcrLineBlock("设置备注和标签", intArrayOf(100, 420, 480, 470)),
+                OcrLineBlock("朋友权限", intArrayOf(100, 500, 340, 550)),
+                OcrLineBlock("发消息", intArrayOf(360, 690, 640, 750)),
+            )
+            assertTrue(engine.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.LauncherUI"), meTabBlocks, nowMs = t0 + 100L).ok)
+            assertTrue(engine.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.LauncherUI", nowMs = t0 + 200L), chatBlocks, nowMs = t0 + 200L).ok)
+            assertTrue(engine.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 72, visibleWindows = listOf(wechatMeta.copy(windowId = 72)), nowMs = t0 + 300L), chatInfoBlocks, nowMs = t0 + 300L).ok)
+            assertTrue(engine.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 73, visibleWindows = listOf(wechatMeta.copy(windowId = 73)), nowMs = t0 + 400L), profileBlocks, nowMs = t0 + 400L).ok)
+            assertTrue(engine.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 72, visibleWindows = listOf(wechatMeta.copy(windowId = 72)), nowMs = t0 + 500L), chatInfoBlocks, nowMs = t0 + 500L).ok)
+            val s6 = engine.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.LauncherUI", nowMs = t0 + 600L), chatBlocks, nowMs = t0 + 600L)
+            assertTrue(s6.verified)
+            assertNotNull(engine.confirmServerContactVerification(
+                localVerificationId = s6.verificationResult!!.session!!.verificationId,
+                serverVerificationId = "cv_6step_srv_1",
+                subscriptionId = "sub_6step_live",
+                bindingVersion = 3,
+                nowMs = t0 + 1_000L,
+            ))
+
+            // 2) Scroll down in same empty-a11y chat, click 接待 -> OneShotOcrConsentActivity -> System Single-App Picker -> overlap -> return
+            val tConsent = t0 + 36_000L
+            assertTrue(engine.onWindowObservation(emptyObs.copy(nowMs = tConsent)).allowed)
+            controller.beginOcrConsentSuspension(expectedWindowId = winId, nowMs = tConsent)
+            val consentEpoch = engine.currentContactVerificationEpoch()
+            assertTrue(controller.confirmOcrConsentActivityWindow(windowId = 801, expectedFlowId = "", expectedVerificationEpoch = consentEpoch, nowMs = tConsent + 100L))
+            engine.onForegroundOrWindowChanged(
+                pkg = "com.android.systemui",
+                activity = "com.android.systemui.mediaprojection.appselector.MediaProjectionAppSelectorActivity",
+                windowId = 802,
+                nowMs = tConsent + 400L,
+                visibleWindows = listOf(
+                    VisibleWindowMeta(pkg = "com.android.systemui", windowId = 802, isFocused = true, isActive = true),
+                    wechatMeta,
+                ),
+            )
+            // Resuming consent activity while confirmed selector window still visible
+            engine.onForegroundOrWindowChanged(
+                pkg = "com.touchlink.android",
+                activity = "com.touchlink.android.wechat.OneShotOcrConsentActivity",
+                windowId = 801,
+                nowMs = tConsent + 11_800L,
+                visibleWindows = listOf(
+                    VisibleWindowMeta(pkg = "com.touchlink.android", windowId = 801, isFocused = true, isActive = true),
+                    VisibleWindowMeta(pkg = "com.android.systemui", windowId = 802),
+                    wechatMeta,
+                ),
+            )
+            val tReturn = t0 + 48_000L
+            engine.onWindowObservation(emptyObs.copy(nowMs = tReturn - 100L))
+            assertTrue(controller.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", winId, nowMs = tReturn, visibleWindows = listOf(wechatMeta)))
+            val baselineRes = controller.enableLiveReceptionFromOcr(
+                ocrBlocks = chatBlocks,
+                windowInput = emptyObs.copy(nowMs = tReturn),
+                guardDecision = engine.checkScreenshotAllowed(tReturn),
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, baselineRes.status)
+            assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", baselineRes.debugDiagnostic)
+            assertEquals(
+                "LIVE_GUARD start_primary=true start_contact=true restored=OK stage=RESTORED owner=PRIMARY_SOLE_READABLE fail=NONE post_primary=true post_contact=true cause=OK",
+                engine.formatLiveGuardDiagnostic(nowMs = tReturn, windowId = winId),
+            )
+
+            // 3) Negative: unexpected SystemUI window breaks consent -> LIVE_GUARD distinguishes CONSENT_LOST & SYSTEM_OTHER on real reject path, release stripped!
+            assertEquals("", engine.formatLiveGuardDiagnostic(nowMs = tReturn, windowId = winId, debugEnabled = false))
+            controller.liveEngine.resetSession("neg_reset")
+            AgentRuntime.clearLogs()
+            controller.beginOcrConsentSuspension(expectedWindowId = winId, nowMs = tReturn + 100L)
+            engine.onWindowObservation(
+                WindowObservationInput(
+                    pkg = "com.android.systemui",
+                    activity = "",
+                    windowTitle = "",
+                    windowId = 899,
+                    nowMs = tReturn + 200L,
+                    visibleWindows = listOf(VisibleWindowMeta(pkg = "com.android.systemui", windowId = 899), wechatMeta),
+                ),
+                projectionControlsPresent = false,
+            )
+            assertFalse(controller.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", winId, nowMs = tReturn + 400L, visibleWindows = listOf(wechatMeta)))
+            val rejRes = controller.enableLiveReceptionFromOcr(
+                ocrBlocks = chatBlocks,
+                windowInput = emptyObs.copy(nowMs = tReturn + 400L),
+                guardDecision = engine.checkScreenshotAllowed(tReturn + 400L),
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.IDLE, rejRes.status)
+            assertEquals(0, rejRes.newlyQueuedCount)
+            assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=CONTINUITY_INVALID", rejRes.debugDiagnostic)
+            val expectedGuardRej =
+                "LIVE_GUARD start_primary=true start_contact=true restored=FAILED stage=FAILED owner=UNEXPECTED_APP fail=SYSTEM_OTHER post_primary=false post_contact=false cause=CONSENT_LOST"
+            assertEquals(expectedGuardRej, engine.formatLiveGuardDiagnostic(nowMs = tReturn + 400L, windowId = winId))
+            val liveLogs = AgentRuntime.logs.value.filter { it.tag == "LIVE" }.map { it.message }
+            assertTrue(liveLogs.contains("LIVE_DIAG phase=BASELINE result=REJECT detail=CONTINUITY_INVALID"))
+            assertTrue(liveLogs.contains(expectedGuardRej))
+            assertTrue(liveLogs.none {
+                it.contains("陈女士") || it.contains("wxid_") || it.contains("sub_6step") || it.contains("71") || it.contains("899")
+            })
+        } finally {
+            controller.applyManagedProfile(WeChatManagedProfileState(), AgentSettings())
+            controller.engine.resetAllVerificationForManagedChange()
+            controller.liveEngine.resetSession("test_cleanup")
+            AgentRuntime.clearLogs()
+        }
+    }
 }

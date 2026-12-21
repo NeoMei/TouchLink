@@ -127,12 +127,72 @@ class WeChatGuardEngine(
                 "prim_vis=$hasReadablePrimaryWechat"
     }
 
+    enum class LiveGuardRestoreState {
+        NONE,
+        OK,
+        FAILED,
+    }
+
+    enum class LiveGuardConsentReason {
+        NONE,
+        OK,
+        NO_SNAPSHOT,
+        EXPIRED,
+        OCR_CONSENT_CANCELLED,
+        OCR_CONSENT_TIMEOUT,
+        OCR_CONSENT_MISMATCH,
+        CLONE,
+        CLONE_OR_CHOOSER,
+        ACCOUNT_OR_CHOOSER,
+        OWN_WINDOW_CONFLICT,
+        STALE_FLOW,
+        STALE_SESSION,
+        CONFIG_CHANGED,
+        SYSTEM_OTHER,
+        SYSTEM_DIALOG,
+        OTHER_APP,
+        UNREADABLE_WINDOW,
+        UNREADABLE_OVERLAY,
+        UNEXPECTED_OVERLAY,
+        MULTIPLE_WINDOWS,
+        UNEXPECTED_APP,
+        WINDOW_ID_CONFLICT,
+        FOREGROUND_CHANGED,
+        OBSERVED_WINDOW_CHANGED,
+        RETURN_WINDOW_CHANGED,
+        RESTORE_REJECTED,
+        OTHER,
+    }
+
+    enum class LiveGuardPostReason {
+        OK,
+        CONSENT_LOST,
+        RESTORE_FAILED,
+        CONTINUITY_ACTIVE,
+        ACCOUNT_SWITCHED,
+        CLONE_OR_CHOOSER,
+        PRIMARY_SOURCE_UNKNOWN,
+        PRIMARY_ID_MISSING,
+        PRIMARY_WINDOW_MISSING,
+        PRIMARY_WINDOW_MISMATCH,
+        PRIMARY_EXPIRED,
+        CONTACT_MISSING,
+        CONTACT_PRIMARY_MISMATCH,
+        CONTACT_WINDOW_MISMATCH,
+        CONTACT_EXPIRED,
+        CONTACT_EMPTY_TREE_UNVERIFIED,
+        CONTACT_MISMATCH_OTHER,
+    }
+
     // Diagnostics contain fixed enum categories, booleans and small counts only —
     // never a window ID, title, package, text, profile or credential.
     private var consentFailureCode = ""
     private var consentTransitionStage: OcrConsentTransitionStage = OcrConsentTransitionStage.NONE
     private var consentWindowOwnership: OcrConsentWindowOwnership = OcrConsentWindowOwnership.NONE
     private var firstConsentFailureAttribution: OcrConsentFailureAttribution? = null
+    private var consentStartedHasPrimary: Boolean = false
+    private var consentStartedHasContact: Boolean = false
+    private var consentRestoreState: LiveGuardRestoreState = LiveGuardRestoreState.NONE
 
     internal fun lastOcrConsentFailureCode(): String = synchronized(lock) { consentFailureCode }
     internal fun lastOcrConsentTransitionStage(): OcrConsentTransitionStage = synchronized(lock) { consentTransitionStage }
@@ -147,6 +207,85 @@ class WeChatGuardEngine(
         }
         val code = consentFailureCode.ifBlank { "OK" }
         "stage=${consentTransitionStage.name} ownership=${consentWindowOwnership.name} reason=$code"
+    }
+
+    private fun mapConsentReasonEnum(raw: String): LiveGuardConsentReason = when (raw.trim()) {
+        "" -> LiveGuardConsentReason.NONE
+        "OK" -> LiveGuardConsentReason.OK
+        "NO_SNAPSHOT" -> LiveGuardConsentReason.NO_SNAPSHOT
+        "EXPIRED" -> LiveGuardConsentReason.EXPIRED
+        "OCR_CONSENT_CANCELLED" -> LiveGuardConsentReason.OCR_CONSENT_CANCELLED
+        "OCR_CONSENT_TIMEOUT" -> LiveGuardConsentReason.OCR_CONSENT_TIMEOUT
+        "OCR_CONSENT_MISMATCH" -> LiveGuardConsentReason.OCR_CONSENT_MISMATCH
+        "CLONE" -> LiveGuardConsentReason.CLONE
+        "CLONE_OR_CHOOSER" -> LiveGuardConsentReason.CLONE_OR_CHOOSER
+        "ACCOUNT_OR_CHOOSER" -> LiveGuardConsentReason.ACCOUNT_OR_CHOOSER
+        "OWN_WINDOW_CONFLICT" -> LiveGuardConsentReason.OWN_WINDOW_CONFLICT
+        "STALE_FLOW" -> LiveGuardConsentReason.STALE_FLOW
+        "STALE_SESSION" -> LiveGuardConsentReason.STALE_SESSION
+        "CONFIG_CHANGED" -> LiveGuardConsentReason.CONFIG_CHANGED
+        "SYSTEM_OTHER" -> LiveGuardConsentReason.SYSTEM_OTHER
+        "SYSTEM_DIALOG" -> LiveGuardConsentReason.SYSTEM_DIALOG
+        "OTHER_APP" -> LiveGuardConsentReason.OTHER_APP
+        "UNREADABLE_WINDOW" -> LiveGuardConsentReason.UNREADABLE_WINDOW
+        "UNREADABLE_OVERLAY" -> LiveGuardConsentReason.UNREADABLE_OVERLAY
+        "UNEXPECTED_OVERLAY" -> LiveGuardConsentReason.UNEXPECTED_OVERLAY
+        "MULTIPLE_WINDOWS" -> LiveGuardConsentReason.MULTIPLE_WINDOWS
+        "UNEXPECTED_APP" -> LiveGuardConsentReason.UNEXPECTED_APP
+        "WINDOW_ID_CONFLICT" -> LiveGuardConsentReason.WINDOW_ID_CONFLICT
+        "FOREGROUND_CHANGED" -> LiveGuardConsentReason.FOREGROUND_CHANGED
+        "OBSERVED_WINDOW_CHANGED" -> LiveGuardConsentReason.OBSERVED_WINDOW_CHANGED
+        "RETURN_WINDOW_CHANGED" -> LiveGuardConsentReason.RETURN_WINDOW_CHANGED
+        "RESTORE_REJECTED" -> LiveGuardConsentReason.RESTORE_REJECTED
+        else -> LiveGuardConsentReason.OTHER
+    }
+
+    internal fun formatLiveGuardDiagnostic(
+        nowMs: Long = System.currentTimeMillis(),
+        windowId: Int = -1,
+        debugEnabled: Boolean = com.touchlink.android.BuildConfig.DEBUG,
+    ): String {
+        if (!com.touchlink.android.BuildConfig.DEBUG || !debugEnabled) return ""
+        return synchronized(lock) {
+            val effWinId = if (windowId > 0) windowId else currentWindowId
+            val freshPrimary = currentSource == WeChatWindowSource.PRIMARY_VERIFIED &&
+                !inAppAccountSwitched &&
+                hasFreshMeTabProofLocked(nowMs, effWinId)
+            val activeContact = activeVerifiedContactForWindowLocked(nowMs, effWinId, lastObservedNodes) != null
+            val firstAttr = firstConsentFailureAttribution
+            val rawFail = firstAttr?.reason ?: consentFailureCode
+            val failEnum = mapConsentReasonEnum(rawFail)
+            val storedWin = verifiedPrimaryWindowId
+            val sess = verifiedContactSession
+            val cause = when {
+                consentRestoreState == LiveGuardRestoreState.FAILED &&
+                    firstAttr?.eventKind == OcrConsentEventKind.RESTORE -> LiveGuardPostReason.RESTORE_FAILED
+                consentRestoreState == LiveGuardRestoreState.FAILED -> LiveGuardPostReason.CONSENT_LOST
+                activeContinuityVerification != null -> LiveGuardPostReason.CONTINUITY_ACTIVE
+                inAppAccountSwitched -> LiveGuardPostReason.ACCOUNT_SWITCHED
+                currentSource == WeChatWindowSource.CLONE_B ||
+                    currentSource == WeChatWindowSource.DUAL_APP_CHOOSER -> LiveGuardPostReason.CLONE_OR_CHOOSER
+                currentSource != WeChatWindowSource.PRIMARY_VERIFIED -> LiveGuardPostReason.PRIMARY_SOURCE_UNKNOWN
+                verifiedPrimaryWechatId.isBlank() -> LiveGuardPostReason.PRIMARY_ID_MISSING
+                storedWin == null -> LiveGuardPostReason.PRIMARY_WINDOW_MISSING
+                effWinId > 0 && storedWin > 0 && effWinId != storedWin -> LiveGuardPostReason.PRIMARY_WINDOW_MISMATCH
+                (nowMs - verifiedPrimaryAtMs) !in 0..config.meTabProofTtlMs -> LiveGuardPostReason.PRIMARY_EXPIRED
+                sess == null -> LiveGuardPostReason.CONTACT_MISSING
+                sess.primaryWechatId != verifiedPrimaryWechatId -> LiveGuardPostReason.CONTACT_PRIMARY_MISMATCH
+                effWinId > 0 && sess.windowId > 0 && effWinId != sess.windowId -> LiveGuardPostReason.CONTACT_WINDOW_MISMATCH
+                nowMs < sess.verifiedAtMs || nowMs > sess.expiresAtMs || sess.isServerReceiptExpired(nowMs) ->
+                    LiveGuardPostReason.CONTACT_EXPIRED
+                !WeChatInAppAccountDetector.hasReadableUiNodes(lastObservedNodes) &&
+                    (!verifiedPrimaryByOcr || sess.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE) ->
+                    LiveGuardPostReason.CONTACT_EMPTY_TREE_UNVERIFIED
+                !activeContact -> LiveGuardPostReason.CONTACT_MISMATCH_OTHER
+                else -> LiveGuardPostReason.OK
+            }
+            "LIVE_GUARD start_primary=$consentStartedHasPrimary start_contact=$consentStartedHasContact " +
+                "restored=${consentRestoreState.name} stage=${consentTransitionStage.name} " +
+                "owner=${consentWindowOwnership.name} fail=${failEnum.name} " +
+                "post_primary=$freshPrimary post_contact=$activeContact cause=${cause.name}"
+        }
     }
 
     private fun recordFirstFailureAttributionLocked(
@@ -206,6 +345,7 @@ class WeChatGuardEngine(
     ) {
         val snap = pendingOcrConsentSnapshot ?: return
         pendingOcrConsentSnapshot = null
+        consentRestoreState = LiveGuardRestoreState.FAILED
         recordFirstFailureAttributionLocked(
             snap = snap,
             stage = OcrConsentTransitionStage.FAILED,
@@ -393,12 +533,18 @@ class WeChatGuardEngine(
     ) = synchronized(lock) {
         consentFailureCode = ""
         firstConsentFailureAttribution = null
+        consentRestoreState = LiveGuardRestoreState.NONE
+        consentStartedHasPrimary = currentSource == WeChatWindowSource.PRIMARY_VERIFIED &&
+            !inAppAccountSwitched &&
+            hasFreshMeTabProofLocked(nowMs, expectedWindowId)
+        consentStartedHasContact = hasValidContactVerificationLocked(nowMs, expectedWindowId) != null
         if (!WeChatInAppAccountDetector.isWeChatPackage(currentPkg) ||
             currentSource == WeChatWindowSource.CLONE_B ||
             currentSource == WeChatWindowSource.DUAL_APP_CHOOSER ||
             inAppAccountSwitched
         ) {
             pendingOcrConsentSnapshot = null
+            consentRestoreState = LiveGuardRestoreState.FAILED
             recordFirstFailureAttributionLocked(
                 snap = null,
                 stage = OcrConsentTransitionStage.FAILED,
@@ -685,6 +831,7 @@ class WeChatGuardEngine(
         val snap = pendingOcrConsentSnapshot
         pendingOcrConsentSnapshot = null
         fun failRestore(reason: String, ownership: OcrConsentWindowOwnership = consentWindowOwnership): Boolean {
+            consentRestoreState = LiveGuardRestoreState.FAILED
             recordFirstFailureAttributionLocked(
                 snap = snap,
                 stage = OcrConsentTransitionStage.FAILED,
@@ -777,6 +924,7 @@ class WeChatGuardEngine(
         firstConsentFailureAttribution = null
         consentTransitionStage = OcrConsentTransitionStage.RESTORED
         consentWindowOwnership = OcrConsentWindowOwnership.PRIMARY_SOLE_READABLE
+        consentRestoreState = LiveGuardRestoreState.OK
         currentSource = snap.currentSource
         verifiedPrimaryWindowId = snap.verifiedPrimaryWindowId
         verifiedPrimaryWechatId = snap.verifiedPrimaryWechatId
@@ -1203,8 +1351,8 @@ class WeChatGuardEngine(
                             !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(w.windowTitle)
                     }
                     w.pkg == "com.android.systemui" && w.rootReadable -> {
-                        system && w.windowId != expected &&
-                            (w.windowId == effectiveEventId || w.windowId in snap.confirmedProjectionWindowIds) &&
+                        ((system && w.windowId == effectiveEventId) || w.windowId in snap.confirmedProjectionWindowIds) &&
+                            w.windowId != expected &&
                             !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(w.windowTitle) &&
                             !WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = w.windowTitle)
                     }
