@@ -42,6 +42,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import com.touchlink.android.model.StoreCheckoutResult
 import com.touchlink.android.model.StoreSkuItem
+import com.touchlink.android.model.sanitizePlatformErrorMessage
 import com.touchlink.android.net.PlatformApiClient
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -89,7 +90,7 @@ fun TouchLinkStoreDialog(
     LaunchedEffect(Unit) {
         loading = true
         runCatching { catalog = apiClient.fetchStoreCatalog() }
-            .onFailure { errText = "加载商品卡失败：${it.message}" }
+            .onFailure { errText = "加载商品卡失败：${sanitizePlatformErrorMessage(it.message).ifBlank { "网络异常" }}" }
         loading = false
     }
 
@@ -175,7 +176,7 @@ fun TouchLinkStoreDialog(
                                         scope.launch {
                                             runCatching { apiClient.devCompleteStoreOrder(ck.orderId) }
                                                 .onSuccess { if (it) onPaidSuccess("「${ck.title}」模拟支付成功，已入账！") }
-                                                .onFailure { errText = it.message ?: "模拟支付失败" }
+                                                .onFailure { errText = sanitizePlatformErrorMessage(it.message).ifBlank { "模拟支付失败" } }
                                         }
                                     },
                                     shape = RoundedCornerShape(10.dp),
@@ -369,7 +370,7 @@ fun TouchLinkStoreDialog(
                                 }.onSuccess {
                                     activeCheckout = it
                                 }.onFailure {
-                                    errText = it.message ?: "生成支付码失败"
+                                    errText = sanitizePlatformErrorMessage(it.message).ifBlank { "生成支付码失败" }
                                 }
                                 creatingOrder = false
                             }

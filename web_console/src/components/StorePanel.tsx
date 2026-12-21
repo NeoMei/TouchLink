@@ -12,7 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react'
 import { api, fmtTokens, fmtYuan, getUniHubToken, StoreCategory, StoreOrder, StoreSku } from '../api'
-import { fmtTime } from '../formatters'
+import { fmtTime, sanitizeUserMessage } from '../formatters'
 import { TlModal, TlSegmentedTabs } from './UiPrimitives'
 
 type CategoryId = 'service_sub' | 'bounty_fund' | 'ai_token' | 'hardware'
@@ -288,7 +288,7 @@ export function StorePanel({
         </div>
       )}
 
-      {/* Embedded In-App Checkout Modal (Never redirects to UniHub!) */}
+      {/* Embedded In-App Checkout Modal (Never redirects externally) */}
       {checkoutSku && (
         <StoreCheckoutModal
           sku={checkoutSku}
@@ -383,7 +383,7 @@ function StoreCheckoutModal({
           : '请使用支付宝扫一扫上方二维码完成支付，支付成功后本页自动入账',
       )
     } catch (e: any) {
-      setErr(e.message || '创建订单失败')
+      setErr(sanitizeUserMessage(e.message) || '创建订单失败')
     } finally {
       setCreating(false)
     }

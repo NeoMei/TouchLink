@@ -15,7 +15,12 @@ from app.config import settings
 from app.core.auth import get_current_user, get_db_session
 from app.core.security import create_session_token, generate_token, hash_secret
 from app.db.models import Device, Tenant, User, resolve_device_type
-from app.services.unihub_client import UniHubClient, UniHubError
+from app.services.unihub_client import (
+    UniHubClient,
+    UniHubError,
+    format_auth_status_error,
+    sanitize_upstream_message,
+)
 from app.services.wallet_ledger import ensure_wallet
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth-unihub"])
@@ -209,7 +214,7 @@ async def get_unihub_web_login_url(
     if not client.is_web_sso_configured:
         raise HTTPException(
             status_code=503,
-            detail="UniHub Web SSO is not configured (set UNIHUB_ORIGIN, UNIHUB_APP_ID, UNIHUB_CLIENT_SECRET)",
+            detail="灵指网页授权登录暂未就绪，请使用账号密码或验证码登录",
         )
     _prune_states()
     state = secrets.token_urlsafe(24)
@@ -229,17 +234,17 @@ async def unihub_web_callback(
     _prune_states()
     entry = _OAUTH_STATES.pop(state, None)
     if not code or entry is None:
-        raise HTTPException(status_code=400, detail="Invalid or expired UniHub login state")
+        raise HTTPException(status_code=400, detail="登录状态无效或已过期，请重试")
     _, return_to = entry
     client = _get_unihub_client(request)
     try:
         exchanged = await client.exchange_web_code(code=code)
     except UniHubError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
 
     uh_uid = str(exchanged.get("userId") or "").strip()
     if not uh_uid:
-        raise HTTPException(status_code=400, detail="UniHub exchange response missing userId")
+        raise HTTPException(status_code=400, detail="登录凭证校验失败，请重试")
     reg_email = str(exchanged.get("registrationEmail") or "").strip()
 
     user = await _upsert_unihub_user(
@@ -278,7 +283,7 @@ async def exchange_unihub_device_token(
     try:
         uh_sess = await client.get_device_session(req.unihub_access_token)
     except UniHubError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
 
     user = await _upsert_unihub_user(
         session,
@@ -338,10 +343,10 @@ async def unihub_native_password_login(
         )
         uh_token = str(res.get("accessToken") or "").strip()
         if not uh_token:
-            raise HTTPException(status_code=400, detail=f"UniHub 登录状态: {res.get('status', 'unknown')}")
+            raise HTTPException(status_code=400, detail=format_auth_status_error(str(res.get("status") or "")))
         uh_sess = await client.get_device_session(uh_token)
     except UniHubError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
 
     user = await _upsert_unihub_user(
         session,
@@ -385,7 +390,7 @@ async def unihub_native_code_send(req: UniHubCodeSendRequest, request: Request):
             identifier=req.identifier,
         )
     except UniHubError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
 
 
 class UniHubCodeVerifyRequest(BaseModel):
@@ -409,10 +414,10 @@ async def unihub_native_code_verify(
         )
         uh_token = str(res.get("accessToken") or "").strip()
         if not uh_token:
-            raise HTTPException(status_code=400, detail=f"UniHub 验证码状态: {res.get('status', 'unknown')}")
+            raise HTTPException(status_code=400, detail=format_auth_status_error(str(res.get("status") or "")))
         uh_sess = await client.get_device_session(uh_token)
     except UniHubError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
 
     user = await _upsert_unihub_user(
         session,

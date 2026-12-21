@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.auth import get_current_user, get_db_session
 from app.db.models import LedgerEntry, TaskSubmission, User
-from app.services.unihub_client import UniHubClient, UniHubError
+from app.services.unihub_client import UniHubClient, UniHubError, sanitize_upstream_message
 from app.services.wallet_ledger import claim_worker_rewards, credit_available, ensure_wallet
 
 router = APIRouter(prefix="/api/v1/wallet", tags=["wallet-unihub"])
@@ -100,7 +100,7 @@ async def create_unihub_recharge_handoff(
     if not client.is_configured:
         raise HTTPException(
             status_code=503,
-            detail="UniHub recharge handoff is not configured (set UNIHUB_ORIGIN & UNIHUB_APP_ID)",
+            detail="灵指充值通道暂未就绪，请联系管理员",
         )
     state = f"tl_{user.id[-8:]}_{secrets.token_urlsafe(12)}"
     try:
@@ -112,7 +112,7 @@ async def create_unihub_recharge_handoff(
             tier_id=req.tier_id,
         )
     except UniHubError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
     return {"handoff_url": url, "state": state}
 
 
@@ -141,7 +141,7 @@ async def proxy_unihub_device_topup(
             idempotency_key=idem,
         )
     except UniHubError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
     return data
 
 
@@ -165,10 +165,10 @@ async def sync_unihub_recharge_to_wallet(
     try:
         uh_sess = await client.get_device_session(req.unihub_access_token)
         if not user.unihub_user_id or uh_sess.user_id != user.unihub_user_id:
-            raise HTTPException(status_code=403, detail="UniHub token does not match current TouchLink user")
+            raise HTTPException(status_code=403, detail="当前登录凭证与 TouchLink 账号不匹配，请重新登录")
         store = await client.get_device_store(req.unihub_access_token)
     except UniHubError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
 
     synced_items: list[dict[str, Any]] = []
     synced_total_cents = 0
@@ -183,6 +183,8 @@ async def sync_unihub_recharge_to_wallet(
             amt = int(str(tp.get("amountMinor") or tp.get("paidMinor") or "0") or 0)
             if not tid or amt <= 0:
                 continue
+            raw_provider = str(tp.get("provider") or "").strip()
+            provider_label = "TouchLink" if not raw_provider or "unihub" in raw_provider.lower() else raw_provider
             _, created = await credit_available(
                 session,
                 user_id=user.id,
@@ -191,7 +193,7 @@ async def sync_unihub_recharge_to_wallet(
                 entry_type="unihub_sync",
                 ref_type="unihub_topup",
                 ref_id=tid,
-                memo=f"UniHub 扫码充值同步入账 ({tp.get('provider', 'unihub')})",
+                memo=f"灵指站内充值同步入账 ({provider_label})",
             )
             if created:
                 synced_total_cents += amt
@@ -219,7 +221,7 @@ async def sync_unihub_recharge_to_wallet(
                 entry_type="unihub_sync",
                 ref_type="unihub_order",
                 ref_id=oid,
-                memo=f"UniHub 悬赏预算包订单同步 ({od.get('orderNo', oid)})",
+                memo=f"悬赏预算包订单同步 ({od.get('orderNo', oid)})",
             )
             if created:
                 synced_total_cents += amt
@@ -270,7 +272,7 @@ async def claim_rewards(
 
 class DevTopupRequest(BaseModel):
     amount_cents: int = Field(..., ge=100, le=1000000)
-    memo: str = "开发环境模拟 UniHub 充值"
+    memo: str = "开发环境模拟充值"
 
 
 @router.post("/dev-topup")
@@ -280,7 +282,7 @@ async def dev_simulate_topup(
     session: AsyncSession = Depends(get_db_session),
 ):
     if settings.is_prod:
-        raise HTTPException(status_code=403, detail="dev-topup is disabled in prod; use UniHub recharge")
+        raise HTTPException(status_code=403, detail="生产环境禁止模拟充值，请在灵指商城完成支付")
     wallet, _ = await credit_available(
         session,
         user_id=user.id,

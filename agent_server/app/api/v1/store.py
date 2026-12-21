@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.auth import get_current_user, get_db_session
 from app.db.models import LedgerEntry, StoreOrder, User, utcnow
-from app.services.unihub_client import UniHubClient, UniHubError
+from app.services.unihub_client import UniHubClient, UniHubError, sanitize_upstream_message
 from app.services.wallet_ledger import credit_available, ensure_wallet
 from app.services.wechat_cs_engine import ensure_wechat_cs_subscription
 
@@ -485,7 +485,10 @@ async def create_store_order(
                 idempotency_key=order_no,
             )
         except UniHubError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=f"拉起收银台失败: {exc.detail}") from exc
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail=f"拉起收银台失败: {sanitize_upstream_message(exc.detail)}",
+            ) from exc
 
         topup_obj = topup_resp.get("topup") if isinstance(topup_resp.get("topup"), dict) else topup_resp
         sess_obj = topup_resp.get("checkoutSession") if isinstance(topup_resp.get("checkoutSession"), dict) else {}

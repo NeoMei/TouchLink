@@ -9,6 +9,8 @@ import com.touchlink.android.model.RecordedActionItem
 import com.touchlink.android.model.StoreCheckoutResult
 import com.touchlink.android.model.StoreSkuItem
 import com.touchlink.android.model.WalletSummary
+import com.touchlink.android.model.formatAuthStatusError
+import com.touchlink.android.model.sanitizePlatformErrorMessage
 import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -113,10 +115,26 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
                 if (resp.code == 401) {
                     throw PlatformAuthExpiredException(resp.code)
                 }
-                val msg = obj.optString("detail").ifBlank {
+                val rawDetail = obj.opt("detail")
+                val detailMsg = when (rawDetail) {
+                    is JSONArray -> (0 until rawDetail.length()).mapNotNull { idx ->
+                        when (val item = rawDetail.opt(idx)) {
+                            is JSONObject -> item.optString("msg").ifBlank { item.optString("message") }
+                            is String -> item
+                            else -> null
+                        }?.takeIf { it.isNotBlank() }
+                    }.joinToString("；")
+                    is JSONObject -> rawDetail.optString("message")
+                        .ifBlank { rawDetail.optString("msg").ifBlank { rawDetail.optString("detail") } }
+                    is String -> rawDetail
+                    else -> ""
+                }
+                val msg = detailMsg.ifBlank {
                     obj.optString("message").ifBlank { obj.optString("error", "HTTP ${resp.code}") }
                 }
-                throw IllegalStateException(WeChatPrivacySanitizer.redactStrictWeChatMessage(msg))
+                throw IllegalStateException(
+                    sanitizePlatformErrorMessage(WeChatPrivacySanitizer.redactStrictWeChatMessage(msg))
+                )
             }
             obj
         }
@@ -130,6 +148,47 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
             unihubAppId = res.optString("unihub_app_id", ""),
             devLoginEnabled = res.optBoolean("dev_login_enabled", true),
         )
+    }
+
+    private suspend fun extractOrAuthorizeDeviceToken(
+        origin: String,
+        appId: String,
+        res: JSONObject,
+    ): String {
+        val status = res.optString("status")
+        val directToken = res.optString("accessToken")
+        if (directToken.isNotBlank() && (status.isBlank() || status == "issued")) {
+            return directToken
+        }
+        return when (status) {
+            "issued" -> directToken
+            "account_required" -> {
+                val authId = res.optString("authorizationId")
+                val accounts = res.optJSONArray("accounts")
+                var pickedAccountId = ""
+                if (accounts != null && accounts.length() > 0) {
+                    pickedAccountId = accounts.getJSONObject(0).optString("id")
+                    for (i in 0 until accounts.length()) {
+                        val acc = accounts.getJSONObject(i)
+                        if (acc.optString("kind") == "personal") {
+                            pickedAccountId = acc.optString("id")
+                            break
+                        }
+                    }
+                }
+                val authRes = callJson(
+                    url = "$origin/api/device/native/authorize",
+                    method = "POST",
+                    body = JSONObject()
+                        .put("appId", appId)
+                        .put("authorizationId", authId)
+                        .put("accountId", pickedAccountId)
+                        .put("shareProfile", true),
+                )
+                authRes.optString("accessToken")
+            }
+            else -> throw IllegalStateException(formatAuthStatusError(status))
+        }
     }
 
     /**
@@ -152,37 +211,9 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
                 .put("identifier", identifier.trim())
                 .put("password", password),
         )
-        val status = loginRes.optString("status")
-        val uhToken = when (status) {
-            "issued" -> loginRes.optString("accessToken")
-            "account_required" -> {
-                // Auto-select personal account for seamless mobile sign-in
-                val authId = loginRes.optString("authorizationId")
-                val accounts = loginRes.optJSONArray("accounts")
-                var pickedAccountId = ""
-                if (accounts != null && accounts.length() > 0) {
-                    pickedAccountId = accounts.getJSONObject(0).optString("id")
-                    for (i in 0 until accounts.length()) {
-                        val acc = accounts.getJSONObject(i)
-                        if (acc.optString("kind") == "personal") {
-                            pickedAccountId = acc.optString("id")
-                            break
-                        }
-                    }
-                }
-                val authRes = callJson(
-                    url = "$origin/api/device/native/authorize",
-                    method = "POST",
-                    body = JSONObject()
-                        .put("appId", unihubAppId)
-                        .put("authorizationId", authId)
-                        .put("accountId", pickedAccountId)
-                        .put("shareProfile", true),
-                )
-                authRes.optString("accessToken")
-            }
-            "mfa_required" -> throw IllegalStateException("该账号开启了两步验证(MFA)，请使用网页端或验证码完成验证")
-            else -> throw IllegalStateException("UniHub 返回未知登录状态: $status")
+        val uhToken = extractOrAuthorizeDeviceToken(origin, unihubAppId, loginRes)
+        if (uhToken.isBlank()) {
+            throw IllegalStateException(formatAuthStatusError(loginRes.optString("status")))
         }
         return exchangeUniHubTokenWithServer(uhToken)
     }
@@ -221,9 +252,9 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
                 .put("verificationId", verificationId)
                 .put("code", code.trim()),
         )
-        val uhToken = res.optString("accessToken")
+        val uhToken = extractOrAuthorizeDeviceToken(origin, unihubAppId, res)
         if (uhToken.isBlank()) {
-            throw IllegalStateException("验证码登录需要额外确认: ${res.optString("status")}")
+            throw IllegalStateException(formatAuthStatusError(res.optString("status")))
         }
         return exchangeUniHubTokenWithServer(uhToken)
     }

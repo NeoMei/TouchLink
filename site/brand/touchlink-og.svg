@@ -33,7 +33,7 @@
       <rect x="220" y="0" width="184" height="44" rx="12" fill="#F1F5F9" stroke="#CBD5E1"/>
       <text x="312" y="29" text-anchor="middle" font-size="19" font-weight="600" fill="#0F172A">任务录制与悬赏</text>
       <rect x="420" y="0" width="200" height="44" rx="12" fill="#F1F5F9" stroke="#CBD5E1"/>
-      <text x="520" y="29" text-anchor="middle" font-size="19" font-weight="600" fill="#0F172A">UniHub 托管结算</text>
+      <text x="520" y="29" text-anchor="middle" font-size="19" font-weight="600" fill="#0F172A">双式托管结算</text>
     </g>
     <text x="420" y="524" font-size="22" font-weight="700" fill="#0E5E6F">https://touchlink.quukk.com</text>
   </g>
