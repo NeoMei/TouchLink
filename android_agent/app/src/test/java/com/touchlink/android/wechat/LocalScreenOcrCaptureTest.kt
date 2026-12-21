@@ -1624,4 +1624,131 @@ class LocalScreenOcrCaptureTest {
             PpOcrV4Codec.computeExpandedCropRect(edge, 1080, 2400, 0.12f)
         }
     }
+
+    @Test
+    fun recheckProfileIdDeduplicatesRetryProbesPreservesVariant1ConflictCheckAndRejectsLowConfSecondPassConflicts() {
+        val verifier = WeChatChatBackfillVerifier
+        val baseProfile = listOf(
+            OcrLineBlock("林女士", intArrayOf(255, 110, 408, 134), 0.99f),
+            OcrLineBlock("朋友资料", intArrayOf(85, 250, 280, 280), 0.98f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f),
+        )
+
+        // Test across 1080x2400, 720x1600, 1440x3200 in both light and dark modes.
+        for ((w, h, dark) in listOf(
+            Triple(1080, 2400, false),
+            Triple(720, 1600, true),
+            Triple(1440, 3200, false),
+        )) {
+            val pixels = buildSyntheticProfilePixelReader(widthPx = w, heightPx = h, darkMode = dark, denseBelowNorm = null)
+            val variants = verifier.buildSmallProfilePaddingVariants(
+                verifier.extractProfileIdInkCandidatesFromPixels(baseProfile, w, h, pixels).single(),
+            )
+            assertEquals(5, variants.size)
+
+            // 1. When idx=0 is blank, retryIdx=2 succeeds, and ONLY ONE other distinct rect (idx=1) succeeds
+            //    while idx=3,4 are blank: idx=2 must NOT be double-counted; each variant is probed at most once,
+            //    idx=1 is probed, and 2 distinct agreements (< 3 required for 5 variants) must REJECT.
+            val probedWhenTwoValid = ArrayList<List<Int>>()
+            val resTwoOnly = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                val rect = bounds.toList()
+                probedWhenTwoValid.add(rect)
+                when (rect) {
+                    variants[1].toList(), variants[2].toList() ->
+                        WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                            LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_unique_2", 0.99f),
+                        )
+                    else -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("", 0.0f),
+                    )
+                }
+            }
+            assertEquals("every variant must be probed once (no double read on retryIdx=2)", 5, probedWhenTwoValid.size)
+            assertEquals(5, probedWhenTwoValid.toSet().size)
+            assertTrue("variant[1] must still be probed after retryIdx=2", variants[1].toList() in probedWhenTwoValid)
+            assertTrue(
+                "only 2 distinct agreeing rects must not pass 3-rect threshold on $w x $h dark=$dark",
+                resTwoOnly.none { it.recheckedProfileId.isNotEmpty() },
+            )
+
+            // 2. Conflict on variant[1] after idx=0 blank + retryIdx=2 success MUST still be caught and rejected!
+            val resConflictVariant1 = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                val txt = when (bounds.toList()) {
+                    variants[2].toList(), variants[3].toList(), variants[4].toList() -> "微信号：wxid_right_3"
+                    variants[1].toList() -> "微信号：wxid_conflict_1"
+                    else -> ""
+                }
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult(txt, if (txt.isEmpty()) 0.0f else 0.99f),
+                )
+            }
+            assertTrue(resConflictVariant1.none { it.recheckedProfileId.isNotEmpty() })
+
+            // 3. When idx=0 is blank and 3 DISTINCT variants (idx=2, idx=1, idx=3) agree at high confidence -> ACCEPT cleanly!
+            val probedWhenThreeValid = ArrayList<List<Int>>()
+            val resThreeOk = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                val rect = bounds.toList()
+                probedWhenThreeValid.add(rect)
+                when (rect) {
+                    variants[1].toList(), variants[2].toList(), variants[3].toList() ->
+                        WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                            LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_ThreeOk_1", 0.99f),
+                        )
+                    else -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("", 0.0f),
+                    )
+                }
+            }
+            assertEquals(5, probedWhenThreeValid.toSet().size)
+            val checkedOk = verifier.detectContactProfileFromOcr(resThreeOk, "qa_primary")
+            assertTrue(checkedOk.found)
+            assertEquals("wxid_ThreeOk_1", checkedOk.wechatId)
+
+            // 4. Low-confidence (0.55f) complete parseable DIFFERENT ID on idx=0 OR another variant MUST REJECT!
+            val lowConfConflictOnIdx0 = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                when (bounds.toList()) {
+                    variants[0].toList() -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_other_low", 0.55f),
+                    )
+                    else -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_main_99", 0.99f),
+                    )
+                }
+            }
+            assertTrue(lowConfConflictOnIdx0.none { it.recheckedProfileId.isNotEmpty() })
+
+            val lowConfConflictOnVariant3 = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                when (bounds.toList()) {
+                    variants[3].toList() -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_other_low", 0.58f),
+                    )
+                    else -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_main_99", 0.99f),
+                    )
+                }
+            }
+            assertTrue(lowConfConflictOnVariant3.none { it.recheckedProfileId.isNotEmpty() })
+        }
+
+        // 5. Low-confidence (0.55f) complete parseable different ID on a SECOND disjoint row MUST also REJECT!
+        val twoRows = buildSyntheticProfilePixelReader(
+            widthPx = 1080,
+            heightPx = 2400,
+            idRowsNorm = listOf(intArrayOf(256, 165, 583, 183), intArrayOf(256, 200, 570, 218)),
+            denseBelowNorm = null,
+        )
+        val crossRowLowConfConflict = verifier.recheckProfileId(baseProfile, 1080, 2400, twoRows) { bounds ->
+            if (bounds[1] <= 190) {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_row1_ok", 0.99f),
+                )
+            } else {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_row2_low", 0.55f),
+                )
+            }
+        }
+        assertTrue(crossRowLowConfConflict.none { it.recheckedProfileId.isNotEmpty() })
+    }
 }

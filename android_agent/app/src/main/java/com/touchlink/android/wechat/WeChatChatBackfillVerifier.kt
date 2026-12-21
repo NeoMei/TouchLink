@@ -1763,6 +1763,7 @@ object WeChatChatBackfillVerifier {
             .toList()
 
         val distinctConfirmedIds = LinkedHashSet<String>()
+        val allSeenFullIdsAcrossStrips = LinkedHashSet<String>()
         var confirmedBounds: IntArray? = null
         var confirmedLine = ""
         var confirmedMinConf = 0.0f
@@ -1777,49 +1778,65 @@ object WeChatChatBackfillVerifier {
             val variants = buildSmallProfilePaddingVariants(candidate)
             if (variants.isEmpty()) continue
 
+            val probedIndices = LinkedHashSet<Int>()
+            probedIndices.add(0)
             val firstOutcome = readStrip(variants[0])
             if (firstOutcome.interrupted) return blocks
-            var probeIdxStart = 1
-            var firstRes = firstOutcome.result
-            var firstId = firstRes?.takeIf { hasValidHighConfidence(it.confidence) }?.let { res ->
-                val t = res.text.trim()
-                if ('\n' in t || '\r' in t) return blocks
-                extractConfirmedProfileIdFromSingleLine(t).also { extracted ->
-                    if (extracted == null && WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(t) != null) {
+            val firstRes = firstOutcome.result
+            val firstText = firstRes?.text?.trim().orEmpty()
+            if (firstRes != null && hasValidHighConfidence(firstRes.confidence) && ('\n' in firstText || '\r' in firstText)) {
+                return blocks
+            }
+            val firstAnyConfParsedId = if (firstRes != null && firstRes.confidence.isFinite() && firstRes.confidence > 0.0f) {
+                extractConfirmedProfileIdFromSingleLine(firstText)
+            } else {
+                null
+            }
+            if (firstAnyConfParsedId != null) {
+                allSeenFullIdsAcrossStrips.add(firstAnyConfParsedId)
+                if (allSeenFullIdsAcrossStrips.size > 1) return blocks
+            }
+
+            var resolvedFirstId: String? = null
+            var resolvedFirstRes: LocalScreenOcrCapture.SecondaryLineResult? = null
+            if (firstRes != null && hasValidHighConfidence(firstRes.confidence)) {
+                if (firstAnyConfParsedId == null) {
+                    if (WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(firstText) != null) {
                         return blocks
                     }
-                }
-            }
-
-            // If tightest (0,0) happened to miss silently (empty or low-conf), allow one small-pad retry (e.g. (6,1))
-            // before skipping non-ID rows, without wasting multi-padding probes on clean rows like "地区：...".
-            if (firstId == null && (firstRes == null || !hasValidHighConfidence(firstRes.confidence) || firstRes.text.isBlank())) {
-                val retryIdx = minOf(2, variants.lastIndex)
-                if (retryIdx > 0) {
-                    val retryOutcome = readStrip(variants[retryIdx])
-                    if (retryOutcome.interrupted) return blocks
-                    val retryRes = retryOutcome.result
-                    if (retryRes != null && hasValidHighConfidence(retryRes.confidence)) {
-                        val rt = retryRes.text.trim()
-                        if ('\n' in rt || '\r' in rt) return blocks
-                        val rId = extractConfirmedProfileIdFromSingleLine(rt)
-                        if (rId == null) {
-                            if (WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(rt) != null) return blocks
-                            continue
-                        }
-                        firstRes = retryRes
-                        firstId = rId
-                        probeIdxStart = 1
-                    } else {
-                        continue
-                    }
-                } else {
                     continue
                 }
+                resolvedFirstId = firstAnyConfParsedId
+                resolvedFirstRes = firstRes
+            } else {
+                // If tightest (0,0) happened to miss silently (empty or low-conf), allow one small-pad retry (idx=2, e.g. (6,1))
+                // before skipping non-ID rows, without repeating that index in the verification loop.
+                val retryIdx = minOf(2, variants.lastIndex)
+                if (retryIdx <= 0 || !probedIndices.add(retryIdx)) continue
+                val retryOutcome = readStrip(variants[retryIdx])
+                if (retryOutcome.interrupted) return blocks
+                val retryRes = retryOutcome.result ?: continue
+                val retryText = retryRes.text.trim()
+                if (hasValidHighConfidence(retryRes.confidence) && ('\n' in retryText || '\r' in retryText)) {
+                    return blocks
+                }
+                val retryAnyConfParsedId = if (retryRes.confidence.isFinite() && retryRes.confidence > 0.0f) {
+                    extractConfirmedProfileIdFromSingleLine(retryText)
+                } else {
+                    null
+                }
+                if (retryAnyConfParsedId != null) {
+                    allSeenFullIdsAcrossStrips.add(retryAnyConfParsedId)
+                    if (allSeenFullIdsAcrossStrips.size > 1) return blocks
+                }
+                if (!hasValidHighConfidence(retryRes.confidence)) continue
+                if (retryAnyConfParsedId == null) {
+                    if (WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(retryText) != null) return blocks
+                    continue
+                }
+                resolvedFirstId = retryAnyConfParsedId
+                resolvedFirstRes = retryRes
             }
-
-            val resolvedFirstId = firstId ?: continue
-            val resolvedFirstRes = firstRes ?: continue
 
             // Reject any conflict with already observed labeled primary IDs (including low-confidence 0.6 reads).
             if (observedPrimary.allLabeledFullIds.any { it != resolvedFirstId }) {
@@ -1835,24 +1852,37 @@ object WeChatChatBackfillVerifier {
             if (distinctConfirmedIds.isNotEmpty() && resolvedFirstId !in distinctConfirmedIds) {
                 return blocks
             }
+            if (allSeenFullIdsAcrossStrips.any { it != resolvedFirstId }) {
+                return blocks
+            }
 
             val agreedReads = mutableListOf(resolvedFirstRes.text.trim() to resolvedFirstRes.confidence)
-            for (idx in probeIdxStart until variants.size) {
+            for (idx in 1 until variants.size) {
+                if (!probedIndices.add(idx)) continue
                 val padOutcome = readStrip(variants[idx])
                 if (padOutcome.interrupted) return blocks
                 val padRes = padOutcome.result ?: continue
-                if (!hasValidHighConfidence(padRes.confidence)) continue
                 val padText = padRes.text.trim()
-                if ('\n' in padText || '\r' in padText) return blocks
-                val padId = extractConfirmedProfileIdFromSingleLine(padText)
-                if (padId == null) {
+                if (hasValidHighConfidence(padRes.confidence) && ('\n' in padText || '\r' in padText)) {
+                    return blocks
+                }
+                val padAnyConfParsedId = if (padRes.confidence.isFinite() && padRes.confidence > 0.0f) {
+                    extractConfirmedProfileIdFromSingleLine(padText)
+                } else {
+                    null
+                }
+                if (padAnyConfParsedId != null) {
+                    allSeenFullIdsAcrossStrips.add(padAnyConfParsedId)
+                    if (padAnyConfParsedId != resolvedFirstId || allSeenFullIdsAcrossStrips.size > 1) {
+                        return blocks
+                    }
+                }
+                if (!hasValidHighConfidence(padRes.confidence)) continue
+                if (padAnyConfParsedId == null) {
                     if (WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(padText) != null) {
                         return blocks
                     }
                     continue
-                }
-                if (padId != resolvedFirstId) {
-                    return blocks
                 }
                 agreedReads.add(padText to padRes.confidence)
             }
