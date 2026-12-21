@@ -40,6 +40,7 @@ from app.services.wechat_ui_locator import (
     find_search_result_matches,
     find_unread_candidates_from_a11y,
     inspect_chat_input_state,
+    is_system_dual_app_chooser,
     is_wechat_home_list,
     unwrap_observation,
     verify_chat_title,
@@ -1152,13 +1153,78 @@ def _assert_obs_matches_bound_wechat(
     expected_wechat_id: str = "",
     expected_wechat_account_name: str = "",
 ) -> None:
-    """Distinguishes OS clone slots from in-app account switches and blocks any mismatch."""
-    raw_slot = str(obs_dict.get("active_clone_slot") or obs_dict.get("clone_slot") or "").strip()
-    if not raw_slot and "android_user_id" in obs_dict:
-        try:
-            raw_slot = "clone" if int(obs_dict["android_user_id"]) > 0 else "primary"
-        except Exception:
-            raw_slot = ""
+    """Distinguishes OS clone slots from in-app account switches and blocks any mismatch or self-contradiction."""
+    win_source = str(obs_dict.get("wechat_window_source") or "").strip().lower()
+    block_code = str(obs_dict.get("block_error_code") or "").strip()
+    raw_iso = obs_dict.get("isolation_blocked")
+    isolation_blocked = raw_iso is True or (isinstance(raw_iso, str) and raw_iso.strip().lower() == "true")
+    if win_source == "clone_b" or block_code in {"CLONE_SLOT_MISMATCH", "CLONE_WECHAT_BLOCKED", "WECHAT_CLONE_BLOCKED"}:
+        raise RuntimeError(
+            "CLONE_SLOT_MISMATCH: 当前处于微信分身槽位，与客服绑定槽位不符，禁止跨分身操控"
+        )
+    if block_code == "WECHAT_SOURCE_UNKNOWN" or win_source == "unknown":
+        raise RuntimeError(
+            "WECHAT_SOURCE_UNKNOWN: 检测到微信窗口来源不明，无法确认绑定主微信，已阻断操控"
+        )
+    if block_code == "IN_APP_ACCOUNT_SWITCHED":
+        raise RuntimeError(
+            "IN_APP_ACCOUNT_SWITCHED: 检测到应用内微信账号与绑定客服不符，已阻断操控"
+        )
+    if isolation_blocked:
+        raise RuntimeError(
+            "WECHAT_ISOLATION_BLOCKED: 当前设备处于微信隔离阻断状态，无法确认绑定主微信，已阻断操控"
+        )
+
+    explicit_slots = {
+        val
+        for val in (
+            str(obs_dict.get("active_clone_slot") or "").strip(),
+            str(obs_dict.get("clone_slot") or "").strip(),
+            str(obs_dict.get("wechat_clone_slot") or "").strip(),
+        )
+        if val
+    }
+    if len(explicit_slots) > 1:
+        raise RuntimeError(
+            "CLONE_SLOT_MISMATCH: 检测到设备上报的分身槽位字段自相矛盾，禁止跨分身操控"
+        )
+    raw_slot = next(iter(explicit_slots), "")
+
+    uid_slots: set[str] = set()
+    for uid_key in ("android_user_id", "user_id"):
+        if uid_key in obs_dict and obs_dict[uid_key] is not None:
+            raw_uid = obs_dict[uid_key]
+            if isinstance(raw_uid, bool):
+                raise RuntimeError("CLONE_SLOT_MISMATCH: 设备上报的 Android 用户槽位格式无效，禁止操控")
+            try:
+                uid_val = int(raw_uid)
+            except Exception as exc:
+                raise RuntimeError("CLONE_SLOT_MISMATCH: 设备上报的 Android 用户槽位无法解析，禁止操控") from exc
+            if uid_val < 0:
+                raise RuntimeError("CLONE_SLOT_MISMATCH: 设备上报的 Android 用户槽位非法，禁止操控")
+            uid_slots.add("clone" if uid_val > 0 else "primary")
+    if len(uid_slots) > 1:
+        raise RuntimeError("CLONE_SLOT_MISMATCH: 检测到 Android 用户槽位字段自相矛盾，禁止跨分身操控")
+    uid_slot = next(iter(uid_slots), "")
+    if uid_slot and raw_slot and uid_slot != raw_slot:
+        raise RuntimeError(
+            "CLONE_SLOT_MISMATCH: 检测到活跃分身槽位与 Android 用户槽位自相矛盾，禁止跨分身操控"
+        )
+    if not raw_slot and uid_slot:
+        raw_slot = uid_slot
+
+    if "is_clone" in obs_dict and obs_dict["is_clone"] is not None:
+        raw_is_clone = obs_dict["is_clone"]
+        if not isinstance(raw_is_clone, bool):
+            raise RuntimeError("CLONE_SLOT_MISMATCH: 设备上报的 is_clone 字段无效，禁止操控")
+        clone_flag_slot = "clone" if raw_is_clone else "primary"
+        if raw_slot and clone_flag_slot != raw_slot:
+            raise RuntimeError(
+                "CLONE_SLOT_MISMATCH: 检测到分身标记与活跃槽位自相矛盾，禁止跨分身操控"
+            )
+        if not raw_slot:
+            raw_slot = clone_flag_slot
+
     if raw_slot and raw_slot != expected_clone_slot:
         raise RuntimeError(
             f"CLONE_SLOT_MISMATCH: 当前处于「{raw_slot}」分身槽位，与客服绑定槽位「{expected_clone_slot}」不符，禁止跨分身操控"
@@ -1185,17 +1251,21 @@ async def open_wechat_and_handle_clone(
     *,
     expected_wechat_id: str = "",
     expected_wechat_account_name: str = "",
+    session: Any = None,
 ) -> dict[str, Any]:
     """Opens WeChat on the bound device via `call_rpc`, verifies slot & in-app account isolation, and unwraps `observation`."""
-    open_res = await ws_hub.call_rpc(
-        dev_id,
+    async def _call_dev_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if session is not None:
+            return await ws_hub.call_rpc(dev_id, method, params, session=session)
+        return await ws_hub.call_rpc(dev_id, method, params)
+
+    open_res = await _call_dev_rpc(
         "action.exec",
         {"action": {"type": "open_app", "package": WECHAT_PACKAGE, "clone_slot": clone_slot}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
     )
     _assert_action_ok(open_res, "open_app")
     await asyncio.sleep(0.9)
-    snap_raw = await ws_hub.call_rpc(
-        dev_id,
+    snap_raw = await _call_dev_rpc(
         "observe.snapshot",
         {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 100},
     )
@@ -1203,15 +1273,13 @@ async def open_wechat_and_handle_clone(
     obs_dict = obs if isinstance(obs, dict) else {}
     dual_tap = find_dual_app_choice(obs_dict, clone_slot=clone_slot)
     if dual_tap is not None:
-        tap_res = await ws_hub.call_rpc(
-            dev_id,
+        tap_res = await _call_dev_rpc(
             "action.exec",
             {"action": {"type": "tap", "x": dual_tap[0], "y": dual_tap[1]}, "executor": "auto", "fallback": "esp32", "humanize": "stealth"},
         )
         _assert_action_ok(tap_res, "select_dual_app")
         await asyncio.sleep(1.0)
-        snap_raw = await ws_hub.call_rpc(
-            dev_id,
+        snap_raw = await _call_dev_rpc(
             "observe.snapshot",
             {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 100},
         )
@@ -2423,46 +2491,55 @@ async def execute_idempotent_outbound_send(
     }
 
 
-def validate_reconcile_home_observation(
+def assert_reconcile_obs_source_and_isolation(
     obs: dict[str, Any] | None,
     *,
     sub: ServiceSubscription,
     ws_hub=None,
-    dev: Device | None = None,
-    expected_binding_version: int | None = None,
-    require_account_proof: bool = False,
 ) -> dict[str, Any]:
+    """Validates chooser/isolation/source consistency BEFORE empty-tree or open-app routing."""
     obs_dict = obs if isinstance(obs, dict) else {}
-    nodes = obs_dict.get("nodes")
-    if not isinstance(nodes, list) or len(nodes) == 0:
-        raise ValueError("RECONCILE_EMPTY_UI_TREE: 未采集到有效界面节点，无法确认微信主会话列表，保留待核对状态")
-
-    obs_pkg = str(obs_dict.get("pkg") or obs_dict.get("package") or "").strip()
-    if obs_pkg != WECHAT_PACKAGE:
-        raise ValueError(f"RECONCILE_WRONG_APP: 当前前台应用（{obs_pkg or 'unknown'}）不是微信主程序，无法确认未读状态")
-
-    if not is_wechat_home_list(obs_dict):
-        raise ValueError("RECONCILE_WRONG_SCREEN: 当前界面不是微信主会话列表页，无法确认未读状态")
-
     expected_slot = (sub.wechat_clone_slot or "primary").strip() or "primary"
     expected_wxid = (sub.wechat_id or "").strip()
     expected_wxname = (sub.wechat_account_name or "").strip()
     dev_id = (sub.bound_device_id or "").strip()
 
-    sess = ws_hub.get_session(dev_id) if (ws_hub is not None and dev_id) else None
-    raw_caps = list(sess.capabilities or []) if (sess is not None and sess.capabilities) else (
-        list(dev.capabilities or []) if (dev is not None and dev.capabilities) else []
-    )
-    cap_set = {str(c) for c in raw_caps}
+    win_source = str(obs_dict.get("wechat_window_source") or "").strip().lower()
+    block_code = str(obs_dict.get("block_error_code") or "").strip()
+    raw_iso = obs_dict.get("isolation_blocked")
+    isolation_blocked = raw_iso is True or (isinstance(raw_iso, str) and raw_iso.strip().lower() == "true")
+    obs_pkg = str(obs_dict.get("pkg") or obs_dict.get("package") or "").strip()
 
-    raw_slot = str(obs_dict.get("active_clone_slot") or obs_dict.get("clone_slot") or "").strip()
-    if not raw_slot and "android_user_id" in obs_dict:
-        try:
-            raw_slot = "clone" if int(obs_dict["android_user_id"]) > 0 else "primary"
-        except Exception:
-            raw_slot = ""
-    if ("wechat_clone_isolation" in cap_set or "dual_wechat_present" in cap_set) and not raw_slot:
-        raise ValueError("ACCOUNT_SLOT_MISSING: 设备开启分身隔离但快照缺少微信槽位标识，禁止假报复核成功")
+    if (
+        win_source == "dual_app_chooser"
+        or block_code in {"DUAL_APP_CHOOSER_VISIBLE", "DUAL_WECHAT_CHOOSER_BLOCKED"}
+        or is_system_dual_app_chooser(obs_dict, clone_slot=expected_slot)
+    ):
+        raise ValueError("DUAL_APP_CHOOSER_VISIBLE: 检测到系统分身选择器，无法确认当前已打开的可信主微信，保留待核对状态")
+
+    if win_source == "clone_b" or block_code in {"CLONE_SLOT_MISMATCH", "CLONE_WECHAT_BLOCKED", "WECHAT_CLONE_BLOCKED"}:
+        if ws_hub is not None and dev_id:
+            ws_hub.clear_wechat_verifications(dev_id)
+        raise ValueError("CLONE_SLOT_MISMATCH: 当前微信分身槽位与绑定槽位不符，禁止跨分身核对")
+
+    if block_code == "WECHAT_SOURCE_UNKNOWN" or win_source == "unknown":
+        raise ValueError("WECHAT_SOURCE_UNKNOWN: 检测到微信窗口来源不明，无法确认绑定主微信，保留待核对状态")
+
+    if block_code == "IN_APP_ACCOUNT_SWITCHED":
+        if ws_hub is not None and dev_id:
+            ws_hub.clear_wechat_verifications(dev_id)
+        raise ValueError("IN_APP_ACCOUNT_SWITCHED: 检测到应用内微信账号与绑定客服不符，已阻断未读核对")
+
+    if isolation_blocked:
+        raise ValueError("WECHAT_ISOLATION_BLOCKED: 当前设备处于微信隔离阻断状态，无法确认绑定主微信，保留待核对状态")
+
+    if win_source:
+        if win_source not in {"non_wechat", "dual_app_chooser", "primary_verified", "clone_b", "unknown"}:
+            raise ValueError("WECHAT_SOURCE_UNKNOWN: 检测到未知微信窗口来源标识，无法确认绑定主微信，保留待核对状态")
+        if win_source == "non_wechat" and obs_pkg == WECHAT_PACKAGE:
+            raise ValueError("WECHAT_SOURCE_UNKNOWN: 检测到微信窗口来源标识自相矛盾，保留待核对状态")
+        if win_source == "primary_verified" and obs_pkg != WECHAT_PACKAGE:
+            raise ValueError("WECHAT_SOURCE_UNKNOWN: 检测到微信窗口来源标识与前台应用不符，保留待核对状态")
 
     try:
         _assert_obs_matches_bound_wechat(
@@ -2482,10 +2559,53 @@ def validate_reconcile_home_observation(
     if expected_wxid and obs_v_wxid and obs_v_wxid != expected_wxid:
         if ws_hub is not None and dev_id:
             ws_hub.clear_wechat_verifications(dev_id)
-        raise ValueError(
-            f"IN_APP_ACCOUNT_SWITCHED: 检测到设备核验微信号（{obs_v_wxid}）与绑定客服（{expected_wxid}）不符，已阻断复核"
-        )
+        raise ValueError("IN_APP_ACCOUNT_SWITCHED: 检测到设备核验微信号与绑定客服不符，已阻断复核")
 
+    return obs_dict
+
+
+def validate_reconcile_home_observation(
+    obs: dict[str, Any] | None,
+    *,
+    sub: ServiceSubscription,
+    ws_hub=None,
+    dev: Device | None = None,
+    expected_binding_version: int | None = None,
+    require_account_proof: bool = False,
+) -> dict[str, Any]:
+    obs_dict = assert_reconcile_obs_source_and_isolation(obs, sub=sub, ws_hub=ws_hub)
+    nodes = obs_dict.get("nodes")
+    if not isinstance(nodes, list) or len(nodes) == 0:
+        raise ValueError("RECONCILE_EMPTY_UI_TREE: 未采集到有效界面节点，无法确认微信主会话列表，保留待核对状态")
+
+    expected_slot = (sub.wechat_clone_slot or "primary").strip() or "primary"
+    obs_pkg = str(obs_dict.get("pkg") or obs_dict.get("package") or "").strip()
+    if obs_pkg != WECHAT_PACKAGE:
+        raise ValueError("RECONCILE_WRONG_APP: 当前前台应用不是微信主程序，无法确认未读状态")
+
+    if not is_wechat_home_list(obs_dict):
+        raise ValueError("RECONCILE_WRONG_SCREEN: 当前界面不是微信主会话列表页，无法确认未读状态")
+
+    expected_wxid = (sub.wechat_id or "").strip()
+    expected_wxname = (sub.wechat_account_name or "").strip()
+    dev_id = (sub.bound_device_id or "").strip()
+
+    sess = ws_hub.get_session(dev_id) if (ws_hub is not None and dev_id) else None
+    raw_caps = list(sess.capabilities or []) if (sess is not None and sess.capabilities) else (
+        list(dev.capabilities or []) if (dev is not None and dev.capabilities) else []
+    )
+    cap_set = {str(c) for c in raw_caps}
+
+    raw_slot = str(obs_dict.get("active_clone_slot") or obs_dict.get("clone_slot") or obs_dict.get("wechat_clone_slot") or "").strip()
+    if not raw_slot and "android_user_id" in obs_dict and obs_dict["android_user_id"] is not None:
+        try:
+            raw_slot = "clone" if int(obs_dict["android_user_id"]) > 0 else "primary"
+        except Exception:
+            raw_slot = ""
+    if ("wechat_clone_isolation" in cap_set or "dual_wechat_present" in cap_set) and not raw_slot:
+        raise ValueError("ACCOUNT_SLOT_MISSING: 设备开启分身隔离但快照缺少微信槽位标识，禁止假报复核成功")
+
+    obs_v_wxid = str(obs_dict.get("verified_wechat_id") or "").strip()
     obs_wxid = str(obs_dict.get("logged_in_wechat_id") or "").strip()
     if require_account_proof and expected_wxid:
         has_obs_wxid = (obs_wxid == expected_wxid) or (obs_v_wxid == expected_wxid)
