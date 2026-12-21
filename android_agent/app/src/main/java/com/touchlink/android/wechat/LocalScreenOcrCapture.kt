@@ -1134,6 +1134,7 @@ object LocalScreenOcrCapture {
             val bubbleRgb: Int?,
         )
 
+        val menuRows = WeChatChatBackfillVerifier.meMenuRows(blocks)
         val metas = indexed.map { (origIdx, blk) ->
             val b = blk.boundsNorm
             val cy = (b[1] + b[3]) / 2
@@ -1143,7 +1144,11 @@ object LocalScreenOcrCapture {
             } else {
                 val canvas = sampleCanvasRgb(side, cy)
                 val bubble = if (canvas != null) sampleBubbleRgb(b, canvas) else null
-                LineColorMeta(origIdx, side, canvas, bubble)
+                // A full-width menu can have an arrow exactly at x=920. Require
+                // the same background well beyond the text, up to both margins.
+                val fullWidthMenu = bubble != null && blk in menuRows &&
+                    listOf(20, 555, 745, 890, 976).all { x -> rgbDist(readNorm(x, cy), bubble) <= 24 }
+                LineColorMeta(origIdx, side, canvas, if (fullWidthMenu) null else bubble)
             }
         }
 

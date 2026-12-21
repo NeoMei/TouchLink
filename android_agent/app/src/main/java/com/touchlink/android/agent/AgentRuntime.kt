@@ -7,6 +7,7 @@ import com.touchlink.android.ble.EspAgentBleClient
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.model.LogLine
 import com.touchlink.android.model.WsConnState
+import com.touchlink.android.wechat.VerificationReceipt
 import com.touchlink.android.wechat.LiveReceptionStatus
 import com.touchlink.android.wechat.LiveReceptionStepResult
 import com.touchlink.android.wechat.WeChatIsolationController
@@ -55,6 +56,13 @@ object AgentRuntime {
 
     private val _wechatContactDisplayName = MutableStateFlow("")
     val wechatContactDisplayName: StateFlow<String> = _wechatContactDisplayName.asStateFlow()
+
+    private val _lastVerificationReceipt = MutableStateFlow("")
+    val lastVerificationReceipt: StateFlow<String> = _lastVerificationReceipt.asStateFlow()
+
+    internal fun recordVerificationReceipt(receipt: VerificationReceipt) {
+        _lastVerificationReceipt.value = "${timeFmt.get()!!.format(Date())}  ${receipt.message}"
+    }
 
     private val _wechatContactVerifyStatus = MutableStateFlow("未核验联系人微信号")
     val wechatContactVerifyStatus: StateFlow<String> = _wechatContactVerifyStatus.asStateFlow()
@@ -153,6 +161,10 @@ object AgentRuntime {
     }
 
     fun setWechatManagedProfile(state: WeChatManagedProfileState) {
+        val old = _wechatManagedProfile.value
+        if (old.subscriptionId != state.subscriptionId || old.bindingVersion != state.bindingVersion ||
+            old.wechatId != state.wechatId || old.deviceId != state.deviceId || old.active != state.active
+        ) _lastVerificationReceipt.value = ""
         _wechatManagedProfile.value = state
     }
 
