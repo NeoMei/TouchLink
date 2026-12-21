@@ -355,7 +355,7 @@ class AgentForegroundService : Service() {
             withMediaProjection = capture.isActive(),
         )
         val verifiedLabel = if (AgentRuntime.wechatPrimaryVerified.value) {
-            "主微信已核验 · 打开对方资料页"
+            "主微信已核验 · 进目标私聊点核验"
         } else {
             "步骤1：请先在主微信打开「我」页"
         }

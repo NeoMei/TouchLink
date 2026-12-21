@@ -1897,7 +1897,7 @@ class WeChatLiveReceptionEngine(
             return guardDecision.errorCode.ifBlank { "WECHAT_PRIMARY_UNVERIFIED" } to "主微信账号尚未连续核验，请先在主微信「我」页确认身份后再继续"
         }
         if (!allowEmptyNodes && !WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)) {
-            return "A11Y_NODES_EMPTY" to "当前窗口无障碍内容不可读取，请确认已开启无障碍权限；也可在私聊点「接待」走本机识字基线"
+            return "A11Y_NODES_EMPTY" to "当前微信窗口文本受系统限制不可读（无需重开无障碍）；请在目标私聊点「核验」/「接待」并按次选主微信同意单次识字"
         }
         if (contactSession == null || contactSession.stableContactId.isBlank()) {
             return "CONTACT_UNVERIFIED" to "尚未核验当前聊天对方的微信号，请先打开对方个人资料页完成核验"
