@@ -3391,7 +3391,7 @@ async def send_wechat_cs_operator_relay_notice(
             kind=req.kind,
             text=req.text,
             client_request_id=req.client_request_id,
-            handle_code=req.handle_code,
+            handle_code=req.handle_code.strip(),
             deliver_to_device=req.deliver_to_device,
         )
     except ValueError as exc:

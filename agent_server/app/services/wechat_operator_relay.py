@@ -1112,7 +1112,7 @@ async def cancel_pending_relay_handle(
             .where(
                 WeChatCsOperatorMessage.subscription_id == sub.id,
                 WeChatCsOperatorMessage.direction == "outbound",
-                WeChatCsOperatorMessage.handle_code == row.handle_code,
+                func.trim(WeChatCsOperatorMessage.handle_code) == row.handle_code,
             )
             .limit(1)
         )
@@ -1125,7 +1125,7 @@ async def cancel_pending_relay_handle(
             select(WeChatCsOperatorCommand.id)
             .where(
                 WeChatCsOperatorCommand.subscription_id == sub.id,
-                WeChatCsOperatorCommand.handle_code == row.handle_code,
+                func.trim(WeChatCsOperatorCommand.handle_code) == row.handle_code,
             )
             .limit(1)
         )
@@ -2024,6 +2024,7 @@ async def send_restricted_operator_notice(
     Deduplicates by `(subscription_id, client_request_id)` BEFORE touching the device!
     """
     clean_req_id = (client_request_id or "").strip()
+    clean_hc = (handle_code or "").strip()
     if not clean_req_id:
         raise ValueError("CLIENT_REQUEST_ID_REQUIRED: 缺少幂等请求编号")
 
@@ -2057,10 +2058,11 @@ async def send_restricted_operator_notice(
                 "ok": existing.delivery_status in ("recorded", "ui_displayed"),
                 "idempotent_replay": True,
                 "id": existing.id,
-                "handle_code": existing.handle_code,
+                "handle_code": (existing.handle_code or "").strip(),
                 "text": existing.content_text,
                 "delivery_status": existing.delivery_status,
                 "error_code": str((existing.meta_json or {}).get("error_code") or ""),
+                "needs_review": existing.delivery_status == "needs_review",
             }
 
         if kind == "binding_test_notice":
@@ -2098,13 +2100,12 @@ async def send_restricted_operator_notice(
             target_display_name = cfg["operator_display_name"]
             target_op_id = cfg["operator_id"]
             pairing_id = ""
-            clean_hc = (handle_code or "").strip()
             if clean_hc:
                 hc_row = (
                     await session.execute(
                         select(WeChatCsRelaySession).where(
                             WeChatCsRelaySession.subscription_id == sub.id,
-                            WeChatCsRelaySession.handle_code == clean_hc,
+                            func.trim(WeChatCsRelaySession.handle_code) == clean_hc,
                         ).limit(1)
                     )
                 ).scalar_one_or_none()
@@ -2116,7 +2117,7 @@ async def send_restricted_operator_notice(
         ws_hub,
         sub=sub,
         operator_id=target_op_id,
-        handle_code=handle_code,
+        handle_code=clean_hc,
         text=text,
         deliver_to_device=deliver_to_device,
         receipt_source_msg_id=clean_req_id,
@@ -2125,7 +2126,7 @@ async def send_restricted_operator_notice(
         expected_relay_binding_version=int(cfg["relay_binding_version"]),
         expected_device_id=(sub.bound_device_id or "").strip(),
         allow_device_verified_pairing=(kind == "binding_test_notice"),
-        reject_cancelled_pending=(kind in ("handoff_notice", "customer_followup") and bool((handle_code or "").strip())),
+        reject_cancelled_pending=(kind in ("handoff_notice", "customer_followup") and bool(clean_hc)),
     )
     if pairing_id:
         async with db.session_factory() as session:
@@ -2325,11 +2326,12 @@ async def _check_operator_receipt_guard(
     if expected_device_id and (fresh_sub.bound_device_id or "").strip() != expected_device_id.strip():
         return "DEVICE_MISMATCH", {}
     if reject_cancelled_pending and (handle_code or "").strip():
+        clean_guard_hc = handle_code.strip()
         hc_row = (
             await session.execute(
                 select(WeChatCsRelaySession).where(
                     WeChatCsRelaySession.subscription_id == fresh_sub.id,
-                    WeChatCsRelaySession.handle_code == handle_code.strip(),
+                    func.trim(WeChatCsRelaySession.handle_code) == clean_guard_hc,
                 ).limit(1)
             )
         ).scalar_one_or_none()
@@ -2564,6 +2566,7 @@ async def send_operator_receipt(
     device ownership/online state, idempotency, and customer-name collision BEFORE sending.
     """
     clean_src = (receipt_source_msg_id or "").strip()
+    clean_handle = (handle_code or "").strip()
     redacted = redact_sensitive_text(text)
     digest = normalize_message_digest(text)
 
@@ -2586,7 +2589,7 @@ async def send_operator_receipt(
                 if existing is not None:
                     return {
                         "id": existing.id,
-                        "handle_code": existing.handle_code,
+                        "handle_code": (existing.handle_code or "").strip(),
                         "text": existing.content_text,
                         "delivery_status": existing.delivery_status,
                         "error_code": str((existing.meta_json or {}).get("error_code") or ""),
@@ -2619,7 +2622,7 @@ async def send_operator_receipt(
                     expected_relay_binding_version=expected_relay_binding_version,
                     expected_device_id=expected_device_id,
                     allow_device_verified_pairing=allow_device_verified_pairing,
-                    handle_code=handle_code,
+                    handle_code=clean_handle,
                     reject_cancelled_pending=reject_cancelled_pending,
                 )
             if guard_err:
@@ -2663,12 +2666,12 @@ async def send_operator_receipt(
                             expected_device_id=eff_expected_dev,
                             allow_device_verified_pairing=allow_device_verified_pairing,
                             expected_pairing_id=eff_expected_pairing_id,
-                            handle_code=handle_code,
+                            handle_code=clean_handle,
                             reject_cancelled_pending=reject_cancelled_pending,
                         )
 
                 try:
-                    async with device_exec_lock.serial_hold(dev_id, f"op_receipt:{sub.id}:{handle_code or 'sys'}"):
+                    async with device_exec_lock.serial_hold(dev_id, f"op_receipt:{sub.id}:{clean_handle or 'sys'}"):
                         pre_open_err, pre_open_ctx = await _recheck_receipt_guard()
                         if pre_open_err:
                             delivery_status = "failed"
@@ -2900,7 +2903,7 @@ async def send_operator_receipt(
                                     user_id=sub.user_id,
                                     direction="outbound",
                                     operator_id=operator_id,
-                                    handle_code=handle_code,
+                                    handle_code=clean_handle,
                                     source_msg_id=clean_src,
                                     message_digest=digest,
                                     content_text=redacted,
@@ -2933,10 +2936,10 @@ async def send_operator_receipt(
             meta_payload["needs_review"] = True
             meta_payload["draft_detected"] = True
 
-        if reject_cancelled_pending and (handle_code or "").strip():
+        if reject_cancelled_pending and clean_handle:
             from contextlib import nullcontext
 
-            clean_hc = handle_code.strip()
+            clean_hc = clean_handle
             dialect = db.engine.dialect.name
             hc_lock = issue_relay_handle_serial_lock(f"{id(db)}:{sub.id}") if dialect == "sqlite" else nullcontext()
             async with hc_lock:
@@ -2955,7 +2958,7 @@ async def send_operator_receipt(
                         select(WeChatCsRelaySession)
                         .where(
                             WeChatCsRelaySession.subscription_id == sub.id,
-                            WeChatCsRelaySession.handle_code == clean_hc,
+                            func.trim(WeChatCsRelaySession.handle_code) == clean_hc,
                         )
                         .execution_options(populate_existing=True)
                         .limit(1)
@@ -2970,7 +2973,7 @@ async def send_operator_receipt(
                         user_id=sub.user_id,
                         direction="outbound",
                         operator_id=operator_id,
-                        handle_code=handle_code,
+                        handle_code=clean_handle,
                         source_msg_id=clean_src,
                         message_digest=digest,
                         content_text=redacted,
@@ -2981,7 +2984,7 @@ async def send_operator_receipt(
                     await session.commit()
                     return {
                         "id": msg.id,
-                        "handle_code": handle_code,
+                        "handle_code": clean_handle,
                         "text": redacted,
                         "delivery_status": delivery_status,
                         "error_code": error_code,
@@ -2995,7 +2998,7 @@ async def send_operator_receipt(
                 user_id=sub.user_id,
                 direction="outbound",
                 operator_id=operator_id,
-                handle_code=handle_code,
+                handle_code=clean_handle,
                 source_msg_id=clean_src,
                 message_digest=digest,
                 content_text=redacted,
@@ -3006,7 +3009,7 @@ async def send_operator_receipt(
             await session.commit()
             return {
                 "id": msg.id,
-                "handle_code": handle_code,
+                "handle_code": clean_handle,
                 "text": redacted,
                 "delivery_status": delivery_status,
                 "error_code": error_code,
