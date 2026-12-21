@@ -40,6 +40,8 @@ from app.services.wechat_cs_engine import (
     AmbiguousCustomerError,
     CustomerIdentityConflictError,
     get_or_create_customer,
+    is_valid_wechat_id,
+    parse_customer_ref,
     record_audit_log,
     redact_sensitive_text,
 )
@@ -198,6 +200,31 @@ def serialize_relay_session(row: WeChatCsRelaySession) -> dict[str, Any]:
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
         "closed_at": row.closed_at.isoformat() if row.closed_at else None,
     }
+
+
+def serialize_issued_relay_handle(
+    row: WeChatCsRelaySession,
+    *,
+    sub: ServiceSubscription,
+    cust: WeChatCsCustomer | None,
+) -> dict[str, Any]:
+    """Serializes an issued relay handle enriched with verified DB customer identity and bound_device_id."""
+    payload = serialize_relay_session(row)
+    actual_bv = int(getattr(sub, "binding_version", 1) or 1)
+    cust_stable = (getattr(cust, "stable_contact_id", "") or "").strip() if cust is not None else ""
+    cust_stable_bv = int(getattr(cust, "stable_contact_binding_version", 0) or 0) if cust is not None else 0
+    is_verified_stable = bool(
+        cust is not None
+        and getattr(cust, "stable_contact_verified", False)
+        and cust_stable
+        and cust_stable_bv == actual_bv
+    )
+    payload["bound_device_id"] = (getattr(sub, "bound_device_id", "") or "").strip()
+    payload["stable_contact_id"] = cust_stable if is_verified_stable else ""
+    payload["stable_contact_verified"] = is_verified_stable
+    payload["stable_contact_binding_version"] = cust_stable_bv if is_verified_stable else 0
+    payload["customer_ref"] = f"stable:{cust_stable}" if is_verified_stable else ""
+    return payload
 
 
 def serialize_operator_command(row: WeChatCsOperatorCommand) -> dict[str, Any]:
@@ -554,6 +581,49 @@ async def update_operator_relay_config(
     return updated, binding_changed, invalidated
 
 
+async def _resolve_verified_customer_by_stable_id(
+    session: AsyncSession,
+    *,
+    sub: ServiceSubscription,
+    target_stable: str,
+    customer_name: str = "",
+) -> WeChatCsCustomer:
+    rows = list(
+        (
+            await session.execute(
+                select(WeChatCsCustomer).where(
+                    WeChatCsCustomer.subscription_id == sub.id,
+                    WeChatCsCustomer.stable_contact_id == target_stable,
+                )
+            )
+        ).scalars().all()
+    )
+    if len(rows) > 1:
+        raise ValueError(f"AMBIGUOUS_CUSTOMER: 存在多条微信号为 {target_stable} 的客户记录")
+    if not rows:
+        raise ValueError(
+            "CUSTOMER_IDENTITY_UNVERIFIED: 未找到当前绑定下已核实该稳定微信号的客户记录，不可回落昵称或新建未核验客户"
+        )
+    cust = rows[0]
+    actual_bv = int(sub.binding_version or 1)
+    if not bool(getattr(cust, "stable_contact_verified", False)):
+        raise ValueError("CUSTOMER_IDENTITY_UNVERIFIED: 目标客户稳定身份尚未通过真机核验，禁止按稳定标识签发")
+    cust_bv = int(getattr(cust, "stable_contact_binding_version", 0) or 0)
+    if cust_bv != actual_bv:
+        raise ValueError(
+            f"CUSTOMER_BINDING_VERSION_MISMATCH: 客户身份核验版本(v{cust_bv})与当前账号绑定版本(v{actual_bv})不一致，请重新核验"
+        )
+    cust_key = (getattr(cust, "customer_key", "") or "").strip()
+    if cust_key and cust_key != f"wxid:{target_stable}":
+        raise ValueError("CUSTOMER_IDENTITY_CONFLICT: 客户稳定标识记录不一致")
+    cname = (customer_name or "").strip()
+    if cname and cust.customer_name.strip().lower() != cname.lower():
+        raise ValueError(
+            f"CUSTOMER_TARGET_MISMATCH: 目标名称「{cname}」与微信号 {target_stable} 已核实客户「{cust.customer_name}」不符"
+        )
+    return cust
+
+
 async def issue_relay_handle(
     session: AsyncSession,
     *,
@@ -567,6 +637,9 @@ async def issue_relay_handle(
     client_request_id: str = "",
     pause_customer: bool = False,
     reason: str = "",
+    expected_binding_version: int | None = None,
+    expected_device_id: str | None = None,
+    expected_relay_binding_version: int | None = None,
 ) -> WeChatCsRelaySession:
     """
     Issues a fresh, monotonic, never-reused short-code handle (e.g. `037`) for one
@@ -590,11 +663,29 @@ async def issue_relay_handle(
         raise ValueError("SUBSCRIPTION_NOT_FOUND: 客服订阅不存在")
     sub = locked_sub
 
+    actual_bv = int(sub.binding_version or 1)
+    actual_device_id = (sub.bound_device_id or "").strip()
+    cfg = get_operator_relay_config(sub)
+    actual_relay_bv = int(cfg["relay_binding_version"])
+
+    if expected_binding_version is not None and actual_bv != int(expected_binding_version):
+        raise ValueError(
+            f"BINDING_VERSION_MISMATCH: 账号绑定版本已变更（期望 v{expected_binding_version}，当前 v{actual_bv}）"
+        )
+    if expected_device_id is not None and actual_device_id != expected_device_id.strip():
+        raise ValueError(
+            f"DEVICE_MISMATCH: 绑定设备已变更（期望 {expected_device_id.strip() or '(空)'}，当前 {actual_device_id or '(空)'}）"
+        )
+    if expected_relay_binding_version is not None and actual_relay_bv != int(expected_relay_binding_version):
+        raise ValueError(
+            f"RELAY_BINDING_MISMATCH: 客户经理绑定版本已变更（期望 v{expected_relay_binding_version}，当前 v{actual_relay_bv}）"
+        )
+
+    now = utcnow()
     exp_sub = _as_utc(sub.expires_at)
-    if sub.status != "active" or (exp_sub is not None and exp_sub < utcnow()):
+    if sub.status != "active" or (exp_sub is not None and exp_sub < now):
         raise ValueError("SUBSCRIPTION_INACTIVE: 当前客服订阅已暂停或过期")
 
-    cfg = get_operator_relay_config(sub)
     if not cfg["enabled"]:
         raise ValueError("OPERATOR_RELAY_DISABLED: 人工微信中继功能默认关闭")
     if cfg["binding_state"] != "bound" or not cfg["operator_id"]:
@@ -605,29 +696,110 @@ async def issue_relay_handle(
     if eff_conf == "simulated" and (not cfg["allow_simulated_identity"] or settings.is_prod):
         raise ValueError("SIMULATED_IDENTITY_FORBIDDEN: 模拟身份仅可在显式隔离测试环境使用")
 
+    try:
+        ref_stable = parse_customer_ref(customer_ref)
+        clean_stable = (stable_contact_id or "").strip()
+        if clean_stable and not is_valid_wechat_id(clean_stable):
+            raise CustomerIdentityConflictError("INVALID_STABLE_CONTACT_ID: stable_contact_id 格式无效")
+        if ref_stable and clean_stable and ref_stable != clean_stable:
+            raise CustomerIdentityConflictError("CUSTOMER_REF_MISMATCH: customer_ref 与 stable_contact_id 不一致")
+    except CustomerIdentityConflictError as exc:
+        raise ValueError(str(exc)) from exc
+
+    target_stable = ref_stable or clean_stable
+    cname = (customer_name or "").strip()
+
     clean_req_id = (client_request_id or "").strip()
     if clean_req_id:
         existing = (
             await session.execute(
-                select(WeChatCsRelaySession).where(
+                select(WeChatCsRelaySession)
+                .where(
                     WeChatCsRelaySession.subscription_id == sub.id,
                     WeChatCsRelaySession.client_request_id == clean_req_id,
-                ).limit(1)
+                )
+                .order_by(WeChatCsRelaySession.round_seq.desc())
+                .limit(1)
             )
         ).scalar_one_or_none()
         if existing is not None:
+            if (
+                int(existing.binding_version or 1) != actual_bv
+                or int(existing.relay_binding_version or 1) != actual_relay_bv
+                or (existing.operator_id or "") != cfg["operator_id"]
+            ):
+                raise ValueError(
+                    "STALE_IDEMPOTENCY_HANDLE: 原短号对应的账号或客户经理绑定已变更，请使用新的 client_request_id 重新签发"
+                )
+            exp_handle = _as_utc(existing.expires_at)
+            if existing.status not in ("pending_takeover", "active_takeover") or (
+                exp_handle is not None and exp_handle < now
+            ):
+                raise ValueError(
+                    "STALE_IDEMPOTENCY_HANDLE: 原短号已交还、过期或已失效，不可再作为有效签发返回"
+                )
+            existing_cust = await session.get(WeChatCsCustomer, existing.customer_id)
+            if existing_cust is None or existing_cust.subscription_id != sub.id:
+                raise ValueError("IDEMPOTENCY_TARGET_CONFLICT: 原短号关联客户记录不存在或归属异常")
+            if existing.status == "active_takeover":
+                if (
+                    not existing_cust.human_takeover
+                    or (existing_cust.assigned_owner or "").strip() != f"human:{cfg['operator_id']}"
+                    or int(existing.takeover_version or 0) != int(existing_cust.takeover_version or 0)
+                ):
+                    raise ValueError("STALE_IDEMPOTENCY_HANDLE: 原短号接管状态已变更或已交还，不可继续返回")
+            if target_stable:
+                verified_cust = await _resolve_verified_customer_by_stable_id(
+                    session,
+                    sub=sub,
+                    target_stable=target_stable,
+                    customer_name=cname,
+                )
+                if verified_cust.id != existing.customer_id:
+                    raise ValueError("IDEMPOTENCY_CONFLICT: client_request_id 已被其他客户占用，禁止复用")
+            else:
+                if cname and existing_cust.customer_name.strip().lower() != cname.lower():
+                    raise ValueError("IDEMPOTENCY_CONFLICT: client_request_id 已被其他客户占用，禁止复用")
+                dup_cust, match_cnt = await check_duplicate_customer_name(
+                    session, subscription_id=sub.id, customer_name=existing_cust.customer_name
+                )
+                if dup_cust:
+                    raise ValueError(
+                        f"AMBIGUOUS_CUSTOMER: 存在 {match_cnt} 位同名客户「{existing_cust.customer_name}」，禁止按昵称复用短号，请使用 customer_ref='stable:'+微信号"
+                    )
             return existing
 
     try:
-        if pause_customer:
+        if target_stable:
+            cust = await _resolve_verified_customer_by_stable_id(
+                session,
+                sub=sub,
+                target_stable=target_stable,
+                customer_name=cname,
+            )
+            if is_group and not cust.is_group:
+                cust.is_group = True
+            if pause_customer:
+                from app.services.wechat_cs_channel import apply_customer_takeover_or_release
+
+                cust, _, _ = await apply_customer_takeover_or_release(
+                    session,
+                    sub=sub,
+                    customer_id=cust.id,
+                    customer_name=cust.customer_name,
+                    enabled=True,
+                    reason=reason.strip() or "转交客户经理处理（等待接管）",
+                    operator=cfg["operator_id"],
+                    actor="external_agent",
+                    is_group=bool(cust.is_group),
+                )
+        elif pause_customer:
             from app.services.wechat_cs_channel import apply_customer_takeover_or_release
 
             cust, _, _ = await apply_customer_takeover_or_release(
                 session,
                 sub=sub,
-                customer_name=customer_name,
-                stable_contact_id=stable_contact_id,
-                customer_ref=customer_ref,
+                customer_name=cname,
                 enabled=True,
                 reason=reason.strip() or "转交客户经理处理（等待接管）",
                 operator=cfg["operator_id"],
@@ -638,9 +810,7 @@ async def issue_relay_handle(
             cust = await get_or_create_customer(
                 session,
                 sub=sub,
-                customer_name=customer_name,
-                stable_contact_id=stable_contact_id,
-                customer_ref=customer_ref,
+                customer_name=cname,
                 is_group=is_group,
             )
     except (AmbiguousCustomerError, CustomerIdentityConflictError) as exc:
@@ -659,7 +829,6 @@ async def issue_relay_handle(
 
     handle_code = f"{next_seq:03d}"
     eff_ttl = max(60, int(ttl_sec if ttl_sec is not None else cfg["default_handle_ttl_sec"]))
-    now = utcnow()
     row = WeChatCsRelaySession(
         subscription_id=sub.id,
         user_id=sub.user_id,
@@ -669,8 +838,8 @@ async def issue_relay_handle(
         customer_id=cust.id,
         customer_name=cust.customer_name,
         operator_id=cfg["operator_id"],
-        binding_version=int(sub.binding_version or 1),
-        relay_binding_version=int(cfg["relay_binding_version"]),
+        binding_version=actual_bv,
+        relay_binding_version=actual_relay_bv,
         takeover_version=int(cust.takeover_version or 0),
         status="pending_takeover",
         identity_confidence=eff_conf,
