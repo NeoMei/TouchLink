@@ -540,4 +540,35 @@ class FloatingOverlayCoordinatorTest {
         )!!
         assertEquals("屏幕帧解码失败，请重试", bareDecode.subtitle)
     }
+
+    @Test
+    fun a11yNodesEmptyGuidesOneShotOcrWithoutMisleadingToggleAndPreservesA11yDisabled() {
+        val coordinator = FloatingOverlayCoordinator()
+
+        val bareEmpty = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "A11Y_NODES_EMPTY",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("界面文本受限，改用单次识字", bareEmpty.subtitle)
+        assertFalse(bareEmpty.subtitle.contains("开启无障碍"))
+
+        val withDetailEmpty = coordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = "A11Y_NODES_EMPTY: 当前微信窗口无障碍节点为空（一加 Android 16 常见系统限制）",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("界面文本受限，改用单次识字", withDetailEmpty.subtitle)
+        assertFalse(withDetailEmpty.subtitle.contains("开启无障碍"))
+
+        val a11yDisabled = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "A11Y_DISABLED",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("请开启无障碍服务", a11yDisabled.subtitle)
+    }
 }

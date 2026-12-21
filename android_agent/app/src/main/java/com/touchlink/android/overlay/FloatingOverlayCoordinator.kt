@@ -222,6 +222,10 @@ class FloatingOverlayCoordinator {
             return "请确认单次识别"
         }
 
+        if (code == "A11Y_NODES_EMPTY" || body.contains("无障碍节点为空") || body.contains("节点不可读")) {
+            return "界面文本受限，改用单次识字"
+        }
+
         return null
     }
 
@@ -373,7 +377,7 @@ class FloatingOverlayCoordinator {
             "OCR_ME_TAB_NOT_FOUND" to "请打开主微信我页",
             "SCREEN_LOCKED" to "请先解锁屏幕",
             "A11Y_DISABLED" to "请开启无障碍服务",
-            "A11Y_NODES_EMPTY" to "请开启无障碍服务",
+            "A11Y_NODES_EMPTY" to "界面文本受限，改用单次识字",
             "A11Y_OFF" to "请开启无障碍服务",
             "WS_OFFLINE" to "服务未连接，请先上线",
             "SERVER_ACK_TIMEOUT" to "服务暂未响应，请重试",
