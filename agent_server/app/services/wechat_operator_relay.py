@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import hashlib
 import logging
 import re
 import secrets
 import unicodedata
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -93,26 +94,43 @@ _HISTORY_GAP_LABELS: dict[str, str] = {
     "older_events_beyond_window": "超窗旧记录",
 }
 _RECEIPT_LOCKS: dict[str, asyncio.Lock] = {}
-_ISSUE_HANDLE_LOCKS: dict[str, asyncio.Lock] = {}
-_HELD_SUBSCRIPTION_LOCKS: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
-    "_held_subscription_locks",
-    default=frozenset(),
+@dataclass
+class _SerialLockState:
+    lock: asyncio.Lock
+    owner_task: asyncio.Task[Any] | None = None
+    depth: int = 0
+
+
+_ISSUE_HANDLE_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _SerialLockState]] = (
+    weakref.WeakKeyDictionary()
 )
 
 
 @asynccontextmanager
 async def issue_relay_handle_serial_lock(subscription_key: str):
-    held = _HELD_SUBSCRIPTION_LOCKS.get()
-    if subscription_key in held:
-        yield
-        return
-    lock = _ISSUE_HANDLE_LOCKS.setdefault(subscription_key, asyncio.Lock())
-    async with lock:
-        token = _HELD_SUBSCRIPTION_LOCKS.set(held | {subscription_key})
+    """Serialize per-subscription operations while allowing reentrancy only within the owning task."""
+    loop = asyncio.get_running_loop()
+    loop_locks = _ISSUE_HANDLE_LOCKS.setdefault(loop, {})
+    state = loop_locks.get(subscription_key)
+    if state is None:
+        state = _SerialLockState(lock=asyncio.Lock())
+        loop_locks[subscription_key] = state
+    current_task = asyncio.current_task()
+    if current_task is not None and state.owner_task is current_task:
+        state.depth += 1
         try:
             yield
         finally:
-            _HELD_SUBSCRIPTION_LOCKS.reset(token)
+            state.depth -= 1
+        return
+    async with state.lock:
+        state.owner_task = current_task
+        state.depth = 1
+        try:
+            yield
+        finally:
+            state.depth = 0
+            state.owner_task = None
 
 
 @asynccontextmanager

@@ -1726,3 +1726,121 @@ async def test_operator_receipt_redacted_12digit_name_budget_and_history_paginat
             assert db_handle is not None and db_handle.customer_name == raw_name
     finally:
         await phone.detach()
+
+
+@pytest.mark.asyncio
+async def test_issue_relay_handle_serial_lock_task_reentrancy_and_isolation():
+    from app.services.wechat_operator_relay import issue_relay_handle_serial_lock as serial
+
+    # 1. Same task reentrant + child task via create_task waits + different subscription runs in parallel
+    child_entered = asyncio.Event()
+    other_entered = asyncio.Event()
+    nested_entered = False
+    nested_exc_caught = False
+
+    async def same_sub_contender() -> None:
+        async with serial("sub_alpha"):
+            child_entered.set()
+
+    async def other_sub_worker() -> None:
+        async with serial("sub_beta"):
+            other_entered.set()
+
+    async with serial("sub_alpha"):
+        async with serial("sub_alpha"):
+            nested_entered = True
+        try:
+            async with serial("sub_alpha"):
+                raise ValueError("inner_boom")
+        except ValueError:
+            nested_exc_caught = True
+
+        child_task = asyncio.create_task(same_sub_contender())
+        other_task = asyncio.create_task(other_sub_worker())
+        await asyncio.sleep(0.05)
+
+        # Child task MUST NOT inherit parent's lock; other subscription MUST proceed in parallel
+        assert nested_entered is True
+        assert nested_exc_caught is True
+        assert not child_entered.is_set()
+        assert other_entered.is_set()
+
+    await asyncio.wait_for(child_task, timeout=1.0)
+    await asyncio.wait_for(other_task, timeout=1.0)
+    assert child_entered.is_set()
+
+    # 2. Holder exception releases lock for waiting task
+    after_exc_entered = asyncio.Event()
+
+    async def failing_holder() -> None:
+        async with serial("sub_exc"):
+            await asyncio.sleep(0.02)
+            raise RuntimeError("holder_failed")
+
+    async def waiter_after_exc() -> None:
+        async with serial("sub_exc"):
+            after_exc_entered.set()
+
+    h_exc = asyncio.create_task(failing_holder())
+    await asyncio.sleep(0.005)
+    w_exc = asyncio.create_task(waiter_after_exc())
+    with pytest.raises(RuntimeError, match="holder_failed"):
+        await h_exc
+    await asyncio.wait_for(w_exc, timeout=1.0)
+    assert after_exc_entered.is_set()
+
+    # 3. Holder cancellation releases lock; waiter cancellation does not corrupt ownership
+    holder_entered = asyncio.Event()
+    waiter_entered = asyncio.Event()
+    final_entered = asyncio.Event()
+
+    async def cancellable_holder() -> None:
+        async with serial("sub_cancel"):
+            holder_entered.set()
+            await asyncio.sleep(5.0)
+
+    async def cancellable_waiter() -> None:
+        async with serial("sub_cancel"):
+            waiter_entered.set()
+
+    async def final_waiter() -> None:
+        async with serial("sub_cancel"):
+            final_entered.set()
+
+    h_can = asyncio.create_task(cancellable_holder())
+    await asyncio.wait_for(holder_entered.wait(), timeout=1.0)
+    w_can = asyncio.create_task(cancellable_waiter())
+    await asyncio.sleep(0.02)
+    w_can.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await w_can
+    assert not waiter_entered.is_set()
+
+    h_can.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await h_can
+
+    w_final = asyncio.create_task(final_waiter())
+    await asyncio.wait_for(w_final, timeout=1.0)
+    assert final_entered.is_set()
+
+
+def test_issue_relay_handle_serial_lock_across_event_loops():
+    from app.services.wechat_operator_relay import issue_relay_handle_serial_lock as serial
+
+    async def _run_contended() -> None:
+        entered = asyncio.Event()
+
+        async def _contender() -> None:
+            async with serial("sub_loop_reuse"):
+                entered.set()
+
+        async with serial("sub_loop_reuse"):
+            t = asyncio.create_task(_contender())
+            await asyncio.sleep(0.02)
+            assert not entered.is_set()
+        await asyncio.wait_for(t, timeout=1.0)
+        assert entered.is_set()
+
+    asyncio.run(_run_contended())
+    asyncio.run(_run_contended())
