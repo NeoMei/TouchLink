@@ -3765,17 +3765,6 @@ class WeChatGuardEngine(
     ): FilteredObservationResult {
         val out = JSONObject(rawEnvelope.toString())
 
-        if (decision.source == WeChatWindowSource.NON_WECHAT) {
-            out.put("wechat_window_source", decision.source.wire)
-            out.put("isolation_blocked", false)
-            return FilteredObservationResult(
-                decision = decision,
-                envelope = out,
-                screenshotB64 = rawScreenshotB64,
-                screenshotBlocked = out.optBoolean("screenshot_blocked", false),
-            )
-        }
-
         if (!decision.allowed) {
             out.put("activity", "")
             out.put("ime_visible", false)
@@ -3816,6 +3805,17 @@ class WeChatGuardEngine(
                 envelope = out,
                 screenshotB64 = null,
                 screenshotBlocked = true,
+            )
+        }
+
+        if (decision.source == WeChatWindowSource.NON_WECHAT) {
+            out.put("wechat_window_source", decision.source.wire)
+            out.put("isolation_blocked", false)
+            return FilteredObservationResult(
+                decision = decision,
+                envelope = out,
+                screenshotB64 = rawScreenshotB64,
+                screenshotBlocked = out.optBoolean("screenshot_blocked", false),
             )
         }
 
@@ -4133,6 +4133,11 @@ class WeChatGuardEngine(
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
                 visible = visibleWindows,
             )
+            // Single unreadable window may be a legitimate WeChat activity transition;
+            // multi-window / WeChat+overlay combinations must terminate active continuity immediately.
+            if (visibleWindows.size > 1 || wechatWindows.size > 1) {
+                invalidateContinuityVerificationLocked(bumpEpoch = true)
+            }
             clearPrimaryVerificationLocked()
             if (wechatWindows.isNotEmpty()) currentPkg = WECHAT_PACKAGE
             currentSource = WeChatWindowSource.UNKNOWN
@@ -4152,6 +4157,7 @@ class WeChatGuardEngine(
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
                 visible = visibleWindows,
             )
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             currentPkg = WECHAT_PACKAGE
             currentSource = WeChatWindowSource.UNKNOWN
@@ -4171,6 +4177,7 @@ class WeChatGuardEngine(
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
                 visible = visibleWindows,
             )
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
             currentPkg = WECHAT_PACKAGE
             currentSource = WeChatWindowSource.UNKNOWN
