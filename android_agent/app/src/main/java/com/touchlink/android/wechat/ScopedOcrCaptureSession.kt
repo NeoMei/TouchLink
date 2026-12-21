@@ -54,37 +54,42 @@ object ScopedMediaProjectionConsentHelper {
     }
 }
 
+/** Monotonic-elapsed-time consent prompt proof; timing fields live strictly in elapsedRealtime ms domain (never wall-clock epoch ms). */
 data class ScopedConsentPromptEvidence(
     val promptSeq: Long, val flowId: String, val epoch: Long, val subscriptionId: String, val bindingVersion: Int?,
-    val apiLevel: Int, val registeredAtMs: Long, val userChoiceConfigUsed: Boolean, val selectorObservedAtMs: Long,
-    val selectorActivity: String, val selectorBackedOut: Boolean, val consentCompletedAtMs: Long, val consentResultOk: Boolean,
+    val apiLevel: Int, val registeredElapsedMs: Long, val userChoiceConfigUsed: Boolean, val selectorObservedElapsedMs: Long,
+    val selectorActivity: String, val selectorBackedOut: Boolean, val consentCompletedElapsedMs: Long, val consentResultOk: Boolean,
 ) {
+    val consentDurationMs: Long
+        get() = if (consentCompletedElapsedMs >= registeredElapsedMs) consentCompletedElapsedMs - registeredElapsedMs else -1L
+
     fun isValidForSession(config: ScopedOcrCaptureConfig): Boolean =
         apiLevel >= ScopedMediaProjectionConsentHelper.MIN_SCOPED_API_LEVEL &&
             userChoiceConfigUsed && !selectorBackedOut && consentResultOk &&
             selectorActivity == ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY &&
-            registeredAtMs > 0L && selectorObservedAtMs >= registeredAtMs && consentCompletedAtMs >= selectorObservedAtMs &&
-            (consentCompletedAtMs - registeredAtMs) <= MAX_CONSENT_DURATION_MS &&
+            registeredElapsedMs > 0L && selectorObservedElapsedMs >= registeredElapsedMs &&
+            consentCompletedElapsedMs >= selectorObservedElapsedMs &&
+            (consentCompletedElapsedMs - registeredElapsedMs) <= MAX_CONSENT_DURATION_MS &&
             flowId.isNotBlank() && flowId == config.flowId && epoch >= 0L && epoch == config.epoch &&
             subscriptionId.isNotBlank() && subscriptionId == config.subscriptionId.trim() &&
             (bindingVersion ?: -1) > 0 && bindingVersion == config.bindingVersion
 
     override fun toString(): String =
         "ScopedConsentPromptEvidence(seq=$promptSeq, flowId=$flowId, epoch=$epoch, sub=$subscriptionId, " +
-            "ver=$bindingVersion, api=$apiLevel, userChoice=$userChoiceConfigUsed, selectorAt=$selectorObservedAtMs, backedOut=$selectorBackedOut, resultOk=$consentResultOk)"
+            "ver=$bindingVersion, api=$apiLevel, userChoice=$userChoiceConfigUsed, durationMs=$consentDurationMs, backedOut=$selectorBackedOut, resultOk=$consentResultOk)"
 
     companion object {
         const val MAX_CONSENT_DURATION_MS = 60_000L
     }
 }
 
-/** Tracks whether the current consent prompt opened and completed the system single-app selector without backing out or timing out. */
-class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { System.currentTimeMillis() }) {
+/** Tracks whether the current consent prompt opened and completed the system single-app selector using monotonic elapsed ms. */
+class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { SystemClock.elapsedRealtime() }) {
     private val lock = Any()
     private var seq = 0L; private var active = false; private var flowId = ""; private var epoch = -1L
     private var subscriptionId = ""; private var bindingVersion: Int? = null; private var apiLevel = 0
-    private var registeredAtMs = -1L; private var lastEventAtMs = -1L; private var userChoiceConfigUsed = false
-    private var selectorObservedAtMs = -1L; private var selectorActivity = ""; private var backedOut = false
+    private var registeredElapsedMs = -1L; private var lastEventElapsedMs = -1L; private var userChoiceConfigUsed = false
+    private var selectorObservedElapsedMs = -1L; private var selectorActivity = ""; private var backedOut = false
 
     fun beginPrompt(
         flowId: String, epoch: Long, subscriptionId: String, bindingVersion: Int?,
@@ -94,8 +99,8 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { System.cu
         active = apiLevel >= ScopedMediaProjectionConsentHelper.MIN_SCOPED_API_LEVEL &&
             flowId.isNotBlank() && epoch >= 0L && subscriptionId.isNotBlank() && (bindingVersion ?: -1) > 0 && nowMs > 0L
         this.flowId = flowId.trim(); this.epoch = epoch; this.subscriptionId = subscriptionId.trim()
-        this.bindingVersion = bindingVersion; this.apiLevel = apiLevel; this.registeredAtMs = nowMs; this.lastEventAtMs = nowMs
-        this.userChoiceConfigUsed = false; this.selectorObservedAtMs = -1L; this.selectorActivity = ""; this.backedOut = !active; seq
+        this.bindingVersion = bindingVersion; this.apiLevel = apiLevel; this.registeredElapsedMs = nowMs; this.lastEventElapsedMs = nowMs
+        this.userChoiceConfigUsed = false; this.selectorObservedElapsedMs = -1L; this.selectorActivity = ""; this.backedOut = !active; seq
     }
 
     fun markUserChoiceConfigUsed(expectedSeq: Long? = null): Boolean = synchronized(lock) {
@@ -105,13 +110,13 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { System.cu
 
     fun onForegroundEvent(pkg: String?, activity: String?, windowTitle: String = "", nowMs: Long = clockMs()) = synchronized(lock) {
         if (!active || backedOut) return@synchronized
-        if (nowMs < registeredAtMs || nowMs < lastEventAtMs || (nowMs - registeredAtMs) > ScopedConsentPromptEvidence.MAX_CONSENT_DURATION_MS) {
+        if (nowMs < registeredElapsedMs || nowMs < lastEventElapsedMs || (nowMs - registeredElapsedMs) > ScopedConsentPromptEvidence.MAX_CONSENT_DURATION_MS) {
             backedOut = true; return@synchronized
         }
-        lastEventAtMs = nowMs
+        lastEventElapsedMs = nowMs
         val cleanPkg = pkg?.trim().orEmpty(); val cleanAct = activity?.trim().orEmpty()
         if (ScopedMediaProjectionConsentHelper.isSystemAppSelectorComponent(cleanPkg, cleanAct)) {
-            selectorObservedAtMs = nowMs; selectorActivity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY; return@synchronized
+            selectorObservedElapsedMs = nowMs; selectorActivity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY; return@synchronized
         }
         if (cleanPkg != ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE && cleanPkg != WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE) {
             backedOut = true; return@synchronized
@@ -119,8 +124,8 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { System.cu
         if (cleanPkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE &&
             WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(cleanAct, windowTitle)
         ) { backedOut = true; return@synchronized }
-        if (selectorObservedAtMs > 0L && cleanPkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE && cleanAct.contains("Permission", ignoreCase = true)) {
-            selectorObservedAtMs = -1L; selectorActivity = ""; backedOut = true
+        if (selectorObservedElapsedMs > 0L && cleanPkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE && cleanAct.contains("Permission", ignoreCase = true)) {
+            selectorObservedElapsedMs = -1L; selectorActivity = ""; backedOut = true
         }
     }
 
@@ -128,13 +133,13 @@ class ScopedConsentEvidenceTracker(private val clockMs: () -> Long = { System.cu
 
     fun completeConsentResult(resultCodeOk: Boolean, hasData: Boolean, expectedSeq: Long? = null, nowMs: Long = clockMs()): ScopedConsentPromptEvidence? = synchronized(lock) {
         if (expectedSeq != null && expectedSeq != seq) return@synchronized null
-        val timingOk = nowMs >= registeredAtMs && nowMs >= lastEventAtMs &&
-            nowMs >= selectorObservedAtMs && (nowMs - registeredAtMs) <= ScopedConsentPromptEvidence.MAX_CONSENT_DURATION_MS
+        val timingOk = nowMs >= registeredElapsedMs && nowMs >= lastEventElapsedMs &&
+            nowMs >= selectorObservedElapsedMs && (nowMs - registeredElapsedMs) <= ScopedConsentPromptEvidence.MAX_CONSENT_DURATION_MS
         val evidence = if (active && !backedOut && resultCodeOk && hasData && userChoiceConfigUsed &&
-            selectorObservedAtMs > 0L && selectorObservedAtMs >= registeredAtMs &&
+            selectorObservedElapsedMs > 0L && selectorObservedElapsedMs >= registeredElapsedMs &&
             selectorActivity == ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY && timingOk
-        ) ScopedConsentPromptEvidence(seq, flowId, epoch, subscriptionId, bindingVersion, apiLevel, registeredAtMs,
-            userChoiceConfigUsed, selectorObservedAtMs, selectorActivity, false, nowMs, true) else null
+        ) ScopedConsentPromptEvidence(seq, flowId, epoch, subscriptionId, bindingVersion, apiLevel, registeredElapsedMs,
+            userChoiceConfigUsed, selectorObservedElapsedMs, selectorActivity, false, nowMs, true) else null
         active = false; evidence
     }
 }
@@ -151,7 +156,7 @@ data class ScopedOcrCaptureConfig(
     }
 }
 data class ScopedCaptureStatusSnapshot(
-    val active: Boolean, val revoked: Boolean, val closeReason: String, val expiresAtMs: Long,
+    val active: Boolean, val revoked: Boolean, val closeReason: String, val remainingTtlMs: Long,
     val visibilityCallbackCount: Int, val currentContentVisible: Boolean, val resizeCallbackCount: Int,
     val captureCount: Int, val discardedStaleFrames: Int, val hasPositiveScopeProof: Boolean,
 )
@@ -168,54 +173,89 @@ internal interface ScopedProjectionBackend {
         fun onCapturedContentVisibilityChanged(isVisible: Boolean); fun onCapturedContentResize(width: Int, height: Int); fun onStop()
     }
     suspend fun acquireOneFreshFrame(
-        timeoutMs: Long,
-        canAcceptFrames: () -> Boolean,
-        minAcceptedFrameNs: () -> Long,
-        shouldAbort: () -> String?,
+        timeoutMs: Long, canAcceptFrames: () -> Boolean, minAcceptedFrameNs: () -> Long, shouldAbort: () -> String?,
     ): ScopedFrameAcquisition
     fun release()
+}
+
+internal class AndroidProjectionInitResources(
+    val threadQuit: () -> Unit,
+    val projectionStop: () -> Unit,
+    val virtualDisplayRelease: () -> Unit,
+)
+
+internal fun <T> acquireProjectionWithLeakGuard(
+    getManager: () -> MediaProjectionManager?,
+    startWorkerThread: () -> Handler?,
+    quitWorkerThread: () -> Unit,
+    createSessionResources: (MediaProjectionManager, Handler) -> T,
+): T {
+    val mgr = try {
+        getManager()
+    } catch (t: Throwable) {
+        quitWorkerThread(); throw t
+    } ?: run {
+        quitWorkerThread()
+        throw LocalScreenOcrCapture.OcrCaptureException("MEDIA_PROJECTION_SERVICE_UNAVAILABLE", "系统投屏服务不可用")
+    }
+    val handler = try {
+        startWorkerThread()
+    } catch (t: Throwable) {
+        quitWorkerThread(); throw t
+    } ?: run {
+        quitWorkerThread()
+        throw LocalScreenOcrCapture.OcrCaptureException("MEDIA_PROJECTION_THREAD_UNAVAILABLE", "屏幕采集线程初始化失败")
+    }
+    return try {
+        createSessionResources(mgr, handler)
+    } catch (t: Throwable) {
+        runCatching { quitWorkerThread() }; throw t
+    }
 }
 
 private class AndroidScopedProjectionBackend(
     context: Context, resultCode: Int, projectionData: Intent,
     private val widthPx: Int, private val heightPx: Int, densityDpi: Int,
+    private val monotonicClockMs: () -> Long,
     callbacks: ScopedProjectionBackend.Callbacks,
 ) : ScopedProjectionBackend {
-    private val thread = HandlerThread("TouchLinkScopedOcr").apply { start() }
-    private val handler = Handler(thread.looper)
+    private val thread: HandlerThread
+    private val handler: Handler
     private val projection: MediaProjection
     private val virtualDisplay: VirtualDisplay
     private val surfaceLock = Any()
     @Volatile private var released = false
 
     init {
-        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        val mp = try {
-            mgr.getMediaProjection(resultCode, projectionData)
-        } catch (t: Throwable) {
-            thread.quitSafely(); throw t
-        } ?: run {
-            thread.quitSafely()
-            throw LocalScreenOcrCapture.OcrCaptureException("MEDIA_PROJECTION_UNAVAILABLE", "单应用屏幕采集授权句柄获取失败，请重新授权")
-        }
-        projection = mp
-        var vd: VirtualDisplay? = null
-        try {
-            mp.registerCallback(object : MediaProjection.Callback() {
-                override fun onCapturedContentVisibilityChanged(isVisible: Boolean) = callbacks.onCapturedContentVisibilityChanged(isVisible)
-                override fun onCapturedContentResize(width: Int, height: Int) = callbacks.onCapturedContentResize(width, height)
-                override fun onStop() = callbacks.onStop()
-            }, handler)
-            // Created ONCE per session with null surface: zero idle background capture.
-            vd = mp.createVirtualDisplay("TouchLinkScopedOcr", widthPx, heightPx, densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, handler)
-            virtualDisplay = vd
-        } catch (t: Throwable) {
-            runCatching { vd?.release() }; runCatching { mp.stop() }; runCatching { thread.quitSafely() }; throw t
-        }
+        var workerThread: HandlerThread? = null
+        val (builtThread, builtHandler, builtProj, builtVd) = acquireProjectionWithLeakGuard(
+            getManager = { context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager },
+            startWorkerThread = {
+                HandlerThread("TouchLinkScopedOcr").also { it.start(); workerThread = it }.let { Handler(it.looper) }
+            },
+            quitWorkerThread = { runCatching { workerThread?.quitSafely() } },
+            createSessionResources = { mgr, h ->
+                val mp = mgr.getMediaProjection(resultCode, projectionData)
+                    ?: throw LocalScreenOcrCapture.OcrCaptureException("MEDIA_PROJECTION_UNAVAILABLE", "单应用屏幕采集授权句柄获取失败，请重新授权")
+                var vd: VirtualDisplay? = null
+                try {
+                    mp.registerCallback(object : MediaProjection.Callback() {
+                        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) = callbacks.onCapturedContentVisibilityChanged(isVisible)
+                        override fun onCapturedContentResize(width: Int, height: Int) = callbacks.onCapturedContentResize(width, height)
+                        override fun onStop() = callbacks.onStop()
+                    }, h)
+                    vd = mp.createVirtualDisplay("TouchLinkScopedOcr", widthPx, heightPx, densityDpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, null, null, h)
+                    Array<Any>(4) { idx -> when (idx) { 0 -> workerThread!!; 1 -> h; 2 -> mp; else -> vd!! } }
+                } catch (t: Throwable) {
+                    runCatching { vd?.release() }; runCatching { mp.stop() }; throw t
+                }
+            },
+        )
+        thread = builtThread as HandlerThread; handler = builtHandler as Handler
+        projection = builtProj as MediaProjection; virtualDisplay = builtVd as VirtualDisplay
     }
 
-    /** Aligns HAL Image.getTimestamp() onto CLOCK_MONOTONIC (System.nanoTime()) even if OEM HAL emits elapsedRealtimeNanos(). */
     private fun normalizeFrameTimestampNs(rawTsNs: Long, monoNowNs: Long): Long {
         if (rawTsNs <= 0L) return 0L
         val bootOffsetNs = (SystemClock.elapsedRealtimeNanos() - monoNowNs).coerceAtLeast(0L)
@@ -240,7 +280,6 @@ private class AndroidScopedProjectionBackend(
                     val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@withAcceptLock
                     var candidatePixels: IntArray? = null
                     try {
-                        // Never decode or pass frames before positive visibility callback confirmation.
                         if (!canAcceptFrames()) { stale.incrementAndGet(); return@withAcceptLock }
                         val minNs = minAcceptedFrameNs()
                         val tsNs = normalizeFrameTimestampNs(runCatching { img.timestamp }.getOrDefault(0L), System.nanoTime())
@@ -256,16 +295,17 @@ private class AndroidScopedProjectionBackend(
                         if (LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(px, fW, fH)) { blank.incrementAndGet(); return@withAcceptLock }
                         candidatePixels = null
                         state.tryStore(ScopedDecodedFrame(fW, fH, px, tsNs)) { it.clearMemory() }
-                    } catch (_: Throwable) {
-                        fail.incrementAndGet()
-                    } finally {
-                        candidatePixels?.fill(0); runCatching { img.close() }
-                    }
+                    } catch (_: Throwable) { fail.incrementAndGet() }
+                    finally { candidatePixels?.fill(0); runCatching { img.close() } }
                 }
             }, handler)
             synchronized(surfaceLock) { if (!released) virtualDisplay.setSurface(imgReader.surface) }
-            val deadline = System.currentTimeMillis() + timeoutMs
-            while (!state.hasCaptured() && shouldAbort() == null && System.currentTimeMillis() < deadline) delay(40L)
+            val startMonoMs = monotonicClockMs(); val deadline = startMonoMs + timeoutMs
+            while (!state.hasCaptured() && shouldAbort() == null) {
+                val nowMono = monotonicClockMs()
+                if (nowMono < startMonoMs || nowMono >= deadline) break
+                delay(40L)
+            }
             val captured = state.closeAndTake()
             shouldAbort()?.let { code -> captured?.clearMemory(); return out(err = code, msg = "单应用采集条件已失效($code)，已安全终止") }
             if (captured == null) {
@@ -292,7 +332,7 @@ private class AndroidScopedProjectionBackend(
     }
 }
 
-/** Explicit-trigger-only, 120s-bounded Android 14+ single-app OCR capture session with proactive expiry release. */
+/** Explicit-trigger-only, monotonic-elapsed-time-bounded (<=120s) Android 14+ single-app OCR capture session. */
 class ScopedOcrCaptureSession internal constructor(
     private val config: ScopedOcrCaptureConfig, private val promptEvidence: ScopedConsentPromptEvidence,
     private val isDeviceLocked: () -> Boolean, private val clockMs: () -> Long, private val nanoClock: () -> Long,
@@ -300,8 +340,9 @@ class ScopedOcrCaptureSession internal constructor(
     private val frameRecognizer: suspend (ScopedDecodedFrame, recheckMeId: Boolean) -> List<OcrLineBlock>,
 ) : AutoCloseable {
     private val lock = Any()
-    private val startedAtMs: Long = clockMs()
-    private val expiresAtMs: Long = startedAtMs + config.boundedTtlMs
+    private val startedElapsedMs: Long = clockMs()
+    private val expiresElapsedMs: Long = startedElapsedMs + config.boundedTtlMs
+    private var lastObservedElapsedMs: Long = startedElapsedMs
     private val inFlightCapture = AtomicBoolean(false); private val captureCount = AtomicInteger(0)
     private val discardedStaleFramesTotal = AtomicInteger(0); private val initialSize = AtomicInteger(0)
     private val lastActiveNano = AtomicLong(0L); private val expiryFuture = AtomicReference<ScheduledFuture<*>?>(null)
@@ -314,7 +355,7 @@ class ScopedOcrCaptureSession internal constructor(
 
     init {
         if (config.flowId.isBlank() || config.epoch < 0L || config.subscriptionId.isBlank() ||
-            (config.bindingVersion ?: -1) <= 0 || config.widthPx <= 0 || config.heightPx <= 0
+            (config.bindingVersion ?: -1) <= 0 || config.widthPx <= 0 || config.heightPx <= 0 || startedElapsedMs <= 0L
         ) throw LocalScreenOcrCapture.OcrCaptureException("INVALID_SCOPED_CONFIG", "单应用核验会话配置无效")
         if (!promptEvidence.isValidForSession(config)) {
             throw LocalScreenOcrCapture.OcrCaptureException("SCOPE_CONSENT_EVIDENCE_MISSING", "未确认本次单应用系统选择器授权，拒绝建立核验会话")
@@ -369,10 +410,11 @@ class ScopedOcrCaptureSession internal constructor(
             EXPIRY_EXECUTOR.schedule({
                 val (toRelease, remaining) = synchronized(lock) {
                     if (closed) return@schedule
-                    val now = runCatching { clockMs() }.getOrElse { expiresAtMs }
-                    if (now < startedAtMs || now >= expiresAtMs) markClosedLocked("SESSION_EXPIRED") to 0L
+                    val now = runCatching { clockMs() }.getOrElse { expiresElapsedMs }
+                    if (now < startedElapsedMs || now < lastObservedElapsedMs) markClosedLocked("CLOCK_REGRESSION") to 0L
+                    else if (now >= expiresElapsedMs) markClosedLocked("SESSION_EXPIRED") to 0L
                     else if (runCatching { isDeviceLocked() }.getOrDefault(true)) markClosedLocked("SCREEN_LOCKED") to 0L
-                    else null to (expiresAtMs - now)
+                    else { lastObservedElapsedMs = now; null to (expiresElapsedMs - now) }
                 }
                 toRelease?.release()
                 if (toRelease == null && remaining > 0L && !closed) scheduleExpiryCheck(remaining)
@@ -397,17 +439,20 @@ class ScopedOcrCaptureSession internal constructor(
             close("SESSION_CONTEXT_CHANGED")
         }
     }
-    fun statusSnapshot(nowMs: Long = clockMs()) = ScopedCaptureStatusSnapshot(
-        isActive(nowMs), revoked, closeReason, expiresAtMs, visibilityCallbacks,
-        currentVisible, resizeCallbacks, captureCount.get(), discardedStaleFramesTotal.get(), hasPositiveScopeProof(),
-    )
+    fun statusSnapshot(nowMs: Long = clockMs()): ScopedCaptureStatusSnapshot {
+        val activeNow = isActive(nowMs)
+        val remaining = if (activeNow) (expiresElapsedMs - maxOf(nowMs, lastObservedElapsedMs)).coerceAtLeast(0L) else 0L
+        return ScopedCaptureStatusSnapshot(
+            activeNow, revoked, closeReason, remaining, visibilityCallbacks,
+            currentVisible, resizeCallbacks, captureCount.get(), discardedStaleFramesTotal.get(), hasPositiveScopeProof(),
+        )
+    }
 
     suspend fun captureAndRecognizeStep(
         beforeCaptureCheck: (() -> Unit)? = null, afterCaptureCheck: (() -> Unit)? = null,
         overlayGate: CaptureOverlayGate? = null, recheckMeId: Boolean = false,
     ): List<OcrLineBlock> {
         currentCoroutineContext().ensureActive()
-        // Before attach: require selector consent & active session; visibility may arrive only after temporary surface attach on real devices.
         requireAttachPermitted(clockMs(), "单应用范围核验未就绪")
         if (!inFlightCapture.compareAndSet(false, true)) throw LocalScreenOcrCapture.OcrCaptureException("CAPTURE_CONCURRENT_REJECTED", "上一帧识字尚未结束")
         var acquired: ScopedDecodedFrame? = null
@@ -431,8 +476,7 @@ class ScopedOcrCaptureSession internal constructor(
                 val scopeErr = synchronized(lock) {
                     abortCodeLocked(clockMs()).let { (aErr, rel) -> rel?.release(); aErr }
                         ?: if (visibilityCallbacks <= 0) "SCOPE_VISIBILITY_FEEDBACK_MISSING"
-                        else if (!currentVisible) "TARGET_CONTENT_NOT_VISIBLE"
-                        else null
+                        else if (!currentVisible) "TARGET_CONTENT_NOT_VISIBLE" else null
                 }
                 val err = scopeErr ?: acq.errorCode.ifBlank { "OCR_NO_FRAME" }
                 LocalScreenOcrCapture.logSafeCaptureTelemetry(err, acq.availableFrames, acq.decodedFrames, acq.blankFrames, acq.decodeFailures, revoked)
@@ -453,21 +497,17 @@ class ScopedOcrCaptureSession internal constructor(
     private fun requireAttachPermitted(nowMs: Long, prefix: String) {
         val (err, toRelease) = synchronized(lock) {
             val (aErr, rel) = abortCodeLocked(nowMs)
-            val code = aErr ?: if (!promptEvidence.isValidForSession(config)) "SCOPE_APP_SELECTOR_MISSING" else null
-            code to rel
+            (aErr ?: if (!promptEvidence.isValidForSession(config)) "SCOPE_APP_SELECTOR_MISSING" else null) to rel
         }
-        toRelease?.release()
-        if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
+        toRelease?.release(); if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
     }
     private fun requirePositiveVisibilityState(nowMs: Long, prefix: String) {
         val (err, toRelease) = synchronized(lock) { preflightErrorLocked(nowMs) }
-        toRelease?.release()
-        if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
+        toRelease?.release(); if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
     }
     private fun checkAbortAndRelease(): String? {
         val (err, toRelease) = synchronized(lock) { abortCodeLocked(clockMs()) }
-        toRelease?.release()
-        return err
+        toRelease?.release(); return err
     }
     private fun preflightErrorLocked(nowMs: Long): Pair<String?, ScopedProjectionBackend?> {
         val (abortErr, toRelease) = abortCodeLocked(nowMs)
@@ -482,14 +522,15 @@ class ScopedOcrCaptureSession internal constructor(
         if (closed) return closeReason.ifBlank { "SESSION_CLOSED" } to null
         if (targetLost) return "TARGET_CONTENT_LOST" to markClosedLocked("TARGET_CONTENT_LOST")
         if (unexpectedResize) return "UNEXPECTED_CONTENT_RESIZE" to markClosedLocked("UNEXPECTED_CONTENT_RESIZE")
-        if (nowMs < startedAtMs || nowMs >= expiresAtMs) return "SESSION_EXPIRED" to markClosedLocked("SESSION_EXPIRED")
+        if (nowMs < startedElapsedMs || nowMs < lastObservedElapsedMs) return "CLOCK_REGRESSION" to markClosedLocked("CLOCK_REGRESSION")
+        if (nowMs >= expiresElapsedMs) return "SESSION_EXPIRED" to markClosedLocked("SESSION_EXPIRED")
         if (isDeviceLocked()) return "SCREEN_LOCKED" to markClosedLocked("SCREEN_LOCKED")
+        lastObservedElapsedMs = nowMs
         return null to null
     }
 
     fun close(reasonCode: String = "SESSION_CLOSED") {
-        val toRelease = synchronized(lock) { markClosedLocked(reasonCode) }
-        toRelease?.release()
+        val toRelease = synchronized(lock) { markClosedLocked(reasonCode) }; toRelease?.release()
     }
     override fun close() = close("SESSION_CLOSED")
     private fun markClosedLocked(reasonCode: String): ScopedProjectionBackend? {
@@ -521,12 +562,13 @@ class ScopedOcrCaptureSession internal constructor(
             )
             return ScopedOcrCaptureSession(
                 config = resolved, promptEvidence = promptEvidence, isDeviceLocked = isDeviceLocked,
-                clockMs = { System.currentTimeMillis() }, nanoClock = { System.nanoTime() },
-                backendFactory = { AndroidScopedProjectionBackend(appCtx, resultCode, projectionData, resolved.widthPx, resolved.heightPx, resolved.densityDpi, it) },
+                clockMs = { SystemClock.elapsedRealtime() }, nanoClock = { System.nanoTime() },
+                backendFactory = {
+                    AndroidScopedProjectionBackend(appCtx, resultCode, projectionData, resolved.widthPx, resolved.heightPx, resolved.densityDpi, { SystemClock.elapsedRealtime() }, it)
+                },
                 frameRecognizer = { frame, recheckMeId ->
                     val bmp = Bitmap.createBitmap(frame.pixels, frame.width, frame.height, Bitmap.Config.ARGB_8888)
                     frame.clearMemory()
-                    // Recognize takes ownership of bmp lifetime (including async cancellation via RefCountedResource).
                     LocalScreenOcrCapture.recognizeOnDevice(bmp, frame.width, frame.height, appCtx, recheckMeId)
                 },
             )

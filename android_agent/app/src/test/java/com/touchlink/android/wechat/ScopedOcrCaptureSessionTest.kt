@@ -232,7 +232,7 @@ class ScopedOcrCaptureSessionTest {
         assertNull(backTracker.completeConsentResult(resultCodeOk = true, hasData = true, expectedSeq = seq2, nowMs = 10_300L))
 
         // 3. Stale selector evidence from wrong flowId or before prompt cannot open session
-        val staleEvidence = buildValidEvidence(10_000L).copy(selectorObservedAtMs = 9_999L)
+        val staleEvidence = buildValidEvidence(10_000L).copy(selectorObservedElapsedMs = 9_999L)
         try {
             ScopedOcrCaptureSession(
                 config = validConfig(),
@@ -619,5 +619,75 @@ class ScopedOcrCaptureSessionTest {
         assertEquals("USER_CANCELLED", err?.errorCode)
         assertFalse(bRace.currentlyAttached)
         assertEquals(1, bRace.releasedCount)
+    }
+
+    @Test
+    fun `enforces monotonic lease against rollback or sleep and cleans up worker thread on projection service init failure`() = runBlocking {
+        // 1. Clock rollback closes session immediately and refuses extension (and statusSnapshot never fakes wall-clock timestamps)
+        var monoElapsed = 50_000L
+        lateinit var bClock: FakeProjectionBackend
+        val sClock = ScopedOcrCaptureSession(
+            config = validConfig(20_000L),
+            promptEvidence = buildValidEvidence(nowMs = 10_000L),
+            isDeviceLocked = { false },
+            clockMs = { monoElapsed },
+            nanoClock = { 4_000_000_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b -> bClock = b } },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        bClock.callbacks.onCapturedContentVisibilityChanged(true)
+        monoElapsed = 58_000L
+        assertEquals(12_000L, sClock.statusSnapshot(monoElapsed).remainingTtlMs)
+        // Simulate clock rewind: 58_000 -> 52_000 MUST close cleanly instead of extending lease
+        monoElapsed = 52_000L
+        assertFalse(sClock.isActive(monoElapsed))
+        assertEquals("CLOCK_REGRESSION", sClock.statusSnapshot(monoElapsed).closeReason)
+        assertEquals(0L, sClock.statusSnapshot(monoElapsed).remainingTtlMs)
+        assertEquals(1, bClock.releasedCount)
+
+        // 2. Simulating sleep advance: elapsedRealtime advances past expiresElapsedMs -> expires immediately
+        var sleepElapsed = 10_000L
+        lateinit var bSleep: FakeProjectionBackend
+        val sSleep = ScopedOcrCaptureSession(
+            config = validConfig(15_000L),
+            promptEvidence = buildValidEvidence(nowMs = 5_000L),
+            isDeviceLocked = { false },
+            clockMs = { sleepElapsed },
+            nanoClock = { 5_000_000_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b -> bSleep = b } },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        bSleep.callbacks.onCapturedContentVisibilityChanged(true)
+        sleepElapsed += 15_001L // device slept past 15s lease
+        assertFalse(sSleep.isActive(sleepElapsed))
+        assertEquals("SESSION_EXPIRED", sSleep.statusSnapshot(sleepElapsed).closeReason)
+        assertEquals(1, bSleep.releasedCount)
+
+        // 3. Projection service unavailable or throwing during init releases any created worker thread cleanly
+        var threadQuits = 0
+        try {
+            acquireProjectionWithLeakGuard<Unit>(
+                getManager = { null },
+                startWorkerThread = { null },
+                quitWorkerThread = { threadQuits++ },
+                createSessionResources = { _, _ -> Unit },
+            )
+            fail("Expected MEDIA_PROJECTION_SERVICE_UNAVAILABLE")
+        } catch (ex: LocalScreenOcrCapture.OcrCaptureException) {
+            assertEquals("MEDIA_PROJECTION_SERVICE_UNAVAILABLE", ex.errorCode)
+        }
+        assertEquals(1, threadQuits)
+
+        var startedAndQuit = 0
+        try {
+            acquireProjectionWithLeakGuard<Unit>(
+                getManager = { throw IllegalStateException("mgr_boom") },
+                startWorkerThread = { null },
+                quitWorkerThread = { startedAndQuit++ },
+                createSessionResources = { _, _ -> Unit },
+            )
+            fail("Expected IllegalStateException")
+        } catch (_: IllegalStateException) {}
+        assertEquals(1, startedAndQuit)
     }
 }
