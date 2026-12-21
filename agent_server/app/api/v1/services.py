@@ -3049,6 +3049,9 @@ class IssueRelayHandleRequest(BaseModel):
     client_request_id: str = ""
     pause_customer: bool = False
     reason: str = ""
+    expected_binding_version: int | None = None
+    expected_device_id: str | None = None
+    expected_relay_binding_version: int | None = None
 
 
 @router.post("/api/v1/services/wechat-cs/operator-relay/handles/issue", status_code=201)
@@ -3060,11 +3063,11 @@ async def issue_wechat_cs_operator_relay_handle(
 ):
     from contextlib import nullcontext
     from sqlalchemy import text
+    from app.db.models import WeChatCsCustomer
     from app.services.wechat_operator_relay import (
-        get_operator_relay_config,
         issue_relay_handle,
         issue_relay_handle_serial_lock,
-        serialize_relay_session,
+        serialize_issued_relay_handle,
     )
 
     sub, _ = await _authenticate_channel_sub(
@@ -3085,8 +3088,6 @@ async def issue_wechat_cs_operator_relay_handle(
             fresh = (await session.execute(stmt)).scalar_one_or_none()
             if fresh is None:
                 raise HTTPException(status_code=404, detail="Subscription not found")
-            if not get_operator_relay_config(fresh)["enabled"]:
-                raise HTTPException(status_code=409, detail="OPERATOR_RELAY_DISABLED: 人工微信中继功能默认关闭")
             try:
                 row = await issue_relay_handle(
                     session,
@@ -3100,11 +3101,19 @@ async def issue_wechat_cs_operator_relay_handle(
                     client_request_id=req.client_request_id,
                     pause_customer=req.pause_customer,
                     reason=req.reason,
+                    expected_binding_version=req.expected_binding_version,
+                    expected_device_id=req.expected_device_id,
+                    expected_relay_binding_version=req.expected_relay_binding_version,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=409, detail=str(exc))
+            locked_sub = await session.get(ServiceSubscription, fresh.id) or fresh
+            cust_row = await session.get(WeChatCsCustomer, row.customer_id)
             await session.commit()
-            return {"ok": True, "handle": serialize_relay_session(row)}
+            return {
+                "ok": True,
+                "handle": serialize_issued_relay_handle(row, sub=locked_sub, cust=cust_row),
+            }
 
 
 class IssueOperatorPairingRequest(BaseModel):
