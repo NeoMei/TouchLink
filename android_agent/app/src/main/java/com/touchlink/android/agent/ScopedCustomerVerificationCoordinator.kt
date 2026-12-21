@@ -63,6 +63,7 @@ internal class ScopedCustomerVerificationCoordinator(
     private val transitionPollMs: Long = DEFAULT_TRANSITION_POLL_MS,
 ) {
     private data class PendingConsentPromptKey(
+        val launchGen: Long,
         val promptSeq: Long,
         val flowId: String,
         val epoch: Long,
@@ -72,7 +73,11 @@ internal class ScopedCustomerVerificationCoordinator(
 
     private sealed class ConsentHandleVerdict {
         data object Ignore : ConsentHandleVerdict()
-        data class Accepted(val genBefore: Long) : ConsentHandleVerdict()
+        data class Accepted(
+            val genBefore: Long,
+            val subscriptionId: String,
+            val bindingVersion: Int?,
+        ) : ConsentHandleVerdict()
     }
 
     private val lock = Any()
@@ -253,31 +258,32 @@ internal class ScopedCustomerVerificationCoordinator(
         }
         val epoch = controller.engine.currentContactVerificationEpoch()
 
-        val staleToClose: ScopedOcrCaptureSession?
-        val jobToCancel: Job?
-        val alreadyClaimed = synchronized(lock) {
+        var staleToClose: ScopedOcrCaptureSession? = null
+        var jobToCancel: Job? = null
+        val promptGen = synchronized(lock) {
             if (inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null) {
-                staleToClose = null
-                jobToCancel = null
-                true
+                -1L
             } else {
-                generation.incrementAndGet()
+                val nextGen = generation.incrementAndGet()
                 jobToCancel = pendingJob
                 pendingJob = null
                 awaitingPrompt = null
                 consentHandoffInProgress = false
                 staleToClose = detachSessionLocked()
                 inScopedRound = true
-                false
+                nextGen
             }
         }
-        if (alreadyClaimed) {
+        if (promptGen < 0L) {
             emitReceipt("正在启动核验", "请勿重复点击", "busy", "", null)
             return
         }
         jobToCancel?.cancel()
         staleToClose?.close("SESSION_SUPERSEDED")
         setMediaProjectionForeground(false, "准备发起单应用授权...")
+        if (generation.get() != promptGen) {
+            return
+        }
 
         val (req, errHandle) = controller.beginScopedConsentPrompt(
             flowId = meta.flowId,
@@ -288,9 +294,18 @@ internal class ScopedCustomerVerificationCoordinator(
             deviceId = settings.deviceId,
         )
         if (req == null) {
-            synchronized(lock) {
-                inScopedRound = false
-                awaitingPrompt = null
+            val stillCurrent = synchronized(lock) {
+                if (generation.get() != promptGen) {
+                    false
+                } else {
+                    generation.incrementAndGet()
+                    inScopedRound = false
+                    awaitingPrompt = null
+                    true
+                }
+            }
+            if (!stillCurrent) {
+                return
             }
             val code = errHandle?.errorCode.orEmpty().ifBlank { "SCOPED_PROMPT_INVALID_CONTEXT" }
             onLog("VFY", "scoped_prompt_rejected code=$code")
@@ -298,14 +313,35 @@ internal class ScopedCustomerVerificationCoordinator(
             return
         }
 
-        synchronized(lock) {
-            awaitingPrompt = PendingConsentPromptKey(
+        val registered = synchronized(lock) {
+            if (generation.get() != promptGen) {
+                false
+            } else {
+                awaitingPrompt = PendingConsentPromptKey(
+                    launchGen = promptGen,
+                    promptSeq = req.promptSeq,
+                    flowId = req.flowId,
+                    epoch = req.epoch,
+                    subscriptionId = req.subscriptionId,
+                    bindingVersion = req.bindingVersion,
+                )
+                true
+            }
+        }
+        if (!registered) {
+            // Cancelled before awaitingPrompt was published; release ONLY this prompt without affecting any newer one.
+            controller.cancelScopedConsentPrompt(
                 promptSeq = req.promptSeq,
+                promptNonce = req.promptNonce,
                 flowId = req.flowId,
                 epoch = req.epoch,
                 subscriptionId = req.subscriptionId,
                 bindingVersion = req.bindingVersion,
+                reasonCode = "CONTINUITY_CANCELLED",
+                reasonZh = "单应用授权已在发起时取消",
+                notifyListener = false,
             )
+            return
         }
 
         val disclosure = WeChatUiGuidance.scopedConsentDisclosure()
@@ -318,14 +354,21 @@ internal class ScopedCustomerVerificationCoordinator(
             toastText = disclosure,
         )
         onLog("VFY", "scoped_consent_launch seq=${req.promptSeq}")
+        if (synchronized(lock) { generation.get() != promptGen || awaitingPrompt?.promptSeq != req.promptSeq }) {
+            return
+        }
         try {
             launchScopedConsentActivity(req)
         } catch (_: RuntimeException) {
-            synchronized(lock) {
-                if (awaitingPrompt?.promptSeq == req.promptSeq) {
+            val cleanedCurrent = synchronized(lock) {
+                if (generation.get() == promptGen && awaitingPrompt?.promptSeq == req.promptSeq) {
                     awaitingPrompt = null
+                    inScopedRound = false
+                    generation.incrementAndGet()
+                    true
+                } else {
+                    false
                 }
-                inScopedRound = false
             }
             controller.cancelScopedConsentPrompt(
                 promptSeq = req.promptSeq,
@@ -338,8 +381,10 @@ internal class ScopedCustomerVerificationCoordinator(
                 reasonZh = "未能打开单应用授权弹窗，请重试",
                 notifyListener = false,
             )
-            setMediaProjectionForeground(false, "未能打开单应用授权弹窗")
-            emitCodeReceipt("blocked", "OCR_CONSENT_CANCELLED")
+            if (cleanedCurrent) {
+                setMediaProjectionForeground(false, "未能打开单应用授权弹窗")
+                emitCodeReceipt("blocked", "OCR_CONSENT_CANCELLED")
+            }
         }
     }
 
@@ -391,8 +436,13 @@ internal class ScopedCustomerVerificationCoordinator(
         val managedErr = controller.validateManagedPrimaryForContinuity(settings.deviceId)
         val meta = controller.engine.currentPendingVerificationFlowMeta(wallClockMs())
         val curEpoch = controller.engine.currentContactVerificationEpoch()
+        if (generation.get() != genBefore) {
+            return
+        }
         if (managedErr != null || meta == null || meta.expired ||
-            meta.flowId != handle.flowId || curEpoch != handle.epoch
+            meta.flowId != handle.flowId || curEpoch != handle.epoch ||
+            bindingSnap.cleanSubscriptionId != verdict.subscriptionId ||
+            bindingSnap.validBindingVersion != verdict.bindingVersion
         ) {
             val code = managedErr?.first ?: "CONTACT_VERIFICATION_SUPERSEDED"
             val clearedCurrent = synchronized(lock) {
@@ -767,13 +817,8 @@ internal class ScopedCustomerVerificationCoordinator(
             return ConsentHandleVerdict.Ignore
         }
 
-        val currentSettings = settingsProvider()
-        val currentMeta = controller.engine.currentPendingVerificationFlowMeta(wallClockMs())
-        val currentEpoch = controller.engine.currentContactVerificationEpoch()
-        val hasContinuity = controller.engine.hasActiveContinuityVerification()
-        val managedErr = controller.validateManagedPrimaryForContinuity(currentSettings.deviceId)
-        val hasPendingPrompt = controller.scopedConsentManager.hasAnyPendingPrompt()
-
+        // Strict single-use match against the active unconsumed awaitingPrompt requested by handleVerifyTap.
+        // Never fall back to controller pending metadata when awaitingPrompt is absent, cancelled, or rebuilt.
         return synchronized(lock) {
             if (seq in consumedPromptSeqs) {
                 return@synchronized ConsentHandleVerdict.Ignore
@@ -781,44 +826,27 @@ internal class ScopedCustomerVerificationCoordinator(
             if (handle.ok && cleanToken in consumedClaimTokens) {
                 return@synchronized ConsentHandleVerdict.Ignore
             }
-            val expected = awaitingPrompt
-            if (expected != null) {
-                if (expected.promptSeq != seq ||
-                    expected.flowId != cleanFlow ||
-                    expected.epoch != ep
-                ) {
-                    return@synchronized ConsentHandleVerdict.Ignore
-                }
-                awaitingPrompt = null
-                if (handle.ok) {
-                    inScopedRound = true
-                    consentHandoffInProgress = true
-                }
-                recordConsumedHandleLocked(seq, if (handle.ok) cleanToken else "")
-                return@synchronized ConsentHandleVerdict.Accepted(generation.get())
-            }
-
-            // No awaiting prompt recorded in coordinator: NEVER touch an active/retained session!
-            if (activeSession != null || inScopedRound || consentHandoffInProgress || hasContinuity) {
-                return@synchronized ConsentHandleVerdict.Ignore
-            }
-            if (currentMeta == null || currentMeta.expired ||
-                currentMeta.flowId != cleanFlow || currentEpoch != ep
+            val expected = awaitingPrompt ?: return@synchronized ConsentHandleVerdict.Ignore
+            if (expected.launchGen != generation.get() ||
+                expected.promptSeq != seq ||
+                expected.flowId != cleanFlow ||
+                expected.epoch != ep ||
+                activeSession != null ||
+                consentHandoffInProgress
             ) {
                 return@synchronized ConsentHandleVerdict.Ignore
             }
-            if (managedErr != null) {
-                return@synchronized ConsentHandleVerdict.Ignore
-            }
-            if (!handle.ok && hasPendingPrompt) {
-                return@synchronized ConsentHandleVerdict.Ignore
-            }
+            awaitingPrompt = null
             if (handle.ok) {
                 inScopedRound = true
                 consentHandoffInProgress = true
             }
             recordConsumedHandleLocked(seq, if (handle.ok) cleanToken else "")
-            ConsentHandleVerdict.Accepted(generation.get())
+            ConsentHandleVerdict.Accepted(
+                genBefore = generation.get(),
+                subscriptionId = expected.subscriptionId,
+                bindingVersion = expected.bindingVersion,
+            )
         }
     }
 
