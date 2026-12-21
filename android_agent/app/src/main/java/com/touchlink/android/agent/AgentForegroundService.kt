@@ -373,9 +373,13 @@ class AgentForegroundService : Service() {
 
     private fun runA11ySingleChatBackfill(explicitTarget: String) {
         val settings = SettingsStore(this).load()
-        WeChatIsolationController.syncSettings(settings)
+        val bindingSnapshot = WeChatIsolationController.captureBindingSnapshot(settings)
         val targetCustomer = explicitTarget.trim().ifBlank { settings.wechatBackfillTargetCustomer.trim() }
         val expectedWechatId = WeChatIsolationController.effectiveBoundWechatId(settings)
+        bindingSnapshot.validationError()?.let { (code, reason) ->
+            reportBackfillOutcome("$code: $reason", isError = true)
+            return
+        }
 
         scope.launch {
             val svc = AgentAccessibilityService.instance
@@ -387,10 +391,11 @@ class AgentForegroundService : Service() {
             val (windowInput, decision) = svc.captureRawWeChatTreeForUserBackfill()
             val dedupKeys = WeChatIsolationController.engine.snapshotBackfillDedupKeys()
             val priorViewports = WeChatIsolationController.engine.snapshotBackfillViewports()
-            val verifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(
+            val rawVerifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(
                 customerName = targetCustomer,
                 nowMs = windowInput.nowMs,
             )
+            val verifiedContact = rawVerifiedContact?.takeIf { it.matchesBindingSnapshot(bindingSnapshot) }
             val extract = WeChatChatBackfillVerifier.verifyAndExtractFromA11y(
                 input = windowInput,
                 targetCustomerName = targetCustomer,
@@ -399,6 +404,7 @@ class AgentForegroundService : Service() {
                 alreadyCapturedKeys = dedupKeys,
                 verifiedContact = verifiedContact,
                 priorViewportsByScope = priorViewports,
+                bindingSnapshot = bindingSnapshot,
             )
             if (!extract.ok) {
                 val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(extract.errorReasonZh)
@@ -687,18 +693,26 @@ class AgentForegroundService : Service() {
                 }
 
                 val decision = WeChatIsolationController.engine.checkScreenshotAllowed()
-                val verifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(targetCustomer)
+                val latestSettings = SettingsStore(this@AgentForegroundService).load()
+                val bindingSnapshot = WeChatIsolationController.captureBindingSnapshot(latestSettings)
+                bindingSnapshot.validationError()?.let { (code, reason) ->
+                    reportBackfillOutcome("$code: $reason", isError = true)
+                    return@launch
+                }
+                val rawVerifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(targetCustomer)
+                val verifiedContact = rawVerifiedContact?.takeIf { it.matchesBindingSnapshot(bindingSnapshot) }
                 val extract = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
                     ocrBlocks = blocks,
                     targetCustomerName = targetCustomer,
                     guardDecision = decision,
-                    expectedWechatId = expectedWechatId,
+                    expectedWechatId = WeChatIsolationController.effectiveBoundWechatId(latestSettings),
                     pkgHint = fgPkg,
                     windowTitleHint = winTitle,
                     alreadyCapturedKeys = WeChatIsolationController.engine.snapshotBackfillDedupKeys(),
                     verifiedContact = verifiedContact,
                     priorViewportsByScope = WeChatIsolationController.engine.snapshotBackfillViewports(),
                     visibleWindows = postCheck.visibleWindows,
+                    bindingSnapshot = bindingSnapshot,
                 )
                 if (!extract.ok) {
                     val safeErr = WeChatPrivacySanitizer.redactStrictWeChatMessage(extract.errorReasonZh)
@@ -738,16 +752,36 @@ class AgentForegroundService : Service() {
         windowId: Int,
         verifiedContact: com.touchlink.android.wechat.VerifiedContactSession? = null,
     ) {
-        val resolvedContact = verifiedContact
-            ?: WeChatIsolationController.engine.getVerifiedContactForCustomer(extract.observedHeaderTitle)
-        val payload = extract.toWirePayload(
-            androidUserId = 0,
-            captureConsentMode = captureConsentMode,
-            windowId = windowId,
-            verifiedContact = resolvedContact,
-        )
+        val originSnap = extract.bindingSnapshot()
+        originSnap.validationError()?.let { (code, reason) ->
+            reportBackfillOutcome("$code: $reason", isError = true)
+            return
+        }
+        val resolvedContact = (verifiedContact
+            ?: WeChatIsolationController.engine.getVerifiedContactForCustomer(extract.observedHeaderTitle))
+            ?.takeIf { it.matchesBindingSnapshot(originSnap) }
+        val payload = runCatching {
+            extract.toWirePayload(
+                androidUserId = 0,
+                captureConsentMode = captureConsentMode,
+                windowId = windowId,
+                verifiedContact = resolvedContact,
+            )
+        }.getOrElse { err ->
+            val msg = err.message ?: "BINDING_VERSION_REQUIRED: 历史补收缺少有效实例绑定快照"
+            reportBackfillOutcome(msg, isError = true)
+            return
+        }
         com.touchlink.android.wechat.validateWeChatWireLimits("WECHAT_CHAT_BACKFILL", payload)?.let { (code, reason) ->
             reportBackfillOutcome("$code: $reason", isError = true)
+            return
+        }
+        if (!WeChatIsolationController.isBindingSnapshotStillCurrent(
+                originSnap,
+                SettingsStore(this@AgentForegroundService).load(),
+            )
+        ) {
+            reportBackfillOutcome("BINDING_VERSION_CHANGED: 绑定已变更或受管配置失效，已中止发送旧绑定补收", isError = true)
             return
         }
         var ackObj: JSONObject? = null
@@ -759,16 +793,19 @@ class AgentForegroundService : Service() {
         } catch (t: Throwable) {
             errObj = t
         }
-        val eval = com.touchlink.android.wechat.WeChatLiveReceptionEngine.evaluateBackfillAck(
+        val eval = WeChatIsolationController.confirmBackfillFromServer(
+            extract = extract,
             ack = ackObj,
             error = errObj,
-            fallbackIngestedCount = extract.inboundMessages.size,
+            loadSettings = { SettingsStore(this@AgentForegroundService).load() },
         )
+        if (eval.staleSessionIgnored) {
+            return
+        }
         if (!eval.ok) {
             reportBackfillOutcome("${eval.errorCode}: ${eval.reasonZh}", isError = true)
             return
         }
-        WeChatIsolationController.engine.recordBackfillResult(extract)
         val msg = "历史补收成功：入库 ${eval.ingestedCount} 条，去重 ${eval.deduplicatedCount} 条，已排除己方 ${extract.skippedSelfCount} 条（仅只读归档）"
         reportBackfillOutcome(msg, isError = false)
     }
@@ -893,7 +930,25 @@ class AgentForegroundService : Service() {
             return
         }
         val sess = res.session ?: return
+        val originSub = sess.subscriptionId.trim()
+        val originVer = sess.bindingVersion?.takeIf { it > 0 }
+        if (sess.managedProfileActive || originSub.isNotEmpty() || sess.bindingVersion != null) {
+            if (originSub.isEmpty() || originVer == null ||
+                payload.optString("subscription_id", "").trim() != originSub ||
+                com.touchlink.android.wechat.parsePositiveBindingVersion(payload, "binding_version") != originVer
+            ) {
+                reportVerifyOverlay("BINDING_VERSION_REQUIRED: 缺少有效实例绑定快照，已拒绝降级上报联系人核验")
+                return
+            }
+        }
         scope.launch {
+            if (!WeChatIsolationController.isContactSessionValidBeforeSend(
+                    localVerificationId = sess.verificationId,
+                    loadSettings = { SettingsStore(this@AgentForegroundService).load() },
+                )
+            ) {
+                return@launch
+            }
             var ackObj: JSONObject? = null
             var errObj: Throwable? = null
             try {

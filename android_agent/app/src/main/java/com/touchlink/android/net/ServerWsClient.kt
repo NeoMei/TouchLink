@@ -127,6 +127,7 @@ object WsEventAckProtocol {
 
 object WsManagedProfileProtocol {
     const val CAPABILITY_WECHAT_MANAGED_PROFILE_V1 = "wechat_managed_profile_v1"
+    const val CAPABILITY_WECHAT_SCOPED_INGRESS_V1 = "wechat_scoped_ingress_v1"
     const val METHOD_WECHAT_MANAGED_PROFILE = "wechat.managedProfile"
     private const val MAX_PENDING_HEARTBEATS = 32
 
@@ -135,6 +136,19 @@ object WsManagedProfileProtocol {
             capabilities
         } else {
             capabilities + CAPABILITY_WECHAT_MANAGED_PROFILE_V1
+        }
+    }
+
+    fun withScopedIngressCapabilities(
+        capabilities: List<String>,
+        managedProfileActive: Boolean,
+    ): List<String> {
+        val base = withManagedProfileCapability(capabilities)
+            .filterNot { it == CAPABILITY_WECHAT_SCOPED_INGRESS_V1 }
+        return if (managedProfileActive) {
+            base + CAPABILITY_WECHAT_SCOPED_INGRESS_V1
+        } else {
+            base
         }
     }
 
@@ -752,6 +766,7 @@ class ServerWsClient(
                         pending.complete(obj)
                         return
                     }
+                    val hadManagedBefore = WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)
                     when (val regRes = managedSessionManager.handleRegisterResponse(connId, id, obj, latestDeviceId, latestHasAuth)) {
                         is WsManagedProfileSessionManager.RegisterMatchResult.Matched -> {
                             if (!regRes.ok) {
@@ -760,7 +775,11 @@ class ServerWsClient(
                             } else {
                                 AgentRuntime.setWsState(WsConnState.REGISTERED)
                                 WeChatIsolationController.onConnectionStateChanged(true)
-                                if (WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)) {
+                                val hasManagedNow = WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)
+                                if (hasManagedNow && !hadManagedBefore) {
+                                    sendHeartbeatFrame(webSocket, connId, includeAppUsage = false)
+                                }
+                                if (hasManagedNow) {
                                     AgentRuntime.log("WS", "设备注册成功，已同步受管主微信配置（待核实）")
                                 } else {
                                     AgentRuntime.log("WS", "设备注册成功，已进入在线待命池！")
@@ -772,6 +791,10 @@ class ServerWsClient(
                     }
                     when (val hbRes = managedSessionManager.handleHeartbeatResponse(connId, id, obj, latestDeviceId, latestHasAuth)) {
                         is WsManagedProfileSessionManager.HeartbeatMatchResult.Matched -> {
+                            val hasManagedNow = WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)
+                            if (hasManagedNow != hadManagedBefore) {
+                                sendHeartbeatFrame(webSocket, connId, includeAppUsage = false)
+                            }
                             if (hbRes.applied) {
                                 AgentRuntime.log("WS", "已通过心跳通道同步受管主微信配置")
                             } else if (hbRes.cleared) {
@@ -784,6 +807,7 @@ class ServerWsClient(
                 }
 
                 if (method == WsManagedProfileProtocol.METHOD_WECHAT_MANAGED_PROFILE) {
+                    val hadManagedBefore = WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)
                     val params = obj.optJSONObject("params") ?: JSONObject()
                     val reply = managedSessionManager.handlePeerManagedProfile(
                         connectionId = connId,
@@ -794,6 +818,10 @@ class ServerWsClient(
                     )
                     if (reply != null && webSocket === ws) {
                         webSocket.send(reply.toString())
+                    }
+                    val hasManagedNow = WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)
+                    if (hasManagedNow != hadManagedBefore && webSocket === ws) {
+                        sendHeartbeatFrame(webSocket, connId, includeAppUsage = false)
                     }
                     return
                 }
@@ -873,8 +901,9 @@ class ServerWsClient(
         val s = currentSettings ?: return
         val ble = AgentRuntime.ble(context)
         val (w, h) = getDisplaySize()
-        val caps = WsManagedProfileProtocol.withManagedProfileCapability(
-            AgentRuntime.currentCapabilities(context, screenCapture.isActive())
+        val caps = WsManagedProfileProtocol.withScopedIngressCapabilities(
+            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()),
+            managedProfileActive = WeChatIsolationController.hasActiveManagedProfile(s.deviceId),
         )
         val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val pm = context.packageManager
@@ -946,36 +975,46 @@ class ServerWsClient(
                     webSocket.close(1000, "device changed")
                     break
                 }
-                val ble = AgentRuntime.ble(context)
-                val caps = WsManagedProfileProtocol.withManagedProfileCapability(
-                    AgentRuntime.currentCapabilities(context, screenCapture.isActive())
-                )
-                val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-                val rawFgPkg = AgentAccessibilityService.currentPackage.value
-                val wechatBlocked = WeChatInAppAccountDetector.isWeChatPackage(rawFgPkg) &&
-                    !WeChatIsolationController.engine.checkScreenshotAllowed().allowed
-                val params = JSONObject().apply {
-                    put("foreground_pkg", if (wechatBlocked) "" else rawFgPkg)
-                    put("a11y_enabled", AgentAccessibilityService.connected.value)
-                    put("capabilities", JSONArray(caps))
-                    put("esp32_ready", ble.state.value == BleConnState.READY)
-                    put("esp32_touch_ready", ble.espTouchReady.value)
-                    put("esp32_battery", ble.espBatteryPercent.value)
-                    put("phone_battery", getPhoneBatteryPercent())
-                    put("screen_on", pm.isInteractive)
-                    put("paused", AgentRuntime.devicePaused.value)
-                    put("active_task_id", AgentRuntime.activeTaskId.value ?: JSONObject.NULL)
-                    if (AgentRuntime.wsState.value == WsConnState.REGISTERED && webSocket === ws) {
-                        currentSettings?.let { appUsage.drain(it, System.currentTimeMillis()) }
-                            ?.let { put("app_usage", it) }
-                    }
-                }
-                val hbReqId = "hb_" + UUID.randomUUID().toString().take(8)
-                managedSessionManager.recordHeartbeatRequest(connectionId, hbReqId)
-                val frame = WsManagedProfileProtocol.buildHeartbeatFrame(hbReqId, params, caps)
-                if (!webSocket.send(frame.toString())) break
+                if (!sendHeartbeatFrame(webSocket, connectionId, includeAppUsage = true)) break
             }
         }
+    }
+
+    private fun sendHeartbeatFrame(
+        webSocket: WebSocket,
+        connectionId: String,
+        includeAppUsage: Boolean,
+    ): Boolean {
+        val latest = runCatching { settingsProvider() }.getOrElse { currentSettings ?: AgentSettings() }
+        val ble = AgentRuntime.ble(context)
+        val caps = WsManagedProfileProtocol.withScopedIngressCapabilities(
+            capabilities = AgentRuntime.currentCapabilities(context, screenCapture.isActive()),
+            managedProfileActive = WeChatIsolationController.hasActiveManagedProfile(latest.deviceId),
+        )
+        val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+        val rawFgPkg = AgentAccessibilityService.currentPackage.value
+        val wechatBlocked = WeChatInAppAccountDetector.isWeChatPackage(rawFgPkg) &&
+            !WeChatIsolationController.engine.checkScreenshotAllowed().allowed
+        val params = JSONObject().apply {
+            put("foreground_pkg", if (wechatBlocked) "" else rawFgPkg)
+            put("a11y_enabled", AgentAccessibilityService.connected.value)
+            put("capabilities", JSONArray(caps))
+            put("esp32_ready", ble.state.value == BleConnState.READY)
+            put("esp32_touch_ready", ble.espTouchReady.value)
+            put("esp32_battery", ble.espBatteryPercent.value)
+            put("phone_battery", getPhoneBatteryPercent())
+            put("screen_on", pm.isInteractive)
+            put("paused", AgentRuntime.devicePaused.value)
+            put("active_task_id", AgentRuntime.activeTaskId.value ?: JSONObject.NULL)
+            if (includeAppUsage && AgentRuntime.wsState.value == WsConnState.REGISTERED && webSocket === ws) {
+                currentSettings?.let { appUsage.drain(it, System.currentTimeMillis()) }
+                    ?.let { put("app_usage", it) }
+            }
+        }
+        val hbReqId = "hb_" + UUID.randomUUID().toString().take(8)
+        managedSessionManager.recordHeartbeatRequest(connectionId, hbReqId)
+        val frame = WsManagedProfileProtocol.buildHeartbeatFrame(hbReqId, params, caps)
+        return webSocket.send(frame.toString())
     }
 
     private fun getPhoneBatteryPercent(): Int {

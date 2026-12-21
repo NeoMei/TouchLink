@@ -58,29 +58,47 @@ data class ChatBackfillExtractResult(
     val verifiedStableContactId: String = "",
     val scopeKey: String = "",
     val viewportItems: List<BackfillContextItem> = emptyList(),
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+    val managedProfileActive: Boolean = false,
 ) {
+    fun bindingSnapshot(): WeChatBindingSnapshot = WeChatBindingSnapshot(
+        subscriptionId = subscriptionId.trim(),
+        bindingVersion = bindingVersion?.takeIf { it > 0 },
+        managedProfileActive = managedProfileActive,
+    )
+
     fun toWirePayload(
         androidUserId: Int = 0,
         captureConsentMode: String = "a11y_visible",
         windowId: Int = -1,
         verifiedContact: VerifiedContactSession? = null,
     ): JSONObject = JSONObject().apply {
-        val contactVerifiedFromSession = verifiedContact != null &&
-            verifiedContact.cloneSlot == WeChatSlot.PRIMARY.wire &&
-            verifiedContact.primaryWechatId == verifiedWechatId &&
-            verifiedContact.stableContactId.isNotBlank() &&
+        val snap = bindingSnapshot()
+        snap.validationError()?.let { (code, reason) ->
+            throw IllegalStateException("$code: $reason")
+        }
+        val scopedContact = verifiedContact?.takeIf { it.matchesBindingSnapshot(snap) }
+        val contactVerifiedFromSession = scopedContact != null &&
+            scopedContact.cloneSlot == WeChatSlot.PRIMARY.wire &&
+            scopedContact.primaryWechatId == verifiedWechatId &&
+            scopedContact.stableContactId.isNotBlank() &&
             (
-                WeChatInAppAccountDetector.titlesMatch(verifiedContact.displayTitle, observedHeaderTitle) ||
-                    WeChatInAppAccountDetector.titlesMatch(verifiedContact.chatWindowTitle, observedHeaderTitle) ||
-                    (verifiedContact.profileNickname.isNotBlank() &&
-                        WeChatInAppAccountDetector.titlesMatch(verifiedContact.profileNickname, observedHeaderTitle))
+                WeChatInAppAccountDetector.titlesMatch(scopedContact.displayTitle, observedHeaderTitle) ||
+                    WeChatInAppAccountDetector.titlesMatch(scopedContact.chatWindowTitle, observedHeaderTitle) ||
+                    (scopedContact.profileNickname.isNotBlank() &&
+                        WeChatInAppAccountDetector.titlesMatch(scopedContact.profileNickname, observedHeaderTitle))
                 )
         val resolvedStableContactId = when {
-            contactVerifiedFromSession -> verifiedContact!!.stableContactId.trim()
-            verifiedContact == null && verifiedStableContactId.isNotBlank() -> verifiedStableContactId.trim()
+            contactVerifiedFromSession -> scopedContact!!.stableContactId.trim()
+            scopedContact == null && verifiedStableContactId.isNotBlank() -> verifiedStableContactId.trim()
             else -> ""
         }
         val contactVerified = resolvedStableContactId.isNotBlank()
+        if (snap.cleanSubscriptionId.isNotEmpty() && snap.validBindingVersion != null) {
+            put("subscription_id", snap.cleanSubscriptionId)
+            put("binding_version", snap.validBindingVersion)
+        }
         put("pkg", WECHAT_PACKAGE)
         put("clone_slot", WeChatSlot.PRIMARY.wire)
         put("wechat_clone_slot", WeChatSlot.PRIMARY.wire)
@@ -886,8 +904,22 @@ object WeChatChatBackfillVerifier {
         verifiedContact: VerifiedContactSession? = null,
         priorViewportsByScope: Map<String, List<List<BackfillContextItem>>> = emptyMap(),
         maxWireFrameBytes: Int = WECHAT_MAX_EVENT_FRAME_BYTES,
+        bindingSnapshot: WeChatBindingSnapshot = WeChatBindingSnapshot(),
     ): ChatBackfillExtractResult {
         val target = targetCustomerName.trim()
+        bindingSnapshot.validationError()?.let { (code, reason) ->
+            return ChatBackfillExtractResult(
+                ok = false,
+                errorCode = code,
+                errorReasonZh = reason,
+                targetCustomerName = target,
+                sourceMode = "real_device_a11y",
+                verifiedWechatId = guardDecision.observedWechatId.ifBlank { expectedWechatId.trim() },
+                subscriptionId = bindingSnapshot.cleanSubscriptionId,
+                bindingVersion = bindingSnapshot.validBindingVersion,
+                managedProfileActive = bindingSnapshot.managedProfileActive,
+            )
+        }
         val preErr = checkCommonPreconditions(
             pkg = input.pkg,
             windowTitle = input.windowTitle,
@@ -925,6 +957,7 @@ object WeChatChatBackfillVerifier {
             verifiedContact = verifiedContact,
             priorViewportsByScope = priorViewportsByScope,
             maxWireFrameBytes = maxWireFrameBytes,
+            bindingSnapshot = bindingSnapshot,
         )
     }
 
@@ -978,8 +1011,22 @@ object WeChatChatBackfillVerifier {
         verifiedContact: VerifiedContactSession? = null,
         priorViewportsByScope: Map<String, List<List<BackfillContextItem>>> = emptyMap(),
         visibleWindows: List<VisibleWindowMeta> = emptyList(),
+        bindingSnapshot: WeChatBindingSnapshot = WeChatBindingSnapshot(),
     ): ChatBackfillExtractResult {
         val target = targetCustomerName.trim()
+        bindingSnapshot.validationError()?.let { (code, reason) ->
+            return ChatBackfillExtractResult(
+                ok = false,
+                errorCode = code,
+                errorReasonZh = reason,
+                targetCustomerName = target,
+                sourceMode = "real_device_ocr",
+                verifiedWechatId = guardDecision.observedWechatId.ifBlank { expectedWechatId.trim() },
+                subscriptionId = bindingSnapshot.cleanSubscriptionId,
+                bindingVersion = bindingSnapshot.validBindingVersion,
+                managedProfileActive = bindingSnapshot.managedProfileActive,
+            )
+        }
         val preErr = checkCommonPreconditions(
             pkg = pkgHint,
             windowTitle = windowTitleHint,
@@ -1036,6 +1083,7 @@ object WeChatChatBackfillVerifier {
             conservativeManagerMode = conservativeManagerMode,
             verifiedContact = verifiedContact,
             priorViewportsByScope = priorViewportsByScope,
+            bindingSnapshot = bindingSnapshot,
         )
     }
 
@@ -1865,6 +1913,7 @@ object WeChatChatBackfillVerifier {
         verifiedContact: VerifiedContactSession? = null,
         priorViewportsByScope: Map<String, List<List<BackfillContextItem>>> = emptyMap(),
         maxWireFrameBytes: Int = WECHAT_MAX_EVENT_FRAME_BYTES,
+        bindingSnapshot: WeChatBindingSnapshot = WeChatBindingSnapshot(),
     ): ChatBackfillExtractResult {
         val parsed = parseVisiblePrivateChat(
             boxes = boxes,
@@ -1907,8 +1956,9 @@ object WeChatChatBackfillVerifier {
             )
         }
 
+        val scopedContact = verifiedContact?.takeIf { it.matchesBindingSnapshot(bindingSnapshot) }
         val resolvedStableContactId = resolveVerifiedStableContactId(
-            verifiedContact = verifiedContact,
+            verifiedContact = scopedContact,
             verifiedWechatId = verifiedWechatId,
             observedHeaderTitle = parsed.observedHeaderTitle,
         )
@@ -1920,10 +1970,15 @@ object WeChatChatBackfillVerifier {
 
         val targetHash = sha256Hex(targetCustomerName).take(12)
         val accountHash = sha256Hex(verifiedWechatId).take(12)
-        val scopeKey = if (contactHash.isNotEmpty()) {
-            "primary:$accountHash:cid:$contactHash"
+        val bindingPrefix = if (bindingSnapshot.cleanSubscriptionId.isNotEmpty() && bindingSnapshot.validBindingVersion != null) {
+            "sub:${bindingSnapshot.cleanSubscriptionId}:bv:${bindingSnapshot.validBindingVersion}:"
         } else {
-            "primary:$accountHash:$targetHash"
+            ""
+        }
+        val scopeKey = if (contactHash.isNotEmpty()) {
+            "${bindingPrefix}primary:$accountHash:cid:$contactHash"
+        } else {
+            "${bindingPrefix}primary:$accountHash:$targetHash"
         }
         val priors = priorViewportsByScope[scopeKey].orEmpty()
 
@@ -2087,10 +2142,13 @@ object WeChatChatBackfillVerifier {
             verifiedStableContactId = resolvedStableContactId,
             scopeKey = scopeKey,
             viewportItems = viewportContextItems,
+            subscriptionId = bindingSnapshot.cleanSubscriptionId,
+            bindingVersion = bindingSnapshot.validBindingVersion,
+            managedProfileActive = bindingSnapshot.managedProfileActive,
         )
         val wireErr = validateWeChatWireLimits(
             eventType = "WECHAT_CHAT_BACKFILL",
-            payload = result.toWirePayload(verifiedContact = verifiedContact),
+            payload = result.toWirePayload(verifiedContact = scopedContact),
             maxFrameBytes = maxWireFrameBytes,
         )
         if (wireErr != null) {
