@@ -94,6 +94,7 @@ import com.touchlink.android.model.LlmProvider
 import com.touchlink.android.model.RunMode
 import com.touchlink.android.model.WalletSummary
 import com.touchlink.android.model.WsConnState
+import com.touchlink.android.model.sanitizePlatformErrorMessage
 import com.touchlink.android.net.PlatformApiClient
 import com.touchlink.android.net.PlatformAuthConfig
 import com.touchlink.android.net.PlatformAuthExpiredException
@@ -538,7 +539,7 @@ private fun MainScreen(
             bannerMsg = "灵指个人平台登录已过期，已清除原个人账号，请重新登录（不影响受管设备主微信配置）"
             AgentRuntime.log("API", "个人平台登录已过期 (HTTP 401)")
         } else {
-            val safeMsg = WeChatPrivacySanitizer.safeErrorSummary(err)
+            val safeMsg = sanitizePlatformErrorMessage(WeChatPrivacySanitizer.safeErrorSummary(err))
             bannerMsg = "$prefix: $safeMsg"
         }
     }
@@ -1869,10 +1870,10 @@ private fun MainScreen(
                         AgentRuntime.setPersonalJwtExpired(false)
                         wallet = res.wallet
                         showLoginDialog = false
-                        bannerMsg = "UniHub 登录成功！已自动绑定本机 (${res.deviceId})"
+                        bannerMsg = "灵指登录成功！已自动绑定本机 (${res.deviceId})"
                         refreshPlatform()
                     }.onFailure { err ->
-                        loginErr = err.message ?: "UniHub 登录失败"
+                        loginErr = sanitizePlatformErrorMessage(err.message).ifBlank { "灵指登录失败，请检查账号或密码" }
                     }
                     loginBusy = false
                 }
@@ -1897,7 +1898,7 @@ private fun MainScreen(
                         bannerMsg = "已登录 ${res.displayName}，自动绑定设备 ${res.deviceId}"
                         refreshPlatform()
                     }.onFailure { err ->
-                        loginErr = err.message ?: "演示登录失败"
+                        loginErr = sanitizePlatformErrorMessage(err.message).ifBlank { "演示登录失败" }
                     }
                     loginBusy = false
                 }

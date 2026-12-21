@@ -480,7 +480,7 @@ fun RecordStudioTab(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                     ) {
-                        Text("登录 UniHub 后上传任务")
+                        Text("登录灵指账号后上传任务")
                     }
                 } else {
                     Button(
@@ -751,16 +751,16 @@ fun WalletAndAccountCard(
                     )
                     Column {
                         Text(
-                            text = if (isSignedIn) userDisplayName else "未登录 UniHub 账号",
+                            text = if (isSignedIn) userDisplayName else "未登录灵指账号",
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp,
                             color = Color.White,
                         )
                         Text(
                             text = when {
-                                isSignedIn && isAuthExpired -> "个人平台登录已过期 · 请重新登录"
+                                isSignedIn && isAuthExpired -> "灵指登录已过期 · 请重新登录"
                                 isSignedIn -> {
-                                    if (hasUniHubToken) "UniHub 统一账号 · 余额实时同步" else "本地体验模式 ($userRole)"
+                                    if (hasUniHubToken) "灵指账号 · 余额实时同步" else "本地体验模式 ($userRole)"
                                 }
                                 else -> "登录后自动绑定手机、抢悬赏领赏金"
                             },
@@ -872,7 +872,7 @@ private fun SignInPromptCard(onOpenLogin: () -> Unit) {
                     .size(56.dp)
                     .clip(RoundedCornerShape(16.dp)),
             )
-            Text("登录 UniHub · 开启灵指任务网络", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TouchLinkColors.InkPrimary)
+            Text("登录灵指 · 开启任务网络", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TouchLinkColors.InkPrimary)
             Text(
                 text = "登录后自动绑定本机设备，一键运行微信视频号归档、抢公开悬赏单、录制上传任务并领取奖励金。",
                 fontSize = 12.sp,
@@ -885,7 +885,7 @@ private fun SignInPromptCard(onOpenLogin: () -> Unit) {
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = TouchLinkColors.BrandMint),
             ) {
-                Text("使用 UniHub 登录 / 快速体验", fontWeight = FontWeight.SemiBold)
+                Text("登录灵指账号 / 快速体验", fontWeight = FontWeight.SemiBold)
             }
         }
     }
@@ -923,7 +923,7 @@ fun UniHubLoginDialog(
                         .size(30.dp)
                         .clip(RoundedCornerShape(8.dp)),
                 )
-                Text("UniHub 统一登录", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Text("登录灵指账号", fontWeight = FontWeight.Bold, fontSize = 17.sp)
             }
         },
         text = {
@@ -932,7 +932,7 @@ fun UniHubLoginDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (authConfig?.unihubEnabled == true || origin.isNotBlank()) {
-                    Text("UniHub 账号登录 (${origin.removePrefix("https://").removePrefix("http://")})", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = TouchLinkColors.BrandDark)
+                    Text("灵指账号登录", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = TouchLinkColors.BrandDark)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf("email" to "邮箱", "phone" to "手机号", "username" to "用户名").forEach { (k, lbl) ->
                             FilterChip(selected = idType == k, onClick = { idType = k }, label = { Text(lbl, fontSize = 11.sp) })
@@ -946,7 +946,7 @@ fun UniHubLoginDialog(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                     ) {
-                        Text(if (busy) "登录中..." else "登录 UniHub 并绑定本机")
+                        Text(if (busy) "登录中..." else "登录灵指并绑定本机")
                     }
                 }
 

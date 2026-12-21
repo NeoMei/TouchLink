@@ -26,6 +26,35 @@ fun appForAuthority(origin: String, configured: String): String =
     if (origin.trim().trimEnd('/').equals(UNIHUB_ORIGIN, ignoreCase = true)) TOUCHLINK_APP_ID
     else configured.trim()
 
+private val UNIHUB_URL_REGEX = Regex("https?://\\S*unihub\\S*", RegexOption.IGNORE_CASE)
+private val UNIHUB_GUIVI_REGEX = Regex("归一\\s*[（(]?\\s*UniHub\\s*[）)]?", RegexOption.IGNORE_CASE)
+private val UNIHUB_WORD_REGEX = Regex("unihub(?:\\.[a-z0-9.-]+)*", RegexOption.IGNORE_CASE)
+private val UNIHUB_ENV_REGEX = Regex("UNIHUB_[A-Z0-9_]+", RegexOption.IGNORE_CASE)
+
+fun sanitizePlatformErrorMessage(raw: String?): String {
+    val msg = raw?.trim().orEmpty()
+    if (msg.isEmpty()) return ""
+    val lower = msg.lowercase()
+    if ("not configured" in lower || "credentials missing" in lower || UNIHUB_ENV_REGEX.containsMatchIn(msg)) {
+        return "灵指账号服务暂未就绪，请稍后重试"
+    }
+    if ("token does not match current touchlink user" in lower) {
+        return "当前登录凭证与 TouchLink 账号不匹配，请重新登录"
+    }
+    if ("device session missing user.id" in lower || "exchange response missing userid" in lower) {
+        return "登录会话校验失败，请重新登录"
+    }
+    if ("请使用" in msg && "touchlink" in lower && "unihub" in lower) {
+        return "请重新登录灵指账号"
+    }
+    return msg
+        .let { UNIHUB_URL_REGEX.replace(it, "灵指账号服务") }
+        .let { UNIHUB_GUIVI_REGEX.replace(it, "灵指账号") }
+        .let { UNIHUB_WORD_REGEX.replace(it, "灵指账号") }
+        .replace("归一", "灵指")
+        .trim()
+}
+
 data class AgentSettings(
     val runMode: RunMode = RunMode.REMOTE_SERVER,
     val serverWsUrl: String = "wss://touchlink.quukk.com/ws/v1/device",

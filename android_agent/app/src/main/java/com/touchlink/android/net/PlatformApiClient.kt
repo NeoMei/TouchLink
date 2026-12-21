@@ -9,6 +9,7 @@ import com.touchlink.android.model.RecordedActionItem
 import com.touchlink.android.model.StoreCheckoutResult
 import com.touchlink.android.model.StoreSkuItem
 import com.touchlink.android.model.WalletSummary
+import com.touchlink.android.model.sanitizePlatformErrorMessage
 import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -116,7 +117,9 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
                 val msg = obj.optString("detail").ifBlank {
                     obj.optString("message").ifBlank { obj.optString("error", "HTTP ${resp.code}") }
                 }
-                throw IllegalStateException(WeChatPrivacySanitizer.redactStrictWeChatMessage(msg))
+                throw IllegalStateException(
+                    sanitizePlatformErrorMessage(WeChatPrivacySanitizer.redactStrictWeChatMessage(msg))
+                )
             }
             obj
         }
@@ -182,7 +185,7 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
                 authRes.optString("accessToken")
             }
             "mfa_required" -> throw IllegalStateException("该账号开启了两步验证(MFA)，请使用网页端或验证码完成验证")
-            else -> throw IllegalStateException("UniHub 返回未知登录状态: $status")
+            else -> throw IllegalStateException("灵指登录状态异常: $status")
         }
         return exchangeUniHubTokenWithServer(uhToken)
     }
