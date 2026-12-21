@@ -32,6 +32,9 @@ internal object WeChatUiGuidance {
             "CLONE_WINDOW_FORBIDDEN", "DUAL_APP_CHOOSER_ACTIVE" -> "不支持分身微信"
             "NOT_CONTACT_PROFILE_PAGE" -> "请打开对方资料"
             "CHAT_TITLE_MISMATCH", "NOT_IN_PRIVATE_CHAT", "PRIVATE_CHAT_ANCHOR_MISSING" -> "请打开指定单聊"
+            "CONTACT_SESSION_EXPIRED" -> return VerificationReceipt("核验已过期", "回灵指重新核验")
+            "CONTACT_VERIFICATION_SUPERSEDED" -> return VerificationReceipt("核验已变更", "请按新目标重新核验")
+            "VERIFICATION_NOT_STARTED" -> return VerificationReceipt("未发起核验", "回灵指发起核验")
             "GROUP_CHAT_FORBIDDEN" -> "群聊无法核验"
             "OCR_NO_FRAME", "OCR_FRAME_TIMEOUT" -> "未收到共享画面"
             "OCR_FRAME_DECODE_FAILED" -> "画面解码失败"
@@ -53,6 +56,12 @@ internal object WeChatUiGuidance {
         "IN_APP_ACCOUNT_SWITCHED", "WECHAT_ACCOUNT_CHANGED" -> "请切回绑定的主号"
         "CHAT_TITLE_MISMATCH" -> "请打开指定私聊"
         "NOT_CONTACT_PROFILE_PAGE" -> "请打开对方资料"
+        "CONTACT_WECHAT_ID_MISMATCH" -> "资料页微信号与目标不一致"
+        "CONTACT_WECHAT_ID_INVALID" -> "目标微信号格式无效"
+        "CONTACT_IS_SELF_ACCOUNT" -> "不可核验客服自身微信号"
+        "CONTACT_SESSION_EXPIRED" -> "核验已过期，请回灵指重开"
+        "CONTACT_VERIFICATION_SUPERSEDED" -> "核验目标已变更，请重新点核验"
+        "VERIFICATION_NOT_STARTED" -> "请先回灵指发起核验"
         "WECHAT_ID_UNCONFIGURED" -> "请先绑定主微信"
         "" -> when (result.step) {
             "need_private_chat" -> "已核主号，去私聊核验"

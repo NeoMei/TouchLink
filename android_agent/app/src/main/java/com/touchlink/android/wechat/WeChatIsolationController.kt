@@ -335,8 +335,25 @@ object WeChatIsolationController {
     }
 
     fun onPassiveContactVerificationStep(windowInput: WindowObservationInput): ContactVerificationResult? {
-        if (!engine.hasPendingContactVerification()) return null
-        return processContactProbe(windowInput, engine.onWindowObservation(windowInput))
+        if (!engine.hasPendingContactVerification() && !engine.isPendingContactVerificationExpired()) {
+            return null
+        }
+        val probed = processContactProbe(windowInput, engine.onWindowObservation(windowInput))
+        if (probed != null) return probed
+        val blocked = engine.expirePendingContactVerificationIfNeeded(windowInput.nowMs) ?: return null
+        updateContactRuntimeState(blocked)
+        contactVerifyListener?.invoke(blocked)
+        return blocked
+    }
+
+    fun stepForegroundContactVerification(windowInput: WindowObservationInput): ContactVerificationResult? {
+        val blocked = engine.expirePendingContactVerificationIfNeeded(windowInput.nowMs)
+        if (blocked != null) {
+            updateContactRuntimeState(blocked)
+            contactVerifyListener?.invoke(blocked)
+            return blocked
+        }
+        return onPassiveContactVerificationStep(windowInput)
     }
 
     private fun processContactProbe(
@@ -452,11 +469,15 @@ object WeChatIsolationController {
         ocrBlocks: List<OcrLineBlock>,
         windowInput: WindowObservationInput,
         explicitOneTimeUserConsent: Boolean = false,
+        expectedFlowId: String? = null,
+        expectedVerificationEpoch: Long? = null,
     ): ContactVerificationResult {
         val res = engine.stepContactVerificationFromOcr(
             ocrBlocks = ocrBlocks,
             input = windowInput,
             explicitOneTimeUserConsent = explicitOneTimeUserConsent,
+            expectedFlowId = expectedFlowId,
+            expectedVerificationEpoch = expectedVerificationEpoch,
         )
         updateRuntimeVerification(engine.checkScreenshotAllowed(windowInput.nowMs))
         updateContactRuntimeState(res)

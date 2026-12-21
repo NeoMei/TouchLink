@@ -20,20 +20,28 @@ class OneShotOcrConsentActivity : ComponentActivity() {
     companion object {
         const val EXTRA_OCR_MODE = "ocr_mode" // "chat" | "me_tab"
         const val EXTRA_TARGET_CUSTOMER = "target_customer"
+        const val EXTRA_EXPECTED_FLOW_ID = "expected_flow_id"
+        const val EXTRA_EXPECTED_VERIFICATION_EPOCH = "expected_verification_epoch"
 
         fun createLaunchIntent(
             context: Context,
             ocrMode: String,
             targetCustomer: String = "",
+            expectedFlowId: String = "",
+            expectedVerificationEpoch: Long = -1L,
         ): Intent = Intent(context, OneShotOcrConsentActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
             putExtra(EXTRA_OCR_MODE, ocrMode)
             putExtra(EXTRA_TARGET_CUSTOMER, targetCustomer)
+            putExtra(EXTRA_EXPECTED_FLOW_ID, expectedFlowId)
+            putExtra(EXTRA_EXPECTED_VERIFICATION_EPOCH, expectedVerificationEpoch)
         }
     }
 
     private var ocrMode: String = "chat"
     private var targetCustomer: String = ""
+    private var expectedFlowId: String = ""
+    private var expectedVerificationEpoch: Long = -1L
     private var consentResolved: Boolean = false
 
     private val consentLauncher = registerForActivityResult(
@@ -48,6 +56,8 @@ class OneShotOcrConsentActivity : ComponentActivity() {
                 putExtra(AgentForegroundService.EXTRA_PROJECTION_DATA, data)
                 putExtra(EXTRA_OCR_MODE, ocrMode)
                 putExtra(EXTRA_TARGET_CUSTOMER, targetCustomer)
+                putExtra(EXTRA_EXPECTED_FLOW_ID, expectedFlowId)
+                putExtra(EXTRA_EXPECTED_VERIFICATION_EPOCH, expectedVerificationEpoch)
             }
             ContextCompat.startForegroundService(this, svc)
         } else {
@@ -95,6 +105,8 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         ocrMode = intent?.getStringExtra(EXTRA_OCR_MODE).orEmpty().ifBlank { "chat" }
         targetCustomer = intent?.getStringExtra(EXTRA_TARGET_CUSTOMER).orEmpty()
+        expectedFlowId = intent?.getStringExtra(EXTRA_EXPECTED_FLOW_ID).orEmpty()
+        expectedVerificationEpoch = intent?.getLongExtra(EXTRA_EXPECTED_VERIFICATION_EPOCH, -1L) ?: -1L
         val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         runCatching {
             consentLauncher.launch(mgr.createScreenCaptureIntent())
