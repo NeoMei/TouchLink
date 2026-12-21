@@ -615,4 +615,92 @@ class WeChatProjectionContinuityProofTest {
             assertNull(rLow.receipt)
         }
     }
+
+    @Test
+    fun profileSecondPassRecheckCompletesSixStepVerificationAndRefusesMismatches() {
+        val profileMissingLabel = listOf(
+            OcrLineBlock("林女士", intArrayOf(249, 100, 380, 145), 0.99f),
+            OcrLineBlock("地区：广东 深圳", intArrayOf(249, 198, 520, 222), 0.98f),
+            OcrLineBlock("设置备注和标签", intArrayOf(85, 270, 390, 300), 0.98f),
+            OcrLineBlock("朋友权限", intArrayOf(85, 330, 280, 360), 0.99f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f),
+        )
+
+        fun advanceToStep4(proof: WeChatProjectionContinuityProof) {
+            assertTrue(proof.step(env(nowMs = 10_200L, reportedWindowId = 101), meBlocks).ok)
+            assertTrue(proof.step(env(nowMs = 10_400L, reportedWindowId = 101), chatBlocks()).ok)
+            val s3 = proof.step(
+                env(nowMs = 10_600L, activity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 102),
+                singleChatInfoBlocks,
+            )
+            assertTrue(s3.ok)
+            assertEquals(ContinuityProofStage.NEED_CONTACT_PROFILE, s3.stage)
+        }
+
+        // 1. Without second-pass recheck, Step 4 rejects missing label and reports clean diagnostic.
+        val proofMissing = WeChatProjectionContinuityProof(spec())
+        advanceToStep4(proofMissing)
+        val rMissing = proofMissing.step(
+            env(nowMs = 10_800L, activity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 103),
+            profileMissingLabel,
+        )
+        assertFalse(rMissing.ok)
+        assertEquals("CONTACT_WECHAT_ID_LABEL_MISSING", rMissing.errorCode)
+        assertTrue(
+            WeChatChatBackfillVerifier.diagnoseContactProfileFailure(profileMissingLabel, rMissing.errorCode)
+                .contains("has_wxid_label=false"),
+        )
+
+        // 2. Multi-padding high-confidence profile recheck recovers exact target ID and completes Steps 4->5->6.
+        val recoveredBlocks = WeChatChatBackfillVerifier.recheckProfileId(profileMissingLabel) { bounds ->
+            if (bounds[1] <= 178 && bounds[3] >= 172) {
+                LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_cust_alpha_1", 0.99f)
+            } else {
+                LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+            }
+        }
+        val proofOk = WeChatProjectionContinuityProof(spec())
+        advanceToStep4(proofOk)
+        val s4 = proofOk.step(
+            env(nowMs = 10_800L, activity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 103),
+            recoveredBlocks,
+        )
+        assertTrue(s4.ok)
+        assertEquals(ContinuityProofStage.NEED_RETURN_CHAT_INFO, s4.stage)
+        val s5 = proofOk.step(
+            env(nowMs = 11_000L, activity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 102),
+            singleChatInfoBlocks,
+        )
+        assertTrue(s5.ok)
+        assertEquals(ContinuityProofStage.NEED_RETURN_PRIVATE_CHAT, s5.stage)
+        val s6 = proofOk.step(env(nowMs = 11_200L, reportedWindowId = 101), chatBlocks())
+        assertTrue(s6.ok)
+        assertTrue(s6.verified)
+        assertEquals("wxid_cust_alpha_1", s6.receipt?.stableContactId)
+
+        // 3. Wrong case / different ID / self-account recovered via recheck must be strictly rejected at Step 4.
+        for ((badId, expectedCode) in listOf(
+            "Wxid_cust_alpha_1" to "CONTACT_WECHAT_ID_MISMATCH",
+            "wxid_other_2" to "CONTACT_WECHAT_ID_MISMATCH",
+            boundWechatId to "CONTACT_IS_SELF_ACCOUNT",
+        )) {
+            val badBlocks = WeChatChatBackfillVerifier.recheckProfileId(profileMissingLabel) { bounds ->
+                if (bounds[1] <= 178 && bounds[3] >= 172) {
+                    LocalScreenOcrCapture.SecondaryLineResult("微信号：$badId", 0.99f)
+                } else {
+                    LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                }
+            }
+            val pBad = WeChatProjectionContinuityProof(spec(expectedStableContactId = "wxid_cust_alpha_1"))
+            advanceToStep4(pBad)
+            val rBad = pBad.step(
+                env(nowMs = 10_800L, activity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 103),
+                badBlocks,
+            )
+            assertFalse("badId=$badId must fail", rBad.ok)
+            assertEquals(expectedCode, rBad.errorCode)
+            assertNull(rBad.receipt)
+        }
+    }
 }

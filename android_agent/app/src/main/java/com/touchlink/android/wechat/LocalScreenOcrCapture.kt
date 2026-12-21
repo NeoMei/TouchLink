@@ -172,9 +172,18 @@ object LocalScreenOcrCapture {
         initTimeoutMs: Long = 0L,
         bitmapLease: RefCountedResource? = null,
         recheckMeId: Boolean = false,
+        runBubbleAndProfileRecheck: Boolean = false,
     ): List<OcrLineBlock> {
         if (blocks.isEmpty() || widthPx <= 0 || heightPx <= 0) return blocks
-        if (blocks.none { needsSecondPass(it, recheckMeId) }) return blocks
+        val shouldCheckProfile = runBubbleAndProfileRecheck &&
+            WeChatChatBackfillVerifier.shouldConsiderProfileIdRecheck(blocks)
+        if (blocks.none { needsSecondPass(it, recheckMeId) } && !shouldCheckProfile) {
+            return if (runBubbleAndProfileRecheck) {
+                assignBubbleContainersFromSampler(blocks, widthPx, heightPx, pixelReader)
+            } else {
+                blocks
+            }
+        }
         coroutineContext.ensureActive()
         if (!secondPassInFlight.compareAndSet(false, true)) {
             return blocks
@@ -333,6 +342,35 @@ object LocalScreenOcrCapture {
                                                     secondaryText = sec.text.trim(),
                                                     secondaryConfidence = sanitizeOcrConfidence(sec.confidence),
                                                 )
+                                            }
+                                        }
+                                    }
+                                    if (runBubbleAndProfileRecheck && !aborted.get()) {
+                                        val segmentedOutput = assignBubbleContainersFromSampler(
+                                            blocks = output,
+                                            widthPx = widthPx,
+                                            heightPx = heightPx,
+                                            pixelReader = pixelReader,
+                                        )
+                                        var remainingProfileProbes = PpOcrV4Codec.MAX_SECOND_PASS_LINES
+                                        output = WeChatChatBackfillVerifier.recheckProfileId(segmentedOutput) { stripBounds ->
+                                            if (aborted.get() || System.nanoTime() >= deadlineNs || remainingProfileProbes <= 0) {
+                                                null
+                                            } else {
+                                                remainingProfileProbes--
+                                                runCatching {
+                                                    openedVerifier.recognizeLine(
+                                                        widthPx = widthPx,
+                                                        heightPx = heightPx,
+                                                        pixelReader = pixelReader,
+                                                        boundsNorm = stripBounds,
+                                                    )
+                                                }.getOrNull()?.let { sec ->
+                                                    SecondaryLineResult(
+                                                        text = sec.text.trim(),
+                                                        confidence = sanitizeOcrConfidence(sec.confidence),
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -1015,7 +1053,11 @@ object LocalScreenOcrCapture {
                                 outcome.fold(
                                     onSuccess = { blocks ->
                                         if (isSubscribed()) {
-                                            if (secondPassFactory != null && blocks.any { needsSecondPass(it, meRowReader != null) }) {
+                                            val needProfileCheck = (meRowReader != null) &&
+                                                WeChatChatBackfillVerifier.shouldConsiderProfileIdRecheck(blocks)
+                                            if (secondPassFactory != null &&
+                                                (blocks.any { needsSecondPass(it, meRowReader != null) } || needProfileCheck)
+                                            ) {
                                                 rawBlocksForSecondPass = blocks
                                                 deferReleaseToCoroutine = true
                                             } else {
@@ -1110,14 +1152,28 @@ object LocalScreenOcrCapture {
                 initTimeoutMs = secondPassInitTimeoutMs,
                 bitmapLease = bitmapLease,
                 recheckMeId = meRowReader != null,
+                runBubbleAndProfileRecheck = (meRowReader != null),
             )
             coroutineContext.ensureActive()
-            val segmented = assignBubbleContainersFromSampler(
-                blocks = withSecondPass,
-                widthPx = widthPx,
-                heightPx = heightPx,
-                pixelReader = pixelReader,
-            )
+            val segmented = if (meRowReader != null) {
+                if (withSecondPass.any { it.hasBubbleContainerProof }) {
+                    withSecondPass
+                } else {
+                    assignBubbleContainersFromSampler(
+                        blocks = withSecondPass,
+                        widthPx = widthPx,
+                        heightPx = heightPx,
+                        pixelReader = pixelReader,
+                    )
+                }
+            } else {
+                assignBubbleContainersFromSampler(
+                    blocks = withSecondPass,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    pixelReader = pixelReader,
+                )
+            }
             if (meRowReader == null) segmented else WeChatChatBackfillVerifier.recheckMeId(segmented, meRowReader)
         } finally {
             closePrimaryRecognizerOnce()
