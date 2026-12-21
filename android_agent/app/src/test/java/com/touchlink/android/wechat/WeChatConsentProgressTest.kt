@@ -1316,4 +1316,58 @@ class WeChatConsentProgressTest {
         badPrimarySwitch.foreground(returning.copy(windowId = 44, nowMs = 11_500L, visibleWindows = listOf(unreadablePrimary.copy(windowId = 44))))
         assertFalse(badPrimarySwitch.hasActiveOcrConsentSuspension(11_510L))
     }
+
+    @Test
+    fun `direct restore after deferral rejects elapsed grace clock regression and empty visibleWindows without breaking slow readable picker`() {
+        val fadingSysSole = VisibleWindowMeta(pkg = "", windowId = 27, isFocused = true, isActive = true, rootReadable = false)
+        val unreadablePrimary = VisibleWindowMeta(pkg = "", windowId = 23, isFocused = true, isActive = true, rootReadable = false)
+        val readableSys = VisibleWindowMeta(pkg = "com.android.systemui", windowId = 27, isFocused = true, isActive = true, rootReadable = true)
+
+        // 1) Scenario 12: deferred at 17_380ms, no intermediate callback, direct restore at +2875ms (>1500ms) MUST fail.
+        val lateSys = openPicker(noteActivity = true)
+        lateSys.onWindowObservation(picker.copy(nowMs = 17_380L, visibleWindows = listOf(fadingSysSole)))
+        assertTrue(lateSys.hasActiveOcrConsentSuspension(17_399L))
+        assertFalse(lateSys.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 20_255L, visibleWindows = listOf(wechat)))
+        assertFalse(lateSys.isOcrPrimaryVerified())
+
+        val latePrimary = beforePrompt(noteActivity = true)
+        latePrimary.onWindowObservation(returning.copy(nowMs = 17_380L, visibleWindows = listOf(unreadablePrimary)))
+        assertTrue(latePrimary.hasActiveOcrConsentSuspension(17_399L))
+        assertFalse(latePrimary.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 20_255L, visibleWindows = listOf(wechat)))
+
+        // 2) Scenario 13: deferred at 17_380ms, no intermediate callback, restore clock regressed (-101ms) MUST fail.
+        val regressedSys = openPicker(noteActivity = true)
+        regressedSys.onWindowObservation(picker.copy(nowMs = 17_380L, visibleWindows = listOf(fadingSysSole)))
+        assertTrue(regressedSys.hasActiveOcrConsentSuspension(17_399L))
+        assertFalse(regressedSys.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 17_279L, visibleWindows = listOf(wechat)))
+
+        val regressedPrimary = beforePrompt(noteActivity = true)
+        regressedPrimary.onWindowObservation(returning.copy(nowMs = 17_380L, visibleWindows = listOf(unreadablePrimary)))
+        assertFalse(regressedPrimary.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 17_279L, visibleWindows = listOf(wechat)))
+
+        // 3) Scenarios 14 & 15: deferred session MUST require non-empty sole readable original primary WeChat window (emptyList rejected).
+        val emptySys = openPicker(noteActivity = true)
+        emptySys.onWindowObservation(picker.copy(nowMs = 17_380L, visibleWindows = listOf(fadingSysSole)))
+        assertFalse(emptySys.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 17_514L, visibleWindows = emptyList()))
+
+        val emptyPrimary = beforePrompt(noteActivity = true)
+        emptyPrimary.onWindowObservation(returning.copy(nowMs = 17_380L, visibleWindows = listOf(unreadablePrimary)))
+        assertFalse(emptyPrimary.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 17_514L, visibleWindows = emptyList()))
+
+        // 4) Later callback arriving after >1500ms or with empty visibleWindows MUST NOT wipe expiration fact.
+        val lateCallbackSys = openPicker(noteActivity = true)
+        lateCallbackSys.onWindowObservation(picker.copy(nowMs = 17_380L, visibleWindows = listOf(fadingSysSole)))
+        lateCallbackSys.onWindowObservation(picker.copy(nowMs = 17_450L, visibleWindows = emptyList()))
+        lateCallbackSys.onWindowObservation(returning.copy(nowMs = 20_210L, visibleWindows = listOf(wechat)))
+        assertFalse(lateCallbackSys.hasActiveOcrConsentSuspension(20_215L))
+        assertFalse(lateCallbackSys.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 20_255L, visibleWindows = listOf(wechat)))
+
+        // 5) Genuine readable picker (either uninterrupted or quick <1500ms blink then readable for several seconds) succeeds.
+        val realSlowPicker = openPicker(noteActivity = true)
+        realSlowPicker.onWindowObservation(picker.copy(nowMs = 17_380L, visibleWindows = listOf(fadingSysSole)))
+        realSlowPicker.onWindowObservation(picker.copy(nowMs = 17_460L, visibleWindows = listOf(readableSys)))
+        assertTrue(realSlowPicker.hasActiveOcrConsentSuspension(22_000L))
+        assertTrue(realSlowPicker.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 22_050L, visibleWindows = listOf(wechat)))
+        assertTrue(realSlowPicker.isOcrPrimaryVerified())
+    }
 }
