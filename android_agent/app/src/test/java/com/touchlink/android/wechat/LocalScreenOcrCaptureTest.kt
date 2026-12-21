@@ -2149,8 +2149,12 @@ class LocalScreenOcrCaptureTest {
             ConflictTitleCase("李张三", intArrayOf(255, 126, 418, 153), 0.99f, "张三"),
             ConflictTitleCase("张三丰", intArrayOf(255, 126, 418, 153), 0.99f, "张三"),
             ConflictTitleCase("林女", intArrayOf(255, 126, 418, 153), 0.96f, "林女士"),
-            // Primary box stops at x=365 BEFORE the separated blue icon (x=381..416) -> cannot explain trailing 'O'
+            // Primary box stops before icon (x=365) or only partially covers horizontally (x=398) or vertically (y=120..144)
             ConflictTitleCase("样例O", intArrayOf(255, 126, 365, 153), 0.99f, "样例"),
+            ConflictTitleCase("样例&", intArrayOf(255, 126, 398, 153), 0.99f, "样例"),
+            ConflictTitleCase("样例&", intArrayOf(255, 120, 418, 144), 0.99f, "样例"),
+            // Generic punctuation / doubled ampersand conflicts stay rejected
+            ConflictTitleCase("样例!", intArrayOf(255, 126, 418, 153), 0.99f, "样例"),
         )
         for (c in fuzzyConflictCases) {
             val cBlocks = listOf(
@@ -2173,25 +2177,40 @@ class LocalScreenOcrCaptureTest {
             assertEquals("OCR_LOW_CONFIDENCE", cCheck.errorCode)
         }
 
-        // 5. Positive case from offline model measurement (#228): primary [255,126,418,153] "样例O" covering
-        //    separated blue icon, 5/5 clean re-reads "样例" -> CONFIRMED!
-        val sampleOBlocks = listOf(
-            OcrLineBlock("样例O", intArrayOf(255, 126, 418, 153), 0.99f),
+        // Literal '&' inside a real name WITHOUT any separated blue icon must NEVER have '&' stripped!
+        val noIconPixels = buildSyntheticTitleWithAccentIconPixelReader(w, h, iconKind = "NONE")
+        val literalAmpBlocks = listOf(
+            OcrLineBlock("样例&", intArrayOf(255, 126, 365, 153), 0.99f),
             OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
             OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
         )
-        val sampleOConfirmed = verifier.recheckProfileTitle(sampleOBlocks, w, h, iconPixels) {
-            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
-                LocalScreenOcrCapture.SecondaryLineResult("样例", 0.999f),
-            )
+        val literalAmpOut = verifier.recheckProfileTitle(literalAmpBlocks, w, h, noIconPixels) {
+            error("literal '&' name with no icon must not trigger icon recheck")
         }
-        assertEquals(
-            WeChatChatBackfillVerifier.ProfileTitleRecheckState.CONFIRMED,
-            verifier.resolveProfileTitleRecheckState(sampleOConfirmed),
-        )
-        val sampleCheck = verifier.detectContactProfileFromOcr(sampleOConfirmed, "qa_primary")
-        assertTrue(sampleCheck.found)
-        assertEquals("样例", sampleCheck.displayTitle)
+        assertEquals(WeChatChatBackfillVerifier.ProfileTitleRecheckState.NOT_ATTEMPTED, verifier.resolveProfileTitleRecheckState(literalAmpOut))
+        assertEquals("样例&", verifier.detectContactProfileFromOcr(literalAmpOut, "qa_primary").displayTitle)
+
+        // 5. Positive cases from offline model measurements (#228 / #230):
+        //    primary [255,126,418,153] "样例O" and "样例&" covering separated blue icon, clean re-reads "样例" -> CONFIRMED!
+        for (pollutedName in listOf("样例O", "样例&")) {
+            val sampleBlocks = listOf(
+                OcrLineBlock(pollutedName, intArrayOf(255, 126, 418, 153), 0.99f),
+                OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+                OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            )
+            val sampleConfirmed = verifier.recheckProfileTitle(sampleBlocks, w, h, iconPixels) {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult("样例", 0.999f),
+                )
+            }
+            assertEquals(
+                WeChatChatBackfillVerifier.ProfileTitleRecheckState.CONFIRMED,
+                verifier.resolveProfileTitleRecheckState(sampleConfirmed),
+            )
+            val sampleCheck = verifier.detectContactProfileFromOcr(sampleConfirmed, "qa_primary")
+            assertTrue(sampleCheck.found)
+            assertEquals("样例", sampleCheck.displayTitle)
+        }
     }
 
     @Test

@@ -1823,11 +1823,12 @@ object WeChatChatBackfillVerifier {
         )
     }
 
-    private val DECORATIVE_ICON_SINGLE_CHAR_ARTIFACTS = setOf('O', 'o', '0', 'Q', 'q', '♂', '♀')
+    private val DECORATIVE_ICON_SINGLE_CHAR_ARTIFACTS = setOf('O', 'o', '0', 'Q', 'q', '&', '♂', '♀')
 
     // Rejects all generic fuzzy matching (substring, subsequence, punctuation stripping, or arbitrary prefixes/suffixes).
-    // High-confidence mismatch is allowed ONLY when primary bounds literally spanned the separated decorative icon AND
-    // the primary text is (cleanTitle + a single trailing character from the explicit gender-icon artifact set).
+    // High-confidence mismatch is allowed ONLY when primary bounds literally cover almost all of the separated
+    // decorative icon (both X & Y axes within rounding tolerance) AND the primary text is (cleanTitle + a single
+    // trailing character from the explicit gender-icon artifact set).
     private fun isRecheckedTitleConsistentWithPrimary(
         primaryTitle: OcrLineBlock,
         cleanTitle: String,
@@ -1839,13 +1840,19 @@ object WeChatChatBackfillVerifier {
         val primary = primaryTitle.text.trim()
         if (primary == clean) return true
 
-        if (primaryTitle.boundsNorm.size != 4 || iconBoundsNorm.size != 4) return false
-        val iconWNorm = (iconBoundsNorm[2] - iconBoundsNorm[0]).coerceAtLeast(1)
-        val iconCoveredMinX = iconBoundsNorm[0] + maxOf(1, iconWNorm / 2)
-        val primaryCoversIcon = primaryTitle.boundsNorm[2] >= iconCoveredMinX &&
-            primaryTitle.boundsNorm[0] <= iconBoundsNorm[0] &&
-            primaryTitle.boundsNorm[1] <= iconBoundsNorm[3] &&
-            primaryTitle.boundsNorm[3] >= iconBoundsNorm[1]
+        val p = primaryTitle.boundsNorm
+        if (p.size != 4 || iconBoundsNorm.size != 4) return false
+        val icW = (iconBoundsNorm[2] - iconBoundsNorm[0]).coerceAtLeast(1)
+        val icH = (iconBoundsNorm[3] - iconBoundsNorm[1]).coerceAtLeast(1)
+        val interW = (minOf(p[2], iconBoundsNorm[2]) - maxOf(p[0], iconBoundsNorm[0])).coerceAtLeast(0)
+        val interH = (minOf(p[3], iconBoundsNorm[3]) - maxOf(p[1], iconBoundsNorm[1])).coerceAtLeast(0)
+        val tol = 2
+        val primaryCoversIcon = interW >= (icW * 85) / 100 &&
+            interH >= (icH * 85) / 100 &&
+            p[0] <= iconBoundsNorm[0] + tol &&
+            p[2] >= iconBoundsNorm[2] - tol &&
+            p[1] <= iconBoundsNorm[1] + tol &&
+            p[3] >= iconBoundsNorm[3] - tol
         if (!primaryCoversIcon) return false
         if (!primary.startsWith(clean)) return false
         val suffix = primary.substring(clean.length).trim()
