@@ -10,6 +10,7 @@ import com.touchlink.android.wechat.ContinuityEnvironmentSnapshot
 import com.touchlink.android.wechat.ContinuityProofStage
 import com.touchlink.android.wechat.ContinuitySessionConfig
 import com.touchlink.android.wechat.LocalScreenOcrCapture
+import com.touchlink.android.wechat.ProjectionScopeSignals
 import com.touchlink.android.wechat.ScopedConsentClaimHandle
 import com.touchlink.android.wechat.ScopedConsentRequest
 import com.touchlink.android.wechat.ScopedOcrCaptureConfig
@@ -669,6 +670,21 @@ internal class ScopedCustomerVerificationCoordinator(
                 }
 
                 val signals = session.buildProjectionScopeSignals(projId)
+                if (!isScopeSignalsHealthy(signals) || !session.isActive()) {
+                    if (gen == generation.get()) {
+                        failCurrentRound(gen, myStepToken, session, "PROJECTION_STOPPED_OR_CHANGED", notifyController = false)
+                    }
+                    foregroundHandled = true
+                    return@launch
+                }
+                val validBeforeBegin = synchronized(lock) {
+                    gen == generation.get() && activeSession === session && activeProjectionSessionId == projId
+                }
+                if (!validBeforeBegin) {
+                    foregroundHandled = true
+                    return@launch
+                }
+
                 val nowWall = wallClockMs()
                 val beginRes = controller.beginContinuityContactVerification(
                     projectionSessionId = projId,
@@ -680,13 +696,32 @@ internal class ScopedCustomerVerificationCoordinator(
                     expectedEpoch = grant.evidence.epoch,
                 )
                 if (!beginRes.ok || beginRes.session == null) {
-                    failCurrentRound(
-                        gen,
-                        myStepToken,
-                        session,
-                        beginRes.errorCode.ifBlank { "INVALID_SESSION_CONFIG" },
-                        notifyController = false,
+                    if (gen == generation.get()) {
+                        failCurrentRound(
+                            gen,
+                            myStepToken,
+                            session,
+                            beginRes.errorCode.ifBlank { "INVALID_SESSION_CONFIG" },
+                            notifyController = false,
+                        )
+                    }
+                    foregroundHandled = true
+                    return@launch
+                }
+
+                val validAfterBegin = synchronized(lock) {
+                    gen == generation.get() && activeSession === session && activeProjectionSessionId == projId
+                } && session.isActive() && session.hasPositiveScopeProof()
+                if (!validAfterBegin) {
+                    controller.cancelOrphanContinuityIfMatches(
+                        projectionSessionId = projId,
+                        flowId = grant.evidence.flowId,
+                        epoch = grant.evidence.epoch,
+                        reasonZh = "核验已中止，已清理未提交连续核验会话",
                     )
+                    if (gen == generation.get()) {
+                        failCurrentRound(gen, myStepToken, session, "PROJECTION_STOPPED_OR_CHANGED", notifyController = false)
+                    }
                     foregroundHandled = true
                     return@launch
                 }
@@ -708,6 +743,14 @@ internal class ScopedCustomerVerificationCoordinator(
                 onLog("VFY", "scoped_step1 ok=${step1.ok} stage=${step1.stage.name} code=${step1.errorCode}")
 
                 if (gen != generation.get()) {
+                    if (!step1.verified) {
+                        controller.cancelOrphanContinuityIfMatches(
+                            projectionSessionId = projId,
+                            flowId = grant.evidence.flowId,
+                            epoch = grant.evidence.epoch,
+                            reasonZh = "核验已中止，已清理过期连续核验会话",
+                        )
+                    }
                     foregroundHandled = true
                     return@launch
                 }
@@ -964,6 +1007,19 @@ internal class ScopedCustomerVerificationCoordinator(
                 }
 
                 val signals = session.buildProjectionScopeSignals(projId)
+                if (!isScopeSignalsHealthy(signals) || !session.isActive()) {
+                    if (gen == generation.get()) {
+                        failCurrentRound(gen, myStepToken, session, "PROJECTION_STOPPED_OR_CHANGED", notifyController = true)
+                    }
+                    return@launch
+                }
+                val validBeforeCommit = synchronized(lock) {
+                    gen == generation.get() && activeSession === session && activeProjectionSessionId == projId
+                }
+                if (!validBeforeCommit) {
+                    return@launch
+                }
+
                 val nowWall = wallClockMs()
                 val env = buildContinuityEnvSnapshot(
                     nowWallMs = nowWall,
@@ -981,7 +1037,35 @@ internal class ScopedCustomerVerificationCoordinator(
                 )
                 onLog("VFY", "scoped_manual_step ok=${stepRes.ok} stage=${stepRes.stage.name} code=${stepRes.errorCode} anchors=${stepRes.anchorCount}")
 
+                if (stepRes.terminal && stepRes.verified) {
+                    val toClose = synchronized(lock) {
+                        inScopedRound = false
+                        if (gen == generation.get()) {
+                            generation.incrementAndGet()
+                        }
+                        if (activeRoundStepToken == myStepToken) {
+                            activeRoundStepToken = 0L
+                        }
+                        if (activeSession === session) detachSessionLocked() else null
+                    }
+                    activeStepToken.compareAndSet(myStepToken, 0L)
+                    toClose?.close("CONTINUITY_VERIFIED")
+                    setMediaProjectionForeground(false, "已核联系人，等待服务端确认")
+                    synchronized(lock) {
+                        if (pendingJob === coroutineContext[Job]) {
+                            pendingJob = null
+                        }
+                    }
+                    return@launch
+                }
+
                 if (gen != generation.get()) {
+                    controller.cancelOrphanContinuityIfMatches(
+                        projectionSessionId = projId,
+                        flowId = expectedFlow,
+                        epoch = expectedEpoch,
+                        reasonZh = "核验已中止，已清理过期连续核验会话",
+                    )
                     return@launch
                 }
                 val receiptToEmit = if (stepRes.terminal) {
@@ -1070,15 +1154,16 @@ internal class ScopedCustomerVerificationCoordinator(
         jobToCancel?.cancel()
 
         val receipt = WeChatUiGuidance.verificationReceipt("blocked", cleanReason)
-        val curInfo = controller.engine.currentContinuityVerificationSessionInfo()
-        if (curInfo != null && curInfo.flowId == expectedFlow && curInfo.epoch == expectedEpoch) {
-            controller.cancelContinuityContactVerification(
-                reasonCode = cleanReason,
-                reasonZh = "${receipt.title}：${receipt.hint}",
-                clearPendingFlow = false,
-                notifyListener = true,
-            )
-        } else {
+        val cancelled = controller.cancelContinuityOrSupersedeEpoch(
+            expectedFlowId = expectedFlow,
+            expectedEpoch = expectedEpoch,
+            reasonCode = cleanReason,
+            reasonZh = "${receipt.title}：${receipt.hint}",
+            clearPendingFlow = false,
+            notifyListener = true,
+            cancelOnlyIfMatchesFlow = true,
+        )
+        if (cancelled == null) {
             AgentRuntime.setWechatContactVerifyStatus("${receipt.title}：${receipt.hint}")
         }
         setMediaProjectionForeground(false, "核验共享已停止")
@@ -1177,6 +1262,13 @@ internal class ScopedCustomerVerificationCoordinator(
         }
     }
 
+    private fun isScopeSignalsHealthy(signals: ProjectionScopeSignals): Boolean =
+        signals.projectionActive &&
+            !signals.projectionStopped &&
+            !signals.targetDisappearedObserved &&
+            !signals.unexpectedResizeObserved &&
+            signals.continuousSurfaceVisibilityConfirmed
+
     private fun buildContinuityEnvSnapshot(
         nowWallMs: Long,
         flowId: String,
@@ -1216,12 +1308,16 @@ internal class ScopedCustomerVerificationCoordinator(
         notifyController: Boolean,
     ) {
         val cleanCode = code.ifBlank { "OCR_RECOGNITION_FAILED" }
+        var snapFlow = ""
+        var snapEpoch = -1L
         val wasCurrent = synchronized(lock) {
             if (gen != generation.get()) {
                 false
             } else {
                 generation.incrementAndGet()
                 inScopedRound = false
+                snapFlow = activeFlowId
+                snapEpoch = activeEpoch
                 if (activeSession === session) {
                     detachSessionLocked()
                 }
@@ -1235,14 +1331,24 @@ internal class ScopedCustomerVerificationCoordinator(
         if (!wasCurrent) return
 
         val receipt = WeChatUiGuidance.verificationReceipt("blocked", cleanCode)
-        if (notifyController && controller.engine.hasActiveContinuityVerification()) {
-            controller.cancelContinuityContactVerification(
+        val cancelled = if (notifyController) {
+            controller.cancelContinuityOrSupersedeEpoch(
+                expectedFlowId = snapFlow,
+                expectedEpoch = snapEpoch,
                 reasonCode = cleanCode,
                 reasonZh = "${receipt.title}：${receipt.hint}",
                 clearPendingFlow = false,
                 notifyListener = true,
+                cancelOnlyIfMatchesFlow = snapFlow.isNotBlank(),
             )
         } else {
+            controller.supersedeUnstartedContinuityEpoch(
+                expectedFlowId = snapFlow,
+                expectedEpoch = snapEpoch,
+            )
+            null
+        }
+        if (cancelled == null) {
             AgentRuntime.setWechatContactVerifyStatus("${receipt.title}：${receipt.hint}")
         }
         setMediaProjectionForeground(false, "核验已中止")
@@ -1343,6 +1449,8 @@ internal class ScopedCustomerVerificationCoordinator(
         var jobToCancel: Job? = null
         var hadLocalActive = false
         var snapStepToken = 0L
+        var snapFlow = ""
+        var snapEpoch = -1L
         synchronized(lock) {
             hadLocalActive = inScopedRound || consentHandoffInProgress || awaitingPrompt != null || activeSession != null
             generation.incrementAndGet()
@@ -1351,6 +1459,8 @@ internal class ScopedCustomerVerificationCoordinator(
             awaitingPrompt = null
             snapStepToken = activeRoundStepToken
             activeRoundStepToken = 0L
+            snapFlow = activeFlowId
+            snapEpoch = activeEpoch
             toClose = detachSessionLocked()
             jobToCancel = pendingJob
             pendingJob = null
@@ -1366,14 +1476,15 @@ internal class ScopedCustomerVerificationCoordinator(
             reasonZh = reasonZh,
             notifyListener = false,
         )
-        if (controller.engine.hasActiveContinuityVerification()) {
-            controller.cancelContinuityContactVerification(
-                reasonCode = reasonCode,
-                reasonZh = reasonZh,
-                clearPendingFlow = clearPendingFlow,
-                notifyListener = notifyListener,
-            )
-        }
+        controller.cancelContinuityOrSupersedeEpoch(
+            expectedFlowId = snapFlow,
+            expectedEpoch = snapEpoch,
+            reasonCode = reasonCode,
+            reasonZh = reasonZh,
+            clearPendingFlow = clearPendingFlow,
+            notifyListener = notifyListener,
+            cancelOnlyIfMatchesFlow = false,
+        )
         if (hadActive) {
             setMediaProjectionForeground(false, "已取消客户核验")
             onLog("VFY", "scoped_cancelled code=$reasonCode")

@@ -979,6 +979,82 @@ object WeChatIsolationController {
         return cancelled
     }
 
+    internal fun supersedeUnstartedContinuityEpoch(
+        expectedFlowId: String = "",
+        expectedEpoch: Long = -1L,
+    ) {
+        synchronized(managedLock) {
+            engine.supersedeUnstartedPendingEpoch(
+                expectedFlowId = expectedFlowId,
+                expectedEpoch = expectedEpoch,
+            )
+        }
+    }
+
+    internal fun cancelContinuityOrSupersedeEpoch(
+        expectedFlowId: String = "",
+        expectedEpoch: Long = -1L,
+        reasonCode: String = "CONTINUITY_CANCELLED",
+        reasonZh: String = "已取消客户连续核验，请重新发起核验",
+        clearPendingFlow: Boolean = false,
+        notifyListener: Boolean = true,
+        cancelOnlyIfMatchesFlow: Boolean = false,
+    ): ContactVerificationResult? {
+        var toNotify: ContactVerificationResult? = null
+        synchronized(managedLock) {
+            val cur = engine.currentContinuityVerificationSessionInfo()
+            val shouldCancelActive = cur != null && (
+                !cancelOnlyIfMatchesFlow ||
+                    (
+                        (expectedFlowId.isBlank() || cur.flowId == expectedFlowId.trim()) &&
+                            (expectedEpoch < 0L || cur.epoch == expectedEpoch)
+                        )
+                )
+            if (shouldCancelActive) {
+                val res = engine.cancelContinuityContactVerification(
+                    reasonCode = reasonCode,
+                    reasonZh = reasonZh,
+                    clearPendingFlow = clearPendingFlow,
+                )
+                updateContactRuntimeState(res)
+                updateRuntimeVerification(engine.checkScreenshotAllowed())
+                toNotify = res
+            } else {
+                engine.supersedeUnstartedPendingEpoch(
+                    expectedFlowId = expectedFlowId,
+                    expectedEpoch = expectedEpoch,
+                )
+            }
+        }
+        toNotify?.let { cancelled ->
+            AgentRuntime.log("VFY", "continuity_cancelled code=${cancelled.errorCode}")
+            if (notifyListener) {
+                contactVerifyListener?.invoke(cancelled)
+            }
+        }
+        return toNotify
+    }
+
+    internal fun cancelOrphanContinuityIfMatches(
+        projectionSessionId: String,
+        flowId: String,
+        epoch: Long,
+        reasonZh: String,
+    ): Boolean = synchronized(managedLock) {
+        val cancelled = engine.cancelContinuityIfMatchesProjection(
+            projectionSessionId = projectionSessionId,
+            expectedFlowId = flowId,
+            expectedEpoch = epoch,
+        )
+        if (cancelled) {
+            updateRuntimeVerification(engine.checkScreenshotAllowed())
+            AgentRuntime.setWechatContactVerifyStatus(
+                WeChatPrivacySanitizer.redactStrictWeChatMessage(reasonZh)
+            )
+        }
+        cancelled
+    }
+
     private fun validateManagedPrimaryForContinuityLocked(deviceId: String?): Pair<String, String>? {
         val managed = activeManagedProfile
         if (!managed.active ||
