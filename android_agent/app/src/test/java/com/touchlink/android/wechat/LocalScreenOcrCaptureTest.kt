@@ -1058,4 +1058,252 @@ class LocalScreenOcrCaptureTest {
         )
         assertEquals(PpOcrV4Codec.MAX_SECOND_PASS_LINES, capCalls.get())
     }
+
+    @Test
+    fun slowColdInitDoesNotStarveMeTabOrProfileSecondPassWhileKeepingTimeoutsAndCancelSafe() = runBlocking {
+        // Reproduces cold start from 088d416: Me-tab menu rows with ML Kit confidence < 0.70 get tagged
+        // as chat bubbles (tags=3, menuRows=0 -> NOT_ME_TAB_SCREEN) if second-pass init exceeds timeout.
+        val meBlocks = listOf(
+            OcrLineBlock("微信号：qa_primary", intArrayOf(270, 130, 680, 155), 0.58f),
+            OcrLineBlock("服务", intArrayOf(150, 310, 246, 330), 0.58f),
+            OcrLineBlock("收藏", intArrayOf(150, 415, 246, 435), 0.58f),
+            OcrLineBlock("设置", intArrayOf(150, 748, 246, 768), 0.58f),
+            OcrLineBlock("微信", intArrayOf(90, 945, 160, 965), 0.92f),
+            OcrLineBlock("通讯录", intArrayOf(315, 945, 435, 965), 0.92f),
+            OcrLineBlock("发现", intArrayOf(590, 945, 660, 965), 0.92f),
+            OcrLineBlock("我", intArrayOf(850, 945, 900, 965), 0.92f),
+        )
+        // Standard WeChat Me-tab styling: white full-width menu rows on #ededed canvas (x=920 has edge/arrow).
+        val mePixelReader: (Int, Int) -> Int = { x, y ->
+            val inRow = y in 295..355 || y in 400..460 || y in 730..790
+            when {
+                inRow && x in 913..928 -> 0xFFBBBBBB.toInt()
+                inRow -> 0xFFFFFFFF.toInt()
+                else -> 0xFFEDEDED.toInt()
+            }
+        }
+        val slowInitDone = CountDownLatch(1)
+        val coldTimedOut = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = mePixelReader,
+            recycleBitmap = {},
+            secondPassTimeoutMs = 90L,
+            secondPassFactory = {
+                Thread.sleep(160L)
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult = LocalScreenOcrCapture.SecondaryLineResult("服务", 0.98f)
+                    override fun close() {
+                        slowInitDone.countDown()
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(meBlocks)) {}
+            },
+        )
+        assertTrue(slowInitDone.await(2, TimeUnit.SECONDS))
+        Thread.sleep(20L)
+        assertEquals(0, WeChatChatBackfillVerifier.meMenuRows(coldTimedOut).size)
+        assertEquals(3, coldTimedOut.count { it.hasBubbleContainerProof })
+        val coldVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(coldTimedOut, "qa_primary")
+        assertFalse(coldVerify.ok)
+        assertEquals("NOT_ME_TAB_SCREEN", coldVerify.errorCode)
+
+        // 2. With bounded cold-init budget separated from inference budget, the same slow cold init (160ms)
+        // + 30ms inference succeeds for Me tab without tagging menu rows as chat bubbles, and recycles cleanly.
+        val meFixedRecycled = AtomicInteger(0)
+        val meFixedClosed = AtomicInteger(0)
+        val meFixed = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = mePixelReader,
+            recycleBitmap = { meFixedRecycled.incrementAndGet() },
+            secondPassTimeoutMs = 90L,
+            secondPassInitTimeoutMs = 280L,
+            secondPassFactory = {
+                Thread.sleep(160L)
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        val match = meBlocks.first { it.boundsNorm.contentEquals(boundsNorm) }
+                        return LocalScreenOcrCapture.SecondaryLineResult(match.text, 0.98f)
+                    }
+                    override fun close() {
+                        meFixedClosed.incrementAndGet()
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(meBlocks)) {}
+            },
+        )
+        assertEquals(1, meFixedClosed.get())
+        assertEquals(1, meFixedRecycled.get())
+        assertEquals(3, WeChatChatBackfillVerifier.meMenuRows(meFixed).size)
+        assertEquals(0, meFixed.count { it.hasBubbleContainerProof })
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(meFixed, "qa_primary").ok)
+
+        // 3. Contact profile cold start corroborates low-confidence profile landmarks and ID under slow init.
+        val profileBlocks = listOf(
+            OcrLineBlock("林女士", intArrayOf(280, 120, 480, 160), 0.94f),
+            OcrLineBlock("微信号：wxid_customer_1", intArrayOf(280, 210, 690, 245), 0.58f),
+            OcrLineBlock("朋友权限", intArrayOf(120, 420, 310, 460), 0.58f),
+            OcrLineBlock("发消息", intArrayOf(380, 740, 560, 780), 0.58f),
+        )
+        val profileRecycled = AtomicInteger(0)
+        val profileRes = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+            recycleBitmap = { profileRecycled.incrementAndGet() },
+            secondPassTimeoutMs = 90L,
+            secondPassInitTimeoutMs = 280L,
+            secondPassFactory = {
+                Thread.sleep(160L)
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        val match = profileBlocks.first { it.boundsNorm.contentEquals(boundsNorm) }
+                        return LocalScreenOcrCapture.SecondaryLineResult(match.text, 0.98f)
+                    }
+                    override fun close() = Unit
+                }
+            },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(profileBlocks)) {}
+            },
+        )
+        assertEquals(1, profileRecycled.get())
+        val profileCheck = WeChatChatBackfillVerifier.detectContactProfileFromOcr(profileRes, "qa_primary")
+        assertTrue(profileCheck.errorCode, profileCheck.found)
+        assertEquals("wxid_customer_1", profileCheck.wechatId)
+
+        // 4. Init exceeding init timeout still fails cleanly without lowering thresholds, and cleans up resources.
+        val overInitGate = CountDownLatch(1)
+        val overInitClosed = CountDownLatch(1)
+        val overInitRecognized = AtomicInteger(0)
+        val overInitRecycled = AtomicInteger(0)
+        val overInitBlocks = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = mePixelReader,
+            recycleBitmap = { overInitRecycled.incrementAndGet() },
+            secondPassTimeoutMs = 90L,
+            secondPassInitTimeoutMs = 50L,
+            secondPassFactory = {
+                overInitGate.await(3, TimeUnit.SECONDS)
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        overInitRecognized.incrementAndGet()
+                        return LocalScreenOcrCapture.SecondaryLineResult("服务", 0.98f)
+                    }
+                    override fun close() {
+                        overInitClosed.countDown()
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(meBlocks)) {}
+            },
+        )
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(overInitBlocks, "qa_primary").ok)
+        assertEquals(0, overInitRecognized.get())
+        overInitGate.countDown()
+        assertTrue(overInitClosed.await(2, TimeUnit.SECONDS))
+        Thread.sleep(20L)
+        assertEquals(1, overInitRecycled.get())
+
+        // 5. Fast init + slow inference still hits secondPassTimeoutMs bound (does NOT combine budgets).
+        val inferCancelCount = AtomicInteger(0)
+        val inferCloseLatch = CountDownLatch(1)
+        val inferReleaseLatch = CountDownLatch(1)
+        val inferRecycled = AtomicInteger(0)
+        val t0Infer = System.currentTimeMillis()
+        val inferTimedOut = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+            recycleBitmap = { inferRecycled.incrementAndGet() },
+            secondPassTimeoutMs = 50L,
+            secondPassInitTimeoutMs = 5000L,
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun cancel() {
+                        inferCancelCount.incrementAndGet()
+                    }
+                    override fun recognizeLine(
+                        widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        inferReleaseLatch.await(5, TimeUnit.SECONDS)
+                        return LocalScreenOcrCapture.SecondaryLineResult("发消息", 0.99f)
+                    }
+                    override fun close() {
+                        inferCloseLatch.countDown()
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(profileBlocks)) {}
+            },
+        )
+        val inferElapsed = System.currentTimeMillis() - t0Infer
+        assertTrue("inference timeout should not wait for init timeout, took=${inferElapsed}ms", inferElapsed < 800L)
+        assertEquals(1, inferCancelCount.get())
+        assertFalse(WeChatChatBackfillVerifier.detectContactProfileFromOcr(inferTimedOut, "qa_primary").found)
+        inferReleaseLatch.countDown()
+        assertTrue(inferCloseLatch.await(2, TimeUnit.SECONDS))
+        Thread.sleep(20L)
+        assertEquals(1, inferRecycled.get())
+
+        // 6. Cancellation during slow cold init cancels cleanly, never infers, closes late verifier, recycles once.
+        val cancelInitEntered = CountDownLatch(1)
+        val cancelInitRelease = CountDownLatch(1)
+        val cancelInitClosed = CountDownLatch(1)
+        val cancelInitRecognized = AtomicInteger(0)
+        val cancelInitRecycled = AtomicInteger(0)
+        val cancelInitJob = launch(Dispatchers.Default) {
+            LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = 1000,
+                heightPx = 1000,
+                pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+                recycleBitmap = { cancelInitRecycled.incrementAndGet() },
+                secondPassTimeoutMs = 5000L,
+                secondPassInitTimeoutMs = 5000L,
+                secondPassFactory = {
+                    cancelInitEntered.countDown()
+                    cancelInitRelease.await(5, TimeUnit.SECONDS)
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun recognizeLine(
+                            widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray,
+                        ): LocalScreenOcrCapture.SecondaryLineResult {
+                            cancelInitRecognized.incrementAndGet()
+                            return LocalScreenOcrCapture.SecondaryLineResult("发消息", 0.99f)
+                        }
+                        override fun close() {
+                            cancelInitClosed.countDown()
+                        }
+                    }
+                },
+                startRecognition = { _, onTerminal ->
+                    onTerminal(Result.success(profileBlocks)) {}
+                },
+            )
+        }
+        assertTrue(cancelInitEntered.await(1, TimeUnit.SECONDS))
+        cancelInitJob.cancel()
+        cancelInitJob.join()
+        assertTrue(cancelInitJob.isCancelled)
+        cancelInitRelease.countDown()
+        assertTrue(cancelInitClosed.await(2, TimeUnit.SECONDS))
+        Thread.sleep(20L)
+        assertEquals(0, cancelInitRecognized.get())
+        assertEquals(1, cancelInitRecycled.get())
+    }
 }

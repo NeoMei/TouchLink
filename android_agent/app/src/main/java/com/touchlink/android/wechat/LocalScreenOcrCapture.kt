@@ -61,6 +61,8 @@ object LocalScreenOcrCapture {
 
     internal const val PIXEL_FORMAT_RGBA_8888 = 1
     internal const val MAX_FRAME_PIXELS = 67_108_864L
+    internal const val DEFAULT_SECOND_PASS_TIMEOUT_MS = 1500L
+    internal const val COLD_SECOND_PASS_INIT_TIMEOUT_MS = 3000L
     private const val LOG_TAG = "TouchLinkOcr"
 
     internal data class SecondaryLineResult(
@@ -166,7 +168,8 @@ object LocalScreenOcrCapture {
         pixelReader: (px: Int, py: Int) -> Int,
         verifierFactory: () -> SecondaryLineVerifier?,
         closeVerifierInWorker: Boolean,
-        perStageTimeoutMs: Long = 1500L,
+        perStageTimeoutMs: Long = DEFAULT_SECOND_PASS_TIMEOUT_MS,
+        initTimeoutMs: Long = 0L,
         bitmapLease: RefCountedResource? = null,
         recheckMeId: Boolean = false,
     ): List<OcrLineBlock> {
@@ -189,28 +192,64 @@ object LocalScreenOcrCapture {
         val aborted = AtomicBoolean(false)
         val activeVerifierRef = AtomicReference<SecondaryLineVerifier?>(null)
         fun abortActiveWork() {
-            aborted.set(true)
-            activeVerifierRef.get()?.let { v ->
+            val active = synchronized(activeVerifierRef) {
+                aborted.set(true)
+                activeVerifierRef.get()
+            }
+            active?.let { v ->
                 runCatching { v.cancel() }
             }
         }
 
         return suspendCancellableCoroutine { cont ->
             val resumed = AtomicBoolean(false)
+            val timerLock = Any()
+            var timerDisposed = false
             val timerFutureRef = AtomicReference<ScheduledFuture<*>?>(null)
+
+            fun cancelScheduledTimerLocked() {
+                timerFutureRef.getAndSet(null)?.cancel(false)
+            }
+
+            fun disposeTimer() {
+                synchronized(timerLock) {
+                    timerDisposed = true
+                    cancelScheduledTimerLocked()
+                }
+            }
 
             fun finishCaller(result: List<OcrLineBlock>) {
                 if (resumed.compareAndSet(false, true)) {
-                    timerFutureRef.getAndSet(null)?.cancel(false)
+                    disposeTimer()
                     if (cont.isActive) {
                         cont.resume(result)
                     }
                 }
             }
 
+            fun scheduleStageTimerLocked(delayMs: Long): Boolean {
+                if (timerDisposed || aborted.get() || resumed.get()) return false
+                val handle = runCatching {
+                    secondPassTimer.schedule(
+                        {
+                            abortActiveWork()
+                            finishCaller(blocks)
+                        },
+                        delayMs,
+                        TimeUnit.MILLISECONDS,
+                    )
+                }.getOrNull() ?: return false
+                timerFutureRef.set(handle)
+                if (timerDisposed || aborted.get() || resumed.get()) {
+                    cancelScheduledTimerLocked()
+                    return false
+                }
+                return true
+            }
+
             cont.invokeOnCancellation {
                 resumed.set(true)
-                timerFutureRef.getAndSet(null)?.cancel(false)
+                disposeTimer()
                 abortActiveWork()
             }
 
@@ -223,18 +262,12 @@ object LocalScreenOcrCapture {
             }
 
             val effTimeoutMs = perStageTimeoutMs.coerceAtLeast(1L)
-            val timeoutHandle = runCatching {
-                secondPassTimer.schedule(
-                    {
-                        abortActiveWork()
-                        finishCaller(blocks)
-                    },
-                    effTimeoutMs,
-                    TimeUnit.MILLISECONDS,
-                )
-            }.getOrNull()
-            timerFutureRef.set(timeoutHandle)
-            if (timeoutHandle == null) {
+            val initBudgetMs = initTimeoutMs.coerceAtLeast(0L)
+            val initialStageMs = if (initBudgetMs > 0L) initBudgetMs else effTimeoutMs
+            val armedInitial = synchronized(timerLock) {
+                scheduleStageTimerLocked(initialStageMs)
+            }
+            if (!armedInitial) {
                 if (workerRetainedBitmap) {
                     bitmapLease?.release()
                 }
@@ -259,7 +292,21 @@ object LocalScreenOcrCapture {
                                         true
                                     }
                                 }
-                                if (canUse) {
+                                val timerReady = if (canUse && initBudgetMs > 0L) {
+                                    val armedInfer = synchronized(timerLock) {
+                                        cancelScheduledTimerLocked()
+                                        scheduleStageTimerLocked(effTimeoutMs)
+                                    }
+                                    if (!armedInfer) {
+                                        abortActiveWork()
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                } else {
+                                    canUse
+                                }
+                                if (timerReady) {
                                     val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effTimeoutMs)
                                     var remainingLines = PpOcrV4Codec.MAX_SECOND_PASS_LINES
                                     output = blocks.map { block ->
@@ -844,6 +891,8 @@ object LocalScreenOcrCapture {
             if (!bitmap.isRecycled) bitmap.recycle()
         },
         secondPassFactory = { openOptionalSecondPassVerifier(appContext) },
+        secondPassTimeoutMs = DEFAULT_SECOND_PASS_TIMEOUT_MS,
+        secondPassInitTimeoutMs = COLD_SECOND_PASS_INIT_TIMEOUT_MS,
         meRowReader = if (!recheckMeId) null else { bounds ->
             withTimeoutOrNull(2200L) { recognizeMeRow(bitmap, bounds, appContext) }.orEmpty()
         },
@@ -916,7 +965,8 @@ object LocalScreenOcrCapture {
         pixelReader: (px: Int, py: Int) -> Int,
         recycleBitmap: () -> Unit,
         secondPassFactory: (() -> SecondaryLineVerifier?)? = null,
-        secondPassTimeoutMs: Long = 1500L,
+        secondPassTimeoutMs: Long = DEFAULT_SECOND_PASS_TIMEOUT_MS,
+        secondPassInitTimeoutMs: Long = 0L,
         meRowReader: (suspend (IntArray) -> List<OcrLineBlock>)? = null,
         startRecognition: (
             isSubscribed: () -> Boolean,
@@ -1057,6 +1107,7 @@ object LocalScreenOcrCapture {
                 verifierFactory = { secondPassFactory?.invoke() },
                 closeVerifierInWorker = true,
                 perStageTimeoutMs = secondPassTimeoutMs,
+                initTimeoutMs = secondPassInitTimeoutMs,
                 bitmapLease = bitmapLease,
                 recheckMeId = meRowReader != null,
             )
