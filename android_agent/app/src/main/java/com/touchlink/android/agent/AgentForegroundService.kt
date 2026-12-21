@@ -664,8 +664,8 @@ class AgentForegroundService : Service() {
                 }
 
                 if (ocrMode == "verify_step") {
-                    val reason = WeChatIsolationController.engine.lastOcrConsentFailureCode().ifBlank { "OK" }
-                    AgentRuntime.log("VFY", "核验授权恢复 restored=$restored primary=${WeChatIsolationController.engine.isOcrPrimaryVerified()} reason=$reason")
+                    val diag = WeChatIsolationController.engine.lastOcrConsentDiagnosticSummary()
+                    AgentRuntime.log("VFY", "核验授权恢复 restored=$restored primary=${WeChatIsolationController.engine.isOcrPrimaryVerified()} $diag")
                     val windowInput = com.touchlink.android.wechat.WindowObservationInput(
                         pkg = fgPkg,
                         windowTitle = winTitle,

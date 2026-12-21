@@ -180,7 +180,9 @@ class AgentAccessibilityService : AccessibilityService() {
     // Never traverse the underlying app or read the dialog's labels.
     private fun hasProjectionControls(windowId: Int): Boolean = runCatching {
         if (windowId <= 0) return false
-        val root = windows.firstOrNull { it.id == windowId && it.isFocused }?.root ?: return false
+        val root = windows.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.id == windowId
+        }?.root ?: return false
         try {
             if (root.packageName?.toString() != "com.android.systemui" || root.windowId != windowId) return false
             listOf("screen_share_permission_dialog", "screen_share_mode_options", "screen_share_dialog_title").any { id ->
@@ -199,8 +201,35 @@ class AgentAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
-        if (pkg == OWN_PACKAGE) return
         val now = System.currentTimeMillis()
+        if (pkg == OWN_PACKAGE) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                WeChatIsolationController.engine.hasActiveOcrConsentSuspension(now)
+            ) {
+                val cls = event.className?.toString().orEmpty()
+                if (cls == WeChatInAppAccountDetector.ONE_SHOT_OCR_CONSENT_ACTIVITY) {
+                    if (event.windowId > 0) {
+                        WeChatIsolationController.engine.noteOcrConsentActivityWindow(event.windowId, now)
+                    }
+                    WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                        pkg = pkg,
+                        activity = cls,
+                        windowId = event.windowId,
+                        nowMs = now,
+                        visibleWindows = getVisibleAppWindowMetas(),
+                    )
+                } else if (cls.endsWith("MainActivity")) {
+                    WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                        pkg = pkg,
+                        activity = cls,
+                        windowId = event.windowId,
+                        nowMs = now,
+                        visibleWindows = getVisibleAppWindowMetas(),
+                    )
+                }
+            }
+            return
+        }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             lastEventTimeMs = now
             lastContentEventTimeMs = now
@@ -249,7 +278,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     nowMs = now,
                     windowTitle = nonWeChatWindowTitle,
                     visibleWindows = visibleMetas,
-                    projectionControlsPresent = pkg == "com.android.systemui" && cls.contains("Dialog") &&
+                    projectionControlsPresent = pkg == "com.android.systemui" &&
                         WeChatIsolationController.engine.hasActiveOcrConsentSuspension(now) &&
                         hasProjectionControls(event.windowId),
                 )
@@ -607,16 +636,33 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             val r = w.root
             val rPkg = r?.packageName?.toString()?.trim().orEmpty()
+            val hasVisibleBounds = rect.width() > 0 && rect.height() > 0 &&
+                rect.right > 0 && rect.bottom > 0 &&
+                rect.left < screenW && rect.top < screenH
             if (rPkg == OWN_PACKAGE ||
                 (rPkg == "com.android.systemui" && !WeChatInAppAccountDetector.hasCloneTitleMarker(title))
             ) {
                 @Suppress("DEPRECATION")
                 runCatching { r?.recycle() }
+                if (WeChatIsolationController.engine.hasActiveOcrConsentSuspension() &&
+                    (hasVisibleBounds || w.isActive || w.isFocused)
+                ) {
+                    rawMetas.add(
+                        RawWin(
+                            root = null,
+                            bounds = rect,
+                            layer = w.layer,
+                            focused = w.isFocused,
+                            active = w.isActive,
+                            pkg = rPkg,
+                            title = title,
+                            winId = winId,
+                            rootReadable = true,
+                        )
+                    )
+                }
                 continue
             }
-            val hasVisibleBounds = rect.width() > 0 && rect.height() > 0 &&
-                rect.right > 0 && rect.bottom > 0 &&
-                rect.left < screenW && rect.top < screenH
             if (!hasVisibleBounds &&
                 !w.isActive &&
                 !w.isFocused &&
@@ -954,6 +1000,38 @@ class AgentAccessibilityService : AccessibilityService() {
         val rot = getDisplayRotationDegrees()
         val collected = collectInteractiveWindows(w, h)
         try {
+            val topMeta = collected.visibleMetas.firstOrNull()
+            if (WeChatIsolationController.engine.hasActiveOcrConsentSuspension(nowMs) &&
+                topMeta != null &&
+                (topMeta.pkg == OWN_PACKAGE || topMeta.pkg == "com.android.systemui")
+            ) {
+                val windowInput = WindowObservationInput(
+                    pkg = topMeta.pkg,
+                    activity = "",
+                    windowTitle = topMeta.windowTitle,
+                    windowId = topMeta.windowId,
+                    nodeCount = 0,
+                    nodes = emptyList(),
+                    visibleWindows = collected.visibleMetas,
+                    nowMs = nowMs,
+                )
+                val projControls = topMeta.pkg == "com.android.systemui" && hasProjectionControls(topMeta.windowId)
+                val decision = WeChatIsolationController.engine.onWindowObservation(
+                    windowInput,
+                    projectionControlsPresent = projControls,
+                )
+                if (!decision.allowed) {
+                    clearObservationCaches()
+                }
+                WeChatIsolationController.onWeChatWindowEvaluated(
+                    windowInput = windowInput,
+                    decision = decision,
+                    wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED,
+                    screenUnlocked = isDeviceInteractiveAndUnlocked(),
+                    expectedSessionEpoch = epochBefore,
+                )
+                return
+            }
             val snap = UiTreeExtractor.extractMultiWindow(
                 windows = collected.appWindows,
                 screenW = w,
