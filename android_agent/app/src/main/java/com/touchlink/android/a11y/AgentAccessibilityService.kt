@@ -22,6 +22,7 @@ import com.touchlink.android.exec.TouchPoint
 import com.touchlink.android.model.WsConnState
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.OneShotOcrConsentActivity
 import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
@@ -178,7 +179,14 @@ class AgentAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
-        if (pkg == OWN_PACKAGE) return
+        if (pkg == OWN_PACKAGE) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+                event.className?.toString() == OneShotOcrConsentActivity::class.java.name
+            ) {
+                WeChatIsolationController.engine.noteOcrConsentActivityWindow(event.windowId)
+            }
+            return
+        }
         val now = System.currentTimeMillis()
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             lastEventTimeMs = now

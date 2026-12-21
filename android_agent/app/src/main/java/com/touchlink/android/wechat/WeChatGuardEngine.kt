@@ -40,6 +40,7 @@ class WeChatGuardEngine(
         val managedProfileActive: Boolean,
         val createdAtMs: Long,
         val expiresAtMs: Long,
+        val consentActivityWindowId: Int? = null,
     )
 
     private var verifiedPrimaryWindowId: Int? = null
@@ -175,6 +176,16 @@ class WeChatGuardEngine(
         )
     }
 
+    internal fun noteOcrConsentActivityWindow(windowId: Int, nowMs: Long = System.currentTimeMillis()) =
+        synchronized(lock) {
+            val snap = pendingOcrConsentSnapshot ?: return@synchronized
+            if (windowId > 0 && windowId != snap.expectedWindowId &&
+                nowMs in snap.createdAtMs..snap.expiresAtMs
+            ) {
+                pendingOcrConsentSnapshot = snap.copy(consentActivityWindowId = windowId)
+            }
+        }
+
     fun cancelOcrConsentSuspension() = synchronized(lock) {
         pendingOcrConsentSnapshot = null
     }
@@ -220,7 +231,12 @@ class WeChatGuardEngine(
         ) {
             return@synchronized false
         }
-        if (snap.expectedWindowId > 0 && windowId > 0 && snap.expectedWindowId != windowId) {
+        val visibleId = visibleWindows.singleOrNull()?.windowId
+        val proofId = snap.verifiedPrimaryWindowId
+        if ((snap.expectedWindowId > 0 && snap.expectedWindowId != windowId) ||
+            (visibleId != null && visibleId != windowId) ||
+            (proofId != null && (proofId <= 0 || proofId != windowId || snap.expectedWindowId != windowId))
+        ) {
             return@synchronized false
         }
         val expectedBoundId = config.boundWechatId.trim()
@@ -590,6 +606,10 @@ class WeChatGuardEngine(
             fallbackPkg = input.pkg,
             nowMs = input.nowMs,
             isDualChooserNodes = isChooser,
+            allowTrustedProjectionSuspension = pendingOcrConsentSnapshot != null &&
+                WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                    input.pkg, input.activity, input.windowTitle,
+                ),
         )?.let { blocked ->
             lastObservedNodes = emptyList()
             return blocked
@@ -1418,6 +1438,14 @@ class WeChatGuardEngine(
         if (!hasPrimaryNow) {
             val meRes = WeChatChatBackfillVerifier.verifyMeTabFromOcr(ocrBlocks, boundId)
             if (!meRes.ok) {
+                if (flow.primaryProofLost && meRes.errorCode in setOf("NOT_ME_TAB_SCREEN", "OCR_ME_TAB_NOT_FOUND")) {
+                    return ContactVerificationResult(
+                        ok = false,
+                        step = "need_primary_me_tab",
+                        errorCode = "WINDOW_CONTEXT_CHANGED",
+                        reasonZh = "主号核验已中断，请回主微信「我」页重验，共享时选当前主微信预览",
+                    )
+                }
                 return ContactVerificationResult(
                     ok = false,
                     step = "need_primary_me_tab",
@@ -1441,6 +1469,7 @@ class WeChatGuardEngine(
             currentSource = WeChatWindowSource.PRIMARY_VERIFIED
             pendingVerificationFlow = flow.copy(
                 primaryWechatId = meRes.observedWechatId,
+                primaryProofLost = false,
                 windowId = resolvedWinId,
             )
             return ContactVerificationResult(
@@ -2245,6 +2274,15 @@ class WeChatGuardEngine(
             )
         }
         if (isDualChooserNodes) return null
+        // Android can drop the transparent activity's root just before removing
+        // its window under the system picker. Only its own observed id is known.
+        // Capture and restore still require a separate, readable WeChat window.
+        val closing = visibleWindows.singleOrNull()
+        if (allowTrustedProjectionSuspension && closing != null &&
+            closing.windowId == pendingOcrConsentSnapshot?.consentActivityWindowId &&
+            !closing.rootReadable && closing.pkg.isBlank() && !closing.isActive && !closing.isFocused &&
+            !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(closing.windowTitle)
+        ) return null
         val wechatWindows = visibleWindows.filter { isWindowWeChatSignal(it) }
         val unknownWindows = visibleWindows.filter { !it.rootReadable || it.pkg.isBlank() }
         if (unknownWindows.isNotEmpty() && (
@@ -2296,7 +2334,6 @@ class WeChatGuardEngine(
                 activeCloneSlot = WeChatSlot.UNKNOWN.wire,
             )
         }
-        if (allowTrustedProjectionSuspension) return null
         return null
     }
 
@@ -2340,7 +2377,9 @@ class WeChatGuardEngine(
         verifiedContactsByStableId.clear()
         verifiedStableContactIdAvailable = false
         liveReceptionContinuityActive = false
-        pendingVerificationFlow = pendingVerificationFlow?.copy(
+        val flow = pendingVerificationFlow ?: return
+        pendingVerificationFlow = flow.copy(
+            primaryProofLost = flow.primaryProofLost || flow.primaryWechatId.isNotBlank(),
             primaryWechatId = "",
             windowId = -1,
             chatAnchorTitle = "",

@@ -482,7 +482,7 @@ class FloatingOverlayCoordinatorTest {
             showBackfillActions = true,
             liveActive = false,
         )!!
-        assertEquals("画面黑屏或空白，请重试", blankFrame.subtitle)
+        assertEquals("黑屏，请查共享保护", blankFrame.subtitle)
 
         val decodeFailed = coordinator.onReceptionUpdate(
             title = "联系人核验",
@@ -530,7 +530,7 @@ class FloatingOverlayCoordinatorTest {
             showBackfillActions = true,
             liveActive = false,
         )!!
-        assertEquals("画面黑屏或空白，请重试", bareBlank.subtitle)
+        assertEquals("黑屏，请查共享保护", bareBlank.subtitle)
 
         val bareDecode = coordinator.onReceptionUpdate(
             title = "微信实时接待",
