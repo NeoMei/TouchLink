@@ -309,38 +309,51 @@ object WeChatIsolationController {
         )
     }
 
+    // A public AccessibilityWindowInfo has no UserHandle. A readable root may
+    // expose only a tab label, or nothing at all. It cannot prove the account.
+    // Only an explicit tap may use this result to ask for one-shot consent.
+    internal fun needsVerificationOcr(input: WindowObservationInput, decision: GuardDecision): Boolean {
+        if (!WeChatInAppAccountDetector.isWeChatPackage(input.pkg) ||
+            input.osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle) ||
+            WeChatInAppAccountDetector.isDualAppChooser(input.nodes)
+        ) return false
+        if (input.visibleWindows.isNotEmpty()) {
+            val only = input.visibleWindows.singleOrNull() ?: return false
+            if (!only.rootReadable || !WeChatInAppAccountDetector.isWeChatPackage(only.pkg) ||
+                only.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(only.windowTitle) ||
+                (only.windowId > 0 && input.windowId > 0 && only.windowId != input.windowId)
+            ) return false
+        }
+        val missingProof = decision.source == WeChatWindowSource.UNKNOWN &&
+            decision.errorCode == "WECHAT_SOURCE_UNKNOWN"
+        val primary = decision.allowed && decision.source == WeChatWindowSource.PRIMARY_VERIFIED
+        if (!missingProof && !primary) return false
+        val readable = WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)
+        return !readable || (!decision.inAppAccountVerified && input.visibleWindows.size == 1)
+    }
+
     fun onPassiveContactVerificationStep(windowInput: WindowObservationInput): ContactVerificationResult? {
         if (!engine.hasPendingContactVerification()) return null
-        if (!WeChatInAppAccountDetector.hasReadableUiNodes(windowInput.nodes) &&
-            WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg) &&
-            windowInput.osWindowUserMatchPrimary != false &&
-            !WeChatInAppAccountDetector.hasCloneTitleMarker(windowInput.windowTitle) &&
-            !WeChatInAppAccountDetector.isDualAppChooser(windowInput.nodes)
-        ) {
-            val obs = engine.onWindowObservation(windowInput)
-            if (obs.source != WeChatWindowSource.CLONE_B &&
-                obs.source != WeChatWindowSource.DUAL_APP_CHOOSER &&
-                obs.source != WeChatWindowSource.NON_WECHAT &&
-                obs.errorCode !in PASSIVE_OCR_SKIP_BLOCK_CODES
-            ) {
-                return null
-            }
+        return processContactProbe(windowInput, engine.onWindowObservation(windowInput))
+    }
+
+    private fun processContactProbe(
+        windowInput: WindowObservationInput,
+        decision: GuardDecision,
+        primaryLost: Boolean = false,
+    ): ContactVerificationResult? {
+        if (!primaryLost && needsVerificationOcr(windowInput, decision)) {
+            // The guard still runs and revokes invalid proofs. A passive probe
+            // with no new evidence must not replace the last explicit result.
+            return null
         }
         val res = engine.stepContactVerification(windowInput)
         updateContactRuntimeState(res)
         contactVerifyListener?.invoke(res)
         return res
     }
-
-    private val PASSIVE_OCR_SKIP_BLOCK_CODES = setOf(
-        "WECHAT_SOURCE_UNKNOWN",
-        "CLONE_WINDOW_FORBIDDEN",
-        "DUAL_APP_CHOOSER_ACTIVE",
-        "IN_APP_ACCOUNT_SWITCH_UI",
-        "IN_APP_ACCOUNT_SWITCHED",
-        "WECHAT_ACCOUNT_CHANGED",
-        "MANAGER_CLONE_INPUT_ACTIVE",
-    )
 
     fun beginOcrConsentSuspension(
         expectedWindowId: Int,
@@ -984,6 +997,7 @@ object WeChatIsolationController {
             if (expectedSessionEpoch != null && expectedSessionEpoch != liveSessionEpoch) {
                 return@synchronized null
             }
+            val wasVerified = AgentRuntime.wechatPrimaryVerified.value
             updateRuntimeVerification(decision)
             if (!screenUnlocked ||
                 !wsOnline ||
@@ -1000,7 +1014,7 @@ object WeChatIsolationController {
                 liveEngine.clearSwitchCheckpoints()
             }
             if (engine.hasPendingContactVerification()) {
-                onPassiveContactVerificationStep(windowInput)
+                processContactProbe(windowInput, decision, primaryLost = wasVerified && !AgentRuntime.wechatPrimaryVerified.value)
             }
             if (liveEngine.getStatus() != LiveReceptionStatus.IDLE && liveEngine.currentSessionToken() > 0L) {
                 val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
