@@ -142,6 +142,13 @@ class MainActivity : ComponentActivity() {
         firstStart = false
     }
 
+    override fun onResume() {
+        super.onResume()
+        WeChatIsolationController.onLocalAppActivityForeground(
+            activityClass = this::class.java.name,
+        )
+    }
+
     override fun onStop() {
         appUsage.hide(android.os.SystemClock.elapsedRealtime(), System.currentTimeMillis())
         super.onStop()

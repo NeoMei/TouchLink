@@ -2722,6 +2722,52 @@ class WeChatGuardEngine(
         )
     }
 
+    internal fun invalidateOnConfirmedForegroundLeave(
+        reasonCode: String,
+        reasonZh: String,
+    ): ContactVerificationResult? = synchronized(lock) {
+        val hasContinuity = activeContinuityVerification != null
+        val hadPrimaryProof = verifiedPrimaryWechatId.isNotBlank() ||
+            currentSource == WeChatWindowSource.PRIMARY_VERIFIED
+        if (!hasContinuity && !hadPrimaryProof) {
+            supersedeUnstartedPendingEpoch()
+            return@synchronized null
+        }
+        val cleanCode = reasonCode.ifBlank { "NOT_IN_WECHAT" }
+        val cleanMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(
+            reasonZh.ifBlank { "已离开主微信前台，单应用核验已释放，请回主微信重新点「核验」" }
+        )
+        if (hasContinuity) {
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
+            clearContactVerificationLocked()
+        } else if (verifiedContactSession != null && pendingVerificationFlow == null) {
+            supersedeUnstartedPendingEpoch()
+            return@synchronized null
+        } else {
+            clearPrimaryVerificationLocked()
+            supersedeUnstartedPendingEpoch()
+        }
+        if (cleanCode == "NOT_IN_WECHAT") {
+            currentPkg = ""
+            currentActivity = ""
+            currentWindowId = -1
+            currentSource = WeChatWindowSource.NON_WECHAT
+            lastObservedNodes = emptyList()
+        } else if (cleanCode == "CLONE_WINDOW_FORBIDDEN") {
+            currentSource = WeChatWindowSource.CLONE_B
+            lastObservedNodes = emptyList()
+        } else if (cleanCode == "DUAL_APP_CHOOSER_ACTIVE") {
+            currentSource = WeChatWindowSource.DUAL_APP_CHOOSER
+            lastObservedNodes = emptyList()
+        }
+        ContactVerificationResult(
+            ok = false,
+            step = "blocked",
+            errorCode = cleanCode,
+            reasonZh = cleanMsg,
+        )
+    }
+
     internal fun supersedeUnstartedPendingEpoch(
         expectedFlowId: String = "",
         expectedEpoch: Long = -1L,

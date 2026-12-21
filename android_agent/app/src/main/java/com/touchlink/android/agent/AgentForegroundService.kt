@@ -352,6 +352,9 @@ class AgentForegroundService : Service() {
         WeChatIsolationController.setScopedContinuityInvalidationListener { code, reason ->
             scopedVerifyCoordinator.onControllerInvalidated(code, reason)
         }
+        WeChatIsolationController.setScopedCaptureActiveProbe {
+            scopedVerifyCoordinator.isCaptureStartedVolatile()
+        }
         WeChatIsolationController.setLiveStateListener { res ->
             reportLiveOverlay(res)
             if (res.pendingCount > 0 && res.status == LiveReceptionStatus.ACTIVE && res.sessionToken > 0L) {
@@ -1882,6 +1885,7 @@ class AgentForegroundService : Service() {
         stopLiveWatchLoop()
         WeChatIsolationController.setScopedConsentResultListener(null)
         WeChatIsolationController.setScopedContinuityInvalidationListener(null)
+        WeChatIsolationController.setScopedCaptureActiveProbe(null)
         WeChatIsolationController.setLiveStateListener(null)
         WeChatIsolationController.setContactVerificationListener(null)
         AgentAccessibilityService.eventListener = null
