@@ -52,6 +52,34 @@ object LocalScreenOcrCapture {
     internal const val MAX_FRAME_PIXELS = 67_108_864L
     private const val LOG_TAG = "TouchLinkOcr"
 
+    internal fun sanitizeOcrConfidence(rawConfidence: Float): Float =
+        if (rawConfidence.isFinite() && rawConfidence in 0.0f..1.0f) rawConfidence else 0.0f
+
+    internal fun toNormalizedLineBlock(
+        rawText: String,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        widthPx: Int,
+        heightPx: Int,
+        rawConfidence: Float,
+    ): OcrLineBlock? {
+        if (widthPx <= 0 || heightPx <= 0) return null
+        val txt = rawText.trim()
+        if (txt.isEmpty() || right <= left || bottom <= top) return null
+        val x1 = ((left.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
+        val y1 = ((top.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
+        val x2 = ((right.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
+        val y2 = ((bottom.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
+        if (x2 <= x1 || y2 <= y1) return null
+        return OcrLineBlock(
+            text = txt,
+            boundsNorm = intArrayOf(x1, y1, x2, y2),
+            confidence = sanitizeOcrConfidence(rawConfidence),
+        )
+    }
+
     class OcrCaptureException(
         val errorCode: String,
         val reasonZh: String,
@@ -541,17 +569,17 @@ object LocalScreenOcrCapture {
                                         return@addOnCompleteListener
                                     }
                                     for (line in block.lines) {
-                                        val txt = line.text.trim()
                                         val box = line.boundingBox ?: continue
-                                        if (txt.isEmpty() || box.width() <= 0 || box.height() <= 0) continue
-                                        val x1 = ((box.left.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
-                                        val y1 = ((box.top.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
-                                        val x2 = ((box.right.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
-                                        val y2 = ((box.bottom.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
-                                        if (x2 > x1 && y2 > y1) {
-                                            val conf = line.confidence.takeIf { !it.isNaN() && it > 0f } ?: 1.0f
-                                            out.add(OcrLineBlock(text = txt, boundsNorm = intArrayOf(x1, y1, x2, y2), confidence = conf))
-                                        }
+                                        toNormalizedLineBlock(
+                                            rawText = line.text,
+                                            left = box.left,
+                                            top = box.top,
+                                            right = box.right,
+                                            bottom = box.bottom,
+                                            widthPx = widthPx,
+                                            heightPx = heightPx,
+                                            rawConfidence = line.confidence,
+                                        )?.let { out.add(it) }
                                     }
                                 }
                                 onTerminal(Result.success(out), closeRecognizer)

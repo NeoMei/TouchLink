@@ -488,4 +488,75 @@ class LocalScreenOcrCaptureTest {
         assertEquals("CLONE_WINDOW_FORBIDDEN", blockedRes!!.errorCode)
         assertEquals(1, emitted.size)
     }
+
+    @Test
+    fun sanitizeConfidenceRejectsZeroInvalidOutOfRangeAndPreservesVerbatimAndDarkLightSegmentation() {
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(0.0f), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(Float.NaN), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(-0.25f), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(1.2f), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(Float.POSITIVE_INFINITY), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(Float.NEGATIVE_INFINITY), 0.0f)
+        assertEquals(0.699f, LocalScreenOcrCapture.sanitizeOcrConfidence(0.699f), 0.0001f)
+        assertEquals(0.70f, LocalScreenOcrCapture.sanitizeOcrConfidence(0.70f), 0.0001f)
+        assertEquals(0.95f, LocalScreenOcrCapture.sanitizeOcrConfidence(0.95f), 0.0001f)
+        assertEquals(1.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(1.0f), 0.0f)
+
+        val verbatimText = "Blue XL-482 / 订单 #A-09 (测试)"
+        val badScores = listOf(0.0f, Float.NaN, -0.1f, 1.2f, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)
+        for (score in badScores) {
+            val blk = LocalScreenOcrCapture.toNormalizedLineBlock(
+                rawText = "  $verbatimText  ",
+                left = 140,
+                top = 280,
+                right = 560,
+                bottom = 340,
+                widthPx = 1000,
+                heightPx = 1000,
+                rawConfidence = score,
+            )
+            assertNotNull(blk)
+            assertEquals(verbatimText, blk!!.text)
+            assertEquals(0.0f, blk.confidence, 0.0f)
+            assertFalse(WeChatChatBackfillVerifier.hasValidHighConfidence(blk.confidence))
+        }
+
+        val goodBlk = LocalScreenOcrCapture.toNormalizedLineBlock(
+            rawText = "  $verbatimText  ",
+            left = 140,
+            top = 280,
+            right = 560,
+            bottom = 340,
+            widthPx = 1000,
+            heightPx = 1000,
+            rawConfidence = 0.88f,
+        )!!
+        assertEquals(verbatimText, goodBlk.text)
+        assertEquals(0.88f, goodBlk.confidence, 0.0001f)
+        assertTrue(WeChatChatBackfillVerifier.hasValidHighConfidence(goodBlk.confidence))
+
+        val themes = listOf(
+            0xEDEDED to 0xFFFFFF,
+            0x111111 to 0x2C2C2C,
+        )
+        for ((canvasRgb, bubbleRgb) in themes) {
+            val segmented = LocalScreenOcrCapture.assignBubbleContainersFromSampler(
+                blocks = listOf(
+                    OcrLineBlock("李女士", intArrayOf(380, 55, 620, 110), 0.96f),
+                    OcrLineBlock("蓝色 XL 482", intArrayOf(150, 220, 520, 260), 0.95f),
+                    OcrLineBlock("已核对库存 #2", intArrayOf(150, 268, 500, 308), 0.91f),
+                ),
+                widthPx = 1000,
+                heightPx = 1000,
+                pixelReader = { px, py ->
+                    if (px in 135..540 && py in 210..318) bubbleRgb else canvasRgb
+                },
+            )
+            assertTrue(segmented[1].hasBubbleContainerProof)
+            assertEquals(segmented[1].bubbleId, segmented[2].bubbleId)
+            val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(segmented, "李女士")
+            assertTrue(parsed.ok)
+            assertEquals(listOf("蓝色 XL 482 已核对库存 #2"), parsed.items.map { it.text })
+        }
+    }
 }

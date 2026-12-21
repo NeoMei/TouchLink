@@ -186,6 +186,18 @@ object WeChatChatBackfillVerifier {
         "切换到键盘",
     )
 
+    internal const val MIN_OCR_CONFIDENCE = 0.70f
+
+    internal fun hasValidHighConfidence(confidence: Float): Boolean =
+        confidence.isFinite() && confidence in MIN_OCR_CONFIDENCE..1.0f
+
+    private fun combineConfidence(a: Float, b: Float): Float =
+        if (a.isFinite() && b.isFinite() && a in 0.0f..1.0f && b in 0.0f..1.0f) {
+            minOf(a, b)
+        } else {
+            0.0f
+        }
+
     private val TIME_BAR_REGEX = Regex(
         "^(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}:\\d{2}$|^(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d{4}[-/]\\d{1,2}[-/]\\d{1,2})(?:\\s+(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}:\\d{2})?$",
     )
@@ -496,8 +508,15 @@ object WeChatChatBackfillVerifier {
                 reasonZh = "当前位于聊天页而非「我」页，请先打开主微信右下角「我」页核验本人微信号",
             )
         }
-        val hasMeTabLandmarks = blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS } ||
-            blocks.count { it.text.trim() in ME_TAB_LANDMARKS } >= 2
+        val hasMeTabLandmarks = blocks.any {
+            hasValidHighConfidence(it.confidence) && it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS
+        } || blocks.count {
+            hasValidHighConfidence(it.confidence) && it.text.trim() in ME_TAB_LANDMARKS
+        } >= 2
+        val hasLowConfMeTabLandmarks = !hasMeTabLandmarks && (
+            blocks.any { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS } ||
+                blocks.count { it.text.trim() in ME_TAB_LANDMARKS } >= 2
+            )
         val hasRightSelfBubble = blocks.any { b ->
             b.boundsNorm.size == 4 &&
                 b.boundsNorm[1] in 148..859 &&
@@ -514,18 +533,28 @@ object WeChatChatBackfillVerifier {
 
         var labelRowY: Int? = null
         var labelRightX = 0
+        var labelConfValid = false
+        var sawLowConfidenceWxid = false
         for (b in blocks) {
             if (b.boundsNorm.size == 4 && b.boundsNorm[1] > 560) continue
             val txt = b.text.trim()
             val m = ME_TAB_WXID_REGEX.matchEntire(txt)
             if (m != null) {
+                if (!hasValidHighConfidence(b.confidence)) {
+                    sawLowConfidenceWxid = true
+                    continue
+                }
                 val observed = m.groupValues[1].trim()
                 if (observed == expected) {
                     if (!hasMeTabLandmarks) {
                         return MeTabOcrResult(
                             ok = false,
-                            errorCode = "OCR_ME_TAB_NOT_FOUND",
-                            reasonZh = "未在屏幕识别到微信「我」页结构栏（服务/设置等），保持未核验状态",
+                            errorCode = if (hasLowConfMeTabLandmarks) "OCR_LOW_CONFIDENCE" else "OCR_ME_TAB_NOT_FOUND",
+                            reasonZh = if (hasLowConfMeTabLandmarks) {
+                                "微信「我」页结构栏识字置信度不足，请保持画面清晰后重试"
+                            } else {
+                                "未在屏幕识别到微信「我」页结构栏（服务/设置等），保持未核验状态"
+                            },
                         )
                     }
                     return MeTabOcrResult(ok = true, observedWechatId = observed)
@@ -538,8 +567,13 @@ object WeChatChatBackfillVerifier {
                 )
             }
             if ((txt == "微信号" || txt == "微信号：" || txt.equals("WeChat ID", ignoreCase = true)) && b.boundsNorm.size == 4) {
-                labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                labelRightX = b.boundsNorm[0]
+                if (hasValidHighConfidence(b.confidence)) {
+                    labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                    labelRightX = b.boundsNorm[0]
+                    labelConfValid = true
+                } else {
+                    sawLowConfidenceWxid = true
+                }
             }
         }
         if (labelRowY != null) {
@@ -550,12 +584,20 @@ object WeChatChatBackfillVerifier {
                 val txt = b.text.trim()
                 if (txt == "微信号" || txt == "微信号：" || txt.equals("WeChat ID", ignoreCase = true)) continue
                 if (WeChatInAppAccountDetector.isValidFullWechatId(txt)) {
+                    if (!labelConfValid || !hasValidHighConfidence(b.confidence)) {
+                        sawLowConfidenceWxid = true
+                        continue
+                    }
                     if (txt == expected) {
                         if (!hasMeTabLandmarks) {
                             return MeTabOcrResult(
                                 ok = false,
-                                errorCode = "OCR_ME_TAB_NOT_FOUND",
-                                reasonZh = "未在屏幕识别到微信「我」页结构栏（服务/设置等），保持未核验状态",
+                                errorCode = if (hasLowConfMeTabLandmarks) "OCR_LOW_CONFIDENCE" else "OCR_ME_TAB_NOT_FOUND",
+                                reasonZh = if (hasLowConfMeTabLandmarks) {
+                                    "微信「我」页结构栏识字置信度不足，请保持画面清晰后重试"
+                                } else {
+                                    "未在屏幕识别到微信「我」页结构栏（服务/设置等），保持未核验状态"
+                                },
                             )
                         }
                         return MeTabOcrResult(ok = true, observedWechatId = txt)
@@ -568,6 +610,13 @@ object WeChatChatBackfillVerifier {
                     )
                 }
             }
+        }
+        if (sawLowConfidenceWxid) {
+            return MeTabOcrResult(
+                ok = false,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                reasonZh = "主微信「微信号」识字置信度不足或结果异常，请保持画面清晰后在「我」页重试",
+            )
         }
 
         return MeTabOcrResult(
@@ -610,8 +659,9 @@ object WeChatChatBackfillVerifier {
         var observedPairingCode = ""
         for (item in parsed.items) {
             if (item.side != ChatBubbleSide.LEFT_INBOUND) continue
+            if (!hasValidHighConfidence(item.confidence)) continue
             inboundTexts.add(item.text)
-            if (item.confidence >= 0.70f && !parsed.hasUncertainInboundBoundary && !parsed.hasUncertainNoticeOrBubble) {
+            if (!parsed.hasUncertainInboundBoundary && !parsed.hasUncertainNoticeOrBubble) {
                 val code = WeChatInAppAccountDetector.parsePairingCode(item.text)
                 if (code != null) {
                     observedPairingCode = code
@@ -773,8 +823,18 @@ object WeChatChatBackfillVerifier {
                 reasonZh = "当前位于聊天窗口，请点击对方头像进入个人资料页（可见微信号）",
             )
         }
-        val hasProfileLandmark = blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS }
+        val rawProfileLandmark = blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS }
+        val hasProfileLandmark = blocks.any {
+            hasValidHighConfidence(it.confidence) && it.text.trim() in PROFILE_ACTION_LANDMARKS
+        }
         if (!hasProfileLandmark) {
+            if (rawProfileLandmark) {
+                return ContactProfileCheckResult(
+                    found = false,
+                    errorCode = "OCR_LOW_CONFIDENCE",
+                    reasonZh = "联系人资料页结构按钮识字置信度不足，请保持画面清晰后重试",
+                )
+            }
             return ContactProfileCheckResult(
                 found = false,
                 errorCode = "NOT_CONTACT_PROFILE_PAGE",
@@ -784,9 +844,11 @@ object WeChatChatBackfillVerifier {
 
         var sawWechatLabel = false
         var incompleteWechatId = false
+        var lowConfidenceWechatId = false
         var extractedId = ""
         var labelRowY: Int? = null
         var labelRightX = 0
+        var labelConfValid = false
         var extractedNickname = ""
 
         for (b in blocks) {
@@ -794,7 +856,7 @@ object WeChatChatBackfillVerifier {
             val candidate = b.text.trim()
             if (candidate.isEmpty()) continue
             val nickMatch = NICKNAME_LINE_REGEX.matchEntire(candidate)
-            if (nickMatch != null && extractedNickname.isEmpty()) {
+            if (nickMatch != null && extractedNickname.isEmpty() && hasValidHighConfidence(b.confidence)) {
                 extractedNickname = nickMatch.groupValues[1].trim()
             }
             if (b.boundsNorm[1] > 760) continue
@@ -803,17 +865,25 @@ object WeChatChatBackfillVerifier {
                 sawWechatLabel = true
                 val rhs = inlineMatch.groupValues[1].trim()
                 if (WeChatInAppAccountDetector.isValidFullWechatId(rhs)) {
-                    extractedId = rhs
-                    break
+                    if (hasValidHighConfidence(b.confidence)) {
+                        extractedId = rhs
+                        break
+                    }
+                    lowConfidenceWechatId = true
                 } else {
                     incompleteWechatId = true
                     labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
                     labelRightX = b.boundsNorm[0]
+                    labelConfValid = hasValidHighConfidence(b.confidence)
                 }
             } else if (candidate == "微信号" || candidate == "微信号：" || candidate.equals("WeChat ID", ignoreCase = true)) {
                 sawWechatLabel = true
                 labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
                 labelRightX = b.boundsNorm[0]
+                labelConfValid = hasValidHighConfidence(b.confidence)
+                if (!labelConfValid) {
+                    lowConfidenceWechatId = true
+                }
             }
         }
 
@@ -825,8 +895,11 @@ object WeChatChatBackfillVerifier {
                 val t = b.text.trim()
                 if (t.isEmpty() || t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true)) continue
                 if (WeChatInAppAccountDetector.isValidFullWechatId(t)) {
-                    extractedId = t
-                    break
+                    if (labelConfValid && hasValidHighConfidence(b.confidence)) {
+                        extractedId = t
+                        break
+                    }
+                    lowConfidenceWechatId = true
                 } else {
                     incompleteWechatId = true
                 }
@@ -841,6 +914,13 @@ object WeChatChatBackfillVerifier {
             )
         }
         if (extractedId.isEmpty()) {
+            if (lowConfidenceWechatId) {
+                return ContactProfileCheckResult(
+                    found = false,
+                    errorCode = "OCR_LOW_CONFIDENCE",
+                    reasonZh = "联系人资料页「微信号」识字置信度不足或结果异常，请保持画面清晰后重试",
+                )
+            }
             return ContactProfileCheckResult(
                 found = false,
                 errorCode = if (incompleteWechatId) "CONTACT_WECHAT_ID_INCOMPLETE" else "CONTACT_WECHAT_ID_UNOBSERVABLE",
@@ -858,7 +938,7 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        val displayTitle = blocks
+        val titleCandidates = blocks
             .filter { b ->
                 if (b.boundsNorm.size != 4) return@filter false
                 val t = b.text.trim()
@@ -873,12 +953,22 @@ object WeChatChatBackfillVerifier {
                     !t.startsWith("昵称") &&
                     !t.startsWith("地区")
             }
+        val displayTitle = titleCandidates
+            .filter { hasValidHighConfidence(it.confidence) }
             .minByOrNull { it.boundsNorm[1] }
             ?.text
             ?.trim()
             .orEmpty()
 
         if (displayTitle.isEmpty()) {
+            if (titleCandidates.isNotEmpty()) {
+                return ContactProfileCheckResult(
+                    found = false,
+                    wechatId = extractedId,
+                    errorCode = "OCR_LOW_CONFIDENCE",
+                    reasonZh = "联系人资料页名称识字置信度不足，请保持画面清晰后重试",
+                )
+            }
             return ContactProfileCheckResult(
                 found = false,
                 wechatId = extractedId,
@@ -1342,7 +1432,7 @@ object WeChatChatBackfillVerifier {
         if (clsLower.endsWith("button") || clsLower.endsWith("imagebutton") || clsLower.endsWith("edittext")) {
             return false
         }
-        if (box.confidence < 0.70f) return false
+        if (!hasValidHighConfidence(box.confidence)) return false
         return isStructuredSystemNoticeText(box.text)
     }
 
@@ -1447,7 +1537,7 @@ object WeChatChatBackfillVerifier {
                         prev.bounds[3] = maxOf(prev.bounds[3], b[3])
                         clustered[clustered.lastIndex] = prev.copy(
                             text = "${prev.text}\n$txt",
-                            confidence = minOf(prev.confidence, blk.confidence),
+                            confidence = combineConfidence(prev.confidence, blk.confidence),
                         )
                         continue
                     }
@@ -1556,21 +1646,39 @@ object WeChatChatBackfillVerifier {
             )
         }
 
+        val reliableHeaders = headerCandidates.filter { hasValidHighConfidence(it.confidence) }
         val primaryHeader: String
         if (requiredTargetName != null) {
             val normTarget = normalizeTitle(requiredTargetName)
-            val matchedHeader = headerCandidates.firstOrNull { normalizeTitle(it.text) == normTarget }
-            primaryHeader = matchedHeader?.text ?: headerCandidates.first().text
+            val matchedHeader = reliableHeaders.firstOrNull { normalizeTitle(it.text) == normTarget }
             if (matchedHeader == null) {
+                val uncertainTargetOrHeader = reliableHeaders.isEmpty() ||
+                    headerCandidates.any { !hasValidHighConfidence(it.confidence) && normalizeTitle(it.text) == normTarget }
+                if (uncertainTargetOrHeader) {
+                    return ParsedPrivateChatScreen(
+                        ok = false,
+                        errorCode = "OCR_LOW_CONFIDENCE",
+                        errorReasonZh = "当前单聊顶部标题识字置信度不足，已保守中止，请保持画面清晰后重试",
+                    )
+                }
+                val observedHeader = reliableHeaders.first().text
                 return ParsedPrivateChatScreen(
                     ok = false,
                     errorCode = "CHAT_TITLE_MISMATCH",
-                    errorReasonZh = "当前单聊顶部标题「$primaryHeader」与指定对象「$requiredTargetName」不一致，已阻断采集",
-                    observedHeaderTitle = primaryHeader,
+                    errorReasonZh = "当前单聊顶部标题「$observedHeader」与指定对象「$requiredTargetName」不一致，已阻断采集",
+                    observedHeaderTitle = observedHeader,
                 )
             }
+            primaryHeader = matchedHeader.text
         } else {
-            primaryHeader = headerCandidates.first().text.trim()
+            if (reliableHeaders.isEmpty()) {
+                return ParsedPrivateChatScreen(
+                    ok = false,
+                    errorCode = "OCR_LOW_CONFIDENCE",
+                    errorReasonZh = "当前单聊顶部标题识字置信度不足，无法确认私聊对象，请保持画面清晰后重试",
+                )
+            }
+            primaryHeader = reliableHeaders.first().text.trim()
         }
 
         val bottomTabCount = boxes.count { b ->
@@ -1622,7 +1730,7 @@ object WeChatChatBackfillVerifier {
 
             val side = classifySide(box.bounds)
             if (side == ChatBubbleSide.CENTER_SYSTEM && !isBubbleStructureBox(box) && TIME_BAR_REGEX.matches(txt)) {
-                if (box.confidence < 0.70f) {
+                if (!hasValidHighConfidence(box.confidence)) {
                     hasUncertainNoticeOrBubble = true
                     parsedItems.add(
                         ParsedChatItem(
@@ -1670,7 +1778,7 @@ object WeChatChatBackfillVerifier {
             if (side == ChatBubbleSide.RIGHT_SELF) {
                 val normText = txt.replace(Regex("\\s+"), " ").trim()
                 if (normText.isNotEmpty()) {
-                    if (box.confidence < 0.70f) {
+                    if (!hasValidHighConfidence(box.confidence)) {
                         hasUncertainNoticeOrBubble = true
                     }
                     parsedItems.add(
@@ -1691,7 +1799,7 @@ object WeChatChatBackfillVerifier {
             if (side != ChatBubbleSide.LEFT_INBOUND) {
                 val normText = txt.replace(Regex("\\s+"), " ").trim()
                 val hasSystemKeyword = SYSTEM_NOTICE_PREFIXES.any { normText.contains(it) }
-                if (box.confidence < 0.70f || isBubbleStructureBox(box) || hasSystemKeyword) {
+                if (!hasValidHighConfidence(box.confidence) || isBubbleStructureBox(box) || hasSystemKeyword) {
                     hasUncertainNoticeOrBubble = true
                 }
                 parsedItems.add(
@@ -1710,7 +1818,7 @@ object WeChatChatBackfillVerifier {
 
             val normText = txt.replace(Regex("\\s+"), " ").trim()
             if (normText.isEmpty()) continue
-            if (box.confidence < 0.70f) {
+            if (!hasValidHighConfidence(box.confidence)) {
                 hasLowConfidenceInbound = true
             }
             val msgType = if (normText in NON_TEXT_PLACEHOLDERS) "non_text" else "text"
