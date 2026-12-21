@@ -95,9 +95,56 @@ object WeChatInAppAccountDetector {
     )
     private val TIME_HINT_REGEX = Regex("^(?:\\d{1,2}:\\d{2}|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天])$")
 
+    const val TOUCHLINK_APP_PACKAGE = "com.touchlink.android"
+    const val ONE_SHOT_OCR_CONSENT_ACTIVITY = "com.touchlink.android.wechat.OneShotOcrConsentActivity"
+
+    private val SYSTEM_CONSENT_BLOCKED_MARKERS = listOf(
+        "keyguard",
+        "lockscreen",
+        "bouncer",
+        "recents",
+        "notification",
+        "shade",
+        "volume",
+        "power",
+        "quicksetting",
+        "qs_",
+        "chooser",
+        "resolver",
+        "screenshot",
+    )
+
     fun isWeChatPackage(pkg: String?): Boolean {
         val clean = pkg?.trim().orEmpty()
         return clean == WECHAT_PACKAGE || clean.startsWith("$WECHAT_PACKAGE:")
+    }
+
+    fun hasBlockedSystemConsentMarker(activity: String? = "", windowTitle: String? = ""): Boolean {
+        val actLower = activity?.trim().orEmpty().lowercase()
+        val titleLower = windowTitle?.trim().orEmpty().lowercase()
+        return SYSTEM_CONSENT_BLOCKED_MARKERS.any { actLower.contains(it) || titleLower.contains(it) }
+    }
+
+    fun isTrustedOwnOcrConsentActivityWindow(
+        pkg: String?,
+        activity: String? = "",
+        windowTitle: String? = "",
+        windowId: Int = -1,
+        expectedConsentWindowId: Int? = null,
+        rootReadable: Boolean = true,
+    ): Boolean {
+        if (pkg?.trim() != TOUCHLINK_APP_PACKAGE) return false
+        if (!rootReadable) return false
+        if (hasWeChatOrCloneTitleHint(windowTitle)) return false
+        if (expectedConsentWindowId == null || expectedConsentWindowId <= 0 || windowId != expectedConsentWindowId) {
+            return false
+        }
+        val cleanAct = activity?.trim().orEmpty()
+        if (cleanAct.isNotEmpty()) {
+            return cleanAct == ONE_SHOT_OCR_CONSENT_ACTIVITY ||
+                cleanAct == ".wechat.OneShotOcrConsentActivity"
+        }
+        return true
     }
 
     fun isTrustedSystemProjectionConsentWindow(
@@ -110,23 +157,11 @@ object WeChatInAppAccountDetector {
         if (cleanPkg != "com.android.systemui") return false
         val actLower = activity?.trim().orEmpty().lowercase()
         val titleLower = windowTitle?.trim().orEmpty().lowercase()
-        val blockedMarkers = listOf(
-            "keyguard",
-            "lockscreen",
-            "bouncer",
-            "recents",
-            "notification",
-            "shade",
-            "volume",
-            "power",
-            "quicksetting",
-            "qs_",
-            "chooser",
-            "resolver",
-            "screenshot",
-        )
-        if (blockedMarkers.any { actLower.contains(it) || titleLower.contains(it) }) {
+        if (SYSTEM_CONSENT_BLOCKED_MARKERS.any { actLower.contains(it) || titleLower.contains(it) }) {
             return false
+        }
+        if (projectionControlsPresent) {
+            return true
         }
         val projectionActivityMarkers = listOf(
             "mediaprojection",
@@ -138,7 +173,6 @@ object WeChatInAppAccountDetector {
             return true
         }
         if (actLower.contains("dialog")) {
-            if (projectionControlsPresent) return true
             val projectionTitleMarkers = listOf(
                 "投屏",
                 "录屏",
