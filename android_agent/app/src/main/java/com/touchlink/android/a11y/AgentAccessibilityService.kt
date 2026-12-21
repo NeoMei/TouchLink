@@ -175,6 +175,27 @@ class AgentAccessibilityService : AccessibilityService() {
         eventListener?.invoke("A11Y_STATE_CHANGED", JSONObject().put("enabled", true))
     }
 
+    // An OEM can expose the permission prompt as a plain Dialog with no title.
+    // Only look for SystemUI's own share controls in that exact event window.
+    // Never traverse the underlying app or read the dialog's labels.
+    private fun hasProjectionControls(windowId: Int): Boolean = runCatching {
+        if (windowId <= 0) return false
+        val root = windows.firstOrNull { it.id == windowId && it.isFocused }?.root ?: return false
+        try {
+            if (root.packageName?.toString() != "com.android.systemui" || root.windowId != windowId) return false
+            listOf("screen_share_permission_dialog", "screen_share_mode_options", "screen_share_dialog_title").any { id ->
+                val matches = root.findAccessibilityNodeInfosByViewId("com.android.systemui:id/$id")
+                val found = matches.any { it.windowId == windowId && it.packageName?.toString() == "com.android.systemui" }
+                @Suppress("DEPRECATION")
+                matches.forEach { it.recycle() }
+                found
+            }
+        } finally {
+            @Suppress("DEPRECATION")
+            root.recycle()
+        }
+    }.getOrDefault(false)
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
@@ -228,6 +249,9 @@ class AgentAccessibilityService : AccessibilityService() {
                     nowMs = now,
                     windowTitle = nonWeChatWindowTitle,
                     visibleWindows = visibleMetas,
+                    projectionControlsPresent = pkg == "com.android.systemui" && cls.contains("Dialog") &&
+                        WeChatIsolationController.engine.hasActiveOcrConsentSuspension(now) &&
+                        hasProjectionControls(event.windowId),
                 )
                 val effectivePkg = if (!fgDecision.allowed && hasWeChatVisible) WECHAT_PACKAGE else pkg
                 val pkgChanged = effectivePkg != _currentPackage.value

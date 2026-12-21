@@ -104,6 +104,7 @@ object WeChatInAppAccountDetector {
         pkg: String?,
         activity: String? = "",
         windowTitle: String? = "",
+        projectionControlsPresent: Boolean = false,
     ): Boolean {
         val cleanPkg = pkg?.trim().orEmpty()
         if (cleanPkg != "com.android.systemui") return false
@@ -137,6 +138,7 @@ object WeChatInAppAccountDetector {
             return true
         }
         if (actLower.contains("dialog")) {
+            if (projectionControlsPresent) return true
             val projectionTitleMarkers = listOf(
                 "投屏",
                 "录屏",
@@ -144,6 +146,10 @@ object WeChatInAppAccountDetector {
                 "投射",
                 "屏幕共享",
                 "共享屏幕",
+                "共享您的屏幕",
+                "共享你的屏幕",
+                "共享一个应用",
+                "共享单个应用",
                 "单个应用",
                 "整个屏幕",
                 "mediaprojection",
