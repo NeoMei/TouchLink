@@ -242,7 +242,10 @@ class WeChatMeTabReceiptTest {
         assertTrue(lowConfChatDiag, lowConfChatDiag.contains("low_conf=true"))
 
         val infoDiag = WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(
-            listOf(row("消息免打扰", 120, 320, 360).copy(confidence = 0.2f)),
+            listOf(
+                row("消息免打扰", 120, 320, 360).copy(confidence = 0.2f),
+                row("置顶聊天", 120, 420, 360).copy(confidence = 0.2f),
+            ),
             "NOT_SINGLE_CHAT_INFO",
         )
         assertTrue(infoDiag, infoDiag.contains("info_detail=INFO_LANDMARKS_LOW_CONFIDENCE"))
@@ -281,15 +284,77 @@ class WeChatMeTabReceiptTest {
         assertTrue(inputOnlyChatDiag, inputOnlyChatDiag.contains("bubbles=false"))
         assertTrue(inputOnlyChatDiag, inputOnlyChatDiag.contains("chat_detail=NO_MESSAGE_ITEMS"))
 
-        // Chat info landmark coverage: including 设置当前聊天背景 / 投诉 low confidence
+        // Chat info landmark coverage:
+        // 1) A single low-confidence landmark OR repeated instances of ONE same landmark -> INFO_LANDMARKS_MISSING (<2 distinct)
+        // 2) >= 2 distinct landmarks in raw text with < 2 high-confidence -> INFO_LANDMARKS_LOW_CONFIDENCE
+        val singleLowMarkDiag = WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(
+            listOf(row("设置当前聊天背景", 120, 320, 420).copy(confidence = 0.2f)),
+            "NOT_SINGLE_CHAT_INFO",
+        )
+        assertTrue(singleLowMarkDiag, singleLowMarkDiag.contains("info_detail=INFO_LANDMARKS_MISSING"))
+        assertTrue(singleLowMarkDiag, singleLowMarkDiag.contains("raw_info_landmarks=false"))
+
+        val repeatedSameHighMarkDiag = WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(
+            listOf(
+                row("聊天信息", 120, 120, 420),
+                row("聊天信息", 120, 320, 420),
+            ),
+            "NOT_SINGLE_CHAT_INFO",
+        )
+        assertTrue(repeatedSameHighMarkDiag, repeatedSameHighMarkDiag.contains("info_detail=INFO_LANDMARKS_MISSING"))
+        assertTrue(repeatedSameHighMarkDiag, repeatedSameHighMarkDiag.contains("raw_info_landmarks=false"))
+
+        val twoDistinctLowMarksDiag = WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(
+            listOf(
+                row("设置当前聊天背景", 120, 320, 420).copy(confidence = 0.2f),
+                row("投诉", 120, 420, 420).copy(confidence = 0.2f),
+            ),
+            "NOT_SINGLE_CHAT_INFO",
+        )
+        assertTrue(twoDistinctLowMarksDiag, twoDistinctLowMarksDiag.contains("info_detail=INFO_LANDMARKS_LOW_CONFIDENCE"))
+        assertTrue(twoDistinctLowMarksDiag, twoDistinctLowMarksDiag.contains("raw_info_landmarks=true"))
+
         for (mark in listOf("聊天信息", "查找聊天内容", "消息免打扰", "置顶聊天", "设置当前聊天背景", "清空聊天记录", "投诉")) {
+            val pairMark = if (mark == "投诉") "清空聊天记录" else "投诉"
             val markDiag = WeChatChatBackfillVerifier.diagnoseSingleChatInfoFailure(
-                listOf(row(mark, 120, 320, 420).copy(confidence = 0.2f)),
+                listOf(
+                    row(mark, 120, 320, 420).copy(confidence = 0.2f),
+                    row(pairMark, 120, 420, 420).copy(confidence = 0.2f),
+                ),
                 "NOT_SINGLE_CHAT_INFO",
             )
             assertTrue("$mark -> $markDiag", markDiag.contains("info_detail=INFO_LANDMARKS_LOW_CONFIDENCE"))
             assertTrue("$mark -> $markDiag", markDiag.contains("raw_info_landmarks=true"))
         }
+
+        // Split WeChat ID on Contact Profile: high-confidence label + low-confidence adjacent value
+        // MUST diagnose as WXID_LOW_CONFIDENCE (wxid_low_conf=true), NEVER PROFILE_TITLE_LOW_CONFIDENCE!
+        val splitLowConfWxidBlocks = listOf(
+            row(sensitiveTitle, 140, 200, 420),
+            row("微信号：", 120, 360, 260),
+            row(sensitiveWxid, 280, 360, 620).copy(confidence = 0.25f),
+            row("发消息", 360, 780, 560),
+        )
+        val splitProfileVerdict = WeChatChatBackfillVerifier.detectContactProfileFromOcr(splitLowConfWxidBlocks, expected)
+        assertFalse(splitProfileVerdict.found)
+        assertEquals("OCR_LOW_CONFIDENCE", splitProfileVerdict.errorCode)
+        val splitProfileDiag = WeChatChatBackfillVerifier.diagnoseContactProfileFailure(splitLowConfWxidBlocks, splitProfileVerdict.errorCode)
+        assertTrue(splitProfileDiag, splitProfileDiag.contains("profile_detail=WXID_LOW_CONFIDENCE"))
+        assertTrue(splitProfileDiag, splitProfileDiag.contains("wxid_low_conf=true"))
+
+        // High-confidence split label + high-confidence adjacent wxid + low-confidence title -> PROFILE_TITLE_LOW_CONFIDENCE
+        val splitTitleLowConfBlocks = listOf(
+            row(sensitiveTitle, 140, 200, 420).copy(confidence = 0.25f),
+            row("微信号：", 120, 360, 260),
+            row(sensitiveWxid, 280, 360, 620),
+            row("发消息", 360, 780, 560),
+        )
+        val splitTitleVerdict = WeChatChatBackfillVerifier.detectContactProfileFromOcr(splitTitleLowConfBlocks, expected)
+        assertFalse(splitTitleVerdict.found)
+        assertEquals("OCR_LOW_CONFIDENCE", splitTitleVerdict.errorCode)
+        val splitTitleDiag = WeChatChatBackfillVerifier.diagnoseContactProfileFailure(splitTitleLowConfBlocks, splitTitleVerdict.errorCode)
+        assertTrue(splitTitleDiag, splitTitleDiag.contains("profile_detail=PROFILE_TITLE_LOW_CONFIDENCE"))
+        assertTrue(splitTitleDiag, splitTitleDiag.contains("wxid_low_conf=false"))
 
         // Unknown / unexpected errorCode must NEVER pass through verbatim — must fold to closed fallback enum
         val unknownSecret = "UNEXPECTED_LEAK_TOKEN_XYZ"
@@ -332,8 +397,9 @@ class WeChatMeTabReceiptTest {
         val allDiags = listOf(
             meProfileAction, meChatInput, meMenuBubble, upperDiag, otherDiag, lowConfDiag,
             emptyChatDiag, ambiguousChatDiag, lowConfChatDiag, infoDiag, profileFormatDiag,
-            bubbleOnlyChatDiag, inputOnlyChatDiag, unknownChatDiag, unknownInfoDiag, unknownProfileDiag,
-            sanitizedUnknownDiag,
+            bubbleOnlyChatDiag, inputOnlyChatDiag, singleLowMarkDiag, repeatedSameHighMarkDiag,
+            twoDistinctLowMarksDiag, splitProfileDiag, splitTitleDiag, unknownChatDiag,
+            unknownInfoDiag, unknownProfileDiag, sanitizedUnknownDiag,
         )
         for (d in allDiags) {
             assertFalse(d, d.contains(sensitiveWxid))

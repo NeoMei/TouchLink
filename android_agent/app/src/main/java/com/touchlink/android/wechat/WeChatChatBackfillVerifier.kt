@@ -871,8 +871,32 @@ object WeChatChatBackfillVerifier {
             }
             return MeTabRecheckState.ID_SPLIT_OR_STROKE_UNCLEAR
         }
-        val hasSplitLabel = upper.any { WECHAT_ID_LABEL_ONLY_REGEX.matches(it.text.trim()) }
-        if (hasSplitLabel) {
+        val splitLabelBlock = upper.firstOrNull {
+            WECHAT_ID_LABEL_ONLY_REGEX.matches(it.text.trim()) && it.boundsNorm.size == 4
+        }
+        if (splitLabelBlock != null) {
+            val labelConfValid = hasCorroboratedTextConfidence(splitLabelBlock, allowWechatIdLabelColonFold = true)
+            val labelRowY = (splitLabelBlock.boundsNorm[1] + splitLabelBlock.boundsNorm[3]) / 2
+            val adjValue = upper.firstOrNull { b ->
+                if (b.boundsNorm.size != 4) return@firstOrNull false
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                val txt = b.text.trim()
+                abs(cy - labelRowY) <= 16 &&
+                    (b.boundsNorm[0] - splitLabelBlock.boundsNorm[2]) in -8..85 &&
+                    !WECHAT_ID_LABEL_ONLY_REGEX.matches(txt) &&
+                    WeChatInAppAccountDetector.isValidFullWechatId(txt)
+            }
+            if (adjValue != null) {
+                val adjTxt = adjValue.text.trim()
+                if (labelConfValid && hasCorroboratedTextConfidence(adjValue, allowWechatIdLabelColonFold = false)) {
+                    return if (expected.isNotEmpty() && adjTxt != expected) {
+                        MeTabRecheckState.ID_MISMATCH
+                    } else {
+                        MeTabRecheckState.OK
+                    }
+                }
+                return MeTabRecheckState.ID_LOW_CONFIDENCE
+            }
             return MeTabRecheckState.ID_SPLIT_OR_STROKE_UNCLEAR
         }
         val anyWxidMatch = upper.any { ME_TAB_WXID_REGEX.containsMatchIn(it.text.trim()) }
@@ -963,13 +987,23 @@ object WeChatChatBackfillVerifier {
         errorCode: String,
     ): String = runCatching {
         val cleanErr = errorCode.trim()
-        val rawTexts = blocks.mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
-        val hasProfileMarkers = rawTexts.any { t ->
+        // Mirror validateSingleChatInfoOcr: require >= 2 distinct landmarks in SINGLE_CHAT_INFO_LANDMARKS.
+        val highConfidenceTexts = blocks.mapNotNull { b ->
+            resolveHighConfidenceLayoutText(b, SINGLE_CHAT_INFO_LANDMARKS)
+                ?: b.text.trim().takeIf { hasValidHighConfidence(b.confidence) && it.isNotEmpty() }
+        }
+        val hasProfileMarkers = highConfidenceTexts.any { t ->
             t.startsWith("微信号：") || t.startsWith("微信号:") || t == "发消息" || t == "朋友权限"
         }
-        val rawInfoLandmarkHit = SINGLE_CHAT_INFO_LANDMARKS.any { mark ->
-            rawTexts.any { it.contains(mark) }
+        val highConfDistinctHits = SINGLE_CHAT_INFO_LANDMARKS.count { mark ->
+            highConfidenceTexts.any { it.contains(mark) }
         }
+        val rawDistinctHits = SINGLE_CHAT_INFO_LANDMARKS.count { mark ->
+            blocks.any { b ->
+                b.text.trim().contains(mark) || b.secondaryText.trim().contains(mark)
+            }
+        }
+        val enoughRawLandmarks = rawDistinctHits >= 2
         val infoDetail: ChatInfoFailureDetail = when (cleanErr) {
             "OCR_TEXT_EMPTY" -> ChatInfoFailureDetail.NO_OCR_TEXT
             "GROUP_CHAT_FORBIDDEN" -> ChatInfoFailureDetail.GROUP_INFO_MARKERS
@@ -979,12 +1013,12 @@ object WeChatChatBackfillVerifier {
             "RETURN_CHAT_INFO_WINDOW_MISMATCH" -> ChatInfoFailureDetail.WINDOW_ID_MISMATCH
             "NOT_SINGLE_CHAT_INFO" -> when {
                 hasProfileMarkers -> ChatInfoFailureDetail.PROFILE_MARKERS_ON_INFO
-                rawInfoLandmarkHit -> ChatInfoFailureDetail.INFO_LANDMARKS_LOW_CONFIDENCE
+                enoughRawLandmarks && highConfDistinctHits < 2 -> ChatInfoFailureDetail.INFO_LANDMARKS_LOW_CONFIDENCE
                 else -> ChatInfoFailureDetail.INFO_LANDMARKS_MISSING
             }
             else -> ChatInfoFailureDetail.CHAT_INFO_CHECK_FAILED
         }
-        "info_detail=${infoDetail.name} raw_info_landmarks=$rawInfoLandmarkHit"
+        "info_detail=${infoDetail.name} raw_info_landmarks=$enoughRawLandmarks"
     }.getOrElse {
         "info_detail=${ChatInfoFailureDetail.DIAGNOSTIC_ERROR.name} raw_info_landmarks=false"
     }
@@ -1000,28 +1034,63 @@ object WeChatChatBackfillVerifier {
         val hasHighProfileLandmark = blocks.any {
             resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) != null
         }
+        // Mirror detectContactProfileFromOcr: track both inline and split-row adjacent wxid value confidence.
         var hasWxidLabel = false
         var hasInvalidFormatOrSplit = false
         var hasLowConfWxid = false
+        var extractedId = ""
+        var labelRowY: Int? = null
+        var labelRightX = 0
+        var labelConfValid = false
         for (b in blocks) {
             if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 760) continue
             val t = b.text.trim()
+            if (t.isEmpty()) continue
             val inlineMatch = WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(t)
             if (inlineMatch != null) {
                 hasWxidLabel = true
                 val rhs = inlineMatch.groupValues[1].trim()
-                if (!WeChatInAppAccountDetector.isValidFullWechatId(rhs)) {
-                    hasInvalidFormatOrSplit = true
-                } else if (!hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
+                if (WeChatInAppAccountDetector.isValidFullWechatId(rhs)) {
+                    if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
+                        extractedId = rhs
+                        break
+                    }
                     hasLowConfWxid = true
+                } else {
+                    hasInvalidFormatOrSplit = true
+                    labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                    labelRightX = b.boundsNorm[0]
+                    labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
                 }
             } else if (t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true)) {
                 hasWxidLabel = true
-                if (!hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
+                labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                labelRightX = b.boundsNorm[0]
+                labelConfValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
+                if (!labelConfValid) {
                     hasLowConfWxid = true
                 }
             }
         }
+        if (extractedId.isEmpty() && labelRowY != null) {
+            for (b in blocks) {
+                if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 760) continue
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                if (abs(cy - labelRowY) > 65 || b.boundsNorm[0] < labelRightX) continue
+                val t = b.text.trim()
+                if (t.isEmpty() || t == "微信号" || t == "微信号：" || t.equals("WeChat ID", ignoreCase = true)) continue
+                if (WeChatInAppAccountDetector.isValidFullWechatId(t)) {
+                    if (labelConfValid && hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
+                        extractedId = t
+                        break
+                    }
+                    hasLowConfWxid = true
+                } else {
+                    hasInvalidFormatOrSplit = true
+                }
+            }
+        }
+        val effectiveLowConfWxid = extractedId.isEmpty() && hasLowConfWxid
         val detail: ContactProfileFailureDetail = when (cleanErr) {
             "OCR_TEXT_EMPTY" -> ContactProfileFailureDetail.NO_OCR_TEXT
             "WINDOW_NOT_ADVANCED_TO_PROFILE" -> ContactProfileFailureDetail.WINDOW_ID_NOT_ADVANCED
@@ -1042,12 +1111,12 @@ object WeChatChatBackfillVerifier {
             }
             "OCR_LOW_CONFIDENCE" -> when {
                 !hasHighProfileLandmark && hasRawProfileLandmark -> ContactProfileFailureDetail.PROFILE_LANDMARK_LOW_CONFIDENCE
-                hasLowConfWxid -> ContactProfileFailureDetail.WXID_LOW_CONFIDENCE
+                effectiveLowConfWxid -> ContactProfileFailureDetail.WXID_LOW_CONFIDENCE
                 else -> ContactProfileFailureDetail.PROFILE_TITLE_LOW_CONFIDENCE
             }
             else -> ContactProfileFailureDetail.PROFILE_CHECK_FAILED
         }
-        "profile_detail=${detail.name} has_wxid_label=$hasWxidLabel wxid_format_incomplete=$hasInvalidFormatOrSplit wxid_low_conf=$hasLowConfWxid"
+        "profile_detail=${detail.name} has_wxid_label=$hasWxidLabel wxid_format_incomplete=$hasInvalidFormatOrSplit wxid_low_conf=$effectiveLowConfWxid"
     }.getOrElse {
         "profile_detail=${ContactProfileFailureDetail.DIAGNOSTIC_ERROR.name} has_wxid_label=false wxid_format_incomplete=false wxid_low_conf=false"
     }
