@@ -12,6 +12,7 @@ import android.media.projection.MediaProjectionManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.WindowManager
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
@@ -26,7 +27,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -44,6 +47,258 @@ import kotlin.math.max
  *   ever leave the device or hit disk.
  */
 object LocalScreenOcrCapture {
+
+    internal const val PIXEL_FORMAT_RGBA_8888 = 1
+    internal const val MAX_FRAME_PIXELS = 67_108_864L
+    private const val LOG_TAG = "TouchLinkOcr"
+
+    class OcrCaptureException(
+        val errorCode: String,
+        val reasonZh: String,
+    ) : IllegalStateException("$errorCode: $reasonZh")
+
+    internal enum class FrameDecodeFailureCode {
+        UNSUPPORTED_FORMAT,
+        INVALID_DIMENSIONS,
+        DIMENSION_OVERFLOW,
+        INVALID_STRIDE,
+        BUFFER_TRUNCATED,
+    }
+
+    internal data class FrameDecodeResult(
+        val ok: Boolean,
+        val width: Int = 0,
+        val height: Int = 0,
+        val pixels: IntArray? = null,
+        val failureCode: FrameDecodeFailureCode? = null,
+    )
+
+    internal fun decodeRgbaFrameToArgbPixels(
+        buffer: ByteBuffer?,
+        width: Int,
+        height: Int,
+        pixelFormat: Int,
+        pixelStride: Int,
+        rowStride: Int,
+    ): FrameDecodeResult {
+        if (pixelFormat != PIXEL_FORMAT_RGBA_8888) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.UNSUPPORTED_FORMAT)
+        }
+        if (buffer == null) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.BUFFER_TRUNCATED)
+        }
+        if (width <= 0 || height <= 0) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.INVALID_DIMENSIONS)
+        }
+        val pixelCountLong = width.toLong() * height.toLong()
+        if (pixelCountLong <= 0L || pixelCountLong > MAX_FRAME_PIXELS || pixelCountLong > Int.MAX_VALUE.toLong()) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.DIMENSION_OVERFLOW)
+        }
+        if (pixelStride < 4 || rowStride <= 0) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.INVALID_STRIDE)
+        }
+        val minRowBytesLong = width.toLong() * pixelStride.toLong()
+        if (minRowBytesLong <= 0L || minRowBytesLong > Int.MAX_VALUE.toLong() || rowStride.toLong() < minRowBytesLong) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.INVALID_STRIDE)
+        }
+        val lastRowBytesLong = (width.toLong() - 1L) * pixelStride.toLong() + 4L
+        if (lastRowBytesLong <= 0L || lastRowBytesLong > Int.MAX_VALUE.toLong()) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.DIMENSION_OVERFLOW)
+        }
+        val priorRowsBytesLong = (height.toLong() - 1L) * rowStride.toLong()
+        val requiredBytesLong = priorRowsBytesLong + lastRowBytesLong
+        if (priorRowsBytesLong < 0L || requiredBytesLong < lastRowBytesLong) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.DIMENSION_OVERFLOW)
+        }
+
+        val dup = buffer.duplicate()
+        val basePos = dup.position()
+        val limit = dup.limit()
+        val capacity = dup.capacity()
+        if (basePos < 0 || limit < basePos || limit > capacity) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.BUFFER_TRUNCATED)
+        }
+        val remainingLong = (limit - basePos).toLong()
+        if (remainingLong < requiredBytesLong) {
+            return FrameDecodeResult(ok = false, failureCode = FrameDecodeFailureCode.BUFFER_TRUNCATED)
+        }
+
+        val out = IntArray(pixelCountLong.toInt())
+        val rowScratch = ByteArray(lastRowBytesLong.toInt())
+        var outIdx = 0
+        for (y in 0 until height) {
+            val rowOffsetLong = basePos.toLong() + y.toLong() * rowStride.toLong()
+            dup.position(rowOffsetLong.toInt())
+            dup.get(rowScratch, 0, rowScratch.size)
+            var x = 0
+            var pxOff = 0
+            while (x < width) {
+                val r = rowScratch[pxOff].toInt() and 0xFF
+                val g = rowScratch[pxOff + 1].toInt() and 0xFF
+                val b = rowScratch[pxOff + 2].toInt() and 0xFF
+                val a = rowScratch[pxOff + 3].toInt() and 0xFF
+                out[outIdx++] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                x++
+                pxOff += pixelStride
+            }
+        }
+        return FrameDecodeResult(
+            ok = true,
+            width = width,
+            height = height,
+            pixels = out,
+        )
+    }
+
+    internal class SingleFrameCaptureState<T> {
+        private val lock = Any()
+        @Volatile
+        private var closed: Boolean = false
+        @Volatile
+        private var captured: T? = null
+
+        fun isClosed(): Boolean = closed
+
+        fun hasCaptured(): Boolean = captured != null
+
+        inline fun withAcceptLock(block: (canAccept: Boolean) -> Unit) {
+            synchronized(lock) {
+                block(!closed && captured == null)
+            }
+        }
+
+        fun tryStore(frame: T, onDiscard: (T) -> Unit): Boolean = synchronized(lock) {
+            if (closed || captured != null) {
+                onDiscard(frame)
+                false
+            } else {
+                captured = frame
+                true
+            }
+        }
+
+        fun closeAndTake(): T? = synchronized(lock) {
+            closed = true
+            val out = captured
+            captured = null
+            out
+        }
+
+        fun closeAndDiscard(onDiscard: (T) -> Unit) {
+            val leftover = synchronized(lock) {
+                closed = true
+                val cur = captured
+                captured = null
+                cur
+            }
+            if (leftover != null) {
+                onDiscard(leftover)
+            }
+        }
+    }
+
+    internal fun isNearlyBlackOrBlankPixels(pixels: IntArray, width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return true
+        val totalLong = width.toLong() * height.toLong()
+        if (totalLong <= 0L || pixels.size.toLong() < totalLong) return true
+        val stepX = max(1, minOf(2, width / 16))
+        val stepY = max(1, minOf(2, height / 16))
+        var totalSamples = 0
+        var opaqueCount = 0
+        var opaqueLumaSum = 0L
+        var brightSamples = 0
+        var activeRows = 0
+        var y = stepY / 2
+        while (y < height) {
+            var x = stepX / 2
+            val rowBase = y * width
+            var rowBright = 0
+            while (x < width) {
+                val p = pixels[rowBase + x]
+                val a = (p ushr 24) and 0xFF
+                if (a >= 16) {
+                    opaqueCount++
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val luma = (r * 299 + g * 587 + b * 114) / 1000
+                    opaqueLumaSum += luma
+                    if (luma >= 28) {
+                        brightSamples++
+                        rowBright++
+                    }
+                }
+                totalSamples++
+                x += stepX
+            }
+            if (rowBright >= 2) {
+                activeRows++
+            }
+            y += stepY
+        }
+        if (totalSamples <= 0 || opaqueCount == 0) return true
+        if (opaqueCount.toLong() * 10L < totalSamples.toLong()) return true
+        if ((opaqueLumaSum / totalSamples) >= 4L) return false
+        val minBrightSamples = max(24, totalSamples / 2000)
+        return !(brightSamples >= minBrightSamples && activeRows >= 2)
+    }
+
+    internal fun classifyCaptureTimeoutOutcome(
+        availableFrames: Int,
+        decodedFrames: Int,
+        blankFrames: Int,
+        decodeFailures: Int,
+        projectionStoppedUnexpectedly: Boolean,
+    ): Pair<String, String> {
+        if (projectionStoppedUnexpectedly && availableFrames <= 0) {
+            return "OCR_CONSENT_CANCELLED" to "单次屏幕采集授权已中断或取消，请重试"
+        }
+        if (availableFrames <= 0) {
+            return "OCR_NO_FRAME" to "未收到屏幕采集帧，请确认微信画面可见后重试"
+        }
+        if (decodedFrames > 0 && blankFrames > 0 && decodeFailures == 0) {
+            return "OCR_BLANK_FRAME" to "采集到黑屏或空白画面，请确认微信在前台且非受保护页后重试"
+        }
+        if (decodeFailures > 0 && decodedFrames == 0) {
+            return "OCR_FRAME_DECODE_FAILED" to "屏幕帧格式或缓冲区解码失败，请重试"
+        }
+        if (blankFrames > 0 && blankFrames >= decodeFailures) {
+            return "OCR_BLANK_FRAME" to "采集到黑屏或空白画面，请确认微信在前台且非受保护页后重试"
+        }
+        if (decodeFailures > 0) {
+            return "OCR_FRAME_DECODE_FAILED" to "屏幕帧格式或缓冲区解码失败，请重试"
+        }
+        return "OCR_NO_FRAME" to "未收到屏幕采集帧，请确认微信画面可见后重试"
+    }
+
+    internal fun formatSafeCaptureTelemetry(
+        statusCode: String,
+        availableFrames: Int,
+        decodedFrames: Int,
+        blankFrames: Int,
+        decodeFailures: Int,
+        projectionStopped: Boolean,
+    ): String =
+        "status=$statusCode avail=$availableFrames decoded=$decodedFrames blank=$blankFrames decode_fail=$decodeFailures proj_stop=${if (projectionStopped) 1 else 0}"
+
+    private fun logSafeCaptureTelemetry(
+        statusCode: String,
+        availableFrames: Int,
+        decodedFrames: Int,
+        blankFrames: Int,
+        decodeFailures: Int,
+        projectionStopped: Boolean,
+    ) {
+        val line = formatSafeCaptureTelemetry(
+            statusCode = statusCode,
+            availableFrames = availableFrames,
+            decodedFrames = decodedFrames,
+            blankFrames = blankFrames,
+            decodeFailures = decodeFailures,
+            projectionStopped = projectionStopped,
+        )
+        runCatching { Log.i(LOG_TAG, line) }
+    }
 
     suspend fun captureSingleFrameAndRecognize(
         context: Context,
@@ -101,55 +356,83 @@ object LocalScreenOcrCapture {
         var projection: MediaProjection? = null
         var reader: ImageReader? = null
         var virtualDisplay: VirtualDisplay? = null
-        val capturedRef = AtomicReference<Bitmap?>(null)
-        val closed = AtomicBoolean(false)
-        val captureLock = Any()
+        val captureState = SingleFrameCaptureState<Triple<Bitmap, Int, Int>>()
+        val projectionStoppedUnexpectedly = AtomicBoolean(false)
+        val availableFrames = AtomicInteger(0)
+        val decodedFrames = AtomicInteger(0)
+        val blankFrames = AtomicInteger(0)
+        val decodeFailures = AtomicInteger(0)
 
         try {
             val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val mp = mgr.getMediaProjection(resultCode, projectionData)
-                ?: throw IllegalStateException("MEDIA_PROJECTION_UNAVAILABLE: 单次屏幕采集句柄获取失败")
+                ?: run {
+                    logSafeCaptureTelemetry("MEDIA_PROJECTION_UNAVAILABLE", 0, 0, 0, 0, false)
+                    throw OcrCaptureException("MEDIA_PROJECTION_UNAVAILABLE", "单次屏幕采集句柄获取失败，请重试")
+                }
             projection = mp
 
             mp.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
-                    AgentRuntime.log("OCR", "单次屏幕采集授权已结束释放")
+                    if (!captureState.isClosed() && !captureState.hasCaptured()) {
+                        projectionStoppedUnexpectedly.set(true)
+                    }
+                    logSafeCaptureTelemetry(
+                        "OCR_PROJECTION_STOPPED",
+                        availableFrames.get(),
+                        decodedFrames.get(),
+                        blankFrames.get(),
+                        decodeFailures.get(),
+                        true,
+                    )
                 }
             }, handler)
 
             val imgReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
             reader = imgReader
             imgReader.setOnImageAvailableListener({ r ->
-                synchronized(captureLock) {
-                    if (closed.get() || capturedRef.get() != null) return@setOnImageAvailableListener
-                    val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                    var rawBmp: Bitmap? = null
+                captureState.withAcceptLock { canAccept ->
+                    if (!canAccept) return@withAcceptLock
+                    val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@withAcceptLock
+                    availableFrames.incrementAndGet()
                     var bmp: Bitmap? = null
                     try {
-                        val plane = img.planes[0]
-                        val buffer = plane.buffer
-                        val pixelStride = plane.pixelStride
-                        val rowStride = plane.rowStride
-                        val rowPadding = rowStride - pixelStride * w
-                        rawBmp = Bitmap.createBitmap(
-                            w + rowPadding / pixelStride,
-                            h,
-                            Bitmap.Config.ARGB_8888,
-                        )
-                        rawBmp.copyPixelsFromBuffer(buffer)
-                        bmp = if (rowPadding > 0) {
-                            Bitmap.createBitmap(rawBmp, 0, 0, w, h).also { rawBmp.recycle() }
-                        } else {
-                            rawBmp
+                        val planes = img.planes
+                        if (planes.isEmpty()) {
+                            decodeFailures.incrementAndGet()
+                            return@withAcceptLock
                         }
-                        if (closed.get() || isNearlyBlack(bmp)) {
-                            bmp.recycle()
-                        } else if (!capturedRef.compareAndSet(null, bmp)) {
-                            bmp.recycle()
+                        val plane = planes[0]
+                        val frameW = if (img.width > 0) img.width else w
+                        val frameH = if (img.height > 0) img.height else h
+                        val decoded = decodeRgbaFrameToArgbPixels(
+                            buffer = plane.buffer,
+                            width = frameW,
+                            height = frameH,
+                            pixelFormat = img.format,
+                            pixelStride = plane.pixelStride,
+                            rowStride = plane.rowStride,
+                        )
+                        val pixels = decoded.pixels
+                        if (!decoded.ok || pixels == null) {
+                            decodeFailures.incrementAndGet()
+                            return@withAcceptLock
+                        }
+                        decodedFrames.incrementAndGet()
+                        if (isNearlyBlackOrBlankPixels(pixels, frameW, frameH)) {
+                            blankFrames.incrementAndGet()
+                            return@withAcceptLock
+                        }
+                        if (captureState.isClosed()) {
+                            return@withAcceptLock
+                        }
+                        bmp = Bitmap.createBitmap(pixels, frameW, frameH, Bitmap.Config.ARGB_8888)
+                        captureState.tryStore(Triple(bmp, frameW, frameH)) { rejected ->
+                            runCatching { if (!rejected.first.isRecycled) rejected.first.recycle() }
                         }
                     } catch (_: Throwable) {
+                        decodeFailures.incrementAndGet()
                         bmp?.let { if (!it.isRecycled) runCatching { it.recycle() } }
-                        rawBmp?.let { if (it !== bmp && !it.isRecycled) runCatching { it.recycle() } }
                     } finally {
                         runCatching { img.close() }
                     }
@@ -168,26 +451,55 @@ object LocalScreenOcrCapture {
             )
 
             val deadline = System.currentTimeMillis() + timeoutMs
-            while (capturedRef.get() == null && System.currentTimeMillis() < deadline) {
+            while (!captureState.hasCaptured() &&
+                !projectionStoppedUnexpectedly.get() &&
+                System.currentTimeMillis() < deadline
+            ) {
                 delay(60L)
             }
-            coroutineContext.ensureActive()
-            val finalBmp = capturedRef.getAndSet(null)
-                ?: throw IllegalStateException("OCR_FRAME_TIMEOUT: 未采集到有效非黑屏画面，请确认屏幕上已显示微信内容后重试")
+            val captured = captureState.closeAndTake()
             if (!coroutineContext.isActive) {
-                runCatching { if (!finalBmp.isRecycled) finalBmp.recycle() }
-                coroutineContext.ensureActive()
-            }
-            Triple(finalBmp, w, h)
-        } finally {
-            closed.set(true)
-            runCatching { virtualDisplay?.release() }
-            synchronized(captureLock) {
-                runCatching { reader?.setOnImageAvailableListener(null, null) }
-                runCatching { reader?.close() }
-                capturedRef.getAndSet(null)?.let { leftover ->
+                captured?.first?.let { leftover ->
                     runCatching { if (!leftover.isRecycled) leftover.recycle() }
                 }
+                coroutineContext.ensureActive()
+            }
+            if (captured == null) {
+                val (errCode, errReason) = classifyCaptureTimeoutOutcome(
+                    availableFrames = availableFrames.get(),
+                    decodedFrames = decodedFrames.get(),
+                    blankFrames = blankFrames.get(),
+                    decodeFailures = decodeFailures.get(),
+                    projectionStoppedUnexpectedly = projectionStoppedUnexpectedly.get(),
+                )
+                logSafeCaptureTelemetry(
+                    statusCode = errCode,
+                    availableFrames = availableFrames.get(),
+                    decodedFrames = decodedFrames.get(),
+                    blankFrames = blankFrames.get(),
+                    decodeFailures = decodeFailures.get(),
+                    projectionStopped = projectionStoppedUnexpectedly.get(),
+                )
+                throw OcrCaptureException(errCode, errReason)
+            }
+            val (finalBmp, finalW, finalH) = captured
+            logSafeCaptureTelemetry(
+                statusCode = "OCR_FRAME_OK",
+                availableFrames = availableFrames.get(),
+                decodedFrames = decodedFrames.get(),
+                blankFrames = blankFrames.get(),
+                decodeFailures = decodeFailures.get(),
+                projectionStopped = projectionStoppedUnexpectedly.get(),
+            )
+            Triple(finalBmp, finalW, finalH)
+        } finally {
+            captureState.closeAndDiscard { leftover ->
+                runCatching { if (!leftover.first.isRecycled) leftover.first.recycle() }
+            }
+            runCatching { virtualDisplay?.release() }
+            captureState.withAcceptLock {
+                runCatching { reader?.setOnImageAvailableListener(null, null) }
+                runCatching { reader?.close() }
             }
             runCatching { projection?.stop() }
             runCatching { thread.quitSafely() }
@@ -249,18 +561,21 @@ object LocalScreenOcrCapture {
                                     closeRecognizer,
                                 )
                             } else {
+                                logSafeCaptureTelemetry("OCR_RECOGNITION_FAILED", 1, 1, 0, 0, false)
                                 onTerminal(
-                                    Result.failure(task.exception ?: IllegalStateException("OCR_RECOGNITION_FAILED")),
+                                    Result.failure(OcrCaptureException("OCR_RECOGNITION_FAILED", "本机屏幕识字识别失败，请重试")),
                                     closeRecognizer,
                                 )
                             }
                         } catch (t: Throwable) {
-                            onTerminal(Result.failure(t), closeRecognizer)
+                            val mapped = if (t is CancellationException) t else OcrCaptureException("OCR_RECOGNITION_FAILED", "本机屏幕识字识别失败，请重试")
+                            onTerminal(Result.failure(mapped), closeRecognizer)
                         }
                     }
             } catch (t: Throwable) {
                 runCatching { recognizer.close() }
-                throw t
+                if (t is CancellationException) throw t
+                throw OcrCaptureException("OCR_RECOGNITION_FAILED", "本机屏幕识字识别失败，请重试")
             }
         },
     )
@@ -354,28 +669,6 @@ object LocalScreenOcrCapture {
                 }
             }
         }
-    }
-
-    private fun isNearlyBlack(bmp: Bitmap): Boolean {
-        val stepX = max(1, bmp.width / 10)
-        val stepY = max(1, bmp.height / 12)
-        var sum = 0L
-        var count = 0
-        var y = stepY / 2
-        while (y < bmp.height) {
-            var x = stepX / 2
-            while (x < bmp.width) {
-                val p = bmp.getPixel(x, y)
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                sum += (r + g + b) / 3
-                count++
-                x += stepX
-            }
-            y += stepY
-        }
-        return count > 0 && (sum / count) < 4L
     }
 
     internal fun assignBubbleContainersFromSampler(

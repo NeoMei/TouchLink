@@ -311,20 +311,36 @@ object WeChatIsolationController {
 
     fun onPassiveContactVerificationStep(windowInput: WindowObservationInput): ContactVerificationResult? {
         if (!engine.hasPendingContactVerification()) return null
-        if (windowInput.visibleWindows.isEmpty() &&
-            engine.isOcrPrimaryVerified() &&
-            !WeChatInAppAccountDetector.hasReadableUiNodes(windowInput.nodes) &&
+        if (!WeChatInAppAccountDetector.hasReadableUiNodes(windowInput.nodes) &&
             WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg) &&
             windowInput.osWindowUserMatchPrimary != false &&
-            !WeChatInAppAccountDetector.hasCloneTitleMarker(windowInput.windowTitle)
+            !WeChatInAppAccountDetector.hasCloneTitleMarker(windowInput.windowTitle) &&
+            !WeChatInAppAccountDetector.isDualAppChooser(windowInput.nodes)
         ) {
-            return null
+            val obs = engine.onWindowObservation(windowInput)
+            if (obs.source != WeChatWindowSource.CLONE_B &&
+                obs.source != WeChatWindowSource.DUAL_APP_CHOOSER &&
+                obs.source != WeChatWindowSource.NON_WECHAT &&
+                obs.errorCode !in PASSIVE_OCR_SKIP_BLOCK_CODES
+            ) {
+                return null
+            }
         }
         val res = engine.stepContactVerification(windowInput)
         updateContactRuntimeState(res)
         contactVerifyListener?.invoke(res)
         return res
     }
+
+    private val PASSIVE_OCR_SKIP_BLOCK_CODES = setOf(
+        "WECHAT_SOURCE_UNKNOWN",
+        "CLONE_WINDOW_FORBIDDEN",
+        "DUAL_APP_CHOOSER_ACTIVE",
+        "IN_APP_ACCOUNT_SWITCH_UI",
+        "IN_APP_ACCOUNT_SWITCHED",
+        "WECHAT_ACCOUNT_CHANGED",
+        "MANAGER_CLONE_INPUT_ACTIVE",
+    )
 
     fun beginOcrConsentSuspension(
         expectedWindowId: Int,

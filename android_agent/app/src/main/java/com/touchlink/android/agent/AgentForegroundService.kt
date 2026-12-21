@@ -93,6 +93,25 @@ class AgentForegroundService : Service() {
         const val EXTRA_PROJECTION_DATA = "projection_data"
         private const val CHANNEL_ID = "touchlink_agent_loop"
         private const val NOTIF_ID = 1001
+
+        @Volatile
+        var activeInstance: AgentForegroundService? = null
+            private set
+
+        private val SAFE_OCR_THROWABLE_CODES = setOf(
+            "A11Y_DISABLED",
+            "SCREEN_LOCKED",
+            "WINDOW_CONTEXT_CHANGED",
+            "NOT_IN_WECHAT",
+            "CLONE_WINDOW_FORBIDDEN",
+            "WECHAT_SOURCE_UNKNOWN",
+            "MEDIA_PROJECTION_UNAVAILABLE",
+            "OCR_NO_FRAME",
+            "OCR_BLANK_FRAME",
+            "OCR_FRAME_DECODE_FAILED",
+            "OCR_CONSENT_CANCELLED",
+            "OCR_RECOGNITION_FAILED",
+        )
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -120,6 +139,7 @@ class AgentForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         capture = ScreenCaptureManager(this)
         floatingBall = FloatingBallController(
             context = this,
@@ -412,7 +432,7 @@ class AgentForegroundService : Service() {
         }
         val pre = svc.evaluateOcrWindowPrecondition()
         if (!pre.ok) {
-            reportOcrLaunchError(ocrMode, pre.reasonZh)
+            reportOcrLaunchError(ocrMode, "${pre.errorCode}: ${pre.reasonZh}", pre.errorCode)
             return
         }
         WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = pre.windowId)
@@ -425,22 +445,57 @@ class AgentForegroundService : Service() {
         )
     }
 
-    private fun reportOcrLaunchError(ocrMode: String, msg: String) {
+    fun notifyOneShotOcrCancelled(ocrMode: String, message: String) {
+        reportOcrLaunchError(ocrMode, message, "OCR_CONSENT_CANCELLED")
+    }
+
+    private fun classifySafeOcrFailure(t: Throwable): Pair<String, String> {
+        if (t is LocalScreenOcrCapture.OcrCaptureException) {
+            return t.errorCode to "${t.errorCode}: ${t.reasonZh}"
+        }
+        val raw = t.message.orEmpty().trim()
+        val colonIdx = raw.indexOf(':')
+        if (colonIdx in 1..40) {
+            val candidateCode = raw.substring(0, colonIdx).trim()
+            if (candidateCode in SAFE_OCR_THROWABLE_CODES) {
+                val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(raw)
+                return candidateCode to safeMsg
+            }
+        }
+        return "OCR_RECOGNITION_FAILED" to "OCR_RECOGNITION_FAILED: 本机屏幕识字失败，请重试"
+    }
+
+    private fun reportOcrLaunchError(
+        ocrMode: String,
+        msg: String,
+        errorCode: String = "",
+    ) {
+        val resolvedCode = errorCode.ifBlank {
+            val idx = msg.indexOf(':')
+            if (idx in 1..40) msg.substring(0, idx).trim() else "PRECONDITION_FAILED"
+        }
+        val formattedMsg = if (resolvedCode.isNotBlank() && !msg.startsWith("$resolvedCode:")) {
+            "$resolvedCode: $msg"
+        } else {
+            msg
+        }
         when (ocrMode) {
             "verify_step" -> {
-                AgentRuntime.setWechatContactVerifyStatus(msg)
-                reportVerifyOverlay(msg)
+                AgentRuntime.setWechatContactVerifyStatus(
+                    WeChatPrivacySanitizer.redactStrictWeChatMessage(formattedMsg)
+                )
+                reportVerifyOverlay(formattedMsg)
             }
             "live_baseline", "live_increment" -> {
                 val res = com.touchlink.android.wechat.LiveReceptionStepResult(
                     status = WeChatIsolationController.liveEngine.getStatus(),
-                    errorCode = "PRECONDITION_FAILED",
-                    messageZh = msg,
+                    errorCode = resolvedCode,
+                    messageZh = formattedMsg,
                 )
                 AgentRuntime.setWechatLiveState(res)
                 reportLiveOverlay(res)
             }
-            else -> reportBackfillOutcome(msg, isError = true)
+            else -> reportBackfillOutcome(formattedMsg, isError = true)
         }
     }
 
@@ -450,8 +505,11 @@ class AgentForegroundService : Service() {
         val projData = intent.getParcelableExtra<Intent>(EXTRA_PROJECTION_DATA)
         val ocrMode = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_OCR_MODE).orEmpty().ifBlank { "chat" }
         if (projData == null) {
-            WeChatIsolationController.cancelOcrConsentSuspension()
-            reportOcrLaunchError(ocrMode, "缺少单次屏幕识字授权，请重试")
+            WeChatIsolationController.cancelOcrConsentSuspension(
+                reasonZh = "OCR_CONSENT_CANCELLED: 缺少单次屏幕识字授权，请重试",
+                errorCode = "OCR_CONSENT_CANCELLED",
+            )
+            reportOcrLaunchError(ocrMode, "OCR_CONSENT_CANCELLED: 缺少单次屏幕识字授权，请重试", "OCR_CONSENT_CANCELLED")
             return
         }
         val settings = SettingsStore(this).load()
@@ -657,11 +715,12 @@ class AgentForegroundService : Service() {
                 WeChatIsolationController.cancelOcrConsentSuspension()
                 throw ce
             } catch (t: Throwable) {
-                WeChatIsolationController.cancelOcrConsentSuspension()
-                val msg = WeChatPrivacySanitizer.redactStrictWeChatMessage(
-                    t.message?.takeIf { it.isNotBlank() } ?: "屏幕识字失败，请确认画面清晰后重试"
+                val (errCode, safeMsg) = classifySafeOcrFailure(t)
+                WeChatIsolationController.cancelOcrConsentSuspension(
+                    reasonZh = safeMsg,
+                    errorCode = errCode,
                 )
-                reportOcrLaunchError(ocrMode, msg)
+                reportOcrLaunchError(ocrMode, safeMsg, errCode)
             } finally {
                 // Drop elevated MediaProjection foreground type immediately once one-shot frame is disposed
                 val activeSettings = SettingsStore(this@AgentForegroundService).load()
@@ -720,7 +779,7 @@ class AgentForegroundService : Service() {
         AgentRuntime.log(if (isError) "ISO" else "BKF", safeMsg)
         val render = overlayCoordinator.onReceptionUpdate(
             title = "微信实时接待",
-            subtitle = safeMsg.take(36),
+            subtitle = safeMsg,
             showBackfillActions = true,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
         ) ?: return
@@ -1004,16 +1063,21 @@ class AgentForegroundService : Service() {
             LiveReceptionStatus.PAUSED -> "接待已暂停"
             LiveReceptionStatus.IDLE -> "微信实时接待"
         }
-        val subtitle = WeChatPrivacySanitizer.redactStrictWeChatMessage(res.messageZh).take(36)
+        val cleanMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(res.messageZh)
+        val subtitleInput = if (res.errorCode.isNotBlank() && !cleanMsg.startsWith("${res.errorCode}:")) {
+            "${res.errorCode}: $cleanMsg"
+        } else {
+            cleanMsg
+        }
         val render = overlayCoordinator.onReceptionUpdate(
             title = title,
-            subtitle = subtitle,
+            subtitle = subtitleInput,
             showBackfillActions = true,
             liveActive = active,
         ) ?: return
         mainHandler.post {
             applyOverlayRenderState(render)
-            updateNotif("$title • $subtitle".take(64))
+            updateNotif("$title • ${render.subtitle}".take(64))
         }
     }
 
@@ -1021,7 +1085,7 @@ class AgentForegroundService : Service() {
         val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(msg)
         val render = overlayCoordinator.onReceptionUpdate(
             title = "联系人核验",
-            subtitle = safeMsg.take(36),
+            subtitle = safeMsg,
             showBackfillActions = true,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
         ) ?: return
@@ -1531,6 +1595,9 @@ class AgentForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         runCatching { unregisterReceiver(screenLockReceiver) }
         stopLiveWatchLoop()
         WeChatIsolationController.setLiveStateListener(null)

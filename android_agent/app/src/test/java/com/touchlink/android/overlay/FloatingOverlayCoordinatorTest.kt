@@ -463,4 +463,81 @@ class FloatingOverlayCoordinatorTest {
         assertFalse(visible.get())
         assertEquals(listOf("hide", "draw", "capture_during_shutdown"), timeline)
     }
+
+    @Test
+    fun ocrCaptureErrorsRenderDistinguishableChinesePromptsAndNeverFallbackToMeTab() {
+        val coordinator = FloatingOverlayCoordinator()
+
+        val noFrame = coordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = "OCR_NO_FRAME: 未收到屏幕采集帧，请确认主微信画面可见后重试",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("未收到屏幕画面，请重试", noFrame.subtitle)
+
+        val blankFrame = coordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = "OCR_BLANK_FRAME: 采集到黑屏或空白画面，请确认主微信在前台后重试",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("画面黑屏或空白，请重试", blankFrame.subtitle)
+
+        val decodeFailed = coordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = "OCR_FRAME_DECODE_FAILED: 屏幕帧格式或缓冲区解码失败，请重试",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("屏幕帧解码失败，请重试", decodeFailed.subtitle)
+
+        val cancelled = coordinator.onReceptionUpdate(
+            title = "联系人核验",
+            subtitle = "OCR_CONSENT_CANCELLED: 用户取消单次屏幕识字授权，未核验主微信",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("已取消单次识别", cancelled.subtitle)
+
+        val projectionUnavailable = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "MEDIA_PROJECTION_UNAVAILABLE: 单次屏幕采集句柄获取失败，请重试",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("录屏授权初始化失败", projectionUnavailable.subtitle)
+
+        val recFailed = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "OCR_RECOGNITION_FAILED: 本机屏幕识字识别失败，请重试",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("本机识字失败，请重试", recFailed.subtitle)
+
+        val bareNoFrame = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "OCR_NO_FRAME",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("未收到屏幕画面，请重试", bareNoFrame.subtitle)
+
+        val bareBlank = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "OCR_BLANK_FRAME",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("画面黑屏或空白，请重试", bareBlank.subtitle)
+
+        val bareDecode = coordinator.onReceptionUpdate(
+            title = "微信实时接待",
+            subtitle = "OCR_FRAME_DECODE_FAILED",
+            showBackfillActions = true,
+            liveActive = false,
+        )!!
+        assertEquals("屏幕帧解码失败，请重试", bareDecode.subtitle)
+    }
 }

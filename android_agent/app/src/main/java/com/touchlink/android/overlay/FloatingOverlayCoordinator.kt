@@ -185,10 +185,12 @@ class FloatingOverlayCoordinator {
     }
 
     private fun mapKnownReceptionPrompt(code: String, body: String): String? {
+        OCR_CAPTURE_PROMPTS[code]?.let { return it }
+
         val isPrimaryUnverified =
             code == "WECHAT_PRIMARY_UNVERIFIED" ||
                 code.startsWith("WECHAT_PRIMARY_U") ||
-                (body.contains("主微信") && (
+                (code.isEmpty() && body.contains("主微信") && (
                     body.contains("尚未核验") ||
                         body.contains("未核验") ||
                         body.contains("已失效") ||
@@ -345,6 +347,17 @@ class FloatingOverlayCoordinator {
             "操作超时",
         )
 
+        private val OCR_CAPTURE_PROMPTS = mapOf(
+            "OCR_NO_FRAME" to "未收到屏幕画面，请重试",
+            "OCR_FRAME_TIMEOUT" to "未收到屏幕画面，请重试",
+            "OCR_BLANK_FRAME" to "画面黑屏或空白，请重试",
+            "OCR_FRAME_DECODE_FAILED" to "屏幕帧解码失败，请重试",
+            "OCR_CONSENT_CANCELLED" to "已取消单次识别",
+            "OCR_CONSENT_TIMEOUT" to "授权超时，请重试",
+            "MEDIA_PROJECTION_UNAVAILABLE" to "录屏授权初始化失败",
+            "OCR_RECOGNITION_FAILED" to "本机识字失败，请重试",
+        )
+
         private val BARE_CODE_HINTS = mapOf(
             "CONTACT_UNVERIFIED" to "请先核验联系人",
             "STABLE_CONTACT_UNVERIFIED" to "请先核验联系人",
@@ -374,8 +387,14 @@ class FloatingOverlayCoordinator {
             "IN_APP_ACCOUNT_SWITCHED" to "账号已切换，请重验",
             "IN_APP_ACCOUNT_SWITCH_UI" to "账号已切换，请重验",
             "ACCOUNT_SLOT_MISMATCH" to "账号已切换，请重验",
+            "OCR_NO_FRAME" to "未收到屏幕画面，请重试",
+            "OCR_FRAME_TIMEOUT" to "未收到屏幕画面，请重试",
+            "OCR_BLANK_FRAME" to "画面黑屏或空白，请重试",
+            "OCR_FRAME_DECODE_FAILED" to "屏幕帧解码失败，请重试",
             "OCR_CONSENT_CANCELLED" to "已取消单次识别",
             "OCR_CONSENT_TIMEOUT" to "授权超时，请重试",
+            "MEDIA_PROJECTION_UNAVAILABLE" to "录屏授权初始化失败",
+            "OCR_RECOGNITION_FAILED" to "本机识字失败，请重试",
             "OCR_LOW_CONFIDENCE" to "画面识别失败，请重试",
             "OCR_TEXT_EMPTY" to "画面识别失败，请重试",
             "WECHAT_ID_UNCONFIGURED" to "请先完善绑定配置",
