@@ -406,6 +406,16 @@ class FloatingOverlayCoordinator {
             "CONTACT_WECHAT_ID_MISMATCH" to "资料页微信号与目标不一致",
             "CONTACT_WECHAT_ID_INVALID" to "目标微信号格式无效",
             "CONTACT_IS_SELF_ACCOUNT" to "不可核验客服自身微信号",
+            "SCOPE_APP_SELECTOR_MISSING" to "请仅选主微信单应用",
+            "SINGLE_APP_SCOPE_UNCONFIRMED" to "请仅选主微信单应用",
+            "OCR_CONSENT_INSTANCE_BUSY" to "授权窗口忙，请重验",
+            "MULTI_WINDOW_OR_RESIZE_FORBIDDEN" to "禁止分屏或多窗调整",
+            "SHARED_TASK_NOT_VISIBLE" to "共享窗口已变化或中断",
+            "PROJECTION_STOPPED_OR_CHANGED" to "共享窗口已变化或中断",
+            "WINDOW_ID_CONTRADICTION" to "窗口顺序异常，请重验",
+            "CONTINUITY_CANCELLED" to "核验已取消，可重验",
+            "SESSION_EXPIRED" to "核验已过期，请重验",
+            "BINDING_VERSION_CHANGED" to "主号绑定已变更",
         )
 
         private val STACK_FRAME_REGEX = Regex("\\s+at\\s+[A-Za-z0-9_.$]+\\([^)]*\\).*", RegexOption.DOT_MATCHES_ALL)

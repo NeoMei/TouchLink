@@ -311,6 +311,18 @@ class AgentAccessibilityService : AccessibilityService() {
                 } else if (cls.isNotBlank() && !cls.startsWith("android.widget.") && !cls.startsWith("android.view.")) {
                     _currentActivity.value = cls
                 }
+                if (WeChatInAppAccountDetector.isWeChatPackage(pkg) &&
+                    !cloneOrChooserForScoped &&
+                    !WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(cls, emptyList())
+                ) {
+                    if (cls.isNotBlank() && !cls.startsWith("android.widget.") && !cls.startsWith("android.view.") && !cls.startsWith("androidx.")) {
+                        observedWeChatActivity = cls
+                        observedWeChatWindowId = event.windowId
+                    }
+                } else if (cloneOrChooserForScoped || (!hasWeChatVisible && fgDecision.source == WeChatWindowSource.NON_WECHAT && fgDecision.allowed)) {
+                    observedWeChatActivity = ""
+                    observedWeChatWindowId = -1
+                }
                 if (pkgChanged) {
                     if (!hasWeChatVisible && fgDecision.allowed) {
                         recordActionEvent(now, "WINDOW_STATE:$effectivePkg")
@@ -563,6 +575,25 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
+    @Volatile
+    private var observedWeChatActivity: String = ""
+
+    @Volatile
+    private var observedWeChatWindowId: Int = -1
+
+    fun clearObservedWeChatActivityForLock() {
+        observedWeChatActivity = ""
+        observedWeChatWindowId = -1
+    }
+
+    fun getObservedWeChatActivityForWindow(windowId: Int): String {
+        val tracked = observedWeChatActivity
+        if (tracked.isNotBlank() && (observedWeChatWindowId <= 0 || windowId <= 0 || observedWeChatWindowId == windowId)) {
+            return tracked
+        }
+        return _currentActivity.value
+    }
+
     data class OcrWindowPrecondition(
         val ok: Boolean,
         val pkg: String = "",
@@ -571,6 +602,8 @@ class AgentAccessibilityService : AccessibilityService() {
         val visibleWindows: List<VisibleWindowMeta> = emptyList(),
         val errorCode: String = "",
         val reasonZh: String = "",
+        val observedActivity: String = "",
+        val osWindowUserMatchPrimary: Boolean? = null,
     )
 
     private data class CollectedWindows(
@@ -898,6 +931,8 @@ class AgentAccessibilityService : AccessibilityService() {
                 pkg = fgPkg,
                 windowTitle = fgTitle,
                 windowId = fgWinId,
+                observedActivity = getObservedWeChatActivityForWindow(fgWinId),
+                osWindowUserMatchPrimary = null,
             )
         }
         val hasClone = metas.any { w ->
@@ -947,6 +982,8 @@ class AgentAccessibilityService : AccessibilityService() {
             windowTitle = single.windowTitle,
             windowId = single.windowId,
             visibleWindows = metas,
+            observedActivity = getObservedWeChatActivityForWindow(single.windowId),
+            osWindowUserMatchPrimary = single.osWindowUserMatchPrimary,
         )
     }
 

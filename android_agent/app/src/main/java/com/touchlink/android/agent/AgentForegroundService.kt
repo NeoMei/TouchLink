@@ -42,12 +42,16 @@ import com.touchlink.android.overlay.FloatingOverlayCoordinator
 import com.touchlink.android.overlay.FloatingOverlayRenderState
 import com.touchlink.android.wechat.ContactVerificationResult
 import com.touchlink.android.wechat.ContactVerificationRole
+import com.touchlink.android.wechat.ContinuitySessionConfig
 import com.touchlink.android.wechat.DefaultPrepareHostBridge
 import com.touchlink.android.wechat.LiveReceptionFlushCoordinator
 import com.touchlink.android.wechat.LiveReceptionStatus
+import com.touchlink.android.wechat.ScopedOcrCaptureConfig
+import com.touchlink.android.wechat.ScopedOcrCaptureSession
 import com.touchlink.android.wechat.WeChatPrivateChatPreparer
 import com.touchlink.android.wechat.LocalScreenOcrCapture
 import com.touchlink.android.wechat.OneShotOcrConsentActivity
+import com.touchlink.android.wechat.VerificationReceipt
 import com.touchlink.android.wechat.WeChatChatBackfillVerifier
 import com.touchlink.android.wechat.WeChatContactVerifyTargetHelper
 import com.touchlink.android.wechat.WeChatIsolationController
@@ -76,6 +80,7 @@ class AgentForegroundService : Service() {
         const val ACTION_RUN_ONESHOT_OCR_BACKFILL = "com.touchlink.android.ACTION_RUN_ONESHOT_OCR_BACKFILL"
         const val ACTION_START_CONTACT_VERIFY = "com.touchlink.android.ACTION_START_CONTACT_VERIFY"
         const val ACTION_STEP_CONTACT_VERIFY = "com.touchlink.android.ACTION_STEP_CONTACT_VERIFY"
+        const val ACTION_CANCEL_CONTACT_VERIFY = "com.touchlink.android.ACTION_CANCEL_CONTACT_VERIFY"
         const val ACTION_ENABLE_LIVE_RECEPTION = "com.touchlink.android.ACTION_ENABLE_LIVE_RECEPTION"
         const val ACTION_DISABLE_LIVE_RECEPTION = "com.touchlink.android.ACTION_DISABLE_LIVE_RECEPTION"
         const val ACTION_RETRY_LIVE_RECEPTION = "com.touchlink.android.ACTION_RETRY_LIVE_RECEPTION"
@@ -130,11 +135,19 @@ class AgentForegroundService : Service() {
     private lateinit var rpcDispatcher: RpcDispatcher
     private lateinit var wsClient: ServerWsClient
     private val llm = VisionLlmClient()
+    private val reportedContactVerificationIds = LinkedHashSet<String>()
+    private val verificationReportLock = Any()
+    private lateinit var scopedVerifyCoordinator: ScopedCustomerVerificationCoordinator
+
+    private fun hasActiveMediaProjection(): Boolean =
+        capture.isActive() || (::scopedVerifyCoordinator.isInitialized && scopedVerifyCoordinator.hasActiveCaptureSession())
 
     private val screenLockReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                AgentAccessibilityService.instance?.clearObservedWeChatActivityForLock()
                 WeChatIsolationController.onScreenLockedOrOff()
+                scopedVerifyCoordinator.onControllerInvalidated("SCREEN_LOCKED", "屏幕已锁定或熄屏，请解锁后重新核验")
                 stopLiveWatchLoop()
             }
         }
@@ -255,8 +268,89 @@ class AgentForegroundService : Service() {
         WeChatIsolationController.setNotificationForwarder { eventType, payload ->
             wsClient.pushEvent(eventType, payload)
         }
+        scopedVerifyCoordinator = ScopedCustomerVerificationCoordinator(
+            controller = WeChatIsolationController,
+            settingsProvider = { SettingsStore(this).load() },
+            a11yProvider = {
+                val svc = AgentAccessibilityService.instance
+                if (svc == null) {
+                    ScopedA11yVerifySnapshot(
+                        a11yEnabled = false,
+                        screenInteractive = false,
+                        unlocked = false,
+                        precondition = AgentAccessibilityService.OcrWindowPrecondition(
+                            ok = false,
+                            errorCode = "A11Y_DISABLED",
+                            reasonZh = "无障碍服务未开启",
+                        ),
+                    )
+                } else {
+                    ScopedA11yVerifySnapshot(
+                        a11yEnabled = true,
+                        screenInteractive = svc.isDeviceInteractiveAndUnlocked(),
+                        unlocked = svc.isDeviceInteractiveAndUnlocked(),
+                        precondition = svc.evaluateOcrWindowPrecondition(),
+                    )
+                }
+            },
+            launchScopedConsentActivity = { req ->
+                startActivity(OneShotOcrConsentActivity.createScopedLaunchIntent(this, req))
+            },
+            createCaptureSession = { grant, cfg ->
+                ScopedOcrCaptureSession.createAndroidSession(
+                    context = this,
+                    resultCode = grant.resultCode,
+                    projectionData = grant.projectionData,
+                    config = cfg,
+                    promptEvidence = grant.evidence,
+                    isDeviceLocked = {
+                        AgentAccessibilityService.instance?.isDeviceInteractiveAndUnlocked() != true
+                    },
+                )
+            },
+            buildSessionConfig = { grant ->
+                val dm = resources.displayMetrics
+                ScopedOcrCaptureConfig(
+                    flowId = grant.evidence.flowId,
+                    epoch = grant.evidence.epoch,
+                    subscriptionId = grant.evidence.subscriptionId,
+                    bindingVersion = grant.evidence.bindingVersion,
+                    widthPx = dm.widthPixels.coerceAtLeast(1),
+                    heightPx = dm.heightPixels.coerceAtLeast(1),
+                    densityDpi = dm.densityDpi.coerceAtLeast(120),
+                    ttlMs = ContinuitySessionConfig.DEFAULT_TTL_MS,
+                )
+            },
+            setMediaProjectionForeground = { enabled, statusText ->
+                val activeSettings = SettingsStore(this).load()
+                val fallbackText = statusText.ifBlank {
+                    if (AgentRuntime.remoteActive.value) "服务已连接 (${activeSettings.deviceId})" else "微信实时接待就绪"
+                }
+                startInForeground(
+                    content = fallbackText,
+                    withMediaProjection = enabled || capture.isActive(),
+                )
+            },
+            overlayGateProvider = { floatingBall },
+            onUiReceipt = { title, hint, _, _, toastText ->
+                val receipt = VerificationReceipt(title, hint)
+                AgentRuntime.recordVerificationReceipt(receipt)
+                reportVerifyOverlay(receipt.hint, receipt.title)
+                if (!toastText.isNullOrBlank()) {
+                    mainHandler.post {
+                        Toast.makeText(applicationContext, toastText, Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+        )
         WeChatIsolationController.setContactVerificationListener { res ->
             handleContactVerificationResult(res)
+        }
+        WeChatIsolationController.setScopedConsentResultListener { handle ->
+            scopedVerifyCoordinator.onScopedConsentResult(scope, handle)
+        }
+        WeChatIsolationController.setScopedContinuityInvalidationListener { code, reason ->
+            scopedVerifyCoordinator.onControllerInvalidated(code, reason)
         }
         WeChatIsolationController.setLiveStateListener { res ->
             reportLiveOverlay(res)
@@ -291,6 +385,10 @@ class AgentForegroundService : Service() {
             ACTION_RUN_ONESHOT_OCR_BACKFILL -> runOneShotOcrBackfill(intent)
             ACTION_START_CONTACT_VERIFY -> startContactVerificationFromIntent(intent)
             ACTION_STEP_CONTACT_VERIFY -> runContactVerificationStep()
+            ACTION_CANCEL_CONTACT_VERIFY -> scopedVerifyCoordinator.cancelOrInvalidate(
+                reasonCode = "CONTINUITY_CANCELLED",
+                reasonZh = "已取消客户连续核验，可重新发起核验",
+            )
             ACTION_ENABLE_LIVE_RECEPTION -> enableLiveReceptionFromUser()
             ACTION_DISABLE_LIVE_RECEPTION -> disableLiveReceptionFromUser()
             ACTION_RETRY_LIVE_RECEPTION -> {
@@ -331,7 +429,7 @@ class AgentForegroundService : Service() {
         AgentRuntime.setDevicePaused(false)
         startInForeground(
             content = "Server 托管待命 (${settings.deviceId})",
-            withMediaProjection = capture.isActive(),
+            withMediaProjection = hasActiveMediaProjection(),
         )
         AgentRuntime.setRemoteActive(true)
         AgentRuntime.setStatus("远程托管中 (${settings.deviceId})")
@@ -359,7 +457,7 @@ class AgentForegroundService : Service() {
         WeChatIsolationController.refreshSystemProbe(this)
         startInForeground(
             content = if (AgentRuntime.remoteActive.value) "服务已连接 · 微信实时接待就绪" else "微信实时接待悬浮条就绪",
-            withMediaProjection = capture.isActive(),
+            withMediaProjection = hasActiveMediaProjection(),
         )
         val verifiedLabel = if (AgentRuntime.wechatPrimaryVerified.value) {
             "主微信已核验 · 进目标私聊点核验"
@@ -876,6 +974,13 @@ class AgentForegroundService : Service() {
     }
 
     private fun startContactVerificationFromIntent(intent: Intent) {
+        scopedVerifyCoordinator.cancelOrInvalidate(
+            reasonCode = "CONTACT_VERIFICATION_SUPERSEDED",
+            reasonZh = "核验目标已更新，已结束旧连续核验",
+            clearPendingFlow = false,
+            notifyListener = false,
+            emitUi = false,
+        )
         val settings = SettingsStore(this).load()
         WeChatIsolationController.syncSettings(settings)
         WeChatIsolationController.refreshSystemProbe(this)
@@ -894,12 +999,17 @@ class AgentForegroundService : Service() {
         WeChatIsolationController.updateContactRuntimeState(res)
         startInForeground(
             content = if (AgentRuntime.remoteActive.value) "Server 托管 + 联系人核验就绪" else "微信联系人核验就绪",
-            withMediaProjection = capture.isActive(),
+            withMediaProjection = hasActiveMediaProjection(),
         )
         val label = if (launchSpec.role == ContactVerificationRole.MANAGER) "核验经理" else "核验客户"
+        val subtitle = if (WeChatIsolationController.evaluateContinuousCustomerOcrEligibility()) {
+            "去我页点核验 · 选主微信单应用(2分可取消)"
+        } else {
+            WeChatUiGuidance.verificationPrompt(res)
+        }
         val render = overlayCoordinator.onReceptionUpdate(
             title = label,
-            subtitle = WeChatUiGuidance.verificationPrompt(res),
+            subtitle = subtitle,
             showBackfillActions = true,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
             isShow = true,
@@ -917,16 +1027,35 @@ class AgentForegroundService : Service() {
         scope.launch {
             val svc = AgentAccessibilityService.instance
             if (svc == null) {
+                if (scopedVerifyCoordinator.isScopedRoundActive()) {
+                    scopedVerifyCoordinator.onControllerInvalidated("A11Y_DISABLED", "无障碍服务未开启")
+                    return@launch
+                }
                 val msg = "请先开启无障碍服务后再核验微信联系人"
                 AgentRuntime.setWechatContactVerifyStatus(msg)
                 showVerificationReceipt("blocked", "A11Y_DISABLED")
                 return@launch
             }
             if (!svc.isDeviceInteractiveAndUnlocked()) {
+                if (scopedVerifyCoordinator.isScopedRoundActive()) {
+                    scopedVerifyCoordinator.onControllerInvalidated("SCREEN_LOCKED", "屏幕已锁定或熄屏")
+                    return@launch
+                }
                 val msg = "SCREEN_LOCKED: 屏幕已锁定或熄屏，请解锁后重试"
                 AgentRuntime.setWechatContactVerifyStatus(msg)
                 showVerificationReceipt("blocked", "SCREEN_LOCKED")
                 return@launch
+            }
+            if (scopedVerifyCoordinator.isScopedRoundActive()) {
+                val snap = ScopedA11yVerifySnapshot(
+                    a11yEnabled = true,
+                    screenInteractive = true,
+                    unlocked = true,
+                    precondition = svc.evaluateOcrWindowPrecondition(),
+                )
+                if (scopedVerifyCoordinator.handleVerifyTap(scope, snap, needsOcr = true) == VerifyTapDispatchOutcome.HANDLED) {
+                    return@launch
+                }
             }
             val (windowInput, decision) = svc.captureRawWeChatTreeForUserBackfill()
             if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg)) {
@@ -943,6 +1072,17 @@ class AgentForegroundService : Service() {
                 return@launch
             }
             val needsOcr = WeChatIsolationController.needsVerificationOcr(windowInput, decision)
+            if (needsOcr && WeChatIsolationController.evaluateContinuousCustomerOcrEligibility(nowMs = windowInput.nowMs)) {
+                val snap = ScopedA11yVerifySnapshot(
+                    a11yEnabled = true,
+                    screenInteractive = true,
+                    unlocked = true,
+                    precondition = svc.evaluateOcrWindowPrecondition(),
+                )
+                if (scopedVerifyCoordinator.handleVerifyTap(scope, snap, needsOcr = true) == VerifyTapDispatchOutcome.HANDLED) {
+                    return@launch
+                }
+            }
             if (!decision.allowed && !needsOcr) {
                 reportOcrLaunchError("verify_step", decision.reasonZh, decision.errorCode)
                 return@launch
@@ -964,6 +1104,23 @@ class AgentForegroundService : Service() {
         }
     }
 
+    private fun markContactVerificationReported(verificationId: String): Boolean {
+        val cleanId = verificationId.trim()
+        if (cleanId.isEmpty()) return false
+        return synchronized(verificationReportLock) {
+            if (cleanId in reportedContactVerificationIds) {
+                false
+            } else {
+                reportedContactVerificationIds.add(cleanId)
+                while (reportedContactVerificationIds.size > 16) {
+                    val first = reportedContactVerificationIds.firstOrNull() ?: break
+                    reportedContactVerificationIds.remove(first)
+                }
+                true
+            }
+        }
+    }
+
     private fun handleContactVerificationResult(res: ContactVerificationResult) {
         val payload = res.eventPayload
         if (!res.ok || payload == null) {
@@ -973,6 +1130,10 @@ class AgentForegroundService : Service() {
             return
         }
         val sess = res.session ?: return
+        if (!markContactVerificationReported(sess.verificationId)) {
+            AgentRuntime.log("VFY", "duplicate_contact_verified_ignored")
+            return
+        }
         showVerificationReceipt("verified", "")
         val originSub = sess.subscriptionId.trim()
         val originVer = sess.bindingVersion?.takeIf { it > 0 }
@@ -1287,6 +1448,10 @@ class AgentForegroundService : Service() {
     private fun handleEmergencyStop(reason: String) {
         loopJob?.cancel()
         loopJob = null
+        scopedVerifyCoordinator.cancelOrInvalidate(
+            reasonCode = "CONTINUITY_CANCELLED",
+            reasonZh = reason,
+        )
         AgentRuntime.setDevicePaused(true)
         rpcDispatcher.cancelActiveWork(reason)
         wsClient.pushEvent(
@@ -1605,6 +1770,11 @@ class AgentForegroundService : Service() {
     private fun closeFullSession(reason: String) {
         loopJob?.cancel()
         loopJob = null
+        scopedVerifyCoordinator.cancelOrInvalidate(
+            reasonCode = "CONTINUITY_CANCELLED",
+            reasonZh = reason,
+            emitUi = false,
+        )
         stopLiveWatchLoop()
         WeChatIsolationController.disableLiveReception(reason)
         wsClient.stop(reason)
@@ -1708,7 +1878,10 @@ class AgentForegroundService : Service() {
             activeInstance = null
         }
         runCatching { unregisterReceiver(screenLockReceiver) }
+        scopedVerifyCoordinator.shutdown()
         stopLiveWatchLoop()
+        WeChatIsolationController.setScopedConsentResultListener(null)
+        WeChatIsolationController.setScopedContinuityInvalidationListener(null)
         WeChatIsolationController.setLiveStateListener(null)
         WeChatIsolationController.setContactVerificationListener(null)
         AgentAccessibilityService.eventListener = null

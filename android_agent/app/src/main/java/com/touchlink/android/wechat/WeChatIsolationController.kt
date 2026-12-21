@@ -46,6 +46,9 @@ object WeChatIsolationController {
     @Volatile
     private var scopedConsentResultListener: ((ScopedConsentClaimHandle) -> Unit)? = null
 
+    @Volatile
+    private var scopedContinuityInvalidationListener: ((code: String, reasonZh: String) -> Unit)? = null
+
     internal val scopedConsentManager = ScopedConsentPromptSessionManager()
 
     @Volatile
@@ -302,6 +305,32 @@ object WeChatIsolationController {
     internal fun setScopedConsentResultListener(listener: ((ScopedConsentClaimHandle) -> Unit)?) {
         scopedConsentResultListener = listener
     }
+
+    internal fun setScopedContinuityInvalidationListener(listener: ((code: String, reasonZh: String) -> Unit)?) {
+        scopedContinuityInvalidationListener = listener
+    }
+
+    internal fun evaluateContinuousCustomerOcrEligibility(
+        apiLevel: Int = Build.VERSION.SDK_INT,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = synchronized(managedLock) {
+        if (apiLevel < ScopedMediaProjectionConsentHelper.MIN_SCOPED_API_LEVEL) {
+            return@synchronized false
+        }
+        if (engine.hasActiveContinuityVerification()) {
+            return@synchronized true
+        }
+        if (validateManagedPrimaryForContinuityLocked(deviceId = null) != null) {
+            return@synchronized false
+        }
+        val meta = engine.currentPendingVerificationFlowMeta(nowMs) ?: return@synchronized false
+        !meta.expired &&
+            meta.role == ContactVerificationRole.CUSTOMER &&
+            WeChatInAppAccountDetector.isValidFullWechatId(meta.expectedStableContactId)
+    }
+
+    internal fun validateManagedPrimaryForContinuity(deviceId: String? = null): Pair<String, String>? =
+        synchronized(managedLock) { validateManagedPrimaryForContinuityLocked(deviceId) }
 
     internal fun beginScopedConsentPrompt(
         flowId: String,
@@ -1562,6 +1591,7 @@ object WeChatIsolationController {
             liveStateListener?.invoke(resToPublish)
             AgentRuntime.log("LIVE", "屏幕已锁定或熄屏，已暂停实时接待并销毁会话凭证")
         }
+        scopedContinuityInvalidationListener?.invoke("SCREEN_LOCKED", "屏幕已锁定或熄屏，请解锁后重新核验")
     }
 
     fun onWeChatScroll(scrolledUp: Boolean) {
@@ -1717,6 +1747,9 @@ object WeChatIsolationController {
         }
         engine.updateConfig(effectiveConfigLocked(effectiveSettings))
         refreshSensitiveContextLocked(effectiveSettings)
+        if (wasActive) {
+            scopedContinuityInvalidationListener?.invoke("MANAGED_PROFILE_REQUIRED", reasonZh)
+        }
         return wasActive
     }
 
@@ -1739,8 +1772,11 @@ object WeChatIsolationController {
     fun invalidateIssuedWeChatIdentity(
         reasonZh: String = "主微信核验身份已失效，请重新核验",
         errorCode: String = "WECHAT_PRIMARY_UNVERIFIED",
-    ) = synchronized(managedLock) {
-        invalidateIssuedPersonalIdentityLocked(reasonZh, errorCode)
+    ) {
+        synchronized(managedLock) {
+            invalidateIssuedPersonalIdentityLocked(reasonZh, errorCode)
+        }
+        scopedContinuityInvalidationListener?.invoke(errorCode, reasonZh)
     }
 
     private fun invalidateIssuedPersonalIdentityLocked(
@@ -1877,18 +1913,23 @@ object WeChatIsolationController {
         )
     }
 
-    fun syncSettings(settings: AgentSettings) = synchronized(managedLock) {
-        syncSettingsLocked(settings)
+    fun syncSettings(settings: AgentSettings) {
+        val invalidated = synchronized(managedLock) {
+            syncSettingsLocked(settings)
+        }
+        if (invalidated) {
+            scopedContinuityInvalidationListener?.invoke("WECHAT_CONFIG_CHANGED", "主微信配置已变更，请重新发起核验")
+        }
     }
 
-    private fun syncSettingsLocked(settings: AgentSettings) {
+    private fun syncSettingsLocked(settings: AgentSettings): Boolean {
         lastManualSettings = settings
         val managed = activeManagedProfile
         if (managed.active &&
             (settings.deviceId.trim() != managed.deviceId || settings.deviceToken.isBlank())
         ) {
             clearManagedProfileLocked("设备已更换或认证已失效，已清除受管配置并停止旧核验", settings)
-            return
+            return true
         }
         val invalidated = engine.updateConfig(effectiveConfigLocked(settings))
         refreshSensitiveContextLocked(settings)
@@ -1903,6 +1944,7 @@ object WeChatIsolationController {
                 liveStateListener?.invoke(res)
             }
         }
+        return invalidated
     }
 
     fun refreshSystemProbe(context: Context): ProfileProbeSnapshot {

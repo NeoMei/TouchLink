@@ -2744,6 +2744,25 @@ class WeChatGuardEngine(
         pendingVerificationFlow?.flowId.orEmpty()
     }
 
+    internal data class PendingVerificationFlowMeta(
+        val flowId: String,
+        val role: ContactVerificationRole,
+        val expectedStableContactId: String,
+        val expired: Boolean,
+    )
+
+    internal fun currentPendingVerificationFlowMeta(
+        nowMs: Long = System.currentTimeMillis(),
+    ): PendingVerificationFlowMeta? = synchronized(lock) {
+        val flow = pendingVerificationFlow ?: return@synchronized null
+        PendingVerificationFlowMeta(
+            flowId = flow.flowId,
+            role = flow.role,
+            expectedStableContactId = flow.expectedStableContactId.trim(),
+            expired = isPendingVerificationFlowExpiredLocked(flow, nowMs),
+        )
+    }
+
     fun currentContactVerificationEpoch(): Long = synchronized(lock) {
         contactVerificationEpoch
     }
