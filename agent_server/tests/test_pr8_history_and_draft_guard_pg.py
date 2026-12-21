@@ -1031,7 +1031,7 @@ async def test_operator_receipt_unsent_draft_aborts_conservatively_with_identity
         for _ in range(100):
             await asyncio.sleep(0.1)
             msgs_resp = (await c.get("/api/v1/services/wechat-cs/operator-relay/messages", headers=mcp_hdr)).json()["items"]
-            if any(m["source_msg_id"] == fwd_src_id for m in msgs_resp):
+            if any(m["source_msg_id"] == fwd_src_id and m["delivery_status"] != "pending_delivery" for m in msgs_resp):
                 break
         msgs_resp = (await c.get("/api/v1/services/wechat-cs/operator-relay/messages", headers=mcp_hdr)).json()["items"]
         fwd_msg = next(m for m in msgs_resp if m["source_msg_id"] == fwd_src_id)
@@ -1925,7 +1925,7 @@ async def test_operator_receipt_pre_tap_readback_shifted_send_pairing_and_histor
                         ).order_by(WeChatCsOperatorMessage.created_at.desc()).limit(1)
                     )
                 ).scalar_one_or_none()
-                if rcpt_row is not None:
+                if rcpt_row is not None and rcpt_row.delivery_status != "pending_delivery":
                     break
         assert rcpt_row is not None
         assert rcpt_row.delivery_status == "needs_review"
