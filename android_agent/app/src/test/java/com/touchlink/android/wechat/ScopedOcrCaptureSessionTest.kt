@@ -24,11 +24,18 @@ class ScopedOcrCaptureSessionTest {
         var releasedCount = 0
         var attachCount = 0
         var currentlyAttached = false
-        val scriptedAcquisitions = ArrayDeque<suspend (minTsNs: Long, shouldAbort: () -> String?) -> ScopedFrameAcquisition>()
+        var decodedAttemptCount = 0
+        var discardedBeforeVisibility = 0
+        val scriptedAcquisitions = ArrayDeque<suspend (
+            canAcceptFrames: () -> Boolean,
+            minAcceptedNs: () -> Long,
+            shouldAbort: () -> String?,
+        ) -> ScopedFrameAcquisition>()
 
         override suspend fun acquireOneFreshFrame(
             timeoutMs: Long,
-            minFrameTimestampNs: Long,
+            canAcceptFrames: () -> Boolean,
+            minAcceptedFrameNs: () -> Long,
             shouldAbort: () -> String?,
         ): ScopedFrameAcquisition {
             attachCount++
@@ -37,20 +44,26 @@ class ScopedOcrCaptureSessionTest {
                 val script = if (scriptedAcquisitions.isNotEmpty()) {
                     scriptedAcquisitions.removeFirst()
                 } else {
-                    { ts, _ ->
-                        ScopedFrameAcquisition(
-                            frame = ScopedDecodedFrame(
-                                width = 1080,
-                                height = 2400,
-                                pixels = IntArray(64) { 0xFF112233.toInt() },
-                                timestampNs = ts + 5_000_000L,
-                            ),
-                            availableFrames = 1,
-                            decodedFrames = 1,
-                        )
+                    { canAccept, minTs, _ ->
+                        if (!canAccept()) {
+                            discardedBeforeVisibility++
+                            ScopedFrameAcquisition(null, "SCOPE_VISIBILITY_FEEDBACK_MISSING", discardedStaleFrames = 1)
+                        } else {
+                            decodedAttemptCount++
+                            ScopedFrameAcquisition(
+                                frame = ScopedDecodedFrame(
+                                    width = 1080,
+                                    height = 2400,
+                                    pixels = IntArray(64) { 0xFF112233.toInt() },
+                                    timestampNs = minTs() + 5_000_000L,
+                                ),
+                                availableFrames = 1,
+                                decodedFrames = 1,
+                            )
+                        }
                     }
                 }
-                script(minFrameTimestampNs, shouldAbort)
+                script(canAcceptFrames, minAcceptedFrameNs, shouldAbort)
             } finally {
                 currentlyAttached = false
             }
@@ -153,8 +166,10 @@ class ScopedOcrCaptureSessionTest {
         assertTrue(session.hasPositiveScopeProof())
 
         // Script first step: receives a stale frame timestamp (< triggerNs) followed by a fresh frame
-        fakeBackend.scriptedAcquisitions.addLast { minTsNs, _ ->
+        fakeBackend.scriptedAcquisitions.addLast { canAccept, minTs, _ ->
+            assertTrue(canAccept())
             overlayHiddenDuringAcquire = overlayHiddenDuringCapture
+            val minTsNs = minTs()
             val staleFrameTs = minTsNs - 10_000L
             assertTrue(staleFrameTs < minTsNs)
             ScopedFrameAcquisition(
@@ -233,8 +248,9 @@ class ScopedOcrCaptureSessionTest {
             assertEquals("SCOPE_CONSENT_EVIDENCE_MISSING", ex.errorCode)
         }
 
-        // 4. Resize callback alone or missing onCapturedContentVisibilityChanged MUST NEVER attach surface
+        // 4. Resize callback alone or missing visibility callback MUST NEVER decode or recognize, and close is idempotent
         lateinit var backend: FakeProjectionBackend
+        var ocrInvoked = false
         val session = ScopedOcrCaptureSession(
             config = validConfig(),
             promptEvidence = buildValidEvidence(10_000L),
@@ -242,7 +258,7 @@ class ScopedOcrCaptureSessionTest {
             clockMs = { 11_000L },
             nanoClock = { 1_000_000L },
             backendFactory = { FakeProjectionBackend(it).also { b -> backend = b } },
-            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+            frameRecognizer = { _, _ -> ocrInvoked = true; fakeSampleBlocks() },
         )
         backend.callbacks.onCapturedContentResize(1080, 2400)
         assertFalse(session.hasPositiveScopeProof())
@@ -252,7 +268,12 @@ class ScopedOcrCaptureSessionTest {
         } catch (ex: LocalScreenOcrCapture.OcrCaptureException) {
             assertEquals("SCOPE_VISIBILITY_FEEDBACK_MISSING", ex.errorCode)
         }
-        assertEquals(0, backend.attachCount) // Never attached surface without visibility feedback
+        assertFalse(ocrInvoked)
+        assertEquals(0, backend.decodedAttemptCount)
+        assertFalse(backend.currentlyAttached)
+        session.close()
+        session.close()
+        assertEquals(1, backend.releasedCount)
     }
 
     @Test
@@ -309,10 +330,10 @@ class ScopedOcrCaptureSessionTest {
             },
         )
         b3.callbacks.onCapturedContentVisibilityChanged(true)
-        b3.scriptedAcquisitions.addLast { ts, _ ->
+        b3.scriptedAcquisitions.addLast { _, minTs, _ ->
             gate.await()
             ScopedFrameAcquisition(
-                frame = ScopedDecodedFrame(1080, 2400, IntArray(16) { 0xFF223344.toInt() }, ts + 10L),
+                frame = ScopedDecodedFrame(1080, 2400, IntArray(16) { 0xFF223344.toInt() }, minTs() + 10L),
                 availableFrames = 1,
                 decodedFrames = 1,
             )
@@ -341,7 +362,7 @@ class ScopedOcrCaptureSessionTest {
 
         // 4. Cancellation during acquisition safely detaches surface
         val cancelGate = CompletableDeferred<Unit>()
-        b3.scriptedAcquisitions.addLast { _, _ ->
+        b3.scriptedAcquisitions.addLast { _, _, _ ->
             cancelGate.await()
             ScopedFrameAcquisition(null, "CANCELLED")
         }
@@ -528,5 +549,75 @@ class ScopedOcrCaptureSessionTest {
         )
         assertEquals(1, raceBackend.releasedCount)
         assertFalse(raceSession.isActive(20_000L))
+    }
+
+    @Test
+    fun `awaits first visibility callback after attach discards pre-callback frames and handles close race`() = runBlocking {
+        // 1. Visibility callback fires ONLY AFTER first surface attach: pre-callback frames are discarded without decode/OCR
+        var nanoNow = 2_000_000_000L
+        lateinit var bFirst: FakeProjectionBackend
+        var ocrCount = 0
+        val sFirst = ScopedOcrCaptureSession(
+            config = validConfig(),
+            promptEvidence = buildValidEvidence(),
+            isDeviceLocked = { false },
+            clockMs = { 20_000L },
+            nanoClock = { nanoNow },
+            backendFactory = { FakeProjectionBackend(it).also { b -> bFirst = b } },
+            frameRecognizer = { frame, _ ->
+                ocrCount++
+                assertTrue(frame.timestampNs > 2_010_000_000L)
+                fakeSampleBlocks()
+            },
+        )
+        assertFalse(sFirst.hasPositiveScopeProof())
+        bFirst.scriptedAcquisitions.addLast { canAccept, minTs, _ ->
+            // Frame arrives before visibility callback -> must NOT decode
+            assertFalse(canAccept())
+            nanoNow += 10_000_000L // 2_010_000_000L
+            bFirst.callbacks.onCapturedContentVisibilityChanged(true)
+            assertTrue(canAccept())
+            val cutoff = minTs()
+            assertEquals(nanoNow, cutoff)
+            // Frame strictly after visibility callback is accepted
+            ScopedFrameAcquisition(
+                frame = ScopedDecodedFrame(1080, 2400, IntArray(16) { 0xFF112233.toInt() }, cutoff + 5_000_000L),
+                availableFrames = 1,
+                decodedFrames = 1,
+                discardedStaleFrames = 1,
+            )
+        }
+        val res = sFirst.captureAndRecognizeStep()
+        assertEquals(2, res.size)
+        assertEquals(1, ocrCount)
+        assertTrue(sFirst.hasPositiveScopeProof())
+        assertEquals(1, sFirst.statusSnapshot(20_100L).discardedStaleFrames)
+        sFirst.close()
+        assertEquals(1, bFirst.releasedCount)
+
+        // 2. Concurrent close() while awaiting first visibility callback on attached surface aborts cleanly & releases once
+        lateinit var bRace: FakeProjectionBackend
+        val attachEntered = CompletableDeferred<Unit>()
+        val sRace = ScopedOcrCaptureSession(
+            config = validConfig(),
+            promptEvidence = buildValidEvidence(),
+            isDeviceLocked = { false },
+            clockMs = { 20_000L },
+            nanoClock = { 3_000_000_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b -> bRace = b } },
+            frameRecognizer = { _, _ -> fail("Must not invoke OCR when closed while awaiting visibility"); emptyList() },
+        )
+        bRace.scriptedAcquisitions.addLast { _, _, shouldAbort ->
+            attachEntered.complete(Unit)
+            while (shouldAbort() == null) delay(5L)
+            ScopedFrameAcquisition(null, shouldAbort() ?: "SESSION_CLOSED")
+        }
+        val job = async { runCatching { sRace.captureAndRecognizeStep() }.exceptionOrNull() }
+        attachEntered.await()
+        sRace.close("USER_CANCELLED")
+        val err = job.await() as? LocalScreenOcrCapture.OcrCaptureException
+        assertEquals("USER_CANCELLED", err?.errorCode)
+        assertFalse(bRace.currentlyAttached)
+        assertEquals(1, bRace.releasedCount)
     }
 }
