@@ -25,6 +25,7 @@ from app.db.models import (
     WeChatCsCustomer,
     WeChatCsEventLog,
     WeChatCsInboundEvent,
+    WeChatCsOperatorMessage,
     WeChatCsRelaySession,
     utcnow,
 )
@@ -76,6 +77,10 @@ class _CancelSimPhone:
         self._pending_search_query = ""
         self.chat_inputs: dict[tuple[str, str], str] = {}
         self.rpc_count = 0
+        self.send_tap_count = 0
+        self.sent_records: list[tuple[str, str, str]] = []
+        self.send_tap_started: asyncio.Event | None = None
+        self.allow_send_tap_finish: asyncio.Event | None = None
 
     async def connect(self) -> dict[str, Any]:
         self.ws = await websockets.connect(
@@ -169,8 +174,15 @@ class _CancelSimPhone:
                     self.stage = "chat"
                     await self.ws.send(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"ok": True}}))
                 elif self.stage == "chat" and x >= 750 and y >= 850:
+                    self.send_tap_count += 1
+                    if self.send_tap_started is not None:
+                        self.send_tap_started.set()
+                    if self.allow_send_tap_finish is not None:
+                        await self.allow_send_tap_finish.wait()
                     chat_key = (self.active_chat_title, self.active_verified_stable_id)
                     sent_text = self.chat_inputs.pop(chat_key, "")
+                    if sent_text:
+                        self.sent_records.append((self.active_chat_title, self.active_verified_stable_id, sent_text))
                     obs_nodes = [
                         {"cls": "android.widget.TextView", "text": "返回", "desc": "返回", "bounds": [20, 40, 120, 110]},
                         {"cls": "android.widget.TextView", "text": self.active_chat_title, "bounds": [300, 40, 700, 110]},
@@ -1275,3 +1287,448 @@ async def test_cancel_pending_same_name_guards_versions_notices_idempotency_and_
         },
     )
     assert cancel_rebound.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_inflight_notice_reservation_blocks_cancel_and_padded_handle_pg(pg_cancel_env):
+    from app.services.wechat_operator_relay import _locked_subscription_session
+
+    c: httpx.AsyncClient = pg_cancel_env["client"]
+    hdr = pg_cancel_env["hdr"]
+    mcp_hdr = pg_cancel_env["mcp_hdr"]
+    sub_id = pg_cancel_env["sub_id"]
+    db = pg_cancel_env["db"]
+
+    await c.put(
+        "/api/v1/services/wechat-cs/operator-relay/config",
+        headers=hdr,
+        json={"subscription_id": sub_id, "enabled": True, "allow_simulated_identity": False},
+    )
+
+    phone = _CancelSimPhone(pg_cancel_env["ws_url"], "dev-cnl-old-01", pg_cancel_env["tok_old"])
+    await phone.connect()
+    try:
+        bv, rbv, _ = await _bind_operator_and_verify_login(
+            c,
+            mcp_hdr,
+            sub_id,
+            phone,
+            operator_wxid="wxid_mgr_reserve",
+            dedupe_suffix="reserve_v1",
+        )
+        await _verify_customer(phone, name="王五", stable_id="wxid_ww_reserve", dedupe="ctv_ww_reserve")
+        await _verify_customer(phone, name="周七", stable_id="wxid_zq_reserve", dedupe="ctv_zq_reserve")
+        await _verify_customer(phone, name="孙八", stable_id="wxid_sb_reserve", dedupe="ctv_sb_reserve")
+        await _verify_customer(phone, name="钱九", stable_id="wxid_qj_reserve", dedupe="ctv_qj_reserve")
+        await _verify_customer(phone, name="吴十", stable_id="wxid_ws_reserve", dedupe="ctv_ws_reserve")
+
+        # 1. In-flight notice send RPC hung -> DB already holds single pending_delivery row, cancel-pending gets 409
+        issue_r1 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/issue",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "customer_ref": "stable:wxid_ww_reserve",
+                "client_request_id": "issue_ww_reserve_1",
+                "pause_customer": True,
+                "expected_binding_version": bv,
+                "expected_device_id": "dev-cnl-old-01",
+                "expected_relay_binding_version": rbv,
+            },
+        )
+        assert issue_r1.status_code == 201, issue_r1.text
+        h1 = issue_r1.json()["handle"]
+        hc1 = h1["handle_code"]
+
+        phone.send_tap_count = 0
+        phone.sent_records.clear()
+        phone.send_tap_started = asyncio.Event()
+        phone.allow_send_tap_finish = asyncio.Event()
+
+        notice_task = asyncio.create_task(
+            c.post(
+                "/api/v1/services/wechat-cs/operator-relay/notices",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "kind": "handoff_notice",
+                    "handle_code": hc1,
+                    "text": f"客户王五待接管 {hc1}",
+                    "client_request_id": "notice_inflight_1",
+                    "deliver_to_device": True,
+                },
+            )
+        )
+        await asyncio.wait_for(phone.send_tap_started.wait(), timeout=15.0)
+
+        # Verify reserved pending_delivery row exists while send RPC is hung
+        async with db.session_factory() as session:
+            inflight_rows = (
+                await session.execute(
+                    select(WeChatCsOperatorMessage).where(
+                        WeChatCsOperatorMessage.subscription_id == sub_id,
+                        WeChatCsOperatorMessage.direction == "outbound",
+                        WeChatCsOperatorMessage.source_msg_id == "notice_inflight_1",
+                    )
+                )
+            ).scalars().all()
+            assert len(inflight_rows) == 1
+            reserved_id = inflight_rows[0].id
+            assert inflight_rows[0].handle_code == hc1
+            assert inflight_rows[0].delivery_status == "pending_delivery"
+
+        # Cancel-pending during hung RPC MUST return 409 and leave customer paused
+        cancel_during_hang = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/cancel-pending",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "handle_code": hc1,
+                "client_request_id": "issue_ww_reserve_1",
+                "customer_ref": "stable:wxid_ww_reserve",
+                "expected_device_id": "dev-cnl-old-01",
+                "expected_binding_version": bv,
+                "expected_relay_binding_version": rbv,
+                "expected_takeover_version": h1["takeover_version"],
+            },
+        )
+        assert cancel_during_hang.status_code == 409, cancel_during_hang.text
+        assert "NOTICE_ALREADY_SENT" in cancel_during_hang.text
+        async with db.session_factory() as session:
+            cust1 = await session.get(WeChatCsCustomer, h1["customer_id"])
+            sess1 = await session.get(WeChatCsRelaySession, h1["id"])
+            assert cust1 is not None and cust1.human_takeover is True
+            assert sess1 is not None and sess1.status == "pending_takeover"
+
+        # Release hung RPC -> notice completes cleanly, updates same unique row to ui_displayed
+        phone.allow_send_tap_finish.set()
+        notice_resp = await notice_task
+        assert notice_resp.status_code == 200, notice_resp.text
+        n_body = notice_resp.json()
+        assert n_body["ok"] is True
+        assert n_body["id"] == reserved_id
+        assert n_body["delivery_status"] == "ui_displayed"
+        assert n_body["handle_code"] == hc1
+        assert phone.send_tap_count == 1
+        assert len(phone.sent_records) == 1
+
+        async with db.session_factory() as session:
+            final_rows = (
+                await session.execute(
+                    select(WeChatCsOperatorMessage).where(
+                        WeChatCsOperatorMessage.subscription_id == sub_id,
+                        WeChatCsOperatorMessage.direction == "outbound",
+                        WeChatCsOperatorMessage.source_msg_id == "notice_inflight_1",
+                    )
+                )
+            ).scalars().all()
+            assert len(final_rows) == 1
+            assert final_rows[0].id == reserved_id
+            assert final_rows[0].delivery_status == "ui_displayed"
+
+        # Idempotent retry does not trigger another device send
+        rpc_before_replay = phone.rpc_count
+        replay_resp = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/notices",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "kind": "handoff_notice",
+                "handle_code": hc1,
+                "text": f"客户王五待接管 {hc1}",
+                "client_request_id": "notice_inflight_1",
+                "deliver_to_device": True,
+            },
+        )
+        assert replay_resp.status_code == 200
+        assert replay_resp.json()["idempotent_replay"] is True
+        assert replay_resp.json()["delivery_status"] == "ui_displayed"
+        assert phone.rpc_count == rpc_before_replay
+
+        # 2. Existing pending_delivery row in DB (e.g. after server restart) prevents duplicate dispatch on retry
+        async with db.session_factory() as session:
+            pending_row = WeChatCsOperatorMessage(
+                subscription_id=sub_id,
+                user_id=pg_cancel_env["user_id"],
+                direction="outbound",
+                operator_id="",
+                handle_code=hc1,
+                source_msg_id="notice_pending_restart_1",
+                message_digest="digest_restart",
+                content_text="重启恢复幂等",
+                delivery_status="pending_delivery",
+                meta_json={"error_code": "", "deliver_to_device": True},
+            )
+            session.add(pending_row)
+            await session.commit()
+
+        rpc_before_pending_retry = phone.rpc_count
+        pending_retry = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/notices",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "kind": "handoff_notice",
+                "handle_code": hc1,
+                "text": "重启恢复幂等",
+                "client_request_id": "notice_pending_restart_1",
+                "deliver_to_device": True,
+            },
+        )
+        assert pending_retry.status_code == 200
+        assert pending_retry.json()["idempotent_replay"] is True
+        assert pending_retry.json()["delivery_status"] == "pending_delivery"
+        assert phone.rpc_count == rpc_before_pending_retry
+
+        # 3. Cancellation winning lock BEFORE notices -> notices blocked with 409, zero RPCs, zero rows
+        phone.send_tap_started = None
+        phone.allow_send_tap_finish = None
+        issue_r2 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/issue",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "customer_ref": "stable:wxid_zq_reserve",
+                "client_request_id": "issue_zq_reserve_2",
+                "pause_customer": True,
+                "expected_binding_version": bv,
+                "expected_device_id": "dev-cnl-old-01",
+                "expected_relay_binding_version": rbv,
+            },
+        )
+        assert issue_r2.status_code == 201
+        h2 = issue_r2.json()["handle"]
+        hc2 = h2["handle_code"]
+        rpc_before_cancel_win = phone.rpc_count
+
+        lock_entered = asyncio.Event()
+        release_lock = asyncio.Event()
+
+        async def _hold_sub_lock():
+            async with _locked_subscription_session(db, sub_id) as (session, _sub):
+                lock_entered.set()
+                await release_lock.wait()
+
+        holder_task = asyncio.create_task(_hold_sub_lock())
+        await asyncio.wait_for(lock_entered.wait(), timeout=5.0)
+        waiting_notice = asyncio.create_task(
+            c.post(
+                "/api/v1/services/wechat-cs/operator-relay/notices",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "kind": "handoff_notice",
+                    "handle_code": hc2,
+                    "text": f"应被撤销拦截 {hc2}",
+                    "client_request_id": "notice_blocked_by_cancel_1",
+                    "deliver_to_device": True,
+                },
+            )
+        )
+        await asyncio.sleep(0.2)
+        cancel_first = asyncio.create_task(
+            c.post(
+                "/api/v1/services/wechat-cs/operator-relay/handles/cancel-pending",
+                headers=mcp_hdr,
+                json={
+                    "subscription_id": sub_id,
+                    "handle_code": hc2,
+                    "client_request_id": "issue_zq_reserve_2",
+                    "customer_ref": "stable:wxid_zq_reserve",
+                    "expected_device_id": "dev-cnl-old-01",
+                    "expected_binding_version": bv,
+                    "expected_relay_binding_version": rbv,
+                    "expected_takeover_version": h2["takeover_version"],
+                },
+            )
+        )
+        await asyncio.sleep(0.1)
+        release_lock.set()
+        await holder_task
+        res_cnl, res_ntc = await asyncio.gather(cancel_first, waiting_notice)
+        if res_cnl.status_code == 200:
+            assert res_ntc.status_code == 409
+            assert "HANDLE_CANCELLED_PENDING" in res_ntc.text
+            assert phone.rpc_count == rpc_before_cancel_win
+            async with db.session_factory() as session:
+                blocked_rows = (
+                    await session.execute(
+                        select(WeChatCsOperatorMessage).where(
+                            WeChatCsOperatorMessage.subscription_id == sub_id,
+                            WeChatCsOperatorMessage.source_msg_id == "notice_blocked_by_cancel_1",
+                        )
+                    )
+                ).scalars().all()
+                assert blocked_rows == []
+        else:
+            assert res_cnl.status_code == 409
+            assert res_ntc.status_code == 200
+
+        # Deterministic post-cancel /notices check -> always 409, zero RPCs, zero rows
+        issue_r3 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/issue",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "customer_ref": "stable:wxid_sb_reserve",
+                "client_request_id": "issue_sb_reserve_3",
+                "pause_customer": True,
+                "expected_binding_version": bv,
+                "expected_device_id": "dev-cnl-old-01",
+                "expected_relay_binding_version": rbv,
+            },
+        )
+        assert issue_r3.status_code == 201
+        h3 = issue_r3.json()["handle"]
+        hc3 = h3["handle_code"]
+        c3 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/cancel-pending",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "handle_code": hc3,
+                "client_request_id": "issue_sb_reserve_3",
+                "customer_ref": "stable:wxid_sb_reserve",
+                "expected_device_id": "dev-cnl-old-01",
+                "expected_binding_version": bv,
+                "expected_relay_binding_version": rbv,
+                "expected_takeover_version": h3["takeover_version"],
+            },
+        )
+        assert c3.status_code == 200
+        rpc_before_det = phone.rpc_count
+        n3 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/notices",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "kind": "handoff_notice",
+                "handle_code": f"  {hc3}  ",
+                "text": "已撤销不得送出",
+                "client_request_id": "notice_after_cancel_det_3",
+                "deliver_to_device": True,
+            },
+        )
+        assert n3.status_code == 409
+        assert "HANDLE_CANCELLED_PENDING" in n3.text
+        assert phone.rpc_count == rpc_before_det
+        async with db.session_factory() as session:
+            det_rows = (
+                await session.execute(
+                    select(WeChatCsOperatorMessage).where(
+                        WeChatCsOperatorMessage.subscription_id == sub_id,
+                        WeChatCsOperatorMessage.source_msg_id == "notice_after_cancel_det_3",
+                    )
+                )
+            ).scalars().all()
+            assert det_rows == []
+
+        # 4. Padded handle_code normalized on /notices + legacy padded DB row matched by cancel-pending
+        issue_r4 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/issue",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "customer_ref": "stable:wxid_qj_reserve",
+                "client_request_id": "issue_qj_pad_4",
+                "pause_customer": True,
+                "expected_binding_version": bv,
+                "expected_device_id": "dev-cnl-old-01",
+                "expected_relay_binding_version": rbv,
+            },
+        )
+        assert issue_r4.status_code == 201
+        h4 = issue_r4.json()["handle"]
+        hc4 = h4["handle_code"]
+        n4 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/notices",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "kind": "handoff_notice",
+                "handle_code": f"  {hc4}  ",
+                "text": f"带空格短号测试 {hc4}",
+                "client_request_id": "notice_padded_hc4",
+                "deliver_to_device": True,
+            },
+        )
+        assert n4.status_code == 200
+        assert n4.json()["handle_code"] == hc4
+        async with db.session_factory() as session:
+            r4_db = (
+                await session.execute(
+                    select(WeChatCsOperatorMessage).where(
+                        WeChatCsOperatorMessage.subscription_id == sub_id,
+                        WeChatCsOperatorMessage.source_msg_id == "notice_padded_hc4",
+                    )
+                )
+            ).scalar_one()
+            assert r4_db.handle_code == hc4
+        c4 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/cancel-pending",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "handle_code": hc4,
+                "client_request_id": "issue_qj_pad_4",
+                "customer_ref": "stable:wxid_qj_reserve",
+                "expected_device_id": "dev-cnl-old-01",
+                "expected_binding_version": bv,
+                "expected_relay_binding_version": rbv,
+                "expected_takeover_version": h4["takeover_version"],
+            },
+        )
+        assert c4.status_code == 409
+        assert "NOTICE_ALREADY_SENT" in c4.text
+
+        # Legacy whitespace-padded WeChatCsOperatorMessage in DB also blocks cancel-pending
+        issue_r5 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/issue",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "customer_ref": "stable:wxid_ws_reserve",
+                "client_request_id": "issue_ws_legacy_pad_5",
+                "pause_customer": True,
+                "expected_binding_version": bv,
+                "expected_device_id": "dev-cnl-old-01",
+                "expected_relay_binding_version": rbv,
+            },
+        )
+        assert issue_r5.status_code == 201
+        h5 = issue_r5.json()["handle"]
+        hc5 = h5["handle_code"]
+        async with db.session_factory() as session:
+            session.add(
+                WeChatCsOperatorMessage(
+                    subscription_id=sub_id,
+                    user_id=pg_cancel_env["user_id"],
+                    direction="outbound",
+                    operator_id="",
+                    handle_code=f"  {hc5}  ",
+                    source_msg_id="legacy_padded_msg_5",
+                    message_digest="digest_legacy_5",
+                    content_text="旧版带空格通知",
+                    delivery_status="ui_displayed",
+                    meta_json={"error_code": "", "deliver_to_device": True},
+                )
+            )
+            await session.commit()
+        c5 = await c.post(
+            "/api/v1/services/wechat-cs/operator-relay/handles/cancel-pending",
+            headers=mcp_hdr,
+            json={
+                "subscription_id": sub_id,
+                "handle_code": hc5,
+                "client_request_id": "issue_ws_legacy_pad_5",
+                "customer_ref": "stable:wxid_ws_reserve",
+                "expected_device_id": "dev-cnl-old-01",
+                "expected_binding_version": bv,
+                "expected_relay_binding_version": rbv,
+                "expected_takeover_version": h5["takeover_version"],
+            },
+        )
+        assert c5.status_code == 409
+        assert "NOTICE_ALREADY_SENT" in c5.text
+    finally:
+        await phone.close()
