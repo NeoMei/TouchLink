@@ -588,6 +588,12 @@ object WeChatChatBackfillVerifier {
 
     private fun meAccount(text: String) = ME_TAB_WXID_REGEX.matchEntire(text.trim())?.groupValues?.get(1)
 
+    internal fun hasSpuriousIdStroke(row: OcrLineBlock): Boolean {
+        val text = row.text.trim()
+        return row.boundsNorm.size == 4 && row.boundsNorm[1] in 0..299 &&
+            text.startsWith("|") && meAccount(text.drop(1)) != null
+    }
+
     // Read a single row from the same consented frame. Never pass an expected
     // account to either recognizer or use this evidence for a contact or chat.
     internal suspend fun recheckMeId(
@@ -597,11 +603,11 @@ object WeChatChatBackfillVerifier {
         // A vertical stroke can be joined to the start of an OCR label. It can
         // select a crop, but cannot itself provide the label for verification.
         val row = blocks.singleOrNull { meAccount(it.text.trim().removePrefix("|")) != null } ?: return blocks
-        val hasStroke = row.text.trim().startsWith("|")
+        val hasStroke = hasSpuriousIdStroke(row)
+        if (!isEligibleForSecondPass(row.confidence) && !(hasStroke && hasValidHighConfidence(row.confidence))) return blocks
+        if (!hasStroke && hasCorroboratedTextConfidence(row, allowWechatIdLabelColonFold = true)) return blocks
         val layout = if (hasStroke) blocks.map { if (it === row) it.copy(text = row.secondaryText) else it } else blocks
         if (row.boundsNorm.size != 4 || row.boundsNorm[1] !in 0..299 ||
-            !isEligibleForSecondPass(row.confidence) ||
-            hasCorroboratedTextConfidence(row, allowWechatIdLabelColonFold = true) ||
             hasChatContextOcr(blocks) || detectOcrContextBlock(blocks) != null ||
             blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS || it.secondaryText.trim() in PROFILE_ACTION_LANDMARKS } ||
             meMenuRows(layout).isEmpty()
@@ -709,7 +715,8 @@ object WeChatChatBackfillVerifier {
             if (b.boundsNorm.size == 4 && b.boundsNorm[1] > 560) continue
             val txt = b.text.trim()
             val rechecked = b.recheckedMeId.takeIf {
-                it.isNotEmpty() && isEligibleForSecondPass(b.confidence) && it == meAccount(txt.removePrefix("|"))
+                it.isNotEmpty() && it == meAccount(txt.removePrefix("|")) &&
+                    (isEligibleForSecondPass(b.confidence) || (hasSpuriousIdStroke(b) && hasValidHighConfidence(b.confidence)))
             }
             val observed = rechecked ?: meAccount(txt)
             if (observed != null) {

@@ -108,4 +108,34 @@ class MeIdRecheckTest {
         assertEquals(1, recycled)
         assertEquals(1, calls)
     }
+
+    @Test
+    fun highScoreWithSpuriousStrokeNeedsBothModelsAndAnExplicitRowReader() = runBlocking {
+        val stroke = original.copy(text = "|微信号: winter_3", confidence = .81f, secondaryText = "", secondaryConfidence = 0f)
+        val blocks = listOf(stroke) + page.drop(1)
+        var peerCalls = 0
+        suspend fun run(enabled: Boolean): List<OcrLineBlock> = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000, heightPx = 1000,
+            pixelReader = { _, _ -> 0xffffffff.toInt() },
+            recycleBitmap = {},
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        peerCalls++
+                        return LocalScreenOcrCapture.SecondaryLineResult(original.secondaryText, .99f)
+                    }
+                    override fun close() = Unit
+                }
+            },
+            meRowReader = if (enabled) { _ -> listOf(original.copy(confidence = .9f)) } else null,
+            startRecognition = { _, done -> done(Result.success(blocks)) {} },
+        )
+        assertFalse(verifier.verifyMeTabFromOcr(run(false), expected).ok)
+        assertEquals(0, peerCalls)
+        assertFalse(verifier.verifyMeTabFromOcr(check(blocks, original), expected).ok)
+        assertTrue(verifier.verifyMeTabFromOcr(run(true), expected).ok)
+        assertEquals(1, peerCalls)
+    }
 }

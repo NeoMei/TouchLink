@@ -154,6 +154,11 @@ object LocalScreenOcrCapture {
         )
     }
 
+    private fun needsSecondPass(block: OcrLineBlock, recheckMeId: Boolean): Boolean =
+        isEligibleForSecondPass(block.confidence) ||
+            (recheckMeId && WeChatChatBackfillVerifier.hasValidHighConfidence(block.confidence) &&
+                WeChatChatBackfillVerifier.hasSpuriousIdStroke(block))
+
     private suspend fun corroborateLowConfidenceBlocksWithFactory(
         blocks: List<OcrLineBlock>,
         widthPx: Int,
@@ -163,9 +168,10 @@ object LocalScreenOcrCapture {
         closeVerifierInWorker: Boolean,
         perStageTimeoutMs: Long = 1500L,
         bitmapLease: RefCountedResource? = null,
+        recheckMeId: Boolean = false,
     ): List<OcrLineBlock> {
         if (blocks.isEmpty() || widthPx <= 0 || heightPx <= 0) return blocks
-        if (blocks.none { isEligibleForSecondPass(it.confidence) }) return blocks
+        if (blocks.none { needsSecondPass(it, recheckMeId) }) return blocks
         coroutineContext.ensureActive()
         if (!secondPassInFlight.compareAndSet(false, true)) {
             return blocks
@@ -260,7 +266,7 @@ object LocalScreenOcrCapture {
                                         if (aborted.get() ||
                                             System.nanoTime() >= deadlineNs ||
                                             remainingLines <= 0 ||
-                                            !isEligibleForSecondPass(block.confidence)
+                                            !needsSecondPass(block, recheckMeId)
                                         ) {
                                             block
                                         } else {
@@ -959,7 +965,7 @@ object LocalScreenOcrCapture {
                                 outcome.fold(
                                     onSuccess = { blocks ->
                                         if (isSubscribed()) {
-                                            if (secondPassFactory != null && blocks.any { isEligibleForSecondPass(it.confidence) }) {
+                                            if (secondPassFactory != null && blocks.any { needsSecondPass(it, meRowReader != null) }) {
                                                 rawBlocksForSecondPass = blocks
                                                 deferReleaseToCoroutine = true
                                             } else {
@@ -1052,6 +1058,7 @@ object LocalScreenOcrCapture {
                 closeVerifierInWorker = true,
                 perStageTimeoutMs = secondPassTimeoutMs,
                 bitmapLease = bitmapLease,
+                recheckMeId = meRowReader != null,
             )
             coroutineContext.ensureActive()
             val segmented = assignBubbleContainersFromSampler(
