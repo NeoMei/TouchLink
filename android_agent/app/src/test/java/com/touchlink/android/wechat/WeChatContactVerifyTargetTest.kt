@@ -726,4 +726,306 @@ class WeChatContactVerifyTargetTest {
         assertEquals(ContactVerificationRole.MANAGER, a11yRightMgr.session?.role)
         assertEquals("wxid_mgr_real_7", a11yRightMgr.session?.stableContactId)
     }
+
+    @Test
+    fun expiredCustomerAndClockRegressionStayBlockedAcrossA11yAndOcrUntilExplicitRestart() {
+        val controller = WeChatIsolationController
+        controller.engine.updateConfig(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                csSlot = "primary",
+                managerSlot = "clone",
+                boundAccountName = "客服主号",
+                boundWechatId = "wxid_cs_primary",
+                subscriptionId = "sub_target_exp_1",
+                bindingVersion = 2,
+            )
+        )
+        try {
+            // 1) Timeout > 15 min clears flow and keeps both A11y foreground tap and OCR blocked.
+            controller.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                targetDisplayName = "",
+                expectedStableContactId = "wxid_cust_locked_1",
+                nowMs = 100_000L,
+            )
+            assertEquals(
+                "need_private_chat",
+                controller.stepForegroundContactVerification(
+                    WindowObservationInput(
+                        pkg = WECHAT_PACKAGE,
+                        activity = ".ui.LauncherUI",
+                        windowId = 81,
+                        nodeCount = 4,
+                        nodes = meTabNodes(),
+                        nowMs = 100_100L,
+                    )
+                )?.step,
+            )
+
+            val timedOutA11y = controller.stepForegroundContactVerification(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = ".ui.LauncherUI",
+                    windowId = 81,
+                    nodeCount = 4,
+                    nodes = privateChatNodes("其他客户", "你好"),
+                    nowMs = 100_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 1_000L,
+                )
+            )
+            assertFalse(timedOutA11y!!.ok)
+            assertEquals("CONTACT_SESSION_EXPIRED", timedOutA11y.errorCode)
+            assertFalse(controller.engine.hasPendingContactVerification())
+            assertTrue(controller.engine.isPendingContactVerificationExpired())
+            assertTrue(WeChatUiGuidance.verificationPrompt(timedOutA11y).contains("过期"))
+            assertTrue(WeChatUiGuidance.verificationPrompt(timedOutA11y).contains("灵指"))
+            val receipt = WeChatUiGuidance.verificationReceipt(timedOutA11y.step, timedOutA11y.errorCode)
+            assertTrue(receipt.message.contains("已过期"))
+            assertTrue(receipt.message.contains("灵指"))
+
+            // Subsequent floating-bar A11y tap must stay blocked and NEVER silently start an unconstrained flow.
+            val retryA11yAfterExpiry = controller.stepForegroundContactVerification(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = ".plugin.profile.ui.ContactInfoUI",
+                    windowId = 81,
+                    nodeCount = 5,
+                    nodes = contactProfileNodes("其他客户", "wxid_unwanted_99"),
+                    nowMs = 100_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 2_000L,
+                )
+            )
+            assertFalse(retryA11yAfterExpiry!!.ok)
+            assertEquals("CONTACT_SESSION_EXPIRED", retryA11yAfterExpiry.errorCode)
+            assertFalse(controller.engine.hasPendingContactVerification())
+            assertNull(controller.engine.getActiveVerifiedContact(nowMs = 100_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 2_000L))
+
+            // Subsequent OCR verify_step callback must ALSO stay blocked (no silent unconstrained CUSTOMER start).
+            val retryOcrAfterExpiry = controller.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("其他客户", intArrayOf(240, 150, 620, 205)),
+                    OcrLineBlock("微信号：wxid_unwanted_99", intArrayOf(240, 220, 720, 270)),
+                    OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+                ),
+                windowInput = WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    windowId = 81,
+                    nowMs = 100_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 3_000L,
+                ),
+                explicitOneTimeUserConsent = true,
+            )
+            assertFalse(retryOcrAfterExpiry.ok)
+            assertEquals("CONTACT_SESSION_EXPIRED", retryOcrAfterExpiry.errorCode)
+            assertNull(retryOcrAfterExpiry.eventPayload)
+            assertFalse(controller.engine.hasPendingContactVerification())
+
+            // 2) Explicit restart in TouchLink clears expired state and restores strict target enforcement.
+            val restarted = controller.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                targetDisplayName = "",
+                expectedStableContactId = "wxid_cust_locked_1",
+                nowMs = 2_000_000L,
+            )
+            assertEquals("need_primary_me_tab", restarted.step)
+            assertFalse(controller.engine.isPendingContactVerificationExpired())
+            assertTrue(controller.engine.hasPendingContactVerification())
+
+            // 3) Backwards observation clock (nowMs < startedAtMs) ALSO expires and blocks until explicit restart.
+            val clockBackwards = controller.stepForegroundContactVerification(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = ".ui.LauncherUI",
+                    windowId = 81,
+                    nodeCount = 4,
+                    nodes = meTabNodes(),
+                    nowMs = 1_999_999L,
+                )
+            )
+            assertFalse(clockBackwards!!.ok)
+            assertEquals("CONTACT_SESSION_EXPIRED", clockBackwards.errorCode)
+            assertTrue(controller.engine.isPendingContactVerificationExpired())
+
+            val retryAfterClockJump = controller.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 720, 270)),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 81, nowMs = 2_000_100L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertFalse(retryAfterClockJump.ok)
+            assertEquals("CONTACT_SESSION_EXPIRED", retryAfterClockJump.errorCode)
+
+            // Explicit restart succeeds cleanly.
+            controller.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.CUSTOMER,
+                targetDisplayName = "",
+                expectedStableContactId = "wxid_cust_locked_1",
+                nowMs = 2_000_200L,
+            )
+            assertEquals(
+                "need_private_chat",
+                controller.stepForegroundContactVerification(
+                    WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 82, nodeCount = 4, nodes = meTabNodes(), nowMs = 2_000_250L)
+                )?.step,
+            )
+            assertEquals(
+                "need_contact_profile",
+                controller.stepForegroundContactVerification(
+                    WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 82, nodeCount = 4, nodes = privateChatNodes("指定客户", "在的"), nowMs = 2_000_300L)
+                )?.step,
+            )
+            val verifiedOk = controller.stepForegroundContactVerification(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = ".plugin.profile.ui.ContactInfoUI",
+                    windowId = 82,
+                    nodeCount = 5,
+                    nodes = contactProfileNodes("指定客户", "wxid_cust_locked_1"),
+                    nowMs = 2_000_350L,
+                )
+            )
+            assertTrue(verifiedOk!!.reasonZh, verifiedOk.ok)
+            assertEquals("wxid_cust_locked_1", verifiedOk.session?.stableContactId)
+        } finally {
+            controller.engine.cancelContactVerificationFlow()
+            controller.cancelOcrConsentSuspension()
+        }
+    }
+
+    @Test
+    fun managerExpiryAndUnstartedTriggerNeverDowngradeToCustomerAndAlignedClockSucceeds() {
+        val controller = WeChatIsolationController
+        controller.engine.updateConfig(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                csSlot = "primary",
+                managerSlot = "clone",
+                boundAccountName = "客服主号",
+                boundWechatId = "wxid_cs_primary",
+                subscriptionId = "sub_target_mgr_1",
+                bindingVersion = 3,
+            )
+        )
+        controller.engine.cancelContactVerificationFlow()
+        try {
+            // Unstarted foreground tap and OCR verify_step must block with VERIFICATION_NOT_STARTED instead of silent CUSTOMER start.
+            val unstartedA11y = controller.stepForegroundContactVerification(
+                WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 91, nodeCount = 4, nodes = meTabNodes(), nowMs = 10_000L)
+            )
+            assertFalse(unstartedA11y!!.ok)
+            assertEquals("VERIFICATION_NOT_STARTED", unstartedA11y.errorCode)
+            assertTrue(WeChatUiGuidance.verificationPrompt(unstartedA11y).contains("灵指"))
+            assertFalse(controller.engine.hasPendingContactVerification())
+
+            val unstartedOcr = controller.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 720, 270)),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = 10_050L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertFalse(unstartedOcr.ok)
+            assertEquals("VERIFICATION_NOT_STARTED", unstartedOcr.errorCode)
+            assertFalse(controller.engine.hasPendingContactVerification())
+
+            // Manager pairing flow expires (>15m) -> must stay blocked (never silently downgrade to CUSTOMER).
+            val mgrStart = controller.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.MANAGER,
+                targetDisplayName = "",
+                pairingCode = "ZX78CV",
+                nowMs = 20_000L,
+            )
+            assertEquals("need_primary_me_tab", mgrStart.step)
+            val mgrMe = controller.stepForegroundContactVerification(
+                WindowObservationInput(pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 91, nodeCount = 4, nodes = meTabNodes(), nowMs = 20_000L)
+            )
+            // Exact timestamp alignment (windowInput.nowMs == flow.startedAtMs) must NOT falsely expire!
+            assertEquals("need_private_chat", mgrMe?.step)
+
+            val mgrExpired = controller.stepForegroundContactVerification(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = ".ui.LauncherUI",
+                    windowId = 91,
+                    nodeCount = 4,
+                    nodes = privateChatNodes("运营经理", "绑定 ZX78CV"),
+                    nowMs = 20_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 1L,
+                )
+            )
+            assertFalse(mgrExpired!!.ok)
+            assertEquals("CONTACT_SESSION_EXPIRED", mgrExpired.errorCode)
+            assertTrue(controller.engine.isPendingContactVerificationExpired())
+
+            // Retrying without pairing in OCR must still fail expired, never accept unverified contact as CUSTOMER.
+            val retryAfterMgrExpiry = controller.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("普通人", intArrayOf(240, 150, 620, 205)),
+                    OcrLineBlock("微信号：wxid_random_1", intArrayOf(240, 220, 720, 270)),
+                    OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+                ),
+                windowInput = WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    windowId = 91,
+                    nowMs = 20_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 500L,
+                ),
+                explicitOneTimeUserConsent = true,
+            )
+            assertFalse(retryAfterMgrExpiry.ok)
+            assertEquals("CONTACT_SESSION_EXPIRED", retryAfterMgrExpiry.errorCode)
+
+            // Aligned OCR consent suspension & restore + explicit manager restart works cleanly end-to-end.
+            val tAligned = 1_000_000L
+            controller.engine.startContactVerificationFlow(
+                role = ContactVerificationRole.MANAGER,
+                targetDisplayName = "",
+                pairingCode = "ZX78CV",
+                nowMs = tAligned,
+            )
+            controller.beginOcrConsentSuspension(expectedWindowId = 91, nowMs = tAligned + 100L)
+            assertTrue(
+                controller.restoreOcrConsentIfMatching(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "微信",
+                    windowId = 91,
+                    nowMs = tAligned + 200L,
+                )
+            )
+            val ocrMe = controller.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 720, 270)),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = tAligned + 200L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals("need_private_chat", ocrMe.step)
+
+            val ocrChat = controller.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("运营经理", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("绑定 ZX78CV", intArrayOf(150, 230, 560, 290)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = tAligned + 300L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals("need_contact_profile", ocrChat.step)
+
+            val ocrMgrOk = controller.onOcrContactVerificationStep(
+                ocrBlocks = listOf(
+                    OcrLineBlock("运营经理", intArrayOf(240, 150, 620, 205)),
+                    OcrLineBlock("微信号：wxid_mgr_real_8", intArrayOf(240, 220, 720, 270)),
+                    OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+                ),
+                windowInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 91, nowMs = tAligned + 400L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertTrue(ocrMgrOk.reasonZh, ocrMgrOk.ok)
+            assertEquals(ContactVerificationRole.MANAGER, ocrMgrOk.session?.role)
+            assertEquals("wxid_mgr_real_8", ocrMgrOk.session?.stableContactId)
+        } finally {
+            controller.engine.cancelContactVerificationFlow()
+            controller.cancelOcrConsentSuspension()
+        }
+    }
 }

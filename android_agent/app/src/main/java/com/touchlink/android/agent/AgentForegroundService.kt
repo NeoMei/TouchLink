@@ -448,6 +448,15 @@ class AgentForegroundService : Service() {
             reportOcrLaunchError(ocrMode, "${pre.errorCode}: ${pre.reasonZh}", pre.errorCode)
             return
         }
+        if (ocrMode == "verify_step") {
+            val blocked = WeChatIsolationController.engine.expirePendingContactVerificationIfNeeded()
+            if (blocked != null) {
+                WeChatIsolationController.updateContactRuntimeState(blocked)
+                handleContactVerificationResult(blocked)
+                showVerificationReceipt(blocked.step, blocked.errorCode)
+                return
+            }
+        }
         WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = pre.windowId)
         try {
             startActivity(OneShotOcrConsentActivity.createLaunchIntent(this, ocrMode, targetCustomer))
@@ -607,10 +616,12 @@ class AgentForegroundService : Service() {
                 val fgPkg = postCheck.pkg
                 val winTitle = postCheck.windowTitle
                 val winId = postCheck.windowId
+                val evalNowMs = System.currentTimeMillis()
                 val restored = WeChatIsolationController.restoreOcrConsentIfMatching(
                     pkg = fgPkg,
                     windowTitle = winTitle,
                     windowId = winId,
+                    nowMs = evalNowMs,
                     visibleWindows = postCheck.visibleWindows,
                 )
 
@@ -624,6 +635,7 @@ class AgentForegroundService : Service() {
                     val decision = WeChatIsolationController.engine.verifyPrimaryFromLocalOcr(
                         observedWechatId = meRes.observedWechatId,
                         windowId = winId,
+                        nowMs = evalNowMs,
                     )
                     WeChatIsolationController.updateRuntimeVerification(decision)
                     if (!decision.allowed) {
@@ -638,18 +650,13 @@ class AgentForegroundService : Service() {
 
                 if (ocrMode == "verify_step") {
                     AgentRuntime.log("VFY", "核验授权恢复 restored=$restored primary=${WeChatIsolationController.engine.isOcrPrimaryVerified()}")
-                    if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
-                        WeChatIsolationController.engine.startContactVerificationFlow(
-                            role = ContactVerificationRole.CUSTOMER,
-                            targetDisplayName = "",
-                        )
-                    }
                     val windowInput = com.touchlink.android.wechat.WindowObservationInput(
                         pkg = fgPkg,
                         windowTitle = winTitle,
                         windowId = winId,
                         nodeCount = 0,
                         nodes = emptyList(),
+                        nowMs = evalNowMs,
                         visibleWindows = postCheck.visibleWindows,
                     )
                     val res = WeChatIsolationController.onOcrContactVerificationStep(
@@ -672,6 +679,7 @@ class AgentForegroundService : Service() {
                         windowId = winId,
                         nodeCount = 0,
                         nodes = emptyList(),
+                        nowMs = evalNowMs,
                         visibleWindows = postCheck.visibleWindows,
                     )
                     val guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed(windowInput.nowMs)
@@ -708,7 +716,7 @@ class AgentForegroundService : Service() {
                     return@launch
                 }
 
-                val decision = WeChatIsolationController.engine.checkScreenshotAllowed()
+                val decision = WeChatIsolationController.engine.checkScreenshotAllowed(evalNowMs)
                 val latestSettings = SettingsStore(this@AgentForegroundService).load()
                 val bindingSnapshot = WeChatIsolationController.captureBindingSnapshot(latestSettings)
                 bindingSnapshot.validationError()?.let { (code, reason) ->
@@ -906,24 +914,20 @@ class AgentForegroundService : Service() {
                 showVerificationReceipt("blocked", "NOT_IN_WECHAT")
                 return@launch
             }
+            val blocked = WeChatIsolationController.engine.expirePendingContactVerificationIfNeeded(windowInput.nowMs)
+            if (blocked != null) {
+                WeChatIsolationController.updateContactRuntimeState(blocked)
+                handleContactVerificationResult(blocked)
+                showVerificationReceipt(blocked.step, blocked.errorCode)
+                return@launch
+            }
             val needsOcr = WeChatIsolationController.needsVerificationOcr(windowInput, decision)
             if (!decision.allowed && !needsOcr) {
                 reportOcrLaunchError("verify_step", decision.reasonZh, decision.errorCode)
                 return@launch
             }
-            if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
-                val start = WeChatIsolationController.engine.startContactVerificationFlow(
-                    role = ContactVerificationRole.CUSTOMER,
-                    targetDisplayName = "",
-                )
-                if (start.step == "blocked") {
-                    WeChatIsolationController.updateContactRuntimeState(start)
-                    showVerificationReceipt(start.step, start.errorCode)
-                    return@launch
-                }
-            }
             if (!needsOcr) {
-                val result = WeChatIsolationController.onPassiveContactVerificationStep(windowInput)
+                val result = WeChatIsolationController.stepForegroundContactVerification(windowInput)
                 if (result == null) {
                     showVerificationReceipt("blocked", "WECHAT_SOURCE_UNKNOWN")
                 } else if (!result.ok) {

@@ -55,6 +55,7 @@ class WeChatGuardEngine(
     private val localBackfillDedupKeys = LinkedHashSet<String>()
     private val localBackfillViewportsByScope = LinkedHashMap<String, MutableList<List<BackfillContextItem>>>()
     private var pendingVerificationFlow: PendingVerificationFlow? = null
+    private var pendingVerificationFlowExpired: Boolean = false
     private var verifiedContactSession: VerifiedContactSession? = null
     private val verifiedContactsByStableId = LinkedHashMap<String, VerifiedContactSession>()
     private val recentPrimaryNotifications = ArrayDeque<WeChatNotificationSignal>()
@@ -79,6 +80,7 @@ class WeChatGuardEngine(
             pendingOcrConsentSnapshot = null
             clearPrimaryVerificationLocked()
             pendingVerificationFlow = null
+            pendingVerificationFlowExpired = false
             localBackfillDedupKeys.clear()
             localBackfillViewportsByScope.clear()
             uploadedVerificationDedupeKeys.clear()
@@ -106,6 +108,7 @@ class WeChatGuardEngine(
         lastObservedNodes = emptyList()
         markIsolationBlockedLocked(System.currentTimeMillis())
         pendingVerificationFlow = null
+        pendingVerificationFlowExpired = false
         localBackfillDedupKeys.clear()
         localBackfillViewportsByScope.clear()
         uploadedVerificationDedupeKeys.clear()
@@ -256,7 +259,20 @@ class WeChatGuardEngine(
         verifiedPrimaryWechatName = snap.verifiedPrimaryWechatName
         verifiedPrimaryAtMs = snap.verifiedPrimaryAtMs
         verifiedPrimaryByOcr = snap.verifiedPrimaryByOcr
-        pendingVerificationFlow = snap.pendingVerificationFlow
+        val restoredFlow = snap.pendingVerificationFlow
+        if (restoredFlow != null) {
+            if (isPendingVerificationFlowExpiredLocked(restoredFlow, nowMs)) {
+                pendingVerificationFlow = null
+                verifiedContactSession = null
+                verifiedContactsByStableId.clear()
+                verifiedStableContactIdAvailable = false
+                liveReceptionContinuityActive = false
+                pendingVerificationFlowExpired = true
+                return@synchronized true
+            }
+            pendingVerificationFlow = restoredFlow
+            pendingVerificationFlowExpired = false
+        }
         verifiedContactSession = snap.verifiedContactSession
         verifiedContactsByStableId.clear()
         snap.verifiedContactSession?.let { verifiedContactsByStableId[it.stableContactId] = it }
@@ -589,6 +605,7 @@ class WeChatGuardEngine(
     fun clearContactVerificationForPrepare() = synchronized(lock) {
         clearContactVerificationLocked()
         pendingVerificationFlow = null
+        pendingVerificationFlowExpired = false
     }
 
     fun onUnverifiedA11yWeChatNotification(nowMs: Long = System.currentTimeMillis()): NotificationFilterResult {
@@ -1137,6 +1154,7 @@ class WeChatGuardEngine(
         val cleanTarget = targetDisplayName.trim()
         val cleanCode = if (role == ContactVerificationRole.MANAGER) pairingCode.trim().uppercase() else ""
         val cleanExpectedContactId = expectedStableContactId.trim()
+        pendingVerificationFlowExpired = false
         clearContactVerificationLocked()
         if (cleanExpectedContactId.isNotEmpty() && !WeChatInAppAccountDetector.isValidFullWechatId(cleanExpectedContactId)) {
             pendingVerificationFlow = null
@@ -1191,8 +1209,46 @@ class WeChatGuardEngine(
         pendingVerificationFlow != null
     }
 
+    fun isPendingContactVerificationExpired(): Boolean = synchronized(lock) {
+        pendingVerificationFlow == null && pendingVerificationFlowExpired
+    }
+
+    fun expirePendingContactVerificationIfNeeded(nowMs: Long = System.currentTimeMillis()): ContactVerificationResult? =
+        synchronized(lock) {
+            val flow = pendingVerificationFlow ?: return@synchronized pendingFlowBlockedResultLocked()
+            if (isPendingVerificationFlowExpiredLocked(flow, nowMs)) {
+                return@synchronized markPendingFlowExpiredLocked()
+            }
+            null
+        }
+
     fun cancelContactVerificationFlow() = synchronized(lock) {
         pendingVerificationFlow = null
+        pendingVerificationFlowExpired = false
+    }
+
+    private fun pendingFlowBlockedResultLocked(): ContactVerificationResult =
+        if (pendingVerificationFlowExpired) {
+            ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "CONTACT_SESSION_EXPIRED",
+                reasonZh = "联系人核验流程已过期，请返回灵指重新发起核验",
+            )
+        } else {
+            ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "VERIFICATION_NOT_STARTED",
+                reasonZh = "请先返回灵指发起联系人核验流程",
+            )
+        }
+
+    private fun markPendingFlowExpiredLocked(): ContactVerificationResult {
+        pendingVerificationFlow = null
+        clearContactVerificationLocked()
+        pendingVerificationFlowExpired = true
+        return pendingFlowBlockedResultLocked()
     }
 
     fun isCurrentContactSession(localVerificationId: String): Boolean = synchronized(lock) {
@@ -1245,21 +1301,9 @@ class WeChatGuardEngine(
 
     fun stepContactVerification(input: WindowObservationInput): ContactVerificationResult = synchronized(lock) {
         val decision = onWindowObservation(input)
-        val flow = pendingVerificationFlow ?: return ContactVerificationResult(
-            ok = false,
-            step = "blocked",
-            errorCode = "VERIFICATION_NOT_STARTED",
-            reasonZh = "请先由用户主动启动联系人核验流程",
-        )
+        val flow = pendingVerificationFlow ?: return pendingFlowBlockedResultLocked()
         if (isPendingVerificationFlowExpiredLocked(flow, input.nowMs)) {
-            pendingVerificationFlow = null
-            clearContactVerificationLocked()
-            return ContactVerificationResult(
-                ok = false,
-                step = "blocked",
-                errorCode = "CONTACT_SESSION_EXPIRED",
-                reasonZh = "联系人核验流程已过期，请重新启动核验",
-            )
+            return markPendingFlowExpiredLocked()
         }
 
         if (decision.source == WeChatWindowSource.CLONE_B || input.osWindowUserMatchPrimary == false || WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle)) {
@@ -1353,6 +1397,7 @@ class WeChatGuardEngine(
             val existing = activeVerifiedContactForWindowLocked(input.nowMs, input.windowId, input.nodes)
             if (existing != null && matchesPendingFlowForReuseLocked(existing, flow, decision.observedWechatId)) {
                 pendingVerificationFlow = null
+                pendingVerificationFlowExpired = false
                 return ContactVerificationResult(
                     ok = true,
                     step = "verified",
@@ -1412,21 +1457,9 @@ class WeChatGuardEngine(
         input: WindowObservationInput,
         explicitOneTimeUserConsent: Boolean = false,
     ): ContactVerificationResult = synchronized(lock) {
-        val flow = pendingVerificationFlow ?: return ContactVerificationResult(
-            ok = false,
-            step = "blocked",
-            errorCode = "VERIFICATION_NOT_STARTED",
-            reasonZh = "请先由用户主动启动联系人核验流程",
-        )
+        val flow = pendingVerificationFlow ?: return pendingFlowBlockedResultLocked()
         if (isPendingVerificationFlowExpiredLocked(flow, input.nowMs)) {
-            pendingVerificationFlow = null
-            clearContactVerificationLocked()
-            return ContactVerificationResult(
-                ok = false,
-                step = "blocked",
-                errorCode = "CONTACT_SESSION_EXPIRED",
-                reasonZh = "联系人核验流程已过期，请重新启动核验",
-            )
+            return markPendingFlowExpiredLocked()
         }
         if (!explicitOneTimeUserConsent) {
             return ContactVerificationResult(
@@ -1811,6 +1844,7 @@ class WeChatGuardEngine(
         verifiedContactsByStableId[session.stableContactId] = session
         verifiedStableContactIdAvailable = true
         pendingVerificationFlow = null
+        pendingVerificationFlowExpired = false
 
         val emitPayload = if (uploadedVerificationDedupeKeys.add(dedupeKey)) {
             while (uploadedVerificationDedupeKeys.size > 128) {
