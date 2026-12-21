@@ -12,6 +12,7 @@ internal class PpOcrV4LineVerifier private constructor(
     private val session: OrtSession,
     private val inputName: String,
     private val dictionary: List<String>,
+    private val ownsSession: Boolean = true,
 ) : LocalScreenOcrCapture.SecondaryLineVerifier {
 
     private val cancelLock = Any()
@@ -85,15 +86,28 @@ internal class PpOcrV4LineVerifier private constructor(
     override fun close() {
         if (closed.compareAndSet(false, true)) {
             cancel()
-            runCatching { session.close() }
+            if (ownsSession) {
+                runCatching { session.close() }
+            }
         }
     }
 
     companion object {
-        @JvmStatic
-        fun open(context: Context): LocalScreenOcrCapture.SecondaryLineVerifier? {
+        private data class CompiledModel(
+            val env: OrtEnvironment,
+            val session: OrtSession,
+            val inputName: String,
+            val dictionary: List<String>,
+        )
+
+        private val modelLoadLock = Any()
+        @Volatile
+        private var cachedModel: CompiledModel? = null
+
+        private fun loadCompiledModel(context: Context): CompiledModel? {
             return runCatching {
-                val modelBytes = context.assets.open(PpOcrV4Codec.ASSET_MODEL_PATH).use { it.readBytes() }
+                val appContext = context.applicationContext ?: context
+                val modelBytes = appContext.assets.open(PpOcrV4Codec.ASSET_MODEL_PATH).use { it.readBytes() }
                 if (modelBytes.isEmpty()) return null
                 val env = OrtEnvironment.getEnvironment()
                 val opts = OrtSession.SessionOptions()
@@ -110,13 +124,27 @@ internal class PpOcrV4LineVerifier private constructor(
                     runCatching { session.close() }
                     return null
                 }
-                PpOcrV4LineVerifier(
+                CompiledModel(
                     env = env,
                     session = session,
                     inputName = inputName,
                     dictionary = dict,
                 )
             }.getOrNull()
+        }
+
+        @JvmStatic
+        fun open(context: Context): LocalScreenOcrCapture.SecondaryLineVerifier? {
+            val loaded = cachedModel ?: synchronized(modelLoadLock) {
+                cachedModel ?: loadCompiledModel(context)?.also { cachedModel = it }
+            } ?: return null
+            return PpOcrV4LineVerifier(
+                env = loaded.env,
+                session = loaded.session,
+                inputName = loaded.inputName,
+                dictionary = loaded.dictionary,
+                ownsSession = false,
+            )
         }
     }
 }
