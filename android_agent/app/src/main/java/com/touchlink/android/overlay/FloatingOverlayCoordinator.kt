@@ -354,7 +354,7 @@ class FloatingOverlayCoordinator {
         private val OCR_CAPTURE_PROMPTS = mapOf(
             "OCR_NO_FRAME" to "未收到屏幕画面，请重试",
             "OCR_FRAME_TIMEOUT" to "未收到屏幕画面，请重试",
-            "OCR_BLANK_FRAME" to "画面黑屏或空白，请重试",
+            "OCR_BLANK_FRAME" to "黑屏，请查共享保护",
             "OCR_FRAME_DECODE_FAILED" to "屏幕帧解码失败，请重试",
             "OCR_CONSENT_CANCELLED" to "已取消单次识别",
             "OCR_CONSENT_TIMEOUT" to "授权超时，请重试",
@@ -393,7 +393,7 @@ class FloatingOverlayCoordinator {
             "ACCOUNT_SLOT_MISMATCH" to "账号已切换，请重验",
             "OCR_NO_FRAME" to "未收到屏幕画面，请重试",
             "OCR_FRAME_TIMEOUT" to "未收到屏幕画面，请重试",
-            "OCR_BLANK_FRAME" to "画面黑屏或空白，请重试",
+            "OCR_BLANK_FRAME" to "黑屏，请查共享保护",
             "OCR_FRAME_DECODE_FAILED" to "屏幕帧解码失败，请重试",
             "OCR_CONSENT_CANCELLED" to "已取消单次识别",
             "OCR_CONSENT_TIMEOUT" to "授权超时，请重试",

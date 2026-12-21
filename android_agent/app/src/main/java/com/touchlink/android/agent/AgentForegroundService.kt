@@ -596,7 +596,7 @@ class AgentForegroundService : Service() {
                 val fgPkg = postCheck.pkg
                 val winTitle = postCheck.windowTitle
                 val winId = postCheck.windowId
-                WeChatIsolationController.restoreOcrConsentIfMatching(
+                val restored = WeChatIsolationController.restoreOcrConsentIfMatching(
                     pkg = fgPkg,
                     windowTitle = winTitle,
                     windowId = winId,
@@ -626,6 +626,7 @@ class AgentForegroundService : Service() {
                 }
 
                 if (ocrMode == "verify_step") {
+                    AgentRuntime.log("VFY", "核验授权恢复 restored=$restored primary=${WeChatIsolationController.engine.isOcrPrimaryVerified()}")
                     if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
                         WeChatIsolationController.engine.startContactVerificationFlow(
                             role = ContactVerificationRole.CUSTOMER,
@@ -905,7 +906,7 @@ class AgentForegroundService : Service() {
                 WeChatIsolationController.onPassiveContactVerificationStep(windowInput)
                 return@launch
             }
-            AgentRuntime.log("VFY", "核验需要单次识字")
+            AgentRuntime.log("VFY", "核验需要单次识字 primary=${decision.inAppAccountVerified}")
             val promptMsg = "请确认单次识别"
             AgentRuntime.setWechatContactVerifyStatus(promptMsg)
             reportVerifyOverlay(promptMsg)

@@ -314,6 +314,7 @@ data class PendingVerificationFlow(
     val chatAnchorTitle: String = "",
     val chatInboundConfirmed: Boolean = false,
     val observedPairingCode: String = "",
+    val primaryProofLost: Boolean = false,
     val startedAtMs: Long = System.currentTimeMillis(),
     val expectedStableContactId: String = "",
     val subscriptionId: String = "",

@@ -9,6 +9,7 @@ internal object WeChatUiGuidance {
         "OCR_LOW_CONFIDENCE" -> "识字不清，请重试"
         "OCR_ME_TAB_NOT_FOUND" -> "未读到我页账号"
         "NOT_ME_TAB_SCREEN" -> "请打开主微信我页"
+        "WINDOW_CONTEXT_CHANGED" -> "核验中断，回我页重验"
         "IN_APP_ACCOUNT_SWITCHED", "WECHAT_ACCOUNT_CHANGED" -> "请切回绑定的主号"
         "CHAT_TITLE_MISMATCH" -> "请打开指定私聊"
         "NOT_CONTACT_PROFILE_PAGE" -> "请打开对方资料"
@@ -49,7 +50,7 @@ internal object WeChatUiGuidance {
     }
 
     fun managedConsentHint(): String =
-        "仅读主微信；每次单次屏幕授权请仅选择主微信"
+        "每次仅选当前主微信预览。若画面黑屏，请检查系统的屏幕共享保护"
 
     fun managedCardNextStep(
         a11yConnected: Boolean,
