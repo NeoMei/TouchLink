@@ -15,7 +15,12 @@ from app.config import settings
 from app.core.auth import get_current_user, get_db_session
 from app.core.security import create_session_token, generate_token, hash_secret
 from app.db.models import Device, Tenant, User, resolve_device_type
-from app.services.unihub_client import UniHubClient, UniHubError, sanitize_upstream_message
+from app.services.unihub_client import (
+    UniHubClient,
+    UniHubError,
+    format_auth_status_error,
+    sanitize_upstream_message,
+)
 from app.services.wallet_ledger import ensure_wallet
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth-unihub"])
@@ -338,7 +343,7 @@ async def unihub_native_password_login(
         )
         uh_token = str(res.get("accessToken") or "").strip()
         if not uh_token:
-            raise HTTPException(status_code=400, detail=f"灵指登录状态: {res.get('status', 'unknown')}")
+            raise HTTPException(status_code=400, detail=format_auth_status_error(str(res.get("status") or "")))
         uh_sess = await client.get_device_session(uh_token)
     except UniHubError as exc:
         raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
@@ -409,7 +414,7 @@ async def unihub_native_code_verify(
         )
         uh_token = str(res.get("accessToken") or "").strip()
         if not uh_token:
-            raise HTTPException(status_code=400, detail=f"灵指验证码状态: {res.get('status', 'unknown')}")
+            raise HTTPException(status_code=400, detail=format_auth_status_error(str(res.get("status") or "")))
         uh_sess = await client.get_device_session(uh_token)
     except UniHubError as exc:
         raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc

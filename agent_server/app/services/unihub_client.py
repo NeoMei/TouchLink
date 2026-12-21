@@ -10,20 +10,60 @@ import httpx
 
 from app.config import settings
 
-_UNIHUB_URL_RE = re.compile(r"https?://\S*unihub\S*", re.IGNORECASE)
-_UNIHUB_GUIVI_RE = re.compile(r"归一\s*[（(]?\s*UniHub\s*[）)]?", re.IGNORECASE)
-_UNIHUB_WORD_RE = re.compile(r"unihub(?:\.[a-z0-9.-]+)*", re.IGNORECASE)
+_UNIHUB_URL_RE = re.compile(
+    r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*uni[ ._-]*hub[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]*",
+    re.IGNORECASE,
+)
+_UNIHUB_GUIVI_RE = re.compile(r"归一\s*[（(]?\s*uni[ ._-]*hub\s*[）)]?", re.IGNORECASE)
+_UNIHUB_WORD_RE = re.compile(r"uni[ ._-]*hub(?:\.[a-z0-9.-]+)*", re.IGNORECASE)
+_CONFIG_ERR_RE = re.compile(
+    r"not configured|credentials missing|unihub_not_configured|unihub_origin|unihub_app_id|unihub_client_secret",
+    re.IGNORECASE,
+)
+_CODE_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]{2,})\s*[:：\-]\s*(.+)$")
+_SNAKE_CODE_RE = re.compile(r"\b[A-Za-z0-9]+_[A-Za-z0-9_]+\b")
+
+_ERROR_CODE_FALLBACKS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"auth_expired|token_expired|expired_token|session_expired|unauthorized|invalid_token", re.I), "登录状态已过期，请重新登录"),
+    (re.compile(r"insufficient_credits|insufficient_balance|balance_insufficient|quota_exceeded", re.I), "账户余额不足，请先充值"),
+    (re.compile(r"invalid_credentials|wrong_password|bad_credentials", re.I), "账号或密码错误，请核对后重试"),
+    (re.compile(r"code_expired|verification_expired", re.I), "验证码已过期，请重新获取"),
+    (re.compile(r"invalid_code|code_invalid|wrong_code", re.I), "验证码错误，请核对后重试"),
+    (re.compile(r"rate_limited|too_many_requests", re.I), "请求过于频繁，请稍后重试"),
+    (re.compile(r"mfa_required", re.I), "该账号开启了两步验证，请使用验证码或网页完成验证"),
+    (re.compile(r"account_required", re.I), "请确认个人账号后重试登录"),
+    (re.compile(r"config_missing|not_configured", re.I), "灵指账号服务暂未就绪，请联系管理员"),
+    (re.compile(r"user_not_found|account_not_found", re.I), "账号不存在，请检查后重试"),
+]
+
+
+def format_auth_status_error(status: str | None) -> str:
+    """Map upstream auth/verification status to a safe, user-facing Chinese message without raw status codes."""
+    st = (status or "").strip().lower()
+    if st == "mfa_required":
+        return "该账号开启了两步验证，请使用验证码或网页完成验证"
+    if st == "account_required":
+        return "请确认个人账号后重试登录"
+    if st in ("code_expired", "expired"):
+        return "验证码已过期，请重新获取"
+    if st in ("invalid_code", "code_invalid"):
+        return "验证码错误，请核对后重试"
+    if st in ("locked", "disabled", "suspended"):
+        return "账号状态受限，请联系管理员"
+    if st in ("pending", "challenge_required"):
+        return "登录尚未完成，请按提示完成验证后重试"
+    return "灵指登录未完成，请检查账号状态后重试"
 
 
 def sanitize_upstream_message(raw: str | None, fallback: str = "") -> str:
-    """Strip upstream UniHub/归一 branding from user-visible messages while keeping actionable hints."""
+    """Strip upstream UniHub/归一 branding and raw error codes while keeping actionable hints."""
     msg = (raw or "").strip()
     if not msg:
         msg = (fallback or "").strip()
     if not msg:
         return ""
     lower = msg.lower()
-    if "not configured" in lower or "credentials missing" in lower or "unihub_origin" in lower or "unihub_app_id" in lower:
+    if _CONFIG_ERR_RE.search(msg):
         return "灵指账号服务暂未就绪，请联系管理员"
     if "token does not match current touchlink user" in lower:
         return "当前登录凭证与 TouchLink 账号不匹配，请重新登录"
@@ -33,10 +73,36 @@ def sanitize_upstream_message(raw: str | None, fallback: str = "") -> str:
         return "登录状态无效或已过期，请重试"
     if "dev-topup is disabled in prod" in lower:
         return "生产环境不支持演示充值，请在灵指商城完成支付"
-    msg = _UNIHUB_URL_RE.sub("灵指账号服务", msg)
+
+    def _replace_url(match: re.Match[str]) -> str:
+        text = match.group(0)
+        trailing = re.search(r"[:,.;!?]+$", text)
+        return f"灵指账号服务{trailing.group(0) if trailing else ''}"
+
+    msg = _UNIHUB_URL_RE.sub(_replace_url, msg)
+
+    prefix_match = _CODE_PREFIX_RE.match(msg)
+    if prefix_match and "_" in prefix_match.group(1):
+        code, rest = prefix_match.group(1), prefix_match.group(2).strip()
+        if rest and not re.fullmatch(r"[A-Za-z0-9_]+", rest):
+            msg = rest
+        else:
+            for pattern, mapped in _ERROR_CODE_FALLBACKS:
+                if pattern.search(code) or pattern.search(rest):
+                    return mapped
+            return "灵指账号服务请求失败，请稍后重试"
+    elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_]+", msg) and "_" in msg:
+        for pattern, mapped in _ERROR_CODE_FALLBACKS:
+            if pattern.search(msg):
+                return mapped
+        return "灵指账号服务请求失败，请稍后重试"
+
+    msg = _SNAKE_CODE_RE.sub("", msg).strip()
     msg = _UNIHUB_GUIVI_RE.sub("灵指账号", msg)
     msg = _UNIHUB_WORD_RE.sub("灵指账号", msg)
-    msg = msg.replace("归一", "灵指").strip()
+    msg = msg.replace("归一", "灵指")
+    msg = re.sub(r"^[:：\-\s]+", "", msg)
+    msg = re.sub(r"\s{2,}", " ", msg).strip()
     return msg or "灵指账号服务请求失败，请稍后重试"
 
 
