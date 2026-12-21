@@ -319,7 +319,11 @@ class AgentAccessibilityService : AccessibilityService() {
                         observedWeChatActivity = cls
                         observedWeChatWindowId = event.windowId
                     }
-                } else if (cloneOrChooserForScoped || (!hasWeChatVisible && fgDecision.source == WeChatWindowSource.NON_WECHAT && fgDecision.allowed)) {
+                } else if (cloneOrChooserForScoped ||
+                    (!WeChatInAppAccountDetector.isWeChatPackage(pkg) &&
+                        pkg != ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE &&
+                        pkg != OWN_PACKAGE)
+                ) {
                     observedWeChatActivity = ""
                     observedWeChatWindowId = -1
                 }
@@ -588,10 +592,10 @@ class AgentAccessibilityService : AccessibilityService() {
 
     fun getObservedWeChatActivityForWindow(windowId: Int): String {
         val tracked = observedWeChatActivity
-        if (tracked.isNotBlank() && (observedWeChatWindowId <= 0 || windowId <= 0 || observedWeChatWindowId == windowId)) {
-            return tracked
-        }
-        return _currentActivity.value
+        val trackedWin = observedWeChatWindowId
+        if (tracked.isBlank()) return ""
+        if (windowId > 0 && trackedWin > 0 && trackedWin != windowId) return ""
+        return tracked
     }
 
     data class OcrWindowPrecondition(
@@ -912,11 +916,18 @@ class AgentAccessibilityService : AccessibilityService() {
         val metas = getVisibleAppWindowMetas()
         if (metas.isEmpty()) {
             val (fgPkg, fgTitle, fgWinId) = getForegroundAppWindowMeta()
-            if (!WeChatInAppAccountDetector.isWeChatPackage(fgPkg)) {
+            if (fgPkg.isBlank() || !WeChatInAppAccountDetector.isWeChatPackage(fgPkg)) {
                 return OcrWindowPrecondition(
                     ok = false,
-                    errorCode = "NOT_IN_WECHAT",
-                    reasonZh = "当前前台不是微信窗口，请切到主微信后再点击",
+                    errorCode = if (fgPkg.isBlank()) "WECHAT_SOURCE_UNKNOWN" else "NOT_IN_WECHAT",
+                    reasonZh = if (fgPkg.isBlank()) "无法识别当前前台窗口包名，已拒绝读取" else "当前前台不是微信窗口，请切到主微信后再点击",
+                )
+            }
+            if (fgWinId <= 0) {
+                return OcrWindowPrecondition(
+                    ok = false,
+                    errorCode = "WECHAT_SOURCE_UNKNOWN",
+                    reasonZh = "无法确认当前微信窗口标识，已拒绝读取",
                 )
             }
             if (WeChatInAppAccountDetector.hasCloneTitleMarker(fgTitle)) {

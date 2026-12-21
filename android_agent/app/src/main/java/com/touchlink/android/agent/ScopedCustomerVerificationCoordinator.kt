@@ -14,7 +14,6 @@ import com.touchlink.android.wechat.ScopedConsentClaimHandle
 import com.touchlink.android.wechat.ScopedConsentRequest
 import com.touchlink.android.wechat.ScopedOcrCaptureConfig
 import com.touchlink.android.wechat.ScopedOcrCaptureSession
-import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatPrivacySanitizer
@@ -25,7 +24,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
 
@@ -64,9 +62,29 @@ internal class ScopedCustomerVerificationCoordinator(
     private val transitionSettleMs: Long = DEFAULT_TRANSITION_SETTLE_MS,
     private val transitionPollMs: Long = DEFAULT_TRANSITION_POLL_MS,
 ) {
+    private data class PendingConsentPromptKey(
+        val promptSeq: Long,
+        val flowId: String,
+        val epoch: Long,
+        val subscriptionId: String,
+        val bindingVersion: Int,
+    )
+
+    private sealed class ConsentHandleVerdict {
+        data object Ignore : ConsentHandleVerdict()
+        data class Accepted(val genBefore: Long) : ConsentHandleVerdict()
+    }
+
     private val lock = Any()
     private val generation = AtomicLong(0L)
-    private val stepInFlight = AtomicBoolean(false)
+    private val stepTokenSeq = AtomicLong(0L)
+    private val activeStepToken = AtomicLong(0L)
+
+    @Volatile
+    private var awaitingPrompt: PendingConsentPromptKey? = null
+
+    private val consumedPromptSeqs = LinkedHashSet<Long>()
+    private val consumedClaimTokens = LinkedHashSet<String>()
 
     @Volatile
     private var activeSession: ScopedOcrCaptureSession? = null
@@ -88,10 +106,11 @@ internal class ScopedCustomerVerificationCoordinator(
 
     fun hasActiveCaptureSession(): Boolean = synchronized(lock) { activeSession != null }
 
-    fun isStepInFlight(): Boolean = stepInFlight.get()
+    fun isStepInFlight(): Boolean = activeStepToken.get() != 0L
 
     fun isScopedRoundActive(): Boolean = synchronized(lock) {
         inScopedRound ||
+            awaitingPrompt != null ||
             activeSession != null ||
             controller.scopedConsentManager.hasAnyPendingPrompt() ||
             controller.engine.hasActiveContinuityVerification()
@@ -99,6 +118,7 @@ internal class ScopedCustomerVerificationCoordinator(
 
     fun shouldHandleVerifyTap(needsOcr: Boolean, isWeChatPkg: Boolean): Boolean = synchronized(lock) {
         if (inScopedRound ||
+            awaitingPrompt != null ||
             activeSession != null ||
             controller.scopedConsentManager.hasAnyPendingPrompt() ||
             controller.engine.hasActiveContinuityVerification()
@@ -118,8 +138,7 @@ internal class ScopedCustomerVerificationCoordinator(
         initialSnapshot: ScopedA11yVerifySnapshot,
         needsOcr: Boolean,
     ): VerifyTapDispatchOutcome {
-        val isWx = WeChatInAppAccountDetector.isWeChatPackage(initialSnapshot.precondition.pkg) ||
-            initialSnapshot.precondition.errorCode != "NOT_IN_WECHAT"
+        val isWx = WeChatInAppAccountDetector.isWeChatPackage(initialSnapshot.precondition.pkg)
         if (!shouldHandleVerifyTap(needsOcr, isWx)) {
             return VerifyTapDispatchOutcome.NOT_APPLICABLE
         }
@@ -139,7 +158,6 @@ internal class ScopedCustomerVerificationCoordinator(
         val activeInfo = controller.engine.currentContinuityVerificationSessionInfo()
         if (activeInfo != null || currentSess != null) {
             if (activeInfo == null || currentSess == null) {
-                // Started continuity round lost session cleanly -> fail closed, never silently fall back
                 cancelOrInvalidate(
                     reasonCode = "PROJECTION_STOPPED_OR_CHANGED",
                     reasonZh = "单应用共享会话已结束，请重新点「核验」发起",
@@ -151,8 +169,10 @@ internal class ScopedCustomerVerificationCoordinator(
             return VerifyTapDispatchOutcome.HANDLED
         }
 
-        // In scoped round after an earlier terminal fail? Clear flag so a clean new prompt can begin, never fallback.
-        synchronized(lock) { inScopedRound = false }
+        synchronized(lock) {
+            inScopedRound = false
+            awaitingPrompt = null
+        }
         startNewScopedConsentPrompt(initialSnapshot)
         return VerifyTapDispatchOutcome.HANDLED
     }
@@ -167,8 +187,11 @@ internal class ScopedCustomerVerificationCoordinator(
             return
         }
         val pre = snapshot.precondition
-        if (!pre.ok) {
-            emitCodeReceipt("blocked", pre.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" })
+        if (!pre.ok || !WeChatInAppAccountDetector.isWeChatPackage(pre.pkg) || pre.windowId <= 0) {
+            val code = pre.errorCode.ifBlank {
+                if (!WeChatInAppAccountDetector.isWeChatPackage(pre.pkg)) "NOT_IN_WECHAT" else "WECHAT_SOURCE_UNKNOWN"
+            }
+            emitCodeReceipt("blocked", code)
             return
         }
         val settings = settingsProvider()
@@ -193,6 +216,7 @@ internal class ScopedCustomerVerificationCoordinator(
             generation.incrementAndGet()
             jobToCancel = pendingJob
             pendingJob = null
+            awaitingPrompt = null
             staleToClose = detachSessionLocked()
             inScopedRound = true
         }
@@ -209,11 +233,24 @@ internal class ScopedCustomerVerificationCoordinator(
             deviceId = settings.deviceId,
         )
         if (req == null) {
-            synchronized(lock) { inScopedRound = false }
+            synchronized(lock) {
+                inScopedRound = false
+                awaitingPrompt = null
+            }
             val code = errHandle?.errorCode.orEmpty().ifBlank { "SCOPED_PROMPT_INVALID_CONTEXT" }
             onLog("VFY", "scoped_prompt_rejected code=$code")
             emitCodeReceipt("blocked", code)
             return
+        }
+
+        synchronized(lock) {
+            awaitingPrompt = PendingConsentPromptKey(
+                promptSeq = req.promptSeq,
+                flowId = req.flowId,
+                epoch = req.epoch,
+                subscriptionId = req.subscriptionId,
+                bindingVersion = req.bindingVersion,
+            )
         }
 
         val disclosure = WeChatUiGuidance.scopedConsentDisclosure()
@@ -229,7 +266,12 @@ internal class ScopedCustomerVerificationCoordinator(
         try {
             launchScopedConsentActivity(req)
         } catch (_: RuntimeException) {
-            synchronized(lock) { inScopedRound = false }
+            synchronized(lock) {
+                if (awaitingPrompt?.promptSeq == req.promptSeq) {
+                    awaitingPrompt = null
+                }
+                inScopedRound = false
+            }
             controller.cancelScopedConsentPrompt(
                 promptSeq = req.promptSeq,
                 promptNonce = req.promptNonce,
@@ -241,14 +283,17 @@ internal class ScopedCustomerVerificationCoordinator(
                 reasonZh = "未能打开单应用授权弹窗，请重试",
                 notifyListener = false,
             )
+            setMediaProjectionForeground(false, "未能打开单应用授权弹窗")
             emitCodeReceipt("blocked", "OCR_CONSENT_CANCELLED")
         }
     }
 
     fun onScopedConsentResult(scope: CoroutineScope, handle: ScopedConsentClaimHandle) {
-        if (handle.errorCode == "SCOPED_PROMPT_SUPERSEDED") {
+        val verdict = validateAndConsumeHandle(handle)
+        if (verdict !is ConsentHandleVerdict.Accepted) {
             return
         }
+
         if (!handle.ok) {
             val code = handle.errorCode.ifBlank { "OCR_CONSENT_CANCELLED" }
             val (staleSess, oldJob) = synchronized(lock) {
@@ -297,6 +342,7 @@ internal class ScopedCustomerVerificationCoordinator(
         }
 
         val gen = generation.incrementAndGet()
+        val myStepToken = stepTokenSeq.incrementAndGet()
         val (prevSess, prevJob) = synchronized(lock) {
             val j = pendingJob
             pendingJob = null
@@ -305,6 +351,7 @@ internal class ScopedCustomerVerificationCoordinator(
         }
         prevJob?.cancel()
         prevSess?.close("SESSION_SUPERSEDED")
+        activeStepToken.set(myStepToken)
 
         // Android 14+ requires FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION BEFORE getMediaProjection()
         setMediaProjectionForeground(true, "单应用共享已授权，返回主微信识别第1步...")
@@ -315,6 +362,7 @@ internal class ScopedCustomerVerificationCoordinator(
         } catch (t: Throwable) {
             val code = classifySafeErrorCode(t)
             synchronized(lock) { inScopedRound = false }
+            activeStepToken.compareAndSet(myStepToken, 0L)
             setMediaProjectionForeground(false, "单应用共享启动失败")
             onLog("VFY", "scoped_session_create_failed code=$code")
             emitCodeReceipt("blocked", code)
@@ -324,6 +372,7 @@ internal class ScopedCustomerVerificationCoordinator(
         val projId = "proj_${grant.evidence.flowId}_${grant.evidence.promptSeq}"
         synchronized(lock) {
             if (gen != generation.get()) {
+                activeStepToken.compareAndSet(myStepToken, 0L)
                 session.close("SESSION_SUPERSEDED")
                 return
             }
@@ -332,40 +381,39 @@ internal class ScopedCustomerVerificationCoordinator(
             activeFlowId = grant.evidence.flowId
             activeEpoch = grant.evidence.epoch
         }
-        stepInFlight.set(true)
+        session.setOnSessionClosedListener { closedReason ->
+            onUnderlyingSessionClosed(gen, session, closedReason)
+        }
 
         val job = scope.launch {
             var sessionRetained = false
-            var foregroundDropped = false
+            var foregroundHandled = false
             try {
                 val returnSnap = awaitTransitionReturnToWeChat(gen, session)
                 if (returnSnap == null || gen != generation.get()) {
+                    foregroundHandled = true
                     return@launch
                 }
                 if (!returnSnap.a11yEnabled || !returnSnap.screenInteractive || !returnSnap.unlocked) {
                     val code = if (!returnSnap.a11yEnabled) "A11Y_DISABLED" else "SCREEN_LOCKED"
-                    failCurrentRound(gen, session, code, notifyController = false)
+                    failCurrentRound(gen, myStepToken, session, code, notifyController = false)
+                    foregroundHandled = true
                     return@launch
                 }
-                if (!returnSnap.precondition.ok) {
+                if (!returnSnap.precondition.ok ||
+                    !WeChatInAppAccountDetector.isWeChatPackage(returnSnap.precondition.pkg) ||
+                    returnSnap.precondition.windowId <= 0
+                ) {
                     val code = returnSnap.precondition.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" }
-                    failCurrentRound(gen, session, code, notifyController = false)
+                    failCurrentRound(gen, myStepToken, session, code, notifyController = false)
+                    foregroundHandled = true
                     return@launch
                 }
                 val preWinId = returnSnap.precondition.windowId
-                if (preWinId <= 0) {
-                    failCurrentRound(gen, session, "WINDOW_ID_REQUIRED", notifyController = false)
-                    return@launch
-                }
 
-                // Step 1 OCR after returning cleanly to primary WeChat (visibility callback may arrive after attach).
                 val blocks = session.captureAndRecognizeStep(
-                    beforeCaptureCheck = {
-                        ensureRoundValidForStep(gen, expectedWinId = preWinId)
-                    },
-                    afterCaptureCheck = {
-                        ensureRoundValidForStep(gen, expectedWinId = preWinId)
-                    },
+                    beforeCaptureCheck = { ensureRoundValidForStep(gen, expectedWinId = preWinId) },
+                    afterCaptureCheck = { ensureRoundValidForStep(gen, expectedWinId = preWinId) },
                     overlayGate = overlayGateProvider(),
                     recheckMeId = true,
                 )
@@ -374,25 +422,32 @@ internal class ScopedCustomerVerificationCoordinator(
                 val postSnap = a11yProvider()
                 if (!postSnap.a11yEnabled || !postSnap.screenInteractive || !postSnap.unlocked) {
                     val code = if (!postSnap.a11yEnabled) "A11Y_DISABLED" else "SCREEN_LOCKED"
-                    failCurrentRound(gen, session, code, notifyController = false)
+                    failCurrentRound(gen, myStepToken, session, code, notifyController = false)
+                    foregroundHandled = true
                     return@launch
                 }
                 if (!postSnap.precondition.ok ||
-                    (preWinId > 0 && postSnap.precondition.windowId > 0 && preWinId != postSnap.precondition.windowId)
+                    !WeChatInAppAccountDetector.isWeChatPackage(postSnap.precondition.pkg) ||
+                    postSnap.precondition.windowId <= 0 ||
+                    preWinId != postSnap.precondition.windowId
                 ) {
                     val code = if (!postSnap.precondition.ok) {
                         postSnap.precondition.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" }
+                    } else if (!WeChatInAppAccountDetector.isWeChatPackage(postSnap.precondition.pkg)) {
+                        "NOT_IN_WECHAT"
                     } else {
                         "WINDOW_ID_CONTRADICTION"
                     }
-                    failCurrentRound(gen, session, code, notifyController = false)
+                    failCurrentRound(gen, myStepToken, session, code, notifyController = false)
+                    foregroundHandled = true
                     return@launch
                 }
 
                 val latestSettings = settingsProvider()
                 val latestManagedErr = controller.validateManagedPrimaryForContinuity(latestSettings.deviceId)
                 if (latestManagedErr != null) {
-                    failCurrentRound(gen, session, latestManagedErr.first, notifyController = false)
+                    failCurrentRound(gen, myStepToken, session, latestManagedErr.first, notifyController = false)
+                    foregroundHandled = true
                     return@launch
                 }
 
@@ -410,10 +465,12 @@ internal class ScopedCustomerVerificationCoordinator(
                 if (!beginRes.ok || beginRes.session == null) {
                     failCurrentRound(
                         gen,
+                        myStepToken,
                         session,
                         beginRes.errorCode.ifBlank { "INVALID_SESSION_CONFIG" },
                         notifyController = false,
                     )
+                    foregroundHandled = true
                     return@launch
                 }
 
@@ -434,12 +491,13 @@ internal class ScopedCustomerVerificationCoordinator(
                 onLog("VFY", "scoped_step1 ok=${step1.ok} stage=${step1.stage.name} code=${step1.errorCode}")
 
                 if (gen != generation.get()) {
+                    foregroundHandled = true
                     return@launch
                 }
                 val receiptToEmit = if (step1.terminal) {
                     releaseSessionIfCurrent(gen, step1.errorCode.ifBlank { "SESSION_INVALIDATED" })
                     setMediaProjectionForeground(false, "核验已中止")
-                    foregroundDropped = true
+                    foregroundHandled = true
                     if (!step1.verified) {
                         val r = WeChatUiGuidance.continuityStageReceipt(step1.stage, step1.errorCode)
                         Triple(r, "blocked", step1.errorCode)
@@ -449,6 +507,7 @@ internal class ScopedCustomerVerificationCoordinator(
                 } else {
                     sessionRetained = true
                     setMediaProjectionForeground(true, "单应用连续核验进行中")
+                    foregroundHandled = true
                     val r = WeChatUiGuidance.continuityStageReceipt(step1.stage, step1.errorCode)
                     Triple(r, WeChatUiGuidance.continuityStageStepName(step1.stage), step1.errorCode)
                 }
@@ -457,13 +516,14 @@ internal class ScopedCustomerVerificationCoordinator(
                         pendingJob = null
                     }
                 }
-                stepInFlight.set(false)
+                activeStepToken.compareAndSet(myStepToken, 0L)
                 receiptToEmit?.let { (r, stepName, errCode) ->
                     emitReceipt(r.title, r.hint, stepName, errCode, r.message)
                 }
             } catch (ce: CancellationException) {
                 if (gen == generation.get()) {
-                    failCurrentRound(gen, session, "CONTINUITY_CANCELLED", notifyController = false)
+                    failCurrentRound(gen, myStepToken, session, "CONTINUITY_CANCELLED", notifyController = false)
+                    foregroundHandled = true
                 } else {
                     session.close("SESSION_SUPERSEDED")
                 }
@@ -471,15 +531,16 @@ internal class ScopedCustomerVerificationCoordinator(
             } catch (t: Throwable) {
                 if (gen == generation.get()) {
                     val code = classifySafeErrorCode(t)
-                    failCurrentRound(gen, session, code, notifyController = controller.engine.hasActiveContinuityVerification())
+                    failCurrentRound(gen, myStepToken, session, code, notifyController = controller.engine.hasActiveContinuityVerification())
+                    foregroundHandled = true
                 } else {
                     session.close("SESSION_SUPERSEDED")
                 }
             } finally {
-                stepInFlight.set(false)
+                activeStepToken.compareAndSet(myStepToken, 0L)
                 if (!sessionRetained && gen == generation.get()) {
                     releaseSessionIfCurrent(gen, "STEP1_NOT_RETAINED")
-                    if (!foregroundDropped) {
+                    if (!foregroundHandled) {
                         setMediaProjectionForeground(false, "微信实时接待就绪")
                     }
                 }
@@ -494,7 +555,79 @@ internal class ScopedCustomerVerificationCoordinator(
             if (gen == generation.get()) {
                 pendingJob = job
             } else {
+                activeStepToken.compareAndSet(myStepToken, 0L)
                 job.cancel()
+            }
+        }
+    }
+
+    private fun validateAndConsumeHandle(handle: ScopedConsentClaimHandle): ConsentHandleVerdict {
+        val cleanFlow = handle.flowId.trim()
+        val seq = handle.promptSeq
+        val ep = handle.epoch
+        val cleanToken = handle.claimToken.trim()
+        if (seq <= 0L || cleanFlow.isEmpty() || ep < 0L) {
+            return ConsentHandleVerdict.Ignore
+        }
+        if (handle.ok && cleanToken.isEmpty()) {
+            return ConsentHandleVerdict.Ignore
+        }
+
+        val currentSettings = settingsProvider()
+        val currentMeta = controller.engine.currentPendingVerificationFlowMeta(wallClockMs())
+        val currentEpoch = controller.engine.currentContactVerificationEpoch()
+
+        return synchronized(lock) {
+            if (seq in consumedPromptSeqs) {
+                return@synchronized ConsentHandleVerdict.Ignore
+            }
+            if (handle.ok && cleanToken in consumedClaimTokens) {
+                return@synchronized ConsentHandleVerdict.Ignore
+            }
+            val expected = awaitingPrompt
+            if (expected != null) {
+                if (expected.promptSeq != seq ||
+                    expected.flowId != cleanFlow ||
+                    expected.epoch != ep
+                ) {
+                    return@synchronized ConsentHandleVerdict.Ignore
+                }
+                awaitingPrompt = null
+                recordConsumedHandleLocked(seq, if (handle.ok) cleanToken else "")
+                return@synchronized ConsentHandleVerdict.Accepted(generation.get())
+            }
+
+            // No awaiting prompt recorded in coordinator: NEVER touch an active/retained session!
+            if (activeSession != null || inScopedRound || controller.engine.hasActiveContinuityVerification()) {
+                return@synchronized ConsentHandleVerdict.Ignore
+            }
+            if (currentMeta == null || currentMeta.expired ||
+                currentMeta.flowId != cleanFlow || currentEpoch != ep
+            ) {
+                return@synchronized ConsentHandleVerdict.Ignore
+            }
+            if (controller.validateManagedPrimaryForContinuity(currentSettings.deviceId) != null) {
+                return@synchronized ConsentHandleVerdict.Ignore
+            }
+            if (!handle.ok && controller.scopedConsentManager.hasAnyPendingPrompt()) {
+                return@synchronized ConsentHandleVerdict.Ignore
+            }
+            recordConsumedHandleLocked(seq, if (handle.ok) cleanToken else "")
+            ConsentHandleVerdict.Accepted(generation.get())
+        }
+    }
+
+    private fun recordConsumedHandleLocked(seq: Long, token: String) {
+        consumedPromptSeqs.add(seq)
+        while (consumedPromptSeqs.size > 64) {
+            val oldest = consumedPromptSeqs.firstOrNull() ?: break
+            consumedPromptSeqs.remove(oldest)
+        }
+        if (token.isNotEmpty()) {
+            consumedClaimTokens.add(token)
+            while (consumedClaimTokens.size > 64) {
+                val oldest = consumedClaimTokens.firstOrNull() ?: break
+                consumedClaimTokens.remove(oldest)
             }
         }
     }
@@ -504,7 +637,8 @@ internal class ScopedCustomerVerificationCoordinator(
         session: ScopedOcrCaptureSession,
         currentStage: ContinuityProofStage,
     ) {
-        if (!stepInFlight.compareAndSet(false, true)) {
+        val myStepToken = stepTokenSeq.incrementAndGet()
+        if (!activeStepToken.compareAndSet(0L, myStepToken)) {
             emitReceipt("正在识字", "请等待本帧识别完成", "busy", "", null)
             return
         }
@@ -518,20 +652,25 @@ internal class ScopedCustomerVerificationCoordinator(
                 val preSnap = a11yProvider()
                 if (!preSnap.a11yEnabled || !preSnap.screenInteractive || !preSnap.unlocked) {
                     val code = if (!preSnap.a11yEnabled) "A11Y_DISABLED" else "SCREEN_LOCKED"
-                    failCurrentRound(gen, session, code, notifyController = true)
+                    failCurrentRound(gen, myStepToken, session, code, notifyController = true)
                     return@launch
                 }
                 val preWinId = preSnap.precondition.windowId
-                if (!preSnap.precondition.ok || preWinId <= 0) {
-                    val preErrCode = preSnap.precondition.errorCode.ifBlank { "WINDOW_ID_REQUIRED" }
-                    failCurrentRound(gen, session, preErrCode, notifyController = true)
+                if (!preSnap.precondition.ok ||
+                    !WeChatInAppAccountDetector.isWeChatPackage(preSnap.precondition.pkg) ||
+                    preWinId <= 0
+                ) {
+                    val preErrCode = preSnap.precondition.errorCode.ifBlank {
+                        if (!WeChatInAppAccountDetector.isWeChatPackage(preSnap.precondition.pkg)) "NOT_IN_WECHAT" else "WINDOW_ID_REQUIRED"
+                    }
+                    failCurrentRound(gen, myStepToken, session, preErrCode, notifyController = true)
                     return@launch
                 }
 
                 val preSettings = settingsProvider()
                 val preManagedErr = controller.validateManagedPrimaryForContinuity(preSettings.deviceId)
                 if (preManagedErr != null) {
-                    failCurrentRound(gen, session, preManagedErr.first, notifyController = true)
+                    failCurrentRound(gen, myStepToken, session, preManagedErr.first, notifyController = true)
                     return@launch
                 }
 
@@ -540,12 +679,8 @@ internal class ScopedCustomerVerificationCoordinator(
                         currentStage == ContinuityProofStage.NEED_CONTACT_PROFILE
 
                 val blocks = session.captureAndRecognizeStep(
-                    beforeCaptureCheck = {
-                        ensureRoundValidForStep(gen, expectedWinId = preWinId)
-                    },
-                    afterCaptureCheck = {
-                        ensureRoundValidForStep(gen, expectedWinId = preWinId)
-                    },
+                    beforeCaptureCheck = { ensureRoundValidForStep(gen, expectedWinId = preWinId) },
+                    afterCaptureCheck = { ensureRoundValidForStep(gen, expectedWinId = preWinId) },
                     overlayGate = overlayGateProvider(),
                     recheckMeId = needHighQualityId,
                 )
@@ -554,25 +689,29 @@ internal class ScopedCustomerVerificationCoordinator(
                 val postSnap = a11yProvider()
                 if (!postSnap.a11yEnabled || !postSnap.screenInteractive || !postSnap.unlocked) {
                     val code = if (!postSnap.a11yEnabled) "A11Y_DISABLED" else "SCREEN_LOCKED"
-                    failCurrentRound(gen, session, code, notifyController = true)
+                    failCurrentRound(gen, myStepToken, session, code, notifyController = true)
                     return@launch
                 }
                 if (!postSnap.precondition.ok ||
-                    (postSnap.precondition.windowId > 0 && preWinId != postSnap.precondition.windowId)
+                    !WeChatInAppAccountDetector.isWeChatPackage(postSnap.precondition.pkg) ||
+                    postSnap.precondition.windowId <= 0 ||
+                    preWinId != postSnap.precondition.windowId
                 ) {
                     val postErr = if (!postSnap.precondition.ok) {
                         postSnap.precondition.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" }
+                    } else if (!WeChatInAppAccountDetector.isWeChatPackage(postSnap.precondition.pkg)) {
+                        "NOT_IN_WECHAT"
                     } else {
                         "WINDOW_ID_CONTRADICTION"
                     }
-                    failCurrentRound(gen, session, postErr, notifyController = true)
+                    failCurrentRound(gen, myStepToken, session, postErr, notifyController = true)
                     return@launch
                 }
 
                 val latestSettings = settingsProvider()
                 val latestManagedErr = controller.validateManagedPrimaryForContinuity(latestSettings.deviceId)
                 if (latestManagedErr != null) {
-                    failCurrentRound(gen, session, latestManagedErr.first, notifyController = true)
+                    failCurrentRound(gen, myStepToken, session, latestManagedErr.first, notifyController = true)
                     return@launch
                 }
 
@@ -615,22 +754,22 @@ internal class ScopedCustomerVerificationCoordinator(
                         pendingJob = null
                     }
                 }
-                stepInFlight.set(false)
+                activeStepToken.compareAndSet(myStepToken, 0L)
                 receiptToEmit?.let { (r, stepName, errCode) ->
                     emitReceipt(r.title, r.hint, stepName, errCode, r.message)
                 }
             } catch (ce: CancellationException) {
                 if (gen == generation.get()) {
-                    failCurrentRound(gen, session, "CONTINUITY_CANCELLED", notifyController = true)
+                    failCurrentRound(gen, myStepToken, session, "CONTINUITY_CANCELLED", notifyController = true)
                 }
                 throw ce
             } catch (t: Throwable) {
                 if (gen == generation.get()) {
                     val code = classifySafeErrorCode(t)
-                    failCurrentRound(gen, session, code, notifyController = true)
+                    failCurrentRound(gen, myStepToken, session, code, notifyController = true)
                 }
             } finally {
-                stepInFlight.set(false)
+                activeStepToken.compareAndSet(myStepToken, 0L)
                 synchronized(lock) {
                     if (pendingJob === coroutineContext[Job]) {
                         pendingJob = null
@@ -642,9 +781,52 @@ internal class ScopedCustomerVerificationCoordinator(
             if (gen == generation.get()) {
                 pendingJob = job
             } else {
+                activeStepToken.compareAndSet(myStepToken, 0L)
                 job.cancel()
             }
         }
+    }
+
+    private fun onUnderlyingSessionClosed(
+        expectedGen: Long,
+        closedSession: ScopedOcrCaptureSession,
+        reasonCode: String,
+    ) {
+        val cleanReason = reasonCode.ifBlank { "PROJECTION_STOPPED_OR_CHANGED" }
+        val (jobToCancel, expectedFlow, expectedEpoch) = synchronized(lock) {
+            if (expectedGen != generation.get() || activeSession !== closedSession) {
+                return
+            }
+            generation.incrementAndGet()
+            inScopedRound = false
+            val f = activeFlowId
+            val e = activeEpoch
+            detachSessionLocked()
+            val j = pendingJob
+            pendingJob = null
+            Triple(j, f, e)
+        }
+        jobToCancel?.cancel()
+        if (jobToCancel == null) {
+            // Only clear if no in-flight job is still running its own finally with token ownership
+            activeStepToken.set(0L)
+        }
+
+        val receipt = WeChatUiGuidance.verificationReceipt("blocked", cleanReason)
+        val curInfo = controller.engine.currentContinuityVerificationSessionInfo()
+        if (curInfo != null && curInfo.flowId == expectedFlow && curInfo.epoch == expectedEpoch) {
+            controller.cancelContinuityContactVerification(
+                reasonCode = cleanReason,
+                reasonZh = "${receipt.title}：${receipt.hint}",
+                clearPendingFlow = false,
+                notifyListener = true,
+            )
+        } else {
+            AgentRuntime.setWechatContactVerifyStatus("${receipt.title}：${receipt.hint}")
+        }
+        setMediaProjectionForeground(false, "核验共享已停止")
+        onLog("VFY", "scoped_backend_closed code=$cleanReason")
+        emitReceipt(receipt.title, receipt.hint, "blocked", cleanReason, receipt.message)
     }
 
     private suspend fun awaitTransitionReturnToWeChat(
@@ -662,28 +844,30 @@ internal class ScopedCustomerVerificationCoordinator(
             }
             val nowMono = monotonicMs()
             if (nowMono < startMono || (nowMono - startMono) > transitionWaitTimeoutMs) {
-                failCurrentRound(gen, session, "WECHAT_RETURN_TIMEOUT", notifyController = false)
+                failCurrentRound(gen, 0L, session, "WECHAT_RETURN_TIMEOUT", notifyController = false)
                 return null
             }
             val snap = a11yProvider()
             if (!snap.a11yEnabled || !snap.screenInteractive || !snap.unlocked) {
                 val code = if (!snap.a11yEnabled) "A11Y_DISABLED" else "SCREEN_LOCKED"
-                failCurrentRound(gen, session, code, notifyController = false)
+                failCurrentRound(gen, 0L, session, code, notifyController = false)
                 return null
             }
             val pre = snap.precondition
             if (pre.errorCode == "CLONE_WINDOW_FORBIDDEN") {
-                failCurrentRound(gen, session, "CLONE_WINDOW_FORBIDDEN", notifyController = false)
+                failCurrentRound(gen, 0L, session, "CLONE_WINDOW_FORBIDDEN", notifyController = false)
                 return null
             }
             val settings = settingsProvider()
             if (controller.validateManagedPrimaryForContinuity(settings.deviceId) != null) {
-                failCurrentRound(gen, session, "BINDING_VERSION_CHANGED", notifyController = false)
+                failCurrentRound(gen, 0L, session, "BINDING_VERSION_CHANGED", notifyController = false)
                 return null
             }
+            val singleWin = pre.visibleWindows.singleOrNull()
             val readyWeChat = pre.ok &&
                 WeChatInAppAccountDetector.isWeChatPackage(pre.pkg) &&
-                pre.windowId > 0
+                pre.windowId > 0 &&
+                (singleWin == null || (singleWin.rootReadable && WeChatInAppAccountDetector.isWeChatPackage(singleWin.pkg) && (singleWin.windowId <= 0 || singleWin.windowId == pre.windowId)))
             if (readyWeChat) {
                 val prevId = lastSnapshot?.precondition?.windowId ?: -1
                 if (cleanStableSinceMono < 0L || (prevId > 0 && prevId != pre.windowId)) {
@@ -713,11 +897,13 @@ internal class ScopedCustomerVerificationCoordinator(
             throw LocalScreenOcrCapture.OcrCaptureException("SCREEN_LOCKED", "屏幕已锁定或熄屏")
         }
         val pre = snap.precondition
-        if (!pre.ok) {
-            val c = pre.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" }
+        if (!pre.ok || !WeChatInAppAccountDetector.isWeChatPackage(pre.pkg) || pre.windowId <= 0) {
+            val c = pre.errorCode.ifBlank {
+                if (!WeChatInAppAccountDetector.isWeChatPackage(pre.pkg)) "NOT_IN_WECHAT" else "WECHAT_SOURCE_UNKNOWN"
+            }
             throw LocalScreenOcrCapture.OcrCaptureException(c, pre.reasonZh.ifBlank { "微信窗口异常" })
         }
-        if (expectedWinId > 0 && pre.windowId > 0 && pre.windowId != expectedWinId) {
+        if (expectedWinId > 0 && pre.windowId != expectedWinId) {
             throw LocalScreenOcrCapture.OcrCaptureException("WINDOW_ID_CONTRADICTION", "采集中窗口已变化")
         }
         val settings = settingsProvider()
@@ -743,7 +929,7 @@ internal class ScopedCustomerVerificationCoordinator(
         a11y: ScopedA11yVerifySnapshot,
     ): ContinuityEnvironmentSnapshot {
         val pre = a11y.precondition
-        // A11y cannot reliably inspect taskId or OS UserHandle; report -1 / null honestly without spoofing.
+        // A11y cannot reliably inspect taskId or OS UserHandle; report -1 / null and real pkg without WeChat fallback.
         return ContinuityEnvironmentSnapshot(
             nowMs = nowWallMs,
             flowId = flowId,
@@ -753,7 +939,7 @@ internal class ScopedCustomerVerificationCoordinator(
             scopeSignals = signals,
             screenInteractive = a11y.screenInteractive,
             deviceLocked = !a11y.unlocked,
-            observedPkg = pre.pkg.ifBlank { WECHAT_PACKAGE },
+            observedPkg = pre.pkg.trim(),
             observedActivity = pre.observedActivity,
             reportedWindowId = pre.windowId,
             taskId = -1,
@@ -767,6 +953,7 @@ internal class ScopedCustomerVerificationCoordinator(
 
     private fun failCurrentRound(
         gen: Long,
+        myStepToken: Long,
         session: ScopedOcrCaptureSession,
         code: String,
         notifyController: Boolean,
@@ -779,13 +966,13 @@ internal class ScopedCustomerVerificationCoordinator(
                 generation.incrementAndGet()
                 inScopedRound = false
                 if (activeSession === session) {
-                    activeSession = null
-                    activeProjectionSessionId = ""
-                    activeFlowId = ""
-                    activeEpoch = -1L
+                    detachSessionLocked()
                 }
                 true
             }
+        }
+        if (myStepToken > 0L) {
+            activeStepToken.compareAndSet(myStepToken, 0L)
         }
         session.close(cleanCode)
         if (!wasCurrent) return
@@ -832,6 +1019,7 @@ internal class ScopedCustomerVerificationCoordinator(
             val active = isScopedRoundActive()
             generation.incrementAndGet()
             inScopedRound = false
+            awaitingPrompt = null
             val j = pendingJob
             pendingJob = null
             Triple(detachSessionLocked(), j, active)
@@ -839,7 +1027,9 @@ internal class ScopedCustomerVerificationCoordinator(
         jobToCancel?.cancel()
         toClose?.close(cleanCode)
         if (hadActive) {
-            stepInFlight.set(false)
+            if (jobToCancel == null) {
+                activeStepToken.set(0L)
+            }
             if (controller.engine.hasActiveContinuityVerification()) {
                 controller.cancelContinuityContactVerification(
                     reasonCode = cleanCode,
@@ -865,13 +1055,16 @@ internal class ScopedCustomerVerificationCoordinator(
             val active = isScopedRoundActive()
             generation.incrementAndGet()
             inScopedRound = false
+            awaitingPrompt = null
             val j = pendingJob
             pendingJob = null
             Triple(detachSessionLocked(), j, active)
         }
         jobToCancel?.cancel()
         toClose?.close(reasonCode)
-        stepInFlight.set(false)
+        if (jobToCancel == null) {
+            activeStepToken.set(0L)
+        }
         controller.cancelScopedConsentPrompt(
             reasonCode = reasonCode,
             reasonZh = reasonZh,

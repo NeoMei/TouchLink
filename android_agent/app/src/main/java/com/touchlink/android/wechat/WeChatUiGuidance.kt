@@ -11,7 +11,7 @@ internal object WeChatUiGuidance {
             when (step) {
                 "need_private_chat" -> return VerificationReceipt("主号核验通过", "去目标单聊点核验")
                 "need_chat_info" -> return VerificationReceipt("私聊已锚定", "点聊天信息再核验")
-                "need_contact_profile" -> return VerificationReceipt("聊天信息通过", "点对方头像再核验")
+                "need_contact_profile" -> return VerificationReceipt("单聊核验通过", "点对方头像再核验")
                 "need_return_chat_info" -> return VerificationReceipt("资料页一致", "返回聊天信息点核验")
                 "need_return_private_chat" -> return VerificationReceipt("回聊确认中", "回原私聊点核验")
                 "verified" -> return VerificationReceipt("已核联系人", "等待服务端确认")
@@ -27,8 +27,9 @@ internal object WeChatUiGuidance {
             "SCOPE_APP_SELECTOR_MISSING", "SINGLE_APP_SCOPE_UNCONFIRMED" -> "请仅选主微信单应用"
             "SCOPE_API_LEVEL_UNSUPPORTED" -> "系统版本不支持单应用授权"
             "SCOPED_GRANT_INVALID", "SCOPED_PROMPT_MISSING_OR_REBUILT", "SCOPED_PROMPT_SUPERSEDED", "SCOPED_PROMPT_ORDER_INVALID" -> "授权已失效，请重试"
-            "MULTI_WINDOW_OR_RESIZE_FORBIDDEN" -> "禁止分屏或多窗调整"
-            "SHARED_TASK_NOT_VISIBLE", "PROJECTION_STOPPED_OR_CHANGED", "TARGET_CONTENT_LOST" -> "共享窗口已变化或中断"
+            "MULTI_WINDOW_OR_RESIZE_FORBIDDEN", "UNEXPECTED_CONTENT_RESIZE" -> "禁止分屏或多窗调整"
+            "SHARED_TASK_NOT_VISIBLE", "PROJECTION_STOPPED_OR_CHANGED", "PROJECTION_REVOKED", "TARGET_CONTENT_LOST" -> "共享窗口已变化或中断"
+            "CLOCK_REGRESSION" -> "系统时间异常，请重试"
             "WINDOW_ID_CONTRADICTION", "WINDOW_NOT_ADVANCED_TO_CHAT_INFO", "WINDOW_NOT_ADVANCED_TO_PROFILE",
             "RETURN_CHAT_INFO_WINDOW_MISMATCH", "RETURN_CHAT_WINDOW_MISMATCH" -> "页面或窗口顺序异常，请重验"
             "RETURN_CHAT_TITLE_MISMATCH", "CONTACT_PROFILE_TITLE_MISMATCH", "CONTACT_PROFILE_TARGET_MISMATCH" -> "联系人对象不一致"
