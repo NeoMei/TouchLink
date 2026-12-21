@@ -537,6 +537,42 @@ object WeChatChatBackfillVerifier {
     internal fun isChatInputChromeBlockForSampling(b: OcrLineBlock): Boolean =
         isChatInputOcrChromeBlock(b)
 
+    internal fun resolveMeasuredInputBarTopNorm(blocks: List<OcrLineBlock>): Int? =
+        blocks.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
+            ?.takeIf { it.hasInputBarStructure && it.inputBarTopPx > 0 && it.frameHeightPx > 0 }
+            ?.let { ((it.inputBarTopPx * 1000) / it.frameHeightPx).coerceIn(780, 975) }
+
+    internal fun findOcrInputTopNormFromBlocks(blocks: List<OcrLineBlock>): Int? =
+        blocks.filter { isChatInputOcrChromeBlock(it) }.minOfOrNull { it.boundsNorm[1] }
+
+    internal fun computeCredibleMaxMessageBottomNorm(
+        measuredInputBarTopNorm: Int?,
+        ocrInputTopY: Int?,
+    ): Int = if (measuredInputBarTopNorm != null) {
+        minOf(955, minOf(ocrInputTopY ?: measuredInputBarTopNorm, measuredInputBarTopNorm) - 6)
+    } else {
+        minOf(870, (ocrInputTopY ?: 870) - 8)
+    }
+
+    internal fun isNonMessageChromeForSampling(
+        blk: OcrLineBlock,
+        maxBubbleY: Int,
+        measuredInputBarTopNorm: Int? = resolveMeasuredInputBarTopNorm(listOf(blk)),
+    ): Boolean {
+        val box = VisibleTextBox(
+            text = blk.text.trim(),
+            cls = "OcrLine",
+            bounds = blk.boundsNorm,
+            confidence = blk.confidence,
+            bubbleId = blk.bubbleId,
+            bubbleBoundsNorm = blk.bubbleBoundsNorm,
+            hasBubbleContainerProof = blk.hasBubbleContainerProof,
+        )
+        return isNavigationChromeBox(box, maxBubbleY) ||
+            isNewMessagePillBox(box) ||
+            isInputChromeAnchorBox(box, measuredInputBarTopNorm)
+    }
+
     internal fun isVerifiedSectionTimeTextForMediaBypass(b: OcrLineBlock): Boolean =
         hasCorroboratedTextConfidence(b) && TIME_BAR_REGEX.matches(b.text.trim())
 
@@ -1047,12 +1083,22 @@ object WeChatChatBackfillVerifier {
         // input_chrome must reflect actual input bar chrome blocks, never bubble proof alone.
         val hasInputChrome = blocks.any { isChatInputOcrChromeBlock(it) }
         val hasBubbles = blocks.any { it.hasBubbleContainerProof }
-        val clustered = if (blocks.isNotEmpty()) clusterOcrLineBoxes(blocks, conservativeManagerMode = conservativeManagerMode) else null
+        val measuredInputBarTopNorm = resolveMeasuredInputBarTopNorm(blocks)
+        val clustered = if (blocks.isNotEmpty()) {
+            clusterOcrLineBoxes(
+                blocks = blocks,
+                conservativeManagerMode = conservativeManagerMode,
+                measuredInputBarTopNorm = measuredInputBarTopNorm,
+            )
+        } else {
+            null
+        }
         val parsed = if (clustered != null) {
             parseVisiblePrivateChat(
                 boxes = clustered.boxes,
                 requiredTargetName = null,
                 hasUncertainInboundBoundary = clustered.hasUncertainInboundBoundary,
+                measuredInputBarTopNorm = measuredInputBarTopNorm,
             )
         } else {
             null
@@ -2880,14 +2926,23 @@ object WeChatChatBackfillVerifier {
         detectOcrContextBlock(blocks)?.let { (code, reason) ->
             return PrivateChatAnchorResult(isPrivateChat = false, errorCode = code, reasonZh = reason)
         }
-        detectNonPrivateChatOcrReason(blocks, requiredTargetName = null)?.let { (code, reason) ->
+        val measuredInputBarTopNorm = resolveMeasuredInputBarTopNorm(blocks)
+        detectNonPrivateChatOcrReason(
+            blocks,
+            requiredTargetName = null,
+            measuredInputBarTopNorm = measuredInputBarTopNorm,
+        )?.let { (code, reason) ->
             return PrivateChatAnchorResult(isPrivateChat = false, errorCode = code, reasonZh = reason)
         }
-        val clustered = clusterOcrLineBoxes(blocks)
+        val clustered = clusterOcrLineBoxes(
+            blocks = blocks,
+            measuredInputBarTopNorm = measuredInputBarTopNorm,
+        )
         val parsed = parseVisiblePrivateChat(
             boxes = clustered.boxes,
             requiredTargetName = null,
             hasUncertainInboundBoundary = clustered.hasUncertainInboundBoundary,
+            measuredInputBarTopNorm = measuredInputBarTopNorm,
         )
         if (!parsed.ok) {
             return PrivateChatAnchorResult(
@@ -2935,10 +2990,7 @@ object WeChatChatBackfillVerifier {
         detectOcrContextBlock(blocks)?.let { (code, reason) ->
             return ParsedPrivateChatScreen(ok = false, errorCode = code, errorReasonZh = reason)
         }
-        val measuredInputBarTopNorm = blocks
-            .firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
-            ?.takeIf { it.hasInputBarStructure && it.inputBarTopPx > 0 && it.frameHeightPx > 0 }
-            ?.let { ((it.inputBarTopPx * 1000) / it.frameHeightPx).coerceIn(780, 975) }
+        val measuredInputBarTopNorm = resolveMeasuredInputBarTopNorm(blocks)
         detectNonPrivateChatOcrReason(
             blocks,
             requiredTargetName = requiredTargetName,
@@ -2950,7 +3002,11 @@ object WeChatChatBackfillVerifier {
                 errorReasonZh = reason,
             )
         }
-        val clustered = clusterOcrLineBoxes(blocks, conservativeManagerMode = conservativeManagerMode)
+        val clustered = clusterOcrLineBoxes(
+            blocks = blocks,
+            conservativeManagerMode = conservativeManagerMode,
+            measuredInputBarTopNorm = measuredInputBarTopNorm,
+        )
         return parseVisiblePrivateChat(
             boxes = clustered.boxes,
             requiredTargetName = requiredTargetName,
@@ -2999,14 +3055,8 @@ object WeChatChatBackfillVerifier {
             return "NOT_IN_PRIVATE_CHAT" to "当前处于微信「我」或资料页，请打开目标单人私聊窗口"
         }
 
-        val ocrInputTopY = blocks
-            .filter { b -> b.boundsNorm.size == 4 && b.boundsNorm[1] >= 520 && b.text.trim() in CHAT_INPUT_OCR_CHROME }
-            .minOfOrNull { it.boundsNorm[1] }
-        val maxBubbleY = if (measuredInputBarTopNorm != null) {
-            minOf(955, minOf(ocrInputTopY ?: measuredInputBarTopNorm, measuredInputBarTopNorm) - 6)
-        } else {
-            minOf(870, (ocrInputTopY ?: 870) - 8)
-        }
+        val ocrInputTopY = findOcrInputTopNormFromBlocks(blocks)
+        val maxBubbleY = computeCredibleMaxMessageBottomNorm(measuredInputBarTopNorm, ocrInputTopY)
         fun isMessageAreaBubble(b: OcrLineBlock): Boolean {
             if (b.boundsNorm.size != 4) return false
             if (b.boundsNorm[1] < 148 || b.boundsNorm[3] > maxBubbleY) return false
@@ -3401,7 +3451,11 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        val clustered = clusterOcrLineBoxes(ocrBlocks, conservativeManagerMode = conservativeManagerMode)
+        val clustered = clusterOcrLineBoxes(
+            blocks = ocrBlocks,
+            conservativeManagerMode = conservativeManagerMode,
+            measuredInputBarTopNorm = resolveMeasuredInputBarTopNorm(ocrBlocks),
+        )
         if (conservativeManagerMode && clustered.hasUncertainInboundBoundary) {
             return ChatBackfillExtractResult(
                 ok = false,
@@ -3631,12 +3685,16 @@ object WeChatChatBackfillVerifier {
         return side != ChatBubbleSide.LEFT_INBOUND && side != ChatBubbleSide.RIGHT_SELF
     }
 
-    private fun isInputChromeAnchorBox(box: VisibleTextBox): Boolean {
+    private fun isInputChromeAnchorBox(
+        box: VisibleTextBox,
+        measuredInputBarTopNorm: Int? = null,
+    ): Boolean {
         if (box.bounds.size != 4 || box.bounds[1] < 520) return false
         if (box.fromEditable) return true
         val clean = box.text.trim()
         if (clean !in setOf("发送", "Send", "按住 说话")) return false
-        if (isNavigationControlBox(box) || box.bounds[1] >= 850) return true
+        val chromeThreshold = measuredInputBarTopNorm?.let { it - 12 } ?: 850
+        if (isNavigationControlBox(box) || box.bounds[1] >= chromeThreshold) return true
         val side = classifySide(box.bounds)
         return side != ChatBubbleSide.LEFT_INBOUND && side != ChatBubbleSide.RIGHT_SELF
     }
@@ -3695,11 +3753,16 @@ object WeChatChatBackfillVerifier {
         return side != ChatBubbleSide.LEFT_INBOUND && side != ChatBubbleSide.RIGHT_SELF
     }
 
-    private fun isMergeableChatText(box: VisibleTextBox): Boolean {
+    private fun isMergeableChatText(
+        box: VisibleTextBox,
+        maxBubbleY: Int = 870,
+        measuredInputBarTopNorm: Int? = null,
+    ): Boolean {
         val clean = box.text.trim()
         if (clean.isEmpty()) return false
-        if (isNavigationChromeBox(box)) return false
+        if (isNavigationChromeBox(box, maxBubbleY)) return false
         if (isNewMessagePillBox(box)) return false
+        if (isInputChromeAnchorBox(box, measuredInputBarTopNorm)) return false
         val side = classifySide(box.bounds)
         if (side == ChatBubbleSide.CENTER_SYSTEM && !isBubbleStructureBox(box)) {
             if (TIME_BAR_REGEX.matches(clean)) return false
@@ -3708,9 +3771,13 @@ object WeChatChatBackfillVerifier {
         return true
     }
 
-    private fun isMergeableChatLine(blk: OcrLineBlock): Boolean {
+    private fun isMergeableChatLine(
+        blk: OcrLineBlock,
+        maxBubbleY: Int = 870,
+        measuredInputBarTopNorm: Int? = null,
+    ): Boolean {
         return isMergeableChatText(
-            VisibleTextBox(
+            box = VisibleTextBox(
                 text = blk.text.trim(),
                 cls = "OcrLine",
                 bounds = blk.boundsNorm,
@@ -3718,7 +3785,9 @@ object WeChatChatBackfillVerifier {
                 bubbleId = blk.bubbleId,
                 bubbleBoundsNorm = blk.bubbleBoundsNorm,
                 hasBubbleContainerProof = blk.hasBubbleContainerProof,
-            )
+            ),
+            maxBubbleY = maxBubbleY,
+            measuredInputBarTopNorm = measuredInputBarTopNorm,
         )
     }
 
@@ -3748,6 +3817,7 @@ object WeChatChatBackfillVerifier {
     private fun clusterOcrLineBoxes(
         blocks: List<OcrLineBlock>,
         conservativeManagerMode: Boolean = false,
+        measuredInputBarTopNorm: Int? = resolveMeasuredInputBarTopNorm(blocks),
     ): OcrClusterResult {
         val sorted = blocks
             .filter {
@@ -3758,19 +3828,37 @@ object WeChatChatBackfillVerifier {
             }
             .sortedWith(compareBy<OcrLineBlock> { it.boundsNorm[1] }.thenBy { it.boundsNorm[0] })
 
+        val ocrInputTopY = findOcrInputTopNormFromBlocks(blocks)
+        val measuredMaxBubbleY = if (measuredInputBarTopNorm != null) {
+            computeCredibleMaxMessageBottomNorm(measuredInputBarTopNorm, ocrInputTopY)
+        } else {
+            null
+        }
+        val effectiveChromeMaxBubbleY = measuredMaxBubbleY ?: 870
+
+        fun isBoundsInMessageBand(bounds: IntArray): Boolean {
+            if (measuredMaxBubbleY != null) {
+                return bounds[1] >= 145 && bounds[3] <= measuredMaxBubbleY
+            }
+            val cy = (bounds[1] + bounds[3]) / 2
+            return cy in 145..865
+        }
+
         val clustered = mutableListOf<VisibleTextBox>()
         var uncertainInboundBoundary = false
         for (blk in sorted) {
             val txt = blk.text.trim()
             val b = blk.boundsNorm
-            val cy = (b[1] + b[3]) / 2
-            val inMessageBand = cy in 145..865
+            val inMessageBand = isBoundsInMessageBand(b)
             val side = classifySide(b)
             val prev = clustered.lastOrNull()
             if (inMessageBand && prev != null && (side == ChatBubbleSide.LEFT_INBOUND || side == ChatBubbleSide.RIGHT_SELF)) {
-                val prevCy = (prev.bounds[1] + prev.bounds[3]) / 2
                 val prevSide = classifySide(prev.bounds)
-                if (prevCy in 145..865 && prevSide == side && isMergeableChatText(prev) && isMergeableChatLine(blk)) {
+                if (isBoundsInMessageBand(prev.bounds) &&
+                    prevSide == side &&
+                    isMergeableChatText(prev, effectiveChromeMaxBubbleY, measuredInputBarTopNorm) &&
+                    isMergeableChatLine(blk, effectiveChromeMaxBubbleY, measuredInputBarTopNorm)
+                ) {
                     val gapY = b[1] - prev.bounds[3]
                     val prevH = (prev.bounds[3] - prev.bounds[1]).coerceAtLeast(1)
                     val curH = (b[3] - b[1]).coerceAtLeast(1)
@@ -3947,13 +4035,9 @@ object WeChatChatBackfillVerifier {
         }
 
         val ocrInputTopY = boxes
-            .filter { b -> isInputChromeAnchorBox(b) }
+            .filter { b -> isInputChromeAnchorBox(b, measuredInputBarTopNorm) }
             .minOfOrNull { it.bounds[1] }
-        val maxBubbleY = if (measuredInputBarTopNorm != null) {
-            minOf(955, minOf(ocrInputTopY ?: measuredInputBarTopNorm, measuredInputBarTopNorm) - 6)
-        } else {
-            minOf(870, (ocrInputTopY ?: 870) - 8)
-        }
+        val maxBubbleY = computeCredibleMaxMessageBottomNorm(measuredInputBarTopNorm, ocrInputTopY)
 
         val messageCandidates = boxes
             .filter { b ->

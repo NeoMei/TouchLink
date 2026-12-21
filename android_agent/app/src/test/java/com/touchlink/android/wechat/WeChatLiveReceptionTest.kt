@@ -5286,4 +5286,506 @@ class WeChatLiveReceptionTest {
             assertEquals(label, 0, e.getPendingCount())
         }
     }
+
+    @Test
+    fun testMeasuredBottomBoundaryUnifiesSamplingClusteringAndUncertaintyForCustomerAndManager() {
+        val canvas = 0xFFEEEEEE.toInt()
+        val bubbleWhite = 0xFFFFFFFF.toInt()
+        val dividerGray = 0xFFDADADA.toInt()
+        val toolbarGray = 0xFFF7F7F7.toInt()
+        val iconDark = 0xFF333333.toInt()
+        val widthPx = 1080
+        val heightPx = 2376
+
+        fun isInCircle(px: Int, py: Int, cx: Int, cy: Int, r: Int): Boolean {
+            val dx = px - cx
+            val dy = py - cy
+            return dx * dx + dy * dy <= r * r
+        }
+
+        fun buildToolbarPixels(bubbles: List<SyntheticRect>): (Int, Int) -> Int = { px, py ->
+            when {
+                py in 2174..2175 -> dividerGray
+                py in 2176..2196 -> toolbarGray
+                py == 2197 -> if (px in 133..837) canvas else toolbarGray
+                py in 2198..2303 && px in 133..837 -> bubbleWhite
+                py == 2304 -> if (px in 133..837) canvas else toolbarGray
+                py in 2198..2309 -> when {
+                    isInCircle(px, py, 82, 2251, 36) -> iconDark
+                    isInCircle(px, py, 882, 2251, 36) -> iconDark
+                    isInCircle(px, py, 990, 2251, 36) -> iconDark
+                    else -> toolbarGray
+                }
+                py >= 2310 -> 0xFF000000.toInt()
+                bubbles.any { it.contains(px, py) } -> bubbleWhite
+                else -> canvas
+            }
+        }
+
+        // Convert normalized [x1,y1,x2,y2] to padded bubble rect in px
+        fun leftBubbleRect(y1Norm: Int, y2Norm: Int, x2Norm: Int = 520): SyntheticRect {
+            val topPx = ((y1Norm - 6) * heightPx) / 1000
+            val botPx = ((y2Norm + 6) * heightPx) / 1000
+            val leftPx = (138 * widthPx) / 1000
+            val rightPx = ((x2Norm + 12) * widthPx) / 1000
+            return SyntheticRect(leftPx, topPx, rightPx - leftPx + 1, botPx - topPx + 1, bubbleWhite)
+        }
+
+        // 1. Two left lines inside one bubble below 865 (150,870,502,882) & (150,888,440,900) with 915‰ input bar
+        run {
+            val singleBubble = leftBubbleRect(870, 900, 502)
+            val pixels = buildToolbarPixels(listOf(singleBubble))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("第一行消息内容", intArrayOf(150, 870, 502, 882), confidence = 0.96f),
+                OcrLineBlock("第二行续接内容", intArrayOf(150, 888, 440, 900), confidence = 0.96f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 922, 720, 958)),
+                OcrLineBlock("微信", intArrayOf(60, 976, 150, 994)),
+            )
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            assertEquals("ocr_b_1", sampled[1].bubbleId)
+            assertEquals("ocr_b_1", sampled[2].bubbleId)
+            assertTrue(sampled[1].hasBubbleContainerProof)
+            assertTrue(sampled[2].hasBubbleContainerProof)
+            assertEquals("", sampled[3].bubbleId)
+            assertFalse(sampled[3].hasBubbleContainerProof)
+            assertEquals("", sampled[4].bubbleId)
+            assertFalse(sampled[4].hasBubbleContainerProof)
+
+            for (managerMode in listOf(false, true)) {
+                val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                    blocks = sampled,
+                    requiredTargetName = "边界客户",
+                    conservativeManagerMode = managerMode,
+                )
+                assertTrue("manager=$managerMode err=${parsed.errorCode}", parsed.ok)
+                assertFalse("manager=$managerMode", parsed.hasUncertainInboundBoundary)
+                assertEquals("manager=$managerMode", 1, parsed.items.size)
+                assertEquals("第一行消息内容 第二行续接内容", parsed.items[0].text)
+            }
+        }
+
+        // 2. Two left lines straddling 865 (850..862 and 868..880) inside one bubble -> merged in both modes
+        run {
+            val straddleBubble = leftBubbleRect(850, 880, 502)
+            val pixels = buildToolbarPixels(listOf(straddleBubble))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("跨线第一句", intArrayOf(150, 850, 502, 862), confidence = 0.96f),
+                OcrLineBlock("跨线第二句", intArrayOf(150, 868, 440, 880), confidence = 0.96f),
+                OcrLineBlock("发送", intArrayOf(820, 922, 950, 958)),
+            )
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            assertTrue(sampled[1].hasBubbleContainerProof)
+            assertEquals(sampled[1].bubbleId, sampled[2].bubbleId)
+            for (managerMode in listOf(false, true)) {
+                val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                    blocks = sampled,
+                    requiredTargetName = "边界客户",
+                    conservativeManagerMode = managerMode,
+                )
+                assertTrue(parsed.ok)
+                assertFalse(parsed.hasUncertainInboundBoundary)
+                assertEquals(1, parsed.items.size)
+                assertEquals("跨线第一句 跨线第二句", parsed.items[0].text)
+            }
+        }
+
+        // 3. Two separate left bubbles below 865 -> two distinct items, no merge, no uncertainInboundBoundary
+        run {
+            val b1 = leftBubbleRect(866, 878, 502)
+            val b2 = leftBubbleRect(892, 904, 440)
+            val pixels = buildToolbarPixels(listOf(b1, b2))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("独立泡一", intArrayOf(150, 866, 502, 878), confidence = 0.96f),
+                OcrLineBlock("独立泡二", intArrayOf(150, 892, 440, 904), confidence = 0.96f),
+                OcrLineBlock("切换", intArrayOf(40, 924, 110, 955)),
+            )
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            assertTrue(sampled[1].hasBubbleContainerProof)
+            assertTrue(sampled[2].hasBubbleContainerProof)
+            assertNotEquals(sampled[1].bubbleId, sampled[2].bubbleId)
+            assertEquals("", sampled[3].bubbleId)
+            for (managerMode in listOf(false, true)) {
+                val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                    blocks = sampled,
+                    requiredTargetName = "边界客户",
+                    conservativeManagerMode = managerMode,
+                )
+                assertTrue(parsed.ok)
+                assertFalse(parsed.hasUncertainInboundBoundary)
+                assertEquals(2, parsed.items.size)
+                assertEquals("独立泡一", parsed.items[0].text)
+                assertEquals("独立泡二", parsed.items[1].text)
+            }
+        }
+
+        // 4. Two adjacent left lines below 865 WITHOUT container proof (with 915‰ obs) -> unmerged AND uncertainInboundBoundary in both customer & manager
+        run {
+            val measuredObs = HistoryMediaBoundaryObservation(
+                status = HistoryMediaBoundaryStatus.NONE,
+                candidateCount = 0,
+                frameWidthPx = widthPx,
+                frameHeightPx = heightPx,
+                avatarBoundsPx = IntArray(0),
+                mediaBoundsPx = IntArray(0),
+                avatarBoundsNorm = IntArray(0),
+                mediaBoundsNorm = IntArray(0),
+                hasNeutralBottomWhitespace = false,
+                bottomWhitespacePx = 0,
+                avatarInnerSamples = IntArray(0),
+                mediaInnerSamples = IntArray(0),
+                hasInputBarStructure = true,
+                inputBarTopPx = 2174,
+            )
+            val unprovedBlocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110), historyMediaBoundaryObservation = measuredObs),
+                OcrLineBlock("无证明首行", intArrayOf(150, 870, 502, 882), confidence = 0.96f),
+                OcrLineBlock("无证明次行", intArrayOf(150, 888, 440, 900), confidence = 0.96f),
+                OcrLineBlock("底部导航按钮", intArrayOf(150, 920, 440, 945), confidence = 0.96f),
+            )
+            for (managerMode in listOf(false, true)) {
+                val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                    blocks = unprovedBlocks,
+                    requiredTargetName = "边界客户",
+                    conservativeManagerMode = managerMode,
+                )
+                assertTrue(parsed.ok)
+                assertTrue("manager=$managerMode must flag uncertainInboundBoundary", parsed.hasUncertainInboundBoundary)
+                assertEquals(2, parsed.items.size) // nav element at 920..945 excluded
+                assertEquals("无证明首行", parsed.items[0].text)
+                assertEquals("无证明次行", parsed.items[1].text)
+            }
+            // Also verify LiveReceptionEngine rejects manager conservative mode when unproved lines sit below 865
+            val (mgrGuard, mgrSess) = prepareVerifiedOcrSession(
+                role = ContactVerificationRole.MANAGER,
+                primaryWechatId = "wxid_cs_band_01",
+                contactTitle = "边界客户",
+                contactWechatId = "wxid_mgr_band_1",
+                verificationId = "cv_band_mgr_1",
+                subscriptionId = "sub_band_1",
+                baseTimeMs = 1_766_900_000_000L,
+            )
+            val mgrEngine = WeChatLiveReceptionEngine()
+            val rej = mgrEngine.enableFromOcr(
+                ocrBlocks = unprovedBlocks,
+                input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 901, nowMs = 1_766_900_001_000L),
+                guardDecision = mgrGuard,
+                contactSession = mgrSess,
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.IDLE, rej.status)
+            assertEquals("OCR_BUBBLE_BOUNDARY_UNCERTAIN", rej.errorCode)
+            assertEquals(0, mgrEngine.getPendingCount())
+        }
+
+        // 5. Unmeasured fallback preserves original 145..865/870 behavior
+        run {
+            val unmeasuredBlocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("越过未测量线", intArrayOf(150, 870, 502, 882), confidence = 0.96f),
+                OcrLineBlock("紧邻下线", intArrayOf(150, 888, 440, 900), confidence = 0.96f),
+            )
+            val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                blocks = unmeasuredBlocks,
+                requiredTargetName = "边界客户",
+                conservativeManagerMode = true,
+            )
+            assertTrue(parsed.ok)
+            assertFalse(parsed.hasUncertainInboundBoundary)
+            assertTrue(parsed.items.isEmpty())
+        }
+    }
+
+    private enum class BottomToolbarMode {
+        MULTI_SEGMENT_HAIRLINES,
+        MULTI_SEGMENT_WITH_BLACK_NAV,
+        DIVIDER_AND_BOX_WITH_BLACK_NAV,
+        BLACK_NAV_ONLY_NO_INPUT_BAR,
+        BLACK_NAV_GESTURE_ONLY_NO_INPUT_BAR,
+    }
+
+    @Test
+    fun testMultiSegmentHairlineToolbarAndBlackSystemNavBarCoexistence() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_ms_01",
+            contactTitle = "多段客户",
+            contactWechatId = "wxid_cust_ms_1",
+            verificationId = "cv_ms_1",
+            subscriptionId = "sub_ms_1",
+            baseTimeMs = 1_766_950_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 951, nowMs = 1_766_950_001_000L)
+
+        val canvas = 0xFFEEEEEE.toInt()
+        val toolbarGray = 0xFFF7F7F7.toInt()
+        val dividerGray = 0xFFCFCFCF.toInt()
+        val whiteBox = 0xFFFFFFFF.toInt()
+        val iconDark = 0xFF333333.toInt()
+        val avatarFill = 0xFF3A7BD5.toInt()
+        val avatarStripe = 0xFF2B5EA8.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+        val textGray = 0xFF888888.toInt()
+        val blackNav = 0xFF000000.toInt()
+
+        fun isInCircle(px: Int, py: Int, cx: Int, cy: Int, r: Int): Boolean {
+            val dx = px - cx
+            val dy = py - cy
+            return dx * dx + dy * dy <= r * r
+        }
+
+        fun glyphStrokePixel(px: Int, py: Int, bx: Int, by: Int, bw: Int, bh: Int): Boolean {
+            if (px !in bx until (bx + bw) || py !in by until (by + bh)) return false
+            val lx = px - bx
+            val ly = py - by
+            val cellW = maxOf(10, bw / 9)
+            val colInCell = lx % cellW
+            if (colInCell >= cellW - 4) return false
+            val rowMod = ly % 6
+            return rowMod < 3 || colInCell in 2..4
+        }
+
+        fun buildFramePixels(
+            mode: BottomToolbarMode,
+            widthPx: Int = 1080,
+            heightPx: Int = 2376,
+            shiftUpPx: Int = 0,
+            extraStickers: List<SyntheticRect> = emptyList(),
+            newBubble: SyntheticRect? = null,
+            newAvatar: SyntheticRect? = null,
+        ): (Int, Int) -> Int {
+            fun sy(y: Int) = (y * heightPx) / 2376
+            fun sx(x: Int) = (x * widthPx) / 1080
+
+            val avRect = SyntheticRect(sx(32), sy(1512) - shiftUpPx, sx(109), sx(109), avatarFill, avatarStripe)
+            val mdRect = SyntheticRect(sx(171), sy(1512) - shiftUpPx, sx(300), sy(540), mediaFill, mediaStripe)
+            val rightCard = SyntheticRect(sx(520), sy(760) - shiftUpPx, sx(400), sy(260), whiteBox, 0xFFD9E2EC.toInt())
+            val rightAv = SyntheticRect(sx(939), sy(760) - shiftUpPx, sx(109), sx(109), 0xFF8C52FF.toInt())
+
+            val trX = sx(384)
+            val trW = sx(310)
+            val trY = sy(2096) - shiftUpPx
+            val trH = maxOf(18, sy(37))
+
+            val divTop = sy(2174)
+            val divBot = maxOf(divTop + 1, sy(2176) - 1)
+            val topPadBot = sy(2197) - 1
+            val hairline1 = sy(2197)
+            val boxTop = sy(2198)
+            val boxBot = sy(2303)
+            val hairline2 = sy(2304)
+            val botPadTop = sy(2305)
+            val navTop = sy(2310)
+            val boxLeft = sx(133)
+            val boxRight = sx(837)
+            val barMidY = (boxTop + boxBot) / 2
+            val iconR = maxOf(12, sx(36))
+
+            return { px, py ->
+                val inBottomToolbar = when (mode) {
+                    BottomToolbarMode.MULTI_SEGMENT_HAIRLINES -> when {
+                        py in divTop..divBot -> dividerGray
+                        py in (divBot + 1)..topPadBot -> toolbarGray
+                        py == hairline1 -> if (px in boxLeft..boxRight) canvas else toolbarGray
+                        py in boxTop..boxBot -> when {
+                            px in boxLeft..boxRight -> whiteBox
+                            isInCircle(px, py, sx(66), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(902), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(1010), barMidY, iconR) -> iconDark
+                            else -> toolbarGray
+                        }
+                        py == hairline2 -> if (px in boxLeft..boxRight) canvas else toolbarGray
+                        py >= botPadTop -> toolbarGray
+                        else -> null
+                    }
+                    BottomToolbarMode.MULTI_SEGMENT_WITH_BLACK_NAV -> when {
+                        py >= navTop -> blackNav
+                        py in divTop..divBot -> dividerGray
+                        py in (divBot + 1)..topPadBot -> toolbarGray
+                        py == hairline1 -> if (px in boxLeft..boxRight) canvas else toolbarGray
+                        py in boxTop..boxBot -> when {
+                            px in boxLeft..boxRight -> whiteBox
+                            isInCircle(px, py, sx(66), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(902), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(1010), barMidY, iconR) -> iconDark
+                            else -> toolbarGray
+                        }
+                        py == hairline2 -> if (px in boxLeft..boxRight) canvas else toolbarGray
+                        py in botPadTop until navTop -> toolbarGray
+                        else -> null
+                    }
+                    BottomToolbarMode.DIVIDER_AND_BOX_WITH_BLACK_NAV -> when {
+                        py >= navTop -> blackNav
+                        py in divTop..divBot -> dividerGray
+                        py in boxTop..boxBot -> when {
+                            px in boxLeft..boxRight -> whiteBox
+                            isInCircle(px, py, sx(66), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(902), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(1010), barMidY, iconR) -> iconDark
+                            else -> null
+                        }
+                        else -> null
+                    }
+                    BottomToolbarMode.BLACK_NAV_ONLY_NO_INPUT_BAR -> if (py >= navTop) blackNav else null
+                    BottomToolbarMode.BLACK_NAV_GESTURE_ONLY_NO_INPUT_BAR -> when {
+                        py in (navTop + (heightPx - navTop) / 2 - 4)..(navTop + (heightPx - navTop) / 2 + 4) &&
+                            px in sx(360)..sx(720) -> whiteBox
+                        py >= navTop -> blackNav
+                        else -> null
+                    }
+                }
+                inBottomToolbar ?: when {
+                    rightCard.contains(px, py) -> rightCard.colorAt(px, py)
+                    rightAv.contains(px, py) -> rightAv.colorAt(px, py)
+                    avRect.contains(px, py) -> avRect.colorAt(px, py)
+                    mdRect.contains(px, py) -> mdRect.colorAt(px, py)
+                    newAvatar != null && newAvatar.contains(px, py) -> newAvatar.colorAt(px, py)
+                    newBubble != null && newBubble.contains(px, py) -> newBubble.colorAt(px, py)
+                    extraStickers.any { it.contains(px, py) } ->
+                        extraStickers.first { it.contains(px, py) }.colorAt(px, py)
+                    glyphStrokePixel(px, py, trX, trY, trW, trH) -> textGray
+                    else -> canvas
+                }
+            }
+        }
+
+        val trailingText = "关于多段工具栏的说明"
+        val baseOcrBlocks = listOf(
+            OcrLineBlock("多段客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock(trailingText, intArrayOf(356, 882, 642, 898), confidence = 0.88f),
+        )
+
+        // 1. Both 1px-hairline multi-segment toolbar AND both black-nav coexistences MUST detect 2174 (not 2305, not 2310)
+        for (mode in listOf(
+            BottomToolbarMode.MULTI_SEGMENT_HAIRLINES,
+            BottomToolbarMode.MULTI_SEGMENT_WITH_BLACK_NAV,
+            BottomToolbarMode.DIVIDER_AND_BOX_WITH_BLACK_NAV,
+        )) {
+            val rawObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = baseOcrBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = buildFramePixels(mode),
+            )
+            assertNotNull(mode.name, rawObs)
+            assertTrue(mode.name, rawObs!!.hasInputBarStructure)
+            assertTrue("${mode.name} inputBarTopPx=${rawObs.inputBarTopPx}", rawObs.inputBarTopPx in 2173..2175)
+            assertFalse(mode.name, rawObs.hasUnexplainedContentBelowMedia)
+            assertTrue(mode.name, rawObs.hasNeutralBottomWhitespace)
+            assertEquals(mode.name, HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, rawObs.status)
+            assertNotNull(mode.name, rawObs.trailingRow)
+
+            // Full BASELINE -> stationary STEP -> appended left message STEP
+            val sampledBase = recognizeSyntheticChatFrame(baseOcrBlocks, pixelReader = buildFramePixels(mode))
+            val engine = WeChatLiveReceptionEngine()
+            val baseRes = engine.enableFromOcr(
+                sampledBase, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(mode.name, LiveReceptionStatus.ACTIVE, baseRes.status)
+            assertEquals(mode.name, 0, baseRes.newlyQueuedCount)
+
+            val repeatRes = engine.stepFromOcr(
+                sampledBase, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(mode.name, LiveReceptionStatus.ACTIVE, repeatRes.status)
+            assertEquals(mode.name, 0, repeatRes.newlyQueuedCount)
+
+            val stepShift = 220
+            val newMsgY = 1995
+            val stepOcrBlocks = listOf(
+                OcrLineBlock("多段客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 260, 845, 305), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 470, 560, 505), confidence = 0.96f),
+                OcrLineBlock(trailingText, intArrayOf(356, 789, 642, 805), confidence = 0.88f),
+                OcrLineBlock("客户新增确认收到", intArrayOf(175, 846, 545, 875), confidence = 0.95f),
+            )
+            val stepPixels = buildFramePixels(
+                mode = mode,
+                shiftUpPx = stepShift,
+                newBubble = SyntheticRect(171, newMsgY, 460, 100, whiteBox),
+                newAvatar = SyntheticRect(32, newMsgY, 109, 109, avatarFill, avatarStripe),
+            )
+            val sampledStep = recognizeSyntheticChatFrame(stepOcrBlocks, pixelReader = stepPixels)
+            val appendRes = engine.stepFromOcr(
+                sampledStep, obs.copy(nowMs = obs.nowMs + 2_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(mode.name, LiveReceptionStatus.ACTIVE, appendRes.status)
+            assertEquals(mode.name, 1, appendRes.newlyQueuedCount)
+            assertEquals(mode.name, 1, engine.getPendingCount())
+            assertEquals("客户新增确认收到", engine.peekNextPending()?.contentText)
+        }
+
+        // 2. Scaled aspect ratio (720x1600) preserves proportional hairline multi-segment detection
+        run {
+            val scaledObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = baseOcrBlocks,
+                widthPx = 720,
+                heightPx = 1600,
+                pixelReader = buildFramePixels(
+                    mode = BottomToolbarMode.MULTI_SEGMENT_WITH_BLACK_NAV,
+                    widthPx = 720,
+                    heightPx = 1600,
+                ),
+            )
+            assertNotNull(scaledObs)
+            assertTrue(scaledObs!!.hasInputBarStructure)
+            val expectedTop = (2174 * 1600) / 2376
+            assertTrue("scaled inputBarTopPx=${scaledObs.inputBarTopPx} expected~$expectedTop", scaledObs.inputBarTopPx in (expectedTop - 2)..(expectedTop + 2))
+            assertFalse(scaledObs.hasUnexplainedContentBelowMedia)
+        }
+
+        // 3. No input bar + standalone black system nav bar (plain or gesture bar) MUST NOT recognize nav bar as input bar
+        for (noBarMode in listOf(
+            BottomToolbarMode.BLACK_NAV_ONLY_NO_INPUT_BAR,
+            BottomToolbarMode.BLACK_NAV_GESTURE_ONLY_NO_INPUT_BAR,
+        )) {
+            val noBarObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = baseOcrBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = buildFramePixels(noBarMode),
+            )
+            assertNotNull(noBarMode.name, noBarObs)
+            assertFalse("${noBarMode.name} must not mistake system nav bar as input bar", noBarObs!!.hasInputBarStructure)
+            assertEquals(noBarMode.name, 0, noBarObs.inputBarTopPx)
+
+            val sampledNoBar = recognizeSyntheticChatFrame(baseOcrBlocks, pixelReader = buildFramePixels(noBarMode))
+            val noBarEng = WeChatLiveReceptionEngine()
+            val noBarRes = noBarEng.enableFromOcr(
+                sampledNoBar, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(noBarMode.name, LiveReceptionStatus.IDLE, noBarRes.status)
+            assertEquals(noBarMode.name, 0, noBarEng.getPendingCount())
+        }
+
+        // 4. Negative control: separated wide card above 2174 across a 4px clean canvas gap MUST NOT merge into input bar
+        run {
+            val separatedCard = SyntheticRect(133, 2138, 704, 32, whiteBox)
+            val gapPixels = buildFramePixels(
+                mode = BottomToolbarMode.MULTI_SEGMENT_HAIRLINES,
+                extraStickers = listOf(separatedCard),
+            )
+            val gapObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = baseOcrBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = gapPixels,
+            )
+            assertNotNull(gapObs)
+            assertTrue(gapObs!!.hasInputBarStructure)
+            assertTrue("separated card must not pull inputBarTopPx up to 2138: ${gapObs.inputBarTopPx}", gapObs.inputBarTopPx in 2173..2175)
+            assertTrue(gapObs.hasUnexplainedContentBelowMedia)
+        }
+    }
 }

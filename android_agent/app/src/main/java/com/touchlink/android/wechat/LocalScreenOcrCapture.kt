@@ -1110,11 +1110,23 @@ object LocalScreenOcrCapture {
                                                 rawBlocksForSecondPass = blocks
                                                 deferReleaseToCoroutine = true
                                             } else {
-                                                val bubbleSegmented = assignBubbleContainersFromSampler(
+                                                val preBar = if (meRowReader == null && widthPx >= 200 && heightPx >= 300) {
+                                                    measureBottomInputBarForChat(
+                                                        blocks = blocks,
+                                                        widthPx = widthPx,
+                                                        heightPx = heightPx,
+                                                        pixelReader = pixelReader,
+                                                        isCancelled = { !isSubscribed() },
+                                                    )
+                                                } else {
+                                                    null
+                                                }
+                                                val bubbleSegmented = assignBubbleContainersFromSamplerWithMeasurement(
                                                     blocks = blocks,
                                                     widthPx = widthPx,
                                                     heightPx = heightPx,
                                                     pixelReader = pixelReader,
+                                                    precomputedInputBar = preBar,
                                                 )
                                                 segmentedDirect = if (meRowReader == null) {
                                                     attachHistoryMediaBoundaryObservation(
@@ -1123,6 +1135,7 @@ object LocalScreenOcrCapture {
                                                         heightPx = heightPx,
                                                         pixelReader = pixelReader,
                                                         isCancelled = { !isSubscribed() },
+                                                        precomputedInputBar = preBar,
                                                     )
                                                 } else {
                                                     bubbleSegmented
@@ -1227,19 +1240,32 @@ object LocalScreenOcrCapture {
                     )
                 }
             } else {
-                val bubbleSegmented = assignBubbleContainersFromSampler(
+                val callerCtx = coroutineContext
+                val preBar = if (widthPx >= 200 && heightPx >= 300) {
+                    measureBottomInputBarForChat(
+                        blocks = withSecondPass,
+                        widthPx = widthPx,
+                        heightPx = heightPx,
+                        pixelReader = pixelReader,
+                        isCancelled = { !callerCtx.isActive },
+                    )
+                } else {
+                    null
+                }
+                val bubbleSegmented = assignBubbleContainersFromSamplerWithMeasurement(
                     blocks = withSecondPass,
                     widthPx = widthPx,
                     heightPx = heightPx,
                     pixelReader = pixelReader,
+                    precomputedInputBar = preBar,
                 )
-                val callerCtx = coroutineContext
                 attachHistoryMediaBoundaryObservation(
                     blocks = bubbleSegmented,
                     widthPx = widthPx,
                     heightPx = heightPx,
                     pixelReader = pixelReader,
                     isCancelled = { !callerCtx.isActive },
+                    precomputedInputBar = preBar,
                 )
             }
             if (meRowReader == null) segmented else WeChatChatBackfillVerifier.recheckMeId(segmented, meRowReader)
@@ -1251,11 +1277,434 @@ object LocalScreenOcrCapture {
         }
     }
 
+    internal data class BottomInputBarMeasurement(
+        val canvasRgb: Int,
+        val bandTopPx: Int,
+        val ocrInputChromeTopNorm: Int?,
+        val ocrInputChromeTopPx: Int?,
+        val detectedPixelInputBarTopPx: Int?,
+        val hasInputBarStructure: Boolean,
+        val credibleInputTopPx: Int?,
+        val credibleInputTopNorm: Int?,
+    )
+
+    internal fun measureBottomInputBarForChat(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        isCancelled: () -> Boolean = { false },
+    ): BottomInputBarMeasurement? {
+        if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) return null
+        if (isCancelled()) return null
+        if (!WeChatChatBackfillVerifier.looksLikeChatScreenForMediaSampling(blocks)) return null
+
+        fun rgbDist(c1: Int, c2: Int): Int {
+            val r = abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF))
+            val g = abs(((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF))
+            val b = abs((c1 and 0xFF) - (c2 and 0xFF))
+            return r + g + b
+        }
+
+        fun isNeutralRgb(c: Int): Boolean {
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            return maxOf(r, g, b) - minOf(r, g, b) <= 24
+        }
+
+        fun rgbLuma(c: Int): Int = (((c shr 16) and 0xFF) * 299 + ((c shr 8) and 0xFF) * 587 + (c and 0xFF) * 114) / 1000
+        fun toNormY(py: Int): Int = ((py.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
+        fun fromNormX(nx: Int): Int = ((nx.coerceIn(0, 1000) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        fun fromNormY(ny: Int): Int = ((ny.coerceIn(0, 1000) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+
+        val headerBottomNorm = blocks.filter { b ->
+            b.boundsNorm.size == 4 && ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) in 25..148
+        }.maxOfOrNull { it.boundsNorm[3] } ?: 135
+        val bandTopNorm = maxOf(148, headerBottomNorm + 4)
+
+        val ocrInputChromeTopNorm = WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(blocks)
+        val preBandBottomNorm = minOf(915, (ocrInputChromeTopNorm ?: 915) - 2)
+        if (preBandBottomNorm <= bandTopNorm + 80) return null
+
+        val bandTopPx = fromNormY(bandTopNorm)
+        val preBandBottomPx = fromNormY(preBandBottomNorm)
+
+        val marginXs = listOf(
+            max(1, (widthPx * 6) / 1000),
+            max(2, (widthPx * 12) / 1000),
+            widthPx - 1 - max(2, (widthPx * 12) / 1000),
+            widthPx - 1 - max(1, (widthPx * 6) / 1000),
+        ).distinct()
+        val marginSamples = ArrayList<Int>(marginXs.size * 24)
+        for (i in 0 until 24) {
+            if (isCancelled()) return null
+            val py = bandTopPx + ((preBandBottomPx - bandTopPx) * i) / 23
+            for (mx in marginXs) {
+                marginSamples.add(pixelReader(mx, py))
+            }
+        }
+        if (marginSamples.isEmpty()) return null
+        var bestCanvasRgb = marginSamples[0]
+        var bestCount = 0
+        for (cand in marginSamples) {
+            val cnt = marginSamples.count { rgbDist(it, cand) <= 14 }
+            if (cnt > bestCount) {
+                bestCount = cnt
+                bestCanvasRgb = cand
+            }
+        }
+        if (bestCount < (marginSamples.size * 3) / 4 || !isNeutralRgb(bestCanvasRgb)) {
+            return null
+        }
+
+        val canvasRgb = bestCanvasRgb
+        fun isCanvas(rgb: Int): Boolean = rgbDist(rgb, canvasRgb) <= 18
+        val wsStepY = max(2, heightPx / 650)
+        val ocrInputChromeTopPx = ocrInputChromeTopNorm?.let { fromNormY(it) }
+        val inputProbeCols = IntArray(24) { i -> fromNormX(40 + (920 * i) / 23) }
+
+        fun isSolidBarRow(y: Int): Boolean {
+            if (y !in 0 until heightPx) return false
+            var nonCanvas = 0
+            var neutral = 0
+            for (px in inputProbeCols) {
+                val c = pixelReader(px, y)
+                if (!isCanvas(c)) {
+                    nonCanvas++
+                    if (isNeutralRgb(c)) neutral++
+                }
+            }
+            return nonCanvas >= 20 && neutral >= 18
+        }
+
+        fun isInputBoxBodyRow(y: Int): Boolean {
+            if (y !in 0 until heightPx) return false
+            var run = 0
+            var maxRun = 0
+            for (i in 4..18) {
+                val c = pixelReader(inputProbeCols[i], y)
+                if (!isCanvas(c) && isNeutralRgb(c)) {
+                    run++
+                    if (run > maxRun) maxRun = run
+                } else {
+                    run = 0
+                }
+            }
+            return maxRun >= 10
+        }
+
+        fun hasFlankInputControls(yStart: Int): Boolean {
+            val yEnd = minOf(heightPx - 1, yStart + max(48, heightPx / 42))
+            var leftFound = false
+            var rightFound = false
+            var ry = yStart
+            while (ry <= yEnd && !(leftFound && rightFound)) {
+                if (!leftFound) {
+                    for (i in 0..3) {
+                        if (!isCanvas(pixelReader(inputProbeCols[i], ry))) {
+                            leftFound = true
+                            break
+                        }
+                    }
+                }
+                if (!rightFound) {
+                    for (i in 19..23) {
+                        if (!isCanvas(pixelReader(inputProbeCols[i], ry))) {
+                            rightFound = true
+                            break
+                        }
+                    }
+                }
+                ry += wsStepY
+            }
+            return leftFound && rightFound
+        }
+
+        fun readOuterFrameRgb(y: Int): Int? {
+            if (y !in 0 until heightPx) return null
+            val l0 = pixelReader(inputProbeCols[0], y)
+            val l1 = pixelReader(inputProbeCols[1], y)
+            val r0 = pixelReader(inputProbeCols[22], y)
+            val r1 = pixelReader(inputProbeCols[23], y)
+            val samples = listOf(l0, l1, r0, r1)
+            val leftOk = (!isCanvas(l0) && isNeutralRgb(l0)) || (!isCanvas(l1) && isNeutralRgb(l1))
+            val rightOk = (!isCanvas(r0) && isNeutralRgb(r0)) || (!isCanvas(r1) && isNeutralRgb(r1))
+            if (!leftOk || !rightOk) return null
+            val valid = samples.filter { !isCanvas(it) && isNeutralRgb(it) }
+            if (valid.size < 3) return null
+            val ref = valid[0]
+            return if (valid.count { rgbDist(it, ref) <= 36 } >= 3) ref else null
+        }
+
+        fun findBottomInputBarTopPx(): Int? {
+            val searchStart = max(bandTopPx + 40, fromNormY(780))
+            val searchEnd = minOf(heightPx - 1, fromNormY(975))
+            val solidSustain = max(12, heightPx / 120)
+            val boxSustain = max(28, heightPx / 50)
+            val hairlineMaxGap = max(4, heightPx / 500)
+            val minUpperToolbarSeg = max(8, heightPx / 250)
+            val boxMinY = minOf(
+                fromNormY(830),
+                ocrInputChromeTopPx?.let { max(searchStart, it - max(45, heightPx / 45)) } ?: fromNormY(830),
+            )
+
+            fun isSegmentRow(y: Int): Boolean =
+                isSolidBarRow(y) || (y >= boxMinY && isInputBoxBodyRow(y))
+
+            fun isUniformDarkRow(y: Int): Boolean {
+                if (y !in 0 until heightPx) return false
+                var darkCount = 0
+                for (px in inputProbeCols) {
+                    val c = pixelReader(px, y)
+                    if (!isCanvas(c) && isNeutralRgb(c) && rgbLuma(c) <= 55) darkCount++
+                }
+                return darkCount >= 20
+            }
+
+            fun hasDarkNavTransition(yA: Int, yB: Int): Boolean {
+                if (rgbLuma(canvasRgb) < 140) return false
+                val aDark = isUniformDarkRow(yA)
+                val bDark = isUniformDarkRow(yB)
+                if (aDark == bDark) return false
+                val lightY = if (aDark) yB else yA
+                val lightOuter = readOuterFrameRgb(lightY) ?: return false
+                return rgbLuma(lightOuter) >= 140
+            }
+
+            data class BarBand(
+                val topY: Int,
+                val botY: Int,
+                val topOuterRgb: Int?,
+                val botOuterRgb: Int?,
+            )
+            val rawBands = ArrayList<BarBand>()
+            var sy = searchStart
+            while (sy <= searchEnd) {
+                if (isCancelled()) return null
+                var matched = false
+                if (isSolidBarRow(sy)) {
+                    var okCount = 1
+                    for (k in 1..3) {
+                        val cy = minOf(heightPx - 1, sy + (solidSustain * k) / 3)
+                        if (isSolidBarRow(cy)) okCount++
+                    }
+                    if (okCount >= 3) matched = true
+                }
+                if (!matched && sy >= boxMinY && isInputBoxBodyRow(sy) && hasFlankInputControls(sy)) {
+                    var okCount = 1
+                    for (k in 1..3) {
+                        val cy = minOf(heightPx - 1, sy + (boxSustain * k) / 3)
+                        if (isInputBoxBodyRow(cy) || isSolidBarRow(cy)) okCount++
+                    }
+                    if (okCount >= 3) matched = true
+                }
+                if (!matched) {
+                    sy += wsStepY
+                    continue
+                }
+
+                var segTop = sy
+                while (segTop > searchStart && isSegmentRow(segTop - 1)) {
+                    if (hasDarkNavTransition(segTop, segTop - 1)) break
+                    segTop--
+                }
+                var segBot = sy
+                val tailAnchorY = minOf(heightPx - 1, sy + solidSustain)
+                while (segBot < heightPx - 1) {
+                    val nextY = segBot + 1
+                    if (!isSegmentRow(nextY) && !(nextY <= tailAnchorY && isSolidBarRow(nextY))) break
+                    if (hasDarkNavTransition(segBot, nextY)) break
+                    segBot = nextY
+                }
+                rawBands.add(
+                    BarBand(
+                        topY = segTop,
+                        botY = segBot,
+                        topOuterRgb = readOuterFrameRgb(segTop) ?: readOuterFrameRgb(minOf(segBot, segTop + 2)),
+                        botOuterRgb = readOuterFrameRgb(segBot) ?: readOuterFrameRgb(max(segTop, segBot - 2)),
+                    )
+                )
+                sy = segBot + wsStepY
+            }
+            if (rawBands.isEmpty()) return null
+
+            // Merge sub-bands separated only by short inner border hairlines with matching outer toolbar sides
+            val mergedBands = ArrayList<BarBand>(rawBands.size)
+            for (band in rawBands) {
+                val prev = mergedBands.lastOrNull()
+                val gap = if (prev != null) band.topY - prev.botY - 1 else Int.MAX_VALUE
+                if (prev != null &&
+                    gap in 0..hairlineMaxGap &&
+                    !hasDarkNavTransition(prev.botY, band.topY) &&
+                    prev.botOuterRgb != null &&
+                    band.topOuterRgb != null &&
+                    rgbDist(prev.botOuterRgb, band.topOuterRgb) <= 40 &&
+                    (prev.botY + 1 until band.topY).all { hy ->
+                        val ho = readOuterFrameRgb(hy)
+                        ho != null && rgbDist(ho, prev.botOuterRgb) <= 40
+                    }
+                ) {
+                    mergedBands[mergedBands.lastIndex] = prev.copy(
+                        botY = band.botY,
+                        botOuterRgb = band.botOuterRgb ?: prev.botOuterRgb,
+                    )
+                } else {
+                    mergedBands.add(band)
+                }
+            }
+
+            fun isLikelySystemNavBar(band: BarBand): Boolean {
+                val reachesBottom = band.botY >= heightPx - max(4, heightPx / 400)
+                if (!reachesBottom) return false
+                val topNorm = toNormY(band.topY)
+                val heightNorm = toNormY(band.botY) - topNorm
+                val bh = (band.botY - band.topY).coerceAtLeast(1)
+                val sampleYs = listOf(
+                    band.topY + bh / 4,
+                    band.topY + bh / 2,
+                    band.topY + (bh * 3) / 4,
+                )
+                var darkOuterThirds = 0
+                var editBoxThirds = 0
+                for (sampleY in sampleYs) {
+                    val leftOut = pixelReader(inputProbeCols[0], sampleY)
+                    val rightOut = pixelReader(inputProbeCols[23], sampleY)
+                    if (!isCanvas(leftOut) && rgbLuma(leftOut) <= 55 &&
+                        !isCanvas(rightOut) && rgbLuma(rightOut) <= 55
+                    ) {
+                        darkOuterThirds++
+                    }
+                    val outerLumaMean = (rgbLuma(leftOut) + rgbLuma(rightOut)) / 2
+                    val centerLightCols = (6..17).count { idx ->
+                        rgbLuma(pixelReader(inputProbeCols[idx], sampleY)) - outerLumaMean >= 45
+                    }
+                    if (centerLightCols >= 8) {
+                        editBoxThirds++
+                    }
+                }
+                val hasDistinctEditBox = editBoxThirds >= 2
+                if (rgbLuma(canvasRgb) >= 140 && darkOuterThirds >= 2 && !hasDistinctEditBox && topNorm >= 900) {
+                    return true
+                }
+                if (topNorm >= 935 && heightNorm <= 70 && !hasDistinctEditBox) {
+                    return true
+                }
+                return false
+            }
+
+            val nonSystemBands = mergedBands.filterNot(::isLikelySystemNavBar)
+            val chosen = nonSystemBands.lastOrNull() ?: return null
+
+            var bodyTop = chosen.topY
+            var refOuter = chosen.topOuterRgb
+            while (bodyTop > searchStart) {
+                if (isSegmentRow(bodyTop - 1)) {
+                    if (hasDarkNavTransition(bodyTop, bodyTop - 1)) break
+                    if (refOuter == null) refOuter = readOuterFrameRgb(bodyTop - 1)
+                    bodyTop--
+                    continue
+                }
+                // Bridge short central border hairline (1..4px) into a sustained upper toolbar segment
+                if (refOuter != null) {
+                    var gapBottom = bodyTop - 1
+                    var bridgedTop = -1
+                    var gapCount = 0
+                    while (gapBottom >= searchStart && gapCount < hairlineMaxGap) {
+                        if (isSegmentRow(gapBottom)) break
+                        val ho = readOuterFrameRgb(gapBottom)
+                        if (ho == null || rgbDist(ho, refOuter) > 40) {
+                            gapBottom = -1
+                            break
+                        }
+                        gapCount++
+                        gapBottom--
+                    }
+                    if (gapBottom >= searchStart && gapCount in 1..hairlineMaxGap && isSegmentRow(gapBottom)) {
+                        var upperTop = gapBottom
+                        while (upperTop > searchStart && isSegmentRow(upperTop - 1)) {
+                            if (hasDarkNavTransition(upperTop, upperTop - 1)) break
+                            upperTop--
+                        }
+                        val upperOuter = readOuterFrameRgb(upperTop) ?: readOuterFrameRgb(gapBottom)
+                        if (gapBottom - upperTop + 1 >= minUpperToolbarSeg &&
+                            upperOuter != null &&
+                            rgbDist(upperOuter, refOuter) <= 40
+                        ) {
+                            bridgedTop = upperTop
+                        }
+                    }
+                    if (bridgedTop >= 0) {
+                        bodyTop = bridgedTop
+                        continue
+                    }
+                }
+                break
+            }
+
+            // Check for an optional full-width thin horizontal divider just above the input box
+            val dividerSearchLimit = max(searchStart, bodyTop - max(44, heightPx / 45))
+            var dy = bodyTop - 1
+            while (dy >= dividerSearchLimit) {
+                if (isSolidBarRow(dy)) {
+                    var divTop = dy
+                    while (divTop > dividerSearchLimit && isSolidBarRow(divTop - 1)) divTop--
+                    val divThick = dy - divTop + 1
+                    val aboveClean = divTop > 0 && (0 until 24).count { idx -> isCanvas(pixelReader(inputProbeCols[idx], divTop - 1)) } >= 20
+                    if (divThick <= max(6, heightPx / 320) && aboveClean) {
+                        return divTop
+                    }
+                    break
+                }
+                dy--
+            }
+            return bodyTop
+        }
+
+        val detectedPixelInputBarTopPx = findBottomInputBarTopPx()
+        val hasInputBarStructure = detectedPixelInputBarTopPx != null || ocrInputChromeTopPx != null
+        val credibleInputTopPx = when {
+            detectedPixelInputBarTopPx != null && ocrInputChromeTopPx != null ->
+                minOf(detectedPixelInputBarTopPx, ocrInputChromeTopPx)
+            detectedPixelInputBarTopPx != null -> detectedPixelInputBarTopPx
+            ocrInputChromeTopPx != null -> ocrInputChromeTopPx
+            else -> null
+        }
+        val credibleInputTopNorm = credibleInputTopPx
+            ?.takeIf { hasInputBarStructure && it > 0 }
+            ?.let { ((it * 1000) / heightPx).coerceIn(780, 975) }
+
+        return BottomInputBarMeasurement(
+            canvasRgb = canvasRgb,
+            bandTopPx = bandTopPx,
+            ocrInputChromeTopNorm = ocrInputChromeTopNorm,
+            ocrInputChromeTopPx = ocrInputChromeTopPx,
+            detectedPixelInputBarTopPx = detectedPixelInputBarTopPx,
+            hasInputBarStructure = hasInputBarStructure,
+            credibleInputTopPx = credibleInputTopPx,
+            credibleInputTopNorm = credibleInputTopNorm,
+        )
+    }
+
     internal fun assignBubbleContainersFromSampler(
         blocks: List<OcrLineBlock>,
         widthPx: Int,
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
+    ): List<OcrLineBlock> = assignBubbleContainersFromSamplerWithMeasurement(
+        blocks = blocks,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        pixelReader = pixelReader,
+        precomputedInputBar = null,
+    )
+
+    internal fun assignBubbleContainersFromSamplerWithMeasurement(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        precomputedInputBar: BottomInputBarMeasurement? = null,
     ): List<OcrLineBlock> {
         if (blocks.isEmpty() || widthPx <= 0 || heightPx <= 0) return blocks
         fun readNorm(nx: Int, ny: Int): Int {
@@ -1368,11 +1817,39 @@ object LocalScreenOcrCapture {
                 listOf(375, 465, 555, 640, 745).count(::matches) >= 3
         }
 
+        val measuredInputBarTopNorm = WeChatChatBackfillVerifier.resolveMeasuredInputBarTopNorm(blocks)
+            ?: precomputedInputBar?.credibleInputTopNorm
+            ?: if (widthPx >= 200 && heightPx >= 300) {
+                measureBottomInputBarForChat(
+                    blocks = blocks,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    pixelReader = pixelReader,
+                )?.credibleInputTopNorm
+            } else {
+                null
+            }
+        val measuredMaxBubbleY = if (measuredInputBarTopNorm != null) {
+            WeChatChatBackfillVerifier.computeCredibleMaxMessageBottomNorm(
+                measuredInputBarTopNorm = measuredInputBarTopNorm,
+                ocrInputTopY = precomputedInputBar?.ocrInputChromeTopNorm
+                    ?: WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(blocks),
+            )
+        } else {
+            null
+        }
+
         val menuRows = WeChatChatBackfillVerifier.meMenuRows(blocks)
         val metas = indexed.map { (origIdx, blk) ->
             val b = blk.boundsNorm
             val cy = (b[1] + b[3]) / 2
-            val side = if (cy in 145..865) classifyMessageSide(b) else 0
+            val inBand = if (measuredMaxBubbleY != null) {
+                b[1] >= 145 && b[3] <= measuredMaxBubbleY &&
+                    !WeChatChatBackfillVerifier.isNonMessageChromeForSampling(blk, measuredMaxBubbleY, measuredInputBarTopNorm)
+            } else {
+                cy in 145..865
+            }
+            val side = if (inBand) classifyMessageSide(b) else 0
             if (side == 0) {
                 LineColorMeta(origIdx, 0, null, null)
             } else {
@@ -1456,17 +1933,25 @@ object LocalScreenOcrCapture {
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
     ): List<OcrLineBlock> {
-        val segmented = assignBubbleContainersFromSampler(
+        val preBar = measureBottomInputBarForChat(
             blocks = blocks,
             widthPx = widthPx,
             heightPx = heightPx,
             pixelReader = pixelReader,
+        )
+        val segmented = assignBubbleContainersFromSamplerWithMeasurement(
+            blocks = blocks,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+            precomputedInputBar = preBar,
         )
         return attachHistoryMediaBoundaryObservation(
             blocks = segmented,
             widthPx = widthPx,
             heightPx = heightPx,
             pixelReader = pixelReader,
+            precomputedInputBar = preBar,
         )
     }
 
@@ -1476,6 +1961,7 @@ object LocalScreenOcrCapture {
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
         isCancelled: () -> Boolean = { false },
+        precomputedInputBar: BottomInputBarMeasurement? = null,
     ): List<OcrLineBlock> {
         if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) return blocks
         val obs = detectHistoryMediaBoundaryObservation(
@@ -1484,6 +1970,7 @@ object LocalScreenOcrCapture {
             heightPx = heightPx,
             pixelReader = pixelReader,
             isCancelled = isCancelled,
+            precomputedInputBar = precomputedInputBar,
         ) ?: return blocks
         val out = blocks.toMutableList()
         out[0] = out[0].copy(historyMediaBoundaryObservation = obs)
@@ -1496,10 +1983,17 @@ object LocalScreenOcrCapture {
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
         isCancelled: () -> Boolean = { false },
+        precomputedInputBar: BottomInputBarMeasurement? = null,
     ): HistoryMediaBoundaryObservation? {
         if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) return null
         if (isCancelled()) return null
-        if (!WeChatChatBackfillVerifier.looksLikeChatScreenForMediaSampling(blocks)) return null
+        val bar = precomputedInputBar ?: measureBottomInputBarForChat(
+            blocks = blocks,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+            isCancelled = isCancelled,
+        ) ?: return null
 
         fun rgbDist(c1: Int, c2: Int): Int {
             val r = abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF))
@@ -1524,179 +2018,15 @@ object LocalScreenOcrCapture {
             b.boundsNorm.size == 4 && ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) in 25..148
         }.maxOfOrNull { it.boundsNorm[3] } ?: 135
         val bandTopNorm = maxOf(148, headerBottomNorm + 4)
-
-        val ocrInputChromeTopNorm = blocks.filter { b ->
-            b.boundsNorm.size == 4 && b.boundsNorm[1] >= 520 &&
-                WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(b)
-        }.minOfOrNull { it.boundsNorm[1] }
-        val preBandBottomNorm = minOf(915, (ocrInputChromeTopNorm ?: 915) - 2)
-        if (preBandBottomNorm <= bandTopNorm + 80) return null
-
-        val bandTopPx = fromNormY(bandTopNorm)
-        val preBandBottomPx = fromNormY(preBandBottomNorm)
-
-        val marginXs = listOf(
-            max(1, (widthPx * 6) / 1000),
-            max(2, (widthPx * 12) / 1000),
-            widthPx - 1 - max(2, (widthPx * 12) / 1000),
-            widthPx - 1 - max(1, (widthPx * 6) / 1000),
-        ).distinct()
-        val marginSamples = ArrayList<Int>(marginXs.size * 24)
-        for (i in 0 until 24) {
-            if (isCancelled()) return null
-            val py = bandTopPx + ((preBandBottomPx - bandTopPx) * i) / 23
-            for (mx in marginXs) {
-                marginSamples.add(pixelReader(mx, py))
-            }
-        }
-        if (marginSamples.isEmpty()) return null
-        var bestCanvasRgb = marginSamples[0]
-        var bestCount = 0
-        for (cand in marginSamples) {
-            val cnt = marginSamples.count { rgbDist(it, cand) <= 14 }
-            if (cnt > bestCount) {
-                bestCount = cnt
-                bestCanvasRgb = cand
-            }
-        }
-        if (bestCount < (marginSamples.size * 3) / 4 || !isNeutralRgb(bestCanvasRgb)) {
-            return null
-        }
-
-        val canvasRgb = bestCanvasRgb
+        val bandTopPx = bar.bandTopPx
+        val canvasRgb = bar.canvasRgb
         fun isCanvas(rgb: Int): Boolean = rgbDist(rgb, canvasRgb) <= 18
         fun rgbLuma(c: Int): Int = (((c shr 16) and 0xFF) * 299 + ((c shr 8) and 0xFF) * 587 + (c and 0xFF) * 114) / 1000
-
-        // Measure actual bottom input-bar structure from pixels without hardcoding 885‰
         val wsStepY = max(2, heightPx / 650)
-        val ocrInputChromeTopPx = ocrInputChromeTopNorm?.let { fromNormY(it) }
-        val inputProbeCols = IntArray(24) { i -> fromNormX(40 + (920 * i) / 23) }
-
-        fun isSolidBarRow(y: Int): Boolean {
-            if (y !in 0 until heightPx) return false
-            var nonCanvas = 0
-            var neutral = 0
-            for (px in inputProbeCols) {
-                val c = pixelReader(px, y)
-                if (!isCanvas(c)) {
-                    nonCanvas++
-                    if (isNeutralRgb(c)) neutral++
-                }
-            }
-            return nonCanvas >= 20 && neutral >= 18
-        }
-
-        fun isInputBoxBodyRow(y: Int): Boolean {
-            if (y !in 0 until heightPx) return false
-            var run = 0
-            var maxRun = 0
-            for (i in 4..18) {
-                val c = pixelReader(inputProbeCols[i], y)
-                if (!isCanvas(c) && isNeutralRgb(c)) {
-                    run++
-                    if (run > maxRun) maxRun = run
-                } else {
-                    run = 0
-                }
-            }
-            return maxRun >= 10
-        }
-
-        fun hasFlankInputControls(yStart: Int): Boolean {
-            val yEnd = minOf(heightPx - 1, yStart + max(48, heightPx / 42))
-            var leftFound = false
-            var rightFound = false
-            var ry = yStart
-            while (ry <= yEnd && !(leftFound && rightFound)) {
-                if (!leftFound) {
-                    for (i in 0..3) {
-                        if (!isCanvas(pixelReader(inputProbeCols[i], ry))) {
-                            leftFound = true
-                            break
-                        }
-                    }
-                }
-                if (!rightFound) {
-                    for (i in 19..23) {
-                        if (!isCanvas(pixelReader(inputProbeCols[i], ry))) {
-                            rightFound = true
-                            break
-                        }
-                    }
-                }
-                ry += wsStepY
-            }
-            return leftFound && rightFound
-        }
-
-        fun findBottomInputBarTopPx(): Int? {
-            val searchStart = max(bandTopPx + 40, fromNormY(780))
-            val searchEnd = minOf(heightPx - 1, fromNormY(975))
-            val solidSustain = max(12, heightPx / 120)
-            val boxSustain = max(28, heightPx / 50)
-            val boxMinY = minOf(
-                fromNormY(830),
-                ocrInputChromeTopPx?.let { max(searchStart, it - max(45, heightPx / 45)) } ?: fromNormY(830),
-            )
-            var lastBodyTop: Int? = null
-            var sy = searchStart
-            while (sy <= searchEnd) {
-                if (isCancelled()) return null
-                if (isSolidBarRow(sy)) {
-                    var okCount = 1
-                    for (k in 1..3) {
-                        val cy = minOf(heightPx - 1, sy + (solidSustain * k) / 3)
-                        if (isSolidBarRow(cy)) okCount++
-                    }
-                    if (okCount >= 3) {
-                        lastBodyTop = sy
-                        var ey = sy + solidSustain
-                        while (ey <= searchEnd && isSolidBarRow(ey)) ey += wsStepY
-                        sy = ey + wsStepY
-                        continue
-                    }
-                }
-                if (sy >= boxMinY && isInputBoxBodyRow(sy) && hasFlankInputControls(sy)) {
-                    var okCount = 1
-                    for (k in 1..3) {
-                        val cy = minOf(heightPx - 1, sy + (boxSustain * k) / 3)
-                        if (isInputBoxBodyRow(cy) || isSolidBarRow(cy)) okCount++
-                    }
-                    if (okCount >= 3) {
-                        lastBodyTop = sy
-                        var ey = sy + boxSustain
-                        while (ey <= searchEnd && (isInputBoxBodyRow(ey) || isSolidBarRow(ey))) ey += wsStepY
-                        sy = ey + wsStepY
-                        continue
-                    }
-                }
-                sy += wsStepY
-            }
-            var bodyTop = lastBodyTop ?: return null
-            while (bodyTop > searchStart && (isSolidBarRow(bodyTop - 1) || (bodyTop - 1 >= boxMinY && isInputBoxBodyRow(bodyTop - 1)))) {
-                bodyTop--
-            }
-            // Check for an optional full-width thin horizontal divider just above the input box
-            val dividerSearchLimit = max(searchStart, bodyTop - max(44, heightPx / 45))
-            var dy = bodyTop - 1
-            while (dy >= dividerSearchLimit) {
-                if (isSolidBarRow(dy)) {
-                    var divTop = dy
-                    while (divTop > dividerSearchLimit && isSolidBarRow(divTop - 1)) divTop--
-                    val divThick = dy - divTop + 1
-                    val aboveClean = divTop > 0 && (0 until 24).count { idx -> isCanvas(pixelReader(inputProbeCols[idx], divTop - 1)) } >= 20
-                    if (divThick <= max(6, heightPx / 320) && aboveClean) {
-                        return divTop
-                    }
-                    break
-                }
-                dy--
-            }
-            return bodyTop
-        }
-
-        val detectedPixelInputBarTopPx = findBottomInputBarTopPx()
-        val hasInputBarStructure = detectedPixelInputBarTopPx != null || ocrInputChromeTopPx != null
+        val ocrInputChromeTopNorm = bar.ocrInputChromeTopNorm
+        val ocrInputChromeTopPx = bar.ocrInputChromeTopPx
+        val detectedPixelInputBarTopPx = bar.detectedPixelInputBarTopPx
+        val hasInputBarStructure = bar.hasInputBarStructure
         val effectiveInputChromeTopNorm = when {
             detectedPixelInputBarTopPx != null && ocrInputChromeTopNorm != null ->
                 minOf(toNormY(detectedPixelInputBarTopPx), ocrInputChromeTopNorm)
@@ -2330,7 +2660,7 @@ object LocalScreenOcrCapture {
                 avatarInnerSamples = IntArray(0),
                 mediaInnerSamples = IntArray(0),
                 hasInputBarStructure = hasInputBarStructure,
-                inputBarTopPx = detectedPixelInputBarTopPx ?: (ocrInputChromeTopPx ?: 0),
+                inputBarTopPx = bar.credibleInputTopPx ?: 0,
                 rejectReasonCode = "NO_MEDIA_CANDIDATE",
             )
         }
@@ -2349,7 +2679,7 @@ object LocalScreenOcrCapture {
                 avatarInnerSamples = IntArray(0),
                 mediaInnerSamples = IntArray(0),
                 hasInputBarStructure = hasInputBarStructure,
-                inputBarTopPx = detectedPixelInputBarTopPx ?: (ocrInputChromeTopPx ?: 0),
+                inputBarTopPx = bar.credibleInputTopPx ?: 0,
                 rejectReasonCode = "DUPLICATE_MEDIA",
             )
         }
@@ -3013,7 +3343,7 @@ object LocalScreenOcrCapture {
             bottomWhitespacePx = bottomWhitespacePx,
             hasUnexplainedContentBelowMedia = hasUnexplainedContentBelowMedia,
             hasInputBarStructure = hasInputBarStructure,
-            inputBarTopPx = inputBarTopPx,
+            inputBarTopPx = if (hasInputBarStructure) inputBarTopPx else 0,
             trailingRow = trailingRowObs,
             rejectReasonCode = rejectReasonCode,
             avatarInnerSamples = avSamples,
