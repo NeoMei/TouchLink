@@ -424,4 +424,109 @@ class ScopedOcrCaptureSessionTest {
         val snapString = buildValidEvidence().toString()
         assertFalse(snapString.contains("wxid_"))
     }
+
+    @Test
+    fun `rejects third party switch before selector suffix spoof duration overflow clock regression and callback mid-ocr invalidation`() = runBlocking {
+        // 1. Third-party app before selector, suffix spoof, duration overflow, and clock regression all void prompt
+        run {
+            val tThird = ScopedConsentEvidenceTracker(clockMs = { 10_000L })
+            val s = tThird.beginPrompt("flow_187", 4L, "sub_187", 2, apiLevel = 34, nowMs = 10_000L)
+            assertTrue(tThird.markUserChoiceConfigUsed(s))
+            tThird.onForegroundEvent("com.android.systemui", "MediaProjectionPermissionActivity", nowMs = 10_100L)
+            tThird.onForegroundEvent("com.example.other", "OtherActivity", nowMs = 10_140L)
+            tThird.onForegroundEvent("com.android.systemui", ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY, nowMs = 10_200L)
+            assertNull(tThird.completeConsentResult(true, true, s, 10_700L))
+        }
+        run {
+            val tSuffix = ScopedConsentEvidenceTracker(clockMs = { 10_000L })
+            val s = tSuffix.beginPrompt("flow_187", 4L, "sub_187", 2, apiLevel = 34, nowMs = 10_000L)
+            assertTrue(tSuffix.markUserChoiceConfigUsed(s))
+            tSuffix.onForegroundEvent("com.android.systemui", "com.example.other.MediaProjectionAppSelectorActivity", nowMs = 10_200L)
+            assertNull(tSuffix.completeConsentResult(true, true, s, 10_700L))
+        }
+        run {
+            val tRel = ScopedConsentEvidenceTracker(clockMs = { 10_000L })
+            val s = tRel.beginPrompt("flow_187", 4L, "sub_187", 2, apiLevel = 34, nowMs = 10_000L)
+            assertTrue(tRel.markUserChoiceConfigUsed(s))
+            tRel.onForegroundEvent("com.android.systemui", ".mediaprojection.appselector.MediaProjectionAppSelectorActivity", nowMs = 10_200L)
+            assertNotNull(tRel.completeConsentResult(true, true, s, 10_700L))
+        }
+        run {
+            val tLong = ScopedConsentEvidenceTracker(clockMs = { 10_000L })
+            val s = tLong.beginPrompt("flow_187", 4L, "sub_187", 2, apiLevel = 34, nowMs = 10_000L)
+            assertTrue(tLong.markUserChoiceConfigUsed(s))
+            tLong.onForegroundEvent("com.android.systemui", ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY, nowMs = 10_200L)
+            assertNull(tLong.completeConsentResult(true, true, s, 200_000L))
+        }
+        run {
+            val tClock = ScopedConsentEvidenceTracker(clockMs = { 10_000L })
+            val s = tClock.beginPrompt("flow_187", 4L, "sub_187", 2, apiLevel = 34, nowMs = 10_000L)
+            assertTrue(tClock.markUserChoiceConfigUsed(s))
+            tClock.onForegroundEvent("com.android.systemui", ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY, nowMs = 10_200L)
+            assertNull(tClock.completeConsentResult(true, true, s, 10_150L))
+        }
+
+        // 2. Callback invalidation during frameRecognizer must NEVER return blocks; close must remain idempotent
+        for (caseIdx in 1..5) {
+            var now = 20_000L
+            var locked = false
+            lateinit var backend: FakeProjectionBackend
+            val session = ScopedOcrCaptureSession(
+                config = validConfig(10_000L),
+                promptEvidence = buildValidEvidence(),
+                isDeviceLocked = { locked },
+                clockMs = { now },
+                nanoClock = { 1_000_000_000L },
+                backendFactory = { FakeProjectionBackend(it).also { b -> backend = b } },
+                frameRecognizer = { _, _ ->
+                    when (caseIdx) {
+                        1 -> backend.callbacks.onStop()
+                        2 -> backend.callbacks.onCapturedContentVisibilityChanged(false)
+                        3 -> locked = true
+                        4 -> now = 35_000L
+                        5 -> backend.callbacks.onCapturedContentResize(440, 880)
+                    }
+                    fakeSampleBlocks()
+                },
+            )
+            backend.callbacks.onCapturedContentVisibilityChanged(true)
+            backend.callbacks.onCapturedContentResize(1080, 2400)
+            val res = runCatching { session.captureAndRecognizeStep() }.getOrNull()
+            assertNull("caseIdx=$caseIdx must not expose OCR result", res)
+            session.close()
+            session.close()
+            assertEquals(1, backend.releasedCount)
+        }
+
+        // 3. Proactive expiry timer releases idle session without any API call, and sync onStop during init does not leak
+        lateinit var idleBackend: FakeProjectionBackend
+        var idleNow = 20_000L
+        val idleSession = ScopedOcrCaptureSession(
+            config = validConfig(10_000L),
+            promptEvidence = buildValidEvidence(),
+            isDeviceLocked = { false },
+            clockMs = { idleNow },
+            nanoClock = { 1_000_000_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b -> idleBackend = b } },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        idleNow += 11_500L
+        delay(10_400L)
+        assertEquals(1, idleBackend.releasedCount)
+        idleSession.close()
+        assertEquals(1, idleBackend.releasedCount)
+
+        lateinit var raceBackend: FakeProjectionBackend
+        val raceSession = ScopedOcrCaptureSession(
+            config = validConfig(10_000L),
+            promptEvidence = buildValidEvidence(),
+            isDeviceLocked = { false },
+            clockMs = { 20_000L },
+            nanoClock = { 1_000_000_000L },
+            backendFactory = { cb -> FakeProjectionBackend(cb).also { raceBackend = it; cb.onStop() } },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        assertEquals(1, raceBackend.releasedCount)
+        assertFalse(raceSession.isActive(20_000L))
+    }
 }
