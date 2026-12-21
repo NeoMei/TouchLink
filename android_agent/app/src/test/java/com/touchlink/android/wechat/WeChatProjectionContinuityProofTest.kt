@@ -23,6 +23,13 @@ class WeChatProjectionContinuityProofTest {
         capturedContentVisible = true,
         occludedVisibilityDropObserved = true,
         unexpectedResizeObserved = false,
+        systemAppSelectorSucceeded = true,
+        selectorBackedOut = false,
+        selectorActivityName = ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY,
+        selectorPromptFlowId = "flow_182",
+        selectorPromptEpoch = 7L,
+        visibilityCallbackCount = 1,
+        targetDisappearedObserved = false,
     )
 
     private fun spec(
@@ -525,10 +532,27 @@ class WeChatProjectionContinuityProofTest {
         assertFalse(sensitiveEnv.toString().contains("ZX89"))
         assertFalse(sensitiveEnv.toString().contains("陈经理的秘密窗"))
 
-        // Single-app scope requires ALL independent verifiable signals (no missing userChoice, callback, active, or sessionId)
+        // Single-app scope requires ALL independent verifiable signals (selector proof bound to this session + visibility feedback)
+        val minimalUnprovenSignals = ProjectionScopeSignals(
+            projectionSessionId = "proj_sess_1",
+            userChoiceConfigUsed = true,
+            callbackRegistered = true,
+            projectionActive = true,
+            capturedContentVisible = true,
+            occludedVisibilityDropObserved = true,
+        )
+        assertFalse(minimalUnprovenSignals.isSingleAppScopePositivelyConfirmed())
         val weakVariants = listOf(
+            minimalUnprovenSignals to "SINGLE_APP_SCOPE_UNCONFIRMED",
             singleAppSignals.copy(userChoiceConfigUsed = false) to "SINGLE_APP_SCOPE_UNCONFIRMED",
             singleAppSignals.copy(callbackRegistered = false) to "SINGLE_APP_SCOPE_UNCONFIRMED",
+            singleAppSignals.copy(systemAppSelectorSucceeded = false) to "SINGLE_APP_SCOPE_UNCONFIRMED",
+            singleAppSignals.copy(selectorBackedOut = true) to "SINGLE_APP_SCOPE_UNCONFIRMED",
+            singleAppSignals.copy(selectorActivityName = "com.android.systemui.FallbackActivity") to "SINGLE_APP_SCOPE_UNCONFIRMED",
+            singleAppSignals.copy(selectorPromptFlowId = "flow_other") to "SINGLE_APP_SCOPE_UNCONFIRMED",
+            singleAppSignals.copy(selectorPromptEpoch = 99L) to "SINGLE_APP_SCOPE_UNCONFIRMED",
+            singleAppSignals.copy(visibilityCallbackCount = 0) to "SINGLE_APP_SCOPE_UNCONFIRMED",
+            singleAppSignals.copy(targetDisappearedObserved = true) to "SHARED_TASK_NOT_VISIBLE",
             singleAppSignals.copy(projectionActive = false) to "PROJECTION_STOPPED_OR_CHANGED",
             singleAppSignals.copy(projectionStopped = true) to "PROJECTION_STOPPED_OR_CHANGED",
             singleAppSignals.copy(projectionSessionId = "other_session") to "PROJECTION_STOPPED_OR_CHANGED",
@@ -561,5 +585,34 @@ class WeChatProjectionContinuityProofTest {
         assertFalse(rGeneric.verified)
         assertEquals("CHAT_MESSAGE_ANCHOR_MISMATCH", rGeneric.errorCode)
         assertNull(rGeneric.receipt)
+        // Reject single AND multiple generic short phrases overlapping alone (e.g. "你好" + "收到" across same-name people)
+        val multiGenericChat = chatBlocks(
+            title = "林女士",
+            inboundLine = "你好",
+            outboundLine = "收到",
+        ).map {
+            if (it.text == "收到") it.copy(bubbleId = "b2", bubbleBoundsNorm = intArrayOf(330, 345, 866, 450), hasBubbleContainerProof = true) else it
+        }
+        val pMultiGeneric = WeChatProjectionContinuityProof(spec())
+        advanceToReturnReady(pMultiGeneric, chatMessages = multiGenericChat)
+        val rMultiGeneric = pMultiGeneric.step(env(nowMs = 11_200L, reportedWindowId = 101), multiGenericChat)
+        assertFalse(rMultiGeneric.ok)
+        assertFalse(rMultiGeneric.verified)
+        assertEquals("CHAT_MESSAGE_ANCHOR_MISMATCH", rMultiGeneric.errorCode)
+        assertNull(rMultiGeneric.receipt)
+
+        // ChatInfo OCR must enforce explicit shared high-confidence bounds [0.70..1.0], rejecting 0, <0, NaN, +Inf, >1, low
+        for (badConf in listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY, 1.1f, 0.15f)) {
+            val pLowConf = WeChatProjectionContinuityProof(spec())
+            assertTrue(pLowConf.step(env(nowMs = 10_200L), meBlocks).ok)
+            assertTrue(pLowConf.step(env(nowMs = 10_400L), chatBlocks()).ok)
+            val rLow = pLowConf.step(
+                env(nowMs = 10_600L, activity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 102),
+                singleChatInfoBlocks.map { it.copy(confidence = badConf) },
+            )
+            assertFalse("bad confidence=$badConf should fail", rLow.ok)
+            assertEquals("OCR_LOW_CONFIDENCE", rLow.errorCode)
+            assertNull(rLow.receipt)
+        }
     }
 }

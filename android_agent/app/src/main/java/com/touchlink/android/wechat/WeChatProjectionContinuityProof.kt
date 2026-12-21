@@ -39,21 +39,41 @@ data class ProjectionScopeSignals(
     val capturedContentVisible: Boolean,
     val occludedVisibilityDropObserved: Boolean,
     val unexpectedResizeObserved: Boolean = false,
+    val systemAppSelectorSucceeded: Boolean = false,
+    val selectorBackedOut: Boolean = false,
+    val selectorActivityName: String = "",
+    val selectorPromptFlowId: String = "",
+    val selectorPromptEpoch: Long = -1L,
+    val visibilityCallbackCount: Int = 0,
+    val targetDisappearedObserved: Boolean = false,
 ) {
     /**
-     * Positive proof requires Android 14+ user-choice single-app flow, active callback,
-     * current visibility = true, AND observed visibility occlusion drop when non-target covered
-     * the shared task — rejecting visibility-only or resize-only assertions.
+     * Positive proof requires Android 14+ user-choice config, positive system single-app selector
+     * completion bound to this authorization session, active callback, real visibility feedback,
+     * current visibility = true, no target loss, and no unexpected resize.
+     * None of the selector or visibility-feedback proofs may default to true.
      */
     fun isSingleAppScopePositivelyConfirmed(): Boolean =
         projectionSessionId.isNotBlank() &&
             userChoiceConfigUsed &&
+            systemAppSelectorSucceeded &&
+            !selectorBackedOut &&
+            selectorActivityName == SYSTEM_APP_SELECTOR_ACTIVITY &&
+            selectorPromptFlowId.isNotBlank() &&
+            selectorPromptEpoch >= 0L &&
             callbackRegistered &&
             projectionActive &&
             !projectionStopped &&
+            visibilityCallbackCount > 0 &&
             capturedContentVisible &&
             occludedVisibilityDropObserved &&
+            !targetDisappearedObserved &&
             !unexpectedResizeObserved
+
+    companion object {
+        const val SYSTEM_APP_SELECTOR_ACTIVITY =
+            "com.android.systemui.mediaprojection.appselector.MediaProjectionAppSelectorActivity"
+    }
 }
 
 data class ContinuityEnvironmentSnapshot(
@@ -472,19 +492,18 @@ class WeChatProjectionContinuityProof(
         }
         val returnHashes = extractMessageAnchorHashes(parsed)
         val matchedAnchors = anchoredMessageAnchors.filter { it.hash in returnHashes }
-        val overlapCount = matchedAnchors.size
-        val hasMultiAnchorOverlap = overlapCount >= 2
-        val hasSingleStrongNonGenericOverlap =
-            anchoredMessageAnchors.size == 1 &&
-                overlapCount == 1 &&
-                matchedAnchors.single().let { !it.isGeneric && it.cleanLength >= 4 }
+        val distinctiveMatches = matchedAnchors.filter { !it.isGeneric && it.cleanLength >= 4 }
+        // Even multiple overlapping anchors require at least one conversation-distinguishing non-generic phrase.
         val hasStrongDistinctiveOverlap =
-            hasMultiAnchorOverlap ||
-                hasSingleStrongNonGenericOverlap ||
-                (overlapCount == 1 && matchedAnchors.single().let { !it.isGeneric && it.cleanLength >= 6 })
+            distinctiveMatches.isNotEmpty() && (
+                matchedAnchors.size >= 2 ||
+                    distinctiveMatches.any { it.cleanLength >= 6 } ||
+                    anchoredMessageAnchors.size == 1
+                )
         if (!hasStrongDistinctiveOverlap) {
             return failAndInvalidate("CHAT_MESSAGE_ANCHOR_MISMATCH")
         }
+        val overlapCount = matchedAnchors.size
 
         val stableId = provisionalStableContactId
         val stableHash = provisionalStableContactIdHash
@@ -552,12 +571,14 @@ class WeChatProjectionContinuityProof(
         if (env.scopeSignals.unexpectedResizeObserved) {
             return "MULTI_WINDOW_OR_RESIZE_FORBIDDEN"
         }
-        if (!env.scopeSignals.isSingleAppScopePositivelyConfirmed()) {
-            return if (!env.scopeSignals.capturedContentVisible) {
-                "SHARED_TASK_NOT_VISIBLE"
-            } else {
-                "SINGLE_APP_SCOPE_UNCONFIRMED"
-            }
+        if (env.scopeSignals.targetDisappearedObserved || !env.scopeSignals.capturedContentVisible) {
+            return "SHARED_TASK_NOT_VISIBLE"
+        }
+        if (env.scopeSignals.selectorPromptFlowId != config.flowId ||
+            env.scopeSignals.selectorPromptEpoch != config.epoch ||
+            !env.scopeSignals.isSingleAppScopePositivelyConfirmed()
+        ) {
+            return "SINGLE_APP_SCOPE_UNCONFIRMED"
         }
         if (!env.screenInteractive || env.deviceLocked) {
             return "SCREEN_LOCKED"
@@ -643,17 +664,21 @@ class WeChatProjectionContinuityProof(
 
     private fun validateSingleChatInfoOcr(blocks: List<OcrLineBlock>): String? {
         if (blocks.isEmpty()) return "OCR_TEXT_EMPTY"
-        val normalizedTexts = blocks.mapNotNull { b ->
-            if (b.confidence.isFinite() && b.confidence > 0f && b.confidence < WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE) {
-                return@mapNotNull null
-            }
-            b.text.trim().takeIf { it.isNotEmpty() }
-        }
-        if (normalizedTexts.isEmpty()) return "OCR_LOW_CONFIDENCE"
-        if (normalizedTexts.any { t -> GROUP_INFO_MARKERS.any { t.contains(it) } }) {
+        val rawTexts = blocks.mapNotNull { it.text.trim().takeIf(String::isNotEmpty) }
+        if (rawTexts.any { t -> GROUP_INFO_MARKERS.any { t.contains(it) } }) {
             return "GROUP_CHAT_FORBIDDEN"
         }
-        if (normalizedTexts.any { t ->
+        val highConfidenceTexts = blocks.mapNotNull { b ->
+            WeChatChatBackfillVerifier.resolveHighConfidenceLayoutText(b, SINGLE_CHAT_INFO_LANDMARKS)
+                ?: b.text.trim().takeIf {
+                    WeChatChatBackfillVerifier.hasValidHighConfidence(b.confidence) && it.isNotEmpty()
+                }
+        }
+        if (highConfidenceTexts.isEmpty()) return "OCR_LOW_CONFIDENCE"
+        if (highConfidenceTexts.any { t -> GROUP_INFO_MARKERS.any { t.contains(it) } }) {
+            return "GROUP_CHAT_FORBIDDEN"
+        }
+        if (highConfidenceTexts.any { t ->
                 t.startsWith("微信号：") || t.startsWith("微信号:") || t == "发消息" || t == "朋友权限"
             }
         ) {
@@ -665,7 +690,7 @@ class WeChatProjectionContinuityProof(
         if (bottomTabs >= 2) return "RETURNED_TO_CHAT_LIST"
 
         val hits = SINGLE_CHAT_INFO_LANDMARKS.count { mark ->
-            normalizedTexts.any { it.contains(mark) }
+            highConfidenceTexts.any { it.contains(mark) }
         }
         return if (hits >= 2) null else "NOT_SINGLE_CHAT_INFO"
     }
@@ -684,7 +709,12 @@ class WeChatProjectionContinuityProof(
             if (clean.length < 2) continue
             val hash = sha256Short("${item.side.name}:$clean")
             if (!seen.add(hash)) continue
-            val isGeneric = item.msgType != "text" || clean in GENERIC_CHAT_PHRASES || clean.length <= 3
+            val stripped = clean.trim(' ', '，', ',', '。', '.', '！', '!', '？', '?', '～', '~')
+            val isGeneric = item.msgType != "text" ||
+                clean in GENERIC_CHAT_PHRASES ||
+                stripped in GENERIC_CHAT_PHRASES ||
+                clean.length <= 3 ||
+                stripped.all { it.isDigit() || it == ':' || it == '-' }
             anchors.add(MessageAnchor(hash = hash, cleanLength = clean.length, isGeneric = isGeneric))
         }
         return anchors
