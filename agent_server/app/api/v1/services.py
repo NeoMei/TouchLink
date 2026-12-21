@@ -10,8 +10,8 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, StrictBool
-from sqlalchemy import func, or_, select
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -1294,38 +1294,70 @@ class CustomerUpdatePayload(BaseModel):
 async def update_wechat_cs_customer(
     customer_id: str,
     req: CustomerUpdatePayload,
+    request: Request,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ):
+    from contextlib import nullcontext
+    from app.services.wechat_operator_relay import issue_relay_handle_serial_lock
+
     cust = await session.get(WeChatCsCustomer, customer_id)
     if cust is None or (cust.user_id != user.id and user.role != "admin"):
         raise HTTPException(status_code=404, detail="客户记录不存在")
-    if req.human_takeover is not None:
-        sub = await session.get(ServiceSubscription, cust.subscription_id)
-        if sub is not None:
-            cust, _, _ = await apply_customer_takeover_or_release(
-                session,
-                sub=sub,
-                customer_name=cust.customer_name,
-                enabled=req.human_takeover,
-                reason=req.takeover_reason if req.takeover_reason is not None else cust.takeover_reason,
-                operator=user.username or user.id,
-                actor="human_operator",
-                is_group=bool(cust.is_group),
+    sub_id_for_lock = cust.subscription_id
+    bind = session.get_bind()
+    dialect = bind.dialect.name if bind is not None else ""
+    db_obj = getattr(request.app.state, "db", None)
+    lock_cm = (
+        issue_relay_handle_serial_lock(f"{id(db_obj)}:{sub_id_for_lock}")
+        if (dialect == "sqlite" and db_obj is not None and req.human_takeover is not None)
+        else nullcontext()
+    )
+    async with lock_cm:
+        if req.human_takeover is not None:
+            if dialect == "sqlite" and not session.in_transaction():
+                await session.execute(text("BEGIN IMMEDIATE"))
+            sub_stmt = (
+                select(ServiceSubscription)
+                .where(ServiceSubscription.id == sub_id_for_lock)
+                .execution_options(populate_existing=True)
             )
-        else:
-            set_customer_takeover(
-                cust,
-                enabled=req.human_takeover,
-                reason=req.takeover_reason if req.takeover_reason is not None else cust.takeover_reason,
+            if dialect != "sqlite":
+                sub_stmt = sub_stmt.with_for_update()
+            sub = (await session.execute(sub_stmt)).scalar_one_or_none()
+            cust_stmt = (
+                select(WeChatCsCustomer)
+                .where(WeChatCsCustomer.id == customer_id)
+                .execution_options(populate_existing=True)
             )
-    elif req.takeover_reason is not None:
-        cust.takeover_reason = req.takeover_reason.strip()
-    if req.tags is not None:
-        cust.tags_json = [t.strip() for t in req.tags if t.strip()]
-    cust.updated_at = utcnow()
-    await session.commit()
-    return _serialize_customer(cust)
+            if dialect != "sqlite":
+                cust_stmt = cust_stmt.with_for_update()
+            cust = (await session.execute(cust_stmt)).scalar_one_or_none() or cust
+            if sub is not None:
+                cust, _, _ = await apply_customer_takeover_or_release(
+                    session,
+                    sub=sub,
+                    customer_name=cust.customer_name,
+                    customer_id=cust.id,
+                    enabled=req.human_takeover,
+                    reason=req.takeover_reason if req.takeover_reason is not None else cust.takeover_reason,
+                    operator=user.username or user.id,
+                    actor="human_operator",
+                    is_group=bool(cust.is_group),
+                )
+            else:
+                set_customer_takeover(
+                    cust,
+                    enabled=req.human_takeover,
+                    reason=req.takeover_reason if req.takeover_reason is not None else cust.takeover_reason,
+                )
+        elif req.takeover_reason is not None:
+            cust.takeover_reason = req.takeover_reason.strip()
+        if req.tags is not None:
+            cust.tags_json = [t.strip() for t in req.tags if t.strip()]
+        cust.updated_at = utcnow()
+        await session.commit()
+        return _serialize_customer(cust)
 
 
 # ==================== Paginated, Searchable & Exportable Logs ====================
@@ -2793,37 +2825,49 @@ async def takeover_wechat_cs_channel_customer(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ):
+    from contextlib import nullcontext
+    from app.services.wechat_operator_relay import issue_relay_handle_serial_lock
+
     sub, actor = await _authenticate_channel_sub(
         request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
     )
     eff_ref = req.customer_ref.strip() or (customer_name if customer_name.startswith("stable:") else "")
     eff_name = "" if customer_name.startswith("stable:") else customer_name
-    async with request.app.state.db.session_factory() as session:
-        fresh = await session.get(ServiceSubscription, sub.id)
-        if fresh is None:
-            raise HTTPException(status_code=404, detail="Subscription not found")
-        try:
-            cust, cancelled_cnt, ev = await apply_customer_takeover_or_release(
-                session,
-                sub=fresh,
-                customer_name=eff_name,
-                stable_contact_id=req.stable_contact_id,
-                customer_ref=eff_ref,
-                enabled=True,
-                reason=req.reason or "人工接管会话",
-                operator=req.operator.strip() or actor,
-                actor="human_operator",
-                is_group=req.is_group,
-            )
-        except (AmbiguousCustomerError, CustomerIdentityConflictError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc))
-        await session.commit()
-        return {
-            "ok": True,
-            "cancelled_queued_count": cancelled_cnt,
-            "customer": _serialize_customer(cust),
-            "event": serialize_inbound_event(ev),
-        }
+    db = request.app.state.db
+    dialect = db.engine.dialect.name
+    lock_cm = issue_relay_handle_serial_lock(f"{id(db)}:{sub.id}") if dialect == "sqlite" else nullcontext()
+    async with lock_cm:
+        async with db.session_factory() as session:
+            if dialect == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            stmt = select(ServiceSubscription).where(ServiceSubscription.id == sub.id)
+            if dialect != "sqlite":
+                stmt = stmt.with_for_update()
+            fresh = (await session.execute(stmt)).scalar_one_or_none()
+            if fresh is None:
+                raise HTTPException(status_code=404, detail="Subscription not found")
+            try:
+                cust, cancelled_cnt, ev = await apply_customer_takeover_or_release(
+                    session,
+                    sub=fresh,
+                    customer_name=eff_name,
+                    stable_contact_id=req.stable_contact_id,
+                    customer_ref=eff_ref,
+                    enabled=True,
+                    reason=req.reason or "人工接管会话",
+                    operator=req.operator.strip() or actor,
+                    actor="human_operator",
+                    is_group=req.is_group,
+                )
+            except (AmbiguousCustomerError, CustomerIdentityConflictError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+            await session.commit()
+            return {
+                "ok": True,
+                "cancelled_queued_count": cancelled_cnt,
+                "customer": _serialize_customer(cust),
+                "event": serialize_inbound_event(ev),
+            }
 
 
 @router.post("/api/v1/services/wechat-cs/channel/customers/{customer_name}/release")
@@ -2834,36 +2878,48 @@ async def release_wechat_cs_channel_customer(
     authorization: str | None = Header(default=None),
     x_api_key: str | None = Header(default=None, alias="X-API-Key"),
 ):
+    from contextlib import nullcontext
+    from app.services.wechat_operator_relay import issue_relay_handle_serial_lock
+
     sub, actor = await _authenticate_channel_sub(
         request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
     )
     eff_ref = req.customer_ref.strip() or (customer_name if customer_name.startswith("stable:") else "")
     eff_name = "" if customer_name.startswith("stable:") else customer_name
-    async with request.app.state.db.session_factory() as session:
-        fresh = await session.get(ServiceSubscription, sub.id)
-        if fresh is None:
-            raise HTTPException(status_code=404, detail="Subscription not found")
-        try:
-            cust, _, ev = await apply_customer_takeover_or_release(
-                session,
-                sub=fresh,
-                customer_name=eff_name,
-                stable_contact_id=req.stable_contact_id,
-                customer_ref=eff_ref,
-                enabled=False,
-                reason="",
-                operator=req.operator.strip() or actor,
-                actor="human_operator",
-                is_group=req.is_group,
-            )
-        except (AmbiguousCustomerError, CustomerIdentityConflictError) as exc:
-            raise HTTPException(status_code=409, detail=str(exc))
-        await session.commit()
-        return {
-            "ok": True,
-            "customer": _serialize_customer(cust),
-            "event": serialize_inbound_event(ev),
-        }
+    db = request.app.state.db
+    dialect = db.engine.dialect.name
+    lock_cm = issue_relay_handle_serial_lock(f"{id(db)}:{sub.id}") if dialect == "sqlite" else nullcontext()
+    async with lock_cm:
+        async with db.session_factory() as session:
+            if dialect == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            stmt = select(ServiceSubscription).where(ServiceSubscription.id == sub.id)
+            if dialect != "sqlite":
+                stmt = stmt.with_for_update()
+            fresh = (await session.execute(stmt)).scalar_one_or_none()
+            if fresh is None:
+                raise HTTPException(status_code=404, detail="Subscription not found")
+            try:
+                cust, _, ev = await apply_customer_takeover_or_release(
+                    session,
+                    sub=fresh,
+                    customer_name=eff_name,
+                    stable_contact_id=req.stable_contact_id,
+                    customer_ref=eff_ref,
+                    enabled=False,
+                    reason="",
+                    operator=req.operator.strip() or actor,
+                    actor="human_operator",
+                    is_group=req.is_group,
+                )
+            except (AmbiguousCustomerError, CustomerIdentityConflictError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
+            await session.commit()
+            return {
+                "ok": True,
+                "customer": _serialize_customer(cust),
+                "event": serialize_inbound_event(ev),
+            }
 
 
 # ==================== Phase 2 Pilot: Native WeChat Operator Relay (Default OFF) ====================
@@ -3112,6 +3168,72 @@ async def issue_wechat_cs_operator_relay_handle(
             await session.commit()
             return {
                 "ok": True,
+                "handle": serialize_issued_relay_handle(row, sub=locked_sub, cust=cust_row),
+            }
+
+
+class CancelPendingRelayHandleRequest(BaseModel):
+    subscription_id: StrictStr = Field(...)
+    handle_code: StrictStr = Field(...)
+    client_request_id: StrictStr = Field(...)
+    customer_ref: StrictStr = Field(...)
+    expected_device_id: StrictStr = Field(...)
+    expected_binding_version: StrictInt = Field(...)
+    expected_relay_binding_version: StrictInt = Field(...)
+    expected_takeover_version: StrictInt = Field(...)
+
+
+@router.post("/api/v1/services/wechat-cs/operator-relay/handles/cancel-pending")
+async def cancel_pending_wechat_cs_operator_relay_handle(
+    req: CancelPendingRelayHandleRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    from contextlib import nullcontext
+    from app.services.wechat_operator_relay import (
+        cancel_pending_relay_handle,
+        issue_relay_handle_serial_lock,
+        serialize_issued_relay_handle,
+    )
+
+    clean_sub_id = req.subscription_id.strip()
+    if not clean_sub_id:
+        raise HTTPException(status_code=409, detail="SUBSCRIPTION_ID_REQUIRED: 缺少 subscription_id")
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=clean_sub_id, authorization=authorization, x_api_key=x_api_key
+    )
+    if sub.id != clean_sub_id:
+        raise HTTPException(status_code=403, detail="Token does not match requested subscription_id")
+
+    db = request.app.state.db
+    dialect = db.engine.dialect.name
+    lock_cm = issue_relay_handle_serial_lock(f"{id(db)}:{sub.id}") if dialect == "sqlite" else nullcontext()
+    async with lock_cm:
+        async with db.session_factory() as session:
+            if dialect == "sqlite":
+                await session.execute(text("BEGIN IMMEDIATE"))
+            try:
+                row, cust_row, locked_sub, already_cancelled = await cancel_pending_relay_handle(
+                    session,
+                    sub=sub,
+                    handle_code=req.handle_code,
+                    client_request_id=req.client_request_id,
+                    customer_ref=req.customer_ref,
+                    expected_device_id=req.expected_device_id,
+                    expected_binding_version=req.expected_binding_version,
+                    expected_relay_binding_version=req.expected_relay_binding_version,
+                    expected_takeover_version=req.expected_takeover_version,
+                )
+            except ValueError as exc:
+                await session.rollback()
+                raise HTTPException(status_code=409, detail=str(exc))
+            if not already_cancelled:
+                await session.commit()
+            return {
+                "ok": True,
+                "cancelled": not already_cancelled,
+                "already_cancelled": already_cancelled,
                 "handle": serialize_issued_relay_handle(row, sub=locked_sub, cust=cust_row),
             }
 

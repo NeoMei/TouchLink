@@ -535,6 +535,7 @@ async def apply_customer_takeover_or_release(
     operator: str = "human",
     actor: str = "human_operator",
     is_group: bool = False,
+    extra_meta: dict[str, Any] | None = None,
 ) -> tuple[WeChatCsCustomer, int, WeChatCsInboundEvent]:
     cust = await get_or_create_customer(
         session,
@@ -561,6 +562,15 @@ async def apply_customer_takeover_or_release(
             customer_id=cust.id,
         )
 
+    ev_meta = {
+        "human_takeover": bool(enabled),
+        "takeover_version": int(cust.takeover_version or 0),
+        "assigned_owner": cust.assigned_owner,
+        "operator": operator,
+        "cancelled_queued_count": cancelled_cnt,
+    }
+    if extra_meta:
+        ev_meta.update(extra_meta)
     ev, _ = await append_channel_event(
         session,
         sub=sub,
@@ -570,13 +580,7 @@ async def apply_customer_takeover_or_release(
         is_group=bool(cust.is_group),
         direction="system",
         content_text=reason if enabled else "已释放人工接管",
-        meta_json={
-            "human_takeover": bool(enabled),
-            "takeover_version": int(cust.takeover_version or 0),
-            "assigned_owner": cust.assigned_owner,
-            "operator": operator,
-            "cancelled_queued_count": cancelled_cnt,
-        },
+        meta_json=ev_meta,
     )
     record_audit_log(
         session,
