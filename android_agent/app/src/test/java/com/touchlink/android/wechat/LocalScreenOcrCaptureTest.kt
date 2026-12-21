@@ -1306,4 +1306,508 @@ class LocalScreenOcrCaptureTest {
         assertEquals(0, cancelInitRecognized.get())
         assertEquals(1, cancelInitRecycled.get())
     }
+
+    private fun buildSyntheticProfilePixelReader(
+        widthPx: Int,
+        heightPx: Int,
+        darkMode: Boolean = false,
+        titleNorm: IntArray = intArrayOf(255, 110, 408, 134),
+        idRowsNorm: List<IntArray> = listOf(intArrayOf(256, 165, 583, 183)),
+        denseBelowNorm: IntArray? = intArrayOf(256, 191, 510, 209),
+        avatarNorm: IntArray? = intArrayOf(48, 96, 232, 224),
+        rightIconNorm: IntArray? = intArrayOf(895, 163, 948, 186),
+        dividerYNrom: Int? = 236,
+    ): (Int, Int) -> Int {
+        val bgColor = if (darkMode) 0xFF191919.toInt() else 0xFFFFFFFF.toInt()
+        val inkColor = if (darkMode) 0xFFB8B8B8.toInt() else 0xFF4F4F4F.toInt()
+        val avatarColor = if (darkMode) 0xFF4E6B8A.toInt() else 0xFF2B6CB0.toInt()
+        val dividerColor = if (darkMode) 0xFF2B2B2B.toInt() else 0xFFEAEAEA.toInt()
+
+        fun inNormRect(px: Int, py: Int, r: IntArray): Boolean {
+            val nx1 = (r[0] * widthPx) / 1000
+            val ny1 = (r[1] * heightPx) / 1000
+            val nx2 = (r[2] * widthPx + 999) / 1000
+            val ny2 = (r[3] * heightPx + 999) / 1000
+            return px in nx1 until nx2 && py in ny1 until ny2
+        }
+
+        fun inTextStroke(px: Int, py: Int, r: IntArray): Boolean {
+            val nx1 = (r[0] * widthPx) / 1000
+            val ny1 = (r[1] * heightPx) / 1000
+            val nx2 = (r[2] * widthPx + 999) / 1000
+            val ny2 = (r[3] * heightPx + 999) / 1000
+            if (px !in nx1 until nx2 || py !in ny1 until ny2) return false
+            // Render crisp glyph-like vertical & horizontal strokes touching exact outer border pixels.
+            if (px == nx1 || px == nx2 - 1 || py == ny1 || py == ny2 - 1) return true
+            val relX = px - nx1
+            val relY = py - ny1
+            return (relX % 5 < 3) && (relY % 4 < 3)
+        }
+
+        return { px, py ->
+            when {
+                avatarNorm != null && inNormRect(px, py, avatarNorm) -> avatarColor
+                rightIconNorm != null && inNormRect(px, py, rightIconNorm) -> avatarColor
+                inTextStroke(px, py, titleNorm) -> inkColor
+                idRowsNorm.any { inTextStroke(px, py, it) } -> inkColor
+                denseBelowNorm != null && inTextStroke(px, py, denseBelowNorm) -> inkColor
+                dividerYNrom != null && py == ((dividerYNrom * heightPx) / 1000) -> dividerColor
+                else -> bgColor
+            }
+        }
+    }
+
+    @Test
+    fun recognizeWithDriverProfileIdRecheckRecoversMissedLabelOnVerifiedProfileSameFrame() = runBlocking {
+        // Test across multiple screen resolutions, dark/light themes, adjacent avatar, far icon, and dense lower line,
+        // both WITH and WITHOUT an unlabelled/partial MLKit candidate at (256,165..583,183).
+        data class Scenario(val w: Int, val h: Int, val dark: Boolean, val hasCandidateHint: Boolean)
+        val scenarios = listOf(
+            Scenario(1080, 2400, dark = false, hasCandidateHint = false),
+            Scenario(1080, 2400, dark = true, hasCandidateHint = true),
+            Scenario(720, 1600, dark = false, hasCandidateHint = false),
+            Scenario(1440, 3200, dark = true, hasCandidateHint = true),
+        )
+
+        for (sc in scenarios) {
+            val profileMissingWxid = buildList {
+                add(OcrLineBlock("林女士", intArrayOf(255, 110, 408, 134), 0.99f))
+                if (sc.hasCandidateHint) {
+                    add(OcrLineBlock("wx*", intArrayOf(256, 165, 583, 183), 0.55f))
+                }
+                add(OcrLineBlock("地区：广东 深圳", intArrayOf(256, 191, 510, 209), 0.98f))
+                add(OcrLineBlock("朋友资料", intArrayOf(85, 250, 280, 280), 0.98f))
+                add(OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f))
+                add(OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f))
+            }
+            val pixelReader = buildSyntheticProfilePixelReader(widthPx = sc.w, heightPx = sc.h, darkMode = sc.dark)
+
+            // Verify disabled meRowReader (recheckMeId=false) must NOT open secondPassFactory.
+            var opensWhenDisabled = 0
+            val outDisabled = LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = sc.w,
+                heightPx = sc.h,
+                pixelReader = pixelReader,
+                recycleBitmap = {},
+                meRowReader = null,
+                secondPassFactory = {
+                    opensWhenDisabled++
+                    null
+                },
+                startRecognition = { _, onTerminal -> onTerminal(Result.success(profileMissingWxid)) {} },
+            )
+            assertEquals(if (sc.hasCandidateHint) 1 else 0, opensWhenDisabled)
+            assertFalse(WeChatChatBackfillVerifier.detectContactProfileFromOcr(outDisabled, "qa_primary").found)
+
+            // Enabled meRowReader: verifier inspects actual pixel crop and FAILS on wide crops, avatar, icons, or dense rows.
+            var opens = 0
+            var closes = 0
+            var recycled = 0
+            val probedTightAndSmallPads = ArrayList<IntArray>()
+            val allExactProbes = ArrayList<List<Int>>()
+            val outEnabled = LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = sc.w,
+                heightPx = sc.h,
+                pixelReader = pixelReader,
+                recycleBitmap = { recycled++ },
+                meRowReader = { emptyList() },
+                secondPassFactory = {
+                    opens++
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun recognizeLine(
+                            widthPx: Int,
+                            heightPx: Int,
+                            pixelReader: (Int, Int) -> Int,
+                            boundsNorm: IntArray,
+                        ): LocalScreenOcrCapture.SecondaryLineResult {
+                            // Low-confidence fragment (0.55) cropped with +12% could hit here; return empty to ensure
+                            // recovery strictly comes from exact tight pixel ink extraction + small paddings.
+                            return LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                        }
+
+                        override fun recognizeLineExact(
+                            widthPx: Int,
+                            heightPx: Int,
+                            pixelReader: (Int, Int) -> Int,
+                            boundsNorm: IntArray,
+                        ): LocalScreenOcrCapture.SecondaryLineResult {
+                            allExactProbes.add(boundsNorm.toList())
+                            assertEquals("frame must stay alive during profile recheck", 0, recycled)
+                            val cropRect = PpOcrV4Codec.computeExpandedCropRect(boundsNorm, widthPx, heightPx, 0.0f)
+                                ?: return LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                            val normW = boundsNorm[2] - boundsNorm[0]
+                            val normH = boundsNorm[3] - boundsNorm[1]
+                            // Enforce real crop discipline: wide ROIs (>390 norm) or touching avatar/icon/dense line fail.
+                            val touchesAvatar = boundsNorm[0] <= 232
+                            val touchesRightIcon = boundsNorm[2] >= 895
+                            val touchesDenseLower = boundsNorm[3] >= 191
+                            val touchesTitle = boundsNorm[1] <= 134
+                            if (normW > 390 || normH > 32 || touchesAvatar || touchesRightIcon || touchesDenseLower || touchesTitle) {
+                                return LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                            }
+                            // Verify cropped pixel box actually reads the candidate row pixels cleanly.
+                            var inkPixels = 0
+                            val bgRef = pixelReader(cropRect[0], cropRect[1])
+                            for (py in cropRect[1] until cropRect[3]) {
+                                for (px in cropRect[0] until cropRect[2]) {
+                                    if (pixelReader(px, py) != bgRef) inkPixels++
+                                }
+                            }
+                            if (inkPixels == 0) return LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                            // If crop matches tight candidate row (256,165..583,183) with small padding (dx<=12, dy<=4).
+                            if (boundsNorm[1] in 160..168 && boundsNorm[3] in 180..188 && boundsNorm[0] in 244..260 && boundsNorm[2] in 580..596) {
+                                probedTightAndSmallPads.add(boundsNorm)
+                                return LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_Pilot99Ab", 0.995f)
+                            }
+                            if (boundsNorm[1] >= 190 && boundsNorm[3] <= 214) {
+                                return LocalScreenOcrCapture.SecondaryLineResult("地区：广东 深圳", 0.98f)
+                            }
+                            return LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                        }
+
+                        override fun close() {
+                            closes++
+                        }
+                    }
+                },
+                startRecognition = { _, onTerminal -> onTerminal(Result.success(profileMissingWxid)) {} },
+            )
+            assertEquals(1, opens)
+            assertEquals(1, closes)
+            assertEquals(1, recycled)
+            assertTrue(
+                "expected >= 3 tight small-pad reads on ${sc.w}x${sc.h} dark=${sc.dark} hint=${sc.hasCandidateHint}, got=${probedTightAndSmallPads.size} all=$allExactProbes",
+                probedTightAndSmallPads.size >= 3,
+            )
+            // Verify zero-expand codec honors exact tight rect without 12% expansion.
+            val tightPx = PpOcrV4Codec.computeExpandedCropRect(probedTightAndSmallPads.first(), sc.w, sc.h, 0.0f)!!
+            assertTrue(tightPx[2] - tightPx[0] < (sc.w * 380) / 1000)
+
+            val checkExact = WeChatChatBackfillVerifier.detectContactProfileFromOcr(outEnabled, "qa_primary")
+            assertTrue("scenario ${sc.w}x${sc.h} dark=${sc.dark} hint=${sc.hasCandidateHint} should pass", checkExact.found)
+            assertEquals("wxid_Pilot99Ab", checkExact.wechatId)
+            assertEquals("林女士", checkExact.displayTitle)
+            assertFalse(checkExact.wechatId == "wxid_pilot99ab")
+        }
+    }
+
+    @Test
+    fun recheckProfileIdRejectsConflictsLowConfDisagreementsAbortBudgetAndBoundaryCoerceIn() {
+        val verifier = WeChatChatBackfillVerifier
+        val w = 1080
+        val h = 2400
+        val baseProfile = listOf(
+            OcrLineBlock("林女士", intArrayOf(255, 110, 408, 134), 0.99f),
+            OcrLineBlock("朋友资料", intArrayOf(85, 250, 280, 280), 0.98f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f),
+        )
+        val singleRowPixels = buildSyntheticProfilePixelReader(
+            widthPx = w,
+            heightPx = h,
+            denseBelowNorm = null,
+        )
+        val twoRowPixels = buildSyntheticProfilePixelReader(
+            widthPx = w,
+            heightPx = h,
+            idRowsNorm = listOf(intArrayOf(256, 165, 583, 183), intArrayOf(256, 200, 570, 218)),
+            denseBelowNorm = null,
+        )
+
+        // 1. Padding variants derived from hNorm=18 produce tight small offsets (0,0) (3,0) (6,1) (8,2) (9,3).
+        val extracted = verifier.extractProfileIdInkCandidatesFromPixels(baseProfile, w, h, singleRowPixels)
+        assertEquals(1, extracted.size)
+        val variants = verifier.buildSmallProfilePaddingVariants(extracted.first())
+        assertEquals(5, variants.size)
+        val baseRect = variants[0]
+        assertEquals(intArrayOf(0, 0).toList(), listOf(baseRect[0] - variants[0][0], baseRect[1] - variants[0][1]))
+        assertEquals(listOf(3, 0, 3, 0), listOf(baseRect[0] - variants[1][0], baseRect[1] - variants[1][1], variants[1][2] - baseRect[2], variants[1][3] - baseRect[3]))
+        assertEquals(listOf(6, 1, 6, 1), listOf(baseRect[0] - variants[2][0], baseRect[1] - variants[2][1], variants[2][2] - baseRect[2], variants[2][3] - baseRect[3]))
+        assertEquals(listOf(8, 2, 8, 2), listOf(baseRect[0] - variants[3][0], baseRect[1] - variants[3][1], variants[3][2] - baseRect[2], variants[3][3] - baseRect[3]))
+        assertEquals(listOf(9, 3, 9, 3), listOf(baseRect[0] - variants[4][0], baseRect[1] - variants[4][1], variants[4][2] - baseRect[2], variants[4][3] - baseRect[3]))
+
+        // 2. Low-confidence (0.60) inline labeled ID OR split label + low-conf (0.60) different ID must NEVER be overwritten!
+        val lowConfInlineConflict = baseProfile + OcrLineBlock("微信号：wxid_wrong_1", intArrayOf(256, 142, 560, 160), 0.60f)
+        val lowConfSplitSameOrOtherRow = baseProfile + listOf(
+            OcrLineBlock("微信号：", intArrayOf(256, 142, 350, 160), 0.99f),
+            OcrLineBlock("wxid_wrong_1", intArrayOf(355, 142, 560, 160), 0.60f),
+        )
+        for (conflictLayout in listOf(lowConfInlineConflict, lowConfSplitSameOrOtherRow)) {
+            val rechecked = verifier.recheckProfileId(conflictLayout, w, h, singleRowPixels) {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_right_2", 0.99f),
+                )
+            }
+            val res = verifier.detectContactProfileFromOcr(rechecked, "qa_primary")
+            assertFalse("low-conf different labeled ID must block recheck override", res.found)
+        }
+        // Even if recheckProfileId block was already attached, detectContactProfileFromOcr still rejects contradiction.
+        val forcedOverride = lowConfSplitSameOrOtherRow + OcrLineBlock(
+            text = "",
+            boundsNorm = intArrayOf(256, 165, 583, 183),
+            confidence = 0.0f,
+            secondaryText = "微信号：wxid_right_2",
+            secondaryConfidence = 0.99f,
+            recheckedProfileId = "wxid_right_2",
+        )
+        assertFalse(verifier.detectContactProfileFromOcr(forcedOverride, "qa_primary").found)
+
+        // 3. Multiple candidates in frame where remaining candidate cannot be verified (interrupted / exhausted) must FAIL.
+        var probeCounter = 0
+        val abortedSecondCand = verifier.recheckProfileId(baseProfile, w, h, twoRowPixels) {
+            probeCounter++
+            if (probeCounter <= 5) {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_first_1", 0.99f),
+                )
+            } else {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+            }
+        }
+        assertFalse(verifier.detectContactProfileFromOcr(abortedSecondCand, "qa_primary").found)
+        assertTrue(abortedSecondCand.none { it.recheckedProfileId.isNotEmpty() })
+
+        // 4. Two disjoint candidates returning two different valid IDs must FAIL as ambiguous.
+        val conflictTwoRows = verifier.recheckProfileId(baseProfile, w, h, twoRowPixels) { bounds ->
+            val msg = if (bounds[1] <= 190) "微信号：wxid_first_1" else "微信号：wxid_second_2"
+            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                LocalScreenOcrCapture.SecondaryLineResult(msg, 0.99f),
+            )
+        }
+        assertFalse(verifier.detectContactProfileFromOcr(conflictTwoRows, "qa_primary").found)
+
+        // 5. Reject single-only read, padding disagreement, signature/pseudo-label, multi-line, truncated/incomplete ID.
+        var singleCount = 0
+        assertTrue(
+            verifier.recheckProfileId(baseProfile, w, h, singleRowPixels) {
+                val res = if (singleCount++ == 0) LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_single_1", 0.99f)
+                else LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(res)
+            }.none { it.recheckedProfileId.isNotEmpty() },
+        )
+        var padMismatchIdx = 0
+        assertTrue(
+            verifier.recheckProfileId(baseProfile, w, h, singleRowPixels) {
+                val txt = if (padMismatchIdx++ == 0) "微信号：wxid_Alpha_1" else "微信号：wxid_alpha_1"
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(LocalScreenOcrCapture.SecondaryLineResult(txt, 0.99f))
+            }.none { it.recheckedProfileId.isNotEmpty() },
+        )
+        for (badText in listOf(
+            "个性签名：微信号：wxid_fake_1",
+            "备注：wxid_fake_1",
+            "微信号：wxid_multi_1\n地区：上海",
+            "wxid_bare_only_1",
+            "微信号：abc",
+        )) {
+            assertTrue(
+                verifier.recheckProfileId(baseProfile, w, h, singleRowPixels) {
+                    WeChatChatBackfillVerifier.ProfileStripReadOutcome(LocalScreenOcrCapture.SecondaryLineResult(badText, 0.99f))
+                }.none { it.recheckedProfileId.isNotEmpty() },
+            )
+        }
+
+        // 6. Extreme coerceIn boundaries (near 1000, negative, inverted, zero-area) must NEVER throw.
+        for (edge in listOf(
+            intArrayOf(995, 995, 1000, 1000),
+            intArrayOf(998, 998, 1005, 1005),
+            intArrayOf(-20, -10, 1020, 1010),
+            intArrayOf(500, 200, 100, 100),
+            intArrayOf(256, 165, 256, 165),
+        )) {
+            val clamped = verifier.clampNormalizedRect(edge[0], edge[1], edge[2], edge[3])
+            if (clamped != null) {
+                verifier.buildSmallProfilePaddingVariants(
+                    WeChatChatBackfillVerifier.ProfileInkStripCandidate(clamped, intArrayOf(0, 0, 1000, 1000)),
+                )
+            }
+            PpOcrV4Codec.computeExpandedCropRect(edge, 1080, 2400, 0.0f)
+            PpOcrV4Codec.computeExpandedCropRect(edge, 1080, 2400, 0.12f)
+        }
+    }
+
+    @Test
+    fun recheckProfileIdDeduplicatesRetryProbesPreservesVariant1ConflictCheckAndRejectsLowConfSecondPassConflicts() {
+        val verifier = WeChatChatBackfillVerifier
+        val baseProfile = listOf(
+            OcrLineBlock("林女士", intArrayOf(255, 110, 408, 134), 0.99f),
+            OcrLineBlock("朋友资料", intArrayOf(85, 250, 280, 280), 0.98f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f),
+        )
+
+        // Test across 1080x2400, 720x1600, 1440x3200 in both light and dark modes.
+        for ((w, h, dark) in listOf(
+            Triple(1080, 2400, false),
+            Triple(720, 1600, true),
+            Triple(1440, 3200, false),
+        )) {
+            val pixels = buildSyntheticProfilePixelReader(widthPx = w, heightPx = h, darkMode = dark, denseBelowNorm = null)
+            val variants = verifier.buildSmallProfilePaddingVariants(
+                verifier.extractProfileIdInkCandidatesFromPixels(baseProfile, w, h, pixels).single(),
+            )
+            assertEquals(5, variants.size)
+
+            // 1. When idx=0 is blank, retryIdx=2 succeeds, and ONLY ONE other distinct rect (idx=1) succeeds
+            //    while idx=3,4 are blank: idx=2 must NOT be double-counted; each variant is probed at most once,
+            //    idx=1 is probed, and 2 distinct agreements (< 3 required for 5 variants) must REJECT.
+            val probedWhenTwoValid = ArrayList<List<Int>>()
+            val resTwoOnly = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                val rect = bounds.toList()
+                probedWhenTwoValid.add(rect)
+                when (rect) {
+                    variants[1].toList(), variants[2].toList() ->
+                        WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                            LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_unique_2", 0.99f),
+                        )
+                    else -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("", 0.0f),
+                    )
+                }
+            }
+            assertEquals("every variant must be probed once (no double read on retryIdx=2)", 5, probedWhenTwoValid.size)
+            assertEquals(5, probedWhenTwoValid.toSet().size)
+            assertTrue("variant[1] must still be probed after retryIdx=2", variants[1].toList() in probedWhenTwoValid)
+            assertTrue(
+                "only 2 distinct agreeing rects must not pass 3-rect threshold on $w x $h dark=$dark",
+                resTwoOnly.none { it.recheckedProfileId.isNotEmpty() },
+            )
+
+            // 2. Conflict on variant[1] after idx=0 blank + retryIdx=2 success MUST still be caught and rejected!
+            val resConflictVariant1 = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                val txt = when (bounds.toList()) {
+                    variants[2].toList(), variants[3].toList(), variants[4].toList() -> "微信号：wxid_right_3"
+                    variants[1].toList() -> "微信号：wxid_conflict_1"
+                    else -> ""
+                }
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult(txt, if (txt.isEmpty()) 0.0f else 0.99f),
+                )
+            }
+            assertTrue(resConflictVariant1.none { it.recheckedProfileId.isNotEmpty() })
+
+            // 3. When idx=0 is blank and 3 DISTINCT variants (idx=2, idx=1, idx=3) agree at high confidence -> ACCEPT cleanly!
+            val probedWhenThreeValid = ArrayList<List<Int>>()
+            val resThreeOk = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                val rect = bounds.toList()
+                probedWhenThreeValid.add(rect)
+                when (rect) {
+                    variants[1].toList(), variants[2].toList(), variants[3].toList() ->
+                        WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                            LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_ThreeOk_1", 0.99f),
+                        )
+                    else -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("", 0.0f),
+                    )
+                }
+            }
+            assertEquals(5, probedWhenThreeValid.toSet().size)
+            val checkedOk = verifier.detectContactProfileFromOcr(resThreeOk, "qa_primary")
+            assertTrue(checkedOk.found)
+            assertEquals("wxid_ThreeOk_1", checkedOk.wechatId)
+
+            // 4. Low-confidence (0.55f) complete parseable DIFFERENT ID on idx=0 OR another variant MUST REJECT!
+            val lowConfConflictOnIdx0 = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                when (bounds.toList()) {
+                    variants[0].toList() -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_other_low", 0.55f),
+                    )
+                    else -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_main_99", 0.99f),
+                    )
+                }
+            }
+            assertTrue(lowConfConflictOnIdx0.none { it.recheckedProfileId.isNotEmpty() })
+
+            val lowConfConflictOnVariant3 = verifier.recheckProfileId(baseProfile, w, h, pixels) { bounds ->
+                when (bounds.toList()) {
+                    variants[3].toList() -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_other_low", 0.58f),
+                    )
+                    else -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                        LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_main_99", 0.99f),
+                    )
+                }
+            }
+            assertTrue(lowConfConflictOnVariant3.none { it.recheckedProfileId.isNotEmpty() })
+        }
+
+        // 5. Low-confidence (0.55f) complete parseable different ID on a SECOND disjoint row MUST also REJECT!
+        val twoRows = buildSyntheticProfilePixelReader(
+            widthPx = 1080,
+            heightPx = 2400,
+            idRowsNorm = listOf(intArrayOf(256, 165, 583, 183), intArrayOf(256, 200, 570, 218)),
+            denseBelowNorm = null,
+        )
+        val crossRowLowConfConflict = verifier.recheckProfileId(baseProfile, 1080, 2400, twoRows) { bounds ->
+            if (bounds[1] <= 190) {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_row1_ok", 0.99f),
+                )
+            } else {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_row2_low", 0.55f),
+                )
+            }
+        }
+        assertTrue(crossRowLowConfConflict.none { it.recheckedProfileId.isNotEmpty() })
+    }
+
+    @Test
+    fun detectAndDiagnoseProfileSplitLabelRequiresSameRowAndIgnoresRegionNicknameMenuEnglishTokens() {
+        val verifier = WeChatChatBackfillVerifier
+        val footerLandmarks = listOf(
+            OcrLineBlock("朋友资料", intArrayOf(85, 310, 280, 340), 0.99f),
+            OcrLineBlock("Moments", intArrayOf(85, 360, 240, 390), 0.99f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            OcrLineBlock("Audio/Video Call", intArrayOf(350, 760, 650, 800), 0.99f),
+        )
+
+        // 1. Valid split label + value on SAME row (y=165..183), with English region ("Shenzhen") on row below
+        //    (y=191..209), English display title ("Tommy_Lee"), English nickname ("Nick_01"), and English signature
+        //    ("DreamBig") must PASS cleanly and NOT trigger OCR_LOW_CONFIDENCE conflict.
+        val validSplitWithRegion = listOf(
+            OcrLineBlock("Tommy_Lee", intArrayOf(255, 110, 440, 134), 0.99f),
+            OcrLineBlock("微信号：", intArrayOf(256, 165, 340, 183), 0.99f),
+            OcrLineBlock("wxid_split_ok", intArrayOf(345, 165, 583, 183), 0.99f),
+            OcrLineBlock("地区：", intArrayOf(256, 191, 340, 209), 0.99f),
+            OcrLineBlock("Shenzhen", intArrayOf(345, 191, 490, 209), 0.99f),
+            OcrLineBlock("昵称：", intArrayOf(256, 217, 340, 235), 0.99f),
+            OcrLineBlock("Nick_01", intArrayOf(345, 217, 480, 235), 0.99f),
+            OcrLineBlock("签名：", intArrayOf(256, 243, 340, 261), 0.99f),
+            OcrLineBlock("DreamBig", intArrayOf(345, 243, 490, 261), 0.99f),
+        ) + footerLandmarks
+        val okRes = verifier.detectContactProfileFromOcr(validSplitWithRegion, "qa_primary")
+        assertTrue("legal split row with adjacent region/title/nickname/menu must pass: ${okRes.errorCode}", okRes.found)
+        assertEquals("wxid_split_ok", okRes.wechatId)
+        assertEquals("Tommy_Lee", okRes.displayTitle)
+
+        // 2. Standalone label on y=165..183 with candidate ID ONLY on the NEXT line (y=191..209) MUST be rejected
+        //    (both detect and diagnose agree no valid ID was extracted).
+        val nextLineOnlyValue = listOf(
+            OcrLineBlock("Tommy_Lee", intArrayOf(255, 110, 440, 134), 0.99f),
+            OcrLineBlock("微信号：", intArrayOf(256, 165, 340, 183), 0.99f),
+            OcrLineBlock("wxid_next_row_1", intArrayOf(345, 191, 583, 209), 0.99f),
+        ) + footerLandmarks
+        val nextRowFail = verifier.detectContactProfileFromOcr(nextLineOnlyValue, "qa_primary")
+        assertFalse(nextRowFail.found)
+        assertEquals("CONTACT_WECHAT_ID_UNOBSERVABLE", nextRowFail.errorCode)
+        val nextRowDiag = verifier.diagnoseContactProfileFailure(nextLineOnlyValue, nextRowFail.errorCode)
+        assertTrue(nextRowDiag.contains("has_wxid_label=true"))
+        assertTrue(nextRowDiag.contains("wxid_low_conf=false"))
+
+        // 3. Two genuinely different valid IDs on the SAME row as the split label (even when one is 0.60 low-conf)
+        //    MUST still be rejected as a conflict, with extract and diagnose agreeing.
+        val sameRowDualConflict = listOf(
+            OcrLineBlock("Tommy_Lee", intArrayOf(255, 110, 440, 134), 0.99f),
+            OcrLineBlock("微信号：", intArrayOf(256, 165, 340, 183), 0.99f),
+            OcrLineBlock("wxid_one_1", intArrayOf(345, 165, 480, 183), 0.99f),
+            OcrLineBlock("wxid_two_2", intArrayOf(490, 165, 640, 183), 0.60f),
+        ) + footerLandmarks
+        val dualFail = verifier.detectContactProfileFromOcr(sameRowDualConflict, "qa_primary")
+        assertFalse(dualFail.found)
+        assertEquals("OCR_LOW_CONFIDENCE", dualFail.errorCode)
+        val dualDiag = verifier.diagnoseContactProfileFailure(sameRowDualConflict, dualFail.errorCode)
+        assertTrue(dualDiag.contains("has_wxid_label=true"))
+        assertTrue(dualDiag.contains("wxid_low_conf=true"))
+    }
 }

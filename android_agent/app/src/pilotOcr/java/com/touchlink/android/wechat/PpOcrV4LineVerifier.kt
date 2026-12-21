@@ -34,9 +34,41 @@ internal class PpOcrV4LineVerifier private constructor(
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
         boundsNorm: IntArray,
+    ): LocalScreenOcrCapture.SecondaryLineResult? = recognizeWithExpandRatio(
+        widthPx = widthPx,
+        heightPx = heightPx,
+        pixelReader = pixelReader,
+        boundsNorm = boundsNorm,
+        expandRatio = PpOcrV4Codec.DEFAULT_CROP_EXPAND_RATIO,
+    )
+
+    override fun recognizeLineExact(
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        boundsNorm: IntArray,
+    ): LocalScreenOcrCapture.SecondaryLineResult? = recognizeWithExpandRatio(
+        widthPx = widthPx,
+        heightPx = heightPx,
+        pixelReader = pixelReader,
+        boundsNorm = boundsNorm,
+        expandRatio = 0.0f,
+    )
+
+    private fun recognizeWithExpandRatio(
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        boundsNorm: IntArray,
+        expandRatio: Float,
     ): LocalScreenOcrCapture.SecondaryLineResult? {
         if (aborted.get() || closed.get()) return null
-        val cropRect = PpOcrV4Codec.computeExpandedCropRect(boundsNorm, widthPx, heightPx) ?: return null
+        val cropRect = PpOcrV4Codec.computeExpandedCropRect(
+            boundsNorm = boundsNorm,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            expandRatio = expandRatio,
+        ) ?: return null
         val (paddedW, tensorData) = PpOcrV4Codec.sampleAndEncodeBgrNchw(
             widthPx = widthPx,
             heightPx = heightPx,
