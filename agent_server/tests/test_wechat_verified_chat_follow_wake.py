@@ -420,12 +420,70 @@ async def follow_wake_env(tmp_path: Path):
         settings.llm_api_key = orig_llm
 
 
-async def _wait_prepare_count(phone: _FollowSimPhone, expected: int, timeout: float = 3.0) -> None:
+class _ControlledPrepareClock:
+    """Deterministic clock proxy for wechat_verified_chat_prepare.time."""
+
+    def __init__(self, initial_sec: float | None = None) -> None:
+        self.now_sec: float = time.time() if initial_sec is None else initial_sec
+
+    def time(self) -> float:
+        return self.now_sec
+
+    def now_ms(self) -> int:
+        return int(self.now_sec * 1000)
+
+    def advance(self, seconds: float) -> None:
+        self.now_sec += seconds
+
+    def sync_min_now(self) -> None:
+        cur = time.time()
+        if self.now_sec < cur:
+            self.now_sec = cur
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+async def _wait_prepare_count(phone: _FollowSimPhone, expected: int, timeout: float = 5.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if len(phone.prepare_calls) >= expected:
             return
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"Timed out waiting for {expected} prepare calls, got {len(phone.prepare_calls)}")
+
+
+async def _drain_session_event_queue(ws_hub, device_id: str, timeout: float = 10.0) -> None:
+    sess = ws_hub.get_session(device_id)
+    if sess is None or sess.closed:
+        return
+    arrived = asyncio.Event()
+
+    async def _barrier() -> None:
+        arrived.set()
+
+    assert ws_hub.enqueue_session_job(device_id, sess, _barrier) is True
+    await asyncio.wait_for(arrived.wait(), timeout=timeout)
+
+
+async def _wait_follow_wake_idle(ws_hub, device_id: str, timeout: float = 10.0) -> None:
+    await _drain_session_event_queue(ws_hub, device_id, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        sess = ws_hub.get_session(device_id)
+        if sess is None:
+            return
+        task = sess.follow_wake_task
+        if (task is None or task.done()) and not sess.follow_wake_scheduled and not sess.follow_wake_pending:
+            return
+        if task is not None and not task.done():
+            remaining = max(0.05, deadline - time.monotonic())
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            except asyncio.TimeoutError:
+                pass
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"follow_wake worker did not settle within {timeout}s")
 
 
 async def _verify_customer(phone: _FollowSimPhone, *, name: str, wxid: str, dedupe: str) -> dict[str, Any]:
@@ -716,7 +774,7 @@ async def test_follow_wake_guards_capabilities_grants_credentials_and_ambiguity(
             },
             req_id="notif_no_cap_1",
         )
-        await asyncio.sleep(0.2)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert legacy_phone.prepare_calls == []
     finally:
         await legacy_phone.close()
@@ -851,7 +909,7 @@ async def test_follow_wake_guards_capabilities_grants_credentials_and_ambiguity(
             },
             req_id="legacy_summary_notif",
         )
-        await asyncio.sleep(0.25)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert phone.prepare_calls == []
         async with db.session_factory() as session:
             hints = list(
@@ -883,7 +941,7 @@ async def test_follow_wake_guards_capabilities_grants_credentials_and_ambiguity(
             },
             req_id="expired_ctv_notif",
         )
-        await asyncio.sleep(0.2)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert phone.prepare_calls == []
 
         await _verify_customer(phone, name="林女士", wxid="wxid_lin_cust", dedupe="ctv_guard_lin_2")
@@ -905,7 +963,7 @@ async def test_follow_wake_guards_capabilities_grants_credentials_and_ambiguity(
             req_id="fail_no_retry_notif",
         )
         await _wait_prepare_count(phone, 1)
-        await asyncio.sleep(0.2)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert len(phone.prepare_calls) == 1
         assert phone.search_queries == []
         assert phone.action_exec_calls == []
@@ -928,7 +986,7 @@ async def test_follow_wake_guards_capabilities_grants_credentials_and_ambiguity(
             },
             req_id="revoked_grant_notif",
         )
-        await asyncio.sleep(0.2)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert phone.prepare_calls == []
     finally:
         await phone.close()
@@ -967,11 +1025,11 @@ async def test_follow_wake_coalesce_lock_recheck_and_rate_cap(follow_wake_env):
                 )
             ping_ack = await phone._call("device.ping", {}, req_id="ping_during_lock")
             assert ping_ack["result"]["ok"] is True
-            await asyncio.sleep(0.2)
+            await _drain_session_event_queue(ws_hub, "dev-follow-01")
             assert phone.prepare_calls == []
 
         await _wait_prepare_count(phone, 1)
-        await asyncio.sleep(0.15)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert len(phone.prepare_calls) == 1
 
         async with device_exec_lock.serial_hold("dev-follow-01", "send:before_revoke"):
@@ -988,7 +1046,7 @@ async def test_follow_wake_coalesce_lock_recheck_and_rate_cap(follow_wake_env):
                 },
                 req_id="recheck_zhou_1",
             )
-            await asyncio.sleep(0.15)
+            await _drain_session_event_queue(ws_hub, "dev-follow-01")
             async with db.session_factory() as session:
                 await session.execute(
                     update(ServiceSubscription)
@@ -997,7 +1055,7 @@ async def test_follow_wake_coalesce_lock_recheck_and_rate_cap(follow_wake_env):
                 )
                 await session.commit()
 
-        await asyncio.sleep(0.25)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert len(phone.prepare_calls) == 1
 
         sess = ws_hub.get_session("dev-follow-01")
@@ -1029,7 +1087,7 @@ async def test_follow_wake_coalesce_lock_recheck_and_rate_cap(follow_wake_env):
             },
             req_id="rate_cap_notif",
         )
-        await asyncio.sleep(0.2)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert len(phone.prepare_calls) == 1
         assert c
     finally:
@@ -1055,6 +1113,11 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
             await _verify_customer(phone, name=f"客户{i}", wxid=f"wxid_cust_{i}", dedupe=f"ctv_q_{i}")
         phone.prepare_calls.clear()
 
+        import app.services.wechat_verified_chat_prepare as prep_mod
+
+        clock = _ControlledPrepareClock()
+        monkeypatch.setattr(prep_mod, "time", clock)
+
         sess = ws_hub.get_session("dev-follow-01")
         assert sess is not None
         sess.connected_at = datetime.now(timezone.utc) - timedelta(minutes=2)
@@ -1072,18 +1135,25 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                     "is_clone": False,
                     "is_group": False,
                     "source_proof": "notification_listener_user_handle",
-                    "ts_ms": int(time.time() * 1000) - FOLLOW_WAKE_FRESHNESS_MS + 450,
+                    "ts_ms": clock.now_ms() - FOLLOW_WAKE_FRESHNESS_MS + 450,
                 },
                 req_id="wait_lock_expire_1",
             )
-            await asyncio.sleep(0.65)
-        await asyncio.sleep(0.2)
+            await _drain_session_event_queue(ws_hub, "dev-follow-01")
+            assert len(sess.follow_wake_pending) == 1
+            clock.advance(1.0)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert phone.prepare_calls == []
 
+        gate_started = asyncio.Event()
+        gate_release = asyncio.Event()
+
         async def _slow_event_job() -> None:
-            await asyncio.sleep(0.65)
+            gate_started.set()
+            await gate_release.wait()
 
         assert ws_hub.enqueue_session_job("dev-follow-01", sess, _slow_event_job) is True
+        await asyncio.wait_for(gate_started.wait(), timeout=5.0)
         await phone.push_event(
             "NOTIFICATION_RECEIVED",
             {
@@ -1096,11 +1166,13 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                 "is_clone": False,
                 "is_group": False,
                 "source_proof": "notification_listener_user_handle",
-                "ts_ms": int(time.time() * 1000) - FOLLOW_WAKE_FRESHNESS_MS + 450,
+                "ts_ms": clock.now_ms() - FOLLOW_WAKE_FRESHNESS_MS + 450,
             },
             req_id="wait_eventq_expire_1",
         )
-        await asyncio.sleep(0.9)
+        clock.advance(1.0)
+        gate_release.set()
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert phone.prepare_calls == []
         async with db.session_factory() as session:
             hints = list(
@@ -1116,6 +1188,7 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
             )
             assert len(hints) == 1
 
+        clock.sync_min_now()
         async with device_exec_lock.serial_hold("dev-follow-01", "hold:cross_conn"):
             await phone.push_event(
                 "NOTIFICATION_RECEIVED",
@@ -1128,21 +1201,23 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                     "is_clone": False,
                     "is_group": False,
                     "source_proof": "notification_listener_user_handle",
-                    "ts_ms": int(time.time() * 1000),
+                    "ts_ms": clock.now_ms(),
                 },
                 req_id="cross_conn_notif_1",
             )
-            await asyncio.sleep(0.1)
+            await _drain_session_event_queue(ws_hub, "dev-follow-01")
+            assert len(sess.follow_wake_pending) == 1
             await phone.close()
             phone2 = _FollowSimPhone(follow_wake_env["ws_url"], "dev-follow-01", follow_wake_env["tok_follow"], _follow_caps())
             await phone2.connect()
             for i in range(10):
                 await _verify_customer(phone2, name=f"客户{i}", wxid=f"wxid_cust_{i}", dedupe=f"ctv_q2_{i}")
             phone2.prepare_calls.clear()
-        await asyncio.sleep(0.25)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert phone.prepare_calls == []
         assert phone2.prepare_calls == []
 
+        clock.sync_min_now()
         async with device_exec_lock.serial_hold("dev-follow-01", "hold:revoke_grant"):
             await phone2.push_event(
                 "NOTIFICATION_RECEIVED",
@@ -1155,14 +1230,14 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                     "is_clone": False,
                     "is_group": False,
                     "source_proof": "notification_listener_user_handle",
-                    "ts_ms": int(time.time() * 1000),
+                    "ts_ms": clock.now_ms(),
                 },
                 req_id="grant_revoke_in_queue",
             )
-            await asyncio.sleep(0.1)
+            await _drain_session_event_queue(ws_hub, "dev-follow-01")
             rev = await c.post("/api/v1/services/wechat-cs/superbots/revoke", headers=hdr, json={"subscription_id": sub_id})
             assert rev.status_code == 200
-        await asyncio.sleep(0.25)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert phone2.prepare_calls == []
 
         dc = await c.post("/api/v1/services/wechat-cs/superbots/device")
@@ -1180,9 +1255,10 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
         assert sess2 is not None
         sess2.connected_at = datetime.now(timezone.utc) - timedelta(minutes=2)
         sess2.follow_wake_recent_ts.clear()
+        clock.sync_min_now()
 
         async with device_exec_lock.serial_hold("dev-follow-01", "hold:backlog"):
-            now_ms = int(time.time() * 1000)
+            now_ms = clock.now_ms()
             await phone2.push_event(
                 "NOTIFICATION_RECEIVED",
                 {
@@ -1198,7 +1274,7 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                 },
                 req_id="backlog_0",
             )
-            await asyncio.sleep(0.05)
+            await _drain_session_event_queue(ws_hub, "dev-follow-01")
             await phone2.push_event(
                 "NOTIFICATION_RECEIVED",
                 {
@@ -1226,7 +1302,7 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                         "is_clone": False,
                         "is_group": False,
                         "source_proof": "notification_listener_user_handle",
-                        "ts_ms": int(time.time() * 1000),
+                        "ts_ms": now_ms,
                     },
                     req_id=f"backlog_{idx}",
                 )
@@ -1241,7 +1317,7 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                     "is_clone": False,
                     "is_group": False,
                     "source_proof": "notification_listener_user_handle",
-                    "ts_ms": int(time.time() * 1000),
+                    "ts_ms": now_ms,
                 },
                 req_id="backlog_2_dup",
             )
@@ -1256,15 +1332,15 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                     "is_clone": False,
                     "is_group": False,
                     "source_proof": "notification_listener_user_handle",
-                    "ts_ms": int(time.time() * 1000),
+                    "ts_ms": now_ms,
                 },
                 req_id="backlog_8_dropped",
             )
-            await asyncio.sleep(0.05)
+            await _drain_session_event_queue(ws_hub, "dev-follow-01")
             assert len(sess2.follow_wake_pending) == FOLLOW_WAKE_MAX_PENDING
-            await asyncio.sleep(0.55)
+            clock.advance(1.0)
         await _wait_prepare_count(phone2, 7, timeout=5.0)
-        await asyncio.sleep(0.25)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         assert len(phone2.prepare_calls) == 7
         assert [call["display_name"] for call in phone2.prepare_calls] == [
             "客户0",
@@ -1277,10 +1353,7 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
         ]
 
         caplog.clear()
-        orig_prepare = __import__(
-            "app.services.wechat_verified_chat_prepare",
-            fromlist=["prepare_verified_private_chat"],
-        ).prepare_verified_private_chat
+        orig_prepare = prep_mod.prepare_verified_private_chat
 
         async def _raise_secret_runtime(*args, **kwargs):
             raise RuntimeError("DEVICE_BUSY:SECRET_HOLDER_XYZ_999")
@@ -1288,8 +1361,7 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
         async def _raise_secret_value(*args, **kwargs):
             raise ValueError("SECRET_EXCEPTION_MSG_888")
 
-        import app.services.wechat_verified_chat_prepare as prep_mod
-
+        clock.sync_min_now()
         sess2.follow_wake_recent_ts.clear()
         monkeypatch.setattr(prep_mod, "prepare_verified_private_chat", _raise_secret_runtime)
         await phone2.push_event(
@@ -1303,11 +1375,11 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                 "is_clone": False,
                 "is_group": False,
                 "source_proof": "notification_listener_user_handle",
-                "ts_ms": int(time.time() * 1000),
+                "ts_ms": clock.now_ms(),
             },
             req_id="secret_err_1",
         )
-        await asyncio.sleep(0.2)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         monkeypatch.setattr(prep_mod, "prepare_verified_private_chat", _raise_secret_value)
         await phone2.push_event(
             "NOTIFICATION_RECEIVED",
@@ -1320,12 +1392,14 @@ async def test_follow_wake_queue_expiry_cross_conn_grant_and_backlog(follow_wake
                 "is_clone": False,
                 "is_group": False,
                 "source_proof": "notification_listener_user_handle",
-                "ts_ms": int(time.time() * 1000),
+                "ts_ms": clock.now_ms(),
             },
             req_id="secret_err_2",
         )
-        await asyncio.sleep(0.2)
+        await _wait_follow_wake_idle(ws_hub, "dev-follow-01")
         monkeypatch.setattr(prep_mod, "prepare_verified_private_chat", orig_prepare)
+        assert "DEVICE_BUSY" in caplog.text
+        assert "FOLLOW_WAKE_ERROR" in caplog.text
         assert "SECRET_HOLDER_XYZ_999" not in caplog.text
         assert "SECRET_EXCEPTION_MSG_888" not in caplog.text
         assert "FOLLOW_WAKE_ERROR" in caplog.text
