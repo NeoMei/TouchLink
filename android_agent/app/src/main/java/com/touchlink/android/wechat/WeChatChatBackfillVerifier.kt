@@ -454,13 +454,22 @@ object WeChatChatBackfillVerifier {
         return false
     }
 
-    // A single grey chevron at the sampler's far edge is not a chat canvas.
-    // Only consider re-sampling known rows on a home tab with a visible ID label.
+    // This only selects frames for a second background sample. Account identity
+    // still requires a high-confidence exact match in verifyMeTabFromOcr.
     internal fun meMenuRows(blocks: List<OcrLineBlock>): Set<OcrLineBlock> {
         val lines = blocks.filter { it.boundsNorm.size == 4 }
-        if (lines.none { it.boundsNorm[1] < 300 && WECHAT_ID_LABEL_PREFIX_REGEX.matches(it.text.trim()) }) {
-            return emptySet()
+        val hasLabel = lines.any {
+            it.boundsNorm[1] < 300 && (WECHAT_ID_LABEL_PREFIX_REGEX.matches(it.text.trim()) ||
+                WECHAT_ID_LABEL_ONLY_REGEX.matches(it.text.trim()))
         }
+        if (!hasLabel) return emptySet()
+        val rows = lines.mapNotNull { line ->
+            val b = line.boundsNorm
+            if (b[0] !in 80..235 || b[2] > 510 || b[1] !in 205..850) return@mapNotNull null
+            resolveHighConfidenceLayoutText(line, ME_TAB_LANDMARKS)?.let { it to line }
+        }.distinctBy { it.first }.sortedBy { it.second.boundsNorm[1] }
+        val exclusive = rows.count { it.first in ME_TAB_EXCLUSIVE_LANDMARKS }
+        if (rows.size < 2 || exclusive == 0) return emptySet()
         val tabs = lines.mapNotNull { line ->
             val b = line.boundsNorm
             val slot = HOME_TAB_SLOTS.indexOf(line.text.trim())
@@ -468,17 +477,21 @@ object WeChatChatBackfillVerifier {
                 hasCorroboratedTextConfidence(line)
             ) slot else null
         }.toSet()
-        if (tabs.size < 2) return emptySet()
-        val rows = lines.filter { line ->
-            val b = line.boundsNorm
-            b[0] in 80..235 && b[2] <= 510 && b[1] in 205..850 &&
-                line.text.trim() in ME_TAB_LANDMARKS && hasCorroboratedTextConfidence(line)
+        // Some captures clip the bottom labels. In their absence require a
+        // column of four distinct, separated menu items with two exclusive labels.
+        if (tabs.size < 2) {
+            if (rows.size < 4 || exclusive < 2) return emptySet()
+            val bounds = rows.map { it.second.boundsNorm }
+            if (bounds.maxOf { it[0] } - bounds.minOf { it[0] } > 45 ||
+                bounds.zipWithNext().any { (a, b) -> b[1] - a[1] < 35 }
+            ) return emptySet()
         }
-        if (rows.map { it.text.trim() }.distinct().size < 2 ||
-            rows.none { it.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS }
-        ) return emptySet()
-        return rows.toSet()
+        return rows.map { it.second }.toSet()
     }
+
+    // A weak or misplaced known menu label must not be treated as a new row.
+    internal fun canResampleMeRow(line: OcrLineBlock, menuRows: Set<OcrLineBlock>): Boolean =
+        line in menuRows || line.text.trim() !in ME_TAB_LANDMARKS
 
     private fun hasChatContextOcr(blocks: List<OcrLineBlock>): Boolean {
         if (blocks.any { it.hasBubbleContainerProof }) return true
@@ -563,7 +576,11 @@ object WeChatChatBackfillVerifier {
         } -> "PROFILE_ACTION"
         blocks.any { isChatInputOcrChromeBlock(it) } -> "CHAT_INPUT"
         blocks.any { it.hasBubbleContainerProof && it.text.trim() in ME_TAB_LANDMARKS } -> "MENU_BUBBLE"
-        blocks.any { it.hasBubbleContainerProof } -> "BUBBLE"
+        blocks.any { it.hasBubbleContainerProof } -> when {
+            meMenuRows(blocks).isNotEmpty() -> "BUBBLE_ON_ME_LAYOUT"
+            blocks.any { it.text.trim() in ME_TAB_LANDMARKS } -> "BUBBLE_INCOMPLETE_LAYOUT"
+            else -> "BUBBLE"
+        }
         hasChatContextOcr(blocks) -> "CHAT_HEADER"
         else -> "MISSING_LANDMARKS"
     }
@@ -630,9 +647,7 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        var labelRowY: Int? = null
-        var labelRightX = 0
-        var labelConfValid = false
+        var labelBounds: IntArray? = null
         var sawLowConfidenceWxid = false
         for (b in blocks) {
             if (b.boundsNorm.size == 4 && b.boundsNorm[1] > 560) continue
@@ -665,25 +680,26 @@ object WeChatChatBackfillVerifier {
                     reasonZh = "识别到当前微信账号为「$observed」，与绑定客服微信号「$expected」不符，已阻断",
                 )
             }
-            if ((txt == "微信号" || txt == "微信号：" || txt.equals("WeChat ID", ignoreCase = true)) && b.boundsNorm.size == 4) {
+            if (WECHAT_ID_LABEL_ONLY_REGEX.matches(txt) && b.boundsNorm.size == 4) {
                 if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
-                    labelRowY = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                    labelRightX = b.boundsNorm[0]
-                    labelConfValid = true
+                    labelBounds = b.boundsNorm
                 } else {
                     sawLowConfidenceWxid = true
                 }
             }
         }
-        if (labelRowY != null) {
+        if (labelBounds != null) {
+            // A split ID must be directly to the right on the same line. A
+            // nearby nickname or a status on the next line is not an ID.
+            val labelRowY = (labelBounds[1] + labelBounds[3]) / 2
             for (b in blocks) {
                 if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 560) continue
                 val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                if (abs(cy - labelRowY) > 65 || b.boundsNorm[0] < labelRightX) continue
+                if (abs(cy - labelRowY) > 16 || b.boundsNorm[0] - labelBounds[2] !in -8..85) continue
                 val txt = b.text.trim()
-                if (txt == "微信号" || txt == "微信号：" || txt.equals("WeChat ID", ignoreCase = true)) continue
+                if (WECHAT_ID_LABEL_ONLY_REGEX.matches(txt)) continue
                 if (WeChatInAppAccountDetector.isValidFullWechatId(txt)) {
-                    if (!labelConfValid || !hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
+                    if (!hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
                         sawLowConfidenceWxid = true
                         continue
                     }

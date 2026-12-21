@@ -1134,6 +1134,17 @@ object LocalScreenOcrCapture {
             val bubbleRgb: Int?,
         )
 
+        // An icon, arrow or badge can occupy the entire three-pixel column
+        // used by sampleCanvasRgb, opposite *any* OCR line on the Me page.
+        // Check both margins and the interior against the candidate fill.
+        // Keep the tolerance strictly below the minimum bubble contrast (24).
+        fun hasFullWidthFill(cy: Int, fill: Int): Boolean {
+            fun matches(x: Int) = rgbDist(readNorm(x, cy), fill) <= 12
+            return listOf(16, 32, 48).count(::matches) >= 2 &&
+                listOf(952, 968, 984).count(::matches) >= 2 &&
+                listOf(375, 465, 555, 640, 745).count(::matches) >= 3
+        }
+
         val menuRows = WeChatChatBackfillVerifier.meMenuRows(blocks)
         val metas = indexed.map { (origIdx, blk) ->
             val b = blk.boundsNorm
@@ -1144,11 +1155,9 @@ object LocalScreenOcrCapture {
             } else {
                 val canvas = sampleCanvasRgb(side, cy)
                 val bubble = if (canvas != null) sampleBubbleRgb(b, canvas) else null
-                // A full-width menu can have an arrow exactly at x=920. Require
-                // the same background well beyond the text, up to both margins.
-                val fullWidthMenu = bubble != null && blk in menuRows &&
-                    listOf(20, 555, 745, 890, 976).all { x -> rgbDist(readNorm(x, cy), bubble) <= 24 }
-                LineColorMeta(origIdx, side, canvas, if (fullWidthMenu) null else bubble)
+                val fullWidthRow = bubble != null && menuRows.isNotEmpty() &&
+                    WeChatChatBackfillVerifier.canResampleMeRow(blk, menuRows) && hasFullWidthFill(cy, bubble)
+                LineColorMeta(origIdx, side, canvas, if (fullWidthRow) null else bubble)
             }
         }
 
