@@ -807,6 +807,40 @@ class WeChatGuardEngine(
         return GuardDecision(allowed = true, source = currentSource)
     }
 
+    private fun detectWeChatWindowIdConflictLocked(
+        rawPkg: String,
+        cleanPkg: String,
+        eventWindowId: Int,
+        singleWeChatWin: VisibleWindowMeta?,
+        nowMs: Long,
+    ): GuardDecision? {
+        if (!WeChatInAppAccountDetector.isWeChatPackage(rawPkg) ||
+            !WeChatInAppAccountDetector.isWeChatPackage(cleanPkg) ||
+            singleWeChatWin == null ||
+            eventWindowId <= 0 ||
+            singleWeChatWin.windowId <= 0 ||
+            eventWindowId == singleWeChatWin.windowId
+        ) {
+            return null
+        }
+        discardConsentLocked("WINDOW_ID_CONFLICT", OcrConsentWindowOwnership.CHANGED_PRIMARY_WINDOW)
+        consentTransitionStage = OcrConsentTransitionStage.FAILED
+        consentWindowOwnership = OcrConsentWindowOwnership.CHANGED_PRIMARY_WINDOW
+        clearPrimaryVerificationLocked()
+        lastObservedNodes = emptyList()
+        currentPkg = WECHAT_PACKAGE
+        currentWindowId = -1
+        currentSource = WeChatWindowSource.UNKNOWN
+        markIsolationBlockedLocked(nowMs)
+        return GuardDecision(
+            allowed = false,
+            errorCode = "WECHAT_SOURCE_UNKNOWN",
+            reasonZh = "检测到当前微信窗口与可见主窗口标识冲突，已撤销主号凭据并阻断恢复",
+            source = WeChatWindowSource.UNKNOWN,
+            activeCloneSlot = WeChatSlot.UNKNOWN.wire,
+        )
+    }
+
     fun onForegroundOrWindowChanged(
         pkg: String,
         activity: String = "",
@@ -849,6 +883,17 @@ class WeChatGuardEngine(
             singleWeChatWin.pkg.ifBlank { WECHAT_PACKAGE }
         } else {
             rawCleanPkg
+        }
+        if (!trustedProjection) {
+            detectWeChatWindowIdConflictLocked(
+                rawPkg = rawCleanPkg,
+                cleanPkg = cleanPkg,
+                eventWindowId = windowId,
+                singleWeChatWin = singleWeChatWin,
+                nowMs = nowMs,
+            )?.let { blocked ->
+                return blocked
+            }
         }
         val effectiveWindowId = if (!trustedProjection && singleWeChatWin != null && singleWeChatWin.windowId > 0) {
             singleWeChatWin.windowId
@@ -989,10 +1034,21 @@ class WeChatGuardEngine(
         } else {
             input.pkg.trim()
         }
-        val effectiveWindowId = if (input.windowId > 0) {
+        detectWeChatWindowIdConflictLocked(
+            rawPkg = input.pkg.trim(),
+            cleanPkg = cleanPkg,
+            eventWindowId = input.windowId,
+            singleWeChatWin = singleWeChatWin,
+            nowMs = input.nowMs,
+        )?.let { blocked ->
+            return blocked
+        }
+        val effectiveWindowId = if (singleWeChatWin != null && singleWeChatWin.windowId > 0) {
+            singleWeChatWin.windowId
+        } else if (input.windowId > 0) {
             input.windowId
         } else {
-            singleWeChatWin?.windowId ?: -1
+            -1
         }
         val effectiveWindowTitle = input.windowTitle.ifBlank { singleWeChatWin?.windowTitle.orEmpty() }
         val effectiveOsMatch = input.osWindowUserMatchPrimary ?: singleWeChatWin?.osWindowUserMatchPrimary

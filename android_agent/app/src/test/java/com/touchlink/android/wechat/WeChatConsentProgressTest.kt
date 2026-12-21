@@ -2,6 +2,7 @@ package com.touchlink.android.wechat
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -365,5 +366,92 @@ class WeChatConsentProgressTest {
             )
         )
         assertFalse(wrongWxReturn.hasActiveOcrConsentSuspension(12_100L))
+    }
+
+    @Test
+    fun contradictoryWechatWindowIdImmediatelyDiscardsConsentAndRevokesPrimary() {
+        // Negative: passive observation with windowId=23 while sole visible WeChat window reports id=96 (scenario18).
+        val passiveConflict = openPicker()
+        val passiveDec = passiveConflict.onWindowObservation(
+            returning.copy(nowMs = 14_000L, windowId = 23, visibleWindows = listOf(wechat.copy(windowId = 96)))
+        )
+        assertFalse(passiveDec.allowed)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", passiveDec.errorCode)
+        assertFalse(passiveConflict.hasActiveOcrConsentSuspension(14_010L))
+        assertFalse(passiveConflict.isOcrPrimaryVerified())
+        assertEquals("WINDOW_ID_CONFLICT", passiveConflict.lastOcrConsentFailureCode())
+        assertEquals(
+            WeChatGuardEngine.OcrConsentWindowOwnership.CHANGED_PRIMARY_WINDOW,
+            passiveConflict.lastOcrConsentWindowOwnership(),
+        )
+
+        // Even if the next frame returns to windowId=23, recovery MUST remain blocked.
+        passiveConflict.onWindowObservation(returning.copy(nowMs = 14_500L))
+        assertFalse(
+            passiveConflict.restoreOcrConsentIfMatching(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信",
+                windowId = 23,
+                osWindowUserMatchPrimary = true,
+                nowMs = 15_100L,
+                visibleWindows = listOf(wechat),
+            )
+        )
+        val blockedStep = passiveConflict.stepContactVerificationFromOcr(chat, returning.copy(nowMs = 15_200L), true)
+        assertFalse(blockedStep.ok)
+        assertNotEquals("need_contact_profile", blockedStep.step)
+        assertEquals(null, blockedStep.eventPayload)
+
+        // Foreground conflict check as well (windowId=96 while visibleWindows=[wechat(23)]).
+        val fgConflict = openPicker()
+        val fgDec = fgConflict.onForegroundOrWindowChanged(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            windowId = 96,
+            nowMs = 14_000L,
+            visibleWindows = listOf(wechat),
+        )
+        assertFalse(fgDec.allowed)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", fgDec.errorCode)
+        assertFalse(fgConflict.hasActiveOcrConsentSuspension(14_010L))
+        assertFalse(fgConflict.isOcrPrimaryVerified())
+        assertEquals("WINDOW_ID_CONFLICT", fgConflict.lastOcrConsentFailureCode())
+    }
+
+    @Test
+    fun consistentWechatWindowIdAcrossBridgePickerAndReturnSucceeds() {
+        val guard = beforePrompt()
+        guard.onForegroundOrWindowChanged(
+            pkg = bridge.pkg,
+            activity = bridge.activity,
+            windowId = 24,
+            nowMs = 11_400L,
+        )
+        guard.onForegroundOrWindowChanged(
+            pkg = "com.android.systemui",
+            activity = "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity",
+            windowId = 26,
+            nowMs = 11_500L,
+            visibleWindows = listOf(VisibleWindowMeta(pkg = "com.android.systemui", windowId = 26, isActive = true, isFocused = true)),
+        )
+        guard.onForegroundOrWindowChanged(
+            pkg = picker.pkg,
+            activity = picker.activity,
+            windowId = 27,
+            nowMs = 11_800L,
+            visibleWindows = listOf(VisibleWindowMeta(pkg = picker.pkg, windowId = 27, isActive = true, isFocused = true)),
+        )
+        // Return cleanly on the exact same original primary WeChat windowId=23 before restore.
+        guard.onForegroundOrWindowChanged(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            windowId = 23,
+            nowMs = 14_000L,
+            visibleWindows = listOf(wechat),
+        )
+        assertTrue(guard.hasActiveOcrConsentSuspension(14_050L))
+        guard.resumeChat()
+        assertEquals(WeChatGuardEngine.OcrConsentTransitionStage.RESTORED, guard.lastOcrConsentTransitionStage())
+        assertEquals(WeChatGuardEngine.OcrConsentWindowOwnership.PRIMARY_SOLE_READABLE, guard.lastOcrConsentWindowOwnership())
     }
 }
