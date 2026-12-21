@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from contextlib import asynccontextmanager
 import hashlib
 import logging
@@ -93,13 +94,25 @@ _HISTORY_GAP_LABELS: dict[str, str] = {
 }
 _RECEIPT_LOCKS: dict[str, asyncio.Lock] = {}
 _ISSUE_HANDLE_LOCKS: dict[str, asyncio.Lock] = {}
+_HELD_SUBSCRIPTION_LOCKS: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "_held_subscription_locks",
+    default=frozenset(),
+)
 
 
 @asynccontextmanager
 async def issue_relay_handle_serial_lock(subscription_key: str):
+    held = _HELD_SUBSCRIPTION_LOCKS.get()
+    if subscription_key in held:
+        yield
+        return
     lock = _ISSUE_HANDLE_LOCKS.setdefault(subscription_key, asyncio.Lock())
     async with lock:
-        yield
+        token = _HELD_SUBSCRIPTION_LOCKS.set(held | {subscription_key})
+        try:
+            yield
+        finally:
+            _HELD_SUBSCRIPTION_LOCKS.reset(token)
 
 
 @asynccontextmanager
@@ -2541,6 +2554,44 @@ def _verify_operator_pre_tap_snapshot(
     return ""
 
 
+_IDEMPOTENT_OUTBOUND_STATUSES = ("ui_displayed", "recorded", "unknown", "needs_review", "pending_delivery")
+
+
+def _serialize_idempotent_receipt(existing: WeChatCsOperatorMessage) -> dict[str, Any]:
+    return {
+        "id": existing.id,
+        "handle_code": (existing.handle_code or "").strip(),
+        "text": existing.content_text,
+        "delivery_status": existing.delivery_status,
+        "error_code": str((existing.meta_json or {}).get("error_code") or ""),
+        "needs_review": existing.delivery_status == "needs_review",
+        "idempotent_replay": True,
+    }
+
+
+async def _find_existing_outbound_receipt(
+    session: AsyncSession,
+    *,
+    sub_id: str,
+    source_msg_id: str,
+) -> WeChatCsOperatorMessage | None:
+    if not source_msg_id:
+        return None
+    return (
+        await session.execute(
+            select(WeChatCsOperatorMessage)
+            .where(
+                WeChatCsOperatorMessage.subscription_id == sub_id,
+                WeChatCsOperatorMessage.direction == "outbound",
+                WeChatCsOperatorMessage.source_msg_id == source_msg_id,
+                WeChatCsOperatorMessage.delivery_status.in_(_IDEMPOTENT_OUTBOUND_STATUSES),
+            )
+            .order_by(WeChatCsOperatorMessage.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
 async def send_operator_receipt(
     db,
     ws_hub,
@@ -2563,7 +2614,8 @@ async def send_operator_receipt(
     operator private chat (`WeChatCsOperatorMessage`). Never touches `WeChatCsCustomer`
     or customer `WeChatCsInboundEvent`!
     When `deliver_to_device=True`, re-verifies fresh DB authorization, binding versions,
-    device ownership/online state, idempotency, and customer-name collision BEFORE sending.
+    device ownership/online state, idempotency, and customer-name collision BEFORE sending,
+    reserving a `pending_delivery` row under the subscription lock prior to any device RPC.
     """
     clean_src = (receipt_source_msg_id or "").strip()
     clean_handle = (handle_code or "").strip()
@@ -2573,29 +2625,13 @@ async def send_operator_receipt(
     async with _receipt_serial_lock(sub.id, clean_src):
         if clean_src:
             async with db.session_factory() as session:
-                existing = (
-                    await session.execute(
-                        select(WeChatCsOperatorMessage)
-                        .where(
-                            WeChatCsOperatorMessage.subscription_id == sub.id,
-                            WeChatCsOperatorMessage.direction == "outbound",
-                            WeChatCsOperatorMessage.source_msg_id == clean_src,
-                            WeChatCsOperatorMessage.delivery_status.in_(("ui_displayed", "recorded", "unknown", "needs_review")),
-                        )
-                        .order_by(WeChatCsOperatorMessage.created_at.desc())
-                        .limit(1)
-                    )
-                ).scalar_one_or_none()
+                existing = await _find_existing_outbound_receipt(
+                    session,
+                    sub_id=sub.id,
+                    source_msg_id=clean_src,
+                )
                 if existing is not None:
-                    return {
-                        "id": existing.id,
-                        "handle_code": (existing.handle_code or "").strip(),
-                        "text": existing.content_text,
-                        "delivery_status": existing.delivery_status,
-                        "error_code": str((existing.meta_json or {}).get("error_code") or ""),
-                        "needs_review": existing.delivery_status == "needs_review",
-                        "idempotent_replay": True,
-                    }
+                    return _serialize_idempotent_receipt(existing)
 
         delivery_status = "recorded"
         error_code = ""
@@ -2607,6 +2643,7 @@ async def send_operator_receipt(
         op_stable_id = ""
         require_verified_op = False
         receipt_verification: dict[str, Any] = {}
+        reserved_msg_id: str | None = None
 
         if deliver_to_device:
             from app.services.wechat_cs_channel import smart_open_customer_chat
@@ -2625,6 +2662,8 @@ async def send_operator_receipt(
                     handle_code=clean_handle,
                     reject_cancelled_pending=reject_cancelled_pending,
                 )
+            if guard_err == "HANDLE_CANCELLED_PENDING":
+                raise ValueError(f"HANDLE_CANCELLED_PENDING: 短号 {clean_handle} 已撤销，不可再发送提醒")
             if guard_err:
                 delivery_status = "failed"
                 error_code = guard_err
@@ -2672,18 +2711,68 @@ async def send_operator_receipt(
 
                 try:
                     async with device_exec_lock.serial_hold(dev_id, f"op_receipt:{sub.id}:{clean_handle or 'sys'}"):
-                        pre_open_err, pre_open_ctx = await _recheck_receipt_guard()
-                        if pre_open_err:
-                            delivery_status = "failed"
-                            error_code = pre_open_err
-                            op_outcome_verified = True
-                        else:
-                            op_chat_name = pre_open_ctx["op_chat_name"]
-                            op_stable_id = pre_open_ctx["op_stable_id"]
-                            require_verified_op = pre_open_ctx["require_verified_op"]
-                            clone_slot = pre_open_ctx["clone_slot"]
-                            exp_wxid = pre_open_ctx["exp_wxid"]
-                            exp_wxname = pre_open_ctx["exp_wxname"]
+                        pre_open_err = ""
+                        pre_open_ctx: dict[str, Any] = {}
+                        async with _locked_subscription_session(db, sub.id) as (session, _locked_sub):
+                            existing_locked = await _find_existing_outbound_receipt(
+                                session,
+                                sub_id=sub.id,
+                                source_msg_id=clean_src,
+                            )
+                            if existing_locked is not None:
+                                return _serialize_idempotent_receipt(existing_locked)
+                            pre_open_err, pre_open_ctx = await _check_operator_receipt_guard(
+                                session,
+                                ws_hub,
+                                sub_id=sub.id,
+                                operator_id=eff_expected_op_id,
+                                operator_chat_name_override=operator_chat_name_override,
+                                expected_binding_version=eff_expected_bv,
+                                expected_relay_binding_version=eff_expected_rv,
+                                expected_device_id=eff_expected_dev,
+                                allow_device_verified_pairing=allow_device_verified_pairing,
+                                expected_pairing_id=eff_expected_pairing_id,
+                                handle_code=clean_handle,
+                                reject_cancelled_pending=reject_cancelled_pending,
+                            )
+                            if pre_open_err == "HANDLE_CANCELLED_PENDING":
+                                raise ValueError(
+                                    f"HANDLE_CANCELLED_PENDING: 短号 {clean_handle} 已撤销，不可再发送提醒"
+                                )
+                            if pre_open_err:
+                                delivery_status = "failed"
+                                error_code = pre_open_err
+                                op_outcome_verified = True
+                            else:
+                                op_chat_name = pre_open_ctx["op_chat_name"]
+                                op_stable_id = pre_open_ctx["op_stable_id"]
+                                require_verified_op = pre_open_ctx["require_verified_op"]
+                                clone_slot = pre_open_ctx["clone_slot"]
+                                exp_wxid = pre_open_ctx["exp_wxid"]
+                                exp_wxname = pre_open_ctx["exp_wxname"]
+                                reserved_msg = WeChatCsOperatorMessage(
+                                    subscription_id=sub.id,
+                                    user_id=sub.user_id,
+                                    direction="outbound",
+                                    operator_id=operator_id,
+                                    handle_code=clean_handle,
+                                    source_msg_id=clean_src,
+                                    message_digest=digest,
+                                    content_text=redacted,
+                                    delivery_status="pending_delivery",
+                                    meta_json={
+                                        "error_code": "",
+                                        "deliver_to_device": True,
+                                        "reserved_before_rpc": True,
+                                        "binding_version": int(pre_open_ctx["binding_version"]),
+                                        "relay_binding_version": int(pre_open_ctx["relay_binding_version"]),
+                                    },
+                                )
+                                session.add(reserved_msg)
+                                await session.commit()
+                                reserved_msg_id = reserved_msg.id
+
+                        if not pre_open_err:
                             used_verified_prepare = False
                             prep_meta: dict[str, Any] = {}
                             prep_ws_session_id = ""
@@ -2896,7 +2985,19 @@ async def send_operator_receipt(
                             error_code = "WS_DISCONNECTED"
 
                     async def _persist_cancelled_receipt() -> None:
+                        cancel_meta = {
+                            "error_code": error_code,
+                            "deliver_to_device": deliver_to_device,
+                            **receipt_verification,
+                        }
                         async with db.session_factory() as session:
+                            if reserved_msg_id is not None:
+                                row = await session.get(WeChatCsOperatorMessage, reserved_msg_id)
+                                if row is not None:
+                                    row.delivery_status = delivery_status
+                                    row.meta_json = {**dict(row.meta_json or {}), **cancel_meta}
+                                    await session.commit()
+                                    return
                             session.add(
                                 WeChatCsOperatorMessage(
                                     subscription_id=sub.id,
@@ -2908,7 +3009,7 @@ async def send_operator_receipt(
                                     message_digest=digest,
                                     content_text=redacted,
                                     delivery_status=delivery_status,
-                                    meta_json={"error_code": error_code, "deliver_to_device": deliver_to_device, **receipt_verification},
+                                    meta_json=cancel_meta,
                                 )
                             )
                             await session.commit()
@@ -2936,61 +3037,70 @@ async def send_operator_receipt(
             meta_payload["needs_review"] = True
             meta_payload["draft_detected"] = True
 
-        if reject_cancelled_pending and clean_handle:
-            from contextlib import nullcontext
+        if reserved_msg_id is not None:
+            async with db.session_factory() as session:
+                row = await session.get(WeChatCsOperatorMessage, reserved_msg_id)
+                if row is None:
+                    raise RuntimeError(f"Reserved operator message {reserved_msg_id} missing")
+                row.delivery_status = delivery_status
+                row.meta_json = {**dict(row.meta_json or {}), **meta_payload}
+                await session.commit()
+                return {
+                    "id": row.id,
+                    "handle_code": clean_handle,
+                    "text": redacted,
+                    "delivery_status": delivery_status,
+                    "error_code": error_code,
+                    "needs_review": delivery_status == "needs_review",
+                    "idempotent_replay": False,
+                }
 
-            clean_hc = clean_handle
-            dialect = db.engine.dialect.name
-            hc_lock = issue_relay_handle_serial_lock(f"{id(db)}:{sub.id}") if dialect == "sqlite" else nullcontext()
-            async with hc_lock:
-                async with db.session_factory() as session:
-                    if dialect == "sqlite":
-                        await session.execute(text("BEGIN IMMEDIATE"))
-                    sub_stmt = (
-                        select(ServiceSubscription)
-                        .where(ServiceSubscription.id == sub.id)
-                        .execution_options(populate_existing=True)
+        if reject_cancelled_pending and clean_handle:
+            async with _locked_subscription_session(db, sub.id) as (session, _locked_sub):
+                existing_locked = await _find_existing_outbound_receipt(
+                    session,
+                    sub_id=sub.id,
+                    source_msg_id=clean_src,
+                )
+                if existing_locked is not None:
+                    return _serialize_idempotent_receipt(existing_locked)
+                hc_stmt = (
+                    select(WeChatCsRelaySession)
+                    .where(
+                        WeChatCsRelaySession.subscription_id == sub.id,
+                        func.trim(WeChatCsRelaySession.handle_code) == clean_handle,
                     )
-                    if dialect != "sqlite":
-                        sub_stmt = sub_stmt.with_for_update()
-                    await session.execute(sub_stmt)
-                    hc_stmt = (
-                        select(WeChatCsRelaySession)
-                        .where(
-                            WeChatCsRelaySession.subscription_id == sub.id,
-                            func.trim(WeChatCsRelaySession.handle_code) == clean_hc,
-                        )
-                        .execution_options(populate_existing=True)
-                        .limit(1)
-                    )
-                    if dialect != "sqlite":
-                        hc_stmt = hc_stmt.with_for_update()
-                    hc_row = (await session.execute(hc_stmt)).scalar_one_or_none()
-                    if hc_row is not None and hc_row.status == "cancelled_pending":
-                        raise ValueError(f"HANDLE_CANCELLED_PENDING: 短号 {clean_hc} 已撤销，不可再发送提醒")
-                    msg = WeChatCsOperatorMessage(
-                        subscription_id=sub.id,
-                        user_id=sub.user_id,
-                        direction="outbound",
-                        operator_id=operator_id,
-                        handle_code=clean_handle,
-                        source_msg_id=clean_src,
-                        message_digest=digest,
-                        content_text=redacted,
-                        delivery_status=delivery_status,
-                        meta_json=meta_payload,
-                    )
-                    session.add(msg)
-                    await session.commit()
-                    return {
-                        "id": msg.id,
-                        "handle_code": clean_handle,
-                        "text": redacted,
-                        "delivery_status": delivery_status,
-                        "error_code": error_code,
-                        "needs_review": delivery_status == "needs_review",
-                        "idempotent_replay": False,
-                    }
+                    .execution_options(populate_existing=True)
+                    .limit(1)
+                )
+                if db.engine.dialect.name != "sqlite":
+                    hc_stmt = hc_stmt.with_for_update()
+                hc_row = (await session.execute(hc_stmt)).scalar_one_or_none()
+                if hc_row is not None and hc_row.status == "cancelled_pending":
+                    raise ValueError(f"HANDLE_CANCELLED_PENDING: 短号 {clean_handle} 已撤销，不可再发送提醒")
+                msg = WeChatCsOperatorMessage(
+                    subscription_id=sub.id,
+                    user_id=sub.user_id,
+                    direction="outbound",
+                    operator_id=operator_id,
+                    handle_code=clean_handle,
+                    source_msg_id=clean_src,
+                    message_digest=digest,
+                    content_text=redacted,
+                    delivery_status=delivery_status,
+                    meta_json=meta_payload,
+                )
+                session.add(msg)
+                await session.commit()
+                return {
+                    "id": msg.id,
+                    "handle_code": clean_handle,
+                    "text": redacted,
+                    "delivery_status": delivery_status,
+                    "error_code": error_code,
+                    "needs_review": delivery_status == "needs_review",
+                    "idempotent_replay": False,
+                }
 
         async with db.session_factory() as session:
             msg = WeChatCsOperatorMessage(
