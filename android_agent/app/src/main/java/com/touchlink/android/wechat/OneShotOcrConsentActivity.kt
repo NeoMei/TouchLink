@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
@@ -50,13 +51,26 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             }
             ContextCompat.startForegroundService(this, svc)
         } else {
-            WeChatIsolationController.cancelOcrConsentSuspension()
-            val reason = "用户取消单次屏幕采集授权，未执行本机 OCR"
+            val reason = "OCR_CONSENT_CANCELLED: 用户取消单次屏幕采集授权，未执行本机 OCR"
+            WeChatIsolationController.cancelOcrConsentSuspension(
+                reasonZh = reason,
+                errorCode = "OCR_CONSENT_CANCELLED",
+            )
             AgentRuntime.setWechatBackfillStatus(reason)
             if (ocrMode == "verify_step") {
                 AgentRuntime.setWechatContactVerifyStatus(reason)
             }
-            AgentRuntime.log("OCR", reason)
+            val telemetry = LocalScreenOcrCapture.formatSafeCaptureTelemetry(
+                statusCode = "OCR_CONSENT_CANCELLED",
+                availableFrames = 0,
+                decodedFrames = 0,
+                blankFrames = 0,
+                decodeFailures = 0,
+                projectionStopped = false,
+            )
+            runCatching { Log.i("TouchLinkOcr", telemetry) }
+            AgentRuntime.log("OCR", telemetry)
+            AgentForegroundService.activeInstance?.notifyOneShotOcrCancelled(ocrMode, reason)
         }
         finish()
         overridePendingTransition(0, 0)
@@ -71,10 +85,26 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             consentLauncher.launch(mgr.createScreenCaptureIntent())
         }.onFailure {
             consentResolved = true
+            val reason = "OCR_CONSENT_CANCELLED: 屏幕采集授权弹窗启动失败，请重试"
             WeChatIsolationController.cancelOcrConsentSuspension(
-                reasonZh = "屏幕采集授权弹窗启动失败，实时接待已暂停，请重新核验",
+                reasonZh = reason,
                 errorCode = "OCR_CONSENT_CANCELLED",
             )
+            AgentRuntime.setWechatBackfillStatus(reason)
+            if (ocrMode == "verify_step") {
+                AgentRuntime.setWechatContactVerifyStatus(reason)
+            }
+            val telemetry = LocalScreenOcrCapture.formatSafeCaptureTelemetry(
+                statusCode = "OCR_CONSENT_CANCELLED",
+                availableFrames = 0,
+                decodedFrames = 0,
+                blankFrames = 0,
+                decodeFailures = 0,
+                projectionStopped = false,
+            )
+            runCatching { Log.i("TouchLinkOcr", telemetry) }
+            AgentRuntime.log("OCR", telemetry)
+            AgentForegroundService.activeInstance?.notifyOneShotOcrCancelled(ocrMode, reason)
             finish()
             overridePendingTransition(0, 0)
         }
@@ -82,10 +112,26 @@ class OneShotOcrConsentActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (!consentResolved && isFinishing) {
+            val reason = "OCR_CONSENT_CANCELLED: 屏幕采集授权流程中断，请重试"
             WeChatIsolationController.cancelOcrConsentSuspension(
-                reasonZh = "屏幕采集授权流程中断，实时接待已暂停，请重新核验",
+                reasonZh = reason,
                 errorCode = "OCR_CONSENT_CANCELLED",
             )
+            AgentRuntime.setWechatBackfillStatus(reason)
+            if (ocrMode == "verify_step") {
+                AgentRuntime.setWechatContactVerifyStatus(reason)
+            }
+            val telemetry = LocalScreenOcrCapture.formatSafeCaptureTelemetry(
+                statusCode = "OCR_CONSENT_CANCELLED",
+                availableFrames = 0,
+                decodedFrames = 0,
+                blankFrames = 0,
+                decodeFailures = 0,
+                projectionStopped = false,
+            )
+            runCatching { Log.i("TouchLinkOcr", telemetry) }
+            AgentRuntime.log("OCR", telemetry)
+            AgentForegroundService.activeInstance?.notifyOneShotOcrCancelled(ocrMode, reason)
         }
         super.onDestroy()
     }

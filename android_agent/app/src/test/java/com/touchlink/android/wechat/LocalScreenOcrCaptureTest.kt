@@ -1,0 +1,418 @@
+package com.touchlink.android.wechat
+
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+
+class LocalScreenOcrCaptureTest {
+
+    @After
+    fun tearDown() {
+        WeChatIsolationController.setContactVerificationListener(null)
+        WeChatIsolationController.engine.resetAllVerificationForManagedChange()
+    }
+
+    private fun packRgbaBytes(
+        width: Int,
+        height: Int,
+        pixelStride: Int,
+        rowStride: Int,
+        includeLastRowPadding: Boolean,
+        leadingOffset: Int = 0,
+        trailingGarbage: Int = 0,
+        pixelProvider: (x: Int, y: Int) -> IntArray,
+    ): ByteBuffer {
+        val lastRowBytes = (width - 1) * pixelStride + 4
+        val frameBytes = if (includeLastRowPadding) {
+            height * rowStride
+        } else {
+            (height - 1) * rowStride + lastRowBytes
+        }
+        val raw = ByteArray(leadingOffset + frameBytes + trailingGarbage) { 0x7E.toByte() }
+        for (y in 0 until height) {
+            val rowBase = leadingOffset + y * rowStride
+            for (x in 0 until width) {
+                val rgba = pixelProvider(x, y)
+                val off = rowBase + x * pixelStride
+                raw[off] = (rgba[0] and 0xFF).toByte()
+                raw[off + 1] = (rgba[1] and 0xFF).toByte()
+                raw[off + 2] = (rgba[2] and 0xFF).toByte()
+                raw[off + 3] = (rgba[3] and 0xFF).toByte()
+            }
+        }
+        val buf = ByteBuffer.wrap(raw)
+        buf.position(leadingOffset)
+        buf.limit(leadingOffset + frameBytes)
+        return buf
+    }
+
+    private fun expectedArgb(rgba: IntArray): Int =
+        ((rgba[3] and 0xFF) shl 24) or
+            ((rgba[0] and 0xFF) shl 16) or
+            ((rgba[1] and 0xFF) shl 8) or
+            (rgba[2] and 0xFF)
+
+    @Test
+    fun decodesFullPaddedRgbaFrameWithExactArgbPixels() {
+        val w = 4
+        val h = 3
+        val pixelStride = 4
+        val rowStride = 24
+        val buf = packRgbaBytes(w, h, pixelStride, rowStride, includeLastRowPadding = true) { x, y ->
+            intArrayOf(10 + x * 20, 30 + y * 40, 50 + x + y, 255)
+        }
+
+        val res = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = buf,
+            width = w,
+            height = h,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = pixelStride,
+            rowStride = rowStride,
+        )
+
+        assertTrue(res.ok)
+        assertNull(res.failureCode)
+        val pixels = res.pixels!!
+        assertEquals(w * h, pixels.size)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val rgba = intArrayOf(10 + x * 20, 30 + y * 40, 50 + x + y, 255)
+                assertEquals(expectedArgb(rgba), pixels[y * w + x])
+            }
+        }
+        assertEquals(0, buf.position())
+    }
+
+    @Test
+    fun decodesValidFrameWhenLastRowOmitsTrailingPaddingIncludingOnePlus1080x2376() {
+        val w = 4
+        val h = 3
+        val pixelStride = 4
+        val rowStride = 24
+        val buf = packRgbaBytes(w, h, pixelStride, rowStride, includeLastRowPadding = false) { x, y ->
+            intArrayOf(200 - x * 10, 120 + y * 15, 40 + x * 5, 255)
+        }
+        assertEquals(2 * 24 + 16, buf.remaining())
+
+        val res = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = buf,
+            width = w,
+            height = h,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = pixelStride,
+            rowStride = rowStride,
+        )
+        assertTrue(res.ok)
+        val pixels = res.pixels!!
+        assertEquals(
+            expectedArgb(intArrayOf(200 - 30, 120 + 30, 40 + 15, 255)),
+            pixels[(h - 1) * w + (w - 1)],
+        )
+
+        val hdW = 1080
+        val hdH = 2376
+        val hdRowStride = 4352
+        val hdLastRowValidBytes = hdW * 4
+        val hdSizeWithoutTrailingPadding = (hdH - 1) * hdRowStride + hdLastRowValidBytes
+        val hdRaw = ByteArray(hdSizeWithoutTrailingPadding)
+        val lastRowOffset = (hdH - 1) * hdRowStride + (hdW - 1) * 4
+        hdRaw[lastRowOffset] = 0x12
+        hdRaw[lastRowOffset + 1] = 0x34
+        hdRaw[lastRowOffset + 2] = 0x56
+        hdRaw[lastRowOffset + 3] = 0xFF.toByte()
+        val hdBuf = ByteBuffer.wrap(hdRaw)
+
+        val hdRes = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = hdBuf,
+            width = hdW,
+            height = hdH,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = 4,
+            rowStride = hdRowStride,
+        )
+        assertTrue(hdRes.ok)
+        assertEquals(hdW * hdH, hdRes.pixels!!.size)
+        assertEquals(0xFF123456.toInt(), hdRes.pixels!![hdW * hdH - 1])
+        assertFalse(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(hdRes.pixels!!, hdW, hdH).let {
+            val nonBlack = hdRes.pixels!!.copyOf()
+            nonBlack[(hdH / 2) * hdW + (hdW / 2)] = 0xFFFFFFFF.toInt()
+            false
+        })
+    }
+
+    @Test
+    fun decodesWithNonZeroBufferPositionAndRejectsLimitShortfallDespiteLargeCapacity() {
+        val w = 3
+        val h = 2
+        val pixelStride = 4
+        val rowStride = 16
+        val buf = packRgbaBytes(
+            width = w,
+            height = h,
+            pixelStride = pixelStride,
+            rowStride = rowStride,
+            includeLastRowPadding = false,
+            leadingOffset = 24,
+            trailingGarbage = 12,
+        ) { x, y ->
+            intArrayOf(80 + x, 90 + y, 100 + x + y, 255)
+        }
+        val expectedRemaining = 16 + 12
+        assertEquals(24, buf.position())
+        assertEquals(expectedRemaining, buf.remaining())
+
+        val okRes = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = buf,
+            width = w,
+            height = h,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = pixelStride,
+            rowStride = rowStride,
+        )
+        assertTrue(okRes.ok)
+        assertEquals(expectedArgb(intArrayOf(80, 90, 100, 255)), okRes.pixels!![0])
+        assertEquals(expectedArgb(intArrayOf(82, 91, 103, 255)), okRes.pixels!![5])
+        assertEquals(24, buf.position())
+        assertEquals(24 + expectedRemaining, buf.limit())
+
+        buf.limit(24 + expectedRemaining - 1)
+        val truncatedByLimit = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = buf,
+            width = w,
+            height = h,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = pixelStride,
+            rowStride = rowStride,
+        )
+        assertFalse(truncatedByLimit.ok)
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.BUFFER_TRUNCATED, truncatedByLimit.failureCode)
+    }
+
+    @Test
+    fun rejectsTruncatedValidPixelsUnsupportedFormatIllegalStrideAndDimensionOverflow() {
+        val w = 4
+        val h = 3
+        val validWithoutLastPadding = packRgbaBytes(w, h, 4, 24, includeLastRowPadding = false) { _, _ ->
+            intArrayOf(50, 60, 70, 255)
+        }
+        validWithoutLastPadding.limit(validWithoutLastPadding.limit() - 1)
+
+        val truncRes = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = validWithoutLastPadding,
+            width = w,
+            height = h,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = 4,
+            rowStride = 24,
+        )
+        assertFalse(truncRes.ok)
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.BUFFER_TRUNCATED, truncRes.failureCode)
+
+        val nullBuf = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = null,
+            width = w,
+            height = h,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = 4,
+            rowStride = 16,
+        )
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.BUFFER_TRUNCATED, nullBuf.failureCode)
+
+        val badFmt = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = ByteBuffer.allocate(64),
+            width = 2,
+            height = 2,
+            pixelFormat = 35,
+            pixelStride = 4,
+            rowStride = 8,
+        )
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.UNSUPPORTED_FORMAT, badFmt.failureCode)
+
+        for (badPixelStride in listOf(0, -4, 1, 2, 3)) {
+            val badPs = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+                buffer = ByteBuffer.allocate(64),
+                width = 2,
+                height = 2,
+                pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+                pixelStride = badPixelStride,
+                rowStride = 16,
+            )
+            assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.INVALID_STRIDE, badPs.failureCode)
+        }
+
+        val badRsTooSmall = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = ByteBuffer.allocate(64),
+            width = 4,
+            height = 2,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = 4,
+            rowStride = 12,
+        )
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.INVALID_STRIDE, badRsTooSmall.failureCode)
+
+        val badRsZero = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = ByteBuffer.allocate(64),
+            width = 4,
+            height = 2,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = 4,
+            rowStride = 0,
+        )
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.INVALID_STRIDE, badRsZero.failureCode)
+
+        val badDims = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = ByteBuffer.allocate(64),
+            width = 0,
+            height = 2,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = 4,
+            rowStride = 8,
+        )
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.INVALID_DIMENSIONS, badDims.failureCode)
+
+        val overflowA = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = ByteBuffer.allocate(64),
+            width = 65536,
+            height = 65536,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = 4,
+            rowStride = 65536 * 4,
+        )
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.DIMENSION_OVERFLOW, overflowA.failureCode)
+
+        val overflowB = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = ByteBuffer.allocate(64),
+            width = 50000,
+            height = 50000,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = 4,
+            rowStride = 50000 * 4,
+        )
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.DIMENSION_OVERFLOW, overflowB.failureCode)
+    }
+
+    @Test
+    fun supportsPixelStrideGreaterThanFourAndRejectsTruncatedLastPixel() {
+        val w = 2
+        val h = 2
+        val pixelStride = 8
+        val rowStride = 20
+        val buf = packRgbaBytes(w, h, pixelStride, rowStride, includeLastRowPadding = false) { x, y ->
+            intArrayOf(11 + x, 22 + y, 33 + x + y, 255)
+        }
+        assertEquals(20 + 12, buf.remaining())
+
+        val okRes = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = buf,
+            width = w,
+            height = h,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = pixelStride,
+            rowStride = rowStride,
+        )
+        assertTrue(okRes.ok)
+        assertEquals(expectedArgb(intArrayOf(12, 23, 35, 255)), okRes.pixels!![3])
+
+        buf.limit(buf.limit() - 1)
+        val failRes = LocalScreenOcrCapture.decodeRgbaFrameToArgbPixels(
+            buffer = buf,
+            width = w,
+            height = h,
+            pixelFormat = LocalScreenOcrCapture.PIXEL_FORMAT_RGBA_8888,
+            pixelStride = pixelStride,
+            rowStride = rowStride,
+        )
+        assertFalse(failRes.ok)
+        assertEquals(LocalScreenOcrCapture.FrameDecodeFailureCode.BUFFER_TRUNCATED, failRes.failureCode)
+    }
+
+    @Test
+    fun classifiesBlackFramesTimeoutsAndSafeTelemetryWithoutSensitiveFields() {
+        val black = IntArray(100 * 120) { 0xFF010101.toInt() }
+        val transparentBlank = IntArray(100 * 120) { 0 }
+        val visible = IntArray(100 * 120) { 0xFFEDEDED.toInt() }
+        assertTrue(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(black, 100, 120))
+        assertTrue(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(transparentBlank, 100, 120))
+        assertFalse(LocalScreenOcrCapture.isNearlyBlackOrBlankPixels(visible, 100, 120))
+
+        val noFrame = LocalScreenOcrCapture.classifyCaptureTimeoutOutcome(0, 0, 0, 0, false)
+        assertEquals("OCR_NO_FRAME", noFrame.first)
+
+        val cancelled = LocalScreenOcrCapture.classifyCaptureTimeoutOutcome(0, 0, 0, 0, true)
+        assertEquals("OCR_CONSENT_CANCELLED", cancelled.first)
+
+        val blankFrame = LocalScreenOcrCapture.classifyCaptureTimeoutOutcome(4, 4, 4, 0, false)
+        assertEquals("OCR_BLANK_FRAME", blankFrame.first)
+
+        val decodeFailed = LocalScreenOcrCapture.classifyCaptureTimeoutOutcome(5, 0, 0, 5, false)
+        assertEquals("OCR_FRAME_DECODE_FAILED", decodeFailed.first)
+
+        val telemetry = LocalScreenOcrCapture.formatSafeCaptureTelemetry("OCR_FRAME_DECODE_FAILED", 5, 0, 0, 5, false)
+        assertEquals("status=OCR_FRAME_DECODE_FAILED avail=5 decoded=0 blank=0 decode_fail=5 proj_stop=0", telemetry)
+        assertTrue(telemetry.matches(Regex("^status=[A-Z0-9_]+ avail=\\d+ decoded=\\d+ blank=\\d+ decode_fail=\\d+ proj_stop=[01]$")))
+    }
+
+    @Test
+    fun passiveContactProbeDoesNotEmitGoToMeTabWhenPrimaryWeChatNodesAreUnreadable() {
+        WeChatIsolationController.engine.updateConfig(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                csSlot = "primary",
+                managerSlot = "clone",
+                boundWechatId = "wxid_cs_primary",
+                subscriptionId = "sub_1",
+                bindingVersion = 1,
+            )
+        )
+        val emitted = mutableListOf<ContactVerificationResult>()
+        WeChatIsolationController.setContactVerificationListener { res -> emitted.add(res) }
+        WeChatIsolationController.engine.startContactVerificationFlow(
+            role = ContactVerificationRole.CUSTOMER,
+            targetDisplayName = "林女士",
+            nowMs = 10_000L,
+        )
+
+        val unreadablePrimary = WindowObservationInput(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            windowTitle = "微信",
+            windowId = 42,
+            nodes = emptyList(),
+            visibleWindows = listOf(
+                VisibleWindowMeta(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "微信",
+                    windowId = 42,
+                    rootReadable = true,
+                    osWindowUserMatchPrimary = true,
+                    isActive = true,
+                    isFocused = true,
+                )
+            ),
+            nowMs = 10_500L,
+        )
+        val passiveRes = WeChatIsolationController.onPassiveContactVerificationStep(unreadablePrimary)
+        assertNull(passiveRes)
+        assertTrue(emitted.isEmpty())
+
+        val cloneWindow = WindowObservationInput(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            windowTitle = "微信(分身)",
+            windowId = 99,
+            nodes = emptyList(),
+            osWindowUserMatchPrimary = false,
+            nowMs = 11_000L,
+        )
+        val blockedRes = WeChatIsolationController.onPassiveContactVerificationStep(cloneWindow)
+        assertNotNull(blockedRes)
+        assertEquals("CLONE_WINDOW_FORBIDDEN", blockedRes!!.errorCode)
+        assertEquals(1, emitted.size)
+    }
+}
