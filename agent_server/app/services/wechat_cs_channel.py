@@ -596,6 +596,62 @@ async def apply_customer_takeover_or_release(
     return cust, cancelled_cnt, ev
 
 
+def _resolve_notification_source_slot(
+    raw_payload: dict[str, Any],
+) -> tuple[str, int | None, str]:
+    slot_values: list[str] = []
+    for key in ("clone_slot", "wechat_clone_slot"):
+        if key not in raw_payload or raw_payload[key] is None:
+            continue
+        raw_val = raw_payload[key]
+        if not isinstance(raw_val, str):
+            return "", None, "INVALID_SLOT_FORMAT"
+        cleaned = raw_val.strip()
+        if cleaned not in ("primary", "clone"):
+            return "", None, "UNKNOWN_CLONE_SLOT"
+        slot_values.append(cleaned)
+    if len(set(slot_values)) > 1:
+        return "", None, "CONFLICTING_CLONE_SLOTS"
+
+    parsed_uids: list[int] = []
+    for uid_key in ("android_user_id", "user_id"):
+        if uid_key not in raw_payload or raw_payload[uid_key] is None:
+            continue
+        raw_uid = raw_payload[uid_key]
+        if type(raw_uid) is bool:
+            return "", None, "INVALID_ANDROID_USER_ID"
+        if type(raw_uid) is int:
+            if raw_uid < 0:
+                return "", None, "INVALID_ANDROID_USER_ID"
+            parsed_uids.append(raw_uid)
+        elif isinstance(raw_uid, str) and re.fullmatch(r"[0-9]+", raw_uid.strip()):
+            parsed_uids.append(int(raw_uid.strip()))
+        else:
+            return "", None, "INVALID_ANDROID_USER_ID"
+    if len(set(parsed_uids)) > 1:
+        return "", None, "CONFLICTING_ANDROID_USER_IDS"
+    resolved_uid = parsed_uids[0] if parsed_uids else None
+
+    resolved_is_clone: bool | None = None
+    if "is_clone" in raw_payload and raw_payload["is_clone"] is not None:
+        raw_is_clone = raw_payload["is_clone"]
+        if type(raw_is_clone) is not bool:
+            return "", None, "INVALID_IS_CLONE"
+        resolved_is_clone = raw_is_clone
+
+    implied_slots: list[str] = []
+    if slot_values:
+        implied_slots.append(slot_values[0])
+    if resolved_uid is not None:
+        implied_slots.append("clone" if resolved_uid > 0 else "primary")
+    if resolved_is_clone is not None:
+        implied_slots.append("clone" if resolved_is_clone else "primary")
+
+    if len(set(implied_slots)) > 1:
+        return "", None, "CONFLICTING_SOURCE_SIGNALS"
+    return (implied_slots[0] if implied_slots else ""), resolved_uid, ""
+
+
 async def record_device_notification_event(
     db,
     *,
@@ -617,16 +673,14 @@ async def record_device_notification_event(
         return []
 
     raw_payload = payload or {}
-    hint_slot = str(raw_payload.get("clone_slot") or raw_payload.get("wechat_clone_slot") or "").strip()
-    if not hint_slot:
-        try:
-            android_uid = raw_payload.get("android_user_id") if "android_user_id" in raw_payload else raw_payload.get("user_id")
-            if bool(raw_payload.get("is_clone")):
-                hint_slot = "clone"
-            elif android_uid is not None and str(android_uid).strip().isdigit() and int(str(android_uid).strip()) > 0:
-                hint_slot = "clone"
-        except Exception:
-            pass
+    hint_slot, resolved_uid, source_err = _resolve_notification_source_slot(raw_payload)
+    if source_err:
+        logger.warning(
+            "WECHAT_NOTIFICATION rejected device=%s reason=%s",
+            device_id,
+            source_err,
+        )
+        return []
     wake_sub_ids: list[str] = []
 
     async with db.session_factory() as session:
@@ -645,20 +699,26 @@ async def record_device_notification_event(
             return []
 
         now = utcnow()
-        active_subs = [
+        valid_subs = [
             s
             for s in subs
             if _as_utc(s.expires_at) is None or _as_utc(s.expires_at) >= now
         ]
-        if not active_subs:
+        if not valid_subs:
             return []
 
         dev_row = await session.get(Device, device_id)
-        dev_caps = set(str(x) for x in (dev_row.capabilities or [])) if dev_row is not None else set()
-        dual_on_device = "dual_wechat_present" in dev_caps or len(active_subs) > 1
+        dev_caps = {str(x) for x in (dev_row.capabilities or [])} if dev_row is not None else set()
+        ws_sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
+        sess_caps = (
+            {str(x) for x in (getattr(ws_sess, "capabilities", None) or [])}
+            if (ws_sess is not None and getattr(ws_sess, "registered", False))
+            else set()
+        )
+        dual_on_device = "dual_wechat_present" in (dev_caps | sess_caps) or len(subs) > 1
 
         if hint_slot:
-            slot_subs = [s for s in active_subs if (s.wechat_clone_slot or "primary") == hint_slot]
+            slot_subs = [s for s in valid_subs if (s.wechat_clone_slot or "primary") == hint_slot]
             if len(slot_subs) > 1:
                 for s in slot_subs:
                     s.needs_unread_reconcile = True
@@ -670,8 +730,15 @@ async def record_device_notification_event(
             matched_subs = []
             ambiguous_multi = True
         else:
-            matched_subs = active_subs
+            matched_subs = valid_subs
             ambiguous_multi = False
+
+        if not matched_subs:
+            if ambiguous_multi:
+                for s in valid_subs:
+                    s.needs_unread_reconcile = True
+                await session.commit()
+            return []
 
         occ = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc) if ts_ms and ts_ms > 1_000_000_000_000 else now
         digest = hashlib.sha256(f"{title.strip()}|{text.strip()}".encode("utf-8")).hexdigest()[:16]
@@ -684,12 +751,6 @@ async def record_device_notification_event(
             is_operator_private_chat,
             parse_pairing_code,
         )
-
-        if ambiguous_multi and not matched_subs and len(active_subs) > 1:
-            for s in active_subs:
-                s.needs_unread_reconcile = True
-            await session.commit()
-            return []
 
         for sub in matched_subs:
             sender_wxid = str(raw_payload.get("sender_wechat_id") or "").strip()
@@ -797,7 +858,7 @@ async def record_device_notification_event(
                     "clone_slot": hint_slot or sub.wechat_clone_slot or "primary",
                     "wechat_clone_slot": hint_slot or sub.wechat_clone_slot or "primary",
                     "binding_version": int(sub.binding_version or 1),
-                    "android_user_id": int(raw_payload.get("android_user_id") or 0),
+                    "android_user_id": resolved_uid if resolved_uid is not None else 0,
                     "is_group": bool(raw_payload.get("is_group", False)),
                     "source_proof": str(raw_payload.get("source_proof") or ""),
                     "stable_contact_id": "",

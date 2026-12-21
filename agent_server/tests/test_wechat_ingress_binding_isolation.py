@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import json
 import socket
 from pathlib import Path
@@ -31,6 +32,7 @@ from app.services.wechat_cs_channel import (
 )
 from app.services.wechat_operator_relay import (
     issue_operator_pairing,
+    issue_relay_handle,
     update_operator_relay_config,
 )
 
@@ -1014,3 +1016,313 @@ async def test_same_device_primary_and_clone_slots_remain_mutually_isolated(iso_
         sub_clone_after = await session.get(ServiceSubscription, sub_clone_id)
         assert sub_clone_after is not None
         assert int(sub_clone_after.event_seq or 0) == clone_seq_pre_notif + 1
+
+
+@pytest.mark.asyncio
+async def test_notification_source_validation_rejects_conflicts_and_blocks_operator_misroute(iso_env):
+    db: DatabaseManager = iso_env["db"]
+    hub = iso_env["ws_hub"]
+    sub_id = iso_env["sub_a_id"]
+    device_id = iso_env["device_id"]
+
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        assert sub is not None
+        sub.needs_unread_reconcile = False
+        await update_operator_relay_config(
+            session,
+            sub=sub,
+            enabled=True,
+            operator_id="op_mgr_1",
+            operator_display_name="王经理",
+            operator_wechat_id="wxid_mgr_1",
+            binding_state="bound",
+            identity_confidence="simulated",
+            allow_simulated_identity=True,
+        )
+        h = await issue_relay_handle(session, sub=sub, customer_name="陈女士", round_seq_hint=37)
+        _, raw_pair_code, _ = await issue_operator_pairing(
+            session,
+            sub=sub,
+            ws_hub=hub,
+            expected_operator_display_name="王经理",
+        )
+        await session.commit()
+        handle_code = h.handle_code
+
+    legacy_woke = await record_device_notification_event(
+        db,
+        device_id=device_id,
+        pkg="com.tencent.mm",
+        title="旧版客户",
+        text="旧单主号无来源字段兼容",
+        ts_ms=1766230101000,
+        payload={"source_msg_id": "legacy_notif_no_fields"},
+        ws_hub=hub,
+    )
+    assert legacy_woke == [sub_id]
+
+    async with db.session_factory() as session:
+        sub_mid = await session.get(ServiceSubscription, sub_id)
+        assert sub_mid is not None
+        sub_mid.needs_unread_reconcile = False
+        await session.commit()
+        seq_before_bad = int(sub_mid.event_seq or 0)
+
+    bad_payloads = [
+        {"clone_slot": "primary", "android_user_id": 999, "is_clone": True},
+        {"clone_slot": "primary", "wechat_clone_slot": "clone"},
+        {"clone_slot": "clone", "android_user_id": 0},
+        {"android_user_id": 0, "is_clone": True},
+        {"clone_slot": "unknown"},
+        {"wechat_clone_slot": "mirror"},
+        {"clone_slot": ""},
+        {"clone_slot": 123},
+        {"android_user_id": -1},
+        {"android_user_id": "bad"},
+        {"android_user_id": True},
+        {"android_user_id": 0, "user_id": 999},
+        {"is_clone": "true"},
+        {"is_clone": 1},
+    ]
+    for idx, bad_pl in enumerate(bad_payloads):
+        pl_cust = {**bad_pl, "source_msg_id": f"bad_cust_{idx}"}
+        assert (
+            await record_device_notification_event(
+                db,
+                device_id=device_id,
+                pkg="com.tencent.mm",
+                title="错误来源客户",
+                text=f"不能入库的正文_{idx}",
+                ts_ms=1766230102000 + idx,
+                payload=pl_cust,
+                ws_hub=hub,
+            )
+            == []
+        )
+        pl_cmd = {
+            **bad_pl,
+            "source_msg_id": f"bad_cmd_{idx}",
+            "sender_wechat_id": "wxid_mgr_1",
+            "identity_confidence": "simulated",
+        }
+        assert (
+            await record_device_notification_event(
+                db,
+                device_id=device_id,
+                pkg="com.tencent.mm",
+                title="王经理",
+                text=f"接管 {handle_code}",
+                ts_ms=1766230103000 + idx,
+                payload=pl_cmd,
+                ws_hub=hub,
+            )
+            == []
+        )
+        pl_pair = {**bad_pl, "source_msg_id": f"bad_pair_{idx}"}
+        assert (
+            await record_device_notification_event(
+                db,
+                device_id=device_id,
+                pkg="com.tencent.mm",
+                title="王经理",
+                text=f"绑定 {raw_pair_code}",
+                ts_ms=1766230104000 + idx,
+                payload=pl_pair,
+                ws_hub=hub,
+            )
+            == []
+        )
+
+    async with db.session_factory() as session:
+        sub_after_bad = await session.get(ServiceSubscription, sub_id)
+        assert sub_after_bad is not None
+        assert int(sub_after_bad.event_seq or 0) == seq_before_bad
+        assert sub_after_bad.needs_unread_reconcile is False
+        assert (await session.execute(select(WeChatCsOperatorCommand))).scalars().all() == []
+        assert (await session.execute(select(WeChatCsOperatorMessage))).scalars().all() == []
+        pair_row = (
+            await session.execute(
+                select(WeChatCsOperatorPairing).where(WeChatCsOperatorPairing.subscription_id == sub_id)
+            )
+        ).scalar_one()
+        assert pair_row.status == "pending"
+
+    ok_cmd_woke = await record_device_notification_event(
+        db,
+        device_id=device_id,
+        pkg="com.tencent.mm",
+        title="王经理",
+        text=f"接管 {handle_code}",
+        ts_ms=1766230105000,
+        payload={
+            "clone_slot": "primary",
+            "wechat_clone_slot": "primary",
+            "android_user_id": 0,
+            "is_clone": False,
+            "sender_wechat_id": "wxid_mgr_1",
+            "identity_confidence": "simulated",
+            "source_msg_id": "valid_primary_cmd_1",
+        },
+        ws_hub=hub,
+    )
+    assert ok_cmd_woke == []
+    async with db.session_factory() as session:
+        cmds = list((await session.execute(select(WeChatCsOperatorCommand))).scalars().all())
+        assert len(cmds) == 1
+        assert cmds[0].subscription_id == sub_id
+
+
+@pytest.mark.asyncio
+async def test_expired_clone_without_dual_cap_blocks_sourceless_guess_and_expired_delivery(iso_env):
+    db: DatabaseManager = iso_env["db"]
+    hub = iso_env["ws_hub"]
+    sub_primary_id = iso_env["sub_a_id"]
+    device_id = iso_env["device_id"]
+
+    async with db.session_factory() as session:
+        sub_p = await session.get(ServiceSubscription, sub_primary_id)
+        assert sub_p is not None
+        sub_p.needs_unread_reconcile = False
+        dev_row = await session.get(Device, device_id)
+        assert dev_row is not None
+        dev_row.capabilities = ["intent", "a11y"]
+        await update_operator_relay_config(
+            session,
+            sub=sub_p,
+            enabled=True,
+            operator_id="op_mgr_exp",
+            operator_display_name="王经理",
+            operator_wechat_id="wxid_mgr_exp",
+            binding_state="bound",
+            identity_confidence="simulated",
+            allow_simulated_identity=True,
+        )
+        await issue_relay_handle(session, sub=sub_p, customer_name="赵先生", round_seq_hint=41)
+        sub_clone_exp = ServiceSubscription(
+            user_id=iso_env["user_id"],
+            tenant_id="ten_demo",
+            service_code="wechat_cs",
+            status="active",
+            channel_type="device_wechat",
+            bound_device_id=device_id,
+            wechat_clone_slot="clone",
+            wechat_id="wxid_clone_expired",
+            wechat_account_name="已过期分身号",
+            binding_version=1,
+            expires_at=datetime.now(timezone.utc) - timedelta(hours=1),
+            mode="hybrid",
+            auto_reply_enabled=True,
+            needs_unread_reconcile=False,
+        )
+        session.add(sub_clone_exp)
+        await session.commit()
+        sub_clone_exp_id = sub_clone_exp.id
+        seq_p_before = int(sub_p.event_seq or 0)
+
+    assert (
+        await record_device_notification_event(
+            db,
+            device_id=device_id,
+            pkg="com.tencent.mm",
+            title="无来源客户",
+            text="分身已过期且无dual能力，缺来源不能猜主号",
+            ts_ms=1766230201000,
+            payload={"source_msg_id": "exp_clone_sourceless_1"},
+            ws_hub=hub,
+        )
+        == []
+    )
+    assert (
+        await record_device_notification_event(
+            db,
+            device_id=device_id,
+            pkg="com.tencent.mm",
+            title="王经理",
+            text="接管 041",
+            ts_ms=1766230202000,
+            payload={
+                "source_msg_id": "exp_clone_sourceless_cmd",
+                "sender_wechat_id": "wxid_mgr_exp",
+                "identity_confidence": "simulated",
+            },
+            ws_hub=hub,
+        )
+        == []
+    )
+
+    assert (
+        await record_device_notification_event(
+            db,
+            device_id=device_id,
+            pkg="com.tencent.mm",
+            title="过期分身消息",
+            text="过期分身不能收也不得串主号",
+            ts_ms=1766230203000,
+            payload={"clone_slot": "clone", "android_user_id": 999, "is_clone": True, "source_msg_id": "exp_clone_only"},
+            ws_hub=hub,
+        )
+        == []
+    )
+
+    async with db.session_factory() as session:
+        p_mid = await session.get(ServiceSubscription, sub_primary_id)
+        c_mid = await session.get(ServiceSubscription, sub_clone_exp_id)
+        assert p_mid is not None and c_mid is not None
+        assert p_mid.needs_unread_reconcile is True
+        assert int(p_mid.event_seq or 0) == seq_p_before
+        assert int(c_mid.event_seq or 0) == 0
+        assert (await session.execute(select(WeChatCsOperatorCommand))).scalars().all() == []
+        hints = list(
+            (
+                await session.execute(
+                    select(WeChatCsInboundEvent).where(
+                        WeChatCsInboundEvent.subscription_id.in_((sub_primary_id, sub_clone_exp_id)),
+                        WeChatCsInboundEvent.event_type == "notification_hint",
+                    )
+                )
+            ).scalars().all()
+        )
+        assert hints == []
+
+    woke_primary = await record_device_notification_event(
+        db,
+        device_id=device_id,
+        pkg="com.tencent.mm",
+        title="明确主号消息",
+        text="明确主号信号正常收",
+        ts_ms=1766230204000,
+        payload={"clone_slot": "primary", "android_user_id": 0, "is_clone": False, "source_msg_id": "exp_clone_primary_ok"},
+        ws_hub=hub,
+    )
+    assert woke_primary == [sub_primary_id]
+
+    async with db.session_factory() as session:
+        c_obj = await session.get(ServiceSubscription, sub_clone_exp_id)
+        dev_row = await session.get(Device, device_id)
+        p_obj = await session.get(ServiceSubscription, sub_primary_id)
+        assert c_obj is not None and dev_row is not None and p_obj is not None
+        await session.delete(c_obj)
+        dev_row.capabilities = ["intent", "a11y", "dual_wechat_present"]
+        p_obj.needs_unread_reconcile = False
+        await session.commit()
+        seq_p_before_cap = int(p_obj.event_seq or 0)
+
+    assert (
+        await record_device_notification_event(
+            db,
+            device_id=device_id,
+            pkg="com.tencent.mm",
+            title="双开能力缺来源",
+            text="只有1个主号但设备有dual_wechat_present且无来源不得猜",
+            ts_ms=1766230205000,
+            payload={"source_msg_id": "dual_cap_sourceless_1"},
+            ws_hub=hub,
+        )
+        == []
+    )
+    async with db.session_factory() as session:
+        p_after_cap = await session.get(ServiceSubscription, sub_primary_id)
+        assert p_after_cap is not None
+        assert p_after_cap.needs_unread_reconcile is True
+        assert int(p_after_cap.event_seq or 0) == seq_p_before_cap
