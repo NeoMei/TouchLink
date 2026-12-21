@@ -1,0 +1,427 @@
+package com.touchlink.android.wechat
+
+import com.touchlink.android.overlay.CaptureOverlayGate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.util.concurrent.atomic.AtomicInteger
+
+class ScopedOcrCaptureSessionTest {
+
+    private class FakeProjectionBackend(
+        val callbacks: ScopedProjectionBackend.Callbacks,
+    ) : ScopedProjectionBackend {
+        var releasedCount = 0
+        var attachCount = 0
+        var currentlyAttached = false
+        val scriptedAcquisitions = ArrayDeque<suspend (minTsNs: Long, shouldAbort: () -> String?) -> ScopedFrameAcquisition>()
+
+        override suspend fun acquireOneFreshFrame(
+            timeoutMs: Long,
+            minFrameTimestampNs: Long,
+            shouldAbort: () -> String?,
+        ): ScopedFrameAcquisition {
+            attachCount++
+            currentlyAttached = true
+            return try {
+                val script = if (scriptedAcquisitions.isNotEmpty()) {
+                    scriptedAcquisitions.removeFirst()
+                } else {
+                    { ts, _ ->
+                        ScopedFrameAcquisition(
+                            frame = ScopedDecodedFrame(
+                                width = 1080,
+                                height = 2400,
+                                pixels = IntArray(64) { 0xFF112233.toInt() },
+                                timestampNs = ts + 5_000_000L,
+                            ),
+                            availableFrames = 1,
+                            decodedFrames = 1,
+                        )
+                    }
+                }
+                script(minFrameTimestampNs, shouldAbort)
+            } finally {
+                currentlyAttached = false
+            }
+        }
+
+        override fun release() {
+            releasedCount++
+            currentlyAttached = false
+        }
+    }
+
+    private fun validConfig(ttlMs: Long = 120_000L) = ScopedOcrCaptureConfig(
+        flowId = "flow_187",
+        epoch = 4L,
+        subscriptionId = "sub_187",
+        bindingVersion = 2,
+        widthPx = 1080,
+        heightPx = 2400,
+        densityDpi = 420,
+        ttlMs = ttlMs,
+    )
+
+    private fun buildValidEvidence(nowMs: Long = 10_000L): ScopedConsentPromptEvidence {
+        val tracker = ScopedConsentEvidenceTracker(clockMs = { nowMs })
+        val seq = tracker.beginPrompt("flow_187", 4L, "sub_187", 2, apiLevel = 34, nowMs = nowMs)
+        assertTrue(tracker.markUserChoiceConfigUsed(seq))
+        tracker.onForegroundEvent(
+            pkg = "com.android.systemui",
+            activity = "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity",
+            nowMs = nowMs + 100L,
+        )
+        tracker.onForegroundEvent(
+            pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+            activity = ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY,
+            nowMs = nowMs + 250L,
+        )
+        return tracker.completeConsentResult(
+            resultCodeOk = true,
+            hasData = true,
+            expectedSeq = seq,
+            nowMs = nowMs + 600L,
+        )!!
+    }
+
+    private fun fakeSampleBlocks(): List<OcrLineBlock> = listOf(
+        OcrLineBlock("林女士", intArrayOf(380, 60, 620, 110), confidence = 0.96f),
+        OcrLineBlock("你好，查看进度", intArrayOf(150, 240, 610, 290), confidence = 0.95f),
+    )
+
+    @Test
+    fun `explicit triggers reuse one backend detach surface when idle release memory and expire at 120s`() = runBlocking {
+        var nowMs = 20_000L
+        var nanoNow = 1_000_000_000L
+        val backendCreations = AtomicInteger(0)
+        val recognizedFrames = mutableListOf<ScopedDecodedFrame>()
+        lateinit var fakeBackend: FakeProjectionBackend
+        var overlayHiddenDuringCapture = false
+        var overlayHiddenDuringAcquire = false
+        var overlayHiddenDuringOcr = false
+
+        val overlayGate = object : CaptureOverlayGate {
+            override suspend fun <T> withOverlayTemporarilyHidden(block: suspend () -> T): T {
+                overlayHiddenDuringCapture = true
+                return try {
+                    block()
+                } finally {
+                    overlayHiddenDuringCapture = false
+                }
+            }
+        }
+
+        val session = ScopedOcrCaptureSession(
+            config = validConfig(),
+            promptEvidence = buildValidEvidence(nowMs = 10_000L),
+            isDeviceLocked = { false },
+            clockMs = { nowMs },
+            nanoClock = { nanoNow },
+            backendFactory = { cbs ->
+                backendCreations.incrementAndGet()
+                FakeProjectionBackend(cbs).also { fakeBackend = it }
+            },
+            frameRecognizer = { frame, recheckMeId ->
+                overlayHiddenDuringOcr = overlayHiddenDuringCapture
+                assertFalse(fakeBackend.currentlyAttached) // Surface already detached before OCR runs
+                recognizedFrames.add(frame)
+                if (recheckMeId) fakeSampleBlocks() else listOf(OcrLineBlock("聊天信息", intArrayOf(100, 60, 320, 100)))
+            },
+        )
+
+        // Idle right after creation: ZERO surface attaches, NO background capture, no scope proof until visibility callback
+        assertEquals(1, backendCreations.get())
+        assertEquals(0, fakeBackend.attachCount)
+        assertFalse(fakeBackend.currentlyAttached)
+        assertFalse(session.hasPositiveScopeProof())
+
+        // Simulate initial visibility drop while overlay dismisses, then target becomes visible
+        fakeBackend.callbacks.onCapturedContentVisibilityChanged(false)
+        assertFalse(session.hasPositiveScopeProof())
+        fakeBackend.callbacks.onCapturedContentVisibilityChanged(true)
+        assertTrue(session.hasPositiveScopeProof())
+
+        // Script first step: receives a stale frame timestamp (< triggerNs) followed by a fresh frame
+        fakeBackend.scriptedAcquisitions.addLast { minTsNs, _ ->
+            overlayHiddenDuringAcquire = overlayHiddenDuringCapture
+            val staleFrameTs = minTsNs - 10_000L
+            assertTrue(staleFrameTs < minTsNs)
+            ScopedFrameAcquisition(
+                frame = ScopedDecodedFrame(1080, 2400, IntArray(32) { 0xFF556677.toInt() }, minTsNs + 1_000L),
+                availableFrames = 2,
+                decodedFrames = 1,
+                discardedStaleFrames = 1,
+            )
+        }
+
+        nowMs += 5_000L
+        nanoNow += 20_000_000L
+        val step1 = session.captureAndRecognizeStep(overlayGate = overlayGate, recheckMeId = true)
+        assertTrue(overlayHiddenDuringAcquire)
+        assertFalse(overlayHiddenDuringOcr)
+        assertEquals(2, step1.size)
+        assertEquals(1, backendCreations.get())
+        assertEquals(1, fakeBackend.attachCount)
+        assertFalse(fakeBackend.currentlyAttached)
+        assertFalse(overlayHiddenDuringCapture)
+        assertTrue(recognizedFrames.last().pixels.all { it == 0 }) // Pixel memory wiped immediately
+
+        // Second step reuses the SAME backend / projection / virtual display
+        nowMs += 15_000L
+        nanoNow += 50_000_000L
+        val step2 = session.captureAndRecognizeStep(recheckMeId = false)
+        assertEquals(1, step2.size)
+        assertEquals(1, backendCreations.get())
+        assertEquals(2, fakeBackend.attachCount)
+        assertEquals(1, session.statusSnapshot(nowMs).discardedStaleFrames)
+        assertTrue(recognizedFrames.last().pixels.all { it == 0 })
+
+        // Reaches 120s TTL -> expires and releases backend cleanly
+        nowMs = 20_000L + 120_000L
+        assertFalse(session.isActive(nowMs))
+        assertEquals(1, fakeBackend.releasedCount)
+        try {
+            session.captureAndRecognizeStep()
+            fail("Expected SESSION_EXPIRED")
+        } catch (ex: LocalScreenOcrCapture.OcrCaptureException) {
+            assertEquals("SESSION_EXPIRED", ex.errorCode)
+        }
+        assertEquals(2, fakeBackend.attachCount) // Still 2; no surface attach after expiry
+    }
+
+    @Test
+    fun `rejects capture without selector after current prompt or without real visibility feedback`() = runBlocking {
+        // 1. User-choice config WITHOUT MediaProjectionAppSelectorActivity
+        val noSelectorTracker = ScopedConsentEvidenceTracker(clockMs = { 10_000L })
+        val seq1 = noSelectorTracker.beginPrompt("flow_187", 4L, "sub_187", 2, apiLevel = 34, nowMs = 10_000L)
+        noSelectorTracker.markUserChoiceConfigUsed(seq1)
+        assertNull(noSelectorTracker.completeConsentResult(resultCodeOk = true, hasData = true, expectedSeq = seq1, nowMs = 10_500L))
+
+        // 2. Backed out from selector to PermissionActivity -> rejected
+        val backTracker = ScopedConsentEvidenceTracker(clockMs = { 10_000L })
+        val seq2 = backTracker.beginPrompt("flow_187", 4L, "sub_187", 2, apiLevel = 34, nowMs = 10_000L)
+        backTracker.markUserChoiceConfigUsed(seq2)
+        backTracker.onForegroundEvent("com.android.systemui", ScopedMediaProjectionConsentHelper.SYSTEM_APP_SELECTOR_ACTIVITY, nowMs = 10_100L)
+        backTracker.onForegroundEvent("com.android.systemui", "MediaProjectionPermissionActivity", nowMs = 10_200L)
+        assertNull(backTracker.completeConsentResult(resultCodeOk = true, hasData = true, expectedSeq = seq2, nowMs = 10_300L))
+
+        // 3. Stale selector evidence from wrong flowId or before prompt cannot open session
+        val staleEvidence = buildValidEvidence(10_000L).copy(selectorObservedAtMs = 9_999L)
+        try {
+            ScopedOcrCaptureSession(
+                config = validConfig(),
+                promptEvidence = staleEvidence,
+                isDeviceLocked = { false },
+                clockMs = { 10_000L },
+                nanoClock = { 1_000_000L },
+                backendFactory = { FakeProjectionBackend(it) },
+                frameRecognizer = { _, _ -> emptyList() },
+            )
+            fail("Expected SCOPE_CONSENT_EVIDENCE_MISSING")
+        } catch (ex: LocalScreenOcrCapture.OcrCaptureException) {
+            assertEquals("SCOPE_CONSENT_EVIDENCE_MISSING", ex.errorCode)
+        }
+
+        // 4. Resize callback alone or missing onCapturedContentVisibilityChanged MUST NEVER attach surface
+        lateinit var backend: FakeProjectionBackend
+        val session = ScopedOcrCaptureSession(
+            config = validConfig(),
+            promptEvidence = buildValidEvidence(10_000L),
+            isDeviceLocked = { false },
+            clockMs = { 11_000L },
+            nanoClock = { 1_000_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b -> backend = b } },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        backend.callbacks.onCapturedContentResize(1080, 2400)
+        assertFalse(session.hasPositiveScopeProof())
+        try {
+            session.captureAndRecognizeStep()
+            fail("Expected SCOPE_VISIBILITY_FEEDBACK_MISSING")
+        } catch (ex: LocalScreenOcrCapture.OcrCaptureException) {
+            assertEquals("SCOPE_VISIBILITY_FEEDBACK_MISSING", ex.errorCode)
+        }
+        assertEquals(0, backend.attachCount) // Never attached surface without visibility feedback
+    }
+
+    @Test
+    fun `reclaims resources on lock target loss projection stop concurrent call cancellation and exception`() = runBlocking {
+        // 1. Target disappears (visible=false after becoming visible) -> closes & releases backend
+        lateinit var b1: FakeProjectionBackend
+        val s1 = ScopedOcrCaptureSession(
+            config = validConfig(),
+            promptEvidence = buildValidEvidence(),
+            isDeviceLocked = { false },
+            clockMs = { 12_000L },
+            nanoClock = { 1_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b1 = it } },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        b1.callbacks.onCapturedContentVisibilityChanged(true)
+        b1.callbacks.onCapturedContentVisibilityChanged(false)
+        assertFalse(s1.isActive(12_100L))
+        assertEquals(1, b1.releasedCount)
+        assertEquals("TARGET_CONTENT_LOST", s1.statusSnapshot(12_100L).closeReason)
+
+        // 2. Projection revoked (onStop) & screen lock -> closes immediately & rejects capture without attaching
+        lateinit var b2: FakeProjectionBackend
+        var locked = false
+        val s2 = ScopedOcrCaptureSession(
+            config = validConfig(),
+            promptEvidence = buildValidEvidence(),
+            isDeviceLocked = { locked },
+            clockMs = { 12_000L },
+            nanoClock = { 1_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b2 = it } },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        b2.callbacks.onCapturedContentVisibilityChanged(true)
+        locked = true
+        assertFalse(s2.isActive(12_100L))
+        assertEquals("SCREEN_LOCKED", s2.statusSnapshot(12_100L).closeReason)
+        assertEquals(1, b2.releasedCount)
+
+        // 3. Concurrent call rejected + cancellation cleans up + recognizer exception still clears pixel buffer
+        lateinit var b3: FakeProjectionBackend
+        val gate = CompletableDeferred<Unit>()
+        var capturedFrameRef: ScopedDecodedFrame? = null
+        val s3 = ScopedOcrCaptureSession(
+            config = validConfig(),
+            promptEvidence = buildValidEvidence(),
+            isDeviceLocked = { false },
+            clockMs = { 12_000L },
+            nanoClock = { 1_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b3 = it } },
+            frameRecognizer = { f, _ ->
+                capturedFrameRef = f
+                throw LocalScreenOcrCapture.OcrCaptureException("OCR_RECOGNITION_FAILED", "识别异常")
+            },
+        )
+        b3.callbacks.onCapturedContentVisibilityChanged(true)
+        b3.scriptedAcquisitions.addLast { ts, _ ->
+            gate.await()
+            ScopedFrameAcquisition(
+                frame = ScopedDecodedFrame(1080, 2400, IntArray(16) { 0xFF223344.toInt() }, ts + 10L),
+                availableFrames = 1,
+                decodedFrames = 1,
+            )
+        }
+        val firstJob = async {
+            try {
+                s3.captureAndRecognizeStep()
+                null
+            } catch (ex: LocalScreenOcrCapture.OcrCaptureException) {
+                ex.errorCode
+            }
+        }
+        while (!b3.currentlyAttached) delay(5L)
+        // Concurrent second call must be rejected cleanly
+        try {
+            s3.captureAndRecognizeStep()
+            fail("Expected CAPTURE_CONCURRENT_REJECTED")
+        } catch (ex: LocalScreenOcrCapture.OcrCaptureException) {
+            assertEquals("CAPTURE_CONCURRENT_REJECTED", ex.errorCode)
+        }
+        gate.complete(Unit)
+        assertEquals("OCR_RECOGNITION_FAILED", firstJob.await())
+        assertFalse(b3.currentlyAttached)
+        assertNotNull(capturedFrameRef)
+        assertTrue(capturedFrameRef!!.pixels.all { it == 0 })
+
+        // 4. Cancellation during acquisition safely detaches surface
+        val cancelGate = CompletableDeferred<Unit>()
+        b3.scriptedAcquisitions.addLast { _, _ ->
+            cancelGate.await()
+            ScopedFrameAcquisition(null, "CANCELLED")
+        }
+        val cancelJob = launch { s3.captureAndRecognizeStep() }
+        while (!b3.currentlyAttached) delay(5L)
+        cancelJob.cancel()
+        cancelJob.join()
+        assertFalse(b3.currentlyAttached)
+
+        // 5. Revocation (onStop) cleanly sets revoked
+        b3.callbacks.onStop()
+        assertTrue(s3.statusSnapshot(12_200L).revoked)
+        assertEquals("PROJECTION_REVOKED", s3.statusSnapshot(12_200L).closeReason)
+        assertEquals(1, b3.releasedCount)
+
+        // 6. Session context change invalidates and releases backend immediately
+        lateinit var b4: FakeProjectionBackend
+        val s4 = ScopedOcrCaptureSession(
+            config = validConfig(),
+            promptEvidence = buildValidEvidence(),
+            isDeviceLocked = { false },
+            clockMs = { 12_000L },
+            nanoClock = { 1_000L },
+            backendFactory = { FakeProjectionBackend(it).also { b4 = it } },
+            frameRecognizer = { _, _ -> fakeSampleBlocks() },
+        )
+        b4.callbacks.onCapturedContentVisibilityChanged(true)
+        s4.onSessionContextChanged(flowId = "flow_other", epoch = 4L, subscriptionId = "sub_187", bindingVersion = 2)
+        assertFalse(s4.isActive(12_100L))
+        assertEquals("SESSION_CONTEXT_CHANGED", s4.statusSnapshot(12_100L).closeReason)
+        assertEquals(1, b4.releasedCount)
+    }
+
+    @Test
+    fun `reuses LocalScreenOcrCapture confidence sanitization and second pass corroboration`() = runBlocking {
+        val nanBlock = LocalScreenOcrCapture.toNormalizedLineBlock(
+            rawText = "服务",
+            left = 120,
+            top = 420,
+            right = 280,
+            bottom = 470,
+            widthPx = 1000,
+            heightPx = 1000,
+            rawConfidence = Float.NaN, // sanitized to 0.0f by LocalScreenOcrCapture
+        )!!
+        val rawBlocks = listOf(
+            OcrLineBlock(
+                text = "微信号：wxid_fake_typo",
+                boundsNorm = intArrayOf(220, 220, 740, 270),
+                confidence = 0.62f, // triggers second pass
+            ),
+            nanBlock,
+        )
+        var bitmapRecycled = false
+        val verifier = object : LocalScreenOcrCapture.SecondaryLineVerifier {
+            override fun recognizeLine(
+                widthPx: Int,
+                heightPx: Int,
+                pixelReader: (px: Int, py: Int) -> Int,
+                boundsNorm: IntArray,
+            ) = LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_real_primary", 0.94f)
+
+            override fun close() {}
+        }
+
+        val out = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+            recycleBitmap = { bitmapRecycled = true },
+            secondPassFactory = { verifier },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(rawBlocks)) {}
+            },
+        )
+        assertTrue(bitmapRecycled)
+        assertEquals("微信号：wxid_real_primary", out[0].secondaryText)
+        assertEquals(0.94f, out[0].secondaryConfidence, 0.001f)
+        assertEquals(0.0f, out[1].confidence, 0.001f)
+        val snapString = buildValidEvidence().toString()
+        assertFalse(snapString.contains("wxid_"))
+    }
+}
