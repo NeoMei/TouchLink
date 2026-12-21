@@ -100,4 +100,66 @@ class WeChatMeTabReceiptTest {
         val unknown = WeChatUiGuidance.verificationReceipt("blocked", "wxid_secret")
         assertFalse(unknown.message.contains("wxid"))
     }
+
+    @Test
+    fun fullWidthRowsAreNotBubblesWhenAnIconIsOppositeAnUnlistedLabelOrBadge() {
+        for (dark in listOf(false, true)) {
+            val background = if (dark) 0xff202020.toInt() else 0xffffffff.toInt()
+            val page = screen + listOf(
+                row("视频号小店", 152, 475, 389),
+                row("2", 845, 407, 875),
+                row("个人状态", 156, 175, 330),
+            )
+            val sampled = LocalScreenOcrCapture.assignBubbleContainersFromSampler(page, 1000, 1000) { x, y ->
+                when {
+                    x in 60..100 && y in 391..447 -> 0xff1177bb.toInt()
+                    x in 913..927 && (y in 471..499 || y in 178..192) -> 0xff919191.toInt()
+                    x in 550..580 && y in 405..430 -> 0xffee5555.toInt()
+                    else -> background
+                }
+            }
+            val result = WeChatChatBackfillVerifier.verifyMeTabFromOcr(sampled, expected)
+            assertTrue(result.errorCode, result.ok)
+            assertFalse(sampled.any { it.hasBubbleContainerProof })
+            assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(sampled, "other_id").ok)
+            assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(sampled + row("输入消息", 120, 908, 338), expected).ok)
+        }
+    }
+
+    @Test
+    fun proofStillRequiredForSplitIdAndPartiallyReadTabBar() {
+        val split = screen.drop(1).dropLast(4) + listOf(
+            row("微信号:", 248, 115, 362), row(expected, 370, 116, 596),
+            row("表情", 150, 670, 246), row("视频号", 150, 552, 283),
+        )
+        fun checkPage(page: List<OcrLineBlock>) = WeChatChatBackfillVerifier.verifyMeTabFromOcr(
+            LocalScreenOcrCapture.assignBubbleContainersFromSampler(page, 1000, 1000) { x, _ ->
+                if (x in 910..930) 0xff808080.toInt() else 0xffffffff.toInt()
+            }, expected,
+        ).ok
+        assertTrue(checkPage(split))
+        assertFalse(checkPage(split.filterNot { it.text == "表情" }))
+        assertFalse(checkPage(split.map { if (it.text == expected) it.copy(confidence = 0.15f) else it }))
+        assertFalse(checkPage(split.filterNot { it.text == expected } + row(expected, 370, 62, 596)))
+        assertFalse(checkPage(split.filterNot { it.text == expected } + row(expected, 590, 115, 726)))
+        assertFalse(checkPage(split + row("发消息", 300, 818, 568)))
+        assertFalse(checkPage(split + row("切换账号", 300, 610, 537) + row("当前使用", 375, 190, 563)))
+    }
+
+    @Test
+    fun boundedBubblesOnEitherSideRemainBlockingEvenWithMenuAndTabs() {
+        for (left in listOf(true, false)) {
+            val text = if (left) row("内容", 155, 520, 325) else row("内容", 680, 520, 854)
+            val region = if (left) 132..350 else 658..875
+            val sampled = LocalScreenOcrCapture.assignBubbleContainersFromSampler(screen + text, 1000, 1000) { x, y ->
+                if (x in region && y in 510..550) 0xffffffff.toInt() else 0xffededed.toInt()
+            }
+            assertTrue(sampled.last().hasBubbleContainerProof)
+            assertEquals("BUBBLE_ON_ME_LAYOUT", WeChatChatBackfillVerifier.meTabRejectionCode(sampled))
+            assertEquals("BUBBLE_INCOMPLETE_LAYOUT", WeChatChatBackfillVerifier.meTabRejectionCode(
+                sampled.filterNot { it.text in setOf("通讯录", "发现", "我") }
+            ))
+            assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(sampled, expected).ok)
+        }
+    }
 }
