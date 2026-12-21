@@ -28,9 +28,15 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
@@ -51,6 +57,282 @@ object LocalScreenOcrCapture {
     internal const val PIXEL_FORMAT_RGBA_8888 = 1
     internal const val MAX_FRAME_PIXELS = 67_108_864L
     private const val LOG_TAG = "TouchLinkOcr"
+
+    internal data class SecondaryLineResult(
+        val text: String,
+        val confidence: Float,
+    )
+
+    internal interface SecondaryLineVerifier : AutoCloseable {
+        fun cancel() {}
+        fun recognizeLine(
+            widthPx: Int,
+            heightPx: Int,
+            pixelReader: (px: Int, py: Int) -> Int,
+            boundsNorm: IntArray,
+        ): SecondaryLineResult?
+    }
+
+    private class RefCountedResource(
+        private val onRelease: () -> Unit,
+    ) {
+        private val refs = AtomicInteger(1)
+        private val released = AtomicBoolean(false)
+
+        fun tryRetain(): Boolean {
+            while (true) {
+                val cur = refs.get()
+                if (cur <= 0) return false
+                if (refs.compareAndSet(cur, cur + 1)) return true
+            }
+        }
+
+        fun release() {
+            val rem = refs.decrementAndGet()
+            if (rem <= 0 && released.compareAndSet(false, true)) {
+                runCatching { onRelease() }
+            }
+        }
+    }
+
+    private val secondPassInFlight = AtomicBoolean(false)
+
+    private val secondPassExecutor = ThreadPoolExecutor(
+        1,
+        1,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(1),
+    ) { runnable ->
+        Thread(runnable, "TouchLinkSecondOcr").apply { isDaemon = true }
+    }.apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    private val secondPassTimer = ScheduledThreadPoolExecutor(1) { runnable ->
+        Thread(runnable, "TouchLinkSecondOcrTimer").apply { isDaemon = true }
+    }.apply {
+        removeOnCancelPolicy = true
+    }
+
+    internal fun sanitizeOcrConfidence(rawConfidence: Float): Float =
+        if (rawConfidence.isFinite() && rawConfidence in 0.0f..1.0f) rawConfidence else 0.0f
+
+    internal fun isEligibleForSecondPass(confidence: Float): Boolean =
+        confidence.isFinite() && confidence > 0.0f && confidence < WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE
+
+    internal fun openOptionalSecondPassVerifier(context: Context): SecondaryLineVerifier? {
+        return runCatching {
+            val clazz = Class.forName("com.touchlink.android.wechat.PpOcrV4LineVerifier")
+            val method = clazz.getMethod("open", Context::class.java)
+            method.invoke(null, context.applicationContext ?: context) as? SecondaryLineVerifier
+        }.getOrNull()
+    }
+
+    internal suspend fun corroborateLowConfidenceBlocks(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        verifier: SecondaryLineVerifier?,
+        perStageTimeoutMs: Long = 1500L,
+    ): List<OcrLineBlock> {
+        if (verifier == null || blocks.isEmpty() || widthPx <= 0 || heightPx <= 0) return blocks
+        return corroborateLowConfidenceBlocksWithFactory(
+            blocks = blocks,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+            verifierFactory = { verifier },
+            closeVerifierInWorker = false,
+            perStageTimeoutMs = perStageTimeoutMs,
+        )
+    }
+
+    private suspend fun corroborateLowConfidenceBlocksWithFactory(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        verifierFactory: () -> SecondaryLineVerifier?,
+        closeVerifierInWorker: Boolean,
+        perStageTimeoutMs: Long = 1500L,
+        bitmapLease: RefCountedResource? = null,
+    ): List<OcrLineBlock> {
+        if (blocks.isEmpty() || widthPx <= 0 || heightPx <= 0) return blocks
+        if (blocks.none { isEligibleForSecondPass(it.confidence) }) return blocks
+        coroutineContext.ensureActive()
+        if (!secondPassInFlight.compareAndSet(false, true)) {
+            return blocks
+        }
+        val workerRetainedBitmap = if (bitmapLease != null) {
+            if (!bitmapLease.tryRetain()) {
+                secondPassInFlight.set(false)
+                return blocks
+            }
+            true
+        } else {
+            false
+        }
+
+        val aborted = AtomicBoolean(false)
+        val activeVerifierRef = AtomicReference<SecondaryLineVerifier?>(null)
+        fun abortActiveWork() {
+            aborted.set(true)
+            activeVerifierRef.get()?.let { v ->
+                runCatching { v.cancel() }
+            }
+        }
+
+        return suspendCancellableCoroutine { cont ->
+            val resumed = AtomicBoolean(false)
+            val timerFutureRef = AtomicReference<ScheduledFuture<*>?>(null)
+
+            fun finishCaller(result: List<OcrLineBlock>) {
+                if (resumed.compareAndSet(false, true)) {
+                    timerFutureRef.getAndSet(null)?.cancel(false)
+                    if (cont.isActive) {
+                        cont.resume(result)
+                    }
+                }
+            }
+
+            cont.invokeOnCancellation {
+                resumed.set(true)
+                timerFutureRef.getAndSet(null)?.cancel(false)
+                abortActiveWork()
+            }
+
+            if (cont.isCancelled) {
+                if (workerRetainedBitmap) {
+                    bitmapLease?.release()
+                }
+                secondPassInFlight.set(false)
+                return@suspendCancellableCoroutine
+            }
+
+            val effTimeoutMs = perStageTimeoutMs.coerceAtLeast(1L)
+            val timeoutHandle = runCatching {
+                secondPassTimer.schedule(
+                    {
+                        abortActiveWork()
+                        finishCaller(blocks)
+                    },
+                    effTimeoutMs,
+                    TimeUnit.MILLISECONDS,
+                )
+            }.getOrNull()
+            timerFutureRef.set(timeoutHandle)
+            if (timeoutHandle == null) {
+                if (workerRetainedBitmap) {
+                    bitmapLease?.release()
+                }
+                secondPassInFlight.set(false)
+                finishCaller(blocks)
+                return@suspendCancellableCoroutine
+            }
+
+            try {
+                secondPassExecutor.execute {
+                    var openedVerifier: SecondaryLineVerifier? = null
+                    var output: List<OcrLineBlock> = blocks
+                    try {
+                        if (!aborted.get()) {
+                            openedVerifier = runCatching { verifierFactory() }.getOrNull()
+                            if (openedVerifier != null) {
+                                val canUse = synchronized(activeVerifierRef) {
+                                    if (aborted.get()) {
+                                        false
+                                    } else {
+                                        activeVerifierRef.set(openedVerifier)
+                                        true
+                                    }
+                                }
+                                if (canUse) {
+                                    val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effTimeoutMs)
+                                    var remainingLines = PpOcrV4Codec.MAX_SECOND_PASS_LINES
+                                    output = blocks.map { block ->
+                                        if (aborted.get() ||
+                                            System.nanoTime() >= deadlineNs ||
+                                            remainingLines <= 0 ||
+                                            !isEligibleForSecondPass(block.confidence)
+                                        ) {
+                                            block
+                                        } else {
+                                            remainingLines--
+                                            val sec = runCatching {
+                                                openedVerifier.recognizeLine(
+                                                    widthPx = widthPx,
+                                                    heightPx = heightPx,
+                                                    pixelReader = pixelReader,
+                                                    boundsNorm = block.boundsNorm,
+                                                )
+                                            }.getOrNull()
+                                            if (sec == null || aborted.get()) {
+                                                block
+                                            } else {
+                                                block.copy(
+                                                    secondaryText = sec.text.trim(),
+                                                    secondaryConfidence = sanitizeOcrConfidence(sec.confidence),
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        synchronized(activeVerifierRef) {
+                            activeVerifierRef.set(null)
+                        }
+                        if (closeVerifierInWorker) {
+                            runCatching { openedVerifier?.close() }
+                        }
+                        if (workerRetainedBitmap) {
+                            bitmapLease?.release()
+                        }
+                        secondPassInFlight.set(false)
+                        if (aborted.get()) {
+                            finishCaller(blocks)
+                        } else {
+                            finishCaller(output)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                if (workerRetainedBitmap) {
+                    bitmapLease?.release()
+                }
+                secondPassInFlight.set(false)
+                finishCaller(blocks)
+            }
+        }
+    }
+
+    internal fun toNormalizedLineBlock(
+        rawText: String,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+        widthPx: Int,
+        heightPx: Int,
+        rawConfidence: Float,
+    ): OcrLineBlock? {
+        if (widthPx <= 0 || heightPx <= 0) return null
+        val txt = rawText.trim()
+        if (txt.isEmpty() || right <= left || bottom <= top) return null
+        val x1 = ((left.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
+        val y1 = ((top.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
+        val x2 = ((right.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
+        val y2 = ((bottom.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
+        if (x2 <= x1 || y2 <= y1) return null
+        return OcrLineBlock(
+            text = txt,
+            boundsNorm = intArrayOf(x1, y1, x2, y2),
+            confidence = sanitizeOcrConfidence(rawConfidence),
+        )
+    }
 
     class OcrCaptureException(
         val errorCode: String,
@@ -334,7 +616,7 @@ object LocalScreenOcrCapture {
             }
             throw t
         }
-        return recognizeOnDevice(bitmap, captureW, captureH)
+        return recognizeOnDevice(bitmap, captureW, captureH, context.applicationContext ?: context)
     }
 
     private suspend fun captureSingleBitmapOnce(
@@ -510,6 +792,7 @@ object LocalScreenOcrCapture {
         bitmap: Bitmap,
         widthPx: Int,
         heightPx: Int,
+        appContext: Context,
     ): List<OcrLineBlock> = recognizeWithDriver(
         widthPx = widthPx,
         heightPx = heightPx,
@@ -517,6 +800,7 @@ object LocalScreenOcrCapture {
         recycleBitmap = {
             if (!bitmap.isRecycled) bitmap.recycle()
         },
+        secondPassFactory = { openOptionalSecondPassVerifier(appContext) },
         startRecognition = { isSubscribed, onTerminal ->
             val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
             try {
@@ -541,17 +825,17 @@ object LocalScreenOcrCapture {
                                         return@addOnCompleteListener
                                     }
                                     for (line in block.lines) {
-                                        val txt = line.text.trim()
                                         val box = line.boundingBox ?: continue
-                                        if (txt.isEmpty() || box.width() <= 0 || box.height() <= 0) continue
-                                        val x1 = ((box.left.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
-                                        val y1 = ((box.top.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
-                                        val x2 = ((box.right.coerceIn(0, widthPx) * 1000) / widthPx).coerceIn(0, 1000)
-                                        val y2 = ((box.bottom.coerceIn(0, heightPx) * 1000) / heightPx).coerceIn(0, 1000)
-                                        if (x2 > x1 && y2 > y1) {
-                                            val conf = line.confidence.takeIf { !it.isNaN() && it > 0f } ?: 1.0f
-                                            out.add(OcrLineBlock(text = txt, boundsNorm = intArrayOf(x1, y1, x2, y2), confidence = conf))
-                                        }
+                                        toNormalizedLineBlock(
+                                            rawText = line.text,
+                                            left = box.left,
+                                            top = box.top,
+                                            right = box.right,
+                                            bottom = box.bottom,
+                                            widthPx = widthPx,
+                                            heightPx = heightPx,
+                                            rawConfidence = line.confidence,
+                                        )?.let { out.add(it) }
                                     }
                                 }
                                 onTerminal(Result.success(out), closeRecognizer)
@@ -585,88 +869,160 @@ object LocalScreenOcrCapture {
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
         recycleBitmap: () -> Unit,
+        secondPassFactory: (() -> SecondaryLineVerifier?)? = null,
+        secondPassTimeoutMs: Long = 1500L,
         startRecognition: (
             isSubscribed: () -> Boolean,
             onTerminal: (outcome: Result<List<OcrLineBlock>>?, closeRecognizer: () -> Unit) -> Unit,
         ) -> Unit,
-    ): List<OcrLineBlock> = suspendCancellableCoroutine { cont ->
-        val cancelled = AtomicBoolean(false)
-        val bitmapReleased = AtomicBoolean(false)
-        fun releaseBitmapOnce() {
-            if (bitmapReleased.compareAndSet(false, true)) {
-                runCatching { recycleBitmap() }
+    ): List<OcrLineBlock> {
+        val bitmapLease = RefCountedResource(recycleBitmap)
+        val callerReleasedBitmap = AtomicBoolean(false)
+        fun releaseCallerBitmapOnce() {
+            if (callerReleasedBitmap.compareAndSet(false, true)) {
+                bitmapLease.release()
             }
         }
-        fun isSubscribed(): Boolean = !cancelled.get() && cont.isActive
 
-        cont.invokeOnCancellation {
-            cancelled.set(true)
+        val primaryInFlight = AtomicBoolean(false)
+        val deferredCloseRecognizer = AtomicReference<(() -> Unit)?>(null)
+        fun closePrimaryRecognizerOnce() {
+            deferredCloseRecognizer.getAndSet(null)?.let { closeFn ->
+                runCatching { closeFn() }
+            }
         }
 
-        if (!isSubscribed()) {
-            releaseBitmapOnce()
-            return@suspendCancellableCoroutine
-        }
+        val (directSegmented, rawPrimaryBlocks) = try {
+            suspendCancellableCoroutine<Pair<List<OcrLineBlock>?, List<OcrLineBlock>>> { cont ->
+                val cancelled = AtomicBoolean(false)
+                fun isSubscribed(): Boolean = !cancelled.get() && cont.isActive
 
-        val terminalHandled = AtomicBoolean(false)
-        val onTerminal: (Result<List<OcrLineBlock>>?, () -> Unit) -> Unit = { outcome, closeRecognizer ->
-            if (terminalHandled.compareAndSet(false, true)) {
-                var segmented: List<OcrLineBlock>? = null
-                var failure: Throwable? = null
-                try {
-                    if (isSubscribed() && outcome != null) {
-                        outcome.fold(
-                            onSuccess = { blocks ->
-                                if (isSubscribed()) {
-                                    segmented = assignBubbleContainersFromSampler(
-                                        blocks = blocks,
-                                        widthPx = widthPx,
-                                        heightPx = heightPx,
-                                        pixelReader = pixelReader,
-                                    )
-                                }
-                            },
-                            onFailure = { err ->
-                                failure = err
-                            },
-                        )
-                    }
-                } catch (t: Throwable) {
-                    failure = t
-                } finally {
-                    runCatching { closeRecognizer() }
-                    releaseBitmapOnce()
+                cont.invokeOnCancellation {
+                    cancelled.set(true)
                 }
-                if (isSubscribed()) {
-                    val err = failure
-                    if (err != null) {
-                        if (err is CancellationException) {
-                            cont.cancel(err)
-                        } else {
-                            cont.resumeWithException(err)
+
+                if (!isSubscribed()) {
+                    releaseCallerBitmapOnce()
+                    return@suspendCancellableCoroutine
+                }
+
+                val terminalHandled = AtomicBoolean(false)
+                val onTerminal: (Result<List<OcrLineBlock>>?, () -> Unit) -> Unit = { outcome, closeRecognizer ->
+                    if (terminalHandled.compareAndSet(false, true)) {
+                        var segmentedDirect: List<OcrLineBlock>? = null
+                        var rawBlocksForSecondPass: List<OcrLineBlock>? = null
+                        var failure: Throwable? = null
+                        var deferReleaseToCoroutine = false
+                        try {
+                            if (isSubscribed() && outcome != null) {
+                                outcome.fold(
+                                    onSuccess = { blocks ->
+                                        if (isSubscribed()) {
+                                            if (secondPassFactory != null && blocks.any { isEligibleForSecondPass(it.confidence) }) {
+                                                rawBlocksForSecondPass = blocks
+                                                deferReleaseToCoroutine = true
+                                            } else {
+                                                segmentedDirect = assignBubbleContainersFromSampler(
+                                                    blocks = blocks,
+                                                    widthPx = widthPx,
+                                                    heightPx = heightPx,
+                                                    pixelReader = pixelReader,
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onFailure = { err ->
+                                        failure = err
+                                    },
+                                )
+                            }
+                        } catch (t: Throwable) {
+                            failure = t
+                            deferReleaseToCoroutine = false
+                        } finally {
+                            if (deferReleaseToCoroutine && isSubscribed()) {
+                                deferredCloseRecognizer.set(closeRecognizer)
+                            } else {
+                                runCatching { closeRecognizer() }
+                                releaseCallerBitmapOnce()
+                            }
+                            primaryInFlight.set(false)
                         }
-                    } else if (segmented != null) {
-                        cont.resume(segmented!!)
+                        if (isSubscribed()) {
+                            val err = failure
+                            if (err != null) {
+                                if (err is CancellationException) {
+                                    cont.cancel(err)
+                                } else {
+                                    cont.resumeWithException(err)
+                                }
+                            } else if (segmentedDirect != null) {
+                                cont.resume(segmentedDirect to emptyList())
+                            } else if (rawBlocksForSecondPass != null) {
+                                cont.resume(null to rawBlocksForSecondPass!!)
+                            }
+                        } else if (deferReleaseToCoroutine) {
+                            closePrimaryRecognizerOnce()
+                            releaseCallerBitmapOnce()
+                        }
+                    } else {
+                        runCatching { closeRecognizer() }
+                        releaseCallerBitmapOnce()
                     }
                 }
-            } else {
-                runCatching { closeRecognizer() }
-                releaseBitmapOnce()
+
+                try {
+                    primaryInFlight.set(true)
+                    startRecognition(::isSubscribed, onTerminal)
+                } catch (t: Throwable) {
+                    primaryInFlight.set(false)
+                    if (terminalHandled.compareAndSet(false, true)) {
+                        releaseCallerBitmapOnce()
+                        if (isSubscribed()) {
+                            if (t is CancellationException) {
+                                cont.cancel(t)
+                            } else {
+                                cont.resumeWithException(t)
+                            }
+                        }
+                    }
+                }
             }
+        } catch (t: Throwable) {
+            closePrimaryRecognizerOnce()
+            if (!primaryInFlight.get()) {
+                releaseCallerBitmapOnce()
+            }
+            throw t
         }
 
-        try {
-            startRecognition(::isSubscribed, onTerminal)
-        } catch (t: Throwable) {
-            if (terminalHandled.compareAndSet(false, true)) {
-                releaseBitmapOnce()
-                if (isSubscribed()) {
-                    if (t is CancellationException) {
-                        cont.cancel(t)
-                    } else {
-                        cont.resumeWithException(t)
-                    }
-                }
+        if (directSegmented != null) {
+            return directSegmented
+        }
+
+        return try {
+            coroutineContext.ensureActive()
+            val withSecondPass = corroborateLowConfidenceBlocksWithFactory(
+                blocks = rawPrimaryBlocks,
+                widthPx = widthPx,
+                heightPx = heightPx,
+                pixelReader = pixelReader,
+                verifierFactory = { secondPassFactory?.invoke() },
+                closeVerifierInWorker = true,
+                perStageTimeoutMs = secondPassTimeoutMs,
+                bitmapLease = bitmapLease,
+            )
+            coroutineContext.ensureActive()
+            assignBubbleContainersFromSampler(
+                blocks = withSecondPass,
+                widthPx = widthPx,
+                heightPx = heightPx,
+                pixelReader = pixelReader,
+            )
+        } finally {
+            closePrimaryRecognizerOnce()
+            if (!primaryInFlight.get()) {
+                releaseCallerBitmapOnce()
             }
         }
     }

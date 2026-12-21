@@ -1,5 +1,10 @@
 package com.touchlink.android.wechat
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,6 +13,10 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class LocalScreenOcrCaptureTest {
 
@@ -487,5 +496,482 @@ class LocalScreenOcrCaptureTest {
         assertNotNull(blockedRes)
         assertEquals("CLONE_WINDOW_FORBIDDEN", blockedRes!!.errorCode)
         assertEquals(1, emitted.size)
+    }
+
+    @Test
+    fun sanitizeConfidenceRejectsZeroInvalidOutOfRangeAndPreservesVerbatimAndDarkLightSegmentation() {
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(0.0f), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(Float.NaN), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(-0.25f), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(1.2f), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(Float.POSITIVE_INFINITY), 0.0f)
+        assertEquals(0.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(Float.NEGATIVE_INFINITY), 0.0f)
+        assertEquals(0.699f, LocalScreenOcrCapture.sanitizeOcrConfidence(0.699f), 0.0001f)
+        assertEquals(0.70f, LocalScreenOcrCapture.sanitizeOcrConfidence(0.70f), 0.0001f)
+        assertEquals(0.95f, LocalScreenOcrCapture.sanitizeOcrConfidence(0.95f), 0.0001f)
+        assertEquals(1.0f, LocalScreenOcrCapture.sanitizeOcrConfidence(1.0f), 0.0f)
+
+        val verbatimText = "Blue XL-482 / 订单 #A-09 (测试)"
+        val badScores = listOf(0.0f, Float.NaN, -0.1f, 1.2f, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)
+        for (score in badScores) {
+            val blk = LocalScreenOcrCapture.toNormalizedLineBlock(
+                rawText = "  $verbatimText  ",
+                left = 140,
+                top = 280,
+                right = 560,
+                bottom = 340,
+                widthPx = 1000,
+                heightPx = 1000,
+                rawConfidence = score,
+            )
+            assertNotNull(blk)
+            assertEquals(verbatimText, blk!!.text)
+            assertEquals(0.0f, blk.confidence, 0.0f)
+            assertFalse(WeChatChatBackfillVerifier.hasValidHighConfidence(blk.confidence))
+        }
+
+        val goodBlk = LocalScreenOcrCapture.toNormalizedLineBlock(
+            rawText = "  $verbatimText  ",
+            left = 140,
+            top = 280,
+            right = 560,
+            bottom = 340,
+            widthPx = 1000,
+            heightPx = 1000,
+            rawConfidence = 0.88f,
+        )!!
+        assertEquals(verbatimText, goodBlk.text)
+        assertEquals(0.88f, goodBlk.confidence, 0.0001f)
+        assertTrue(WeChatChatBackfillVerifier.hasValidHighConfidence(goodBlk.confidence))
+
+        val themes = listOf(
+            0xEDEDED to 0xFFFFFF,
+            0x111111 to 0x2C2C2C,
+        )
+        for ((canvasRgb, bubbleRgb) in themes) {
+            val segmented = LocalScreenOcrCapture.assignBubbleContainersFromSampler(
+                blocks = listOf(
+                    OcrLineBlock("李女士", intArrayOf(380, 55, 620, 110), 0.96f),
+                    OcrLineBlock("蓝色 XL 482", intArrayOf(150, 220, 520, 260), 0.95f),
+                    OcrLineBlock("已核对库存 #2", intArrayOf(150, 268, 500, 308), 0.91f),
+                ),
+                widthPx = 1000,
+                heightPx = 1000,
+                pixelReader = { px, py ->
+                    if (px in 135..540 && py in 210..318) bubbleRgb else canvasRgb
+                },
+            )
+            assertTrue(segmented[1].hasBubbleContainerProof)
+            assertEquals(segmented[1].bubbleId, segmented[2].bubbleId)
+            val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(segmented, "李女士")
+            assertTrue(parsed.ok)
+            assertEquals(listOf("蓝色 XL 482 已核对库存 #2"), parsed.items.map { it.text })
+        }
+    }
+
+    @Test
+    fun secondPassVerifierHandlesCorroborationConflictTimeoutCancelMissingModelAndCodec() = runBlocking {
+        val rawLine = LocalScreenOcrCapture.toNormalizedLineBlock(
+            rawText = "微信号:qa813567",
+            left = 100,
+            top = 200,
+            right = 600,
+            bottom = 260,
+            widthPx = 1000,
+            heightPx = 2000,
+            rawConfidence = 0.58f,
+        )!!
+        val crop = PpOcrV4Codec.computeExpandedCropRect(rawLine.boundsNorm, 1000, 2000)!!
+        val expectedPad = (60 * PpOcrV4Codec.DEFAULT_CROP_EXPAND_RATIO).toInt()
+        assertEquals(100 - expectedPad, crop[0])
+        assertEquals(200 - expectedPad, crop[1])
+        assertEquals(600 + expectedPad, crop[2])
+        assertEquals(260 + expectedPad, crop[3])
+
+        val (paddedW, encoded) = PpOcrV4Codec.sampleAndEncodeBgrNchw(
+            widthPx = 200,
+            heightPx = 60,
+            pixelReader = { px, py ->
+                if (px in 20..120 && py in 10..40) 0xFF102030.toInt() else 0xFFFFFFFF.toInt()
+            },
+            cropRect = intArrayOf(10, 5, 190, 55),
+        )!!
+        assertEquals(320, paddedW)
+        assertEquals(3 * 48 * 320, encoded.size)
+
+        val dict = PpOcrV4Codec.parseCharacterDictionary("测\n试\n")
+        assertEquals(listOf("", "测", "试", " "), dict)
+        val logits = FloatArray(4 * 4) { 0.01f }
+        logits[0 * 4 + 1] = 0.96f
+        logits[1 * 4 + 0] = 0.99f
+        logits[2 * 4 + 2] = 0.94f
+        logits[3 * 4 + 3] = 0.90f
+        val decoded = PpOcrV4Codec.decodeCtcGreedy(logits, timeSteps = 4, vocabSize = 4, dictionary = dict)
+        assertEquals("测试 ", decoded.text)
+        assertEquals((0.96f + 0.94f + 0.90f) / 3.0f, decoded.confidence, 0.001f)
+
+        var closed = false
+        var recycled = 0
+        val secondPassCalls = mutableListOf<String>()
+        val resultBlocks = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFFEDEDED.toInt() },
+            recycleBitmap = { recycled++ },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        assertEquals(0, recycled)
+                        secondPassCalls.add(boundsNorm.joinToString(","))
+                        return LocalScreenOcrCapture.SecondaryLineResult("离线测试", 0.98f)
+                    }
+
+                    override fun close() {
+                        closed = true
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal ->
+                onTerminal(
+                    Result.success(
+                        listOf(
+                            OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.55f),
+                            OcrLineBlock("无效零分", intArrayOf(180, 200, 620, 260), 0.0f),
+                            OcrLineBlock("高分消息", intArrayOf(180, 300, 620, 360), 0.95f),
+                        )
+                    ),
+                ) {}
+            },
+        )
+        assertTrue(closed)
+        assertEquals(1, recycled)
+        assertEquals(listOf("180,55,620,125"), secondPassCalls)
+        assertEquals("离线测试", resultBlocks[0].text)
+        assertEquals(0.55f, resultBlocks[0].confidence, 0.001f)
+        assertEquals("离线测试", resultBlocks[0].secondaryText)
+        assertEquals(0.98f, resultBlocks[0].secondaryConfidence, 0.001f)
+        assertEquals("", resultBlocks[1].secondaryText)
+        assertEquals(0.0f, resultBlocks[1].secondaryConfidence, 0.0f)
+        assertEquals("", resultBlocks[2].secondaryText)
+
+        var errClosed = 0
+        var errRecycled = 0
+        val throwingBlocks = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFF111111.toInt() },
+            recycleBitmap = { errRecycled++ },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        throw IllegalStateException("ort failure")
+                    }
+
+                    override fun close() {
+                        errClosed++
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(listOf(OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.55f)))) {}
+            },
+        )
+        assertEquals(1, errClosed)
+        assertEquals(1, errRecycled)
+        assertEquals(0.0f, throwingBlocks[0].secondaryConfidence, 0.0f)
+
+        var missingRecycled = 0
+        val missingModelBlocks = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFF111111.toInt() },
+            recycleBitmap = { missingRecycled++ },
+            secondPassFactory = { null },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(listOf(OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.55f)))) {}
+            },
+        )
+        assertEquals(1, missingRecycled)
+        assertFalse(WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(missingModelBlocks[0]))
+    }
+
+    @Test
+    fun secondPassHandlesNonCooperativeBlockingStartTimeoutCancelBacklogAndLateCompletionSafely() = runBlocking {
+        // 1. Stuck in factory/startup (non-cooperative CountDownLatch), bounded return + late open cleanup + next request
+        val startEntered = CountDownLatch(1)
+        val releaseStart = CountDownLatch(1)
+        val lateStartDone = CountDownLatch(1)
+        val startOpenCloseCount = AtomicInteger(0)
+        val startOpenRecognizeCount = AtomicInteger(0)
+        val startOpenBitmapRecycle = AtomicInteger(0)
+        val t0Start = System.currentTimeMillis()
+        val stuckStartBlocks = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+            recycleBitmap = { startOpenBitmapRecycle.incrementAndGet() },
+            secondPassFactory = {
+                startEntered.countDown()
+                releaseStart.await(5, TimeUnit.SECONDS)
+                try {
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun recognizeLine(
+                            widthPx: Int,
+                            heightPx: Int,
+                            pixelReader: (Int, Int) -> Int,
+                            boundsNorm: IntArray,
+                        ): LocalScreenOcrCapture.SecondaryLineResult {
+                            startOpenRecognizeCount.incrementAndGet()
+                            return LocalScreenOcrCapture.SecondaryLineResult("离线测试", 0.99f)
+                        }
+
+                        override fun close() {
+                            startOpenCloseCount.incrementAndGet()
+                            lateStartDone.countDown()
+                        }
+                    }
+                } finally {
+                    // close() happens in worker finally; latch counts down after close()
+                }
+            },
+            secondPassTimeoutMs = 35L,
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(listOf(OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.55f)))) {}
+            },
+        )
+        val elapsedStart = System.currentTimeMillis() - t0Start
+        assertTrue(startEntered.await(1, TimeUnit.SECONDS))
+        assertTrue("bounded return expected, took=${elapsedStart}ms", elapsedStart < 1000L)
+        assertEquals(0.0f, stuckStartBlocks[0].secondaryConfidence, 0.0f)
+        assertEquals(0, startOpenBitmapRecycle.get())
+        releaseStart.countDown()
+        assertTrue(lateStartDone.await(2, TimeUnit.SECONDS))
+        Thread.sleep(30L)
+        assertEquals(0, startOpenRecognizeCount.get())
+        assertEquals(1, startOpenCloseCount.get())
+        assertEquals(1, startOpenBitmapRecycle.get())
+
+        // 2. Stuck in non-cooperative recognizeLine + concurrent backlog rejection + late success discard + safe bitmap ownership + next request
+        val recEntered = CountDownLatch(1)
+        val releaseRec = CountDownLatch(1)
+        val lateRecClosed = CountDownLatch(1)
+        val recBitmapRecycled = AtomicInteger(0)
+        val recPixelReadAfterRecycle = AtomicBoolean(false)
+        val recCancelCount = AtomicInteger(0)
+        val recCloseCount = AtomicInteger(0)
+        val t0Rec = System.currentTimeMillis()
+        val stuckRecBlocks = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ ->
+                if (recBitmapRecycled.get() > 0) recPixelReadAfterRecycle.set(true)
+                0xFFFFFFFF.toInt()
+            },
+            recycleBitmap = { recBitmapRecycled.incrementAndGet() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun cancel() {
+                        recCancelCount.incrementAndGet()
+                    }
+
+                    override fun recognizeLine(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        recEntered.countDown()
+                        releaseRec.await(5, TimeUnit.SECONDS)
+                        pixelReader(200, 80)
+                        return LocalScreenOcrCapture.SecondaryLineResult("离线测试", 0.99f)
+                    }
+
+                    override fun close() {
+                        recCloseCount.incrementAndGet()
+                        lateRecClosed.countDown()
+                    }
+                }
+            },
+            secondPassTimeoutMs = 35L,
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(listOf(OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.55f)))) {}
+            },
+        )
+        val elapsedRec = System.currentTimeMillis() - t0Rec
+        assertTrue(recEntered.await(1, TimeUnit.SECONDS))
+        assertTrue("bounded return expected, took=${elapsedRec}ms", elapsedRec < 1000L)
+        assertEquals(0.0f, stuckRecBlocks[0].secondaryConfidence, 0.0f)
+        assertEquals(1, recCancelCount.get())
+        assertEquals(0, recBitmapRecycled.get())
+
+        // Concurrent/backlog request while worker #1 is still blocked must immediately fail closed without spawning queued work
+        val backlogFactoryCalled = AtomicInteger(0)
+        val backlogRecycled = AtomicInteger(0)
+        val backlogRes = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+            recycleBitmap = { backlogRecycled.incrementAndGet() },
+            secondPassFactory = {
+                backlogFactoryCalled.incrementAndGet()
+                null
+            },
+            secondPassTimeoutMs = 500L,
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(listOf(OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.55f)))) {}
+            },
+        )
+        assertEquals(0, backlogFactoryCalled.get())
+        assertEquals(1, backlogRecycled.get())
+        assertEquals(0.0f, backlogRes[0].secondaryConfidence, 0.0f)
+
+        // Release worker #1 -> late success discarded, pixel read safe, single close & single recycle, then next request works!
+        releaseRec.countDown()
+        assertTrue(lateRecClosed.await(2, TimeUnit.SECONDS))
+        Thread.sleep(30L)
+        assertFalse(recPixelReadAfterRecycle.get())
+        assertEquals(1, recCloseCount.get())
+        assertEquals(1, recBitmapRecycled.get())
+
+        val nextClosed = AtomicInteger(0)
+        val nextRecycled = AtomicInteger(0)
+        val nextBlocks = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFFEDEDED.toInt() },
+            recycleBitmap = { nextRecycled.incrementAndGet() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult =
+                        LocalScreenOcrCapture.SecondaryLineResult("离线测试", 0.99f)
+
+                    override fun close() {
+                        nextClosed.incrementAndGet()
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(listOf(OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.55f)))) {}
+            },
+        )
+        assertEquals("离线测试", nextBlocks[0].secondaryText)
+        assertEquals(0.99f, nextBlocks[0].secondaryConfidence, 0.001f)
+        assertEquals(1, nextClosed.get())
+        assertEquals(1, nextRecycled.get())
+
+        // 3. Cancellation during non-cooperative blocking recognizeLine
+        val cancelEntered = CountDownLatch(1)
+        val releaseCancel = CountDownLatch(1)
+        val cancelDone = CountDownLatch(1)
+        val cancelHookCalls = AtomicInteger(0)
+        val cancelCloseCount = AtomicInteger(0)
+        val cancelBitmapRecycled = AtomicInteger(0)
+        val cancelReadAfterRecycle = AtomicBoolean(false)
+        val cancelJob = launch(Dispatchers.Default) {
+            LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = 1000,
+                heightPx = 1000,
+                pixelReader = { _, _ ->
+                    if (cancelBitmapRecycled.get() > 0) cancelReadAfterRecycle.set(true)
+                    0xFFFFFFFF.toInt()
+                },
+                recycleBitmap = { cancelBitmapRecycled.incrementAndGet() },
+                secondPassFactory = {
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun cancel() {
+                            cancelHookCalls.incrementAndGet()
+                        }
+
+                        override fun recognizeLine(
+                            widthPx: Int,
+                            heightPx: Int,
+                            pixelReader: (Int, Int) -> Int,
+                            boundsNorm: IntArray,
+                        ): LocalScreenOcrCapture.SecondaryLineResult {
+                            cancelEntered.countDown()
+                            releaseCancel.await(5, TimeUnit.SECONDS)
+                            pixelReader(200, 80)
+                            return LocalScreenOcrCapture.SecondaryLineResult("离线测试", 0.99f)
+                        }
+
+                        override fun close() {
+                            cancelCloseCount.incrementAndGet()
+                            cancelDone.countDown()
+                        }
+                    }
+                },
+                secondPassTimeoutMs = 5000L,
+                startRecognition = { _, onTerminal ->
+                    onTerminal(Result.success(listOf(OcrLineBlock("离线测试", intArrayOf(180, 55, 620, 125), 0.55f)))) {}
+                },
+            )
+        }
+        assertTrue(cancelEntered.await(1, TimeUnit.SECONDS))
+        cancelJob.cancel()
+        cancelJob.join()
+        assertTrue(cancelJob.isCancelled)
+        assertEquals(1, cancelHookCalls.get())
+        assertEquals(0, cancelBitmapRecycled.get())
+        releaseCancel.countDown()
+        assertTrue(cancelDone.await(2, TimeUnit.SECONDS))
+        Thread.sleep(30L)
+        assertFalse(cancelReadAfterRecycle.get())
+        assertEquals(1, cancelCloseCount.get())
+        assertEquals(1, cancelBitmapRecycled.get())
+
+        // 4. Bounded preprocessing & line cap
+        assertNull(
+            PpOcrV4Codec.sampleAndEncodeBgrNchw(
+                widthPx = 200,
+                heightPx = 60,
+                pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+                cropRect = intArrayOf(10, 5, 190, 55),
+                shouldAbort = { true },
+            )
+        )
+        val manyLowLines = (0 until 30).map { i ->
+            OcrLineBlock("行$i", intArrayOf(150, 200 + i * 20, 450, 218 + i * 20), 0.55f)
+        }
+        val capCalls = AtomicInteger(0)
+        LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1000,
+            heightPx = 1000,
+            pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+            recycleBitmap = {},
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        capCalls.incrementAndGet()
+                        return LocalScreenOcrCapture.SecondaryLineResult("行", 0.99f)
+                    }
+
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(manyLowLines)) {}
+            },
+        )
+        assertEquals(PpOcrV4Codec.MAX_SECOND_PASS_LINES, capCalls.get())
     }
 }
