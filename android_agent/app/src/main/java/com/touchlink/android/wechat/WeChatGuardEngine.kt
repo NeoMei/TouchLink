@@ -2719,6 +2719,34 @@ class WeChatGuardEngine(
         )
     }
 
+    internal fun supersedeUnstartedPendingEpoch(
+        expectedFlowId: String = "",
+        expectedEpoch: Long = -1L,
+    ) = synchronized(lock) {
+        val flow = pendingVerificationFlow ?: return@synchronized
+        if (activeContinuityVerification != null) return@synchronized
+        if (verifiedContactSession != null) return@synchronized
+        val cleanFlow = expectedFlowId.trim()
+        if (cleanFlow.isNotEmpty() && flow.flowId != cleanFlow) return@synchronized
+        if (expectedEpoch >= 0L && contactVerificationEpoch != expectedEpoch) return@synchronized
+        contactVerificationEpoch++
+    }
+
+    internal fun cancelContinuityIfMatchesProjection(
+        projectionSessionId: String,
+        expectedFlowId: String = "",
+        expectedEpoch: Long = -1L,
+    ): Boolean = synchronized(lock) {
+        val cur = activeContinuityVerification ?: return@synchronized false
+        if (cur.projectionSessionId != projectionSessionId.trim()) return@synchronized false
+        val cleanFlow = expectedFlowId.trim()
+        if (cleanFlow.isNotEmpty() && cur.flowId != cleanFlow) return@synchronized false
+        if (expectedEpoch >= 0L && cur.epoch != expectedEpoch) return@synchronized false
+        invalidateContinuityVerificationLocked(bumpEpoch = true)
+        clearContactVerificationLocked()
+        true
+    }
+
     internal fun cancelContinuityContactVerification(
         reasonCode: String = "CONTINUITY_CANCELLED",
         reasonZh: String = "已取消客户连续核验，请重新发起核验",
@@ -2742,6 +2770,25 @@ class WeChatGuardEngine(
 
     fun currentPendingVerificationFlowId(): String = synchronized(lock) {
         pendingVerificationFlow?.flowId.orEmpty()
+    }
+
+    internal data class PendingVerificationFlowMeta(
+        val flowId: String,
+        val role: ContactVerificationRole,
+        val expectedStableContactId: String,
+        val expired: Boolean,
+    )
+
+    internal fun currentPendingVerificationFlowMeta(
+        nowMs: Long = System.currentTimeMillis(),
+    ): PendingVerificationFlowMeta? = synchronized(lock) {
+        val flow = pendingVerificationFlow ?: return@synchronized null
+        PendingVerificationFlowMeta(
+            flowId = flow.flowId,
+            role = flow.role,
+            expectedStableContactId = flow.expectedStableContactId.trim(),
+            expired = isPendingVerificationFlowExpiredLocked(flow, nowMs),
+        )
     }
 
     fun currentContactVerificationEpoch(): Long = synchronized(lock) {

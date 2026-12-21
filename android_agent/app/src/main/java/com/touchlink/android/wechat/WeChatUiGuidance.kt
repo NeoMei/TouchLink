@@ -10,7 +10,10 @@ internal object WeChatUiGuidance {
         if (code.isBlank()) {
             when (step) {
                 "need_private_chat" -> return VerificationReceipt("主号核验通过", "去目标单聊点核验")
+                "need_chat_info" -> return VerificationReceipt("私聊已锚定", "点聊天信息再核验")
                 "need_contact_profile" -> return VerificationReceipt("单聊核验通过", "点对方头像再核验")
+                "need_return_chat_info" -> return VerificationReceipt("资料页一致", "返回聊天信息点核验")
+                "need_return_private_chat" -> return VerificationReceipt("回聊确认中", "回原私聊点核验")
                 "verified" -> return VerificationReceipt("已核联系人", "等待服务端确认")
                 "confirmed" -> return VerificationReceipt("服务端已确认", "回单聊点接待")
             }
@@ -19,12 +22,25 @@ internal object WeChatUiGuidance {
             "SERVER_UNCONFIRMED" -> return VerificationReceipt("服务端未确认", "请检查连接和绑定")
             "NOT_ME_TAB_SCREEN" -> "未识别出我页"
             "OCR_BLANK_FRAME" -> "黑屏，请查共享保护"
-            "OCR_CONSENT_CANCELLED" -> return VerificationReceipt("核验已取消", "可重新点核验")
+            "OCR_CONSENT_CANCELLED", "CONTINUITY_CANCELLED" -> return VerificationReceipt("核验已取消", "可重新点核验")
+            "OCR_CONSENT_INSTANCE_BUSY" -> return VerificationReceipt("授权窗口忙", "请重新点核验")
+            "SCOPE_APP_SELECTOR_MISSING", "SINGLE_APP_SCOPE_UNCONFIRMED" -> "请仅选主微信单应用"
+            "SCOPE_API_LEVEL_UNSUPPORTED" -> "系统版本不支持单应用授权"
+            "SCOPED_GRANT_INVALID", "SCOPED_PROMPT_MISSING_OR_REBUILT", "SCOPED_PROMPT_SUPERSEDED", "SCOPED_PROMPT_ORDER_INVALID" -> "授权已失效，请重试"
+            "MULTI_WINDOW_OR_RESIZE_FORBIDDEN", "UNEXPECTED_CONTENT_RESIZE" -> "禁止分屏或多窗调整"
+            "SHARED_TASK_NOT_VISIBLE", "PROJECTION_STOPPED_OR_CHANGED", "PROJECTION_REVOKED", "TARGET_CONTENT_LOST" -> "共享窗口已变化或中断"
+            "CLOCK_REGRESSION" -> "系统时间异常，请重试"
+            "WINDOW_ID_CONTRADICTION", "WINDOW_NOT_ADVANCED_TO_CHAT_INFO", "WINDOW_NOT_ADVANCED_TO_PROFILE",
+            "RETURN_CHAT_INFO_WINDOW_MISMATCH", "RETURN_CHAT_WINDOW_MISMATCH" -> "页面或窗口顺序异常，请重验"
+            "RETURN_CHAT_TITLE_MISMATCH", "CONTACT_PROFILE_TITLE_MISMATCH", "CONTACT_PROFILE_TARGET_MISMATCH" -> "联系人对象不一致"
+            "CHAT_MESSAGE_ANCHOR_MISMATCH", "CHAT_ANCHOR_INSUFFICIENT" -> "私聊消息锚点不匹配"
+            "BINDING_VERSION_CHANGED", "MANAGED_PROFILE_REQUIRED", "DEVICE_MISMATCH" -> "主号绑定已变更"
+            "CONTINUITY_VERIFICATION_ACTIVE" -> "连续核验进行中"
             "OCR_TEXT_EMPTY" -> "未读到文字，请重试"
             "OCR_LOW_CONFIDENCE" -> "识字不清，请重试"
             "OCR_ME_TAB_NOT_FOUND" -> "未读到我页账号"
             "WINDOW_CONTEXT_CHANGED", "WECHAT_PRIMARY_UNVERIFIED" -> "回我页重新核验"
-            "IN_APP_ACCOUNT_SWITCHED", "IN_APP_ACCOUNT_SWITCH_UI", "WECHAT_ACCOUNT_CHANGED" -> "请切回绑定的主号"
+            "IN_APP_ACCOUNT_SWITCHED", "IN_APP_ACCOUNT_SWITCH_UI", "WECHAT_ACCOUNT_CHANGED", "WECHAT_ACCOUNT_MISMATCH" -> "请切回绑定的主号"
             "WECHAT_ID_UNCONFIGURED" -> "请先绑定主微信"
             "A11Y_DISABLED" -> "请开启无障碍"
             "SCREEN_LOCKED" -> "解锁后重试"
@@ -32,9 +48,9 @@ internal object WeChatUiGuidance {
             "CLONE_WINDOW_FORBIDDEN", "DUAL_APP_CHOOSER_ACTIVE" -> "不支持分身微信"
             "NOT_CONTACT_PROFILE_PAGE" -> "请打开对方资料"
             "CHAT_TITLE_MISMATCH", "NOT_IN_PRIVATE_CHAT", "PRIVATE_CHAT_ANCHOR_MISSING" -> "请打开指定单聊"
-            "CONTACT_SESSION_EXPIRED" -> return VerificationReceipt("核验已过期", "回灵指重新核验")
-            "CONTACT_VERIFICATION_SUPERSEDED" -> return VerificationReceipt("核验已变更", "请按新目标重新核验")
-            "VERIFICATION_NOT_STARTED" -> return VerificationReceipt("未发起核验", "回灵指发起核验")
+            "SESSION_EXPIRED", "CONTACT_SESSION_EXPIRED" -> return VerificationReceipt("核验已过期", "回灵指重新核验")
+            "CONTACT_VERIFICATION_SUPERSEDED", "CONTINUITY_SESSION_SUPERSEDED" -> return VerificationReceipt("核验已变更", "请按新目标重新核验")
+            "VERIFICATION_NOT_STARTED", "CONTINUITY_NOT_STARTED" -> return VerificationReceipt("未发起核验", "回灵指发起核验")
             "GROUP_CHAT_FORBIDDEN" -> "群聊无法核验"
             "OCR_NO_FRAME", "OCR_FRAME_TIMEOUT" -> "未收到共享画面"
             "OCR_FRAME_DECODE_FAILED" -> "画面解码失败"
@@ -43,6 +59,42 @@ internal object WeChatUiGuidance {
         }
         return VerificationReceipt("核验失败", hint)
     }
+
+    fun continuityStageStepName(stage: ContinuityProofStage): String = when (stage) {
+        ContinuityProofStage.NEED_PRIMARY_ME_TAB -> "need_primary_me_tab"
+        ContinuityProofStage.NEED_PRIVATE_CHAT -> "need_private_chat"
+        ContinuityProofStage.NEED_CHAT_INFO -> "need_chat_info"
+        ContinuityProofStage.NEED_CONTACT_PROFILE -> "need_contact_profile"
+        ContinuityProofStage.NEED_RETURN_CHAT_INFO -> "need_return_chat_info"
+        ContinuityProofStage.NEED_RETURN_PRIVATE_CHAT -> "need_return_private_chat"
+        ContinuityProofStage.VERIFIED -> "verified"
+        ContinuityProofStage.INVALIDATED -> "blocked"
+    }
+
+    fun continuityStageReceipt(
+        stage: ContinuityProofStage,
+        code: String = "",
+    ): VerificationReceipt {
+        if (code.isBlank()) {
+            return when (stage) {
+                ContinuityProofStage.NEED_PRIMARY_ME_TAB -> VerificationReceipt("步骤1/6", "打开主微信「我」页点核验")
+                ContinuityProofStage.NEED_PRIVATE_CHAT -> VerificationReceipt("步骤2/6", "打开目标单聊点核验")
+                ContinuityProofStage.NEED_CHAT_INFO -> VerificationReceipt("步骤3/6", "点右上角聊天信息再核验")
+                ContinuityProofStage.NEED_CONTACT_PROFILE -> VerificationReceipt("步骤4/6", "点对方头像进资料页点核验")
+                ContinuityProofStage.NEED_RETURN_CHAT_INFO -> VerificationReceipt("步骤5/6", "返回聊天信息点核验")
+                ContinuityProofStage.NEED_RETURN_PRIVATE_CHAT -> VerificationReceipt("步骤6/6", "退回原私聊点核验完成")
+                ContinuityProofStage.VERIFIED -> VerificationReceipt("已核联系人", "等待服务端确认")
+                ContinuityProofStage.INVALIDATED -> VerificationReceipt("核验已中止", "回灵指重新核验")
+            }
+        }
+        if (stage != ContinuityProofStage.INVALIDATED && code == "NOT_ME_TAB_SCREEN") {
+            return VerificationReceipt("待核我页", "切到主微信「我」页点核验")
+        }
+        return verificationReceipt(continuityStageStepName(stage), code)
+    }
+
+    fun scopedConsentDisclosure(): String =
+        "本次仅选主微信单应用：每次点核验取1帧，最长2分钟，可随时取消"
 
 
     // The floating control has only one short subtitle. Describe the next

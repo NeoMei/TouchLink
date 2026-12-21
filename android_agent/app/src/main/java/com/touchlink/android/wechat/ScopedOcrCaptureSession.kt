@@ -840,6 +840,22 @@ class ScopedOcrCaptureSession internal constructor(
     @Volatile private var backendRegistered = false
     @Volatile private var targetLost = false; @Volatile private var unexpectedResize = false
     private var backend: ScopedProjectionBackend? = null
+    @Volatile private var onClosedListener: ((reasonCode: String) -> Unit)? = null
+    private val closedCallbackDispatched = AtomicBoolean(false)
+
+    internal fun setOnSessionClosedListener(listener: ((reasonCode: String) -> Unit)?) {
+        val reasonToDispatch = synchronized(lock) {
+            onClosedListener = listener
+            if (listener != null && closed && closedCallbackDispatched.compareAndSet(false, true)) {
+                closeReason.ifBlank { "SESSION_CLOSED" }
+            } else {
+                null
+            }
+        }
+        if (reasonToDispatch != null) {
+            listener?.invoke(reasonToDispatch)
+        }
+    }
 
     init {
         if (config.flowId.isBlank() || config.epoch < 0L || config.subscriptionId.isBlank() ||
@@ -869,7 +885,7 @@ class ScopedOcrCaptureSession internal constructor(
                             null
                         }
                     }
-                    toRelease?.release()
+                    finishCloseTransition(toRelease)
                 }
                 override fun onCapturedContentResize(width: Int, height: Int) {
                     val toRelease = synchronized(lock) {
@@ -880,11 +896,11 @@ class ScopedOcrCaptureSession internal constructor(
                         if (width <= 0 || height <= 0 || (prev != 0 && prev != packed)) { unexpectedResize = true; markClosedLocked("UNEXPECTED_CONTENT_RESIZE") }
                         else { if (prev == 0) initialSize.compareAndSet(0, packed); null }
                     }
-                    toRelease?.release()
+                    finishCloseTransition(toRelease)
                 }
                 override fun onStop() {
                     val toRelease = synchronized(lock) { revoked = true; backendRegistered = false; markClosedLocked("PROJECTION_REVOKED") }
-                    toRelease?.release()
+                    finishCloseTransition(toRelease)
                 }
             })
             val releaseEarly = synchronized(lock) { if (closed) created else { backend = created; backendRegistered = true; null } }
@@ -907,7 +923,7 @@ class ScopedOcrCaptureSession internal constructor(
                     else if (runCatching { isDeviceLocked() }.getOrDefault(true)) markClosedLocked("SCREEN_LOCKED") to 0L
                     else { lastObservedElapsedMs = now; null to (expiresElapsedMs - now) }
                 }
-                toRelease?.release()
+                finishCloseTransition(toRelease)
                 if (toRelease == null && remaining > 0L && !closed) scheduleExpiryCheck(remaining)
             }, delayMs.coerceAtLeast(1L), TimeUnit.MILLISECONDS)
         }.getOrNull() ?: return
@@ -917,7 +933,7 @@ class ScopedOcrCaptureSession internal constructor(
 
     fun isActive(): Boolean {
         val (err, toRelease) = synchronized(lock) { abortCodeLocked() }
-        toRelease?.release()
+        finishCloseTransition(toRelease)
         return err == null
     }
     fun hasPositiveScopeProof(): Boolean {
@@ -927,7 +943,7 @@ class ScopedOcrCaptureSession internal constructor(
             val ok = computeContinuousVisibilityProofLocked(activeNow)
             ok to abortRelease
         }
-        toRelease?.release()
+        finishCloseTransition(toRelease)
         return positive
     }
 
@@ -961,7 +977,7 @@ class ScopedOcrCaptureSession internal constructor(
                 continuousSurfaceVisibilityConfirmed = continuousVis,
             ) to abortRelease
         }
-        toRelease?.release()
+        finishCloseTransition(toRelease)
         return signals
     }
 
@@ -978,7 +994,7 @@ class ScopedOcrCaptureSession internal constructor(
             currentVisible &&
             visibilityConfirmedAtNs > 0L
     fun onDeviceScreenLocked() = close("SCREEN_LOCKED")
-    fun onTargetLost() { val b = synchronized(lock) { targetLost = true; markClosedLocked("TARGET_CONTENT_LOST") }; b?.release() }
+    fun onTargetLost() { val b = synchronized(lock) { targetLost = true; markClosedLocked("TARGET_CONTENT_LOST") }; finishCloseTransition(b) }
     fun onSessionContextChanged(flowId: String, epoch: Long, subscriptionId: String, bindingVersion: Int?) {
         if (flowId != config.flowId || epoch != config.epoch || subscriptionId.trim() != config.subscriptionId.trim() || bindingVersion != config.bindingVersion) {
             close("SESSION_CONTEXT_CHANGED")
@@ -995,7 +1011,7 @@ class ScopedOcrCaptureSession internal constructor(
                 currentVisible, resizeCallbacks, captureCount.get(), discardedStaleFramesTotal.get(), positiveProof,
             ) to rel
         }
-        toRelease?.release()
+        finishCloseTransition(toRelease)
         return snap
     }
 
@@ -1034,7 +1050,7 @@ class ScopedOcrCaptureSession internal constructor(
                     else if (!currentVisible) "TARGET_CONTENT_NOT_VISIBLE" else null
                     err to rel
                 }
-                toRelease?.release()
+                finishCloseTransition(toRelease)
                 val err = scopeErr ?: acq.errorCode.ifBlank { "OCR_NO_FRAME" }
                 LocalScreenOcrCapture.logSafeCaptureTelemetry(err, acq.availableFrames, acq.decodedFrames, acq.blankFrames, acq.decodeFailures, revoked)
                 throw LocalScreenOcrCapture.OcrCaptureException(err, acq.reasonZh.ifBlank { "未确认单应用可见或未取得有效微信帧($err)" })
@@ -1056,15 +1072,15 @@ class ScopedOcrCaptureSession internal constructor(
             val (aErr, rel) = abortCodeLocked()
             (aErr ?: if (!promptEvidence.isValidForSession(config)) "SCOPE_APP_SELECTOR_MISSING" else null) to rel
         }
-        toRelease?.release(); if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
+        finishCloseTransition(toRelease); if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
     }
     private fun requirePositiveVisibilityState(prefix: String) {
         val (err, toRelease) = synchronized(lock) { preflightErrorLocked() }
-        toRelease?.release(); if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
+        finishCloseTransition(toRelease); if (err != null) throw LocalScreenOcrCapture.OcrCaptureException(err, "$prefix($err)")
     }
     private fun checkAbortAndRelease(): String? {
         val (err, toRelease) = synchronized(lock) { abortCodeLocked() }
-        toRelease?.release(); return err
+        finishCloseTransition(toRelease); return err
     }
     private fun preflightErrorLocked(): Pair<String?, ScopedProjectionBackend?> {
         val (abortErr, toRelease) = abortCodeLocked()
@@ -1088,9 +1104,25 @@ class ScopedOcrCaptureSession internal constructor(
     }
 
     fun close(reasonCode: String = "SESSION_CLOSED") {
-        val toRelease = synchronized(lock) { markClosedLocked(reasonCode) }; toRelease?.release()
+        val toRelease = synchronized(lock) { markClosedLocked(reasonCode) }
+        finishCloseTransition(toRelease)
     }
     override fun close() = close("SESSION_CLOSED")
+
+    private fun finishCloseTransition(toRelease: ScopedProjectionBackend?) {
+        toRelease?.release()
+        val dispatch = synchronized(lock) {
+            val listener = onClosedListener
+            if (closed && listener != null && closedCallbackDispatched.compareAndSet(false, true)) {
+                listener to closeReason.ifBlank { "SESSION_CLOSED" }
+            } else {
+                null
+            }
+        }
+        dispatch?.let { (listener, reason) ->
+            listener.invoke(reason)
+        }
+    }
     private fun markClosedLocked(reasonCode: String): ScopedProjectionBackend? {
         if (closeReason.isBlank()) closeReason = reasonCode.ifBlank { "SESSION_CLOSED" }
         if (closed) return null
