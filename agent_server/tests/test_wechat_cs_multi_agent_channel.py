@@ -36,6 +36,7 @@ class _SimAndroidWs:
         self.screen = "home"
         self.search_text = ""
         self.draft_text = ""
+        self.post_send_empty_pending = False
         self.sent_bubbles: list[str] = []
         self.rpc_calls: list[dict] = []
 
@@ -86,7 +87,7 @@ class _SimAndroidWs:
         params = frame.get("params") or {}
         action = params.get("action") or {}
         act_type = str(action.get("type") or "")
-        self.rpc_calls.append({"method": method, "action_type": act_type})
+        self.rpc_calls.append({"method": method, "action_type": act_type, "screen": self.screen})
 
         if self.behavior == "fail_action" and method == "action.exec" and act_type == "open_app":
             self._hub.resolve_response(
@@ -104,7 +105,7 @@ class _SimAndroidWs:
 
         if method == "observe.snapshot":
             obs = self._obs()
-            if self.behavior == "empty_post_send" and self.screen == "chat" and not self.draft_text:
+            if self.behavior == "empty_post_send" and self.post_send_empty_pending and self.screen == "chat":
                 obs["nodes"] = []
             self._hub.resolve_response(self._dev, {"jsonrpc": "2.0", "id": frame["id"], "result": {"ok": True, "observation": obs}})
             return
@@ -112,13 +113,16 @@ class _SimAndroidWs:
         if method == "action.exec":
             if act_type == "open_app":
                 self.screen = "home"
+                self.post_send_empty_pending = False
             elif act_type == "tap":
                 x, y = int(action.get("x", 0)), int(action.get("y", 0))
                 if self.screen == "home" and y < 160 and x > 700:
                     self.screen = "search"
                     self.search_text = ""
+                    self.post_send_empty_pending = False
                 elif self.screen == "search" and 180 <= y <= 320:
                     self.screen = "chat"
+                    self.post_send_empty_pending = False
                 elif self.screen == "chat" and y >= 880 and x >= 800:
                     if self.on_tap_send is not None:
                         await self.on_tap_send()
@@ -128,23 +132,27 @@ class _SimAndroidWs:
                             {"jsonrpc": "2.0", "id": frame["id"], "error": {"code": -32010, "message": "Device disconnected mid-send"}},
                         )
                         return
+                    if self.behavior == "empty_post_send":
+                        self.post_send_empty_pending = True
                     if self.behavior != "stuck_input":
                         if self.draft_text:
                             self.sent_bubbles.append(self.draft_text)
                             self.draft_text = ""
             elif act_type == "set_text":
                 txt = str(action.get("text") or "")
+                self.post_send_empty_pending = False
                 if self.screen == "search":
                     self.search_text = txt
                 elif self.screen == "chat":
                     self.draft_text = txt
             elif act_type == "press_back":
                 self.screen = "home"
+                self.post_send_empty_pending = False
 
             res = {"ok": True, "executor_actual": "esp32", "latency_ms": 15}
             if params.get("return_observe"):
                 obs = self._obs()
-                if self.behavior == "empty_post_send" and self.screen == "chat" and not self.draft_text:
+                if self.behavior == "empty_post_send" and self.post_send_empty_pending and self.screen == "chat":
                     obs["nodes"] = []
                 res["observation"] = obs
             self._hub.resolve_response(self._dev, {"jsonrpc": "2.0", "id": frame["id"], "result": res})
@@ -603,7 +611,35 @@ async def test_idempotent_send_unknown_failure_takeover_and_safety_guards(tmp_pa
             st_get = await client.get("/api/v1/services/wechat-cs/channel/messages/idem-unk-1", headers=ch_hdr)
             assert st_get.status_code == 200 and st_get.json()["outbound"]["status"] == "unknown"
 
-            # C. Stuck input -> status == 'failed' (TEXT_STILL_IN_INPUT)
+            # B2. Residual draft after disconnect blocks new send without chat input/tap or re-executing idem-unk-1
+            assert sim_ws.draft_text == "第二条消息"
+            calls_before_draft = len(sim_ws.rpc_calls)
+            bubbles_before_draft = list(sim_ws.sent_bubbles)
+            s_draft = await client.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=ch_hdr,
+                json={"client_request_id": "idem-draft-block-1", "customer_name": "林女士", "reply_text": "草稿存在时不该输入或发送"},
+            )
+            assert s_draft.json()["ok"] is False
+            assert s_draft.json()["outbound"]["status"] == "failed"
+            assert s_draft.json()["error_code"] == "CUSTOMER_INPUT_DRAFT_PRESENT"
+            draft_calls = sim_ws.rpc_calls[calls_before_draft:]
+            assert not any(c["method"] == "action.exec" and c["action_type"] == "set_text" and c["screen"] == "chat" for c in draft_calls)
+            assert not any(c["method"] == "action.exec" and c["action_type"] == "tap" and c["screen"] == "chat" for c in draft_calls)
+            assert sim_ws.sent_bubbles == bubbles_before_draft
+
+            calls_before_unk_replay2 = len(sim_ws.rpc_calls)
+            s_unk_replay2 = await client.post(
+                "/api/v1/services/wechat-cs/channel/messages/send",
+                headers=ch_hdr,
+                json={"client_request_id": "idem-unk-1", "customer_name": "林女士", "reply_text": "第二条消息"},
+            )
+            assert s_unk_replay2.json()["idempotent_replay"] is True
+            assert s_unk_replay2.json()["outbound"]["status"] == "unknown"
+            assert len(sim_ws.rpc_calls) == calls_before_unk_replay2
+
+            # C. Holder actively clears draft -> stuck input -> status == 'failed' (TEXT_STILL_IN_INPUT)
+            sim_ws.draft_text = ""
             sim_ws.behavior = "stuck_input"
             s_stuck = await client.post(
                 "/api/v1/services/wechat-cs/channel/messages/send",
@@ -614,7 +650,10 @@ async def test_idempotent_send_unknown_failure_takeover_and_safety_guards(tmp_pa
             assert s_stuck.json()["outbound"]["status"] == "failed"
             assert s_stuck.json()["error_code"] == "TEXT_STILL_IN_INPUT"
 
-            # D. Empty post-send observation -> status == 'unknown' (POST_SEND_VERIFY_INCONCLUSIVE)
+            # D. Clear stuck residual -> empty post-send observation only after send tap -> status == 'unknown' (POST_SEND_VERIFY_INCONCLUSIVE)
+            sim_ws.draft_text = ""
+            sim_ws.post_send_empty_pending = False
+            calls_before_empty = len(sim_ws.rpc_calls)
             sim_ws.behavior = "empty_post_send"
             s_emp = await client.post(
                 "/api/v1/services/wechat-cs/channel/messages/send",
@@ -623,8 +662,13 @@ async def test_idempotent_send_unknown_failure_takeover_and_safety_guards(tmp_pa
             )
             assert s_emp.json()["outbound"]["status"] == "unknown"
             assert s_emp.json()["error_code"] == "POST_SEND_VERIFY_INCONCLUSIVE"
+            empty_calls = sim_ws.rpc_calls[calls_before_empty:]
+            assert any(c["method"] == "action.exec" and c["action_type"] == "set_text" and c["screen"] == "chat" for c in empty_calls)
+            assert any(c["method"] == "action.exec" and c["action_type"] == "tap" and c["screen"] == "chat" for c in empty_calls)
 
             # E. Human takeover cancels queued outbound messages + release restores sending
+            sim_ws.post_send_empty_pending = False
+            sim_ws.draft_text = ""
             sim_ws.behavior = "normal"
             from app.db.models import WeChatCsOutboundMessage
 

@@ -1793,8 +1793,28 @@ async def test_prepare_clears_stale_verifications_scoped_to_session_and_binding(
 
 
 @pytest.mark.asyncio
-async def test_superseded_contact_verification_keeps_original_ttl_bounds_and_scope():
-    clock = {"now": datetime(2026, 12, 21, 0, 0, 0, tzinfo=timezone.utc)}
+async def test_superseded_contact_verification_keeps_original_ttl_bounds_and_scope(monkeypatch):
+    import app.services.wechat_verified_chat_prepare as prepare_mod
+
+    real_dt = datetime
+    clock = {"now": real_dt(2026, 12, 21, 0, 0, 0, tzinfo=timezone.utc)}
+
+    class _ControlledDateTimeMeta(type):
+        def __instancecheck__(cls, instance):
+            return isinstance(instance, real_dt)
+
+        def __getattr__(cls, name):
+            return getattr(real_dt, name)
+
+    class _ControlledDateTime(metaclass=_ControlledDateTimeMeta):
+        def __new__(cls, *args, **kwargs):
+            return real_dt(*args, **kwargs)
+
+        @staticmethod
+        def now(tz=None):
+            return clock["now"] if tz is None else clock["now"].astimezone(tz)
+
+    monkeypatch.setattr(prepare_mod, "datetime", _ControlledDateTime)
     hub = DeviceWsHub(now_fn=lambda: clock["now"])
     dev_id = "dev-unit-superseded-01"
     sess = await hub.attach(dev_id, _DummyWs())
@@ -1899,6 +1919,42 @@ async def test_superseded_contact_verification_keeps_original_ttl_bounds_and_sco
     clock["now"] = exp3
     assert hub.get_wechat_contact_verification(dev_id, c3, allow_superseded=True) is None
     assert hub.get_wechat_contact_verification(dev_id, c4) is not None
+
+    exp4 = r4["expires_at"]
+    clock["now"] = exp4 - timedelta(seconds=1)
+    before_exp_ok, before_exp_code, _, _ = verify_hub_contact_credential(
+        hub,
+        device_id=dev_id,
+        expected_ws_session_id=sess.ws_session_id,
+        contact_verification_id=c4,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        stable_contact_id="wxid_cust_a",
+        display_name="客户A",
+        role="customer",
+    )
+    assert before_exp_ok is True and before_exp_code == ""
+
+    clock["now"] = exp4
+    exp_ok, exp_code, _, _ = verify_hub_contact_credential(
+        hub,
+        device_id=dev_id,
+        expected_ws_session_id=sess.ws_session_id,
+        contact_verification_id=c4,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        stable_contact_id="wxid_cust_a",
+        display_name="客户A",
+        role="customer",
+    )
+    assert exp_ok is False and exp_code == "CONTACT_VERIFICATION_INVALID"
+    assert hub.get_wechat_contact_verification(dev_id, c4) is None
+
+    renew_after_exp = _rec(dedupe="k4", ttl_sec=60, reuse_on_same_dedupe=True)
+    assert renew_after_exp["contact_verification_id"] != c4
+    assert hub.get_wechat_contact_verification(dev_id, c4, allow_superseded=True) is None
 
     n1 = _rec(contact_id="wxid_cust_rename", display_name="原名", dedupe="n1")["contact_verification_id"]
     n2 = _rec(contact_id="wxid_cust_rename", display_name="原名", dedupe="n2")["contact_verification_id"]
