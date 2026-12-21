@@ -1135,9 +1135,27 @@ class WeChatGuardEngine(
             )
         }
         val cleanTarget = targetDisplayName.trim()
-        val cleanCode = pairingCode.trim().uppercase()
-        val cleanExpectedContactId = expectedStableContactId.trim()
+        val cleanCode = if (role == ContactVerificationRole.MANAGER) pairingCode.trim().uppercase() else ""
+        val cleanExpectedContactId = if (role == ContactVerificationRole.CUSTOMER) expectedStableContactId.trim() else ""
         clearContactVerificationLocked()
+        if (cleanExpectedContactId.isNotEmpty() && !WeChatInAppAccountDetector.isValidFullWechatId(cleanExpectedContactId)) {
+            pendingVerificationFlow = null
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "CONTACT_WECHAT_ID_INVALID",
+                reasonZh = "指定的客户微信号格式无效，请输入完整微信号或留空由私聊与资料页核验",
+            )
+        }
+        if (cleanExpectedContactId.isNotEmpty() && cleanExpectedContactId == boundId) {
+            pendingVerificationFlow = null
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "CONTACT_IS_SELF_ACCOUNT",
+                reasonZh = "不可将客服自身微信号作为客户核验目标",
+            )
+        }
         val flowId = "vf_${nowMs}_${++verificationFlowSeq}_${role.wire}"
         pendingVerificationFlow = PendingVerificationFlow(
             flowId = flowId,
@@ -1194,6 +1212,35 @@ class WeChatGuardEngine(
         if (matchTitle) active else null
     }
 
+    private fun isPendingVerificationFlowExpiredLocked(flow: PendingVerificationFlow, nowMs: Long): Boolean {
+        return nowMs < flow.startedAtMs || (nowMs - flow.startedAtMs) > SERVER_CONTACT_VERIFICATION_TTL_MS
+    }
+
+    private fun matchesPendingFlowForReuseLocked(
+        existing: VerifiedContactSession,
+        flow: PendingVerificationFlow,
+        observedPrimaryWechatId: String,
+    ): Boolean {
+        if (existing.role != flow.role) return false
+        if (existing.primaryWechatId != observedPrimaryWechatId) return false
+        if (existing.serverVerificationId.isBlank()) return false
+        if (flow.expectedStableContactId.isNotBlank() && existing.stableContactId != flow.expectedStableContactId) {
+            return false
+        }
+        if (flow.targetDisplayName.isNotBlank() && !matchesSessionTitle(flow.targetDisplayName, existing)) {
+            return false
+        }
+        if (flow.role == ContactVerificationRole.MANAGER &&
+            flow.pairingCode.isNotBlank() &&
+            existing.pairingCode != flow.pairingCode
+        ) {
+            return false
+        }
+        return existing.subscriptionId.trim() == flow.subscriptionId.trim() &&
+            existing.bindingVersion == flow.bindingVersion &&
+            existing.managedProfileActive == flow.managedProfileActive
+    }
+
     fun stepContactVerification(input: WindowObservationInput): ContactVerificationResult = synchronized(lock) {
         val decision = onWindowObservation(input)
         val flow = pendingVerificationFlow ?: return ContactVerificationResult(
@@ -1202,6 +1249,16 @@ class WeChatGuardEngine(
             errorCode = "VERIFICATION_NOT_STARTED",
             reasonZh = "请先由用户主动启动联系人核验流程",
         )
+        if (isPendingVerificationFlowExpiredLocked(flow, input.nowMs)) {
+            pendingVerificationFlow = null
+            clearContactVerificationLocked()
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "CONTACT_SESSION_EXPIRED",
+                reasonZh = "联系人核验流程已过期，请重新启动核验",
+            )
+        }
 
         if (decision.source == WeChatWindowSource.CLONE_B || input.osWindowUserMatchPrimary == false || WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle)) {
             clearPrimaryVerificationLocked()
@@ -1277,6 +1334,13 @@ class WeChatGuardEngine(
                 )
             }
             val inboundOk = chatAnchor.inboundTexts.isNotEmpty() || notifCode.isNotEmpty() || flow.role == ContactVerificationRole.CUSTOMER
+            val currentSession = verifiedContactSession
+            if (currentSession != null && !matchesPendingFlowForReuseLocked(currentSession, flow, verifiedPrimaryWechatId)) {
+                verifiedContactSession = null
+                verifiedContactsByStableId.clear()
+                verifiedStableContactIdAvailable = false
+                liveReceptionContinuityActive = false
+            }
             pendingVerificationFlow = flow.copy(
                 primaryWechatId = decision.observedWechatId,
                 windowId = input.windowId,
@@ -1285,11 +1349,7 @@ class WeChatGuardEngine(
                 observedPairingCode = resolvedCode,
             )
             val existing = activeVerifiedContactForWindowLocked(input.nowMs, input.windowId, input.nodes)
-            if (existing != null &&
-                existing.role == flow.role &&
-                existing.primaryWechatId == decision.observedWechatId &&
-                existing.serverVerificationId.isNotBlank()
-            ) {
+            if (existing != null && matchesPendingFlowForReuseLocked(existing, flow, decision.observedWechatId)) {
                 pendingVerificationFlow = null
                 return ContactVerificationResult(
                     ok = true,
@@ -1297,6 +1357,12 @@ class WeChatGuardEngine(
                     reasonZh = "已核验同一主微信私聊联系人",
                     session = existing,
                 )
+            }
+            if (existing != null) {
+                verifiedContactSession = null
+                verifiedContactsByStableId.clear()
+                verifiedStableContactIdAvailable = false
+                liveReceptionContinuityActive = false
             }
             return ContactVerificationResult(
                 ok = false,
@@ -1350,6 +1416,16 @@ class WeChatGuardEngine(
             errorCode = "VERIFICATION_NOT_STARTED",
             reasonZh = "请先由用户主动启动联系人核验流程",
         )
+        if (isPendingVerificationFlowExpiredLocked(flow, input.nowMs)) {
+            pendingVerificationFlow = null
+            clearContactVerificationLocked()
+            return ContactVerificationResult(
+                ok = false,
+                step = "blocked",
+                errorCode = "CONTACT_SESSION_EXPIRED",
+                reasonZh = "联系人核验流程已过期，请重新启动核验",
+            )
+        }
         if (!explicitOneTimeUserConsent) {
             return ContactVerificationResult(
                 ok = false,
@@ -1549,6 +1625,13 @@ class WeChatGuardEngine(
                 )
             }
             val inboundOk = chatAnchor.inboundTexts.isNotEmpty() || notifCode.isNotEmpty() || flow.role == ContactVerificationRole.CUSTOMER
+            val currentSession = verifiedContactSession
+            if (currentSession != null && !matchesPendingFlowForReuseLocked(currentSession, flow, verifiedPrimaryWechatId)) {
+                verifiedContactSession = null
+                verifiedContactsByStableId.clear()
+                verifiedStableContactIdAvailable = false
+                liveReceptionContinuityActive = false
+            }
             pendingVerificationFlow = flow.copy(
                 primaryWechatId = verifiedPrimaryWechatId,
                 windowId = input.windowId,

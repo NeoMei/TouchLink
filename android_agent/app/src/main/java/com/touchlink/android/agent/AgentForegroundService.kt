@@ -48,6 +48,7 @@ import com.touchlink.android.wechat.WeChatPrivateChatPreparer
 import com.touchlink.android.wechat.LocalScreenOcrCapture
 import com.touchlink.android.wechat.OneShotOcrConsentActivity
 import com.touchlink.android.wechat.WeChatChatBackfillVerifier
+import com.touchlink.android.wechat.WeChatContactVerifyTargetHelper
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import com.touchlink.android.wechat.WeChatUiGuidance
@@ -79,6 +80,7 @@ class AgentForegroundService : Service() {
         const val ACTION_RETRY_LIVE_RECEPTION = "com.touchlink.android.ACTION_RETRY_LIVE_RECEPTION"
         const val EXTRA_VERIFY_ROLE = "verify_role"
         const val EXTRA_VERIFY_TARGET = "verify_target"
+        const val EXTRA_VERIFY_EXPECTED_STABLE_ID = "verify_expected_stable_id"
         const val EXTRA_VERIFY_PAIRING_CODE = "verify_pairing_code"
 
         // Local standalone hybrid agent mode (supports zero-prompt A11y + optional ESP32 or MediaProjection fallback)
@@ -163,7 +165,11 @@ class AgentForegroundService : Service() {
                 )
                 launchUserConsentedOneShotOcr(
                     ocrMode = mode,
-                    targetCustomer = cur.wechatBackfillTargetCustomer,
+                    targetCustomer = WeChatContactVerifyTargetHelper.ocrTargetForMode(
+                        ocrMode = mode,
+                        explicitExtraTarget = "",
+                        persistedBackfillTarget = cur.wechatBackfillTargetCustomer,
+                    ),
                 )
             },
             onTapContactVerify = {
@@ -520,8 +526,11 @@ class AgentForegroundService : Service() {
         }
         val settings = SettingsStore(this).load()
         WeChatIsolationController.syncSettings(settings)
-        val targetCustomer = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_TARGET_CUSTOMER).orEmpty()
-            .trim().ifBlank { settings.wechatBackfillTargetCustomer.trim() }
+        val targetCustomer = WeChatContactVerifyTargetHelper.ocrTargetForMode(
+            ocrMode = ocrMode,
+            explicitExtraTarget = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_TARGET_CUSTOMER),
+            persistedBackfillTarget = settings.wechatBackfillTargetCustomer,
+        )
         val expectedWechatId = WeChatIsolationController.effectiveBoundWechatId(settings)
 
         // Android 14+ requires FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION before getMediaProjection()
@@ -630,7 +639,7 @@ class AgentForegroundService : Service() {
                     if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
                         WeChatIsolationController.engine.startContactVerificationFlow(
                             role = ContactVerificationRole.CUSTOMER,
-                            targetDisplayName = targetCustomer,
+                            targetDisplayName = "",
                         )
                     }
                     val windowInput = com.touchlink.android.wechat.WindowObservationInput(
@@ -831,28 +840,27 @@ class AgentForegroundService : Service() {
         val settings = SettingsStore(this).load()
         WeChatIsolationController.syncSettings(settings)
         WeChatIsolationController.refreshSystemProbe(this)
-        val roleRaw = intent.getStringExtra(EXTRA_VERIFY_ROLE).orEmpty().trim().lowercase()
-        val role = if (roleRaw == ContactVerificationRole.MANAGER.wire) {
-            ContactVerificationRole.MANAGER
-        } else {
-            ContactVerificationRole.CUSTOMER
-        }
-        val target = intent.getStringExtra(EXTRA_VERIFY_TARGET).orEmpty().trim()
-        val pairingCode = intent.getStringExtra(EXTRA_VERIFY_PAIRING_CODE).orEmpty().trim()
+        val launchSpec = WeChatContactVerifyTargetHelper.fromIntentExtras(
+            roleWire = intent.getStringExtra(EXTRA_VERIFY_ROLE),
+            targetDisplayName = intent.getStringExtra(EXTRA_VERIFY_TARGET),
+            expectedStableContactId = intent.getStringExtra(EXTRA_VERIFY_EXPECTED_STABLE_ID),
+            pairingCode = intent.getStringExtra(EXTRA_VERIFY_PAIRING_CODE),
+        )
         val res = WeChatIsolationController.engine.startContactVerificationFlow(
-            role = role,
-            targetDisplayName = target,
-            pairingCode = pairingCode,
+            role = launchSpec.role,
+            targetDisplayName = launchSpec.targetDisplayName,
+            pairingCode = launchSpec.pairingCode,
+            expectedStableContactId = launchSpec.expectedStableContactId,
         )
         WeChatIsolationController.updateContactRuntimeState(res)
         startInForeground(
             content = if (AgentRuntime.remoteActive.value) "Server 托管 + 联系人核验就绪" else "微信联系人核验就绪",
             withMediaProjection = capture.isActive(),
         )
-        val label = if (role == ContactVerificationRole.MANAGER) "核验经理" else "核验客户"
+        val label = if (launchSpec.role == ContactVerificationRole.MANAGER) "核验经理" else "核验客户"
         val render = overlayCoordinator.onReceptionUpdate(
             title = label,
-            subtitle = WeChatPrivacySanitizer.redactStrictWeChatMessage(res.reasonZh).take(36),
+            subtitle = WeChatUiGuidance.verificationPrompt(res),
             showBackfillActions = true,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
             isShow = true,
@@ -894,7 +902,7 @@ class AgentForegroundService : Service() {
             if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
                 val start = WeChatIsolationController.engine.startContactVerificationFlow(
                     role = ContactVerificationRole.CUSTOMER,
-                    targetDisplayName = settings.wechatBackfillTargetCustomer.trim(),
+                    targetDisplayName = "",
                 )
                 if (start.step == "blocked") {
                     WeChatIsolationController.updateContactRuntimeState(start)
@@ -910,7 +918,7 @@ class AgentForegroundService : Service() {
             val promptMsg = "请确认单次识别"
             AgentRuntime.setWechatContactVerifyStatus(promptMsg)
             reportVerifyOverlay(promptMsg)
-            launchUserConsentedOneShotOcr("verify_step", settings.wechatBackfillTargetCustomer.trim())
+            launchUserConsentedOneShotOcr("verify_step", "")
         }
     }
 
@@ -1044,7 +1052,7 @@ class AgentForegroundService : Service() {
             )
             AgentRuntime.setWechatLiveState(waitMsg)
             reportLiveOverlay(waitMsg)
-            launchUserConsentedOneShotOcr("live_baseline", settings.wechatBackfillTargetCustomer.trim())
+            launchUserConsentedOneShotOcr("live_baseline", "")
         }
     }
 

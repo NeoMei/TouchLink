@@ -13,6 +13,9 @@ internal object WeChatUiGuidance {
         "IN_APP_ACCOUNT_SWITCHED", "WECHAT_ACCOUNT_CHANGED" -> "请切回绑定的主号"
         "CHAT_TITLE_MISMATCH" -> "请打开指定私聊"
         "NOT_CONTACT_PROFILE_PAGE" -> "请打开对方资料"
+        "CONTACT_WECHAT_ID_MISMATCH" -> "资料页微信号与目标不一致"
+        "CONTACT_WECHAT_ID_INVALID" -> "目标微信号格式无效"
+        "CONTACT_IS_SELF_ACCOUNT" -> "不可核验客服自身微信号"
         "WECHAT_ID_UNCONFIGURED" -> "请先绑定主微信"
         "" -> when (result.step) {
             "need_private_chat" -> "已核主号，去私聊核验"

@@ -112,6 +112,7 @@ import com.touchlink.android.ui.fmtYuan
 import com.touchlink.android.ui.parseProvisionQr
 import com.touchlink.android.wechat.LiveReceptionStatus
 import com.touchlink.android.wechat.OneShotOcrConsentActivity
+import com.touchlink.android.wechat.WeChatContactVerifyTargetHelper
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatNotificationListenerService
 import com.touchlink.android.wechat.WeChatPrivacySanitizer
@@ -487,8 +488,25 @@ private fun MainScreen(
     var csDualSameDevice by remember { mutableStateOf(currentSettings.wechatDualModeSameDevice) }
     var backfillTargetCustomer by remember { mutableStateOf(currentSettings.wechatBackfillTargetCustomer) }
     var verifyContactRole by remember { mutableStateOf("customer") }
+    var verifyCustomerWechatId by remember { mutableStateOf("") }
     var verifyPairingCode by remember { mutableStateOf("") }
     var csBindingBusy by remember { mutableStateOf(false) }
+
+    fun launchContactVerificationOverlay() {
+        val launchSpec = WeChatContactVerifyTargetHelper.buildLaunchSpec(
+            roleWire = verifyContactRole,
+            customerWechatId = verifyCustomerWechatId,
+            pairingCode = verifyPairingCode,
+        )
+        val svc = Intent(context, AgentForegroundService::class.java).apply {
+            action = AgentForegroundService.ACTION_START_CONTACT_VERIFY
+            putExtra(AgentForegroundService.EXTRA_VERIFY_ROLE, launchSpec.role.wire)
+            putExtra(AgentForegroundService.EXTRA_VERIFY_TARGET, launchSpec.targetDisplayName)
+            putExtra(AgentForegroundService.EXTRA_VERIFY_EXPECTED_STABLE_ID, launchSpec.expectedStableContactId)
+            putExtra(AgentForegroundService.EXTRA_VERIFY_PAIRING_CODE, launchSpec.pairingCode)
+        }
+        ContextCompat.startForegroundService(context, svc)
+    }
 
     fun persistWeChatConfig(
         name: String = csWechatName,
@@ -527,6 +545,8 @@ private fun MainScreen(
         csWechatName = cleared.wechatCsBoundName
         csWechatId = cleared.wechatCsBoundId
         csCloneSlot = cleared.wechatCsCloneSlot
+        verifyCustomerWechatId = ""
+        verifyPairingCode = ""
     }
 
     fun handlePlatformError(prefix: String, err: Throwable) {
@@ -826,13 +846,7 @@ private fun MainScreen(
                                         !a11yConnected -> onOpenA11ySettings()
                                         !canOverlay -> onRequestOverlay()
                                         !wechatPrimaryVerified -> {
-                                            val svc = Intent(context, AgentForegroundService::class.java).apply {
-                                                action = AgentForegroundService.ACTION_START_CONTACT_VERIFY
-                                                putExtra(AgentForegroundService.EXTRA_VERIFY_ROLE, verifyContactRole)
-                                                putExtra(AgentForegroundService.EXTRA_VERIFY_TARGET, backfillTargetCustomer.trim())
-                                                putExtra(AgentForegroundService.EXTRA_VERIFY_PAIRING_CODE, verifyPairingCode.trim())
-                                            }
-                                            ContextCompat.startForegroundService(context, svc)
+                                            launchContactVerificationOverlay()
                                             bannerMsg = WeChatUiGuidance.managedGoVerifyBannerPrompt()
                                         }
                                         else -> selectedTab = 3
@@ -1419,12 +1433,34 @@ private fun MainScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(
                             selected = verifyContactRole == "customer",
-                            onClick = { verifyContactRole = "customer" },
+                            onClick = {
+                                if (verifyContactRole != "customer") {
+                                    val next = WeChatContactVerifyTargetHelper.switchRole(
+                                        nextRoleWire = "customer",
+                                        customerWechatId = verifyCustomerWechatId,
+                                        pairingCode = verifyPairingCode,
+                                    )
+                                    verifyContactRole = next.role.wire
+                                    verifyCustomerWechatId = next.customerWechatId
+                                    verifyPairingCode = next.pairingCode
+                                }
+                            },
                             label = { Text("客户会话", fontSize = 11.5.sp) },
                         )
                         FilterChip(
                             selected = verifyContactRole == "manager",
-                            onClick = { verifyContactRole = "manager" },
+                            onClick = {
+                                if (verifyContactRole != "manager") {
+                                    val next = WeChatContactVerifyTargetHelper.switchRole(
+                                        nextRoleWire = "manager",
+                                        customerWechatId = verifyCustomerWechatId,
+                                        pairingCode = verifyPairingCode,
+                                    )
+                                    verifyContactRole = next.role.wire
+                                    verifyCustomerWechatId = next.customerWechatId
+                                    verifyPairingCode = next.pairingCode
+                                }
+                            },
                             label = { Text("经理会话", fontSize = 11.5.sp) },
                         )
                     }
@@ -1433,6 +1469,15 @@ private fun MainScreen(
                             value = verifyPairingCode,
                             onValueChange = { verifyPairingCode = it },
                             label = { Text("经理配对码（与经理私聊收到的配对码核对）") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = verifyCustomerWechatId,
+                            onValueChange = { verifyCustomerWechatId = it },
+                            label = { Text("客户微信号（选填）") },
                             singleLine = true,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth(),
@@ -1446,13 +1491,7 @@ private fun MainScreen(
                                 onRequestOverlay()
                                 return@Button
                             }
-                            val svc = Intent(context, AgentForegroundService::class.java).apply {
-                                action = AgentForegroundService.ACTION_START_CONTACT_VERIFY
-                                putExtra(AgentForegroundService.EXTRA_VERIFY_ROLE, verifyContactRole)
-                                putExtra(AgentForegroundService.EXTRA_VERIFY_TARGET, backfillTargetCustomer.trim())
-                                putExtra(AgentForegroundService.EXTRA_VERIFY_PAIRING_CODE, verifyPairingCode.trim())
-                            }
-                            ContextCompat.startForegroundService(context, svc)
+                            launchContactVerificationOverlay()
                             bannerMsg = WeChatUiGuidance.contactVerifyBannerPrompt()
                         },
                         enabled = effectiveCsWechatId.isNotBlank() && a11yConnected,

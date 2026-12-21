@@ -403,6 +403,9 @@ class FloatingOverlayCoordinator {
             "OCR_TEXT_EMPTY" to "画面识别失败，请重试",
             "WECHAT_ID_UNCONFIGURED" to "请先完善绑定配置",
             "TARGET_CUSTOMER_REQUIRED" to "请先完善绑定配置",
+            "CONTACT_WECHAT_ID_MISMATCH" to "资料页微信号与目标不一致",
+            "CONTACT_WECHAT_ID_INVALID" to "目标微信号格式无效",
+            "CONTACT_IS_SELF_ACCOUNT" to "不可核验客服自身微信号",
         )
 
         private val STACK_FRAME_REGEX = Regex("\\s+at\\s+[A-Za-z0-9_.$]+\\([^)]*\\).*", RegexOption.DOT_MATCHES_ALL)
