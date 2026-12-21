@@ -252,21 +252,6 @@ class AgentAccessibilityService : AccessibilityService() {
         eventListener?.invoke("A11Y_STATE_CHANGED", JSONObject().put("enabled", true))
     }
 
-    @Volatile
-    private var observedConsentOverlayPkg: String = ""
-
-    @Volatile
-    private var observedConsentOverlayActivity: String = ""
-
-    @Volatile
-    private var observedConsentOverlayWindowId: Int = -1
-
-    private fun clearObservedConsentOverlay() {
-        observedConsentOverlayPkg = ""
-        observedConsentOverlayActivity = ""
-        observedConsentOverlayWindowId = -1
-    }
-
     // An OEM can expose the permission prompt as a plain Dialog with no title.
     // Only look for SystemUI's own share controls in that exact event window.
     // Never traverse the underlying app or read the dialog's labels.
@@ -304,14 +289,6 @@ class AgentAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
         if (pkg == OWN_PACKAGE) {
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                val cls = event.className?.toString().orEmpty()
-                if (cls == WeChatInAppAccountDetector.ONE_SHOT_OCR_CONSENT_ACTIVITY && event.windowId > 0) {
-                    observedConsentOverlayPkg = OWN_PACKAGE
-                    observedConsentOverlayActivity = cls
-                    observedConsentOverlayWindowId = event.windowId
-                } else if (!cls.startsWith("android.widget.") && !cls.startsWith("android.view.")) {
-                    clearObservedConsentOverlay()
-                }
                 dispatchOwnPackageWindowStateChanged(
                     cls = event.className?.toString().orEmpty(),
                     windowId = event.windowId,
@@ -386,24 +363,6 @@ class AgentAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 lastEventTimeMs = now
                 val cls = event.className?.toString().orEmpty()
-                val isNonViewClass = cls.isNotBlank() &&
-                    !cls.startsWith("android.widget.") &&
-                    !cls.startsWith("android.view.") &&
-                    !cls.startsWith("androidx.")
-                if (pkg == "com.android.systemui" &&
-                    WeChatIsolationController.engine.hasActiveOcrConsentSuspension(now) &&
-                    isNonViewClass &&
-                    event.windowId > 0 &&
-                    !WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(cls, "")
-                ) {
-                    observedConsentOverlayPkg = "com.android.systemui"
-                    observedConsentOverlayActivity = cls
-                    observedConsentOverlayWindowId = event.windowId
-                } else if (!WeChatIsolationController.engine.hasActiveOcrConsentSuspension(now) ||
-                    (pkg != "com.android.systemui" && !WeChatInAppAccountDetector.isWeChatPackage(pkg) && isNonViewClass)
-                ) {
-                    clearObservedConsentOverlay()
-                }
                 val visibleMetas = getVisibleAppWindowMetas()
                 val hasWeChatVisible = WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
                     visibleMetas.any {
@@ -1260,18 +1219,9 @@ class AgentAccessibilityService : AccessibilityService() {
                 null
             }
             if (WeChatIsolationController.engine.hasActiveOcrConsentSuspension(nowMs) && overlayMeta != null) {
-                val cachedOverlayAct = if (
-                    overlayMeta.pkg == observedConsentOverlayPkg &&
-                    overlayMeta.windowId > 0 &&
-                    overlayMeta.windowId == observedConsentOverlayWindowId
-                ) {
-                    observedConsentOverlayActivity
-                } else {
-                    ""
-                }
                 val windowInput = WindowObservationInput(
                     pkg = overlayMeta.pkg,
-                    activity = cachedOverlayAct,
+                    activity = "",
                     windowTitle = overlayMeta.windowTitle,
                     windowId = overlayMeta.windowId,
                     nodeCount = 0,

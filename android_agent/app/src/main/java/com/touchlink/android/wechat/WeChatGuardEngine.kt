@@ -1328,6 +1328,13 @@ class WeChatGuardEngine(
                     cur.rootReadable &&
                     cur.pkg == expectedOverlayPkg
             }
+        val activeOwnBridgePresentInVisible = own && effectiveEventId > 0 &&
+            visible.any { cur ->
+                cur.windowId == effectiveEventId &&
+                    cur.rootReadable &&
+                    cur.pkg == WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE &&
+                    (cur.isFocused || cur.isActive)
+            }
         val valid = visible.size <= 4 && visible.distinctBy { it.windowId }.size == visible.size &&
             visible.all { w ->
                 w.windowId > 0 && !isWindowCloneSignal(w) && when {
@@ -1351,8 +1358,16 @@ class WeChatGuardEngine(
                             !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(w.windowTitle)
                     }
                     w.pkg == "com.android.systemui" && w.rootReadable -> {
-                        ((system && w.windowId == effectiveEventId) || w.windowId in snap.confirmedProjectionWindowIds) &&
+                        val matchesActiveSystem = system &&
                             w.windowId != expected &&
+                            (w.windowId == effectiveEventId || w.windowId in snap.confirmedProjectionWindowIds)
+                        val isClosingConfirmedSelectorOverOwn = !system &&
+                            activeOwnBridgePresentInVisible &&
+                            w.windowId != expected &&
+                            w.windowId in snap.confirmedProjectionWindowIds &&
+                            !w.isActive &&
+                            !w.isFocused
+                        (matchesActiveSystem || isClosingConfirmedSelectorOverOwn) &&
                             !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(w.windowTitle) &&
                             !WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = w.windowTitle)
                     }

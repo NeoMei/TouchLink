@@ -1502,11 +1502,70 @@ class WeChatConsentProgressTest {
         )
         assertTrue(guard.hasActiveOcrConsentSuspension(57_050L))
 
-        // Negative control: an UNREGISTERED SystemUI window alongside resuming bridge(24) MUST STILL fail closed.
-        val bogusSysGuard = WeChatGuardEngine(guard.getConfig())
-        bogusSysGuard.updateProfileProbe(ProfileProbeSnapshot(cloneProfileDetected = true))
-        bogusSysGuard.beginOcrConsentSuspension(23, 45_000L)
-        assertFalse(bogusSysGuard.hasActiveOcrConsentSuspension(45_010L)) // no primary in bogusSysGuard -> stays strict
+        // Strict projection signal boundary: titles alone or generic AppSelector/file-picker MUST stay rejected.
+        assertFalse(
+            WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                pkg = "com.android.systemui",
+                activity = "",
+                windowTitle = "录屏已停止",
+                projectionControlsPresent = false,
+            )
+        )
+        assertFalse(
+            WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                pkg = "com.android.systemui",
+                activity = "",
+                windowTitle = "单个应用的通知",
+                projectionControlsPresent = false,
+            )
+        )
+        assertFalse(
+            WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                pkg = "com.android.systemui",
+                activity = "",
+                windowTitle = "Single app battery usage",
+                projectionControlsPresent = false,
+            )
+        )
+        assertFalse(
+            WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                pkg = "com.android.systemui",
+                activity = "com.example.AppSelectorActivity",
+                windowTitle = "选择单个应用来接收文件",
+                projectionControlsPresent = false,
+            )
+        )
+
+        // Strict overlap matrix: ONLY clean & closing-selector (not active, not focused) with active/focused own bridge restore!
+        for (kind in listOf("clean", "closing", "active", "focused", "absent", "bridgeUnfocused", "unregistered", "changed", "multiple", "clone")) {
+            val g = openPicker(noteActivity = true)
+            val bridgeMeta = VisibleWindowMeta(
+                pkg = "com.touchlink.android",
+                windowId = 24,
+                isActive = kind != "bridgeUnfocused",
+                isFocused = kind != "bridgeUnfocused",
+                rootReadable = true,
+            )
+            val selMeta = VisibleWindowMeta(
+                pkg = "com.android.systemui",
+                windowId = if (kind == "unregistered") 85 else 27,
+                isActive = kind == "active",
+                isFocused = kind == "focused",
+                windowTitle = if (kind == "clone") "微信分身" else "",
+                rootReadable = true,
+            )
+            val vis = when (kind) {
+                "clean" -> listOf(bridgeMeta, wechat)
+                "absent" -> listOf(selMeta, wechat)
+                "changed" -> listOf(bridgeMeta, selMeta, wechat.copy(windowId = 45))
+                "multiple" -> listOf(bridgeMeta, selMeta, wechat, wechat.copy(windowId = 45))
+                else -> listOf(bridgeMeta, selMeta, wechat)
+            }
+            g.onForegroundOrWindowChanged(bridge.pkg, bridge.activity, 24, 15_000L, "", vis)
+            g.onWindowObservation(returning.copy(nowMs = 15_050L))
+            val res = g.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, true, 15_100L, listOf(wechat))
+            assertEquals("overlap mismatch for $kind", kind == "clean" || kind == "closing", res)
+        }
 
         // Return to the same primary WeChat window (23, empty a11y nodes), then restore & verify LIVE_GUARD + contact intact!
         guard.onWindowObservation(returning.copy(nowMs = 57_200L))
