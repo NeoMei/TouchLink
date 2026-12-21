@@ -1587,12 +1587,25 @@ object WeChatChatBackfillVerifier {
         return significantComponents == 1
     }
 
+    internal data class ProfileTitleIconSplitResult(
+        val nameCandidate: ProfileInkStripCandidate,
+        val iconBoundsNorm: IntArray,
+    )
+
     internal fun detectProfileTitleIconSplitFromPixels(
         blocks: List<OcrLineBlock>,
         widthPx: Int,
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
-    ): ProfileInkStripCandidate? {
+    ): ProfileInkStripCandidate? =
+        detectProfileTitleIconCandidateFromPixels(blocks, widthPx, heightPx, pixelReader)?.nameCandidate
+
+    internal fun detectProfileTitleIconCandidateFromPixels(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): ProfileTitleIconSplitResult? {
         if (widthPx < 64 || heightPx < 64) return null
         val primaryTitle = extractUpperProfileTitleBlock(blocks) ?: return null
         val b = primaryTitle.boundsNorm
@@ -1782,6 +1795,13 @@ object WeChatChatBackfillVerifier {
             pxToNormCeil(nameMaxY + 1, heightPx),
         ) ?: return null
 
+        val iconBoundsNorm = clampNormalizedRect(
+            pxToNormFloor(iconMinX, widthPx),
+            pxToNormFloor(iconMinY, heightPx),
+            pxToNormCeil(iconMaxX + 1, widthPx),
+            pxToNormCeil(iconMaxY + 1, heightPx),
+        ) ?: return null
+
         val gutterWallPx = (iconMinX - maxOf(2, gapPx / 4)).coerceAtLeast(nameMaxX + 1)
         val safeLeftNorm = pxToNormFloor((anchorLeftPx - leftSlackPx).coerceAtLeast(0), widthPx)
         val safeTopNorm = pxToNormFloor(bandTopPx, heightPx)
@@ -1794,41 +1814,42 @@ object WeChatChatBackfillVerifier {
             safeBotNorm,
         ) ?: tightNorm
 
-        return ProfileInkStripCandidate(
-            tightBoundsNorm = tightNorm,
-            safeClampNorm = safeClamp,
+        return ProfileTitleIconSplitResult(
+            nameCandidate = ProfileInkStripCandidate(
+                tightBoundsNorm = tightNorm,
+                safeClampNorm = safeClamp,
+            ),
+            iconBoundsNorm = iconBoundsNorm,
         )
     }
 
-    private fun normalizeTitleCharsForOverlap(raw: String): String =
-        buildString {
-            for (ch in raw.trim()) {
-                if (ch.isLetterOrDigit()) append(ch)
-            }
-        }
+    private val DECORATIVE_ICON_SINGLE_CHAR_ARTIFACTS = setOf('O', 'o', '0', 'Q', 'q', '♂', '♀')
 
-    private fun isRecheckedTitleConsistentWithPrimary(primaryTitle: OcrLineBlock, cleanTitle: String): Boolean {
+    // Rejects all generic fuzzy matching (substring, subsequence, punctuation stripping, or arbitrary prefixes/suffixes).
+    // High-confidence mismatch is allowed ONLY when primary bounds literally spanned the separated decorative icon AND
+    // the primary text is (cleanTitle + a single trailing character from the explicit gender-icon artifact set).
+    private fun isRecheckedTitleConsistentWithPrimary(
+        primaryTitle: OcrLineBlock,
+        cleanTitle: String,
+        iconBoundsNorm: IntArray,
+    ): Boolean {
+        val clean = cleanTitle.trim()
+        if (clean.isEmpty()) return false
         if (!hasValidHighConfidence(primaryTitle.confidence)) return true
-        val normPrimary = normalizeTitleCharsForOverlap(primaryTitle.text)
-        val normClean = normalizeTitleCharsForOverlap(cleanTitle)
-        if (normClean.isEmpty()) return false
-        if (normPrimary.isEmpty()) return true
-        if (normPrimary == normClean) return true
-        // Icon char pollution at trailing/leading edge of clean name (e.g. "林女士Q" / "林女士1" -> "林女士").
-        if (normPrimary.startsWith(normClean) && normPrimary.length - normClean.length <= 2) return true
-        // Dropped-char recovery by icon-free re-read (e.g. "林" / "林女" -> "林女士").
-        if (normClean.contains(normPrimary)) return true
-        // Ordered shared glyph overlap (covers combined edge drop + trailing icon artifact, rejects unrelated names).
-        var cleanIdx = 0
-        var matched = 0
-        for (ch in normPrimary) {
-            val foundAt = normClean.indexOf(ch, startIndex = cleanIdx)
-            if (foundAt >= 0) {
-                matched++
-                cleanIdx = foundAt + 1
-            }
-        }
-        return matched >= minOf(2, normClean.length)
+        val primary = primaryTitle.text.trim()
+        if (primary == clean) return true
+
+        if (primaryTitle.boundsNorm.size != 4 || iconBoundsNorm.size != 4) return false
+        val iconWNorm = (iconBoundsNorm[2] - iconBoundsNorm[0]).coerceAtLeast(1)
+        val iconCoveredMinX = iconBoundsNorm[0] + maxOf(1, iconWNorm / 2)
+        val primaryCoversIcon = primaryTitle.boundsNorm[2] >= iconCoveredMinX &&
+            primaryTitle.boundsNorm[0] <= iconBoundsNorm[0] &&
+            primaryTitle.boundsNorm[1] <= iconBoundsNorm[3] &&
+            primaryTitle.boundsNorm[3] >= iconBoundsNorm[1]
+        if (!primaryCoversIcon) return false
+        if (!primary.startsWith(clean)) return false
+        val suffix = primary.substring(clean.length).trim()
+        return suffix.length == 1 && suffix[0] in DECORATIVE_ICON_SINGLE_CHAR_ARTIFACTS
     }
 
     // Re-read only the icon-free neutral display-name ink box on verified Contact Profile pages
@@ -1842,9 +1863,9 @@ object WeChatChatBackfillVerifier {
     ): List<OcrLineBlock> {
         if (!shouldRunProfileTitleRecheckAfterSegmentation(blocks)) return blocks
         val primaryTitle = extractUpperProfileTitleBlock(blocks) ?: return blocks
-        val cleanCandidate = detectProfileTitleIconSplitFromPixels(blocks, widthPx, heightPx, pixelReader)
+        val iconSplit = detectProfileTitleIconCandidateFromPixels(blocks, widthPx, heightPx, pixelReader)
             ?: return blocks
-        val variants = buildSmallProfilePaddingVariants(cleanCandidate)
+        val variants = buildSmallProfilePaddingVariants(iconSplit.nameCandidate)
         if (variants.isEmpty()) {
             return blocks.map {
                 if (it === primaryTitle) it.copy(profileTitleRecheckState = ProfileTitleRecheckState.RECHECK_FAILED.name) else it
@@ -1917,7 +1938,7 @@ object WeChatChatBackfillVerifier {
         if (cleanTitle.isEmpty() || !hasValidHighConfidence(agreedReads.minOf { it.second })) {
             return updateTitleState(ProfileTitleRecheckState.RECHECK_FAILED)
         }
-        if (!isRecheckedTitleConsistentWithPrimary(primaryTitle, cleanTitle)) {
+        if (!isRecheckedTitleConsistentWithPrimary(primaryTitle, cleanTitle, iconSplit.iconBoundsNorm)) {
             return updateTitleState(ProfileTitleRecheckState.TITLE_CONFLICT)
         }
         return updateTitleState(ProfileTitleRecheckState.CONFIRMED, cleanTitle = cleanTitle)
@@ -2309,7 +2330,7 @@ object WeChatChatBackfillVerifier {
 
         return extractedBands
             .sortedWith(compareBy<ExtractedBand>({ bandPriority(it) }, { it.tightNorm[1] }))
-            .take(8)
+            .take(6)
             .map { band ->
                 val midUpNorm = pxToNormFloor((band.topPx + band.prevBandBottomPx) / 2, heightPx)
                 val midDownNorm = pxToNormCeil((band.bottomPxExcl + band.nextBandTopPx + 1) / 2, heightPx)

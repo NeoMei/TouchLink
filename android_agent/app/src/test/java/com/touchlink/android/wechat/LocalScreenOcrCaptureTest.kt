@@ -1917,12 +1917,12 @@ class LocalScreenOcrCaptureTest {
         val positiveScenarios = listOf(
             // Exact 1080x2376 measured geometry with trailing icon junk in MLKit ("林女士Q")
             TitleScenario(1080, 2376, dark = false, kind = "GENDER_BLUE", primaryText = "林女士Q", primaryConf = 0.99f),
-            // Exact 1080x2376 measured geometry with dropped char in MLKit ("林")
+            // Exact 1080x2376 measured geometry with low-confidence dropped char in MLKit ("林")
             TitleScenario(1080, 2376, dark = false, kind = "GENDER_BLUE", primaryText = "林", primaryConf = 0.65f),
             // Dark mode 1440x3168 pink female icon with icon junk
             TitleScenario(1440, 3168, dark = true, kind = "GENDER_PINK", primaryText = "林女士♀", primaryConf = 0.98f),
-            // 720x1584 compact screen
-            TitleScenario(720, 1584, dark = false, kind = "GENDER_BLUE", primaryText = "林女", primaryConf = 0.96f),
+            // 720x1584 compact screen with low-confidence dropped char ("林女")
+            TitleScenario(720, 1584, dark = false, kind = "GENDER_BLUE", primaryText = "林女", primaryConf = 0.65f),
         )
 
         for (sc in positiveScenarios) {
@@ -2136,5 +2136,131 @@ class LocalScreenOcrCaptureTest {
             verifier.resolveProfileTitleRecheckState(unrelatedConflict),
         )
         assertFalse(verifier.detectContactProfileFromOcr(unrelatedConflict, "qa_primary").found)
+
+        // 4. Reject all fuzzy/generic matches on high-confidence primary titles:
+        //    "样例男" (non-artifact trailing CJK), middle diff ("张四明" vs "张五明" with shared subsequence),
+        //    same subsequence ("张三甲" vs "张三乙"), leading/trailing extra chars, high-conf incomplete ("林女" vs "林女士"),
+        //    and trailing 'O' when primary box did NOT cover the separated blue icon!
+        data class ConflictTitleCase(val primaryText: String, val primaryBounds: IntArray, val primaryConf: Float, val cleanRead: String)
+        val fuzzyConflictCases = listOf(
+            ConflictTitleCase("样例男", intArrayOf(255, 126, 418, 153), 0.99f, "样例"),
+            ConflictTitleCase("张四明", intArrayOf(255, 126, 418, 153), 0.99f, "张五明"),
+            ConflictTitleCase("张三甲", intArrayOf(255, 126, 418, 153), 0.99f, "张三乙"),
+            ConflictTitleCase("李张三", intArrayOf(255, 126, 418, 153), 0.99f, "张三"),
+            ConflictTitleCase("张三丰", intArrayOf(255, 126, 418, 153), 0.99f, "张三"),
+            ConflictTitleCase("林女", intArrayOf(255, 126, 418, 153), 0.96f, "林女士"),
+            // Primary box stops at x=365 BEFORE the separated blue icon (x=381..416) -> cannot explain trailing 'O'
+            ConflictTitleCase("样例O", intArrayOf(255, 126, 365, 153), 0.99f, "样例"),
+        )
+        for (c in fuzzyConflictCases) {
+            val cBlocks = listOf(
+                OcrLineBlock(c.primaryText, c.primaryBounds, c.primaryConf),
+                OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+                OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            )
+            val cOut = verifier.recheckProfileTitle(cBlocks, w, h, iconPixels) {
+                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                    LocalScreenOcrCapture.SecondaryLineResult(c.cleanRead, 0.999f),
+                )
+            }
+            assertEquals(
+                "conflict expected for primary='${c.primaryText}' bounds=${c.primaryBounds.toList()} vs clean='${c.cleanRead}'",
+                WeChatChatBackfillVerifier.ProfileTitleRecheckState.TITLE_CONFLICT,
+                verifier.resolveProfileTitleRecheckState(cOut),
+            )
+            val cCheck = verifier.detectContactProfileFromOcr(cOut, "qa_primary")
+            assertFalse(cCheck.found)
+            assertEquals("OCR_LOW_CONFIDENCE", cCheck.errorCode)
+        }
+
+        // 5. Positive case from offline model measurement (#228): primary [255,126,418,153] "样例O" covering
+        //    separated blue icon, 5/5 clean re-reads "样例" -> CONFIRMED!
+        val sampleOBlocks = listOf(
+            OcrLineBlock("样例O", intArrayOf(255, 126, 418, 153), 0.99f),
+            OcrLineBlock("微信号：wxid_Pilot99Ab", intArrayOf(257, 170, 580, 189), 0.99f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+        )
+        val sampleOConfirmed = verifier.recheckProfileTitle(sampleOBlocks, w, h, iconPixels) {
+            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                LocalScreenOcrCapture.SecondaryLineResult("样例", 0.999f),
+            )
+        }
+        assertEquals(
+            WeChatChatBackfillVerifier.ProfileTitleRecheckState.CONFIRMED,
+            verifier.resolveProfileTitleRecheckState(sampleOConfirmed),
+        )
+        val sampleCheck = verifier.detectContactProfileFromOcr(sampleOConfirmed, "qa_primary")
+        assertTrue(sampleCheck.found)
+        assertEquals("样例", sampleCheck.displayTitle)
+    }
+
+    @Test
+    fun recognizeWithDriverHandlesSimultaneousMissingIdAndTitleIconRecheckWithinBudget() = runBlocking {
+        val w = 1080
+        val h = 2376
+        val pixels = buildSyntheticTitleWithAccentIconPixelReader(
+            widthPx = w,
+            heightPx = h,
+            darkMode = false,
+            iconKind = "GENDER_BLUE",
+        )
+        // Profile has BOTH missing WeChat ID label AND "样例O" [255,126,418,153] covering separated blue icon.
+        val bothNeedRecheckBlocks = listOf(
+            OcrLineBlock("样例O", intArrayOf(255, 126, 418, 153), 0.99f),
+            OcrLineBlock("朋友资料", intArrayOf(85, 250, 280, 280), 0.98f),
+            OcrLineBlock("发消息", intArrayOf(380, 690, 560, 735), 0.99f),
+            OcrLineBlock("音视频通话", intArrayOf(350, 760, 590, 800), 0.99f),
+        )
+        var exactProbeCalls = 0
+        var opens = 0
+        var closes = 0
+        var recycled = 0
+        val out = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = pixels,
+            recycleBitmap = { recycled++ },
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                opens++
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray) =
+                        LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+
+                    override fun recognizeLineExact(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        assertEquals(0, recycled)
+                        exactProbeCalls++
+                        return if (boundsNorm[3] <= 162 && boundsNorm[2] <= 379) {
+                            LocalScreenOcrCapture.SecondaryLineResult("样例", 0.999f)
+                        } else if (boundsNorm[1] >= 166 && boundsNorm[3] <= 194) {
+                            LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_Pilot99Ab", 0.995f)
+                        } else {
+                            LocalScreenOcrCapture.SecondaryLineResult("", 0.0f)
+                        }
+                    }
+
+                    override fun close() {
+                        closes++
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal -> onTerminal(Result.success(bothNeedRecheckBlocks)) {} },
+        )
+        assertEquals(1, opens)
+        assertEquals(1, closes)
+        assertEquals(1, recycled)
+        assertTrue(
+            "simultaneous ID+title recheck must stay within MAX_SECOND_PASS_LINES=${PpOcrV4Codec.MAX_SECOND_PASS_LINES}, got=$exactProbeCalls",
+            exactProbeCalls in 8..PpOcrV4Codec.MAX_SECOND_PASS_LINES,
+        )
+        val verified = WeChatChatBackfillVerifier.detectContactProfileFromOcr(out, "qa_primary")
+        assertTrue(verified.found)
+        assertEquals("样例", verified.displayTitle)
+        assertEquals("wxid_Pilot99Ab", verified.wechatId)
     }
 }
