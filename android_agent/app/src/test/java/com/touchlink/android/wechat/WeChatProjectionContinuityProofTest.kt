@@ -207,12 +207,15 @@ class WeChatProjectionContinuityProofTest {
         assertEquals(102, receipt.chatInfoWindowId)
         assertEquals(103, receipt.profileWindowId)
 
-        // Outcome summary contains zero raw message bodies or display names, and further steps reject cleanly.
+        // Outcome, receipt, config, and env summaries contain zero raw message bodies, display names, or stable WeChat IDs.
         assertFalse(finalRes.toString().contains("帮我查下订单进度"))
         assertFalse(finalRes.toString().contains("林女士"))
+        assertFalse(finalRes.toString().contains("wxid_cust_alpha_1"))
+        assertFalse(receipt.toString().contains("wxid_cust_alpha_1"))
         val replay = proof.step(env(nowMs = 11_300L, reportedWindowId = 101), chatBlocks())
         assertFalse(replay.ok)
         assertEquals("SESSION_ALREADY_COMPLETED", replay.errorCode)
+        assertNull(replay.receipt)
     }
 
     @Test
@@ -402,5 +405,161 @@ class WeChatProjectionContinuityProofTest {
         )
         assertFalse(switchRes.ok)
         assertEquals("IN_APP_ACCOUNT_SWITCH_UI", switchRes.errorCode)
+    }
+
+    @Test
+    fun `rejects missing visible window blank activity inactive unfocused window and clock regression`() {
+        val baseSpec = spec(expectedStableContactId = "wxid_cust_alpha_1")
+
+        // Case 1 & 4: missing visibleWindows (both with blank activity and with valid activity)
+        val pEmptyWinAndAct = WeChatProjectionContinuityProof(baseSpec)
+        advanceToReturnReady(pEmptyWinAndAct)
+        val rEmptyWinAndAct = pEmptyWinAndAct.step(
+            env(nowMs = 11_200L, activity = "", reportedWindowId = 101, taskId = -1, visibleWindows = emptyList()),
+            chatBlocks(),
+        )
+        assertFalse(rEmptyWinAndAct.ok)
+        assertFalse(rEmptyWinAndAct.verified)
+        assertEquals("OBSERVED_ACTIVITY_REQUIRED", rEmptyWinAndAct.errorCode)
+
+        val pEmptyWin = WeChatProjectionContinuityProof(baseSpec)
+        advanceToReturnReady(pEmptyWin)
+        val rEmptyWin = pEmptyWin.step(
+            env(nowMs = 11_200L, reportedWindowId = 101, visibleWindows = emptyList()),
+            chatBlocks(),
+        )
+        assertFalse(rEmptyWin.ok)
+        assertFalse(rEmptyWin.verified)
+        assertEquals("VISIBLE_WINDOW_REQUIRED", rEmptyWin.errorCode)
+
+        // Case 2: non-monotonic backward timestamp
+        val pTimeBack = WeChatProjectionContinuityProof(baseSpec)
+        advanceToReturnReady(pTimeBack)
+        val rTimeBack = pTimeBack.step(
+            env(nowMs = 10_205L, reportedWindowId = 101),
+            chatBlocks(),
+        )
+        assertFalse(rTimeBack.ok)
+        assertFalse(rTimeBack.verified)
+        assertEquals("TIMESTAMP_REGRESSION", rTimeBack.errorCode)
+
+        // Case 3: sole visible window neither active nor focused
+        val pInactive = WeChatProjectionContinuityProof(baseSpec)
+        advanceToReturnReady(pInactive)
+        val rInactive = pInactive.step(
+            env(
+                nowMs = 11_200L,
+                reportedWindowId = 101,
+                visibleWindows = listOf(
+                    VisibleWindowMeta(
+                        pkg = WECHAT_PACKAGE,
+                        windowId = 101,
+                        isFocused = false,
+                        isActive = false,
+                        rootReadable = false,
+                    )
+                ),
+            ),
+            chatBlocks(),
+        )
+        assertFalse(rInactive.ok)
+        assertFalse(rInactive.verified)
+        assertEquals("WINDOW_NOT_ACTIVE_OR_FOCUSED", rInactive.errorCode)
+
+        // Case 5: blank observedActivity on non-empty visible window
+        val pBlankAct = WeChatProjectionContinuityProof(baseSpec)
+        advanceToReturnReady(pBlankAct)
+        val rBlankAct = pBlankAct.step(
+            env(nowMs = 11_200L, activity = "", reportedWindowId = 101),
+            chatBlocks(),
+        )
+        assertFalse(rBlankAct.ok)
+        assertFalse(rBlankAct.verified)
+        assertEquals("OBSERVED_ACTIVITY_REQUIRED", rBlankAct.errorCode)
+
+        // Cases 7-12 at return step: chooser, epoch switch, task change, screen off, window contradiction
+        val normalReturnEnv = env(nowMs = 11_200L, reportedWindowId = 101)
+        val returnCases = listOf(
+            normalReturnEnv.copy(dualAppChooserActive = true) to "CLONE_OR_CHOOSER_FORBIDDEN",
+            normalReturnEnv.copy(epoch = 8L) to "SESSION_CONTEXT_MISMATCH",
+            normalReturnEnv.copy(taskId = 66) to "TASK_ID_MISMATCH",
+            normalReturnEnv.copy(screenInteractive = false) to "SCREEN_LOCKED",
+            normalReturnEnv.copy(reportedWindowId = 107) to "WINDOW_ID_CONTRADICTION",
+        )
+        for ((badEnv, err) in returnCases) {
+            val p = WeChatProjectionContinuityProof(baseSpec)
+            advanceToReturnReady(p)
+            val r = p.step(badEnv, chatBlocks())
+            assertFalse(r.ok)
+            assertFalse(r.verified)
+            assertFalse(r.actionsAllowed)
+            assertEquals(err, r.errorCode)
+        }
+    }
+
+    @Test
+    fun `redacts config env receipt toString and rejects single generic phrase overlap or weak scope signals`() {
+        val sensitiveSpec = spec(
+            role = ContactVerificationRole.MANAGER,
+            pairingCode = "ZX89",
+            expectedTargetName = "陈经理",
+            expectedStableContactId = "wxid_sensitive_target",
+        )
+        val sensitiveEnv = env(
+            windowTitle = "陈经理的秘密窗",
+            notifCode = "ZX89",
+            visibleWindows = listOf(
+                VisibleWindowMeta(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "陈经理的秘密窗",
+                    windowId = 101,
+                    isFocused = true,
+                    isActive = true,
+                )
+            ),
+        )
+        assertFalse(sensitiveSpec.toString().contains(boundWechatId))
+        assertFalse(sensitiveSpec.toString().contains("ZX89"))
+        assertFalse(sensitiveSpec.toString().contains("陈经理"))
+        assertFalse(sensitiveSpec.toString().contains("wxid_sensitive_target"))
+        assertFalse(sensitiveEnv.toString().contains("ZX89"))
+        assertFalse(sensitiveEnv.toString().contains("陈经理的秘密窗"))
+
+        // Single-app scope requires ALL independent verifiable signals (no missing userChoice, callback, active, or sessionId)
+        val weakVariants = listOf(
+            singleAppSignals.copy(userChoiceConfigUsed = false) to "SINGLE_APP_SCOPE_UNCONFIRMED",
+            singleAppSignals.copy(callbackRegistered = false) to "SINGLE_APP_SCOPE_UNCONFIRMED",
+            singleAppSignals.copy(projectionActive = false) to "PROJECTION_STOPPED_OR_CHANGED",
+            singleAppSignals.copy(projectionStopped = true) to "PROJECTION_STOPPED_OR_CHANGED",
+            singleAppSignals.copy(projectionSessionId = "other_session") to "PROJECTION_STOPPED_OR_CHANGED",
+        )
+        for ((sig, expectedErr) in weakVariants) {
+            val p = WeChatProjectionContinuityProof(spec())
+            val res = p.step(env(signals = sig), meBlocks)
+            assertFalse(res.ok)
+            assertEquals(expectedErr, res.errorCode)
+        }
+
+        // Reject single generic short phrase overlap (e.g., "收到" matching across same-name people)
+        val initialBlocks = chatBlocks(
+            title = "林女士",
+            inboundLine = "帮我确认一号合同条款",
+            outboundLine = "收到",
+        )
+        val swappedSameNameBlocks = chatBlocks(
+            title = "林女士",
+            inboundLine = "请发二号账户发票",
+            outboundLine = "收到",
+        )
+        val pGeneric = WeChatProjectionContinuityProof(spec())
+        advanceToReturnReady(pGeneric, chatMessages = initialBlocks)
+        val rGeneric = pGeneric.step(
+            env(nowMs = 11_200L, reportedWindowId = 101),
+            swappedSameNameBlocks,
+        )
+        assertFalse(rGeneric.ok)
+        assertFalse(rGeneric.verified)
+        assertEquals("CHAT_MESSAGE_ANCHOR_MISMATCH", rGeneric.errorCode)
+        assertNull(rGeneric.receipt)
     }
 }

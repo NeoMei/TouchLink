@@ -74,7 +74,16 @@ data class ContinuityEnvironmentSnapshot(
     val visibleWindows: List<VisibleWindowMeta> = emptyList(),
     val dualAppChooserActive: Boolean = false,
     val verifiedNotificationPairingCode: String = "",
-)
+) {
+    override fun toString(): String =
+        "ContinuityEnvironmentSnapshot(nowMs=$nowMs, flowId=$flowId, role=$role, epoch=$epoch, " +
+            "subscriptionId=${bindingSnapshot.cleanSubscriptionId}, bindingVersion=${bindingSnapshot.validBindingVersion}, " +
+            "scopeSignals=$scopeSignals, screenInteractive=$screenInteractive, deviceLocked=$deviceLocked, " +
+            "observedPkg=$observedPkg, observedActivity=$observedActivity, reportedWindowId=$reportedWindowId, " +
+            "taskId=$taskId, osWindowUserMatchPrimary=$osWindowUserMatchPrimary, windowTitle=[REDACTED], " +
+            "visibleWindows=[${visibleWindows.joinToString { w -> "win(id=${w.windowId},pkg=${w.pkg},active=${w.isActive},focused=${w.isFocused},dlg=${w.isDialog},readable=${w.rootReadable})" }}], " +
+            "dualAppChooserActive=$dualAppChooserActive, hasNotifPairingCode=${verifiedNotificationPairingCode.isNotBlank()})"
+}
 
 data class ContinuitySessionConfig(
     val flowId: String,
@@ -94,6 +103,13 @@ data class ContinuitySessionConfig(
         const val DEFAULT_TTL_MS = 120_000L
         const val MAX_TTL_MS = 300_000L
     }
+
+    override fun toString(): String =
+        "ContinuitySessionConfig(flowId=$flowId, role=$role, epoch=$epoch, " +
+            "boundPrimaryWechatId=[REDACTED], subscriptionId=${bindingSnapshot.cleanSubscriptionId}, " +
+            "bindingVersion=${bindingSnapshot.validBindingVersion}, projectionSessionId=$projectionSessionId, " +
+            "startedAtMs=$startedAtMs, ttlMs=$ttlMs, expectedTargetName=[REDACTED], " +
+            "hasPairingCode=${pairingCode.isNotBlank()}, hasExpectedStableContactId=${expectedStableContactId.isNotBlank()})"
 }
 
 data class VerifiedProjectionContinuityReceipt(
@@ -115,7 +131,16 @@ data class VerifiedProjectionContinuityReceipt(
     val verifiedAtMs: Long,
     val sourceProof: String = SOURCE_PROOF_OCR_CONTACT_PROFILE,
     val captureConsentMode: String = "explicit_one_time_user_consent",
-)
+) {
+    override fun toString(): String =
+        "VerifiedProjectionContinuityReceipt(verificationId=$verificationId, flowId=$flowId, role=$role, " +
+            "epoch=$epoch, projectionSessionId=$projectionSessionId, subscriptionId=$subscriptionId, " +
+            "bindingVersion=$bindingVersion, primaryWechatIdHash=$primaryWechatIdHash, " +
+            "stableContactId=[REDACTED], stableContactIdHash=$stableContactIdHash, " +
+            "chatWindowId=$chatWindowId, chatInfoWindowId=$chatInfoWindowId, profileWindowId=$profileWindowId, " +
+            "anchoredMessageCount=$anchoredMessageCount, matchedReturnAnchorCount=$matchedReturnAnchorCount, " +
+            "verifiedAtMs=$verifiedAtMs, sourceProof=$sourceProof, captureConsentMode=$captureConsentMode)"
+}
 
 /**
  * Redacted step outcome containing ONLY enums, status codes, counts, booleans, and hashes —
@@ -130,7 +155,12 @@ data class ContinuityStepOutcome(
     val anchorCount: Int = 0,
     val matchedReturnAnchorCount: Int = 0,
     val receipt: VerifiedProjectionContinuityReceipt? = null,
-)
+) {
+    override fun toString(): String =
+        "ContinuityStepOutcome(ok=$ok, stage=$stage, errorCode=$errorCode, actionsAllowed=$actionsAllowed, " +
+            "verified=$verified, anchorCount=$anchorCount, matchedReturnAnchorCount=$matchedReturnAnchorCount, " +
+            "receipt=$receipt)"
+}
 
 class WeChatProjectionContinuityProof(
     private val config: ContinuitySessionConfig,
@@ -140,16 +170,24 @@ class WeChatProjectionContinuityProof(
 
     private var stage: ContinuityProofStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB
     private var lastErrorCode: String = ""
+    private var lastObservedAtMs: Long = config.startedAtMs
     private var taskId: Int = -1
     private var meWindowId: Int = -1
     private var chatWindowId: Int = -1
     private var chatInfoWindowId: Int = -1
     private var profileWindowId: Int = -1
 
+    private data class MessageAnchor(
+        val hash: String,
+        val cleanLength: Int,
+        val isGeneric: Boolean,
+    )
+
     // Sensitive matching values live strictly inside private session memory and are cleared on exit;
     // diagnostic/step interfaces never expose raw chat text or titles.
     private var anchoredChatTitle: String = ""
     private var anchoredTitleHash: String = ""
+    private var anchoredMessageAnchors: List<MessageAnchor> = emptyList()
     private var anchoredMessageHashes: Set<String> = emptySet()
     private var anchoredPairingCodeMatched: Boolean = false
     private var provisionalStableContactId: String = ""
@@ -176,6 +214,7 @@ class WeChatProjectionContinuityProof(
     fun checkPrecondition(env: ContinuityEnvironmentSnapshot): ContinuityStepOutcome {
         val err = validateEnvironment(env)
         if (err != null) return failAndInvalidate(err)
+        lastObservedAtMs = maxOf(lastObservedAtMs, env.nowMs)
         return ContinuityStepOutcome(
             ok = true,
             stage = stage,
@@ -200,6 +239,7 @@ class WeChatProjectionContinuityProof(
         if (envErr != null) {
             return failAndInvalidate(envErr)
         }
+        lastObservedAtMs = maxOf(lastObservedAtMs, env.nowMs)
 
         val effectiveWinId = resolveEffectiveWindowId(env)
         if (effectiveWinId <= 0) {
@@ -290,7 +330,7 @@ class WeChatProjectionContinuityProof(
             anchoredPairingCodeMatched = true
         }
 
-        val anchors = extractMessageAnchorHashes(parsed)
+        val anchors = extractMessageAnchors(parsed)
         if (anchors.isEmpty()) {
             return failAndInvalidate("CHAT_ANCHOR_INSUFFICIENT")
         }
@@ -301,7 +341,8 @@ class WeChatProjectionContinuityProof(
         }
         anchoredChatTitle = chatTitle
         anchoredTitleHash = sha256Short(normalizeForHash(chatTitle))
-        anchoredMessageHashes = anchors
+        anchoredMessageAnchors = anchors
+        anchoredMessageHashes = anchors.map { it.hash }.toSet()
         stage = ContinuityProofStage.NEED_CHAT_INFO
         lastErrorCode = ""
         return outcome(ok = true)
@@ -430,8 +471,18 @@ class WeChatProjectionContinuityProof(
             }
         }
         val returnHashes = extractMessageAnchorHashes(parsed)
-        val overlapCount = anchoredMessageHashes.count { it in returnHashes }
-        if (overlapCount <= 0) {
+        val matchedAnchors = anchoredMessageAnchors.filter { it.hash in returnHashes }
+        val overlapCount = matchedAnchors.size
+        val hasMultiAnchorOverlap = overlapCount >= 2
+        val hasSingleStrongNonGenericOverlap =
+            anchoredMessageAnchors.size == 1 &&
+                overlapCount == 1 &&
+                matchedAnchors.single().let { !it.isGeneric && it.cleanLength >= 4 }
+        val hasStrongDistinctiveOverlap =
+            hasMultiAnchorOverlap ||
+                hasSingleStrongNonGenericOverlap ||
+                (overlapCount == 1 && matchedAnchors.single().let { !it.isGeneric && it.cleanLength >= 6 })
+        if (!hasStrongDistinctiveOverlap) {
             return failAndInvalidate("CHAT_MESSAGE_ANCHOR_MISMATCH")
         }
 
@@ -482,6 +533,9 @@ class WeChatProjectionContinuityProof(
         if (env.nowMs < config.startedAtMs || (env.nowMs - config.startedAtMs) > boundedTtlMs) {
             return "SESSION_EXPIRED"
         }
+        if (env.nowMs < lastObservedAtMs) {
+            return "TIMESTAMP_REGRESSION"
+        }
         if (env.flowId != config.flowId ||
             env.role != config.role ||
             env.epoch != config.epoch ||
@@ -520,33 +574,40 @@ class WeChatProjectionContinuityProof(
         if (!WeChatInAppAccountDetector.isWeChatPackage(env.observedPkg)) {
             return "NON_WECHAT_FOREGROUND"
         }
+        if (env.observedActivity.isBlank()) {
+            return "OBSERVED_ACTIVITY_REQUIRED"
+        }
 
         val visible = env.visibleWindows
-        if (visible.isNotEmpty()) {
-            if (visible.any {
-                    it.osWindowUserMatchPrimary == false ||
-                        WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
-                }
-            ) {
-                return "CLONE_OR_CHOOSER_FORBIDDEN"
+        if (visible.isEmpty()) {
+            return "VISIBLE_WINDOW_REQUIRED"
+        }
+        if (visible.any {
+                it.osWindowUserMatchPrimary == false ||
+                    WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
             }
-            if (visible.any { it.isDialog }) {
-                return "OVERLAY_DIALOG_FORBIDDEN"
-            }
-            if (visible.size > 1) {
-                return "MULTIPLE_OR_OVERLAY_WINDOWS_FORBIDDEN"
-            }
-            val single = visible.single()
-            if (single.windowId <= 0) {
-                return "WINDOW_ID_REQUIRED"
-            }
-            if (single.pkg.isNotBlank() && !WeChatInAppAccountDetector.isWeChatPackage(single.pkg)) {
-                return "NON_WECHAT_FOREGROUND"
-            }
-            // Contradiction check (qapicker scenario 18): input windowId != sole visible positive WeChat windowId.
-            if (env.reportedWindowId > 0 && single.windowId != env.reportedWindowId) {
-                return "WINDOW_ID_CONTRADICTION"
-            }
+        ) {
+            return "CLONE_OR_CHOOSER_FORBIDDEN"
+        }
+        if (visible.any { it.isDialog }) {
+            return "OVERLAY_DIALOG_FORBIDDEN"
+        }
+        if (visible.size > 1) {
+            return "MULTIPLE_OR_OVERLAY_WINDOWS_FORBIDDEN"
+        }
+        val single = visible.single()
+        if (single.windowId <= 0) {
+            return "WINDOW_ID_REQUIRED"
+        }
+        if (single.pkg.isNotBlank() && !WeChatInAppAccountDetector.isWeChatPackage(single.pkg)) {
+            return "NON_WECHAT_FOREGROUND"
+        }
+        // Contradiction check (qapicker scenario 18): input windowId != sole visible positive WeChat windowId.
+        if (env.reportedWindowId > 0 && single.windowId != env.reportedWindowId) {
+            return "WINDOW_ID_CONTRADICTION"
+        }
+        if (!single.isActive && !single.isFocused) {
+            return "WINDOW_NOT_ACTIVE_OR_FOCUSED"
         }
         return null
     }
@@ -565,7 +626,7 @@ class WeChatProjectionContinuityProof(
         expectedSimpleNames: Set<String>,
     ): String? {
         val raw = observedActivity.trim()
-        if (raw.isEmpty()) return null
+        if (raw.isEmpty()) return "OBSERVED_ACTIVITY_REQUIRED"
         val simple = raw.substringAfterLast('.')
         if (simple.contains("Chatroom", ignoreCase = true) ||
             simple.contains("Room", ignoreCase = true)
@@ -609,8 +670,9 @@ class WeChatProjectionContinuityProof(
         return if (hits >= 2) null else "NOT_SINGLE_CHAT_INFO"
     }
 
-    private fun extractMessageAnchorHashes(parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen): Set<String> {
-        val hashes = LinkedHashSet<String>()
+    private fun extractMessageAnchors(parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen): List<MessageAnchor> {
+        val seen = LinkedHashSet<String>()
+        val anchors = ArrayList<MessageAnchor>()
         for (item in parsed.items) {
             if (!item.hasCorroboratedConfidence) continue
             if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
@@ -620,10 +682,16 @@ class WeChatProjectionContinuityProof(
             }
             val clean = normalizeForHash(item.text)
             if (clean.length < 2) continue
-            hashes.add(sha256Short("${item.side.name}:$clean"))
+            val hash = sha256Short("${item.side.name}:$clean")
+            if (!seen.add(hash)) continue
+            val isGeneric = item.msgType != "text" || clean in GENERIC_CHAT_PHRASES || clean.length <= 3
+            anchors.add(MessageAnchor(hash = hash, cleanLength = clean.length, isGeneric = isGeneric))
         }
-        return hashes
+        return anchors
     }
+
+    private fun extractMessageAnchorHashes(parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen): Set<String> =
+        extractMessageAnchors(parsed).mapTo(LinkedHashSet()) { it.hash }
 
     private fun failAndInvalidate(code: String): ContinuityStepOutcome {
         invalidate(code)
@@ -635,6 +703,7 @@ class WeChatProjectionContinuityProof(
         lastErrorCode = code.ifBlank { "SESSION_INVALIDATED" }
         anchoredChatTitle = ""
         anchoredTitleHash = ""
+        anchoredMessageAnchors = emptyList()
         anchoredMessageHashes = emptySet()
         anchoredPairingCodeMatched = false
         provisionalStableContactId = ""
@@ -675,6 +744,37 @@ class WeChatProjectionContinuityProof(
             "设置当前聊天背景",
             "清空聊天记录",
             "投诉",
+        )
+        private val GENERIC_CHAT_PHRASES = setOf(
+            "好",
+            "好的",
+            "好哒",
+            "好嘞",
+            "收到",
+            "嗯",
+            "嗯嗯",
+            "行",
+            "可以",
+            "明白",
+            "了解",
+            "谢谢",
+            "感谢",
+            "你好",
+            "您好",
+            "在吗",
+            "在的",
+            "稍等",
+            "马上",
+            "没事",
+            "不客气",
+            "ok",
+            "okay",
+            "yes",
+            "no",
+            "hi",
+            "hello",
+            "thanks",
+            "thank you",
         )
 
         private fun normalizeForHash(text: String): String =
