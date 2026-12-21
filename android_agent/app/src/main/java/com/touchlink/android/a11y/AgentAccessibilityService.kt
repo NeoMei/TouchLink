@@ -107,6 +107,82 @@ class AgentAccessibilityService : AccessibilityService() {
         @Volatile
         var recorderCallback: ((event: AccessibilityEvent, screenW: Int, screenH: Int) -> Unit)? = null
 
+        internal fun dispatchOwnPackageWindowStateChanged(
+            cls: String,
+            windowId: Int,
+            nowMs: Long = System.currentTimeMillis(),
+            visibleMetasProvider: () -> List<VisibleWindowMeta>,
+            onScopedLeftForeground: (activity: String) -> Unit = {},
+        ) {
+            val isOwnMainOrActivity = cls.endsWith("MainActivity") ||
+                (cls.startsWith("$OWN_PACKAGE.") &&
+                    cls != WeChatInAppAccountDetector.ONE_SHOT_OCR_CONSENT_ACTIVITY &&
+                    !cls.contains("Floating", ignoreCase = true) &&
+                    !cls.contains("Overlay", ignoreCase = true))
+            val hasSingleShotConsent = WeChatIsolationController.engine.hasActiveOcrConsentSuspension(nowMs)
+            val hasScopedActive = WeChatIsolationController.hasActiveScopedCaptureOrContinuity()
+            if (hasSingleShotConsent) {
+                val visibleMetas = visibleMetasProvider()
+                if (cls == WeChatInAppAccountDetector.ONE_SHOT_OCR_CONSENT_ACTIVITY) {
+                    if (windowId > 0) {
+                        WeChatIsolationController.engine.noteOcrConsentActivityWindowIfUnregistered(windowId, nowMs)
+                    }
+                    WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                        pkg = OWN_PACKAGE,
+                        activity = cls,
+                        windowId = windowId,
+                        nowMs = nowMs,
+                        visibleWindows = visibleMetas,
+                    )
+                } else if (isOwnMainOrActivity) {
+                    if (hasScopedActive &&
+                        visibleMetas.none { it.rootReadable && WeChatInAppAccountDetector.isWeChatPackage(it.pkg) }
+                    ) {
+                        WeChatIsolationController.onConfirmedForegroundLeftWeChat(
+                            pkg = OWN_PACKAGE,
+                            activity = cls,
+                            reasonCode = "NOT_IN_WECHAT",
+                        )
+                    }
+                    WeChatIsolationController.engine.onForegroundOrWindowChanged(
+                        pkg = OWN_PACKAGE,
+                        activity = cls,
+                        windowId = windowId,
+                        nowMs = nowMs,
+                        visibleWindows = visibleMetas,
+                    )
+                }
+                return
+            }
+            if (!isOwnMainOrActivity || !hasScopedActive) {
+                return
+            }
+            val visibleMetas = visibleMetasProvider()
+            val cloneOrChooserMeta = visibleMetas.firstOrNull {
+                it.osWindowUserMatchPrimary == false ||
+                    WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
+            }
+            if (cloneOrChooserMeta != null) {
+                WeChatIsolationController.onConfirmedForegroundLeftWeChat(
+                    pkg = cloneOrChooserMeta.pkg,
+                    activity = cls,
+                    reasonCode = "CLONE_WINDOW_FORBIDDEN",
+                    reasonZh = "检测到分身微信窗口，已中止连续核验",
+                )
+                return
+            }
+            if (visibleMetas.none { it.rootReadable && WeChatInAppAccountDetector.isWeChatPackage(it.pkg) }) {
+                val interrupted = WeChatIsolationController.onConfirmedForegroundLeftWeChat(
+                    pkg = OWN_PACKAGE,
+                    activity = cls,
+                    reasonCode = "NOT_IN_WECHAT",
+                )
+                if (interrupted) {
+                    onScopedLeftForeground(cls)
+                }
+            }
+        }
+
         internal fun matchesSummaryValues(
             summary: UiNodeSummary,
             cls: String,
@@ -205,61 +281,17 @@ class AgentAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
         if (pkg == OWN_PACKAGE) {
             if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                val cls = event.className?.toString().orEmpty()
-                val isOwnMainOrActivity = cls.endsWith("MainActivity") ||
-                    (cls.startsWith("$OWN_PACKAGE.") &&
-                        cls != WeChatInAppAccountDetector.ONE_SHOT_OCR_CONSENT_ACTIVITY &&
-                        !cls.contains("Floating", ignoreCase = true) &&
-                        !cls.contains("Overlay", ignoreCase = true))
-                if (WeChatIsolationController.engine.hasActiveOcrConsentSuspension(now)) {
-                    if (cls == WeChatInAppAccountDetector.ONE_SHOT_OCR_CONSENT_ACTIVITY) {
-                        if (event.windowId > 0) {
-                            WeChatIsolationController.engine.noteOcrConsentActivityWindowIfUnregistered(event.windowId, now)
-                        }
-                        WeChatIsolationController.engine.onForegroundOrWindowChanged(
-                            pkg = pkg,
-                            activity = cls,
-                            windowId = event.windowId,
-                            nowMs = now,
-                            visibleWindows = getVisibleAppWindowMetas(),
-                        )
-                    } else if (isOwnMainOrActivity) {
-                        val visibleMetas = getVisibleAppWindowMetas()
-                        WeChatIsolationController.engine.onForegroundOrWindowChanged(
-                            pkg = pkg,
-                            activity = cls,
-                            windowId = event.windowId,
-                            nowMs = now,
-                            visibleWindows = visibleMetas,
-                        )
-                        if (visibleMetas.none { it.rootReadable && WeChatInAppAccountDetector.isWeChatPackage(it.pkg) }) {
-                            WeChatIsolationController.onConfirmedForegroundLeftWeChat(
-                                pkg = pkg,
-                                activity = cls,
-                                reasonCode = "NOT_IN_WECHAT",
-                            )
-                        }
-                    }
-                } else if (isOwnMainOrActivity) {
-                    val visibleMetas = getVisibleAppWindowMetas()
-                    WeChatIsolationController.engine.onForegroundOrWindowChanged(
-                        pkg = pkg,
-                        activity = cls,
-                        windowId = event.windowId,
-                        nowMs = now,
-                        visibleWindows = visibleMetas,
-                    )
-                    if (visibleMetas.none { it.rootReadable && WeChatInAppAccountDetector.isWeChatPackage(it.pkg) }) {
+                dispatchOwnPackageWindowStateChanged(
+                    cls = event.className?.toString().orEmpty(),
+                    windowId = event.windowId,
+                    nowMs = now,
+                    visibleMetasProvider = { getVisibleAppWindowMetas() },
+                    onScopedLeftForeground = { act ->
                         _currentPackage.value = pkg
-                        _currentActivity.value = cls
+                        _currentActivity.value = act
                         clearObservedWeChatActivityForLock()
-                        WeChatIsolationController.onConfirmedForegroundLeftWeChat(
-                            pkg = pkg,
-                            activity = cls,
-                            reasonCode = "NOT_IN_WECHAT",
-                        )
-                    }
-                }
+                    },
+                )
             }
             return
         }

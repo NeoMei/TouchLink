@@ -2737,6 +2737,9 @@ class WeChatGuardEngine(
         if (hasContinuity) {
             invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearContactVerificationLocked()
+        } else if (verifiedContactSession != null && pendingVerificationFlow == null) {
+            supersedeUnstartedPendingEpoch()
+            return@synchronized null
         } else {
             clearPrimaryVerificationLocked()
             supersedeUnstartedPendingEpoch()
