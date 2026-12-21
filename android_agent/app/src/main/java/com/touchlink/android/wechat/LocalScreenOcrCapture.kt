@@ -3,6 +3,10 @@ package com.touchlink.android.wechat
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
@@ -27,6 +31,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.nio.ByteBuffer
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ScheduledFuture
@@ -592,6 +597,7 @@ object LocalScreenOcrCapture {
         beforeCaptureCheck: (() -> Unit)? = null,
         afterCaptureCheck: (() -> Unit)? = null,
         overlayGate: CaptureOverlayGate? = null,
+        recheckMeId: Boolean = false,
     ): List<OcrLineBlock> {
         if (settleDelayMs > 0) {
             delay(settleDelayMs)
@@ -617,7 +623,7 @@ object LocalScreenOcrCapture {
             }
             throw t
         }
-        return recognizeOnDevice(bitmap, captureW, captureH, context.applicationContext ?: context)
+        return recognizeOnDevice(bitmap, captureW, captureH, context.applicationContext ?: context, recheckMeId)
     }
 
     private suspend fun captureSingleBitmapOnce(
@@ -789,11 +795,41 @@ object LocalScreenOcrCapture {
         }
     }
 
+    // Use the original in-memory bitmap while its lease is held. A row crop
+    // owns its pixels and has the same cancellation/recycling path as a frame.
+    private suspend fun recognizeMeRow(source: Bitmap, bounds: IntArray, context: Context): List<OcrLineBlock> {
+        val rect = Rect(
+            bounds[0] * source.width / 1000, bounds[1] * source.height / 1000,
+            bounds[2] * source.width / 1000, bounds[3] * source.height / 1000,
+        )
+        if (rect.height() !in 6..96 || rect.width() !in 20..1200) return emptyList()
+        val pad = rect.height() / 3
+        rect.inset(-pad, -pad)
+        if (!rect.intersect(0, 0, source.width, source.height)) return emptyList()
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(floatArrayOf(
+                2f, 0f, 0f, 0f, -245f,
+                0f, 2f, 0f, 0f, -245f,
+                0f, 0f, 2f, 0f, -245f,
+                0f, 0f, 0f, 1f, 0f,
+            ))
+        }
+        val crop = Bitmap.createBitmap(rect.width() * 2, rect.height() * 2, Bitmap.Config.ARGB_8888)
+        try {
+            Canvas(crop).drawBitmap(source, rect, Rect(0, 0, crop.width, crop.height), paint)
+        } catch (t: Throwable) {
+            crop.recycle()
+            throw t
+        }
+        return recognizeOnDevice(crop, crop.width, crop.height, context, recheckMeId = false)
+    }
+
     private suspend fun recognizeOnDevice(
         bitmap: Bitmap,
         widthPx: Int,
         heightPx: Int,
         appContext: Context,
+        recheckMeId: Boolean = false,
     ): List<OcrLineBlock> = recognizeWithDriver(
         widthPx = widthPx,
         heightPx = heightPx,
@@ -802,6 +838,9 @@ object LocalScreenOcrCapture {
             if (!bitmap.isRecycled) bitmap.recycle()
         },
         secondPassFactory = { openOptionalSecondPassVerifier(appContext) },
+        meRowReader = if (!recheckMeId) null else { bounds ->
+            withTimeoutOrNull(2200L) { recognizeMeRow(bitmap, bounds, appContext) }.orEmpty()
+        },
         startRecognition = { isSubscribed, onTerminal ->
             val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
             try {
@@ -872,6 +911,7 @@ object LocalScreenOcrCapture {
         recycleBitmap: () -> Unit,
         secondPassFactory: (() -> SecondaryLineVerifier?)? = null,
         secondPassTimeoutMs: Long = 1500L,
+        meRowReader: (suspend (IntArray) -> List<OcrLineBlock>)? = null,
         startRecognition: (
             isSubscribed: () -> Boolean,
             onTerminal: (outcome: Result<List<OcrLineBlock>>?, closeRecognizer: () -> Unit) -> Unit,
@@ -1014,12 +1054,13 @@ object LocalScreenOcrCapture {
                 bitmapLease = bitmapLease,
             )
             coroutineContext.ensureActive()
-            assignBubbleContainersFromSampler(
+            val segmented = assignBubbleContainersFromSampler(
                 blocks = withSecondPass,
                 widthPx = widthPx,
                 heightPx = heightPx,
                 pixelReader = pixelReader,
             )
+            if (meRowReader == null) segmented else WeChatChatBackfillVerifier.recheckMeId(segmented, meRowReader)
         } finally {
             closePrimaryRecognizerOnce()
             if (!primaryInFlight.get()) {

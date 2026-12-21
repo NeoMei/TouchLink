@@ -15,6 +15,7 @@ data class OcrLineBlock(
     val hasBubbleContainerProof: Boolean = false,
     val secondaryText: String = "",
     val secondaryConfidence: Float = 0.0f,
+    internal val recheckedMeId: String = "",
 )
 
 data class ChatBackfillMessage(
@@ -585,6 +586,61 @@ object WeChatChatBackfillVerifier {
         else -> "MISSING_LANDMARKS"
     }
 
+    private fun meAccount(text: String) = ME_TAB_WXID_REGEX.matchEntire(text.trim())?.groupValues?.get(1)
+
+    // Read a single row from the same consented frame. Never pass an expected
+    // account to either recognizer or use this evidence for a contact or chat.
+    internal suspend fun recheckMeId(
+        blocks: List<OcrLineBlock>,
+        readCrop: suspend (IntArray) -> List<OcrLineBlock>,
+    ): List<OcrLineBlock> {
+        // A vertical stroke can be joined to the start of an OCR label. It can
+        // select a crop, but cannot itself provide the label for verification.
+        val row = blocks.singleOrNull { meAccount(it.text.trim().removePrefix("|")) != null } ?: return blocks
+        val hasStroke = row.text.trim().startsWith("|")
+        val layout = if (hasStroke) blocks.map { if (it === row) it.copy(text = row.secondaryText) else it } else blocks
+        if (row.boundsNorm.size != 4 || row.boundsNorm[1] !in 0..299 ||
+            !isEligibleForSecondPass(row.confidence) ||
+            hasCorroboratedTextConfidence(row, allowWechatIdLabelColonFold = true) ||
+            hasChatContextOcr(blocks) || detectOcrContextBlock(blocks) != null ||
+            blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS || it.secondaryText.trim() in PROFILE_ACTION_LANDMARKS } ||
+            meMenuRows(layout).isEmpty()
+        ) return blocks
+
+        val id = meAccount(row.text.trim().removePrefix("|")) ?: return blocks
+        val firstPeer = meAccount(row.secondaryText)
+        if (row.secondaryText.isNotBlank() && firstPeer != id) return blocks
+        val crop = readCrop(row.boundsNorm).singleOrNull() ?: return blocks
+        if (!isEligibleForSecondPass(crop.confidence) && !hasValidHighConfidence(crop.confidence)) return blocks
+        val cropId = meAccount(crop.text)
+        val cropPeer = meAccount(crop.secondaryText)
+        if (cropId == null && crop.text.substringAfterLast(':').substringAfterLast('：').trim() != id) return blocks
+        if ((cropId != null && cropId != id) || (crop.secondaryText.isNotBlank() && cropPeer != id)) return blocks
+
+        // In addition to the first recognizer's exact ID, require a strong
+        // independent model result AND a strong result on the enhanced crop.
+        val originalPeerOk = firstPeer == id && hasValidHighConfidence(row.secondaryConfidence)
+        val cropPeerOk = cropPeer == id && hasValidHighConfidence(crop.secondaryConfidence)
+        val cropPrimaryOk = cropId == id && hasValidHighConfidence(crop.confidence)
+        if (hasStroke && (!originalPeerOk || cropId != id)) return blocks
+        if (!originalPeerOk && !(cropPeerOk && cropId == id)) return blocks
+        if (!cropPeerOk && !cropPrimaryOk) return blocks
+        return blocks.map { if (it === row) it.copy(recheckedMeId = id) else it }
+    }
+
+    internal fun meConfidenceCode(blocks: List<OcrLineBlock>): String {
+        val row = blocks.singleOrNull { ME_TAB_WXID_REGEX.matches(it.text.trim()) } ?: return "ID_ROW_UNCLEAR"
+        return when {
+            hasCorroboratedTextConfidence(row, true) || row.recheckedMeId.isNotEmpty() -> "MENU_UNCLEAR"
+            !isEligibleForSecondPass(row.confidence) -> "ID_INVALID_SCORE"
+            meMenuRows(blocks).isEmpty() -> "ID_INCOMPLETE_LAYOUT"
+            !hasValidHighConfidence(row.secondaryConfidence) -> "ID_SECOND_UNCLEAR"
+            meAccount(row.secondaryText) == null -> "ID_SECOND_LABEL"
+            meAccount(row.text) != meAccount(row.secondaryText) -> "ID_DISAGREEMENT"
+            else -> "ID_CROP_UNCLEAR"
+        }
+    }
+
     fun verifyMeTabFromOcr(
         blocks: List<OcrLineBlock>,
         expectedWechatId: String,
@@ -652,13 +708,15 @@ object WeChatChatBackfillVerifier {
         for (b in blocks) {
             if (b.boundsNorm.size == 4 && b.boundsNorm[1] > 560) continue
             val txt = b.text.trim()
-            val m = ME_TAB_WXID_REGEX.matchEntire(txt)
-            if (m != null) {
-                if (!hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
+            val rechecked = b.recheckedMeId.takeIf {
+                it.isNotEmpty() && isEligibleForSecondPass(b.confidence) && it == meAccount(txt.removePrefix("|"))
+            }
+            val observed = rechecked ?: meAccount(txt)
+            if (observed != null) {
+                if (rechecked == null && !hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
                     sawLowConfidenceWxid = true
                     continue
                 }
-                val observed = m.groupValues[1].trim()
                 if (observed == expected) {
                     if (!hasMeTabLandmarks) {
                         return MeTabOcrResult(

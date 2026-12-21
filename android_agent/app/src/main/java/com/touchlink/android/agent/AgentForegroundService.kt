@@ -603,6 +603,7 @@ class AgentForegroundService : Service() {
                         }
                     },
                     overlayGate = floatingBall,
+                    recheckMeId = ocrMode == "me_tab" || ocrMode == "verify_step",
                 )
                 val svc = AgentAccessibilityService.instance
                 if (svc == null) {
@@ -683,6 +684,9 @@ class AgentForegroundService : Service() {
                     if (!res.ok) showVerificationReceipt(res.step, res.errorCode)
                     if (res.errorCode == "NOT_ME_TAB_SCREEN") {
                         AgentRuntime.log("VFY", "我页判定 code=${WeChatChatBackfillVerifier.meTabRejectionCode(blocks)}")
+                    }
+                    if (res.step == "need_primary_me_tab" && res.errorCode == "OCR_LOW_CONFIDENCE") {
+                        AgentRuntime.log("VFY", "我页判定 code=${WeChatChatBackfillVerifier.meConfidenceCode(blocks)}")
                     }
                     AgentRuntime.log("VFY", "单次核验 step=${res.step} code=${res.errorCode.ifBlank { "OK" }}")
                     return@launch
