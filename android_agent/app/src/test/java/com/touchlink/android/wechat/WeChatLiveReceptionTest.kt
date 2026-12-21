@@ -37,6 +37,7 @@ import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
@@ -3751,6 +3752,668 @@ class WeChatLiveReceptionTest {
             controller.engine.resetAllVerificationForManagedChange()
             controller.liveEngine.resetSession("test_cleanup")
             AgentRuntime.clearLogs()
+        }
+    }
+
+    private data class SyntheticRect(
+        val x: Int,
+        val y: Int,
+        val w: Int,
+        val h: Int,
+        val fillRgb: Int,
+        val stripeRgb: Int = fillRgb,
+    ) {
+        fun contains(px: Int, py: Int): Boolean = px in x until (x + w) && py in y until (y + h)
+        fun colorAt(px: Int, py: Int): Int {
+            val relY = py - y
+            val relX = px - x
+            return if ((relX + relY) % 32 < 12) stripeRgb else fillRgb
+        }
+    }
+
+    private fun buildSyntheticMediaChatPixelReader(
+        widthPx: Int = 1080,
+        heightPx: Int = 2376,
+        canvasRgb: Int = 0xFFEDEDED.toInt(),
+        inputBarTopPx: Int = 2090,
+        inputBarRgb: Int = 0xFFF7F7F7.toInt(),
+        avatar: SyntheticRect? = SyntheticRect(32, 1512, 109, 109, 0xFF3A7BD5.toInt(), 0xFF2B5EA8.toInt()),
+        media: SyntheticRect? = SyntheticRect(171, 1512, 300, 540, 0xFF2D6A4F.toInt(), 0xFF52B788.toInt()),
+        extraRects: List<SyntheticRect> = emptyList(),
+    ): (Int, Int) -> Int = { px, py ->
+        when {
+            py >= inputBarTopPx -> inputBarRgb
+            avatar != null && avatar.contains(px, py) -> avatar.colorAt(px, py)
+            media != null && media.contains(px, py) -> media.colorAt(px, py)
+            else -> {
+                val hit = extraRects.firstOrNull { it.contains(px, py) }
+                hit?.colorAt(px, py) ?: canvasRgb
+            }
+        }
+    }
+
+    private fun recognizeSyntheticChatFrame(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int = 1080,
+        heightPx: Int = 2376,
+        pixelReader: (Int, Int) -> Int,
+    ): List<OcrLineBlock> = runBlocking {
+        val recycled = AtomicBoolean(false)
+        val readAfterRecycle = AtomicBoolean(false)
+        val res = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = { px, py ->
+                if (recycled.get()) {
+                    readAfterRecycle.set(true)
+                    throw IllegalStateException("sampled after bitmap recycle")
+                }
+                pixelReader(px, py)
+            },
+            recycleBitmap = { recycled.set(true) },
+            startRecognition = { _, onTerminal ->
+                onTerminal(Result.success(blocks)) {}
+            },
+        )
+        assertTrue(recycled.get())
+        assertFalse(readAfterRecycle.get())
+        res
+    }
+
+    @Test
+    fun testHistoryMediaBoundaryCustomerLiveOcrFlowAndAllNegativePaths() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_media_01",
+            contactTitle = "媒体客户",
+            contactWechatId = "wxid_cust_media_1",
+            verificationId = "cv_media_1",
+            subscriptionId = "sub_media_1",
+            baseTimeMs = 1_766_700_000_000L,
+        )
+        val (mgrGuard, mgrSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.MANAGER,
+            primaryWechatId = "wxid_cs_media_01",
+            contactTitle = "媒体经理",
+            contactWechatId = "wxid_mgr_media_1",
+            verificationId = "cv_media_mgr_1",
+            subscriptionId = "sub_media_1",
+            baseTimeMs = 1_766_700_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 601, nowMs = 1_766_700_001_000L)
+
+        val rightCardRect = SyntheticRect(520, 760, 400, 260, 0xFFFFFFFF.toInt(), 0xFFD9E2EC.toInt())
+        val rightAvatarRect = SyntheticRect(939, 760, 109, 109, 0xFF8C52FF.toInt())
+        val baseOcrBlocks = listOf(
+            OcrLineBlock("媒体客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val basePixels = buildSyntheticMediaChatPixelReader(
+            extraRects = listOf(rightCardRect, rightAvatarRect),
+        )
+        val baselineSampled = recognizeSyntheticChatFrame(baseOcrBlocks, pixelReader = basePixels)
+
+        // 1. Stationary -> BASELINE succeeds with zero enqueue, zero placeholder, and NO media/avatar/history reported
+        val live = WeChatLiveReceptionEngine()
+        val baseRes = live.enableFromOcr(
+            ocrBlocks = baselineSampled,
+            input = obs,
+            guardDecision = guardDec,
+            contactSession = custSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, baseRes.status)
+        assertEquals(0, baseRes.newlyQueuedCount)
+        assertEquals(0, live.getPendingCount())
+        assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", baseRes.debugDiagnostic)
+
+        // Consent suspension + restore preserves active media boundary
+        live.beginOcrConsentSuspension(expectedWindowId = 601, nowMs = obs.nowMs + 100L)
+        assertTrue(live.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 601, nowMs = obs.nowMs + 500L))
+
+        // 2. Stationary repeat (不动) -> ACTIVE, 0 queued
+        val stationaryStep = live.stepFromOcr(
+            ocrBlocks = baselineSampled,
+            input = obs.copy(nowMs = obs.nowMs + 1_000L),
+            guardDecision = guardDec,
+            contactSession = custSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs + 1_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, stationaryStep.status)
+        assertEquals(0, stationaryStep.newlyQueuedCount)
+        assertEquals(0, live.getPendingCount())
+        assertEquals("LIVE_DIAG phase=STEP result=OK detail=STEP_COLLECTED", stationaryStep.debugDiagnostic)
+
+        // 3. Append one new high-confidence customer message below media with upward shift (追加一条仅一次)
+        val shiftUp = -160
+        val newBubbleNormY1 = 815
+        val newBubbleNormY2 = 855
+        val newMsgBubbleRect = SyntheticRect(171, 1920, 420, 120, 0xFFFFFFFF.toInt())
+        val newMsgAvatarRect = SyntheticRect(32, 1920, 109, 109, 0xFF3A7BD5.toInt(), 0xFF2B5EA8.toInt())
+        val step1Blocks = listOf(
+            OcrLineBlock("媒体客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 280, 845, 325), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 490, 560, 525), confidence = 0.96f),
+            OcrLineBlock("请问这款还有黑色L码吗", intArrayOf(175, newBubbleNormY1, 530, newBubbleNormY2), confidence = 0.95f),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val step1Pixels = buildSyntheticMediaChatPixelReader(
+            avatar = SyntheticRect(32, 1512 + shiftUp, 109, 109, 0xFF3A7BD5.toInt(), 0xFF2B5EA8.toInt()),
+            media = SyntheticRect(171, 1512 + shiftUp, 300, 540, 0xFF2D6A4F.toInt(), 0xFF52B788.toInt()),
+            extraRects = listOf(
+                rightCardRect.copy(y = rightCardRect.y + shiftUp),
+                rightAvatarRect.copy(y = rightAvatarRect.y + shiftUp),
+                newMsgBubbleRect,
+                newMsgAvatarRect,
+            ),
+        )
+        val step1Sampled = recognizeSyntheticChatFrame(step1Blocks, pixelReader = step1Pixels)
+        val appendRes = live.stepFromOcr(
+            ocrBlocks = step1Sampled,
+            input = obs.copy(nowMs = obs.nowMs + 2_000L),
+            guardDecision = guardDec,
+            contactSession = custSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs + 2_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, appendRes.status)
+        assertEquals(1, appendRes.newlyQueuedCount)
+        assertEquals(1, live.getPendingCount())
+        val queued = live.peekNextPending()!!
+        assertEquals("请问这款还有黑色L码吗", queued.contentText)
+        assertEquals(SOURCE_PROOF_OCR_LIVE_CHAT, queued.sourceProof)
+        assertEquals("explicit_one_time_user_consent", queued.captureConsentMode)
+        assertFalse(queued.toWirePayload().toString().contains("右侧旧卡片模糊"))
+
+        // 4. Repeat screen (重复) -> ACTIVE, 0 newly queued, pendingCount remains 1
+        val repeatRes = live.stepFromOcr(
+            ocrBlocks = step1Sampled,
+            input = obs.copy(nowMs = obs.nowMs + 3_000L),
+            guardDecision = guardDec,
+            contactSession = custSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs + 3_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, repeatRes.status)
+        assertEquals(0, repeatRes.newlyQueuedCount)
+        assertEquals(1, live.getPendingCount())
+
+        // 5. Duplicated anchor (重复媒体块) -> PAUSED, LIVE_ANCHOR_LOST, 0 queued
+        run {
+            val dupLive = WeChatLiveReceptionEngine()
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                dupLive.enableFromOcr(
+                    baselineSampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val dupPixels = buildSyntheticMediaChatPixelReader(
+                avatar = SyntheticRect(32, 420, 109, 109, 0xFF3A7BD5.toInt(), 0xFF2B5EA8.toInt()),
+                media = SyntheticRect(171, 420, 300, 540, 0xFF2D6A4F.toInt(), 0xFF52B788.toInt()),
+                extraRects = listOf(
+                    SyntheticRect(32, 1512, 109, 109, 0xFF3A7BD5.toInt(), 0xFF2B5EA8.toInt()),
+                    SyntheticRect(171, 1512, 300, 540, 0xFF2D6A4F.toInt(), 0xFF52B788.toInt()),
+                ),
+            )
+            val dupSampled = recognizeSyntheticChatFrame(baseOcrBlocks, pixelReader = dupPixels)
+            val dupRes = dupLive.stepFromOcr(
+                dupSampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.PAUSED, dupRes.status)
+            assertEquals("LIVE_ANCHOR_LOST", dupRes.errorCode)
+            assertEquals(0, dupRes.newlyQueuedCount)
+            assertEquals(0, dupLive.getPendingCount())
+            assertEquals("LIVE_DIAG phase=STEP result=REJECT detail=ANCHOR_LOST", dupRes.debugDiagnostic)
+        }
+
+        // 6. Lost / Clipped / Moved down (丢失、剪裁、下移) -> PAUSED, LIVE_ANCHOR_LOST, 0 queued
+        val lostCases = listOf(
+            "lost" to buildSyntheticMediaChatPixelReader(avatar = null, media = null),
+            "clipped_bottom" to buildSyntheticMediaChatPixelReader(
+                avatar = SyntheticRect(32, 1650, 109, 109, 0xFF3A7BD5.toInt(), 0xFF2B5EA8.toInt()),
+                media = SyntheticRect(171, 1650, 300, 440, 0xFF2D6A4F.toInt(), 0xFF52B788.toInt()),
+            ),
+            "moved_down" to buildSyntheticMediaChatPixelReader(
+                avatar = SyntheticRect(32, 1545, 109, 109, 0xFF3A7BD5.toInt(), 0xFF2B5EA8.toInt()),
+                media = SyntheticRect(171, 1545, 300, 540, 0xFF2D6A4F.toInt(), 0xFF52B788.toInt()),
+            ),
+        )
+        for ((label, badPixels) in lostCases) {
+            val e = WeChatLiveReceptionEngine()
+            assertEquals(
+                label,
+                LiveReceptionStatus.ACTIVE,
+                e.enableFromOcr(
+                    baselineSampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val badSampled = recognizeSyntheticChatFrame(baseOcrBlocks, pixelReader = badPixels)
+            val badRes = e.stepFromOcr(
+                badSampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.PAUSED, badRes.status)
+            assertEquals(label, "LIVE_ANCHOR_LOST", badRes.errorCode)
+            assertEquals(label, 0, badRes.newlyQueuedCount)
+            assertEquals(label, 0, e.getPendingCount())
+        }
+
+        // 7. Modified media, avatar, width/height, or horizontal alignment (改动) -> PAUSED, LIVE_ANCHOR_LOST, 0 queued
+        val modifiedCases = listOf(
+            "media_color_changed" to buildSyntheticMediaChatPixelReader(
+                media = SyntheticRect(171, 1512, 300, 540, 0xFFC0392B.toInt(), 0xFFE74C3C.toInt()),
+            ),
+            "avatar_changed" to buildSyntheticMediaChatPixelReader(
+                avatar = SyntheticRect(32, 1512, 109, 109, 0xFFD35400.toInt(), 0xFFF39C12.toInt()),
+            ),
+            "media_width_changed" to buildSyntheticMediaChatPixelReader(
+                media = SyntheticRect(171, 1512, 350, 540, 0xFF2D6A4F.toInt(), 0xFF52B788.toInt()),
+            ),
+            "media_x_shifted" to buildSyntheticMediaChatPixelReader(
+                media = SyntheticRect(205, 1512, 300, 540, 0xFF2D6A4F.toInt(), 0xFF52B788.toInt()),
+            ),
+        )
+        for ((label, modPixels) in modifiedCases) {
+            val e = WeChatLiveReceptionEngine()
+            assertEquals(
+                label,
+                LiveReceptionStatus.ACTIVE,
+                e.enableFromOcr(
+                    baselineSampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val modSampled = recognizeSyntheticChatFrame(baseOcrBlocks, pixelReader = modPixels)
+            val modRes = e.stepFromOcr(
+                modSampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.PAUSED, modRes.status)
+            assertEquals(label, "LIVE_ANCHOR_LOST", modRes.errorCode)
+            assertEquals(label, 0, modRes.newlyQueuedCount)
+            assertEquals(label, 0, e.getPendingCount())
+        }
+
+        // 8. Confusion / Scroll-up / Silent non-text / Risk signals / Scope boundaries (混淆)
+        run {
+            // 8a. Scroll-up event + new item below media -> PAUSED, LIVE_ANCHOR_LOST
+            val scrollEngine = WeChatLiveReceptionEngine()
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                scrollEngine.enableFromOcr(
+                    baselineSampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            scrollEngine.onScrollEvent(scrolledUp = true, nowMs = obs.nowMs + 1_500L)
+            val scrollBlocked = scrollEngine.stepFromOcr(
+                step1Sampled, obs.copy(nowMs = obs.nowMs + 2_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.PAUSED, scrollBlocked.status)
+            assertEquals("LIVE_ANCHOR_LOST", scrollBlocked.errorCode)
+            assertEquals(0, scrollBlocked.newlyQueuedCount)
+            assertEquals(0, scrollEngine.getPendingCount())
+
+            // 8b. Silent non-text sticker below media -> PAUSED, LIVE_ANCHOR_LOST
+            val silentStickerEngine = WeChatLiveReceptionEngine()
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                silentStickerEngine.enableFromOcr(
+                    baselineSampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val stickerBelowPixels = buildSyntheticMediaChatPixelReader(
+                avatar = SyntheticRect(32, 1350, 109, 109, 0xFF3A7BD5.toInt(), 0xFF2B5EA8.toInt()),
+                media = SyntheticRect(171, 1350, 300, 540, 0xFF2D6A4F.toInt(), 0xFF52B788.toInt()),
+                extraRects = listOf(
+                    SyntheticRect(171, 1930, 110, 110, 0xFFE67E22.toInt()),
+                ),
+            )
+            val stickerBelowSampled = recognizeSyntheticChatFrame(baseOcrBlocks, pixelReader = stickerBelowPixels)
+            val stickerRes = silentStickerEngine.stepFromOcr(
+                stickerBelowSampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.PAUSED, stickerRes.status)
+            assertEquals("LIVE_ANCHOR_LOST", stickerRes.errorCode)
+            assertEquals(0, stickerRes.newlyQueuedCount)
+
+            // 8c. Low-confidence risk signal (验证码 / 订单) in RIGHT_SELF must NOT be ignored
+            for (riskText in listOf("验证码 8842", "订单异常待处理")) {
+                val riskSampled = recognizeSyntheticChatFrame(
+                    listOf(
+                        OcrLineBlock("媒体客户", intArrayOf(380, 55, 620, 110)),
+                        OcrLineBlock(riskText, intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                        OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                        OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                    ),
+                    pixelReader = basePixels,
+                )
+                val riskEngine = WeChatLiveReceptionEngine()
+                val riskRes = riskEngine.enableFromOcr(
+                    riskSampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                )
+                assertEquals(LiveReceptionStatus.IDLE, riskRes.status)
+                assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", riskRes.errorCode)
+                assertEquals(0, riskEngine.getPendingCount())
+            }
+
+            // 8d. Backfill (非补收) still rejects the exact same media+blurred-right frame
+            val backfillRes = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = baselineSampled,
+                targetCustomerName = "媒体客户",
+                guardDecision = guardDec,
+                expectedWechatId = "wxid_cs_media_01",
+            )
+            assertFalse(backfillRes.ok)
+            assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", backfillRes.errorCode)
+
+            // 8e. Identity verification (非身份验证) still rejects blurred/media-only frame
+            val idGuard = WeChatGuardEngine(
+                WeChatIsolationConfig(
+                    sameDeviceDualMode = true,
+                    boundWechatId = "wxid_cs_media_01",
+                    subscriptionId = "sub_media_1",
+                    bindingVersion = 2,
+                ),
+            )
+            idGuard.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "媒体客户", nowMs = obs.nowMs)
+            val meOk = idGuard.stepContactVerificationFromOcr(
+                ocrBlocks = listOf(
+                    OcrLineBlock("客服主号", intArrayOf(220, 140, 560, 210)),
+                    OcrLineBlock("微信号：wxid_cs_media_01", intArrayOf(220, 215, 760, 265)),
+                    OcrLineBlock("服务", intArrayOf(140, 420, 290, 470)),
+                    OcrLineBlock("收藏", intArrayOf(140, 520, 290, 570)),
+                    OcrLineBlock("微信", intArrayOf(70, 900, 190, 960)),
+                    OcrLineBlock("通讯录", intArrayOf(320, 900, 460, 960)),
+                    OcrLineBlock("发现", intArrayOf(560, 900, 700, 960)),
+                    OcrLineBlock("我", intArrayOf(800, 900, 920, 960)),
+                ),
+                input = obs,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals("need_private_chat", meOk.step)
+            val idStepRes = idGuard.stepContactVerificationFromOcr(
+                ocrBlocks = baselineSampled,
+                input = obs.copy(nowMs = obs.nowMs + 200L),
+                explicitOneTimeUserConsent = true,
+            )
+            assertFalse(idStepRes.ok)
+            assertNull(idStepRes.session)
+            assertFalse(
+                WeChatChatBackfillVerifier.detectContactProfileFromOcr(
+                    baselineSampled,
+                    ownWechatId = "wxid_cs_media_01",
+                ).found,
+            )
+
+            // 8f. 6-step Continuity Proof (非身份验证) also rejects the media-only frame
+            val flowId = "flow_media_id_test"
+            val scopeSignals = ProjectionScopeSignals(
+                projectionSessionId = "proj_media_id_1",
+                userChoiceConfigUsed = true,
+                callbackRegistered = true,
+                projectionActive = true,
+                projectionStopped = false,
+                capturedContentVisible = true,
+                occludedVisibilityDropObserved = true,
+                unexpectedResizeObserved = false,
+                systemAppSelectorSucceeded = true,
+                selectorBackedOut = false,
+                selectorActivityName = ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY,
+                selectorPromptFlowId = flowId,
+                selectorPromptEpoch = 1L,
+                visibilityCallbackCount = 1,
+                targetDisappearedObserved = false,
+            )
+            val proofSession = WeChatProjectionContinuityProof(
+                ContinuitySessionConfig(
+                    flowId = flowId,
+                    role = ContactVerificationRole.CUSTOMER,
+                    epoch = 1L,
+                    projectionSessionId = "proj_media_id_1",
+                    boundPrimaryWechatId = "wxid_cs_media_01",
+                    expectedTargetName = "媒体客户",
+                    bindingSnapshot = WeChatBindingSnapshot("sub_media_1", 2, true),
+                    startedAtMs = obs.nowMs,
+                    ttlMs = 120_000L,
+                )
+            )
+            val envMe = ContinuityEnvironmentSnapshot(
+                nowMs = obs.nowMs,
+                flowId = flowId,
+                role = ContactVerificationRole.CUSTOMER,
+                epoch = 1L,
+                bindingSnapshot = WeChatBindingSnapshot("sub_media_1", 2, true),
+                scopeSignals = scopeSignals,
+                observedPkg = WECHAT_PACKAGE,
+                observedActivity = "com.tencent.mm.ui.LauncherUI",
+                reportedWindowId = 601,
+                visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 601, rootReadable = true, isFocused = true, isActive = true)),
+            )
+            assertTrue(
+                proofSession.step(
+                    envMe,
+                    listOf(
+                        OcrLineBlock("客服主号", intArrayOf(220, 140, 560, 210)),
+                        OcrLineBlock("微信号：wxid_cs_media_01", intArrayOf(220, 215, 760, 265)),
+                        OcrLineBlock("服务", intArrayOf(140, 420, 290, 470)),
+                        OcrLineBlock("收藏", intArrayOf(140, 520, 290, 570)),
+                        OcrLineBlock("微信", intArrayOf(70, 900, 190, 960)),
+                        OcrLineBlock("通讯录", intArrayOf(320, 900, 460, 960)),
+                        OcrLineBlock("发现", intArrayOf(560, 900, 700, 960)),
+                        OcrLineBlock("我", intArrayOf(800, 900, 920, 960)),
+                    ),
+                ).ok,
+            )
+            val proofChatFail = proofSession.step(envMe.copy(nowMs = obs.nowMs + 100L), baselineSampled)
+            assertFalse(proofChatFail.ok)
+            assertEquals("CHAT_ANCHOR_INSUFFICIENT", proofChatFail.errorCode)
+        }
+
+        // 8g. Scaled & Dark-theme layout (720x1600, #111111, offset coords) proves zero hardcoded coordinates or colors
+        run {
+            val darkPixels = buildSyntheticMediaChatPixelReader(
+                widthPx = 720,
+                heightPx = 1600,
+                canvasRgb = 0xFF111111.toInt(),
+                inputBarTopPx = 1408,
+                inputBarRgb = 0xFF1E1E1E.toInt(),
+                avatar = SyntheticRect(24, 990, 74, 74, 0xFF4EA8DE.toInt(), 0xFF2B6CB0.toInt()),
+                media = SyntheticRect(118, 990, 208, 360, 0xFF38A169.toInt(), 0xFF276749.toInt()),
+                extraRects = listOf(
+                    SyntheticRect(360, 510, 260, 170, 0xFF2C2C2C.toInt()),
+                    SyntheticRect(630, 510, 74, 74, 0xFF805AD5.toInt()),
+                ),
+            )
+            val darkBase = recognizeSyntheticChatFrame(baseOcrBlocks, widthPx = 720, heightPx = 1600, pixelReader = darkPixels)
+            val darkLive = WeChatLiveReceptionEngine()
+            val darkRes = darkLive.enableFromOcr(
+                darkBase, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, darkRes.status)
+            assertEquals(0, darkRes.newlyQueuedCount)
+
+            val darkStepPixels = buildSyntheticMediaChatPixelReader(
+                widthPx = 720,
+                heightPx = 1600,
+                canvasRgb = 0xFF111111.toInt(),
+                inputBarTopPx = 1408,
+                inputBarRgb = 0xFF1E1E1E.toInt(),
+                avatar = SyntheticRect(24, 870, 74, 74, 0xFF4EA8DE.toInt(), 0xFF2B6CB0.toInt()),
+                media = SyntheticRect(118, 870, 208, 360, 0xFF38A169.toInt(), 0xFF276749.toInt()),
+                extraRects = listOf(
+                    SyntheticRect(118, 1270, 280, 90, 0xFF2C2C2C.toInt()),
+                    SyntheticRect(24, 1270, 74, 74, 0xFF4EA8DE.toInt(), 0xFF2B6CB0.toInt()),
+                ),
+            )
+            val darkStepSampled = recognizeSyntheticChatFrame(
+                step1Blocks,
+                widthPx = 720,
+                heightPx = 1600,
+                pixelReader = darkStepPixels,
+            )
+            val darkStepRes = darkLive.stepFromOcr(
+                darkStepSampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, darkStepRes.status)
+            assertEquals(1, darkStepRes.newlyQueuedCount)
+            assertEquals("请问这款还有黑色L码吗", darkLive.peekNextPending()!!.contentText)
+        }
+
+        // 8h. Uncertain increment below media in STEP (混淆增量) -> PAUSED, 0 queued
+        run {
+            val uncBlocks = listOf(
+                OcrLineBlock("媒体客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 280, 845, 325), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 490, 560, 525), confidence = 0.96f),
+                OcrLineBlock("模糊新来信", intArrayOf(175, newBubbleNormY1, 530, newBubbleNormY2), confidence = 0.41f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            )
+            val uncSampled = recognizeSyntheticChatFrame(uncBlocks, pixelReader = step1Pixels)
+            val uncEngine = WeChatLiveReceptionEngine()
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                uncEngine.enableFromOcr(
+                    baselineSampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val uncStepRes = uncEngine.stepFromOcr(
+                uncSampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.PAUSED, uncStepRes.status)
+            assertEquals("OCR_LOW_CONFIDENCE", uncStepRes.errorCode)
+            assertEquals("LIVE_DIAG phase=STEP result=REJECT detail=LEFT_INBOUND_LOW_CONF", uncStepRes.debugDiagnostic)
+            assertEquals(0, uncStepRes.newlyQueuedCount)
+            assertEquals(0, uncEngine.getPendingCount())
+        }
+
+        // 9. Manager role (经理) -> NEVER uses media boundary compatibility path
+        run {
+            val mgrBlocks = listOf(
+                OcrLineBlock("媒体经理", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            )
+            val mgrSampled = recognizeSyntheticChatFrame(mgrBlocks, pixelReader = basePixels)
+            val mgrEngine = WeChatLiveReceptionEngine()
+            val mgrRes = mgrEngine.enableFromOcr(
+                mgrSampled, obs, mgrGuard, mgrSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.IDLE, mgrRes.status)
+            assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", mgrRes.errorCode)
+            assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=RIGHT_SELF_LOW_CONF", mgrRes.debugDiagnostic)
+            assertEquals(0, mgrEngine.getPendingCount())
+        }
+
+        // 10. No media (无图) -> maintains original RIGHT_SELF_LOW_CONF rejection
+        run {
+            val noMediaSampled = recognizeSyntheticChatFrame(
+                baseOcrBlocks,
+                pixelReader = buildSyntheticMediaChatPixelReader(avatar = null, media = null),
+            )
+            val noMediaEngine = WeChatLiveReceptionEngine()
+            val noMediaRes = noMediaEngine.enableFromOcr(
+                noMediaSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.IDLE, noMediaRes.status)
+            assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", noMediaRes.errorCode)
+            assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=RIGHT_SELF_LOW_CONF", noMediaRes.debugDiagnostic)
+            assertEquals(0, noMediaEngine.getPendingCount())
+        }
+
+        // 11. Original 5 rejection paths still reject even when unique media boundary is present
+        run {
+            val fiveRejects = listOf(
+                Triple(
+                    "LOW_CONF_TIME_BAR",
+                    "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                    listOf(
+                        OcrLineBlock("媒体客户", intArrayOf(380, 55, 620, 110)),
+                        OcrLineBlock("15:10", intArrayOf(420, 560, 580, 595), confidence = 0.4f),
+                        OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                    ),
+                ),
+                Triple(
+                    "RIGHT_SELF_LOW_CONF",
+                    "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                    listOf(
+                        OcrLineBlock("媒体客户", intArrayOf(380, 55, 620, 110)),
+                        OcrLineBlock("右气泡无图", intArrayOf(500, 350, 845, 395), confidence = 0.4f),
+                        OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                    ),
+                ),
+                Triple(
+                    "CENTERED_NOTICE_UNCERTAIN",
+                    "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                    listOf(
+                        OcrLineBlock("媒体客户", intArrayOf(380, 55, 620, 110)),
+                        OcrLineBlock("居中验证提示", intArrayOf(320, 420, 680, 465), confidence = 0.4f),
+                        OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                    ),
+                ),
+                Triple(
+                    "BUBBLE_SIDE_AMBIGUOUS",
+                    "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                    listOf(
+                        OcrLineBlock("媒体客户", intArrayOf(380, 55, 620, 110)),
+                        OcrLineBlock("模糊方向文本", intArrayOf(260, 420, 640, 465), confidence = 0.4f),
+                        OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                    ),
+                ),
+                Triple(
+                    "LEFT_INBOUND_LOW_CONF",
+                    "OCR_LOW_CONFIDENCE",
+                    listOf(
+                        OcrLineBlock("媒体客户", intArrayOf(380, 55, 620, 110)),
+                        OcrLineBlock("左气泡低置", intArrayOf(150, 420, 480, 465), confidence = 0.4f),
+                        OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+                    ),
+                ),
+            )
+            for ((detail, code, blks) in fiveRejects) {
+                val pixelsForCase = if (detail == "RIGHT_SELF_LOW_CONF") {
+                    buildSyntheticMediaChatPixelReader(avatar = null, media = null)
+                } else {
+                    basePixels
+                }
+                val sampled = recognizeSyntheticChatFrame(blks, pixelReader = pixelsForCase)
+                val e = WeChatLiveReceptionEngine()
+                val res = e.enableFromOcr(
+                    sampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                )
+                assertEquals(detail, LiveReceptionStatus.IDLE, res.status)
+                assertEquals(detail, code, res.errorCode)
+                assertEquals(detail, "LIVE_DIAG phase=BASELINE result=REJECT detail=$detail", res.debugDiagnostic)
+                assertEquals(detail, 0, res.newlyQueuedCount)
+                assertEquals(detail, 0, e.getPendingCount())
+            }
         }
     }
 }
