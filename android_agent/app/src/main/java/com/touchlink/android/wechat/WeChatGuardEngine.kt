@@ -1465,6 +1465,7 @@ class WeChatGuardEngine(
 
         val singleIfAny = visibleWindows.singleOrNull()
         val preCleanPkg = pkg.trim()
+        val cleanAct = activity.trim()
         val pkgConflictsWithSingle = singleIfAny != null &&
             preCleanPkg.isNotBlank() &&
             singleIfAny.pkg.trim().isNotBlank() &&
@@ -1473,6 +1474,23 @@ class WeChatGuardEngine(
             windowId > 0 &&
             singleIfAny.windowId > 0 &&
             windowId != singleIfAny.windowId
+        val multiWinMatchedTopMeta = if (visibleWindows.size > 1 && (preCleanPkg.isNotBlank() || windowId > 0)) {
+            visibleWindows.singleOrNull { w ->
+                (preCleanPkg.isBlank() || w.pkg.trim() == preCleanPkg) &&
+                    (windowId <= 0 || w.windowId == windowId)
+            }
+        } else {
+            null
+        }
+        val multiWinTopMetaConflict = visibleWindows.size > 1 && (
+            ((preCleanPkg.isNotBlank() || windowId > 0) && multiWinMatchedTopMeta == null) ||
+                (multiWinMatchedTopMeta != null && windowTitle.isNotBlank() &&
+                    multiWinMatchedTopMeta.windowTitle.isNotBlank() &&
+                    windowTitle != multiWinMatchedTopMeta.windowTitle) ||
+                (multiWinMatchedTopMeta != null && osWindowUserMatchPrimary != null &&
+                    multiWinMatchedTopMeta.osWindowUserMatchPrimary != null &&
+                    osWindowUserMatchPrimary != multiWinMatchedTopMeta.osWindowUserMatchPrimary)
+        )
         val unexpectedForeignPkgOnEmptyVisible = visibleWindows.isEmpty() &&
             preCleanPkg.isNotBlank() &&
             preCleanPkg != "com.android.systemui" &&
@@ -1486,6 +1504,7 @@ class WeChatGuardEngine(
             probeErrorCode == "WINDOW_CHANGED_DURING_PROBE" ||
             pkgConflictsWithSingle ||
             winIdConflictsWithSingle ||
+            multiWinTopMetaConflict ||
             unexpectedForeignPkgOnEmptyVisible ||
             midSampleWindowMutated
         ) {
@@ -1522,6 +1541,86 @@ class WeChatGuardEngine(
         }
 
         if (visibleWindows.size > 1) {
+            val focusedWins = visibleWindows.filter { it.isFocused }
+            val benignOverlayOverlap = if (visibleWindows.size == 2 &&
+                visibleWindows.distinctBy { it.windowId }.size == 2 &&
+                focusedWins.size == 1 &&
+                visibleWindows.all { w ->
+                    w.windowId > 0 &&
+                        w.rootReadable &&
+                        w.pkg.trim().isNotBlank() &&
+                        w.osWindowUserMatchPrimary != false &&
+                        !isWindowCloneSignal(w) &&
+                        !WeChatInAppAccountDetector.hasCloneTitleMarker(w.windowTitle)
+                } &&
+                !WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(cleanAct, emptyList())
+            ) {
+                val focusedOverlay = focusedWins.single()
+                val backgroundWin = visibleWindows.first { it !== focusedOverlay }
+                val overlayPkg = focusedOverlay.pkg.trim()
+                val validSysOverlay = overlayPkg == "com.android.systemui" &&
+                    focusedOverlay.windowId != snap.expectedWindowId &&
+                    focusedOverlay.windowId != snap.consentActivityWindowId &&
+                    focusedOverlay.windowId !in snap.confirmedBridgeWindowIds &&
+                    focusedOverlay.windowId in snap.confirmedProjectionWindowIds &&
+                    (snap.projectionDialogId == null || focusedOverlay.windowId == snap.projectionDialogId) &&
+                    !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(focusedOverlay.windowTitle) &&
+                    !WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(
+                        activity = cleanAct,
+                        windowTitle = focusedOverlay.windowTitle,
+                    ) &&
+                    (cleanAct.isBlank() ||
+                        cleanAct == snap.projectionDialogActivity ||
+                        WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
+                            pkg = "com.android.systemui",
+                            activity = cleanAct,
+                            windowTitle = focusedOverlay.windowTitle,
+                            projectionControlsPresent = false,
+                        ))
+                val validOwnOverlay = overlayPkg == WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE &&
+                    focusedOverlay.windowId != snap.expectedWindowId &&
+                    ((snap.consentActivityWindowId != null && focusedOverlay.windowId == snap.consentActivityWindowId) ||
+                        focusedOverlay.windowId in snap.confirmedBridgeWindowIds) &&
+                    !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(focusedOverlay.windowTitle) &&
+                    (cleanAct.isBlank() ||
+                        WeChatInAppAccountDetector.isTrustedOwnOcrConsentActivityWindow(
+                            pkg = WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE,
+                            activity = cleanAct,
+                            windowTitle = focusedOverlay.windowTitle,
+                            windowId = focusedOverlay.windowId,
+                            expectedConsentWindowId = snap.consentActivityWindowId,
+                        ))
+                val validExpectedPrimaryBg = backgroundWin.pkg.trim() == WECHAT_PACKAGE &&
+                    snap.expectedWindowId > 0 &&
+                    backgroundWin.windowId == snap.expectedWindowId &&
+                    backgroundWin.windowId != focusedOverlay.windowId &&
+                    !backgroundWin.isFocused &&
+                    !backgroundWin.isDialog &&
+                    !WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(
+                        windowTitle = backgroundWin.windowTitle,
+                    )
+                val topTitleConsistent = windowTitle.isBlank() ||
+                    (!WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = windowTitle) &&
+                        (multiWinMatchedTopMeta == backgroundWin ||
+                            !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(windowTitle)))
+                (validSysOverlay || validOwnOverlay) && validExpectedPrimaryBg && topTitleConsistent
+            } else {
+                false
+            }
+            if (benignOverlayOverlap) {
+                // Brief registered-overlay + primary-WeChat overlap: keep waiting within original 1500ms budget
+                // without clearing transient deferral, claiming primary readable, or restoring identity.
+                markPreRecheckOutcome(LivePreResultRecheckOutcome.STILL_UNREADABLE)
+                pendingOcrConsentSnapshot = snap.copy(
+                    transientMonotonicFloorMs = snap.transientMonotonicFloorMs?.let { maxOf(it, nowMs) } ?: nowMs,
+                )
+                return@synchronized PreResultWaitRecheckOutcome(
+                    ok = true,
+                    clearedToSystemWait = false,
+                    clearedToPrimaryReturn = false,
+                    shouldContinue = true,
+                )
+            }
             val unknownWins = visibleWindows.filter { !it.rootReadable || it.pkg.isBlank() }
             markPreRecheckOutcome(LivePreResultRecheckOutcome.REJECTED)
             discardConsentLocked(
@@ -1548,8 +1647,7 @@ class WeChatGuardEngine(
         }
 
         val single = visibleWindows.single()
-        val cleanPkg = pkg.trim()
-        val cleanAct = activity.trim()
+        val cleanPkg = preCleanPkg
 
         // 1. Fresh proof: exact registered confirmed system projection selector still focused, readable, unique, risk-free.
         val matchesSameConfirmedSystemPicker = single.rootReadable &&
