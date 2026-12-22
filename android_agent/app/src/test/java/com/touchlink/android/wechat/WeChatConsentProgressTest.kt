@@ -1972,4 +1972,199 @@ class WeChatConsentProgressTest {
             assertFalse(badG.isOcrPrimaryVerified())
         }
     }
+
+    @Test
+    fun `concurrent readable callback during precondition sample is accepted while second confirmed system fade re-evaluates origin`() {
+        val wechatFocused = wechat.copy(isFocused = true, isActive = true)
+        val unreadablePrimary = VisibleWindowMeta(pkg = "", windowId = 23, isFocused = true, isActive = true, rootReadable = false)
+        val fadingSysSole = VisibleWindowMeta(pkg = "", windowId = 27, isFocused = true, isActive = true, rootReadable = false)
+
+        fun startWithSystemPickerAndPrimaryDeferral(baseMs: Long): WeChatGuardEngine {
+            val g = WeChatGuardEngine(
+                WeChatIsolationConfig(
+                    boundWechatId = "wxid_cs_primary",
+                    subscriptionId = "sub_c2",
+                    bindingVersion = 4,
+                    managedProfileActive = true,
+                )
+            )
+            g.updateProfileProbe(ProfileProbeSnapshot(cloneProfileDetected = true))
+            g.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "林女士", nowMs = baseMs)
+            val me = g.stepContactVerificationFromOcr(
+                listOf(
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 720, 270)),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+                ),
+                returning.copy(nowMs = baseMs + 100L),
+                true,
+            )
+            assertEquals("need_private_chat", me.step)
+            g.beginOcrConsentSuspension(23, baseMs + 500L)
+            assertTrue(g.confirmAndNoteOcrConsentActivityWindow(24, nowMs = baseMs + 600L))
+            g.onForegroundOrWindowChanged(picker.pkg, "MediaProjectionPermissionActivity", 26, baseMs + 700L)
+            g.onForegroundOrWindowChanged(picker.pkg, picker.activity, 27, baseMs + 800L)
+            // Phase 1: expected primary transiently unreadable at baseMs + 1_000
+            val d1 = g.onWindowObservation(returning.copy(nowMs = baseMs + 1_000L, visibleWindows = listOf(unreadablePrimary)))
+            assertEquals("OCR_CONSENT_SUSPENDED", d1.errorCode)
+            return g
+        }
+
+        // 1) Concurrent callback race: +500 sample starts -> +501 readable a11y callback arrives -> +502 sample completes -> MUST NOT misclassify CLOCK_ROLLBACK
+        val gConcurrent = startWithSystemPickerAndPrimaryDeferral(10_000L)
+        val preToken = gConcurrent.captureOcrPreSampleContext()
+        gConcurrent.onWindowObservation(returning.copy(nowMs = 11_501L, visibleWindows = listOf(wechatFocused)))
+        val resConc = gConcurrent.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 11_500L,
+            nowMs = 11_502L,
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+            preSampleContext = preToken,
+        )
+        assertTrue(resConc.ok)
+        assertTrue(gConcurrent.hasActiveOcrConsentSuspension(12_800L))
+        assertFalse(gConcurrent.isOcrPrimaryVerified())
+        assertTrue(gConcurrent.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 12_900L, visibleWindows = listOf(wechatFocused)))
+        assertTrue(gConcurrent.isOcrPrimaryVerified())
+
+        // 2) Negative concurrency / real rollback cases with preSampleContext
+        // 2a) End before latest observation (+500 start, +501 callback, +500 end) -> CLOCK_ROLLBACK
+        val gEndBeforeCb = startWithSystemPickerAndPrimaryDeferral(20_000L)
+        val tokEndBeforeCb = gEndBeforeCb.captureOcrPreSampleContext()
+        gEndBeforeCb.onWindowObservation(returning.copy(nowMs = 21_501L, visibleWindows = listOf(wechatFocused)))
+        val resEndBeforeCb = gEndBeforeCb.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 21_500L,
+            nowMs = 21_500L,
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+            preSampleContext = tokEndBeforeCb,
+        )
+        assertFalse(resEndBeforeCb.ok)
+        assertEquals("CLOCK_ROLLBACK", resEndBeforeCb.errorCode)
+
+        // 2b) Stale sample taken BEFORE new consent session MUST NOT overwrite or clear the new session
+        val gNewSession = startWithSystemPickerAndPrimaryDeferral(30_000L)
+        val staleTok = gNewSession.captureOcrPreSampleContext()
+        assertTrue(gNewSession.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 31_400L, visibleWindows = listOf(wechatFocused)))
+        gNewSession.beginOcrConsentSuspension(23, 31_500L)
+        assertTrue(gNewSession.confirmAndNoteOcrConsentActivityWindow(28, nowMs = 31_550L))
+        val resStaleSession = gNewSession.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 31_200L,
+            nowMs = 31_600L,
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+            preSampleContext = staleTok,
+        )
+        assertFalse(resStaleSession.ok)
+        assertEquals("OCR_CONSENT_MISMATCH", resStaleSession.errorCode)
+        // Newer session MUST remain alive & restorable!
+        assertTrue(gNewSession.hasActiveOcrConsentSuspension(31_650L))
+        assertTrue(gNewSession.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 31_700L, visibleWindows = listOf(wechatFocused)))
+
+        // 2c) Stale sample started BEFORE a new unreadable interval MUST NOT clear the new unreadable timer
+        val gNewUnreadable = startWithSystemPickerAndPrimaryDeferral(40_000L)
+        gNewUnreadable.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 41_200L,
+            nowMs = 41_210L,
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+        )
+        val tokBeforeNewInterval = gNewUnreadable.captureOcrPreSampleContext()
+        // New unreadable interval starts at 41_300L
+        gNewUnreadable.onWindowObservation(picker.copy(windowId = 27, nowMs = 41_300L, visibleWindows = listOf(fadingSysSole)))
+        val resStaleInterval = gNewUnreadable.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 41_250L,
+            nowMs = 41_350L,
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+            preSampleContext = tokBeforeNewInterval,
+        )
+        assertFalse(resStaleInterval.ok)
+        // New interval timer at 41_300L MUST remain intact (active within 1500ms, expires >1500ms)
+        assertTrue(gNewUnreadable.hasActiveOcrConsentSuspension(42_500L))
+        assertFalse(gNewUnreadable.hasActiveOcrConsentSuspension(42_850L))
+
+        // 3) Same consent session, second transition: Phase 1 EXPECTED_PRIMARY cleared -> Phase 2 CONFIRMED_SYSTEM fade (+202ms, +1500ms succeed; +1501ms reject)
+        for (fadeRecoveryOffsetMs in listOf(202L, 1_500L)) {
+            val gFade = startWithSystemPickerAndPrimaryDeferral(50_000L)
+            val pre1 = gFade.captureOcrPreSampleContext()
+            assertTrue(
+                gFade.confirmTransientPrimaryWechatReadableIfMatching(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "微信",
+                    windowId = 23,
+                    visibleWindows = listOf(wechatFocused),
+                    sampleStartedAtMs = 51_200L,
+                    nowMs = 51_210L,
+                    triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+                    preSampleContext = pre1,
+                ).ok
+            )
+            // Phase 2: closing confirmed system picker(27) passively fades out alone at 51_500L
+            val tFadeStart = 51_500L
+            val fadeDec = gFade.onWindowObservation(
+                picker.copy(windowId = 27, nowMs = tFadeStart, visibleWindows = listOf(fadingSysSole))
+            )
+            assertEquals("OCR_CONSENT_SUSPENDED", fadeDec.errorCode)
+            val diagDuringFade = gFade.formatLiveGuardAttributionDiagnostic()
+            assertTrue("expected CONFIRMED_SYSTEM during 2nd interval, got $diagDuringFade", diagDuringFade.contains("trans_origin=CONFIRMED_SYSTEM"))
+            assertTrue(diagDuringFade.contains("first_read_bucket=WITHIN_500MS"))
+            assertTrue(diagDuringFade.contains("first_read_trigger=BEFORE_CAPTURE"))
+
+            // Recover at +202ms or exact +1500ms -> keeps suspended and succeeds restore even >1500ms later!
+            val pre2 = gFade.captureOcrPreSampleContext()
+            val confirm2 = gFade.confirmTransientPrimaryWechatReadableIfMatching(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信",
+                windowId = 23,
+                visibleWindows = listOf(wechatFocused),
+                sampleStartedAtMs = tFadeStart + fadeRecoveryOffsetMs - 5L,
+                nowMs = tFadeStart + fadeRecoveryOffsetMs,
+                triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+                preSampleContext = pre2,
+            )
+            assertTrue("failed offset=$fadeRecoveryOffsetMs", confirm2.ok)
+            assertTrue(gFade.hasActiveOcrConsentSuspension(tFadeStart + fadeRecoveryOffsetMs + 500L))
+            assertFalse(gFade.isOcrPrimaryVerified())
+            assertTrue(gFade.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = tFadeStart + fadeRecoveryOffsetMs + 600L, visibleWindows = listOf(wechatFocused)))
+            assertTrue(gFade.isOcrPrimaryVerified())
+        }
+
+        // Phase 2 +1501ms MUST reject with TIMEOUT / UNREADABLE_OVERLAY / CONFIRMED_SYSTEM while preserving first readable timing diag!
+        val gFadeLate = startWithSystemPickerAndPrimaryDeferral(60_000L)
+        assertTrue(
+            gFadeLate.confirmTransientPrimaryWechatReadableIfMatching(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信",
+                windowId = 23,
+                visibleWindows = listOf(wechatFocused),
+                sampleStartedAtMs = 61_200L,
+                nowMs = 61_210L,
+                triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+            ).ok
+        )
+        val tLateStart = 61_500L
+        gFadeLate.onWindowObservation(picker.copy(windowId = 27, nowMs = tLateStart, visibleWindows = listOf(fadingSysSole)))
+        assertFalse(gFadeLate.hasActiveOcrConsentSuspension(tLateStart + 1_501L))
+        val lateDiag = gFadeLate.formatLiveGuardAttributionDiagnostic()
+        assertTrue(lateDiag, lateDiag.contains("timing=TIMEOUT"))
+        assertTrue(lateDiag, lateDiag.contains("first_fail=UNREADABLE_OVERLAY"))
+        assertTrue(lateDiag, lateDiag.contains("trans_origin=CONFIRMED_SYSTEM"))
+        assertTrue(lateDiag, lateDiag.contains("first_read_bucket=WITHIN_500MS"))
+        assertTrue(lateDiag, lateDiag.contains("first_read_trigger=BEFORE_CAPTURE"))
+    }
 }

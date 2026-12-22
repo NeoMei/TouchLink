@@ -4065,9 +4065,48 @@ class WeChatLiveReceptionTest {
             assertEquals(1, incRes.newlyQueuedCount)
             assertEquals("LIVE_DIAG phase=STEP result=OK detail=STEP_COLLECTED", incRes.debugDiagnostic)
 
+            // 2b) Real AgentForegroundService service-path concurrency regression: +500 sample start, +501 concurrent readable a11y callback, +502 sample finish
+            controller.liveEngine.resetSession("test_reset_conc")
+            val tC0 = evalIncMs + 2_000L
+            controller.beginOcrConsentSuspension(expectedWindowId = winId, nowMs = tC0)
+            assertTrue(controller.confirmOcrConsentActivityWindow(windowId = 807, nowMs = tC0 + 100L))
+            engine.onForegroundOrWindowChanged(
+                "com.android.systemui",
+                "com.android.systemui.media.MediaProjectionPermissionActivity",
+                windowId = 808,
+                nowMs = tC0 + 200L,
+                windowTitle = "要与灵指共享您的屏幕吗？",
+                projectionControlsPresent = true,
+            )
+            val tConcStart = tC0 + 400L
+            engine.onWindowObservation(emptyObs.copy(nowMs = tConcStart, visibleWindows = listOf(unreadablePrimary)))
+            var clkSeq = 0
+            val concTimes = longArrayOf(tConcStart + 500L, tConcStart + 502L)
+            com.touchlink.android.agent.AgentForegroundService.evaluateAndConfirmOcrWindowPrecondition(
+                controller = controller,
+                preconditionProvider = {
+                    // Concurrent a11y callback fires DURING precondition evaluation at +501ms!
+                    engine.onWindowObservation(emptyObs.copy(nowMs = tConcStart + 501L, visibleWindows = listOf(wechatMeta)))
+                    validPrecond
+                },
+                clockMs = { concTimes[clkSeq++] },
+                triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+            )
+            assertTrue(engine.hasActiveOcrConsentSuspension(tConcStart + 1_900L))
+            assertTrue(controller.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", winId, nowMs = tConcStart + 2_000L, visibleWindows = listOf(wechatMeta)))
+            val concBase = controller.enableLiveReceptionFromOcr(
+                ocrBlocks = chatBlocks,
+                windowInput = emptyObs.copy(nowMs = tConcStart + 2_000L),
+                guardDecision = engine.checkScreenshotAllowed(tConcStart + 2_000L),
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, concBase.status)
+
             // 3) Negative on live_increment: timeout BEFORE any readable precondition check -> must reject & stop OCR!
             AgentRuntime.clearLogs()
-            val tTO = evalIncMs + 2_000L
+            val tTO = tConcStart + 4_000L
             controller.beginOcrConsentSuspension(expectedWindowId = winId, nowMs = tTO)
             assertTrue(controller.confirmOcrConsentActivityWindow(windowId = 805, nowMs = tTO + 100L))
             engine.onForegroundOrWindowChanged(

@@ -135,6 +135,7 @@ class AgentForegroundService : Service() {
             mismatchMessage: String = "WINDOW_CONTEXT_CHANGED: 截屏前微信窗口已切换，已中止本机识字",
             requireActiveConsent: Boolean = true,
         ): Pair<AgentAccessibilityService.OcrWindowPrecondition, Long> {
+            val preSampleContext = controller.captureOcrPreSampleContext()
             val sampleStartedAtMs = clockMs()
             val pre = preconditionProvider()
             val sampleCompletedAtMs = clockMs()
@@ -170,6 +171,7 @@ class AgentForegroundService : Service() {
                 nowMs = sampleCompletedAtMs,
                 triggerPath = triggerPath,
                 requireActiveConsent = requireActiveConsent,
+                preSampleContext = preSampleContext,
             )
             if (!confirm.ok) {
                 throw IllegalStateException("${confirm.errorCode}: ${confirm.reasonZh}")

@@ -48,10 +48,13 @@ class WeChatGuardEngine(
         val verificationEpoch: Long = 0L,
         val transientUnreadableStartedAtMs: Long? = null,
         val transientUnreadableWindowId: Int? = null,
+        val activeTransientOrigin: OcrTransientWindowOrigin = OcrTransientWindowOrigin.NONE,
         val transientUnreadableOrigin: OcrTransientWindowOrigin = OcrTransientWindowOrigin.NONE,
         val transientMonotonicFloorMs: Long? = null,
         val firstReadableCheckBucket: OcrReadableCheckBucket = OcrReadableCheckBucket.NONE,
         val firstReadableCheckTrigger: OcrConsentTriggerPath = OcrConsentTriggerPath.NONE,
+        val consentSessionId: Long = 0L,
+        val transientDeferralSeq: Long = 0L,
     )
 
     companion object {
@@ -77,6 +80,17 @@ class WeChatGuardEngine(
         AFTER_1500MS,
         BEFORE_START,
     }
+
+    internal data class OcrPreSampleContext(
+        val hadActiveSnapshot: Boolean,
+        val consentSessionId: Long = 0L,
+        val transientDeferralSeq: Long = 0L,
+        val expectedWindowId: Int = -1,
+        val flowId: String = "",
+        val verificationEpoch: Long = -1L,
+        val transientStartedAtMs: Long? = null,
+        val floorAtSampleStartMs: Long? = null,
+    )
 
     internal data class TransientReadableConfirmOutcome(
         val ok: Boolean,
@@ -118,6 +132,7 @@ class WeChatGuardEngine(
     private var verifiedPrimaryAtMs: Long = 0L
     private var verifiedPrimaryByOcr: Boolean = false
     private var pendingOcrConsentSnapshot: OcrConsentSnapshot? = null
+    private var consentSessionSeq: Long = 0L
 
     enum class OcrConsentEventKind {
         NONE,
@@ -340,6 +355,7 @@ class WeChatGuardEngine(
             val primVis = attr?.hasReadablePrimaryWechat ?: false
             val timing = attr?.timingFailureKind ?: OcrConsentTimingFailureKind.NONE
             val transOrigin = attr?.transientWindowOrigin
+                ?: activeSnap?.activeTransientOrigin?.takeIf { it != OcrTransientWindowOrigin.NONE }
                 ?: activeSnap?.transientUnreadableOrigin
                 ?: OcrTransientWindowOrigin.NONE
             val firstReadBucket = attr?.firstReadableCheckBucket
@@ -457,7 +473,9 @@ class WeChatGuardEngine(
             confirmedBridgeCount = ownBridgeIds.size,
             primaryWechatFocusedOrActive = primaryWechatMatches.any { it.isFocused || it.isActive },
             timingFailureKind = timingFailureKind,
-            transientWindowOrigin = snap?.transientUnreadableOrigin ?: OcrTransientWindowOrigin.NONE,
+            transientWindowOrigin = snap?.activeTransientOrigin?.takeIf { it != OcrTransientWindowOrigin.NONE }
+                ?: snap?.transientUnreadableOrigin
+                ?: OcrTransientWindowOrigin.NONE,
             firstReadableCheckBucket = snap?.firstReadableCheckBucket ?: OcrReadableCheckBucket.NONE,
             firstReadableCheckTrigger = snap?.firstReadableCheckTrigger ?: OcrConsentTriggerPath.NONE,
         )
@@ -762,6 +780,7 @@ class WeChatGuardEngine(
             createdAtMs = nowMs,
             expiresAtMs = nowMs + 25_000L,
             verificationEpoch = contactVerificationEpoch,
+            consentSessionId = ++consentSessionSeq,
         )
     }
 
@@ -939,6 +958,7 @@ class WeChatGuardEngine(
         return recorded.copy(
             transientUnreadableStartedAtMs = null,
             transientUnreadableWindowId = null,
+            activeTransientOrigin = OcrTransientWindowOrigin.NONE,
             transientMonotonicFloorMs = floor,
         )
     }
@@ -947,6 +967,8 @@ class WeChatGuardEngine(
         snap: OcrConsentSnapshot,
         nowMs: Long,
         sampleStartedAtMs: Long? = null,
+        floorAtSampleStartMs: Long? = snap.transientMonotonicFloorMs,
+        transientStartAtSampleStartMs: Long? = snap.transientUnreadableStartedAtMs,
     ): OcrConsentTimingFailureKind {
         if (sampleStartedAtMs != null && (nowMs < sampleStartedAtMs || sampleStartedAtMs < snap.createdAtMs)) {
             return OcrConsentTimingFailureKind.CLOCK_ROLLBACK
@@ -954,13 +976,19 @@ class WeChatGuardEngine(
         if (nowMs < snap.createdAtMs) {
             return OcrConsentTimingFailureKind.CLOCK_ROLLBACK
         }
-        val floor = snap.transientMonotonicFloorMs
-        if (floor != null && ((sampleStartedAtMs != null && sampleStartedAtMs < floor) || nowMs < floor)) {
+        if (floorAtSampleStartMs != null && sampleStartedAtMs != null && sampleStartedAtMs < floorAtSampleStartMs) {
+            return OcrConsentTimingFailureKind.CLOCK_ROLLBACK
+        }
+        val currentFloor = snap.transientMonotonicFloorMs
+        if (currentFloor != null && nowMs < currentFloor) {
+            return OcrConsentTimingFailureKind.CLOCK_ROLLBACK
+        }
+        if (sampleStartedAtMs != null && transientStartAtSampleStartMs != null && sampleStartedAtMs < transientStartAtSampleStartMs) {
             return OcrConsentTimingFailureKind.CLOCK_ROLLBACK
         }
         val transientStart = snap.transientUnreadableStartedAtMs
         if (transientStart != null) {
-            if ((sampleStartedAtMs != null && sampleStartedAtMs < transientStart) || nowMs < transientStart) {
+            if (nowMs < transientStart) {
                 return OcrConsentTimingFailureKind.CLOCK_ROLLBACK
             }
             if ((nowMs - transientStart) > OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS) {
@@ -1007,7 +1035,7 @@ class WeChatGuardEngine(
         ) {
             return false
         }
-        if (snap.transientUnreadableOrigin == OcrTransientWindowOrigin.EXPECTED_PRIMARY &&
+        if (snap.activeTransientOrigin == OcrTransientWindowOrigin.EXPECTED_PRIMARY &&
             snap.transientUnreadableWindowId != null &&
             snap.transientUnreadableWindowId != snap.expectedWindowId
         ) {
@@ -1075,6 +1103,20 @@ class WeChatGuardEngine(
         )
     }
 
+    internal fun captureOcrPreSampleContext(): OcrPreSampleContext = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot ?: return@synchronized OcrPreSampleContext(hadActiveSnapshot = false)
+        OcrPreSampleContext(
+            hadActiveSnapshot = true,
+            consentSessionId = snap.consentSessionId,
+            transientDeferralSeq = snap.transientDeferralSeq,
+            expectedWindowId = snap.expectedWindowId,
+            flowId = snap.pendingVerificationFlow?.flowId.orEmpty(),
+            verificationEpoch = snap.verificationEpoch,
+            transientStartedAtMs = snap.transientUnreadableStartedAtMs,
+            floorAtSampleStartMs = snap.transientMonotonicFloorMs,
+        )
+    }
+
     internal fun confirmTransientPrimaryWechatReadableIfMatching(
         pkg: String,
         windowTitle: String,
@@ -1087,6 +1129,7 @@ class WeChatGuardEngine(
         nowMs: Long,
         triggerPath: OcrConsentTriggerPath,
         requireActiveConsent: Boolean = true,
+        preSampleContext: OcrPreSampleContext? = null,
     ): TransientReadableConfirmOutcome = synchronized(lock) {
         var snap = pendingOcrConsentSnapshot
         if (snap == null) {
@@ -1122,6 +1165,37 @@ class WeChatGuardEngine(
             )
         }
 
+        if (preSampleContext != null) {
+            if (!preSampleContext.hadActiveSnapshot || snap.consentSessionId != preSampleContext.consentSessionId) {
+                // Stale sample from before a newer consent session must never clear or overwrite the newer session.
+                return@synchronized TransientReadableConfirmOutcome(
+                    ok = false,
+                    errorCode = "OCR_CONSENT_MISMATCH",
+                    reasonZh = "检测到新一轮单次授权会话，已忽略陈旧采样",
+                )
+            }
+            if (snap.expectedWindowId != preSampleContext.expectedWindowId ||
+                snap.pendingVerificationFlow?.flowId.orEmpty() != preSampleContext.flowId ||
+                snap.verificationEpoch != preSampleContext.verificationEpoch
+            ) {
+                return@synchronized TransientReadableConfirmOutcome(
+                    ok = false,
+                    errorCode = "OCR_CONSENT_MISMATCH",
+                    reasonZh = "核验会话标识在采样期间已变更，已忽略陈旧采样",
+                )
+            }
+            val newUnreadableIntervalStarted = snap.transientUnreadableStartedAtMs != null &&
+                snap.transientDeferralSeq != preSampleContext.transientDeferralSeq
+            if (newUnreadableIntervalStarted) {
+                // Never let a sample taken before a new unreadable interval began clear the new timer.
+                return@synchronized TransientReadableConfirmOutcome(
+                    ok = false,
+                    errorCode = "WINDOW_CONTEXT_CHANGED",
+                    reasonZh = "采样期间出现新的瞬时不可读过渡区间，已中止陈旧确认",
+                )
+            }
+        }
+
         val hasSoleReadablePrimary = isSoleReadableExpectedPrimaryWindowLocked(
             snap = snap,
             pkg = pkg,
@@ -1135,7 +1209,23 @@ class WeChatGuardEngine(
             pendingOcrConsentSnapshot = snap
         }
 
-        val timingFailure = classifyTimingFailureLocked(snap, nowMs, sampleStartedAtMs)
+        val floorAtSampleStart = if (preSampleContext != null) {
+            preSampleContext.floorAtSampleStartMs
+        } else {
+            snap.transientMonotonicFloorMs
+        }
+        val transientStartAtSampleStart = if (preSampleContext != null) {
+            preSampleContext.transientStartedAtMs
+        } else {
+            snap.transientUnreadableStartedAtMs
+        }
+        val timingFailure = classifyTimingFailureLocked(
+            snap = snap,
+            nowMs = nowMs,
+            sampleStartedAtMs = sampleStartedAtMs,
+            floorAtSampleStartMs = floorAtSampleStart,
+            transientStartAtSampleStartMs = transientStartAtSampleStart,
+        )
         if (timingFailure == OcrConsentTimingFailureKind.CLOCK_ROLLBACK) {
             discardConsentLocked(
                 code = "CLOCK_ROLLBACK",
@@ -2075,14 +2165,19 @@ class WeChatGuardEngine(
             val withinTransientGrace = nowMs >= transientStartMs &&
                 (nowMs - transientStartMs) <= OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS
             if (canDeferPassiveSystemFade && withinTransientGrace) {
-                val origin = snap.transientUnreadableOrigin.takeIf { it != OcrTransientWindowOrigin.NONE }
-                    ?: OcrTransientWindowOrigin.CONFIRMED_SYSTEM
+                val isNewInterval = snap.transientUnreadableStartedAtMs == null
+                val nextSeq = if (isNewInterval) snap.transientDeferralSeq + 1L else snap.transientDeferralSeq
+                val currentIntervalOrigin = OcrTransientWindowOrigin.CONFIRMED_SYSTEM
+                val diagOrigin = snap.transientUnreadableOrigin.takeIf { it != OcrTransientWindowOrigin.NONE }
+                    ?: currentIntervalOrigin
                 val floor = snap.transientMonotonicFloorMs?.let { maxOf(it, nowMs) } ?: maxOf(transientStartMs, nowMs)
                 pendingOcrConsentSnapshot = snap.copy(
                     transientUnreadableStartedAtMs = transientStartMs,
                     transientUnreadableWindowId = soleClosingSys!!.windowId,
-                    transientUnreadableOrigin = origin,
+                    activeTransientOrigin = currentIntervalOrigin,
+                    transientUnreadableOrigin = diagOrigin,
                     transientMonotonicFloorMs = floor,
+                    transientDeferralSeq = nextSeq,
                 )
                 clearPrimaryVerificationLocked()
                 lastObservedNodes = emptyList()
@@ -2139,6 +2234,7 @@ class WeChatGuardEngine(
             snap.copy(
                 transientUnreadableStartedAtMs = null,
                 transientUnreadableWindowId = null,
+                activeTransientOrigin = OcrTransientWindowOrigin.NONE,
                 transientMonotonicFloorMs = floor,
             )
         } else {
@@ -5092,14 +5188,19 @@ class WeChatGuardEngine(
                 nowMs >= transientStartMs &&
                 (nowMs - transientStartMs) <= OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS
             if (canDeferExpectedPrimaryUnreadable && withinTransientGrace) {
-                val origin = snap!!.transientUnreadableOrigin.takeIf { it != OcrTransientWindowOrigin.NONE }
-                    ?: OcrTransientWindowOrigin.EXPECTED_PRIMARY
+                val isNewInterval = snap!!.transientUnreadableStartedAtMs == null
+                val nextSeq = if (isNewInterval) snap.transientDeferralSeq + 1L else snap.transientDeferralSeq
+                val currentIntervalOrigin = OcrTransientWindowOrigin.EXPECTED_PRIMARY
+                val diagOrigin = snap.transientUnreadableOrigin.takeIf { it != OcrTransientWindowOrigin.NONE }
+                    ?: currentIntervalOrigin
                 val floor = snap.transientMonotonicFloorMs?.let { maxOf(it, nowMs) } ?: maxOf(transientStartMs, nowMs)
                 pendingOcrConsentSnapshot = snap.copy(
                     transientUnreadableStartedAtMs = transientStartMs,
                     transientUnreadableWindowId = solePrimaryCandidate!!.windowId,
-                    transientUnreadableOrigin = origin,
+                    activeTransientOrigin = currentIntervalOrigin,
+                    transientUnreadableOrigin = diagOrigin,
                     transientMonotonicFloorMs = floor,
+                    transientDeferralSeq = nextSeq,
                 )
                 clearPrimaryVerificationLocked()
                 currentPkg = WECHAT_PACKAGE

@@ -863,6 +863,9 @@ object WeChatIsolationController {
         return expired
     }
 
+    internal fun captureOcrPreSampleContext(): WeChatGuardEngine.OcrPreSampleContext =
+        engine.captureOcrPreSampleContext()
+
     internal fun confirmTransientPrimaryWechatReadableIfMatching(
         pkg: String,
         windowTitle: String,
@@ -875,6 +878,7 @@ object WeChatIsolationController {
         nowMs: Long = System.currentTimeMillis(),
         triggerPath: WeChatGuardEngine.OcrConsentTriggerPath,
         requireActiveConsent: Boolean = true,
+        preSampleContext: WeChatGuardEngine.OcrPreSampleContext? = null,
     ): WeChatGuardEngine.TransientReadableConfirmOutcome = engine.confirmTransientPrimaryWechatReadableIfMatching(
         pkg = pkg,
         windowTitle = windowTitle,
@@ -887,6 +891,7 @@ object WeChatIsolationController {
         nowMs = nowMs,
         triggerPath = triggerPath,
         requireActiveConsent = requireActiveConsent,
+        preSampleContext = preSampleContext,
     )
 
     fun restoreOcrConsentIfMatching(
