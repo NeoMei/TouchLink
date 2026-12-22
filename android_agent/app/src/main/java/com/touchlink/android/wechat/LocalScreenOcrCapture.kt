@@ -230,6 +230,21 @@ object LocalScreenOcrCapture {
             (recheckMeId && WeChatChatBackfillVerifier.hasValidHighConfidence(block.confidence) &&
                 WeChatChatBackfillVerifier.hasSpuriousIdStroke(block))
 
+    private fun attachMeMenuSkipReasonIfDebug(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): List<OcrLineBlock> {
+        val skip = WeChatChatBackfillVerifier.classifyMeMenuRecheckSkipReason(
+            blocks = blocks,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+        ) ?: return blocks
+        return WeChatChatBackfillVerifier.attachMenuRegionRecheckState(blocks, skip)
+    }
+
     private suspend fun corroborateLowConfidenceBlocksWithFactory(
         blocks: List<OcrLineBlock>,
         widthPx: Int,
@@ -247,9 +262,11 @@ object LocalScreenOcrCapture {
         val shouldCheckProfile = runBubbleAndProfileRecheck &&
             shouldConsiderProfileRecheck(blocks, widthPx, heightPx, pixelReader)
         val shouldCheckMeMenu = recheckMeId &&
-            WeChatChatBackfillVerifier.shouldConsiderMeMenuRegionRecheck(blocks)
+            WeChatChatBackfillVerifier.shouldConsiderMeMenuRegionRecheck(blocks, widthPx, heightPx, pixelReader)
         if (blocks.none { needsSecondPass(it, recheckMeId) } && !shouldCheckProfile && !shouldCheckMeMenu) {
-            val base = attachSecondPassDiagState(blocks, WeChatChatBackfillVerifier.OcrSecondPassDiagState.NOT_NEEDED)
+            val base = attachSecondPassDiagState(blocks, WeChatChatBackfillVerifier.OcrSecondPassDiagState.NOT_NEEDED).let {
+                if (recheckMeId) attachMeMenuSkipReasonIfDebug(it, widthPx, heightPx, pixelReader) else it
+            }
             return if (runBubbleAndProfileRecheck) {
                 assignBubbleContainersFromSampler(base, widthPx, heightPx, pixelReader)
             } else {
@@ -274,13 +291,17 @@ object LocalScreenOcrCapture {
         val enteredInference = AtomicBoolean(false)
         val partialLock = Any()
         val partialBlocks = blocks.toMutableList()
+        var completedStepBBlocks: List<OcrLineBlock>? = null
+        var stepBMenuSkipOverride: WeChatChatBackfillVerifier.MeMenuRegionRecheckState? = null
         var completedLinesCount = 0
         val activeVerifierRef = AtomicReference<SecondaryLineVerifier?>(null)
         fun snapshotTimedOutOutput(): List<OcrLineBlock> {
             val inferred = enteredInference.get()
-            val snap = synchronized(partialLock) {
-                if (inferred && completedLinesCount > 0) partialBlocks.toList() else null
+            val (lineSnap, stepBSnap, skipOverride) = synchronized(partialLock) {
+                val lines = if (inferred && completedLinesCount > 0) partialBlocks.toList() else null
+                Triple(lines, completedStepBBlocks, stepBMenuSkipOverride)
             }
+            val snap = stepBSnap ?: lineSnap
             val canPreserve = recheckMeId &&
                 snap != null &&
                 WeChatChatBackfillVerifier.canPreservePartialMeTabOnTimeout(snap)
@@ -289,7 +310,21 @@ object LocalScreenOcrCapture {
                 inferred -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE
                 else -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INIT
             }
-            return attachSecondPassDiagState(if (canPreserve) snap!! else blocks, state)
+            val baseOut = attachSecondPassDiagState(if (canPreserve) snap!! else blocks, state)
+            return if (!canPreserve && recheckMeId && baseOut.none { it.menuRegionRecheckState.isNotEmpty() }) {
+                val menuTimeoutState = skipOverride ?: if (inferred) {
+                    WeChatChatBackfillVerifier.MeMenuRegionRecheckState.ABORTED_TIMEOUT
+                } else {
+                    null
+                }
+                if (menuTimeoutState != null) {
+                    WeChatChatBackfillVerifier.attachMenuRegionRecheckState(baseOut, menuTimeoutState)
+                } else {
+                    baseOut
+                }
+            } else {
+                baseOut
+            }
         }
         fun abortActiveWork() {
             val active = synchronized(activeVerifierRef) {
@@ -420,49 +455,61 @@ object LocalScreenOcrCapture {
                                     var remainingLines = PpOcrV4Codec.MAX_SECOND_PASS_LINES
                                     var skippedForBudget = false
                                     var hitDeadline = false
-                                    for (idx in eligibleIndices) {
-                                        if (aborted.get() || System.nanoTime() >= deadlineNs) {
-                                            hitDeadline = true
-                                            break
-                                        }
-                                        if (remainingLines <= 0) {
-                                            skippedForBudget = true
-                                            break
-                                        }
-                                        remainingLines--
-                                        val block = blocks[idx]
-                                        val sec = runCatching {
-                                            openedVerifier.recognizeLine(
-                                                widthPx = widthPx,
-                                                heightPx = heightPx,
-                                                pixelReader = pixelReader,
-                                                boundsNorm = block.boundsNorm,
-                                            )
-                                        }.getOrNull()
-                                        if (aborted.get()) {
-                                            hitDeadline = true
-                                            break
-                                        }
-                                        if (sec != null) {
-                                            synchronized(partialLock) {
-                                                if (!aborted.get()) {
-                                                    partialBlocks[idx] = block.copy(
-                                                        secondaryText = sec.text.trim(),
-                                                        secondaryConfidence = sanitizeOcrConfidence(sec.confidence),
-                                                    )
-                                                    completedLinesCount++
+                                    fun runSecondPassLineIndices(
+                                        indices: List<Int>,
+                                        targetBlocks: MutableList<OcrLineBlock>,
+                                        syncStepB: Boolean,
+                                    ) {
+                                        for (idx in indices) {
+                                            if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                                hitDeadline = true
+                                                break
+                                            }
+                                            if (remainingLines <= 0) {
+                                                skippedForBudget = true
+                                                break
+                                            }
+                                            remainingLines--
+                                            val block = targetBlocks[idx]
+                                            val sec = runCatching {
+                                                openedVerifier.recognizeLine(
+                                                    widthPx = widthPx,
+                                                    heightPx = heightPx,
+                                                    pixelReader = pixelReader,
+                                                    boundsNorm = block.boundsNorm,
+                                                )
+                                            }.getOrNull()
+                                            if (aborted.get()) {
+                                                hitDeadline = true
+                                                break
+                                            }
+                                            if (sec != null) {
+                                                synchronized(partialLock) {
+                                                    if (!aborted.get()) {
+                                                        val updated = block.copy(
+                                                            secondaryText = sec.text.trim(),
+                                                            secondaryConfidence = sanitizeOcrConfidence(sec.confidence),
+                                                        )
+                                                        targetBlocks[idx] = updated
+                                                        if (idx < partialBlocks.size) {
+                                                            partialBlocks[idx] = partialBlocks[idx].copy(
+                                                                secondaryText = updated.secondaryText,
+                                                                secondaryConfidence = updated.secondaryConfidence,
+                                                            )
+                                                        }
+                                                        if (syncStepB) {
+                                                            completedStepBBlocks = targetBlocks.toList()
+                                                        }
+                                                        completedLinesCount++
+                                                    }
                                                 }
                                             }
                                         }
                                     }
-                                    output = synchronized(partialLock) { partialBlocks.toList() }
-                                    if (runBubbleAndProfileRecheck &&
-                                        !aborted.get() &&
-                                        System.nanoTime() < deadlineNs &&
-                                        shouldConsiderProfileRecheck(output, widthPx, heightPx, pixelReader)
-                                    ) {
+
+                                    fun runProfileRecheck(currentBlocks: List<OcrLineBlock>): List<OcrLineBlock> {
                                         val segmentedOutput = assignBubbleContainersFromSampler(
-                                            blocks = output,
+                                            blocks = currentBlocks,
                                             widthPx = widthPx,
                                             heightPx = heightPx,
                                             pixelReader = pixelReader,
@@ -496,69 +543,155 @@ object LocalScreenOcrCapture {
                                                 )
                                             }
                                         }
-                                        output = WeChatChatBackfillVerifier.recheckProfileId(
+                                        val idRechecked = WeChatChatBackfillVerifier.recheckProfileId(
                                             blocks = segmentedOutput,
                                             widthPx = widthPx,
                                             heightPx = heightPx,
                                             pixelReader = pixelReader,
                                             readStrip = ::probeExactStrip,
                                         )
-                                        if (!aborted.get() && System.nanoTime() < deadlineNs) {
-                                            output = WeChatChatBackfillVerifier.recheckProfileTitle(
-                                                blocks = output,
+                                        return if (!aborted.get() && System.nanoTime() < deadlineNs) {
+                                            WeChatChatBackfillVerifier.recheckProfileTitle(
+                                                blocks = idRechecked,
                                                 widthPx = widthPx,
                                                 heightPx = heightPx,
                                                 pixelReader = pixelReader,
                                                 readStrip = ::probeExactStrip,
                                             )
+                                        } else {
+                                            idRechecked
                                         }
-                                    } else if (recheckMeId &&
-                                        !aborted.get() &&
-                                        System.nanoTime() < deadlineNs
-                                    ) {
-                                        var remainingMenuProbes = 12
-                                        fun probeMenuStrip(stripBounds: IntArray): WeChatChatBackfillVerifier.ProfileStripReadOutcome {
-                                            if (aborted.get() || System.nanoTime() >= deadlineNs) {
-                                                hitDeadline = true
-                                                return WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
-                                            }
-                                            if (remainingMenuProbes <= 0) {
-                                                return WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
-                                            }
-                                            remainingMenuProbes--
-                                            val callResult = runCatching {
-                                                openedVerifier.recognizeLineExact(
+                                    }
+
+                                    if (!recheckMeId) {
+                                        runSecondPassLineIndices(eligibleIndices, partialBlocks, syncStepB = false)
+                                        output = synchronized(partialLock) { partialBlocks.toList() }
+                                        if (runBubbleAndProfileRecheck &&
+                                            !aborted.get() &&
+                                            System.nanoTime() < deadlineNs &&
+                                            shouldConsiderProfileRecheck(output, widthPx, heightPx, pixelReader)
+                                        ) {
+                                            output = runProfileRecheck(output)
+                                        }
+                                    } else {
+                                        val priorityIndices = eligibleIndices.filter {
+                                            secondPassLinePriority(blocks[it], prioritizeIdentity = true) <= 1
+                                        }
+                                        val deferredIndices = eligibleIndices.filter {
+                                            secondPassLinePriority(blocks[it], prioritizeIdentity = true) > 1
+                                        }
+                                        runSecondPassLineIndices(priorityIndices, partialBlocks, syncStepB = false)
+                                        output = synchronized(partialLock) { partialBlocks.toList() }
+                                        if (!aborted.get() && !hitDeadline) {
+                                            if (runBubbleAndProfileRecheck &&
+                                                shouldConsiderProfileRecheck(output, widthPx, heightPx, pixelReader)
+                                            ) {
+                                                if (System.nanoTime() < deadlineNs && remainingLines > 0) {
+                                                    output = WeChatChatBackfillVerifier.attachMenuRegionRecheckState(
+                                                        runProfileRecheck(output),
+                                                        WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT,
+                                                    )
+                                                    synchronized(partialLock) {
+                                                        completedStepBBlocks = output
+                                                    }
+                                                } else if (System.nanoTime() >= deadlineNs) {
+                                                    synchronized(partialLock) {
+                                                        stepBMenuSkipOverride = WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_BUDGET
+                                                    }
+                                                    hitDeadline = true
+                                                } else {
+                                                    skippedForBudget = true
+                                                    output = WeChatChatBackfillVerifier.attachMenuRegionRecheckState(
+                                                        output,
+                                                        WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_BUDGET,
+                                                    )
+                                                }
+                                            } else {
+                                                val skipReason = WeChatChatBackfillVerifier.classifyMeMenuRecheckSkipReason(
+                                                    blocks = output,
                                                     widthPx = widthPx,
                                                     heightPx = heightPx,
                                                     pixelReader = pixelReader,
-                                                    boundsNorm = stripBounds,
                                                 )
-                                            }
-                                            return if (aborted.get() || System.nanoTime() >= deadlineNs) {
-                                                hitDeadline = true
-                                                WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
-                                            } else if (callResult.isFailure) {
-                                                WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
-                                            } else {
-                                                val sec = callResult.getOrNull()
-                                                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
-                                                    result = sec?.let {
-                                                        SecondaryLineResult(
-                                                            text = it.text.trim(),
-                                                            confidence = sanitizeOcrConfidence(it.confidence),
-                                                        )
-                                                    },
-                                                    interrupted = false,
-                                                )
+                                                if (skipReason != null) {
+                                                    output = WeChatChatBackfillVerifier.attachMenuRegionRecheckState(output, skipReason)
+                                                    synchronized(partialLock) {
+                                                        completedStepBBlocks = output
+                                                    }
+                                                } else if (System.nanoTime() < deadlineNs && remainingLines > 0) {
+                                                    var remainingMenuProbes = 12
+                                                    fun probeMenuStrip(stripBounds: IntArray): WeChatChatBackfillVerifier.ProfileStripReadOutcome {
+                                                        if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                                            hitDeadline = true
+                                                            return WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                                        }
+                                                        if (remainingMenuProbes <= 0) {
+                                                            return WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                                                                interrupted = true,
+                                                                budgetExhausted = true,
+                                                            )
+                                                        }
+                                                        remainingMenuProbes--
+                                                        val callResult = runCatching {
+                                                            openedVerifier.recognizeLineExact(
+                                                                widthPx = widthPx,
+                                                                heightPx = heightPx,
+                                                                pixelReader = pixelReader,
+                                                                boundsNorm = stripBounds,
+                                                            )
+                                                        }
+                                                        return if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                                            hitDeadline = true
+                                                            WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                                        } else if (callResult.isFailure) {
+                                                            WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                                        } else {
+                                                            val sec = callResult.getOrNull()
+                                                            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                                                                result = sec?.let {
+                                                                    SecondaryLineResult(
+                                                                        text = it.text.trim(),
+                                                                        confidence = sanitizeOcrConfidence(it.confidence),
+                                                                    )
+                                                                },
+                                                                interrupted = false,
+                                                            )
+                                                        }
+                                                    }
+                                                    output = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
+                                                        blocks = output,
+                                                        widthPx = widthPx,
+                                                        heightPx = heightPx,
+                                                        pixelReader = pixelReader,
+                                                        readStrip = ::probeMenuStrip,
+                                                    )
+                                                    synchronized(partialLock) {
+                                                        completedStepBBlocks = output
+                                                    }
+                                                } else if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                                    val reason = if (aborted.get()) {
+                                                        WeChatChatBackfillVerifier.MeMenuRegionRecheckState.ABORTED_TIMEOUT
+                                                    } else {
+                                                        WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_BUDGET
+                                                    }
+                                                    synchronized(partialLock) {
+                                                        stepBMenuSkipOverride = reason
+                                                    }
+                                                    hitDeadline = true
+                                                } else {
+                                                    skippedForBudget = true
+                                                    output = WeChatChatBackfillVerifier.attachMenuRegionRecheckState(
+                                                        output,
+                                                        WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_BUDGET,
+                                                    )
+                                                }
                                             }
                                         }
-                                        output = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
-                                            blocks = output,
-                                            widthPx = widthPx,
-                                            heightPx = heightPx,
-                                            pixelReader = pixelReader,
-                                            readStrip = ::probeMenuStrip,
-                                        )
+                                        if (!aborted.get() && !hitDeadline && deferredIndices.isNotEmpty()) {
+                                            val stepCMutable = output.toMutableList()
+                                            runSecondPassLineIndices(deferredIndices, stepCMutable, syncStepB = true)
+                                            output = stepCMutable.toList()
+                                        }
                                     }
                                     diagState = when {
                                         hitDeadline || aborted.get() -> {
@@ -1267,7 +1400,7 @@ object LocalScreenOcrCapture {
                                             val needProfileCheck = (meRowReader != null) &&
                                                 shouldConsiderProfileRecheck(blocks, widthPx, heightPx, pixelReader)
                                             val needMeMenuCheck = (meRowReader != null) &&
-                                                WeChatChatBackfillVerifier.shouldConsiderMeMenuRegionRecheck(blocks)
+                                                WeChatChatBackfillVerifier.shouldConsiderMeMenuRegionRecheck(blocks, widthPx, heightPx, pixelReader)
                                             if (secondPassFactory != null &&
                                                 (blocks.any { needsSecondPass(it, meRowReader != null) } || needProfileCheck || needMeMenuCheck)
                                             ) {
@@ -1277,7 +1410,9 @@ object LocalScreenOcrCapture {
                                                 val baseBlocks = attachSecondPassDiagState(
                                                     blocks,
                                                     WeChatChatBackfillVerifier.OcrSecondPassDiagState.NOT_NEEDED,
-                                                )
+                                                ).let {
+                                                    if (meRowReader != null) attachMeMenuSkipReasonIfDebug(it, widthPx, heightPx, pixelReader) else it
+                                                }
                                                 val preBar = if (meRowReader == null && widthPx >= 200 && heightPx >= 300) {
                                                     measureBottomInputBarForChat(
                                                         blocks = baseBlocks,

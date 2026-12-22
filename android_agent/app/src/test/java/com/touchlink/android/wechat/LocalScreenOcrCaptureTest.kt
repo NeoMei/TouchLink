@@ -2764,11 +2764,15 @@ class LocalScreenOcrCaptureTest {
             readStrip = { throw AssertionError("Must not probe profile page") },
         )
         assertEquals(
+            WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT,
+            WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(profileContext, debugBuild = true),
+        )
+        assertEquals(
             WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN,
-            WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(profileContext),
+            WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(profileContext, debugBuild = false),
         )
 
-        // Negative 2: Insufficient or conflicting WeChat ID label -> NOT_RUN
+        // Negative 2: Insufficient or conflicting WeChat ID label -> specific debug skip enums (NOT_RUN in release)
         val noIdLabel = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
             blocks = listOf(OcrLineBlock("昵称", intArrayOf(250, 110, 420, 140), 0.95f)),
             widthPx = w,
@@ -2776,7 +2780,8 @@ class LocalScreenOcrCaptureTest {
             pixelReader = { px, py -> paintMeScreenPixel(px, py, standardMenuBands) },
             readStrip = { throw AssertionError("Must not probe without sufficient WeChat ID label") },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(noIdLabel))
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_LABEL_MISSING, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(noIdLabel, debugBuild = true))
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(noIdLabel, debugBuild = false))
 
         val conflictingId = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
             blocks = allHighConfMissed + OcrLineBlock("微信号：wxid_other_2", intArrayOf(250, 220, 540, 240), 0.45f),
@@ -2785,7 +2790,8 @@ class LocalScreenOcrCaptureTest {
             pixelReader = { px, py -> paintMeScreenPixel(px, py, standardMenuBands) },
             readStrip = { throw AssertionError("Must not probe on conflicting WeChat ID") },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(conflictingId))
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_CONFLICT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(conflictingId, debugBuild = true))
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(conflictingId, debugBuild = false))
 
         // Negative 3: Chat bubble enclosure around menu text -> rejected as INVALID_POSITION + NOT_ME_TAB_SCREEN
         val bubbledOut = LocalScreenOcrCapture.recognizeWithDriver(
@@ -3107,5 +3113,289 @@ class LocalScreenOcrCaptureTest {
             },
         )
         assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resDupCandidate))
+    }
+
+    @Test
+    fun meTabMenuRegionRecheckFixesRightSideCardTextLowConfIdAndPriorityStarvationWithoutWeakeningGuards() = runBlocking {
+        val w = 1080
+        val h = 2376
+        val bgWhite = 0xFFFFFFFF.toInt()
+        val inkDark = 0xFF1A1A1A.toInt()
+        val iconBlue = 0xFF2B7DE9.toInt()
+        val chevronGrey = 0xFF909090.toInt()
+        val chatCanvasGrey = 0xFFEDEDED.toInt()
+        val chatBubbleGreen = 0xFF95EC69.toInt()
+
+        val standardMenuBands = listOf(
+            (137..222) to (287..306),
+            (137..222) to (362..381),
+            (140..225) to (617..636),
+            (140..225) to (692..711),
+        )
+        val menuLabelsByTop = mapOf(
+            287 to "服务",
+            362 to "收藏",
+            617 to "表情",
+            692 to "设置",
+        )
+        fun paintMePixel(px: Int, py: Int): Int {
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            for ((rx, ry) in standardMenuBands) {
+                if (nx in rx && ny in ry) return inkDark
+                if (nx in 55..98 && ny in (ry.first - 2)..(ry.last + 2)) return iconBlue
+            }
+            if (px in 990..1010 && standardMenuBands.any { (_, ry) -> ny in ry }) return chevronGrey
+            return bgWhite
+        }
+        fun labelForBand(b: IntArray): Pair<String, Float>? {
+            val entry = menuLabelsByTop.entries.minByOrNull { kotlin.math.abs(it.key - b[1]) } ?: return null
+            if (kotlin.math.abs(entry.key - b[1]) > 8) return null
+            if (b[0] < 120 || b[2] > 260) return null
+            return entry.value to 0.95f
+        }
+
+        // 1) Right-side non-bubble UI badge/subtitle on uniform full-width Me card row with landmarks=OK:
+        // Previously blocked unconditionally by hasRightSelfMessage -> menu_recheck=NOT_RUN.
+        val wxidRightBadge = "wxid_me_right1"
+        val rightBadgeBlocks = listOf(
+            OcrLineBlock("微信号：$wxidRightBadge", intArrayOf(250, 161, 539, 181), confidence = 0.56f),
+            OcrLineBlock("服务", intArrayOf(137, 287, 223, 307), confidence = 0.92f),
+            OcrLineBlock("去设置", intArrayOf(790, 692, 910, 711), confidence = 0.91f),
+        )
+        val rightBadgePixelReader: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            if (nx in 790..910 && ny in 692..711) inkDark else paintMePixel(px, py)
+        }
+        val rightBadgeOut = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = rightBadgePixelReader,
+            recycleBitmap = {},
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        if (boundsNorm[1] in 150..190) LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxidRightBadge", 0.96f) else null
+                    override fun recognizeLineExact(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        labelForBand(boundsNorm)?.let { LocalScreenOcrCapture.SecondaryLineResult(it.first, it.second) }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done -> done(Result.success(rightBadgeBlocks)) {} },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(rightBadgeOut))
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(rightBadgeOut, wxidRightBadge).ok)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(rightBadgeOut, "wxid_wrong_acct").ok)
+
+        // Counter-guard: Real green chat bubble on right side MUST remain blocked (SKIPPED_NON_ME_CONTEXT)
+        val rightBubbleOut = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = { px, py ->
+                val nx = (px * 1000) / w
+                val ny = (py * 1000) / h
+                when {
+                    nx in 790..910 && ny in 692..711 -> inkDark
+                    nx in 760..940 && ny in 680..722 -> chatBubbleGreen
+                    else -> chatCanvasGrey
+                }
+            },
+            recycleBitmap = {},
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        if (boundsNorm[1] in 150..190) LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxidRightBadge", 0.96f) else null
+                    override fun recognizeLineExact(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray): LocalScreenOcrCapture.SecondaryLineResult {
+                        throw AssertionError("Must not probe menu when right-side chat bubble is present")
+                    }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done -> done(Result.success(rightBadgeBlocks)) {} },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(rightBubbleOut))
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(rightBubbleOut, wxidRightBadge).ok)
+
+        // 2) Eligible < 0.40f primary ID block on landmarks=OK frame:
+        // Recovers menu layout cleanly, yet STILL rejects when ID corroboration stays below 0.70f!
+        val wxidLowConf = "wxid_me_low31"
+        val lowIdBlocks = listOf(
+            OcrLineBlock("微信号：$wxidLowConf", intArrayOf(250, 161, 539, 181), confidence = 0.31f),
+            OcrLineBlock("服务", intArrayOf(137, 287, 223, 307), confidence = 0.92f),
+        )
+        val lowIdStillFailOut = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = ::paintMePixel,
+            recycleBitmap = {},
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        if (boundsNorm[1] in 150..190) LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxidLowConf", 0.58f) else null
+                    override fun recognizeLineExact(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        labelForBand(boundsNorm)?.let { LocalScreenOcrCapture.SecondaryLineResult(it.first, it.second) }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done -> done(Result.success(lowIdBlocks)) {} },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(lowIdStillFailOut))
+        val lowIdVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(lowIdStillFailOut, wxidLowConf)
+        assertFalse("Menu HIT must NEVER substitute for ID confidence", lowIdVerify.ok)
+        assertEquals("OCR_LOW_CONFIDENCE", lowIdVerify.errorCode)
+
+        val lowIdCorroboratedOut = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = ::paintMePixel,
+            recycleBitmap = {},
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        if (boundsNorm[1] in 150..190) LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxidLowConf", 0.95f) else null
+                    override fun recognizeLineExact(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        labelForBand(boundsNorm)?.let { LocalScreenOcrCapture.SecondaryLineResult(it.first, it.second) }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done -> done(Result.success(lowIdBlocks)) {} },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(lowIdCorroboratedOut))
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(lowIdCorroboratedOut, wxidLowConf).ok)
+
+        // 3) Low-confidence secondaryText matching PROFILE_ACTION_LANDMARKS must NOT hijack Me tab without exclusive landmarks
+        val wxidHalluc = "wxid_me_halluc"
+        val hallucProfileBlocks = listOf(
+            OcrLineBlock("微信号：$wxidHalluc", intArrayOf(250, 161, 539, 181), confidence = 0.56f),
+            OcrLineBlock("状态", intArrayOf(340, 220, 440, 240), confidence = 0.45f),
+            OcrLineBlock("收藏", intArrayOf(137, 362, 223, 382), confidence = 0.91f),
+            OcrLineBlock("朋友圈", intArrayOf(137, 460, 245, 480), confidence = 0.91f),
+        )
+        val hallucOut = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = ::paintMePixel,
+            recycleBitmap = {},
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) = when (boundsNorm[1]) {
+                        in 150..190 -> LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxidHalluc", 0.95f)
+                        in 215..245 -> LocalScreenOcrCapture.SecondaryLineResult("更多信息", 0.52f)
+                        else -> null
+                    }
+                    override fun recognizeLineExact(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        labelForBand(boundsNorm)?.let { LocalScreenOcrCapture.SecondaryLineResult(it.first, it.second) }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done -> done(Result.success(hallucProfileBlocks)) {} },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(hallucOut))
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(hallucOut, wxidHalluc).ok)
+
+        // 4) Priority-2 low-confidence noise lines must NOT starve menu region recheck past MAX_SECOND_PASS_LINES
+        val wxidStarved = "wxid_me_starve"
+        val noiseBlocks = (0 until 25).map { idx ->
+            OcrLineBlock("杂项$idx", intArrayOf(640, 260 + idx * 20, 760, 278 + idx * 20), confidence = 0.52f)
+        }
+        val starvedBlocks = noiseBlocks + listOf(
+            OcrLineBlock("微信号：$wxidStarved", intArrayOf(250, 161, 539, 181), confidence = 0.55f),
+            OcrLineBlock("服务", intArrayOf(137, 287, 223, 307), confidence = 0.92f),
+        )
+        val starvedOut = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = ::paintMePixel,
+            recycleBitmap = {},
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        if (boundsNorm[1] in 150..190) LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxidStarved", 0.96f)
+                        else LocalScreenOcrCapture.SecondaryLineResult("杂项", 0.90f)
+                    override fun recognizeLineExact(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        labelForBand(boundsNorm)?.let { LocalScreenOcrCapture.SecondaryLineResult(it.first, it.second) }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done -> done(Result.success(starvedBlocks)) {} },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(starvedOut))
+        assertEquals(WeChatChatBackfillVerifier.OcrSecondPassDiagState.LINE_BUDGET_CAP, WeChatChatBackfillVerifier.resolveSecondPassDiagState(starvedOut))
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(starvedOut, wxidStarved).ok)
+
+        // 5) Single ID row primary/secondary disagreement -> SKIPPED_ID_CONFLICT in debug, NOT_RUN in release;
+        //    probed non-Me token -> ABORTED_NON_ME_PROBE; budget exhaustion -> SKIPPED_BUDGET.
+        val wxidDisagree = "wxid_me_disa1"
+        val disagreeBlocks = listOf(
+            OcrLineBlock("微信号：$wxidDisagree", intArrayOf(250, 161, 539, 181), confidence = 0.55f),
+            OcrLineBlock("服务", intArrayOf(137, 287, 223, 307), confidence = 0.92f),
+        )
+        val disagreeOut = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = ::paintMePixel,
+            recycleBitmap = {},
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                        if (boundsNorm[1] in 150..190) LocalScreenOcrCapture.SecondaryLineResult("微信号：wxid_me_disa2", 0.92f) else null
+                    override fun recognizeLineExact(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray): LocalScreenOcrCapture.SecondaryLineResult {
+                        throw AssertionError("Must not probe menu when ID primary vs secondary disagrees")
+                    }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done -> done(Result.success(disagreeBlocks)) {} },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_CONFLICT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(disagreeOut, debugBuild = true))
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(disagreeOut, debugBuild = false))
+        val disagreeDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(disagreeOut, "OCR_LOW_CONFIDENCE", wxidDisagree, debugBuild = true)
+        assertTrue(disagreeDiag, disagreeDiag.contains("menu_recheck=SKIPPED_ID_CONFLICT"))
+        assertFalse(WeChatChatBackfillVerifier.diagnoseMeTabFailure(disagreeOut, "OCR_LOW_CONFIDENCE", wxidDisagree, debugBuild = false).contains("menu_recheck="))
+
+        val abortedProbeOut = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
+            blocks = listOf(
+                OcrLineBlock("微信号：$wxidDisagree", intArrayOf(250, 161, 539, 181), confidence = 0.55f),
+                OcrLineBlock("服务", intArrayOf(137, 287, 223, 307), confidence = 0.92f),
+            ),
+            widthPx = w,
+            heightPx = h,
+            pixelReader = ::paintMePixel,
+            readStrip = { WeChatChatBackfillVerifier.ProfileStripReadOutcome(LocalScreenOcrCapture.SecondaryLineResult("发消息", 0.92f)) },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.ABORTED_NON_ME_PROBE, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(abortedProbeOut, debugBuild = true))
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(abortedProbeOut, wxidDisagree).ok)
+
+        val budgetExhaustedOut = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
+            blocks = listOf(
+                OcrLineBlock("微信号：$wxidDisagree", intArrayOf(250, 161, 539, 181), confidence = 0.55f),
+                OcrLineBlock("服务", intArrayOf(137, 287, 223, 307), confidence = 0.92f),
+            ),
+            widthPx = w,
+            heightPx = h,
+            pixelReader = ::paintMePixel,
+            readStrip = { WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true, budgetExhausted = true) },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_BUDGET, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(budgetExhaustedOut, debugBuild = true))
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(budgetExhaustedOut, wxidDisagree).ok)
+
+        // Low-confidence ID (< 0.40f) without landmarks=OK remains SKIPPED_ID_LOW_CONF in debug, NOT_RUN in release
+        val lowIdNoLandmarksOut = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
+            blocks = listOf(OcrLineBlock("微信号：$wxidDisagree", intArrayOf(250, 161, 539, 181), confidence = 0.31f)),
+            widthPx = w,
+            heightPx = h,
+            pixelReader = ::paintMePixel,
+            readStrip = { throw AssertionError("Must not probe without landmarks when ID confidence < 0.40f") },
+        )
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_LOW_CONF, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(lowIdNoLandmarksOut, debugBuild = true))
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(lowIdNoLandmarksOut, debugBuild = false))
     }
 }
