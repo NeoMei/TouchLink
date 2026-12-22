@@ -816,6 +816,64 @@ object WeChatIsolationController {
         nowMs = nowMs,
     )
 
+    internal fun noteLiveOcrSystemConsentCancelledOrEmpty(
+        ocrMode: String,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+    ) = engine.noteLiveOcrSystemConsentCancelledOrEmpty(
+        ocrMode = ocrMode,
+        expectedFlowId = expectedFlowId,
+        expectedVerificationEpoch = expectedVerificationEpoch,
+    )
+
+    internal fun currentPendingConsentSessionId(): Long = engine.currentPendingConsentSessionId()
+
+    internal fun isLivePreResultTransientRecheckEligible(
+        expectedConsentSessionId: Long = -1L,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = engine.isLivePreResultTransientRecheckEligible(
+        expectedConsentSessionId = expectedConsentSessionId,
+        nowMs = nowMs,
+    )
+
+    internal fun isPreResultConsentMonitorNeeded(
+        expectedConsentSessionId: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = engine.isPreResultConsentMonitorNeeded(
+        expectedConsentSessionId = expectedConsentSessionId,
+        nowMs = nowMs,
+    )
+
+    internal fun confirmLivePreResultWaitingWindowIfMatching(
+        pkg: String,
+        activity: String = "",
+        windowTitle: String = "",
+        windowId: Int,
+        osWindowUserMatchPrimary: Boolean? = null,
+        visibleWindows: List<VisibleWindowMeta> = emptyList(),
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+        expectedConsentSessionId: Long = -1L,
+        sampleStartedAtMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        deviceUnlocked: Boolean = true,
+        preSampleContext: WeChatGuardEngine.OcrPreSampleContext? = null,
+    ): WeChatGuardEngine.PreResultWaitRecheckOutcome = engine.confirmLivePreResultWaitingWindowIfMatching(
+        pkg = pkg,
+        activity = activity,
+        windowTitle = windowTitle,
+        windowId = windowId,
+        osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+        visibleWindows = visibleWindows,
+        expectedFlowId = expectedFlowId,
+        expectedVerificationEpoch = expectedVerificationEpoch,
+        expectedConsentSessionId = expectedConsentSessionId,
+        sampleStartedAtMs = sampleStartedAtMs,
+        nowMs = nowMs,
+        deviceUnlocked = deviceUnlocked,
+        preSampleContext = preSampleContext,
+    )
+
     internal fun noteLiveOcrForegroundServiceEntered(
         expectedConsentSessionId: Long = -1L,
         ocrMode: String,

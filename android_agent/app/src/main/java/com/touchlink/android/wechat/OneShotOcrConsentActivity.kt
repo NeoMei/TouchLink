@@ -690,13 +690,20 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         val data = res.data
         if (res.resultCode == RESULT_OK && data != null) {
             val consentSessionId = if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
-                WeChatIsolationController.noteLiveOcrSystemConsentResult(
+                val sid = WeChatIsolationController.noteLiveOcrSystemConsentResult(
                     ocrMode = ocrMode,
                     expectedFlowId = expectedFlowId,
                     expectedVerificationEpoch = expectedVerificationEpoch,
                     ownWindowId = coordinator.registeredWindowId(),
                     nowMs = System.currentTimeMillis(),
                 )
+                if (sid <= 0L && com.touchlink.android.BuildConfig.DEBUG) {
+                    val timingDiag = WeChatIsolationController.engine.formatLiveTimingDiagnostic()
+                    if (timingDiag.isNotBlank()) {
+                        AgentRuntime.log("LIVE_TIMING", timingDiag)
+                    }
+                }
+                sid
             } else {
                 -1L
             }
@@ -712,6 +719,19 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             }
             ContextCompat.startForegroundService(this, svc)
         } else {
+            if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
+                WeChatIsolationController.noteLiveOcrSystemConsentCancelledOrEmpty(
+                    ocrMode = ocrMode,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedVerificationEpoch,
+                )
+                if (com.touchlink.android.BuildConfig.DEBUG) {
+                    val timingDiag = WeChatIsolationController.engine.formatLiveTimingDiagnostic()
+                    if (timingDiag.isNotBlank()) {
+                        AgentRuntime.log("LIVE_TIMING", timingDiag)
+                    }
+                }
+            }
             cancelAndRecordTelemetry(
                 errorCode = "OCR_CONSENT_CANCELLED",
                 reason = "OCR_CONSENT_CANCELLED: 用户取消单次屏幕采集授权，未执行本机 OCR",

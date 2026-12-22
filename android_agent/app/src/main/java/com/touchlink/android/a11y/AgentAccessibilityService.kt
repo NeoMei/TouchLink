@@ -1772,6 +1772,24 @@ class AgentAccessibilityService : AccessibilityService() {
         )
     }
 
+    internal fun capturePreResultWindowProbeSample(): OcrWindowPrecondition {
+        val metas = getVisibleAppWindowMetas()
+        val (fgPkg, fgTitle, fgWinId) = getForegroundAppWindowMeta()
+        val single = metas.singleOrNull()
+        val effPkg = single?.pkg?.trim()?.takeIf { it.isNotEmpty() } ?: fgPkg.trim()
+        val effWinId = single?.windowId?.takeIf { it > 0 } ?: fgWinId
+        val effTitle = single?.windowTitle?.ifBlank { fgTitle } ?: fgTitle
+        return OcrWindowPrecondition(
+            ok = metas.size == 1 && single?.rootReadable == true,
+            pkg = effPkg,
+            windowTitle = effTitle,
+            windowId = effWinId,
+            visibleWindows = metas,
+            observedActivity = "",
+            osWindowUserMatchPrimary = single?.osWindowUserMatchPrimary,
+        )
+    }
+
     fun getForegroundAppWindowMeta(): Triple<String, String, Int> {
         val winList = runCatching { windows }.getOrNull().orEmpty()
         var bestLayer = Int.MIN_VALUE

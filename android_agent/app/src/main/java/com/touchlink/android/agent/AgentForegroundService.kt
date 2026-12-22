@@ -628,12 +628,109 @@ class AgentForegroundService : Service() {
             }
             return pre to sampleCompletedAtMs
         }
+
+        internal fun probeLivePreResultWaitingWindowOnce(
+            controller: WeChatIsolationController = WeChatIsolationController,
+            isUnlocked: () -> Boolean,
+            preconditionProvider: () -> AgentAccessibilityService.OcrWindowPrecondition,
+            clockMs: () -> Long = { System.currentTimeMillis() },
+            expectedConsentSessionId: Long,
+            expectedFlowId: String = "",
+            expectedVerificationEpoch: Long = -1L,
+        ): WeChatGuardEngine.PreResultWaitRecheckOutcome {
+            if (expectedConsentSessionId <= 0L) {
+                return WeChatGuardEngine.PreResultWaitRecheckOutcome(ok = false, eligible = false)
+            }
+            if (!controller.isLivePreResultTransientRecheckEligible(expectedConsentSessionId, clockMs())) {
+                return WeChatGuardEngine.PreResultWaitRecheckOutcome(ok = true, eligible = false)
+            }
+            val preSampleContext = controller.captureOcrPreSampleContext()
+            if (!preSampleContext.hadActiveSnapshot ||
+                preSampleContext.consentSessionId != expectedConsentSessionId ||
+                preSampleContext.transientStartedAtMs == null
+            ) {
+                return WeChatGuardEngine.PreResultWaitRecheckOutcome(ok = true, eligible = false)
+            }
+            val sampleStartedAtMs = clockMs()
+            val unlocked = isUnlocked()
+            if (!unlocked) {
+                val sampleDoneMs = clockMs()
+                return controller.confirmLivePreResultWaitingWindowIfMatching(
+                    pkg = "",
+                    activity = "",
+                    windowTitle = "",
+                    windowId = -1,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedVerificationEpoch,
+                    expectedConsentSessionId = expectedConsentSessionId,
+                    sampleStartedAtMs = sampleStartedAtMs,
+                    nowMs = sampleDoneMs,
+                    deviceUnlocked = false,
+                    preSampleContext = preSampleContext,
+                )
+            }
+            val pre = preconditionProvider()
+            val sampleCompletedAtMs = clockMs()
+            return controller.confirmLivePreResultWaitingWindowIfMatching(
+                pkg = pre.pkg,
+                activity = pre.observedActivity,
+                windowTitle = pre.windowTitle,
+                windowId = pre.windowId,
+                osWindowUserMatchPrimary = pre.osWindowUserMatchPrimary,
+                visibleWindows = pre.visibleWindows,
+                expectedFlowId = expectedFlowId,
+                expectedVerificationEpoch = expectedVerificationEpoch,
+                expectedConsentSessionId = expectedConsentSessionId,
+                sampleStartedAtMs = sampleStartedAtMs,
+                nowMs = sampleCompletedAtMs,
+                deviceUnlocked = true,
+                preSampleContext = preSampleContext,
+            )
+        }
+
+        internal suspend fun runBoundedLivePreResultConsentMonitor(
+            controller: WeChatIsolationController = WeChatIsolationController,
+            isUnlocked: () -> Boolean,
+            preconditionProvider: () -> AgentAccessibilityService.OcrWindowPrecondition,
+            clockMs: () -> Long = { System.currentTimeMillis() },
+            expectedConsentSessionId: Long,
+            expectedFlowId: String = "",
+            expectedVerificationEpoch: Long = -1L,
+            pollIntervalMs: Long = 280L,
+            delayFn: suspend (Long) -> Unit = { delay(it) },
+        ) {
+            if (expectedConsentSessionId <= 0L) return
+            coroutineScope {
+                while (isActive && controller.isPreResultConsentMonitorNeeded(expectedConsentSessionId, clockMs())) {
+                    if (controller.isLivePreResultTransientRecheckEligible(expectedConsentSessionId, clockMs())) {
+                        val step = probeLivePreResultWaitingWindowOnce(
+                            controller = controller,
+                            isUnlocked = isUnlocked,
+                            preconditionProvider = preconditionProvider,
+                            clockMs = clockMs,
+                            expectedConsentSessionId = expectedConsentSessionId,
+                            expectedFlowId = expectedFlowId,
+                            expectedVerificationEpoch = expectedVerificationEpoch,
+                        )
+                        if (!step.ok) {
+                            break
+                        }
+                    }
+                    if (pollIntervalMs > 0L) {
+                        delayFn(pollIntervalMs)
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var loopJob: Job? = null
     private var liveLoopJob: Job? = null
+    private var preResultConsentMonitorJob: Job? = null
     private lateinit var liveFlushCoordinator: LiveReceptionFlushCoordinator
     private lateinit var capture: ScreenCaptureManager
     private lateinit var floatingBall: FloatingBallController
@@ -1073,6 +1170,33 @@ class AgentForegroundService : Service() {
             expectedWindowId = pre.windowId,
             ocrMode = ocrMode,
         )
+        if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
+            val pendingSid = WeChatIsolationController.currentPendingConsentSessionId()
+            preResultConsentMonitorJob?.cancel()
+            preResultConsentMonitorJob = if (pendingSid > 0L) {
+                scope.launch {
+                    runBoundedLivePreResultConsentMonitor(
+                        controller = WeChatIsolationController,
+                        isUnlocked = {
+                            AgentAccessibilityService.instance?.isDeviceInteractiveAndUnlocked() == true
+                        },
+                        preconditionProvider = {
+                            AgentAccessibilityService.instance?.capturePreResultWindowProbeSample()
+                                ?: AgentAccessibilityService.OcrWindowPrecondition(
+                                    ok = false,
+                                    errorCode = "A11Y_DISABLED",
+                                    reasonZh = "无障碍服务未开启",
+                                )
+                        },
+                        expectedConsentSessionId = pendingSid,
+                        expectedFlowId = capturedFlowId,
+                        expectedVerificationEpoch = capturedEpoch,
+                    )
+                }
+            } else {
+                null
+            }
+        }
         try {
             startActivity(
                 OneShotOcrConsentActivity.createLaunchIntent(
@@ -1084,6 +1208,8 @@ class AgentForegroundService : Service() {
                 )
             )
         } catch (_: RuntimeException) {
+            preResultConsentMonitorJob?.cancel()
+            preResultConsentMonitorJob = null
             WeChatIsolationController.cancelOcrConsentSuspension()
             reportOcrLaunchError(ocrMode, "未能打开授权弹窗，请重试", "OCR_CONSENT_LAUNCH_FAILED")
         }
@@ -1168,6 +1294,10 @@ class AgentForegroundService : Service() {
         val expectedEpoch = intent.getLongExtra(OneShotOcrConsentActivity.EXTRA_EXPECTED_VERIFICATION_EPOCH, -1L)
         val expectedConsentSessionId = intent.getLongExtra(EXTRA_CONSENT_SESSION_ID, -1L)
         val isLiveOcrMode = ocrMode == "live_baseline" || ocrMode == "live_increment"
+        if (isLiveOcrMode) {
+            preResultConsentMonitorJob?.cancel()
+            preResultConsentMonitorJob = null
+        }
         if (projData == null) {
             if (!WeChatIsolationController.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)) {
                 WeChatIsolationController.cancelOcrConsentSuspension(
@@ -1915,6 +2045,15 @@ class AgentForegroundService : Service() {
                         svc.pollCurrentWeChatForLiveReception()
                         liveFlushCoordinator.flushSession(expectedToken)
                     } else if (WeChatIsolationController.liveEngine.currentSessionToken() == expectedToken) {
+                        val pendingSid = WeChatIsolationController.currentPendingConsentSessionId()
+                        if (pendingSid > 0L && WeChatIsolationController.isLivePreResultTransientRecheckEligible(pendingSid)) {
+                            probeLivePreResultWaitingWindowOnce(
+                                controller = WeChatIsolationController,
+                                isUnlocked = { svc.isDeviceInteractiveAndUnlocked() },
+                                preconditionProvider = { svc.capturePreResultWindowProbeSample() },
+                                expectedConsentSessionId = pendingSid,
+                            )
+                        }
                         WeChatIsolationController.expireOcrConsentSuspensionIfNeeded()
                     }
                 } else {
@@ -2499,6 +2638,8 @@ class AgentForegroundService : Service() {
             activeInstance = null
         }
         runCatching { unregisterReceiver(screenLockReceiver) }
+        preResultConsentMonitorJob?.cancel()
+        preResultConsentMonitorJob = null
         scopedVerifyCoordinator.shutdown()
         stopLiveWatchLoop()
         WeChatIsolationController.setScopedConsentResultListener(null)
