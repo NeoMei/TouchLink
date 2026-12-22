@@ -106,6 +106,7 @@ internal object WeChatListUnreadEvidenceAnalyzer {
     )
 
     internal data class UnreadEvidenceRoundAnchor(
+        val diagRoundId: Long = 0L,
         val bindingEpoch: UnreadReconcileBindingEpoch,
         val expectedBoundWechatId: String,
         val verifiedPrimaryWechatId: String,
@@ -273,7 +274,8 @@ internal object WeChatListUnreadEvidenceAnalyzer {
             return UnreadListEvidenceReason.WINDOW_OR_FOCUS_CHANGED
         }
         if (anchor != null) {
-            if (anchor.bindingEpoch != env.currentBindingEpoch ||
+            if (anchor.diagRoundId != diag.roundId ||
+                anchor.bindingEpoch != env.currentBindingEpoch ||
                 anchor.expectedBoundWechatId != expectedBound ||
                 anchor.verifiedPrimaryWechatId != verifiedPrimary ||
                 anchor.diagRecordedAtMs != diag.recordedAtMs ||
@@ -295,6 +297,7 @@ internal object WeChatListUnreadEvidenceAnalyzer {
 
     internal fun buildRoundAnchor(env: UnreadEvidenceEnvironmentSnapshot): UnreadEvidenceRoundAnchor =
         UnreadEvidenceRoundAnchor(
+            diagRoundId = env.diagState.roundId,
             bindingEpoch = env.currentBindingEpoch,
             expectedBoundWechatId = env.expectedBoundWechatId.trim(),
             verifiedPrimaryWechatId = env.verifiedPrimaryWechatId.trim(),

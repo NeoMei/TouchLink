@@ -110,6 +110,7 @@ object AgentRuntime {
         val disclosureText: String =
             com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.TEXT_LOCAL_ONLY_DISCLOSURE,
         val resultText: String = "",
+        val diagRoundId: Long = 0L,
     )
 
     private val unreadReconcileLock = Any()
@@ -120,10 +121,24 @@ object AgentRuntime {
     private var unreadBindingIdentityEpoch: Long = 0L
     private var unreadWsSessionEpoch: Long = 0L
     private var unreadLoginEpoch: Long = 0L
+    private var unreadDiagRoundSeq: Long = 0L
     private val _unreadReconcileDiag = MutableStateFlow(UnreadReconcileDiagState())
     internal val unreadReconcileDiag: StateFlow<UnreadReconcileDiagState> = _unreadReconcileDiag.asStateFlow()
     private val _unreadListEvidenceUi = MutableStateFlow(UnreadListEvidenceUiState())
     internal val unreadListEvidenceUi: StateFlow<UnreadListEvidenceUiState> = _unreadListEvidenceUi.asStateFlow()
+
+    @Volatile
+    private var unreadRoundChangeListener: ((UnreadReconcileDiagState) -> Unit)? = null
+
+    internal fun setUnreadReconcileRoundListener(listener: ((UnreadReconcileDiagState) -> Unit)?) {
+        unreadRoundChangeListener = listener
+    }
+
+    private fun notifyUnreadRoundListenerCurrent() {
+        val listener = unreadRoundChangeListener ?: return
+        val latest = synchronized(unreadReconcileLock) { _unreadReconcileDiag.value }
+        listener.invoke(latest)
+    }
 
     @Volatile
     private var sensitiveValuesSnapshot: Set<String> = emptySet()
@@ -239,6 +254,7 @@ object AgentRuntime {
     }
 
     private fun clearUnreadReconcileDiagAndEvidenceLocked() {
+        unreadDiagRoundSeq++
         _unreadReconcileDiag.value = UnreadReconcileDiagState()
         _unreadListEvidenceUi.value = UnreadListEvidenceUiState()
     }
@@ -246,6 +262,39 @@ object AgentRuntime {
     internal fun updateUnreadListEvidenceUiState(state: UnreadListEvidenceUiState) {
         synchronized(unreadReconcileLock) {
             _unreadListEvidenceUi.value = state
+        }
+    }
+
+    internal fun updateUnreadListEvidenceUiStateForRound(
+        expectedRoundId: Long,
+        expectedRecordedAtMs: Long,
+        state: UnreadListEvidenceUiState,
+    ): Boolean {
+        synchronized(unreadReconcileLock) {
+            val curDiag = _unreadReconcileDiag.value
+            val isCleared = !state.checking &&
+                state.outcome == com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome.NONE
+            if (isCleared) {
+                val eligibleNow = state.visible && curDiag.kind == UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT
+                _unreadListEvidenceUi.value = UnreadListEvidenceUiState(
+                    visible = eligibleNow,
+                    checking = false,
+                    outcome = com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome.NONE,
+                    reason = state.reason,
+                    resultText = "",
+                    diagRoundId = curDiag.roundId,
+                )
+                return true
+            }
+            if (curDiag.kind != UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT ||
+                (expectedRoundId > 0L && curDiag.roundId != expectedRoundId) ||
+                (expectedRecordedAtMs > 0L && curDiag.recordedAtMs != expectedRecordedAtMs) ||
+                (expectedRoundId <= 0L && curDiag.roundId > 0L)
+            ) {
+                return false
+            }
+            _unreadListEvidenceUi.value = state.copy(diagRoundId = curDiag.roundId)
+            return true
         }
     }
 
@@ -355,6 +404,7 @@ object AgentRuntime {
             }
             return false
         }
+        var shouldNotifyListener = false
         synchronized(unreadReconcileLock) {
             if (expectedBindingEpoch != null && expectedBindingEpoch != currentBindingEpochLocked()) {
                 return false
@@ -373,7 +423,8 @@ object AgentRuntime {
                     UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED
                 nodeCount > 0 -> {
                     clearUnreadReconcileDiagAndEvidenceLocked()
-                    return true
+                    shouldNotifyListener = true
+                    null
                 }
                 else -> {
                     val stats = obs.treeDiagStats
@@ -388,17 +439,26 @@ object AgentRuntime {
                     }
                 }
             }
-            _unreadReconcileDiag.value = UnreadReconcileDiagState(
-                kind = kind,
-                bindingEpoch = currentBindingEpochLocked(),
-                anchorPkg = pkg,
-                anchorWindowId = obs.windowId,
-                anchorActivity = activity,
-                recordedAtMs = nowMs,
-                expiresAtMs = nowMs + UNREAD_RECONCILE_DIAG_TTL_MS,
-            )
-            return true
+            if (kind != null) {
+                val nextRoundId = ++unreadDiagRoundSeq
+                _unreadListEvidenceUi.value = UnreadListEvidenceUiState(diagRoundId = nextRoundId)
+                _unreadReconcileDiag.value = UnreadReconcileDiagState(
+                    kind = kind,
+                    roundId = nextRoundId,
+                    bindingEpoch = currentBindingEpochLocked(),
+                    anchorPkg = pkg,
+                    anchorWindowId = obs.windowId,
+                    anchorActivity = activity,
+                    recordedAtMs = nowMs,
+                    expiresAtMs = nowMs + UNREAD_RECONCILE_DIAG_TTL_MS,
+                )
+                shouldNotifyListener = true
+            }
         }
+        if (shouldNotifyListener) {
+            notifyUnreadRoundListenerCurrent()
+        }
+        return true
     }
 
     internal fun onLiveWindowOrContentObserved(

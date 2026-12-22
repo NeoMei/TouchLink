@@ -457,6 +457,7 @@ private fun MainScreen(
     val unreadListEvidenceUi by AgentRuntime.unreadListEvidenceUi.collectAsState()
     var unreadExpiryNonce by remember(rawUnreadReconcileDiag) { mutableStateOf(0) }
     LaunchedEffect(
+        rawUnreadReconcileDiag.roundId,
         rawUnreadReconcileDiag.kind,
         rawUnreadReconcileDiag.recordedAtMs,
         rawUnreadReconcileDiag.expiresAtMs,
@@ -921,7 +922,12 @@ private fun MainScreen(
                             color = TouchLinkColors.InkPrimary,
                         )
                         if (unreadReconcileUi != null) {
-                            UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi, unreadListEvidenceUi)
+                            val roundEvidenceUi = if (unreadListEvidenceUi.diagRoundId == effectiveUnreadDiag.roundId) {
+                                unreadListEvidenceUi
+                            } else {
+                                AgentRuntime.UnreadListEvidenceUiState()
+                            }
+                            UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi, roundEvidenceUi)
                         }
                         Text(
                             text = WeChatUiGuidance.managedConsentHint(),
@@ -1343,7 +1349,12 @@ private fun MainScreen(
                         }
                     }
                     if ((wechatManagedProfile.active || effectiveCsWechatId.isNotBlank()) && unreadReconcileUi != null) {
-                        UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi, unreadListEvidenceUi)
+                        val roundEvidenceUi = if (unreadListEvidenceUi.diagRoundId == effectiveUnreadDiag.roundId) {
+                            unreadListEvidenceUi
+                        } else {
+                            AgentRuntime.UnreadListEvidenceUiState()
+                        }
+                        UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi, roundEvidenceUi)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedTextField(

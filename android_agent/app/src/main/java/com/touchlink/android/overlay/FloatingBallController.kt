@@ -73,6 +73,7 @@ class FloatingBallController(
     private var unreadHintChecking: Boolean = false
     private var unreadHintDisclosureText: String = "仅在本机识别主微信顶栏和底栏，不上传"
     private var unreadHintResultText: String = ""
+    private var lastUnreadHintSeq: Long = 0L
     private var titleView: TextView? = null
     private var subtitleView: TextView? = null
     private var iconBadge: OrbIconView? = null
@@ -170,9 +171,14 @@ class FloatingBallController(
         checking: Boolean = false,
         disclosure: String = "仅在本机识别主微信顶栏和底栏，不上传",
         resultText: String = "",
+        stateSeq: Long = 0L,
     ) {
         mainHandler.post {
             if (isShutdown) return@post
+            if (stateSeq > 0L) {
+                if (stateSeq < lastUnreadHintSeq) return@post
+                lastUnreadHintSeq = stateSeq
+            }
             unreadHintVisible = visible
             unreadHintChecking = checking
             unreadHintDisclosureText = disclosure.ifBlank { "仅在本机识别主微信顶栏和底栏，不上传" }
