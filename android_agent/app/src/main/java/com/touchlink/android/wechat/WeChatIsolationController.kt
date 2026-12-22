@@ -1695,6 +1695,7 @@ object WeChatIsolationController {
         var notice: ContinuityInvalidationNotice? = null
         val resToPublish = synchronized(managedLock) {
             liveSessionEpoch++
+            AgentRuntime.onAccessibilityConnectedChanged(false)
             scopedConsentManager.invalidateAll()
             liveEngine.clearSwitchCheckpoints()
             engine.setLiveReceptionContinuity(false)
@@ -1735,6 +1736,17 @@ object WeChatIsolationController {
             }
             val wasVerified = AgentRuntime.wechatPrimaryVerified.value
             updateRuntimeVerification(decision)
+            val cleanEvalPkg = windowInput.pkg.trim()
+            AgentRuntime.onLiveWindowOrContentObserved(
+                pkg = cleanEvalPkg,
+                activity = windowInput.activity,
+                windowId = windowInput.windowId,
+                nodeCount = windowInput.nodes.size,
+                isWeChatAllowed = decision.allowed && decision.source == WeChatWindowSource.PRIMARY_VERIFIED,
+                isOwnApp = cleanEvalPkg == AgentAccessibilityService.OWN_PACKAGE ||
+                    cleanEvalPkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+                nowMs = windowInput.nowMs,
+            )
             val cloneOrChooserRisk = decision.source == WeChatWindowSource.CLONE_B ||
                 decision.source == WeChatWindowSource.DUAL_APP_CHOOSER ||
                 decision.errorCode == "IN_APP_ACCOUNT_SWITCHED" ||
@@ -1841,6 +1853,7 @@ object WeChatIsolationController {
         var notice: ContinuityInvalidationNotice? = null
         val resToPublish = synchronized(managedLock) {
             liveSessionEpoch++
+            AgentRuntime.onAccessibilityConnectedChanged(false)
             scopedConsentManager.invalidateAll()
             engine.onScreenLockedOrOff()
             liveEngine.clearSwitchCheckpoints()
@@ -1984,6 +1997,7 @@ object WeChatIsolationController {
                 prev.wechatAccountName == profile.wechatAccountName
             ) {
                 engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+                syncRuntimeBindingEpochLocked(effectiveSettings)
                 refreshSensitiveContextLocked(effectiveSettings)
                 return@synchronized ManagedApplyOutcome(
                     accepted = true,
@@ -2001,6 +2015,8 @@ object WeChatIsolationController {
             )
             activeManagedProfile = normalized
             AgentRuntime.setWechatManagedProfile(normalized)
+            syncRuntimeBindingEpochLocked(effectiveSettings)
+            AgentRuntime.bumpLoginEpoch()
             engine.updateConfig(effectiveConfigLocked(effectiveSettings))
             refreshSensitiveContextLocked(effectiveSettings)
             continuityStateEpoch++
@@ -2048,7 +2064,9 @@ object WeChatIsolationController {
         AgentRuntime.setWechatManagedProfile(activeManagedProfile)
         if (wasActive) {
             stopAndClearVerificationLocked(reasonZh)
+            AgentRuntime.bumpLoginEpoch()
         }
+        syncRuntimeBindingEpochLocked(effectiveSettings)
         engine.updateConfig(effectiveConfigLocked(effectiveSettings))
         refreshSensitiveContextLocked(effectiveSettings)
         return wasActive
@@ -2115,6 +2133,7 @@ object WeChatIsolationController {
                 wechatCsBindingVersion = 0,
             )
             lastManualSettings = res
+            AgentRuntime.bumpLoginEpoch()
             if (!hasValidManagedProfileLocked(res)) {
                 invalidateIssuedPersonalIdentityLocked(reasonZh, errorCode)
                 notice = buildContinuityInvalidationNoticeLocked(errorCode, reasonZh)
@@ -2193,6 +2212,22 @@ object WeChatIsolationController {
         return result
     }
 
+    private fun syncRuntimeBindingEpochLocked(settings: AgentSettings?) {
+        val managed = activeManagedProfile
+        val effDeviceId = if (managed.active && managed.deviceId.isNotBlank()) {
+            managed.deviceId
+        } else {
+            settings?.deviceId.orEmpty()
+        }
+        val cfg = effectiveConfigLocked(settings)
+        AgentRuntime.updateBindingEpochIdentity(
+            subscriptionId = cfg.subscriptionId,
+            deviceId = effDeviceId,
+            bindingVersion = cfg.bindingVersion ?: 0,
+            primaryWechatId = cfg.boundWechatId,
+        )
+    }
+
     private fun effectiveConfigLocked(settings: AgentSettings?): WeChatIsolationConfig {
         if (hasValidManagedProfileLocked(settings)) {
             val managed = activeManagedProfile
@@ -2263,8 +2298,10 @@ object WeChatIsolationController {
             }
         }
         val invalidated = engine.updateConfig(effectiveConfigLocked(settings))
+        syncRuntimeBindingEpochLocked(settings)
         refreshSensitiveContextLocked(settings)
         if (invalidated) {
+            AgentRuntime.bumpLoginEpoch()
             scopedConsentManager.invalidateAll()
             val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
             liveEngine.onSessionInvalidated("主微信配置已变更，实时接待已暂停，请重新核验", "WECHAT_CONFIG_CHANGED")

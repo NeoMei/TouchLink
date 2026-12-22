@@ -4,12 +4,19 @@ import android.content.Context
 import android.os.Build
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.ble.EspAgentBleClient
+import com.touchlink.android.exec.CollectedObservation
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.model.LogLine
 import com.touchlink.android.model.WsConnState
 import com.touchlink.android.wechat.VerificationReceipt
 import com.touchlink.android.wechat.LiveReceptionStatus
 import com.touchlink.android.wechat.LiveReceptionStepResult
+import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
+import com.touchlink.android.wechat.UNREAD_RECONCILE_DIAG_TTL_MS
+import com.touchlink.android.wechat.UnreadReconcileBindingEpoch
+import com.touchlink.android.wechat.UnreadReconcileDiagKind
+import com.touchlink.android.wechat.UnreadReconcileDiagState
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatManagedProfileState
 import com.touchlink.android.wechat.WeChatPrivacySanitizer
@@ -91,6 +98,16 @@ object AgentRuntime {
     private val _personalJwtExpired = MutableStateFlow(false)
     val personalJwtExpired: StateFlow<Boolean> = _personalJwtExpired.asStateFlow()
 
+    private val unreadReconcileLock = Any()
+    private var unreadSubscriptionId: String = ""
+    private var unreadDeviceId: String = ""
+    private var unreadBindingVersion: Int = 0
+    private var unreadPrimaryWechatId: String = ""
+    private var unreadWsSessionEpoch: Long = 0L
+    private var unreadLoginEpoch: Long = 0L
+    private val _unreadReconcileDiag = MutableStateFlow(UnreadReconcileDiagState())
+    internal val unreadReconcileDiag: StateFlow<UnreadReconcileDiagState> = _unreadReconcileDiag.asStateFlow()
+
     @Volatile
     private var sensitiveValuesSnapshot: Set<String> = emptySet()
 
@@ -120,6 +137,8 @@ object AgentRuntime {
     }
 
     fun setWechatVerification(verified: Boolean, wechatId: String) {
+        val prevVerified = _wechatPrimaryVerified.value
+        val prevId = _wechatVerifiedId.value
         _wechatPrimaryVerified.value = verified
         _wechatVerifiedId.value = if (verified) wechatId else ""
         if (!verified) {
@@ -128,6 +147,9 @@ object AgentRuntime {
             _wechatContactDisplayName.value = ""
             _wechatContactServerConfirmed.value = false
             _wechatContactRole.value = ""
+        }
+        if ((prevVerified && !verified) || (verified && prevId.isNotBlank() && prevId != wechatId)) {
+            resetUnreadReconcileDiag()
         }
     }
 
@@ -162,14 +184,228 @@ object AgentRuntime {
 
     fun setWechatManagedProfile(state: WeChatManagedProfileState) {
         val old = _wechatManagedProfile.value
-        if (old.subscriptionId != state.subscriptionId || old.bindingVersion != state.bindingVersion ||
+        val changed = old.subscriptionId != state.subscriptionId || old.bindingVersion != state.bindingVersion ||
             old.wechatId != state.wechatId || old.deviceId != state.deviceId || old.active != state.active
-        ) _lastVerificationReceipt.value = ""
+        if (changed) _lastVerificationReceipt.value = ""
         _wechatManagedProfile.value = state
+        synchronized(unreadReconcileLock) {
+            if (state.active) {
+                updateBindingEpochIdentityLocked(
+                    subscriptionId = state.subscriptionId,
+                    deviceId = state.deviceId,
+                    bindingVersion = state.bindingVersion,
+                    primaryWechatId = state.wechatId,
+                )
+            } else if (old.active) {
+                updateBindingEpochIdentityLocked(
+                    subscriptionId = "",
+                    deviceId = state.deviceId,
+                    bindingVersion = 0,
+                    primaryWechatId = "",
+                )
+            }
+        }
     }
 
     fun setPersonalJwtExpired(expired: Boolean) {
+        val wasExpired = _personalJwtExpired.value
         _personalJwtExpired.value = expired
+        if (expired && !wasExpired) {
+            bumpLoginEpoch()
+        }
+    }
+
+    private fun currentBindingEpochLocked(): UnreadReconcileBindingEpoch = UnreadReconcileBindingEpoch(
+        subscriptionId = unreadSubscriptionId,
+        deviceId = unreadDeviceId,
+        bindingVersion = unreadBindingVersion,
+        primaryWechatId = unreadPrimaryWechatId,
+        wsSessionEpoch = unreadWsSessionEpoch,
+        loginEpoch = unreadLoginEpoch,
+    )
+
+    private fun updateBindingEpochIdentityLocked(
+        subscriptionId: String,
+        deviceId: String,
+        bindingVersion: Int,
+        primaryWechatId: String,
+    ) {
+        val s = subscriptionId.trim()
+        val d = deviceId.trim()
+        val v = bindingVersion.coerceAtLeast(0)
+        val w = primaryWechatId.trim()
+        if (s != unreadSubscriptionId || d != unreadDeviceId || v != unreadBindingVersion || w != unreadPrimaryWechatId) {
+            unreadSubscriptionId = s
+            unreadDeviceId = d
+            unreadBindingVersion = v
+            unreadPrimaryWechatId = w
+            _unreadReconcileDiag.value = UnreadReconcileDiagState()
+        }
+    }
+
+    internal fun updateBindingEpochIdentity(
+        subscriptionId: String,
+        deviceId: String,
+        bindingVersion: Int,
+        primaryWechatId: String,
+    ) {
+        synchronized(unreadReconcileLock) {
+            updateBindingEpochIdentityLocked(subscriptionId, deviceId, bindingVersion, primaryWechatId)
+        }
+    }
+
+    internal fun bumpWsSessionEpoch() {
+        synchronized(unreadReconcileLock) {
+            unreadWsSessionEpoch++
+            _unreadReconcileDiag.value = UnreadReconcileDiagState()
+        }
+    }
+
+    internal fun bumpLoginEpoch() {
+        synchronized(unreadReconcileLock) {
+            unreadLoginEpoch++
+            _unreadReconcileDiag.value = UnreadReconcileDiagState()
+        }
+    }
+
+    internal fun resetUnreadReconcileDiag() {
+        synchronized(unreadReconcileLock) {
+            _unreadReconcileDiag.value = UnreadReconcileDiagState()
+        }
+    }
+
+    internal fun onAccessibilityConnectedChanged(connected: Boolean) {
+        synchronized(unreadReconcileLock) {
+            val cur = _unreadReconcileDiag.value
+            if (!connected || cur.kind == UnreadReconcileDiagKind.A11Y_DISABLED) {
+                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+            }
+        }
+    }
+
+    internal fun recordUnreadReconcileObservation(
+        purpose: String,
+        includeTree: Boolean,
+        hasA11y: Boolean,
+        obs: CollectedObservation,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        if (!includeTree) return
+        val cleanPurpose = purpose.trim()
+        if (cleanPurpose != OBSERVE_PURPOSE_UNREAD_RECONCILE) {
+            // Never attribute other RPCs or other apps' empty trees to unread reconciliation;
+            // only clear an existing zero-child hint if live WeChat now exposes nodes.
+            val snap = obs.snapshot
+            if (snap != null && WeChatInAppAccountDetector.isWeChatPackage(snap.pkg) && snap.nodes.isNotEmpty()) {
+                onLiveWindowOrContentObserved(
+                    pkg = snap.pkg,
+                    activity = snap.activity,
+                    windowId = obs.windowId,
+                    nodeCount = snap.nodes.size,
+                    isWeChatAllowed = !obs.envelope.optBoolean("isolation_blocked", false),
+                    isOwnApp = false,
+                    nowMs = nowMs,
+                )
+            }
+            return
+        }
+        synchronized(unreadReconcileLock) {
+            val pkg = obs.envelope.optString("pkg", "").trim()
+            val activity = obs.envelope.optString("activity", "").trim()
+            val winSource = obs.envelope.optString("wechat_window_source", "").trim()
+            val isoBlocked = obs.envelope.optBoolean("isolation_blocked", false)
+            val blockCode = obs.envelope.optString("block_error_code", "").trim()
+            val nodeCount = obs.envelope.optJSONArray("nodes")?.length()
+                ?: obs.envelope.optInt("node_count", 0)
+            val kind = when {
+                !hasA11y || blockCode == "A11Y_DISABLED" || blockCode == "A11Y_OFF" ->
+                    UnreadReconcileDiagKind.A11Y_DISABLED
+                isoBlocked || !WeChatInAppAccountDetector.isWeChatPackage(pkg) || winSource != "primary_verified" ->
+                    UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED
+                nodeCount > 0 -> {
+                    _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                    return
+                }
+                else -> {
+                    val stats = obs.treeDiagStats
+                    val isZeroChildRoot = stats != null &&
+                        stats.rootNonNullCount > 0 &&
+                        stats.rootZeroChildCount > 0 &&
+                        stats.extractedNodeCount == 0
+                    if (isZeroChildRoot) {
+                        UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT
+                    } else {
+                        UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED
+                    }
+                }
+            }
+            _unreadReconcileDiag.value = UnreadReconcileDiagState(
+                kind = kind,
+                bindingEpoch = currentBindingEpochLocked(),
+                anchorPkg = pkg,
+                anchorWindowId = obs.windowId,
+                anchorActivity = activity,
+                recordedAtMs = nowMs,
+                expiresAtMs = nowMs + UNREAD_RECONCILE_DIAG_TTL_MS,
+            )
+        }
+    }
+
+    internal fun onLiveWindowOrContentObserved(
+        pkg: String,
+        activity: String,
+        windowId: Int,
+        nodeCount: Int,
+        isWeChatAllowed: Boolean,
+        isOwnApp: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        synchronized(unreadReconcileLock) {
+            val cur = _unreadReconcileDiag.value
+            if (cur.kind == UnreadReconcileDiagKind.NONE) return
+            if (nowMs >= cur.expiresAtMs ||
+                nowMs < cur.recordedAtMs ||
+                cur.bindingEpoch != currentBindingEpochLocked()
+            ) {
+                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                return
+            }
+            if (isOwnApp) {
+                return
+            }
+            val cleanPkg = pkg.trim()
+            if (WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) {
+                val windowMoved = windowId > 0 && cur.anchorWindowId > 0 && windowId != cur.anchorWindowId
+                val activityMoved = activity.isNotBlank() && cur.anchorActivity.isNotBlank() && activity != cur.anchorActivity
+                if (!isWeChatAllowed || nodeCount > 0 || windowMoved || activityMoved) {
+                    _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                }
+            } else if (cleanPkg.isNotBlank()) {
+                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+            }
+        }
+    }
+
+    internal fun resolveEffectiveUnreadReconcileDiag(
+        a11yConnected: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): UnreadReconcileDiagState {
+        synchronized(unreadReconcileLock) {
+            if (!a11yConnected) {
+                return UnreadReconcileDiagState(kind = UnreadReconcileDiagKind.A11Y_DISABLED)
+            }
+            val cur = _unreadReconcileDiag.value
+            if (cur.kind == UnreadReconcileDiagKind.NONE) return cur
+            if (nowMs >= cur.expiresAtMs ||
+                nowMs < cur.recordedAtMs ||
+                cur.bindingEpoch != currentBindingEpochLocked() ||
+                cur.kind == UnreadReconcileDiagKind.A11Y_DISABLED
+            ) {
+                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                return UnreadReconcileDiagState()
+            }
+            return cur
+        }
     }
 
     fun updateSensitiveContext(vararg values: String) {
@@ -186,18 +422,22 @@ object AgentRuntime {
     }
 
     fun setSessionActive(active: Boolean) {
+        val wasActive = _sessionActive.value
         _sessionActive.value = active
         if (!active) {
             _isRunning.value = false
+            if (wasActive) bumpWsSessionEpoch()
         }
     }
 
     fun setRemoteActive(active: Boolean) {
+        val wasActive = _remoteActive.value
         _remoteActive.value = active
         if (!active) {
             _wsState.value = WsConnState.DISCONNECTED
             _activeTaskId.value = null
             _isRunning.value = false
+            if (wasActive) bumpWsSessionEpoch()
         }
     }
 

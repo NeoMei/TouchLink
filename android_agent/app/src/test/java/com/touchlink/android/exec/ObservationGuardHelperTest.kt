@@ -1,6 +1,7 @@
 package com.touchlink.android.exec
 
 import android.app.Application
+import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.a11y.ObserveTreeDiagStage
 import com.touchlink.android.a11y.ScreenshotCaptureResult
 import com.touchlink.android.a11y.UiNodeSummary
@@ -12,6 +13,9 @@ import com.touchlink.android.net.RpcDispatcher
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.ContactVerificationRole
 import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
+import com.touchlink.android.wechat.UNREAD_RECONCILE_DIAG_TTL_MS
+import com.touchlink.android.wechat.UnreadReconcileDiagKind
 import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatGuardEngine
@@ -271,6 +275,7 @@ class ObservationGuardHelperTest {
         var nowMs = 50_000L
         var a11yEnabled = true
         var returnNullTreeSnapshot = false
+        var customDebugStats: UiTreeExtractDiagStats? = null
 
         override fun hasA11y(): Boolean = a11yEnabled
         override fun isDeviceUnlocked(): Boolean = unlocked
@@ -304,6 +309,7 @@ class ObservationGuardHelperTest {
                     nodes = nodes,
                     windowCount = visibleWindows.size.coerceAtLeast(1),
                     snapshotId = "snap_${pkg}_$windowId",
+                    debugStats = customDebugStats,
                 )
             }
         }
@@ -697,6 +703,214 @@ class ObservationGuardHelperTest {
             assertFalse(releaseRpc.getJSONObject("observation").toString().contains("OBS_TREE_DIAG"))
             assertFalse(releaseRpc.getJSONObject("observation").has("debugDiagnostic"))
         } finally {
+            rpcScope.cancel()
+        }
+    }
+
+    @Test
+    fun unreadReconcileZeroChildDiagIsPurposeScopedAndInvalidatesOnEpochWindowContentAndTtl() {
+        val engine = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundAccountName = "客服A",
+                boundWechatId = "wxid_primary_1",
+                subscriptionId = "sub_1",
+                bindingVersion = 1,
+                managedProfileActive = true,
+            )
+        ).also { eng ->
+            eng.verifyPrimaryFromLocalOcr("wxid_primary_1", windowId = 41, nowMs = 50_000L)
+        }
+        val bridge = FakeObservationBridge(engine)
+        val collector = ObservationCollector(engine, bridge)
+        val app = Application()
+        val sc = ScreenCaptureManager(app)
+        val router = HybridActionRouter(IntentExecutor(app), A11yExecutor(), Esp32Executor(app))
+        val rpcScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val dispatcher = RpcDispatcher(
+                context = app,
+                scope = rpcScope,
+                router = router,
+                batchRunner = BatchRunner(router, ObservationCollector(app, sc, null)),
+                observer = ObservationCollector(app, sc, null),
+                screenCapture = sc,
+                onTaskUiUpdate = { _, _, _ -> },
+            )
+            val baseT = 1_000_000L
+            AgentRuntime.resetUnreadReconcileDiag()
+            AgentRuntime.updateBindingEpochIdentity("sub_1", "dev_1", 1, "wxid_primary_1")
+
+            // 1. Non-reconcile observe RPC (empty WeChat ZERO_CHILD_ROOT or empty Settings) MUST NOT populate unread reconcile diag
+            bridge.pkg = WECHAT_PACKAGE
+            bridge.activity = ".ui.LauncherUI"
+            bridge.windowId = 41
+            bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 41, zOrder = 0))
+            bridge.nodes = emptyList()
+            bridge.customDebugStats = UiTreeExtractDiagStats(
+                rawWindowCount = 1, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, rootRefreshedCount = 2, rootZeroChildCount = 1, visitedNodeCount = 1,
+            )
+            val zeroChildObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
+            dispatcher.recordUnreadReconcileIfRequested(org.json.JSONObject(), zeroChildObs, includeTree = true, nowMs = baseT)
+            dispatcher.recordUnreadReconcileIfRequested(
+                org.json.JSONObject().put("purpose", "workflow_observe"),
+                zeroChildObs,
+                includeTree = true,
+                nowMs = baseT,
+            )
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT).kind)
+
+            // 2. Empty non-WeChat app WITH purpose=unread_reconcile MUST report WINDOW_OR_ACCOUNT_SWITCHED (never WECHAT_ZERO_CHILD_ROOT)
+            bridge.pkg = "com.android.settings"
+            bridge.activity = ".Settings"
+            bridge.windowId = 12
+            bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = "com.android.settings", windowTitle = "设置", windowId = 12, zOrder = 0))
+            val nonWeChatObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
+            dispatcher.recordUnreadReconcileIfRequested(
+                org.json.JSONObject().put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE),
+                nonWeChatObs,
+                includeTree = true,
+                nowMs = baseT,
+            )
+            assertEquals(
+                UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED,
+                AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 100L).kind,
+            )
+
+            // 3. Reconcile observe when a11y disabled -> A11Y_DISABLED
+            bridge.a11yEnabled = false
+            val noA11yObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
+            dispatcher.recordUnreadReconcileIfRequested(
+                org.json.JSONObject().put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE),
+                noA11yObs,
+                includeTree = true,
+                nowMs = baseT + 200L,
+            )
+            assertEquals(
+                UnreadReconcileDiagKind.A11Y_DISABLED,
+                AgentRuntime.resolveEffectiveUnreadReconcileDiag(false, baseT + 250L).kind,
+            )
+
+            // Helper to arm verified primary ZERO_CHILD_ROOT state cleanly
+            fun armZeroChild(atMs: Long) {
+                bridge.a11yEnabled = true
+                bridge.nowMs = atMs
+                engine.updateConfig(
+                    WeChatIsolationConfig(
+                        sameDeviceDualMode = true,
+                        boundAccountName = "客服A",
+                        boundWechatId = "wxid_primary_1",
+                        subscriptionId = "sub_1",
+                        bindingVersion = 1,
+                        managedProfileActive = true,
+                    )
+                )
+                engine.verifyPrimaryFromLocalOcr("wxid_primary_1", windowId = 41, nowMs = atMs)
+                AgentRuntime.updateBindingEpochIdentity("sub_1", "dev_1", 1, "wxid_primary_1")
+                AgentRuntime.onAccessibilityConnectedChanged(true)
+                bridge.pkg = WECHAT_PACKAGE
+                bridge.activity = ".ui.LauncherUI"
+                bridge.windowId = 41
+                bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 41, zOrder = 0))
+                bridge.nodes = emptyList()
+                bridge.customDebugStats = UiTreeExtractDiagStats(
+                    rawWindowCount = 1, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                    rootNonNullCount = 1, rootRefreshedCount = 2, rootZeroChildCount = 1, visitedNodeCount = 1,
+                )
+                val obs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
+                dispatcher.recordUnreadReconcileIfRequested(
+                    org.json.JSONObject().put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE),
+                    obs,
+                    includeTree = true,
+                    nowMs = atMs,
+                )
+                assertEquals(
+                    UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT,
+                    AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, atMs + 100L).kind,
+                )
+            }
+
+            // 4. Positive persistence when switching into TouchLink own UI, plus invalidation across every boundary:
+            armZeroChild(baseT + 1_000L)
+            AgentRuntime.onLiveWindowOrContentObserved(
+                pkg = AgentAccessibilityService.OWN_PACKAGE,
+                activity = ".MainActivity",
+                windowId = 55,
+                nodeCount = 12,
+                isWeChatAllowed = false,
+                isOwnApp = true,
+                nowMs = baseT + 1_500L,
+            )
+            assertEquals(
+                UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT,
+                AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 1_600L).kind,
+            )
+
+            // 4a. TTL expiry clears old hint (and clock regression clears too)
+            assertEquals(
+                UnreadReconcileDiagKind.NONE,
+                AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 1_000L + UNREAD_RECONCILE_DIAG_TTL_MS).kind,
+            )
+            armZeroChild(baseT + 2_000L)
+            assertEquals(
+                UnreadReconcileDiagKind.NONE,
+                AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 1_900L).kind,
+            )
+
+            // 4b. Cross-account / subscription / device / binding version / login epoch changes clear old hint
+            armZeroChild(baseT + 3_000L)
+            AgentRuntime.updateBindingEpochIdentity("sub_2", "dev_1", 1, "wxid_primary_1")
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 3_100L).kind)
+
+            armZeroChild(baseT + 4_000L)
+            AgentRuntime.updateBindingEpochIdentity("sub_1", "dev_2", 1, "wxid_primary_1")
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 4_100L).kind)
+
+            armZeroChild(baseT + 5_000L)
+            AgentRuntime.updateBindingEpochIdentity("sub_1", "dev_1", 1, "wxid_primary_other")
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 5_100L).kind)
+
+            armZeroChild(baseT + 6_000L)
+            AgentRuntime.bumpLoginEpoch()
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 6_100L).kind)
+
+            // 4c. Device WS session change clears old hint
+            armZeroChild(baseT + 7_000L)
+            AgentRuntime.bumpWsSessionEpoch()
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 7_100L).kind)
+
+            // 4d. Window change (windowId, activity, or another external app) clears old hint
+            armZeroChild(baseT + 8_000L)
+            AgentRuntime.onLiveWindowOrContentObserved(
+                pkg = WECHAT_PACKAGE, activity = ".ui.ChattingUI", windowId = 41, nodeCount = 0,
+                isWeChatAllowed = true, isOwnApp = false, nowMs = baseT + 8_100L,
+            )
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 8_200L).kind)
+
+            armZeroChild(baseT + 9_000L)
+            AgentRuntime.onLiveWindowOrContentObserved(
+                pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 42, nodeCount = 0,
+                isWeChatAllowed = true, isOwnApp = false, nowMs = baseT + 9_100L,
+            )
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 9_200L).kind)
+
+            armZeroChild(baseT + 10_000L)
+            AgentRuntime.onLiveWindowOrContentObserved(
+                pkg = "com.android.chrome", activity = ".Main", windowId = 77, nodeCount = 5,
+                isWeChatAllowed = false, isOwnApp = false, nowMs = baseT + 10_100L,
+            )
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 10_200L).kind)
+
+            // 4e. WeChat content appearing (nodeCount > 0) clears old hint
+            armZeroChild(baseT + 11_000L)
+            AgentRuntime.onLiveWindowOrContentObserved(
+                pkg = WECHAT_PACKAGE, activity = ".ui.LauncherUI", windowId = 41, nodeCount = 6,
+                isWeChatAllowed = true, isOwnApp = false, nowMs = baseT + 11_100L,
+            )
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, baseT + 11_200L).kind)
+        } finally {
+            AgentRuntime.resetUnreadReconcileDiag()
             rpcScope.cancel()
         }
     }

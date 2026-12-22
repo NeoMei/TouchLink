@@ -274,4 +274,39 @@ internal object WeChatUiGuidance {
     } else {
         "已开启悬浮条：有未读回主微信会话列表核对，后回私聊点补收或接待"
     }
+
+    internal data class UnreadReconcileUiSummary(
+        val kind: UnreadReconcileDiagKind,
+        val title: String,
+        val guidance: String,
+    )
+
+    internal fun unreadReconcileDiagnosticSummary(
+        a11yConnected: Boolean,
+        diag: UnreadReconcileDiagState,
+    ): UnreadReconcileUiSummary? {
+        val effectiveKind = if (!a11yConnected) {
+            UnreadReconcileDiagKind.A11Y_DISABLED
+        } else {
+            diag.kind
+        }
+        return when (effectiveKind) {
+            UnreadReconcileDiagKind.NONE -> null
+            UnreadReconcileDiagKind.A11Y_DISABLED -> UnreadReconcileUiSummary(
+                kind = UnreadReconcileDiagKind.A11Y_DISABLED,
+                title = "未读核对：未启用",
+                guidance = "无障碍服务未启用，暂无法读取主微信会话列表；请先开启无障碍后再核对未读。",
+            )
+            UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED -> UnreadReconcileUiSummary(
+                kind = UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED,
+                title = "未读核对：窗口切换",
+                guidance = "核对时未停留在已核验主微信窗口（无需重开无障碍）。请切回主微信会话列表，或转到已核验客户私聊使用「接待/识字」，自动发送保持暂停。",
+            )
+            UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT -> UnreadReconcileUiSummary(
+                kind = UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT,
+                title = "未读核对：主微信未提供列表内容",
+                guidance = "主微信与绑定主号已确认（无需重开无障碍权限），但当前列表子节点为空，自动发送保持暂停。请转到已核验客户私聊使用「接待/识字」。",
+            )
+        }
+    }
 }

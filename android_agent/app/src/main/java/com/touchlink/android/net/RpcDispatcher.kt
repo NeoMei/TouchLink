@@ -292,7 +292,23 @@ class RpcDispatcher(
         val maxNodes = params.optInt("max_nodes", 140)
         val maskPwd = params.optBoolean("mask_passwords", true)
         val obs = observer.collectDetailed(includeTree, includeScreenshot, quality, maxNodes, maskPwd, maxDim, somOverlay)
+        recordUnreadReconcileIfRequested(params, obs, includeTree)
         return buildObserveRpcResult(obs, includeTree)
+    }
+
+    internal fun recordUnreadReconcileIfRequested(
+        params: JSONObject,
+        obs: CollectedObservation,
+        includeTree: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ) {
+        AgentRuntime.recordUnreadReconcileObservation(
+            purpose = params.optString("purpose", ""),
+            includeTree = includeTree,
+            hasA11y = obs.hasA11y,
+            obs = obs,
+            nowMs = nowMs,
+        )
     }
 
     internal fun buildObserveRpcResult(

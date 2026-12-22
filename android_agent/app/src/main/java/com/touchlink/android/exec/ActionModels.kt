@@ -111,6 +111,8 @@ data class CollectedObservation(
     internal val treeDiagStats: UiTreeExtractDiagStats? = null,
     internal val debugDiagnostic: String = "",
     internal val bridgeNull: Boolean = false,
+    internal val hasA11y: Boolean = false,
+    internal val windowId: Int = -1,
 )
 
 internal fun formatObserveTreeDiagnostic(
@@ -741,6 +743,7 @@ class ObservationCollector internal constructor(
                 envelopeNodeCount = postCount,
                 rpcNodeCount = postCount,
             )
+            val activeWinId = bridge.currentActiveWindowId()
             return CollectedObservation(
                 snapshot = null,
                 envelope = filtered.envelope,
@@ -750,6 +753,8 @@ class ObservationCollector internal constructor(
                 treeDiagStats = baseStats,
                 debugDiagnostic = diagLine,
                 bridgeNull = bridgeNullValue,
+                hasA11y = hasA11y,
+                windowId = activeWinId,
             )
         }
 
@@ -930,6 +935,7 @@ class ObservationCollector internal constructor(
             rpcNodeCount = envNodes,
         )
 
+        val activeWinId = bridge.currentActiveWindowId()
         return CollectedObservation(
             snapshot = snap,
             envelope = annotated.envelope,
@@ -939,6 +945,8 @@ class ObservationCollector internal constructor(
             treeDiagStats = finalStats,
             debugDiagnostic = diagLine,
             bridgeNull = bridgeNullValue,
+            hasA11y = hasA11y,
+            windowId = activeWinId,
         )
     }
 

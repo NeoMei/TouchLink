@@ -743,6 +743,7 @@ class ServerWsClient(
             val s = currentSettings ?: settingsProvider()
             val connId = managedSessionManager.openConnection(s.deviceId, s.deviceToken.isNotBlank())
             activeConnectionId = connId
+            AgentRuntime.bumpWsSessionEpoch()
             AgentRuntime.setWsState(WsConnState.CONNECTED)
             AgentRuntime.log("WS", "WebSocket 建连成功，发送设备注册...")
             sendRegister(webSocket, connId)
@@ -873,6 +874,7 @@ class ServerWsClient(
         failPendingPushAcks("连接断开: $reason")
         // Immediately stop any in-flight gestures when socket drops so phone never taps blindly!
         dispatcher.cancelActiveWork("连接断开，中止本地动作")
+        AgentRuntime.bumpWsSessionEpoch()
         AgentRuntime.setWsState(WsConnState.DISCONNECTED)
         managedSessionManager.onDisconnected(connId, "连接已断开，已丢弃受管配置并停止旧核验")
         WeChatIsolationController.onConnectionStateChanged(false)

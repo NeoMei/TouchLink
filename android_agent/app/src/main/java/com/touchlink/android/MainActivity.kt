@@ -112,11 +112,13 @@ import com.touchlink.android.ui.fmtYuan
 import com.touchlink.android.ui.parseProvisionQr
 import com.touchlink.android.wechat.LiveReceptionStatus
 import com.touchlink.android.wechat.OneShotOcrConsentActivity
+import com.touchlink.android.wechat.UnreadReconcileDiagKind
 import com.touchlink.android.wechat.WeChatContactVerifyTargetHelper
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatNotificationListenerService
 import com.touchlink.android.wechat.WeChatPrivacySanitizer
 import com.touchlink.android.wechat.WeChatUiGuidance
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -451,6 +453,25 @@ private fun MainScreen(
     val wechatLivePendingCount by AgentRuntime.wechatLivePendingCount.collectAsState()
     val wechatManagedProfile by AgentRuntime.wechatManagedProfile.collectAsState()
     val personalJwtExpired by AgentRuntime.personalJwtExpired.collectAsState()
+    val rawUnreadReconcileDiag by AgentRuntime.unreadReconcileDiag.collectAsState()
+    var unreadDiagTickMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(rawUnreadReconcileDiag.kind, rawUnreadReconcileDiag.expiresAtMs) {
+        unreadDiagTickMs = System.currentTimeMillis()
+        if (rawUnreadReconcileDiag.kind != UnreadReconcileDiagKind.NONE && rawUnreadReconcileDiag.expiresAtMs > 0L) {
+            val waitMs = (rawUnreadReconcileDiag.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(0L) + 50L
+            delay(waitMs)
+            unreadDiagTickMs = System.currentTimeMillis()
+        }
+    }
+    val effectiveUnreadDiag = remember(a11yConnected, rawUnreadReconcileDiag, unreadDiagTickMs) {
+        AgentRuntime.resolveEffectiveUnreadReconcileDiag(a11yConnected, unreadDiagTickMs)
+    }
+    val unreadReconcileUi = remember(a11yConnected, effectiveUnreadDiag) {
+        WeChatUiGuidance.unreadReconcileDiagnosticSummary(
+            a11yConnected = a11yConnected,
+            diag = effectiveUnreadDiag,
+        )
+    }
 
     var currentSettings by remember { mutableStateOf(settingsStore.load()) }
     fun syncUsage() {
@@ -881,6 +902,9 @@ private fun MainScreen(
                             fontWeight = FontWeight.Medium,
                             color = TouchLinkColors.InkPrimary,
                         )
+                        if (unreadReconcileUi != null) {
+                            UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi)
+                        }
                         Text(
                             text = WeChatUiGuidance.managedConsentHint(),
                             fontSize = 10.5.sp,
@@ -1299,6 +1323,9 @@ private fun MainScreen(
                                 )
                             }
                         }
+                    }
+                    if ((wechatManagedProfile.active || effectiveCsWechatId.isNotBlank()) && unreadReconcileUi != null) {
+                        UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedTextField(
@@ -2104,4 +2131,32 @@ private fun SettingsDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         }
     )
+}
+
+@Composable
+private fun UnreadReconcileDiagnosticNoticeCard(summary: WeChatUiGuidance.UnreadReconcileUiSummary) {
+    val isDisabled = summary.kind == UnreadReconcileDiagKind.A11Y_DISABLED
+    val bgColor = if (isDisabled) TouchLinkColors.RoseBg else TouchLinkColors.GoldBg
+    val borderColor = if (isDisabled) TouchLinkColors.RoseText.copy(alpha = 0.35f) else TouchLinkColors.GoldBorder
+    val titleColor = if (isDisabled) TouchLinkColors.RoseText else TouchLinkColors.GoldText
+    Surface(
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = summary.title,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = titleColor,
+            )
+            Text(
+                text = summary.guidance,
+                fontSize = 11.sp,
+                color = TouchLinkColors.InkPrimary,
+            )
+        }
+    }
 }

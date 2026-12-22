@@ -23,6 +23,7 @@ class _TraceReconcileWs:
         self._hub = hub
         self._dev = device_id
         self.rpc_trace: list[dict[str, Any]] = []
+        self.observe_purposes: list[Any] = []
         self.mode: str = "valid_primary_home"
         self.on_rpc_hook = None
         self.open_triggers_chooser = False
@@ -367,6 +368,8 @@ class _TraceReconcileWs:
                 "include_screenshot": params.get("include_screenshot"),
             }
         )
+        if method == "observe.snapshot":
+            self.observe_purposes.append(params.get("purpose"))
         if self.on_rpc_hook is not None:
             res = self.on_rpc_hook(self, frame)
             if asyncio.iscoroutine(res):
@@ -539,6 +542,7 @@ async def test_reconcile_foreground_primary_wechat_skips_open_app_and_rejects_am
             # 1. Bound primary WeChat already verified & on home chat list (26s later, even with include_screenshot=True):
             # MUST NOT call open_app or screenshot; single read-only observe.snapshot succeeds and persists deduplicated unread.
             sim_ws.mode = "valid_primary_home"
+            sim_ws.observe_purposes.clear()
             ok_resp = await client.post(
                 "/api/v1/services/wechat-cs/channel/reconcile",
                 headers=mcp_hdr,
@@ -670,6 +674,7 @@ async def test_reconcile_foreground_primary_wechat_skips_open_app_and_rejects_am
             sim_ws.open_triggers_chooser = False
             sim_ws.post_open_mode = "valid_primary_home"
             sim_ws.rpc_trace.clear()
+            sim_ws.observe_purposes.clear()
             launcher_direct_resp = await client.post("/api/v1/services/wechat-cs/channel/reconcile", headers=mcp_hdr, json={})
             assert launcher_direct_resp.status_code == 200, launcher_direct_resp.text
             assert [r["method"] + ":" + r["action_type"] for r in sim_ws.rpc_trace] == [
@@ -678,6 +683,7 @@ async def test_reconcile_foreground_primary_wechat_skips_open_app_and_rejects_am
                 "observe.snapshot:",
                 "observe.snapshot:",
             ]
+            assert sim_ws.observe_purposes == ["unread_reconcile", None, "unread_reconcile"]
 
             # 4. Home list with "搜索" + preview "双开的设置在哪" MUST pass without false chooser block or tap
             #    both on direct foreground AND after non-WeChat open_app transition.

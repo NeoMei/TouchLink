@@ -2787,7 +2787,13 @@ async def reconcile_wechat_cs_channel_unread(
 
             probe_raw = await _call_reconcile_rpc(
                 "observe.snapshot",
-                {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
+                {
+                    "include_tree": True,
+                    "include_screenshot": False,
+                    "som_overlay": False,
+                    "max_nodes": 120,
+                    "purpose": "unread_reconcile",
+                },
             )
             if isinstance(probe_raw, dict) and probe_raw.get("ok") is False:
                 raise RuntimeError("DEVICE_RPC_ERROR: 设备快照采集失败，未能完成核对")
@@ -2822,7 +2828,13 @@ async def reconcile_wechat_cs_channel_unread(
                 _assert_same_ws_session()
                 snap_raw = await _call_reconcile_rpc(
                     "observe.snapshot",
-                    {"include_tree": True, "include_screenshot": req.include_screenshot, "som_overlay": False, "max_nodes": 120},
+                    {
+                        "include_tree": True,
+                        "include_screenshot": req.include_screenshot,
+                        "som_overlay": False,
+                        "max_nodes": 120,
+                        "purpose": "unread_reconcile",
+                    },
                 )
                 if isinstance(snap_raw, dict) and snap_raw.get("ok") is False:
                     raise RuntimeError("DEVICE_RPC_ERROR: 设备快照采集失败，未能完成核对")

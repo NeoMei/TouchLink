@@ -534,3 +534,32 @@ data class WeChatCapabilityReport(
         put("lowest_risk_verifiable_flow", JSONArray(lowestRiskWorkflow))
     }
 }
+
+internal const val OBSERVE_PURPOSE_UNREAD_RECONCILE = "unread_reconcile"
+internal const val UNREAD_RECONCILE_DIAG_TTL_MS = 60_000L
+
+internal enum class UnreadReconcileDiagKind {
+    NONE,
+    A11Y_DISABLED,
+    WINDOW_OR_ACCOUNT_SWITCHED,
+    WECHAT_ZERO_CHILD_ROOT,
+}
+
+internal data class UnreadReconcileBindingEpoch(
+    val subscriptionId: String = "",
+    val deviceId: String = "",
+    val bindingVersion: Int = 0,
+    val primaryWechatId: String = "",
+    val wsSessionEpoch: Long = 0L,
+    val loginEpoch: Long = 0L,
+)
+
+internal data class UnreadReconcileDiagState(
+    val kind: UnreadReconcileDiagKind = UnreadReconcileDiagKind.NONE,
+    val bindingEpoch: UnreadReconcileBindingEpoch = UnreadReconcileBindingEpoch(),
+    val anchorPkg: String = "",
+    val anchorWindowId: Int = -1,
+    val anchorActivity: String = "",
+    val recordedAtMs: Long = 0L,
+    val expiresAtMs: Long = 0L,
+)
