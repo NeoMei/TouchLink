@@ -2538,15 +2538,20 @@ object LocalScreenOcrCapture {
             cy in 148..maxBubbleNorm && !WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(b)
         }
 
-        fun overlapsAnyMessageOcr(boxNorm: IntArray, padNorm: Int = 4): Boolean {
-            return messageOcrBlocks.any { blk ->
+        fun overlappingMessageOcrBlocks(boxNorm: IntArray, padNorm: Int = 4): List<OcrLineBlock> =
+            messageOcrBlocks.filter { blk ->
                 val ob = blk.boundsNorm
-                ob[0] <= boxNorm[2] + padNorm &&
+                ob.size == 4 &&
+                    ob[2] > ob[0] &&
+                    ob[3] > ob[1] &&
+                    ob[0] <= boxNorm[2] + padNorm &&
                     ob[2] >= boxNorm[0] - padNorm &&
                     ob[1] <= boxNorm[3] + padNorm &&
                     ob[3] >= boxNorm[1] - padNorm
             }
-        }
+
+        fun overlapsAnyMessageOcr(boxNorm: IntArray, padNorm: Int = 4): Boolean =
+            overlappingMessageOcrBlocks(boxNorm, padNorm).isNotEmpty()
 
         fun hasEdgeContinuityBetween(upper: CoarseBox, lower: CoarseBox): Boolean {
             val gap = lower.top - upper.bottom
@@ -2700,6 +2705,7 @@ object LocalScreenOcrCapture {
             val mediaPx: IntArray,
             val avatarNorm: IntArray,
             val mediaNorm: IntArray,
+            val avatarTextureOcrBlock: OcrLineBlock? = null,
         )
 
         val validCandidates = ArrayList<ValidCandidate>()
@@ -3068,32 +3074,28 @@ object LocalScreenOcrCapture {
                 recordCandidateReject(12, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_SHAPE_OR_ALIGN)
                 continue
             }
-            if (overlapsAnyMessageOcr(avatarNorm)) {
-                recordCandidateReject(13, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_OVERLAP)
-                continue
-            }
 
             // Check avatar isolation: left, right gap to media, above, and below down to mediaBottom
             if (aLeft < 4 || aTop < 8) {
-                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
                 continue
             }
             val leftGapX = max(1, aLeft - 4)
             if (colNonCanvasFraction(leftGapX, aTop, aBottom, 7) > 0.15f ||
                 rowNonCanvasFraction(aTop - 4, aLeft, aRight, 7) > 0.15f
             ) {
-                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
                 continue
             }
 
             val gapWidth = refinedLeft - aRight - 1
             if (gapWidth < minGapPx) {
-                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
                 continue
             }
             val gapMidX = (aRight + 1 + refinedLeft - 1) / 2
             if (colNonCanvasFraction(gapMidX, aTop, aBottom, 7) > 0.12f) {
-                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
                 continue
             }
 
@@ -3111,7 +3113,7 @@ object LocalScreenOcrCapture {
                     }
                 }
                 if (belowTotal > 0 && belowNonCanvas * 10 > belowTotal) {
-                    recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                    recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
                     continue
                 }
             }
@@ -3126,8 +3128,100 @@ object LocalScreenOcrCapture {
                 }
             }
             if (avatarNonCanvas < 14) {
-                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
                 continue // >= ~39% of 36 samples
+            }
+
+            // Only after pixels prove an independent, complete avatar may a single strictly-inset small text box
+            // inside it be treated as avatar texture; all other collisions are classified and rejected.
+            val avatarCollidingBlocks = overlappingMessageOcrBlocks(avatarNorm, padNorm = 4)
+            var avatarTextureOcrBlock: OcrLineBlock? = null
+            if (avatarCollidingBlocks.isNotEmpty()) {
+                val hasRiskSignal = avatarCollidingBlocks.any { blk ->
+                    WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.text) ||
+                        (blk.secondaryText.isNotBlank() &&
+                            WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.secondaryText))
+                }
+                if (hasRiskSignal) {
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_RISK)
+                    continue
+                }
+                if (avatarCollidingBlocks.size > 1) {
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_MULTIPLE)
+                    continue
+                }
+                val blk = avatarCollidingBlocks[0]
+                val ob = blk.boundsNorm
+                val avL = avatarNorm[0]
+                val avT = avatarNorm[1]
+                val avR = avatarNorm[2]
+                val avB = avatarNorm[3]
+                val completelyOutsideAvatar = ob[2] <= avL || ob[0] >= avR || ob[3] <= avT || ob[1] >= avB
+                if (completelyOutsideAvatar) {
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_EDGE_TOUCH)
+                    continue
+                }
+                val crossesAvatarBoundary = ob[0] < avL || ob[2] > avR || ob[1] < avT || ob[3] > avB
+                if (crossesAvatarBoundary) {
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
+                    continue
+                }
+                val avNormW = (avR - avL).coerceAtLeast(1)
+                val avNormH = (avB - avT).coerceAtLeast(1)
+                val minInsetNormX = max(3, avNormW / 25)
+                val minInsetNormY = max(2, avNormH / 25)
+                val obPxL = fromNormX(ob[0])
+                val obPxT = fromNormY(ob[1])
+                val obPxR = fromNormX(ob[2])
+                val obPxB = fromNormY(ob[3])
+                val minPxInsetX = max(2, aW / 30)
+                val minPxInsetY = max(2, aH / 30)
+                val violatesStrictInset = ob[0] < avL + minInsetNormX ||
+                    ob[2] > avR - minInsetNormX ||
+                    ob[1] < avT + minInsetNormY ||
+                    ob[3] > avB - minInsetNormY ||
+                    obPxL < aLeft + minPxInsetX ||
+                    obPxR > (aRight + 1) - minPxInsetX ||
+                    obPxT < aTop + minPxInsetY ||
+                    obPxB > (aBottom + 1) - minPxInsetY
+                if (violatesStrictInset) {
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_EDGE_TOUCH)
+                    continue
+                }
+                val obNormW = ob[2] - ob[0]
+                val obNormH = ob[3] - ob[1]
+                val obPxW = (obPxR - obPxL).coerceAtLeast(1)
+                val obPxH = (obPxB - obPxT).coerceAtLeast(1)
+                val cleanBlkText = blk.text.trim()
+                val internalDisallowed = cleanBlkText.contains('\n') ||
+                    cleanBlkText.contains('\r') ||
+                    cleanBlkText.length > 16 ||
+                    obNormW * 100 > avNormW * 62 ||
+                    obNormH * 100 > avNormH * 45 ||
+                    (obNormW * obNormH) * 100 > (avNormW * avNormH) * 25 ||
+                    obPxW * 100 > aW * 65 ||
+                    obPxH * 100 > aH * 50 ||
+                    (obPxW * obPxH) * 100 > (aW * aH) * 28
+                if (internalDisallowed) {
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_INTERNAL)
+                    continue
+                }
+                var outsideOcrTotal = 0
+                var outsideOcrNonCanvas = 0
+                for (iy in 0 until 6) {
+                    val py = aTop + ((aH * (15 + iy * 14)) / 100).coerceIn(0, aH - 1)
+                    for (ix in 0 until 6) {
+                        val px = aLeft + ((aW * (15 + ix * 14)) / 100).coerceIn(0, aW - 1)
+                        if (px in (obPxL - 1)..(obPxR + 1) && py in (obPxT - 1)..(obPxB + 1)) continue
+                        outsideOcrTotal++
+                        if (!isCanvas(pixelReader(px, py))) outsideOcrNonCanvas++
+                    }
+                }
+                if (outsideOcrTotal == 0 || outsideOcrNonCanvas < max(10, (outsideOcrTotal * 35) / 100)) {
+                    recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                    continue
+                }
+                avatarTextureOcrBlock = blk
             }
 
             validCandidates.add(
@@ -3136,6 +3230,7 @@ object LocalScreenOcrCapture {
                     mediaPx = intArrayOf(refinedLeft, refinedTop, refinedRight, refinedBottom),
                     avatarNorm = avatarNorm,
                     mediaNorm = mediaNorm,
+                    avatarTextureOcrBlock = avatarTextureOcrBlock,
                 )
             )
         }
@@ -4081,6 +4176,7 @@ object LocalScreenOcrCapture {
             reason = if (hasNeutralBottomWhitespace) MediaProbeRejectReason.NONE else MediaProbeRejectReason.TRAILING_OR_BOTTOM,
             candidateBucket = MediaProbeCandidateBucket.VALID_1,
         )
+        val ignoredAvatarOcrBlk = unique.avatarTextureOcrBlock
         return HistoryMediaBoundaryObservation(
             status = HistoryMediaBoundaryStatus.UNIQUE_COMPLETE,
             candidateCount = 1,
@@ -4092,14 +4188,18 @@ object LocalScreenOcrCapture {
             mediaBoundsNorm = unique.mediaNorm,
             hasNeutralBottomWhitespace = hasNeutralBottomWhitespace,
             bottomWhitespacePx = bottomWhitespacePx,
+            avatarInnerSamples = avSamples,
+            mediaInnerSamples = mdSamples,
             hasUnexplainedContentBelowMedia = hasUnexplainedContentBelowMedia,
             hasInputBarStructure = hasInputBarStructure,
             inputBarTopPx = if (hasInputBarStructure) inputBarTopPx else 0,
             trailingRow = trailingRowObs,
             rejectReasonCode = rejectReasonCode,
-            avatarInnerSamples = avSamples,
-            mediaInnerSamples = mdSamples,
             baselineProbe = finalProbe,
+            ignoredAvatarTextureOcrBoundsNorm = ignoredAvatarOcrBlk?.boundsNorm?.copyOf(),
+            ignoredAvatarTextureOcrTextHash = ignoredAvatarOcrBlk?.let {
+                WeChatChatBackfillVerifier.sha256TextForMediaBoundary(it.text)
+            } ?: "",
         ) to finalProbe
     }
 }

@@ -49,6 +49,11 @@ enum class MediaProbeRejectReason {
     AVATAR_MISSING,
     AVATAR_SHAPE_OR_ALIGN,
     AVATAR_OCR_OVERLAP,
+    AVATAR_OCR_EDGE_TOUCH,
+    AVATAR_OCR_CROSS_OUT,
+    AVATAR_OCR_INTERNAL,
+    AVATAR_OCR_RISK,
+    AVATAR_OCR_MULTIPLE,
     AVATAR_ISOLATION_OR_FILL,
     MULTI_CANDIDATE,
     TRAILING_OR_BOTTOM,
@@ -148,6 +153,8 @@ data class HistoryMediaBoundaryObservation(
     val trailingRow: TrailingHistoryRowObservation? = null,
     val rejectReasonCode: String = "",
     internal val baselineProbe: HistoryMediaBaselineProbe? = null,
+    internal val ignoredAvatarTextureOcrBoundsNorm: IntArray? = null,
+    internal val ignoredAvatarTextureOcrTextHash: String = "",
 )
 
 data class OcrLineBlock(
