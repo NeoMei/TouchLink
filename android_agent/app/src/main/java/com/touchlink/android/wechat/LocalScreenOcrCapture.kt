@@ -3347,7 +3347,7 @@ object LocalScreenOcrCapture {
                                 }
                                 if (matchedIdx >= 0) {
                                     clusterCounts[matchedIdx] = clusterCounts[matchedIdx] + 1
-                                } else if (clusterCenters.size < 16) {
+                                } else {
                                     clusterCenters.add(rgb)
                                     clusterCounts.add(1)
                                 }
@@ -3358,12 +3358,17 @@ object LocalScreenOcrCapture {
                 val interiorNonCanvasPct = if (intTotal > 0) (intFg * 100) / intTotal else 0
                 val outsideOcrNonCanvasPct = if (outTotal > 0) (outFg * 100) / outTotal else 0
                 val significantClusters = clusterCounts.count { it >= 2 }
+                val distinctClusters = clusterCenters.size
+                val maxClusterCount = clusterCounts.maxOrNull() ?: 0
+                val nonDominantFg = (outFg - maxClusterCount).coerceAtLeast(0)
+                val hasMultiToneInterior = significantClusters >= 2 ||
+                    (distinctClusters >= 6 && outFg > 0 && nonDominantFg >= maxOf(6, outFg / 4))
                 val colorSpan = if (outFg > 0) (maxR - minR) + (maxG - minG) + (maxB - minB) else 0
                 val lumaSpread = if (outFg > 0) maxLuma - minLuma else 0
                 if (interiorNonCanvasPct < 75 ||
                     outTotal < 12 ||
                     outsideOcrNonCanvasPct < 70 ||
-                    significantClusters < 2 ||
+                    !hasMultiToneInterior ||
                     (colorSpan < 28 && lumaSpread < 18)
                 ) {
                     return null
@@ -3386,6 +3391,9 @@ object LocalScreenOcrCapture {
                     interiorColorClusterCount = significantClusters,
                     interiorColorSpan = colorSpan,
                     interiorLumaSpread = lumaSpread,
+                    interiorDistinctClusterCount = distinctClusters,
+                    interiorNonDominantFgCount = nonDominantFg,
+                    interiorOutsideOcrFgCount = outFg,
                 )
             }
 
@@ -3421,6 +3429,163 @@ object LocalScreenOcrCapture {
                     recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_MULTIPLE)
                     continue
                 }
+
+                // Peel any outer satellite strip separated from the avatar body by an all-canvas column/row
+                // so detached lines outside the avatar can never inflate bounds and masquerade edge-touching OCR
+                // as strictly inset.
+                fun colHasAnyNonCanvas(x: Int, y0: Int, y1: Int): Boolean {
+                    if (x !in 0 until widthPx || y1 < y0) return false
+                    for (py in y0..y1) {
+                        if (!isCanvas(pixelReader(x, py))) return true
+                    }
+                    return false
+                }
+
+                fun rowHasAnyNonCanvas(y: Int, x0: Int, x1: Int): Boolean {
+                    if (y !in 0 until heightPx || x1 < x0) return false
+                    for (px in x0..x1) {
+                        if (!isCanvas(pixelReader(px, y))) return true
+                    }
+                    return false
+                }
+
+                var coreL = aLeft
+                var coreR = aRight
+                var coreT = aTop
+                var coreB = aBottom
+                val maxTrimX = minOf(aW / 3, max(10, aW / 4))
+                val maxTrimY = minOf(aH / 3, max(10, aH / 4))
+                var trimmed = true
+                while (trimmed) {
+                    trimmed = false
+                    while (coreL < coreR && coreL - aLeft < maxTrimX && !colHasAnyNonCanvas(coreL, coreT, coreB)) {
+                        coreL++
+                        trimmed = true
+                    }
+                    run {
+                        var sawFg = false
+                        val limitX = minOf(coreR, aLeft + maxTrimX)
+                        var x = coreL
+                        while (x <= limitX) {
+                            if (colHasAnyNonCanvas(x, coreT, coreB)) {
+                                sawFg = true
+                                x++
+                            } else if (sawFg) {
+                                var nextFg = x + 1
+                                while (nextFg <= coreR && !colHasAnyNonCanvas(nextFg, coreT, coreB)) {
+                                    nextFg++
+                                }
+                                if (nextFg <= coreR) {
+                                    coreL = nextFg
+                                    trimmed = true
+                                }
+                                break
+                            } else {
+                                x++
+                            }
+                        }
+                    }
+                    while (coreR > coreL && aRight - coreR < maxTrimX && !colHasAnyNonCanvas(coreR, coreT, coreB)) {
+                        coreR--
+                        trimmed = true
+                    }
+                    run {
+                        var sawFg = false
+                        val limitX = maxOf(coreL, aRight - maxTrimX)
+                        var x = coreR
+                        while (x >= limitX) {
+                            if (colHasAnyNonCanvas(x, coreT, coreB)) {
+                                sawFg = true
+                                x--
+                            } else if (sawFg) {
+                                var nextFg = x - 1
+                                while (nextFg >= coreL && !colHasAnyNonCanvas(nextFg, coreT, coreB)) {
+                                    nextFg--
+                                }
+                                if (nextFg >= coreL) {
+                                    coreR = nextFg
+                                    trimmed = true
+                                }
+                                break
+                            } else {
+                                x--
+                            }
+                        }
+                    }
+                    while (coreT < coreB && coreT - aTop < maxTrimY && !rowHasAnyNonCanvas(coreT, coreL, coreR)) {
+                        coreT++
+                        trimmed = true
+                    }
+                    run {
+                        var sawFg = false
+                        val limitY = minOf(coreB, aTop + maxTrimY)
+                        var y = coreT
+                        while (y <= limitY) {
+                            if (rowHasAnyNonCanvas(y, coreL, coreR)) {
+                                sawFg = true
+                                y++
+                            } else if (sawFg) {
+                                var nextFg = y + 1
+                                while (nextFg <= coreB && !rowHasAnyNonCanvas(nextFg, coreL, coreR)) {
+                                    nextFg++
+                                }
+                                if (nextFg <= coreB) {
+                                    coreT = nextFg
+                                    trimmed = true
+                                }
+                                break
+                            } else {
+                                y++
+                            }
+                        }
+                    }
+                    while (coreB > coreT && aBottom - coreB < maxTrimY && !rowHasAnyNonCanvas(coreB, coreL, coreR)) {
+                        coreB--
+                        trimmed = true
+                    }
+                    run {
+                        var sawFg = false
+                        val limitY = maxOf(coreT, aBottom - maxTrimY)
+                        var y = coreB
+                        while (y >= limitY) {
+                            if (rowHasAnyNonCanvas(y, coreL, coreR)) {
+                                sawFg = true
+                                y--
+                            } else if (sawFg) {
+                                var nextFg = y - 1
+                                while (nextFg >= coreT && !rowHasAnyNonCanvas(nextFg, coreL, coreR)) {
+                                    nextFg--
+                                }
+                                if (nextFg >= coreT) {
+                                    coreB = nextFg
+                                    trimmed = true
+                                }
+                                break
+                            } else {
+                                y--
+                            }
+                        }
+                    }
+                }
+
+                val peeledDetachedSatellite = coreL != aLeft || coreR != aRight || coreT != aTop || coreB != aBottom
+                val coreW = coreR - coreL + 1
+                val coreH = coreB - coreT + 1
+                if (coreW < minAvatarPx || coreH < minAvatarPx) {
+                    recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                    continue
+                }
+                val coreNorm = if (peeledDetachedSatellite) {
+                    intArrayOf(
+                        toNormX(coreL),
+                        toNormY(coreT),
+                        toNormX(coreR + 1),
+                        toNormY(coreB + 1),
+                    )
+                } else {
+                    avatarNorm
+                }
+
                 val blk = avatarCollidingBlocks[0]
                 val ob = blk.boundsNorm
                 if (ob.size != 4 || ob[2] <= ob[0] || ob[3] <= ob[1]) {
@@ -3431,11 +3596,15 @@ object LocalScreenOcrCapture {
                 val obPxT = fromNormY(ob[1])
                 val obPxR = fromNormX(ob[2])
                 val obPxB = fromNormY(ob[3])
-                candidateSilhouetteProof = evaluateRoundedAvatarSilhouette(intArrayOf(obPxL, obPxT, obPxR, obPxB))
+                candidateSilhouetteProof = if (peeledDetachedSatellite) {
+                    null
+                } else {
+                    evaluateRoundedAvatarSilhouette(intArrayOf(obPxL, obPxT, obPxR, obPxB))
+                }
                 val allowSilhouette = candidateSilhouetteProof != null
                 val sharedReject = WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(
                     blk = blk,
-                    avatarNorm = avatarNorm,
+                    avatarNorm = coreNorm,
                     allowSilhouetteEdgeTouch = allowSilhouette,
                 )
                 if (sharedReject != WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE) {
@@ -3445,16 +3614,16 @@ object LocalScreenOcrCapture {
 
                 val obPxW = (obPxR - obPxL).coerceAtLeast(1)
                 val obPxH = (obPxB - obPxT).coerceAtLeast(1)
-                val isPxOversize = obPxW * 100 > aW * 65 ||
-                    obPxH * 100 > aH * 50 ||
-                    (obPxW * obPxH) * 100 > (aW * aH) * 28
+                val isPxOversize = obPxW * 100 > coreW * 65 ||
+                    obPxH * 100 > coreH * 50 ||
+                    (obPxW * obPxH) * 100 > (coreW * coreH) * 28
                 if (!allowSilhouette) {
-                    val minPxInsetX = max(2, aW / 30)
-                    val minPxInsetY = max(2, aH / 30)
-                    val pxTouchesEdge = obPxL < aLeft + minPxInsetX ||
-                        obPxR > (aRight + 1) - minPxInsetX ||
-                        obPxT < aTop + minPxInsetY ||
-                        obPxB > (aBottom + 1) - minPxInsetY
+                    val minPxInsetX = max(2, coreW / 30)
+                    val minPxInsetY = max(2, coreH / 30)
+                    val pxTouchesEdge = obPxL < coreL + minPxInsetX ||
+                        obPxR > (coreR + 1) - minPxInsetX ||
+                        obPxT < coreT + minPxInsetY ||
+                        obPxB > (coreB + 1) - minPxInsetY
                     if (isPxOversize) {
                         recordCandidateReject(
                             14,
@@ -3470,10 +3639,10 @@ object LocalScreenOcrCapture {
                 } else {
                     val roundTolPxX = max(2, (widthPx + 999) / 1000 + 1)
                     val roundTolPxY = max(2, (heightPx + 999) / 1000 + 1)
-                    if (obPxL < aLeft - roundTolPxX ||
-                        obPxR > (aRight + 1) + roundTolPxX ||
-                        obPxT < aTop - roundTolPxY ||
-                        obPxB > (aBottom + 1) + roundTolPxY
+                    if (obPxL < coreL - roundTolPxX ||
+                        obPxR > (coreR + 1) + roundTolPxX ||
+                        obPxT < coreT - roundTolPxY ||
+                        obPxB > (coreB + 1) + roundTolPxY
                     ) {
                         recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
                         continue
@@ -3482,6 +3651,59 @@ object LocalScreenOcrCapture {
                         recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LARGE_BOX)
                         continue
                     }
+                }
+
+                // Also reject any detached satellite line/artifact separated by a canvas moat in the immediate outer ring
+                // (even if coarse sampling skipped it and the OCR block itself was strictly inset).
+                fun hasDetachedOuterRingSatellite(): Boolean {
+                    if (peeledDetachedSatellite) return true
+                    val outerPad = max(5, minOf(8, minOf(coreW, coreH) / 16))
+                    var hits = 0
+                    val leftX0 = max(0, coreL - outerPad)
+                    val leftX1 = coreL - 2
+                    if (leftX1 >= leftX0) {
+                        for (py in coreT..coreB) {
+                            if (!isCanvas(pixelReader(coreL - 1, py))) continue
+                            for (px in leftX0..leftX1) {
+                                if (!isCanvas(pixelReader(px, py)) && ++hits > 1) return true
+                            }
+                        }
+                    }
+                    val rightX0 = coreR + 2
+                    val rightX1 = minOf(refinedLeft - 1, coreR + outerPad)
+                    if (rightX1 >= rightX0) {
+                        for (py in coreT..coreB) {
+                            if (!isCanvas(pixelReader(coreR + 1, py))) continue
+                            for (px in rightX0..rightX1) {
+                                if (!isCanvas(pixelReader(px, py)) && ++hits > 1) return true
+                            }
+                        }
+                    }
+                    val topY0 = max(0, coreT - outerPad)
+                    val topY1 = coreT - 2
+                    if (topY1 >= topY0) {
+                        for (px in coreL..coreR) {
+                            if (!isCanvas(pixelReader(px, coreT - 1))) continue
+                            for (py in topY0..topY1) {
+                                if (!isCanvas(pixelReader(px, py)) && ++hits > 1) return true
+                            }
+                        }
+                    }
+                    val botY0 = coreB + 2
+                    val botY1 = minOf(heightPx - 1, coreB + outerPad)
+                    if (botY1 >= botY0) {
+                        for (px in coreL..coreR) {
+                            if (!isCanvas(pixelReader(px, coreB + 1))) continue
+                            for (py in botY0..botY1) {
+                                if (!isCanvas(pixelReader(px, py)) && ++hits > 1) return true
+                            }
+                        }
+                    }
+                    return false
+                }
+                if (hasDetachedOuterRingSatellite()) {
+                    recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                    continue
                 }
 
                 var outsideOcrTotal = 0

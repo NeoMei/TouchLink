@@ -157,6 +157,9 @@ data class AvatarSilhouetteProof(
     val interiorColorClusterCount: Int,
     val interiorColorSpan: Int,
     val interiorLumaSpread: Int,
+    val interiorDistinctClusterCount: Int = interiorColorClusterCount,
+    val interiorNonDominantFgCount: Int = 0,
+    val interiorOutsideOcrFgCount: Int = 0,
 )
 
 data class HistoryMediaBoundaryObservation(
@@ -219,6 +222,10 @@ data class HistoryMediaBoundaryObservation(
         ) {
             return false
         }
+        val hasMultiToneInterior = proof.interiorColorClusterCount >= 2 ||
+            (proof.interiorDistinctClusterCount >= 6 &&
+                proof.interiorOutsideOcrFgCount > 0 &&
+                proof.interiorNonDominantFgCount >= maxOf(6, proof.interiorOutsideOcrFgCount / 4))
         return proof.outerRingClean &&
             proof.minEdgeFgPct >= 75 &&
             proof.maxOuterCornerFgCount == 0 &&
@@ -229,7 +236,7 @@ data class HistoryMediaBoundaryObservation(
             (proof.maxInnerCornerFgPct - proof.minInnerCornerFgPct) <= 25 &&
             proof.interiorNonCanvasPct >= 75 &&
             proof.outsideOcrNonCanvasPct >= 70 &&
-            proof.interiorColorClusterCount >= 2 &&
+            hasMultiToneInterior &&
             (proof.interiorColorSpan >= 28 || proof.interiorLumaSpread >= 18)
     }
 }
