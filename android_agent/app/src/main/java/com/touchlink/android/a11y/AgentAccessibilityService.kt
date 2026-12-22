@@ -115,6 +115,173 @@ class AgentAccessibilityService : AccessibilityService() {
         @Volatile
         var recorderCallback: ((event: AccessibilityEvent, screenW: Int, screenH: Int) -> Unit)? = null
 
+        internal fun combinePreResultWindowProbeSamples(
+            metasBefore: List<VisibleWindowMeta>,
+            fgPkg: String,
+            fgTitle: String,
+            fgWinId: Int,
+            metasAfter: List<VisibleWindowMeta>? = null,
+        ): OcrWindowPrecondition {
+            val cleanFgPkg = fgPkg.trim()
+            val hasLiveFg = cleanFgPkg.isNotBlank() || fgWinId > 0
+            if (metasAfter != null && metasAfter != metasBefore) {
+                val newerAbnormal = metasAfter.firstOrNull { it.pkg.trim() != "com.android.systemui" }
+                    ?: metasAfter.firstOrNull()
+                val effPkg = when {
+                    metasAfter.isEmpty() && hasLiveFg -> cleanFgPkg
+                    newerAbnormal != null && hasLiveFg && newerAbnormal.pkg.trim() == "com.android.systemui" -> cleanFgPkg
+                    newerAbnormal != null -> newerAbnormal.pkg.trim()
+                    else -> ""
+                }
+                val effWinId = when {
+                    metasAfter.isEmpty() && hasLiveFg -> fgWinId
+                    newerAbnormal != null && hasLiveFg && newerAbnormal.pkg.trim() == "com.android.systemui" && fgWinId > 0 -> fgWinId
+                    newerAbnormal != null && newerAbnormal.windowId > 0 -> newerAbnormal.windowId
+                    else -> fgWinId
+                }
+                val effTitle = newerAbnormal?.windowTitle?.ifBlank { fgTitle } ?: fgTitle
+                return OcrWindowPrecondition(
+                    ok = false,
+                    pkg = effPkg,
+                    windowTitle = effTitle,
+                    windowId = effWinId,
+                    visibleWindows = metasAfter,
+                    errorCode = "WINDOW_CHANGED_DURING_PROBE",
+                    observedActivity = "",
+                    osWindowUserMatchPrimary = newerAbnormal?.osWindowUserMatchPrimary,
+                    conflictingEvidence = true,
+                )
+            }
+
+            val metas = metasAfter ?: metasBefore
+            if (metas.isEmpty()) {
+                if (hasLiveFg) {
+                    return OcrWindowPrecondition(
+                        ok = false,
+                        pkg = cleanFgPkg,
+                        windowTitle = fgTitle,
+                        windowId = fgWinId,
+                        visibleWindows = emptyList(),
+                        errorCode = "CONFLICTING_WINDOW_EVIDENCE",
+                        observedActivity = "",
+                        conflictingEvidence = true,
+                    )
+                }
+                return OcrWindowPrecondition(
+                    ok = false,
+                    visibleWindows = emptyList(),
+                    observedActivity = "",
+                )
+            }
+
+            if (metas.size > 1) {
+                val abnormal = metas.firstOrNull { it.pkg.trim() != "com.android.systemui" } ?: metas.first()
+                val readableNonSysInMetas = metas.any {
+                    it.rootReadable &&
+                        it.pkg.trim().isNotBlank() &&
+                        it.pkg.trim() != "com.android.systemui" &&
+                        it.pkg.trim() != OWN_PACKAGE
+                }
+                val fgMissingForReadableApp = readableNonSysInMetas && !hasLiveFg
+                val fgNotMatched = hasLiveFg && metas.none {
+                    it.pkg.trim() == cleanFgPkg && (fgWinId <= 0 || it.windowId == fgWinId)
+                }
+                val fgDisagrees = fgMissingForReadableApp || fgNotMatched
+                val focusedWins = metas.filter { it.isFocused }
+                val soleFocused = focusedWins.singleOrNull()
+                val effPkg = when {
+                    fgNotMatched -> cleanFgPkg
+                    !fgDisagrees && soleFocused != null -> soleFocused.pkg.trim()
+                    hasLiveFg && abnormal.pkg.trim() == "com.android.systemui" -> cleanFgPkg
+                    else -> abnormal.pkg.trim()
+                }
+                val effWinId = when {
+                    fgNotMatched && fgWinId > 0 -> fgWinId
+                    !fgDisagrees && soleFocused != null && soleFocused.windowId > 0 -> soleFocused.windowId
+                    hasLiveFg && fgWinId > 0 && abnormal.pkg.trim() == "com.android.systemui" -> fgWinId
+                    else -> abnormal.windowId
+                }
+                val effTitle = when {
+                    fgDisagrees && hasLiveFg && fgTitle.isNotBlank() -> fgTitle
+                    !fgDisagrees && soleFocused != null -> soleFocused.windowTitle
+                    else -> abnormal.windowTitle
+                }
+                val errCode = when {
+                    fgDisagrees -> "CONFLICTING_WINDOW_EVIDENCE"
+                    focusedWins.size > 1 -> "MULTIPLE_FOCUSED_WINDOWS"
+                    else -> ""
+                }
+                return OcrWindowPrecondition(
+                    ok = false,
+                    pkg = effPkg,
+                    windowTitle = effTitle,
+                    windowId = effWinId,
+                    visibleWindows = metas,
+                    errorCode = errCode,
+                    observedActivity = "",
+                    osWindowUserMatchPrimary = if (!fgDisagrees && soleFocused != null) {
+                        soleFocused.osWindowUserMatchPrimary
+                    } else {
+                        abnormal.osWindowUserMatchPrimary
+                    },
+                    conflictingEvidence = fgDisagrees,
+                )
+            }
+
+            val single = metas.single()
+            val singlePkg = single.pkg.trim()
+            if (singlePkg == "com.android.systemui" || singlePkg == OWN_PACKAGE) {
+                if (hasLiveFg) {
+                    // Newer live non-system/non-own foreground window seen on second read must NEVER be masked by first read.
+                    return OcrWindowPrecondition(
+                        ok = false,
+                        pkg = cleanFgPkg,
+                        windowTitle = fgTitle,
+                        windowId = fgWinId,
+                        visibleWindows = metas,
+                        errorCode = "CONFLICTING_WINDOW_EVIDENCE",
+                        observedActivity = "",
+                        conflictingEvidence = true,
+                    )
+                }
+                return OcrWindowPrecondition(
+                    ok = single.rootReadable,
+                    pkg = singlePkg,
+                    windowTitle = single.windowTitle,
+                    windowId = single.windowId,
+                    visibleWindows = metas,
+                    observedActivity = "",
+                    osWindowUserMatchPrimary = single.osWindowUserMatchPrimary,
+                )
+            }
+
+            val fgConflicts = (!hasLiveFg && single.rootReadable) ||
+                (hasLiveFg && (cleanFgPkg != singlePkg ||
+                    (fgWinId > 0 && single.windowId > 0 && fgWinId != single.windowId) ||
+                    !single.rootReadable))
+            if (fgConflicts) {
+                return OcrWindowPrecondition(
+                    ok = false,
+                    pkg = if (cleanFgPkg.isNotBlank()) cleanFgPkg else singlePkg,
+                    windowTitle = fgTitle.ifBlank { single.windowTitle },
+                    windowId = if (fgWinId > 0) fgWinId else single.windowId,
+                    visibleWindows = metas,
+                    errorCode = "CONFLICTING_WINDOW_EVIDENCE",
+                    observedActivity = "",
+                    conflictingEvidence = true,
+                )
+            }
+            return OcrWindowPrecondition(
+                ok = single.rootReadable,
+                pkg = singlePkg.ifBlank { cleanFgPkg },
+                windowTitle = single.windowTitle.ifBlank { fgTitle },
+                windowId = if (single.windowId > 0) single.windowId else fgWinId,
+                visibleWindows = metas,
+                observedActivity = "",
+                osWindowUserMatchPrimary = single.osWindowUserMatchPrimary,
+            )
+        }
+
         internal fun dispatchOwnPackageWindowStateChanged(
             cls: String,
             windowId: Int,
@@ -1237,6 +1404,7 @@ class AgentAccessibilityService : AccessibilityService() {
         val reasonZh: String = "",
         val observedActivity: String = "",
         val osWindowUserMatchPrimary: Boolean? = null,
+        val conflictingEvidence: Boolean = false,
     )
 
     private data class WindowCollectDiag(
@@ -1772,7 +1940,22 @@ class AgentAccessibilityService : AccessibilityService() {
         )
     }
 
-    fun getForegroundAppWindowMeta(): Triple<String, String, Int> {
+    internal fun capturePreResultWindowProbeSample(): OcrWindowPrecondition {
+        val metasBefore = getVisibleAppWindowMetas()
+        val (fgPkg, fgTitle, fgWinId) = getForegroundAppWindowMeta(includeCurrentPackageFallback = false)
+        val metasAfter = getVisibleAppWindowMetas()
+        return combinePreResultWindowProbeSamples(
+            metasBefore = metasBefore,
+            fgPkg = fgPkg,
+            fgTitle = fgTitle,
+            fgWinId = fgWinId,
+            metasAfter = metasAfter,
+        )
+    }
+
+    fun getForegroundAppWindowMeta(
+        includeCurrentPackageFallback: Boolean = true,
+    ): Triple<String, String, Int> {
         val winList = runCatching { windows }.getOrNull().orEmpty()
         var bestLayer = Int.MIN_VALUE
         var bestScore = -1
@@ -1806,7 +1989,11 @@ class AgentAccessibilityService : AccessibilityService() {
         if (activePkg.isNotBlank() && activePkg != OWN_PACKAGE && activePkg != "com.android.systemui") {
             return Triple(activePkg, "", activeWinId)
         }
-        return Triple(_currentPackage.value, "", -1)
+        return if (includeCurrentPackageFallback) {
+            Triple(_currentPackage.value, "", -1)
+        } else {
+            Triple("", "", -1)
+        }
     }
 
     fun hasFocusedEditableInput(): Boolean {
