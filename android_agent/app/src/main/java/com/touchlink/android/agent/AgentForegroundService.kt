@@ -1024,11 +1024,15 @@ class AgentForegroundService : Service() {
                 reportLiveOverlay(snap)
             },
             onSessionInvalidatedByServer = {
-                WeChatIsolationController.engine.onScreenLockedOrOff()
-                WeChatIsolationController.updateRuntimeVerification(
-                    WeChatIsolationController.engine.checkScreenshotAllowed()
-                )
-                stopLiveWatchLoop()
+                if (WeChatIsolationController.liveEngine.currentSessionToken() == 0L &&
+                    WeChatIsolationController.liveEngine.getStatus() == LiveReceptionStatus.PAUSED
+                ) {
+                    WeChatIsolationController.engine.onScreenLockedOrOff()
+                    WeChatIsolationController.updateRuntimeVerification(
+                        WeChatIsolationController.engine.checkScreenshotAllowed()
+                    )
+                    stopLiveWatchLoop()
+                }
             },
             onConnectionDropped = { token ->
                 WeChatIsolationController.onConnectionStateChanged(false, expectedSessionToken = token)

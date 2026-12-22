@@ -974,4 +974,467 @@ class WeChatLiveExpiryReceiptsTest {
         assertNull(idSnap.bindingVersion)
         assertNull(guard.getActiveVerifiedContact(c + 900_000L))
     }
+
+    @Test
+    fun flushCoordinatorLocalExpiryAndServerRejectionRespectGenerationOnRenewStopLogInterleaveAndSameReasonReInvalidation() = runBlocking {
+        val guard = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundWechatId = "wxid_cs_primary_01",
+                subscriptionId = "sub_gen_guard",
+                bindingVersion = 9,
+            )
+        )
+        val live = WeChatLiveReceptionEngine()
+        val initial = listOf(node(10, text = "基线消息", bounds = intArrayOf(145, 220, 480, 280)))
+        val modes = listOf("local", "localRenew", "localStop", "server", "serverRenew", "serverStop")
+
+        for ((idx, mode) in modes.withIndex()) {
+            val baseMs = 40_000_000L + idx * 2_000_000L
+            val v1 = verifyContact(
+                guard = guard,
+                primaryWechatId = "wxid_cs_primary_01",
+                chatTitle = "代际客户$mode",
+                contactWechatId = "wxid_gen_$idx",
+                initialBody = initial,
+                serverVerificationId = "cv_gen_${idx}_1",
+                subscriptionId = "sub_gen_guard",
+                bindingVersion = 9,
+                baseTimeMs = baseMs,
+            )
+            val c1 = v1.serverVerifiedAtMs
+            val enter1 = chatScreen("代际客户$mode", initial, nowMs = c1 + 200L)
+            val en1 = live.enable(enter1, guard.onWindowObservation(enter1), guard.getActiveVerifiedContact(enter1.nowMs), true, true)
+            assertEquals(LiveReceptionStatus.ACTIVE, en1.status)
+            val oldToken = en1.sessionToken
+            guard.setLiveReceptionContinuity(true)
+
+            val exp = v1.effectiveServerExpiresAtMs()
+            keepGuardAliveUntil(guard, "代际客户$mode", initial, c1, exp - 1_000L)
+            val body1 = initial + listOf(node(11, text = "代际消息_$mode", bounds = intArrayOf(145, 310, 520, 360)))
+            val stepScreen = chatScreen("代际客户$mode", body1, nowMs = exp - 500L)
+            assertEquals(1, live.step(stepScreen, guard.onWindowObservation(stepScreen), guard.getActiveVerifiedContact(stepScreen.nowMs), true, true).newlyQueuedCount)
+
+            val isLocal = mode.startsWith("local")
+            val pushed = AtomicInteger(0)
+            val invalidations = AtomicInteger(0)
+            val staleCallbacks = AtomicInteger(0)
+            val renewed = AtomicInteger(0)
+            var seenUnconfirmed = -1
+            var newToken = 0L
+
+            lateinit var coordinator: LiveReceptionFlushCoordinator
+            coordinator = LiveReceptionFlushCoordinator(
+                liveEngine = live,
+                isWsOnline = { true },
+                pushLiveEvent = {
+                    pushed.incrementAndGet()
+                    JSONObject()
+                        .put("ok", false)
+                        .put("accepted", false)
+                        .put("error_code", "CONTACT_VERIFICATION_EXPIRED")
+                },
+                onStateSnapshot = { snap ->
+                    if (snap.status == LiveReceptionStatus.PAUSED) {
+                        seenUnconfirmed = snap.unconfirmedCountAtInterruption
+                        if (mode.endsWith("Renew")) {
+                            val v2 = verifyContact(
+                                guard = guard,
+                                primaryWechatId = "wxid_cs_primary_01",
+                                chatTitle = "代际客户$mode",
+                                contactWechatId = "wxid_gen_$idx",
+                                initialBody = body1,
+                                serverVerificationId = "cv_gen_${idx}_2",
+                                subscriptionId = "sub_gen_guard",
+                                bindingVersion = 9,
+                                baseTimeMs = exp + 2_000L,
+                            )
+                            val reEnter = chatScreen("代际客户$mode", body1, nowMs = v2.serverVerifiedAtMs + 200L)
+                            val fresh = live.enable(
+                                reEnter,
+                                guard.onWindowObservation(reEnter),
+                                guard.getActiveVerifiedContact(reEnter.nowMs),
+                                true,
+                                true,
+                            )
+                            assertEquals(LiveReceptionStatus.ACTIVE, fresh.status)
+                            assertTrue(fresh.sessionToken > oldToken)
+                            guard.setLiveReceptionContinuity(true)
+                            newToken = fresh.sessionToken
+                            renewed.incrementAndGet()
+                            assertEquals(!isLocal, coordinator.isFlushing())
+                        } else if (mode.endsWith("Stop")) {
+                            live.resetSession("已手动停止接待当前会话")
+                        }
+                    }
+                },
+                onSessionInvalidatedByServer = {
+                    invalidations.incrementAndGet()
+                    if (live.isActive() || live.snapshotState().status == LiveReceptionStatus.IDLE) {
+                        staleCallbacks.incrementAndGet()
+                    }
+                    guard.onScreenLockedOrOff()
+                },
+                onConnectionDropped = { error("unexpected offline") },
+                retryDelayMs = 0L,
+                nowMsProvider = { if (isLocal) exp else exp - 1L },
+            )
+
+            withTimeout(2_000L) { coordinator.flushSession(oldToken) }
+            val endState = live.snapshotState()
+            assertEquals(if (isLocal) 0 else 1, pushed.get())
+            assertEquals(1, seenUnconfirmed)
+            assertEquals(0, live.getPendingCount())
+            assertEquals(0, staleCallbacks.get())
+            if (mode == "local" || mode == "server") {
+                assertEquals(1, invalidations.get())
+                assertEquals(LiveReceptionStatus.PAUSED, endState.status)
+                assertEquals(1, endState.unconfirmedCountAtInterruption)
+                assertNull(guard.getActiveVerifiedContact(exp + 1_000L))
+            } else if (mode.endsWith("Renew")) {
+                assertEquals(0, invalidations.get())
+                assertEquals(1, renewed.get())
+                assertEquals(LiveReceptionStatus.ACTIVE, endState.status)
+                assertEquals(newToken, endState.sessionToken)
+                assertEquals(0, endState.unconfirmedCountAtInterruption)
+                assertNotNull(guard.getActiveVerifiedContact(exp + 3_000L))
+                live.resetSession("cleanup")
+            guard.setLiveReceptionContinuity(false)
+            } else {
+                assertEquals(0, invalidations.get())
+                assertEquals(0, renewed.get())
+                assertEquals(LiveReceptionStatus.IDLE, endState.status)
+                assertEquals(0, endState.unconfirmedCountAtInterruption)
+            }
+        }
+
+        // Log callback interleaving (renew, manual stop, and same-reason re-invalidation inside onLog)
+        // + duplicate callbacks and same-reason re-invalidation inside onStateSnapshot for both local & server paths.
+        val interleaveCases = listOf(
+            "local_log_renew",
+            "local_log_stop",
+            "local_snapshot_same_reason_reinvalidate",
+            "local_log_same_reason_reinvalidate",
+            "server_log_renew",
+            "server_log_stop",
+            "server_snapshot_same_reason_reinvalidate",
+            "server_log_same_reason_reinvalidate",
+            "local_duplicate_callbacks",
+        )
+        for ((idx, scenario) in interleaveCases.withIndex()) {
+            val baseMs = 60_000_000L + idx * 2_000_000L
+            val isLocal = scenario.startsWith("local_")
+            val v1 = verifyContact(
+                guard = guard,
+                primaryWechatId = "wxid_cs_primary_01",
+                chatTitle = "交错客户$idx",
+                contactWechatId = "wxid_inter_$idx",
+                initialBody = initial,
+                serverVerificationId = "cv_inter_${idx}_1",
+                subscriptionId = "sub_gen_guard",
+                bindingVersion = 9,
+                baseTimeMs = baseMs,
+            )
+            val c1 = v1.serverVerifiedAtMs
+            val exp1 = v1.effectiveServerExpiresAtMs()
+            val enter1 = chatScreen("交错客户$idx", initial, nowMs = c1 + 200L)
+            val en1 = live.enable(enter1, guard.onWindowObservation(enter1), guard.getActiveVerifiedContact(enter1.nowMs), true, true)
+            val token1 = en1.sessionToken
+            guard.setLiveReceptionContinuity(true)
+            keepGuardAliveUntil(guard, "交错客户$idx", initial, c1, exp1 - 1_000L)
+            val body1 = initial + listOf(node(11, text = "交错消息_$idx", bounds = intArrayOf(145, 310, 520, 360)))
+            val step1 = chatScreen("交错客户$idx", body1, nowMs = exp1 - 500L)
+            assertEquals(1, live.step(step1, guard.onWindowObservation(step1), guard.getActiveVerifiedContact(step1.nowMs), true, true).newlyQueuedCount)
+
+            var clockMs = if (isLocal) exp1 else exp1 - 1L
+            val invalidationCalls = AtomicInteger(0)
+            val pushed = AtomicInteger(0)
+            var handledOnce = false
+            lateinit var coordinator: LiveReceptionFlushCoordinator
+
+            fun renewAndOptionallyReInvalidate(sameReasonReInvalidate: Boolean) {
+                val v2 = verifyContact(
+                    guard = guard,
+                    primaryWechatId = "wxid_cs_primary_01",
+                    chatTitle = "交错客户$idx",
+                    contactWechatId = "wxid_inter_$idx",
+                    initialBody = body1,
+                    serverVerificationId = "cv_inter_${idx}_2",
+                    subscriptionId = "sub_gen_guard",
+                    bindingVersion = 9,
+                    baseTimeMs = exp1 + 2_000L,
+                )
+                val enter2 = chatScreen("交错客户$idx", body1, nowMs = v2.serverVerifiedAtMs + 200L)
+                val en2 = live.enable(enter2, guard.onWindowObservation(enter2), guard.getActiveVerifiedContact(enter2.nowMs), true, true)
+                assertEquals(LiveReceptionStatus.ACTIVE, en2.status)
+                guard.setLiveReceptionContinuity(true)
+                val token2 = en2.sessionToken
+                if (sameReasonReInvalidate) {
+                    val exp2 = v2.effectiveServerExpiresAtMs()
+                    keepGuardAliveUntil(guard, "交错客户$idx", body1, v2.serverVerifiedAtMs, exp2 - 1_000L)
+                    val body2 = body1 + listOf(node(12, text = "二次同因消息_$idx", bounds = intArrayOf(145, 390, 520, 440)))
+                    val step2 = chatScreen("交错客户$idx", body2, nowMs = exp2 - 500L)
+                    assertEquals(1, live.step(step2, guard.onWindowObservation(step2), guard.getActiveVerifiedContact(step2.nowMs), true, true).newlyQueuedCount)
+                    if (isLocal) {
+                        clockMs = exp2
+                        assertNotNull(live.expireIfReceiptExpired(nowMs = exp2, expectedSessionToken = token2))
+                    } else {
+                        val pending2 = live.peekNextPending()!!
+                        assertTrue(
+                            live.onLivePushOutcome(
+                                dedupeKey = pending2.dedupeKey,
+                                ack = JSONObject().put("ok", false).put("accepted", false).put("error_code", "CONTACT_VERIFICATION_EXPIRED"),
+                                error = null,
+                                expectedSessionToken = token2,
+                            ).shouldInvalidateContactSession
+                        )
+                    }
+                }
+            }
+
+            coordinator = LiveReceptionFlushCoordinator(
+                liveEngine = live,
+                isWsOnline = { true },
+                pushLiveEvent = {
+                    pushed.incrementAndGet()
+                    JSONObject()
+                        .put("ok", false)
+                        .put("accepted", false)
+                        .put("error_code", "CONTACT_VERIFICATION_EXPIRED")
+                },
+                onStateSnapshot = { snap ->
+                    if (!handledOnce && snap.status == LiveReceptionStatus.PAUSED) {
+                        when (scenario) {
+                            "local_snapshot_same_reason_reinvalidate",
+                            "server_snapshot_same_reason_reinvalidate" -> {
+                                handledOnce = true
+                                renewAndOptionallyReInvalidate(sameReasonReInvalidate = true)
+                            }
+                            "local_duplicate_callbacks" -> {
+                                handledOnce = true
+                                // Simulate duplicate/re-entrant calls under callback without deadlock
+                                assertNull(live.expireIfReceiptExpired(nowMs = exp1, expectedSessionToken = token1))
+                                assertTrue(
+                                    live.onLivePushOutcome(
+                                        dedupeKey = "dup_key",
+                                        ack = JSONObject().put("ok", false).put("accepted", false).put("error_code", "CONTACT_VERIFICATION_EXPIRED"),
+                                        error = null,
+                                        expectedSessionToken = token1,
+                                    ).staleSessionIgnored
+                                )
+                                live.onSessionInvalidated("重复失效通知", "LEFT_WECHAT")
+                                assertNull(coordinator.launchFlush(this, token1))
+                            }
+                        }
+                    }
+                },
+                onSessionInvalidatedByServer = {
+                    invalidationCalls.incrementAndGet()
+                    coordinator.cancelActiveFlushes()
+                },
+                onConnectionDropped = { error("unexpected offline") },
+                onLog = { _, _ ->
+                    if (!handledOnce) {
+                        when (scenario) {
+                            "local_log_renew", "server_log_renew" -> {
+                                handledOnce = true
+                                renewAndOptionallyReInvalidate(sameReasonReInvalidate = false)
+                            }
+                            "local_log_stop", "server_log_stop" -> {
+                                handledOnce = true
+                                live.resetSession("日志回调交错手动停接")
+                            }
+                            "local_log_same_reason_reinvalidate",
+                            "server_log_same_reason_reinvalidate" -> {
+                                handledOnce = true
+                                renewAndOptionallyReInvalidate(sameReasonReInvalidate = true)
+                            }
+                        }
+                    } else if (scenario == "local_duplicate_callbacks") {
+                        assertFalse(coordinator.isFlushing())
+                    }
+                },
+                retryDelayMs = 0L,
+                nowMsProvider = { clockMs },
+            )
+
+            withTimeout(2_000L) { coordinator.flushSession(token1) }
+            if (scenario == "local_duplicate_callbacks") {
+                // Re-invoking flushSession on the already-invalidated token must be a strict no-op
+                withTimeout(2_000L) { coordinator.flushSession(token1) }
+                assertEquals(0, pushed.get())
+                assertEquals(1, invalidationCalls.get())
+                assertEquals(1, live.snapshotState().unconfirmedCountAtInterruption)
+                assertEquals("CONTACT_SESSION_EXPIRED", live.snapshotState().errorCode)
+            } else {
+                assertEquals(if (isLocal) 0 else 1, pushed.get())
+                assertEquals(0, invalidationCalls.get())
+                if (scenario.endsWith("_renew")) {
+                    assertEquals(LiveReceptionStatus.ACTIVE, live.snapshotState().status)
+                    assertEquals(0, live.snapshotState().unconfirmedCountAtInterruption)
+                    assertTrue(live.currentSessionToken() > token1)
+                } else if (scenario.endsWith("_stop")) {
+                    assertEquals(LiveReceptionStatus.IDLE, live.snapshotState().status)
+                    assertEquals(0, live.snapshotState().unconfirmedCountAtInterruption)
+                } else {
+                    assertEquals(LiveReceptionStatus.PAUSED, live.snapshotState().status)
+                    assertEquals(0L, live.currentSessionToken())
+                    assertEquals(1, live.snapshotState().unconfirmedCountAtInterruption)
+                }
+            }
+            live.resetSession("cleanup")
+            guard.setLiveReceptionContinuity(false)
+        }
+    }
+
+    @Test
+    fun flushCoordinatorOcrModeSixCasesAndBoundedGenerationDedupe() = runBlocking {
+        val guard = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundWechatId = "wxid_cs_primary_01",
+                subscriptionId = "sub_ocr_gen",
+                bindingVersion = 10,
+            )
+        )
+        val live = WeChatLiveReceptionEngine()
+        val initial = listOf(node(10, text = "基线", bounds = intArrayOf(145, 220, 480, 280)))
+        val ocrBase = listOf(
+            OcrLineBlock("OCR代际客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("基线", intArrayOf(150, 220, 400, 265)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val ocrDelta = listOf(
+            OcrLineBlock("OCR代际客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("基线", intArrayOf(150, 220, 400, 265)),
+            OcrLineBlock("OCR增量消息", intArrayOf(150, 300, 460, 345)),
+            OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+        )
+        val modes = listOf("local", "localRenew", "localStop", "server", "serverRenew", "serverStop")
+
+        for ((idx, mode) in modes.withIndex()) {
+            val baseMs = 90_000_000L + idx * 2_000_000L
+            val v1 = verifyContact(
+                guard, "wxid_cs_primary_01", "OCR代际客户", "wxid_ocr_gen_$idx",
+                initial, "cv_ocr_gen_${idx}_1", "sub_ocr_gen", 10, baseTimeMs = baseMs,
+            )
+            val c1 = v1.serverVerifiedAtMs
+            val exp1 = v1.effectiveServerExpiresAtMs()
+            val obs1 = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 101, nowMs = c1 + 200L)
+            val en1 = live.enableFromOcr(
+                ocrBase, obs1, guard.onWindowObservation(chatScreen("OCR代际客户", initial, nowMs = c1 + 200L)),
+                guard.getActiveVerifiedContact(c1 + 200L), true, true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, en1.status)
+            val oldToken = en1.sessionToken
+            guard.setLiveReceptionContinuity(true)
+            keepGuardAliveUntil(guard, "OCR代际客户", initial, c1, exp1 - 1_000L)
+
+            val stepT = exp1 - 500L
+            assertEquals(
+                1,
+                live.stepFromOcr(
+                    ocrDelta, obs1.copy(nowMs = stepT),
+                    guard.onWindowObservation(chatScreen("OCR代际客户", initial, nowMs = stepT)),
+                    guard.getActiveVerifiedContact(stepT), true, true, nowMs = stepT, explicitOneTimeUserConsent = true,
+                ).newlyQueuedCount,
+            )
+
+            val isLocal = mode.startsWith("local")
+            val pushed = AtomicInteger(0)
+            val invalidations = AtomicInteger(0)
+            val stale = AtomicInteger(0)
+            var seenUnconfirmed = -1
+
+            val coordinator = LiveReceptionFlushCoordinator(
+                liveEngine = live,
+                isWsOnline = { true },
+                pushLiveEvent = {
+                    pushed.incrementAndGet()
+                    JSONObject().put("ok", false).put("accepted", false).put("error_code", "CONTACT_VERIFICATION_EXPIRED")
+                },
+                onStateSnapshot = { snap ->
+                    if (snap.status == LiveReceptionStatus.PAUSED) {
+                        seenUnconfirmed = snap.unconfirmedCountAtInterruption
+                        if (mode.endsWith("Renew")) {
+                            val v2 = verifyContact(
+                                guard, "wxid_cs_primary_01", "OCR代际客户", "wxid_ocr_gen_$idx",
+                                initial, "cv_ocr_gen_${idx}_2", "sub_ocr_gen", 10, baseTimeMs = exp1 + 2_000L,
+                            )
+                            val t2 = v2.serverVerifiedAtMs + 200L
+                            val fresh = live.enableFromOcr(
+                                ocrBase, obs1.copy(nowMs = t2),
+                                guard.onWindowObservation(chatScreen("OCR代际客户", initial, nowMs = t2)),
+                                guard.getActiveVerifiedContact(t2), true, true, nowMs = t2, explicitOneTimeUserConsent = true,
+                            )
+                            assertEquals(LiveReceptionStatus.ACTIVE, fresh.status)
+                            assertTrue(fresh.sessionToken > oldToken)
+                        } else if (mode.endsWith("Stop")) {
+                            live.resetSession()
+                        }
+                    }
+                },
+                onSessionInvalidatedByServer = {
+                    invalidations.incrementAndGet()
+                    if (live.isActive() || live.snapshotState().status == LiveReceptionStatus.IDLE) {
+                        stale.incrementAndGet()
+                    }
+                },
+                onConnectionDropped = { error("unexpected offline") },
+                retryDelayMs = 0L,
+                nowMsProvider = { if (isLocal) exp1 else exp1 - 1L },
+            )
+
+            withTimeout(2_000L) { coordinator.flushSession(oldToken) }
+            val end = live.snapshotState()
+            assertEquals(if (isLocal) 0 else 1, pushed.get())
+            assertEquals(1, seenUnconfirmed)
+            assertEquals(0, live.getPendingCount())
+            assertEquals(0, stale.get())
+            if (mode == "local" || mode == "server") {
+                assertEquals(1, invalidations.get())
+                assertEquals(LiveReceptionStatus.PAUSED, end.status)
+                assertEquals(1, end.unconfirmedCountAtInterruption)
+            } else if (mode.endsWith("Renew")) {
+                assertEquals(0, invalidations.get())
+                assertEquals(LiveReceptionStatus.ACTIVE, end.status)
+                assertEquals(0, end.unconfirmedCountAtInterruption)
+            } else {
+                assertEquals(0, invalidations.get())
+                assertEquals(LiveReceptionStatus.IDLE, end.status)
+                assertEquals(0, end.unconfirmedCountAtInterruption)
+            }
+            live.resetSession("cleanup")
+            guard.setLiveReceptionContinuity(false)
+        }
+
+        // Verify bounded claimedInvalidations (> 64 sequential sessions) continues working without unbounded growth
+        val boundedInvalidations = AtomicInteger(0)
+        var boundedClock = 120_000_000L
+        val boundedCoord = LiveReceptionFlushCoordinator(
+            liveEngine = live,
+            isWsOnline = { true },
+            pushLiveEvent = { JSONObject().put("ok", true).put("accepted", true) },
+            onStateSnapshot = {},
+            onSessionInvalidatedByServer = { boundedInvalidations.incrementAndGet() },
+            onConnectionDropped = {},
+            retryDelayMs = 0L,
+            nowMsProvider = { boundedClock },
+        )
+        for (i in 0 until 70) {
+            val baseMs = 120_000_000L + i * 2_000_000L
+            boundedClock = baseMs
+            val v = verifyContact(
+                guard, "wxid_cs_primary_01", "有界客户", "wxid_bound_$i",
+                initial, "cv_bound_$i", "sub_ocr_gen", 10, baseTimeMs = baseMs,
+            )
+            val enter = chatScreen("有界客户", initial, nowMs = v.serverVerifiedAtMs + 200L)
+            val en = live.enable(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true, true)
+            assertEquals(LiveReceptionStatus.ACTIVE, en.status)
+            boundedClock = v.effectiveServerExpiresAtMs()
+            withTimeout(2_000L) { boundedCoord.flushSession(en.sessionToken) }
+            live.resetSession("cleanup")
+        }
+        assertEquals(70, boundedInvalidations.get())
+    }
 }

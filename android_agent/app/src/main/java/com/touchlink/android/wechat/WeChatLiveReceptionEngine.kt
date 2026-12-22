@@ -137,6 +137,9 @@ class WeChatLiveReceptionEngine(
     private var latestBottomConfirmation: LatestBottomConfirmation? = null
     private var nextSessionToken: Long = 1L
     private var activeSessionToken: Long = 0L
+    private var interruptedSessionToken: Long = 0L
+    private var nextInvalidationSeq: Long = 1L
+    private var activeInvalidationSeq: Long = 0L
     private var activeReceptionSessionId: String = ""
 
     private data class ActiveHistoryTrailingRow(
@@ -2830,6 +2833,8 @@ class WeChatLiveReceptionEngine(
         if (activeSessionToken <= 0L) {
             if (errorCode in BINDING_OR_ACCOUNT_RESET_CODES) {
                 unconfirmedCountAtInterruption = 0
+                interruptedSessionToken = 0L
+                activeInvalidationSeq = 0L
                 lastErrorCode = errorCode
                 statusMessageZh = reasonZh
             }
@@ -2838,10 +2843,26 @@ class WeChatLiveReceptionEngine(
         pauseAndResetOnInvalidLocked(reasonZh, errorCode, invalidateSession = true)
     }
 
+    internal data class LocalExpiryWithGeneration(
+        val snapshot: LiveReceptionStepResult,
+        val invalidationSeq: Long,
+    )
+
+    internal data class LivePushOutcomeWithGeneration(
+        val evaluation: LiveAckEvaluation,
+        val snapshot: LiveReceptionStepResult,
+        val invalidationSeq: Long,
+    )
+
     fun expireIfReceiptExpired(
         nowMs: Long = System.currentTimeMillis(),
         expectedSessionToken: Long? = null,
-    ): LiveReceptionStepResult? = synchronized(lock) {
+    ): LiveReceptionStepResult? = expireIfReceiptExpiredWithGeneration(nowMs, expectedSessionToken)?.snapshot
+
+    internal fun expireIfReceiptExpiredWithGeneration(
+        nowMs: Long = System.currentTimeMillis(),
+        expectedSessionToken: Long? = null,
+    ): LocalExpiryWithGeneration? = synchronized(lock) {
         if (status == LiveReceptionStatus.IDLE || activeSessionToken <= 0L) {
             return@synchronized null
         }
@@ -2854,11 +2875,29 @@ class WeChatLiveReceptionEngine(
         ) {
             return@synchronized null
         }
-        pauseAndResetOnInvalidLocked(
+        val expiredSnap = pauseAndResetOnInvalidLocked(
             reasonZh = "联系人服务端核验回执已超过 900 秒有效期，实时接待已暂停，请重新核验同一客户并核对中断期间消息",
             errorCode = "CONTACT_SESSION_EXPIRED",
             invalidateSession = true,
         )
+        LocalExpiryWithGeneration(
+            snapshot = expiredSnap,
+            invalidationSeq = activeInvalidationSeq,
+        )
+    }
+
+    internal fun matchesInvalidationGeneration(
+        expectedSessionToken: Long,
+        invalidationSeq: Long,
+        expectedErrorCode: String,
+    ): Boolean = synchronized(lock) {
+        expectedSessionToken > 0L &&
+            invalidationSeq > 0L &&
+            status == LiveReceptionStatus.PAUSED &&
+            activeSessionToken == 0L &&
+            interruptedSessionToken == expectedSessionToken &&
+            activeInvalidationSeq == invalidationSeq &&
+            lastErrorCode == expectedErrorCode
     }
 
     fun peekNextPending(): LiveInboundMessage? = synchronized(lock) {
@@ -2888,18 +2927,36 @@ class WeChatLiveReceptionEngine(
         ack: JSONObject?,
         error: Throwable?,
         expectedSessionToken: Long? = null,
-    ): LiveAckEvaluation = synchronized(lock) {
+    ): LiveAckEvaluation = onLivePushOutcomeWithGeneration(
+        dedupeKey = dedupeKey,
+        ack = ack,
+        error = error,
+        expectedSessionToken = expectedSessionToken,
+    ).evaluation
+
+    internal fun onLivePushOutcomeWithGeneration(
+        dedupeKey: String,
+        ack: JSONObject?,
+        error: Throwable?,
+        expectedSessionToken: Long? = null,
+    ): LivePushOutcomeWithGeneration = synchronized(lock) {
         if ((expectedSessionToken != null && (expectedSessionToken <= 0L || expectedSessionToken != activeSessionToken)) ||
             (expectedSessionToken == null && activeSessionToken <= 0L)
         ) {
-            return@synchronized LiveAckEvaluation(
+            val staleEval = LiveAckEvaluation(
                 accepted = false,
                 errorCode = "STALE_SESSION_IGNORED",
                 recoverableHintZh = "",
                 shouldInvalidateContactSession = false,
                 staleSessionIgnored = true,
             )
+            return@synchronized LivePushOutcomeWithGeneration(
+                evaluation = staleEval,
+                snapshot = snapshotStateLocked(),
+                invalidationSeq = 0L,
+            )
         }
+        val targetToken = activeSessionToken
         val eval = evaluateLiveAck(ack, error)
         if (eval.accepted) {
             val idx = pendingQueue.indexOfFirst { it.dedupeKey == dedupeKey }
@@ -2916,9 +2973,14 @@ class WeChatLiveReceptionEngine(
                 lastErrorCode = ""
                 statusMessageZh = "实时接待中 · 已确认接收 $deliveredCount 条"
             }
-            return@synchronized eval
+            return@synchronized LivePushOutcomeWithGeneration(
+                evaluation = eval,
+                snapshot = snapshotStateLocked(),
+                invalidationSeq = 0L,
+            )
         }
 
+        var seq = 0L
         if (eval.shouldInvalidateContactSession) {
             if (status != LiveReceptionStatus.IDLE && activeSessionToken > 0L) {
                 pauseAndResetOnInvalidLocked(
@@ -2926,6 +2988,9 @@ class WeChatLiveReceptionEngine(
                     errorCode = eval.errorCode,
                     invalidateSession = true,
                 )
+                if (interruptedSessionToken == targetToken) {
+                    seq = activeInvalidationSeq
+                }
             }
         } else if (eval.errorCode == "EVENT_PAYLOAD_TOO_LARGE" && status != LiveReceptionStatus.IDLE) {
             status = LiveReceptionStatus.PAUSED
@@ -2935,20 +3000,26 @@ class WeChatLiveReceptionEngine(
             lastErrorCode = eval.errorCode
             statusMessageZh = eval.recoverableHintZh
         }
-        eval
+        LivePushOutcomeWithGeneration(
+            evaluation = eval,
+            snapshot = snapshotStateLocked(),
+            invalidationSeq = seq,
+        )
     }
 
+    private fun snapshotStateLocked(): LiveReceptionStepResult = LiveReceptionStepResult(
+        status = status,
+        pendingCount = pendingQueue.size,
+        deliveredCount = deliveredCount,
+        errorCode = lastErrorCode,
+        messageZh = statusMessageZh,
+        sessionToken = activeSessionToken,
+        awaitingBottomConfirm = awaitingLatestBottomConfirm,
+        unconfirmedCountAtInterruption = unconfirmedCountAtInterruption,
+    )
+
     fun snapshotState(): LiveReceptionStepResult = synchronized(lock) {
-        LiveReceptionStepResult(
-            status = status,
-            pendingCount = pendingQueue.size,
-            deliveredCount = deliveredCount,
-            errorCode = lastErrorCode,
-            messageZh = statusMessageZh,
-            sessionToken = activeSessionToken,
-            awaitingBottomConfirm = awaitingLatestBottomConfirm,
-            unconfirmedCountAtInterruption = unconfirmedCountAtInterruption,
-        )
+        snapshotStateLocked()
     }
 
     private fun isHistoryScrollBlockApplicableLocked(sess: VerifiedContactSession): Boolean {
@@ -3280,7 +3351,8 @@ class WeChatLiveReceptionEngine(
         invalidateSession: Boolean,
         clearCheckpoints: Boolean = invalidateSession,
     ): LiveReceptionStepResult {
-        val wasValidSession = activeSessionToken > 0L
+        val previousSessionToken = activeSessionToken
+        val wasValidSession = previousSessionToken > 0L
         val isReceiptInterruption = errorCode in RECEIPT_INTERRUPTION_ERROR_CODES
         val capturedUnconfirmed = if (invalidateSession && wasValidSession && isReceiptInterruption) {
             pendingQueue.size
@@ -3300,6 +3372,8 @@ class WeChatLiveReceptionEngine(
         }
         if (invalidateSession) {
             unconfirmedCountAtInterruption = capturedUnconfirmed
+            interruptedSessionToken = if (wasValidSession) previousSessionToken else 0L
+            activeInvalidationSeq = if (wasValidSession) nextInvalidationSeq++ else 0L
             awaitingLatestBottomConfirm = false
             awaitingBottomConfirmScope = null
             latestBottomConfirmation = null
@@ -3357,6 +3431,8 @@ class WeChatLiveReceptionEngine(
             clearSwitchCheckpointsLocked()
         }
         activeSessionToken = 0L
+        interruptedSessionToken = 0L
+        activeInvalidationSeq = 0L
         activeReceptionSessionId = ""
         pendingOcrConsentSnapshot = null
         activePrimaryWechatId = ""
