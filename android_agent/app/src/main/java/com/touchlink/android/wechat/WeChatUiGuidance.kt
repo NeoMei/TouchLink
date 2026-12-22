@@ -305,7 +305,7 @@ internal object WeChatUiGuidance {
             UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT -> UnreadReconcileUiSummary(
                 kind = UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT,
                 title = "未读核对：主微信未提供列表内容",
-                guidance = "主微信与绑定主号已确认（无需重开无障碍权限），但当前列表子节点为空，自动发送保持暂停。请转到已核验客户私聊使用「接待/识字」。",
+                guidance = "最近一次核对时手机未提供可读的会话列表（无需重开无障碍权限），自动发送保持暂停。请切回主微信重新核验，或前往已核验客户私聊使用「接待/识字」。",
             )
         }
     }

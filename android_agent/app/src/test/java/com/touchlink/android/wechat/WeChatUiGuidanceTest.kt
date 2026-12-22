@@ -112,10 +112,13 @@ class WeChatUiGuidanceTest {
         )!!
         assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, zeroChildUi.kind)
         assertTrue(zeroChildUi.title.contains("主微信未提供列表内容"))
+        assertTrue(zeroChildUi.guidance.contains("手机未提供可读的会话列表"))
         assertTrue(zeroChildUi.guidance.contains("无需重开无障碍"))
         assertTrue(zeroChildUi.guidance.contains("已核验客户私聊"))
         assertTrue(zeroChildUi.guidance.contains("接待/识字"))
         assertTrue(zeroChildUi.guidance.contains("自动发送保持暂停"))
+        assertFalse(zeroChildUi.guidance.contains("子节点"))
+        assertFalse(zeroChildUi.guidance.contains("主号已确认"))
         for (txt in listOf(disabledUi.title, disabledUi.guidance, switchedUi.title, switchedUi.guidance, zeroChildUi.title, zeroChildUi.guidance)) {
             assertFalse(txt.contains(secretSubId))
             assertFalse(txt.contains(secretWxid))

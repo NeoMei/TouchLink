@@ -9,18 +9,22 @@ import com.touchlink.android.a11y.UiTreeExtractDiagStats
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.capture.ScreenCaptureManager
+import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.net.RpcDispatcher
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.ContactVerificationRole
 import com.touchlink.android.wechat.GuardDecision
 import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
+import com.touchlink.android.wechat.ScopedMediaProjectionConsentHelper
 import com.touchlink.android.wechat.UNREAD_RECONCILE_DIAG_TTL_MS
 import com.touchlink.android.wechat.UnreadReconcileDiagKind
 import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatIsolationConfig
+import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatManagedProfileState
+import com.touchlink.android.wechat.WeChatUiGuidance
 import com.touchlink.android.wechat.WeChatWindowSource
 import com.touchlink.android.wechat.WindowObservationInput
 import kotlinx.coroutines.CoroutineScope
@@ -1337,6 +1341,313 @@ class ObservationGuardHelperTest {
             AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
             AgentRuntime.resetUnreadReconcileDiag()
             rpcScope.cancel()
+        }
+    }
+
+    @Test
+    fun controllerWindowEvalPreservesZeroChildHintOnlyOnLegitimateOwnReturnAndClearsRealVerification() {
+        val baseSettings = AgentSettings(
+            wechatDualModeSameDevice = true,
+            wechatCsCloneSlot = "primary",
+            wechatCsBoundId = "wxid_ctrl_1",
+            wechatCsSubscriptionId = "sub_ctrl_1",
+            wechatCsBindingVersion = 1,
+        )
+        val t0 = System.currentTimeMillis()
+        try {
+            fun prepareAndRecordZeroChild(atMs: Long) {
+                WeChatIsolationController.clearManagedProfile(settings = baseSettings)
+                WeChatIsolationController.disableLiveReception("test setup")
+                WeChatIsolationController.syncSettings(baseSettings)
+                AgentRuntime.updateBindingEpochIdentity("sub_ctrl_1", "dev_ctrl_1", 1, "wxid_ctrl_1")
+                AgentRuntime.onAccessibilityConnectedChanged(true)
+                WeChatIsolationController.engine.verifyPrimaryFromLocalOcr("wxid_ctrl_1", windowId = 71, nowMs = atMs - 5L)
+
+                val wechatInput = WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = ".ui.LauncherUI",
+                    windowTitle = "微信",
+                    windowId = 71,
+                    nodes = meNodes("wxid_ctrl_1"),
+                    nodeCount = 2,
+                    osWindowUserMatchPrimary = true,
+                    nowMs = atMs,
+                    visibleWindows = listOf(
+                        VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 71, isFocused = true, isActive = true, osWindowUserMatchPrimary = true, rootReadable = true),
+                    ),
+                )
+                val wechatDec = WeChatIsolationController.engine.onWindowObservation(wechatInput)
+                assertTrue(wechatDec.allowed)
+                WeChatIsolationController.onWeChatWindowEvaluated(
+                    windowInput = wechatInput,
+                    decision = wechatDec,
+                    wsOnline = true,
+                    screenUnlocked = true,
+                )
+                assertTrue(AgentRuntime.wechatPrimaryVerified.value)
+                assertEquals("wxid_ctrl_1", AgentRuntime.wechatVerifiedId.value)
+
+                AgentRuntime.setWechatContactVerification(
+                    verified = true,
+                    stableId = "ctv_ctrl_1",
+                    displayName = "客户张",
+                    serverConfirmed = true,
+                    roleWire = "customer",
+                )
+                assertTrue(AgentRuntime.wechatContactVerified.value)
+
+                val epoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
+                val zeroChildObs = CollectedObservation(
+                    envelope = org.json.JSONObject()
+                        .put("pkg", WECHAT_PACKAGE)
+                        .put("activity", ".ui.LauncherUI")
+                        .put("wechat_window_source", "primary_verified")
+                        .put("isolation_blocked", false)
+                        .put("node_count", 0),
+                    snapshot = null,
+                    treeDiagStats = UiTreeExtractDiagStats(
+                        rawWindowCount = 1,
+                        appWindowCount = 1,
+                        visibleMetaCount = 1,
+                        readableMetaCount = 1,
+                        rootNonNullCount = 1,
+                        rootRefreshedCount = 1,
+                        rootZeroChildCount = 1,
+                        visitedNodeCount = 1,
+                    ),
+                    screenshotB64 = null,
+                    screenshotBlocked = false,
+                    somApplied = false,
+                    hasA11y = true,
+                    windowId = 71,
+                )
+                assertTrue(
+                    AgentRuntime.recordUnreadReconcileObservation(
+                        purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                        includeTree = true,
+                        hasA11y = true,
+                        obs = zeroChildObs,
+                        nowMs = atMs + 10L,
+                        expectedBindingEpoch = epoch,
+                    ),
+                )
+                assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, AgentRuntime.unreadReconcileDiag.value.kind)
+            }
+
+            // 1) Legitimate return to TouchLink foreground (passive SystemUI statusbar allowed in visibleWindows):
+            // MUST clear all real primary/contact/engine verification states, while preserving local WECHAT_ZERO_CHILD_ROOT hint.
+            prepareAndRecordZeroChild(t0)
+            WeChatIsolationController.onConfirmedForegroundLeftWeChat(
+                pkg = AgentAccessibilityService.OWN_PACKAGE,
+                activity = ".MainActivity",
+                reasonCode = "NOT_IN_WECHAT",
+            )
+            val ownInput = WindowObservationInput(
+                pkg = AgentAccessibilityService.OWN_PACKAGE,
+                activity = ".MainActivity",
+                windowId = 900,
+                nodes = listOf(node(1, text = "灵指")),
+                nodeCount = 1,
+                osWindowUserMatchPrimary = true,
+                nowMs = t0 + 200L,
+                visibleWindows = listOf(
+                    VisibleWindowMeta(
+                        pkg = AgentAccessibilityService.OWN_PACKAGE,
+                        windowTitle = "灵指",
+                        windowId = 900,
+                        isFocused = true,
+                        isActive = true,
+                        osWindowUserMatchPrimary = true,
+                        rootReadable = true,
+                    ),
+                    VisibleWindowMeta(
+                        pkg = ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE,
+                        windowTitle = "StatusBar",
+                        windowId = 901,
+                        isFocused = false,
+                        isActive = false,
+                        rootReadable = true,
+                    ),
+                ),
+            )
+            val ownDecision = WeChatIsolationController.engine.onWindowObservation(ownInput)
+            assertEquals(WeChatWindowSource.NON_WECHAT, ownDecision.source)
+            assertEquals("", ownDecision.errorCode)
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = ownInput,
+                decision = ownDecision,
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+            assertEquals("", AgentRuntime.wechatVerifiedId.value)
+            assertFalse(AgentRuntime.wechatContactVerified.value)
+            assertEquals("", AgentRuntime.wechatContactStableId.value)
+            val postLeaveDec = WeChatIsolationController.engine.checkScreenshotAllowed(t0 + 200L)
+            assertEquals(WeChatWindowSource.NON_WECHAT, postLeaveDec.source)
+            assertFalse(postLeaveDec.inAppAccountVerified)
+            assertNull(WeChatIsolationController.engine.getActiveVerifiedContact(t0 + 200L))
+            assertFalse(WeChatIsolationController.engine.hasActiveContinuityVerification())
+
+            val preservedDiag = AgentRuntime.unreadReconcileDiag.value
+            assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, preservedDiag.kind)
+            val uiDiag = AgentRuntime.evaluateUnreadReconcileDiagForUi(
+                a11yConnected = true,
+                diag = preservedDiag,
+                nowMs = t0 + 200L,
+            )
+            val summary = WeChatUiGuidance.unreadReconcileDiagnosticSummary(
+                a11yConnected = true,
+                diag = uiDiag,
+            )!!
+            assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, summary.kind)
+            assertTrue(summary.guidance.contains("手机未提供可读的会话列表"))
+            assertFalse(summary.guidance.contains("主号已确认"))
+
+            // 2) Clone window MUST clear diag via onWeChatWindowEvaluated
+            prepareAndRecordZeroChild(t0 + 1_000L)
+            val cloneInput = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowTitle = "微信(分身)",
+                windowId = 72,
+                osWindowUserMatchPrimary = false,
+                nowMs = t0 + 1_100L,
+            )
+            val cloneDecision = WeChatIsolationController.engine.onWindowObservation(cloneInput)
+            WeChatIsolationController.onWeChatWindowEvaluated(cloneInput, cloneDecision, wsOnline = true, screenUnlocked = true)
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+            assertFalse(AgentRuntime.wechatPrimaryVerified.value)
+
+            // 3) Dual-app chooser MUST clear diag via onWeChatWindowEvaluated
+            prepareAndRecordZeroChild(t0 + 2_000L)
+            val chooserInput = WindowObservationInput(
+                pkg = "com.miui.securitycenter",
+                activity = ".ChooserActivity",
+                windowTitle = "选择应用",
+                windowId = 73,
+                nodes = listOf(node(1, text = "微信"), node(2, text = "微信分身")),
+                nodeCount = 2,
+                nowMs = t0 + 2_100L,
+            )
+            val chooserDecision = GuardDecision(
+                allowed = false,
+                source = WeChatWindowSource.DUAL_APP_CHOOSER,
+                errorCode = "DUAL_APP_CHOOSER_ACTIVE",
+                reasonZh = "检测到双开选择器",
+            )
+            WeChatIsolationController.onWeChatWindowEvaluated(chooserInput, chooserDecision, wsOnline = true, screenUnlocked = true)
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+            // 4) In-app account switch MUST clear diag via onWeChatWindowEvaluated
+            prepareAndRecordZeroChild(t0 + 3_000L)
+            val switchInput = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowTitle = "微信",
+                windowId = 71,
+                nodes = meNodes("wxid_other_2"),
+                nodeCount = 2,
+                osWindowUserMatchPrimary = true,
+                nowMs = t0 + 3_100L,
+            )
+            val switchDecision = WeChatIsolationController.engine.onWindowObservation(switchInput)
+            WeChatIsolationController.onWeChatWindowEvaluated(switchInput, switchDecision, wsOnline = true, screenUnlocked = true)
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+            // 5) Split-screen / visible window conflict alongside OWN_PACKAGE MUST clear diag
+            val conflictWindowsList = listOf(
+                VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 71, rootReadable = true),
+                VisibleWindowMeta(pkg = "com.android.settings", windowId = 801, rootReadable = true),
+                VisibleWindowMeta(pkg = AgentAccessibilityService.OWN_PACKAGE, windowId = 900, osWindowUserMatchPrimary = false, rootReadable = true),
+                VisibleWindowMeta(pkg = AgentAccessibilityService.OWN_PACKAGE, windowId = 900, rootReadable = false),
+            )
+            conflictWindowsList.forEachIndexed { idx, conflictMeta ->
+                val baseMs = t0 + 4_000L + idx * 500L
+                prepareAndRecordZeroChild(baseMs)
+                val splitOwnInput = ownInput.copy(
+                    nowMs = baseMs + 100L,
+                    visibleWindows = listOf(
+                        VisibleWindowMeta(pkg = AgentAccessibilityService.OWN_PACKAGE, windowId = 900, isFocused = true, isActive = true, osWindowUserMatchPrimary = true, rootReadable = true),
+                        conflictMeta,
+                    ),
+                )
+                val splitDec = WeChatIsolationController.engine.onWindowObservation(splitOwnInput)
+                WeChatIsolationController.onWeChatWindowEvaluated(splitOwnInput, splitDec, wsOnline = true, screenUnlocked = true)
+                assertEquals("conflictIdx=$idx", UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+            }
+
+            // 6) Other app foreground (Settings & SystemUI) MUST clear diag
+            for ((idx, otherPkg) in listOf("com.android.settings", ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE).withIndex()) {
+                val baseMs = t0 + 7_000L + idx * 500L
+                prepareAndRecordZeroChild(baseMs)
+                val otherInput = WindowObservationInput(pkg = otherPkg, activity = ".Panel", windowId = 810 + idx, nowMs = baseMs + 100L)
+                val otherDec = WeChatIsolationController.engine.onWindowObservation(otherInput)
+                WeChatIsolationController.onWeChatWindowEvaluated(otherInput, otherDec, wsOnline = true, screenUnlocked = true)
+                assertEquals(otherPkg, UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+            }
+
+            // 7) Accessibility authorization lost MUST clear diag and report A11Y_DISABLED in UI eval
+            prepareAndRecordZeroChild(t0 + 9_000L)
+            WeChatIsolationController.onAccessibilityAuthorizationLost()
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+            assertEquals(
+                UnreadReconcileDiagKind.A11Y_DISABLED,
+                AgentRuntime.evaluateUnreadReconcileDiagForUi(
+                    a11yConnected = false,
+                    diag = AgentRuntime.unreadReconcileDiag.value,
+                    nowMs = t0 + 9_100L,
+                ).kind,
+            )
+
+            // 8) TTL expiry and clock regression on OWN_PACKAGE return MUST clear diag
+            prepareAndRecordZeroChild(t0 + 10_000L)
+            val expiredOwnInput = ownInput.copy(nowMs = t0 + 10_010L + UNREAD_RECONCILE_DIAG_TTL_MS)
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                expiredOwnInput,
+                WeChatIsolationController.engine.onWindowObservation(expiredOwnInput),
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+            prepareAndRecordZeroChild(t0 + 11_000L)
+            val regressedOwnInput = ownInput.copy(nowMs = t0 + 11_005L) // < recordedAtMs (t0 + 11_010L)
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                regressedOwnInput,
+                WeChatIsolationController.engine.onWindowObservation(regressedOwnInput),
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+            // 9) Binding/WS/login epoch change MUST clear diag on return to OWN_PACKAGE
+            prepareAndRecordZeroChild(t0 + 12_000L)
+            AgentRuntime.bumpWsSessionEpoch()
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                ownInput.copy(nowMs = t0 + 12_100L),
+                WeChatIsolationController.engine.onWindowObservation(ownInput.copy(nowMs = t0 + 12_100L)),
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+            prepareAndRecordZeroChild(t0 + 13_000L)
+            AgentRuntime.bumpLoginEpoch()
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                ownInput.copy(nowMs = t0 + 13_100L),
+                WeChatIsolationController.engine.onWindowObservation(ownInput.copy(nowMs = t0 + 13_100L)),
+                wsOnline = true,
+                screenUnlocked = true,
+            )
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+        } finally {
+            WeChatIsolationController.disableLiveReception("test cleanup")
+            WeChatIsolationController.clearManagedProfile(settings = null)
+            WeChatIsolationController.onAccessibilityAuthorizationLost()
+            AgentRuntime.onAccessibilityConnectedChanged(true)
+            AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
+            AgentRuntime.resetUnreadReconcileDiag()
         }
     }
 }

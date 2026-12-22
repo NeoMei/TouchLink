@@ -137,7 +137,11 @@ object AgentRuntime {
         }
     }
 
-    fun setWechatVerification(verified: Boolean, wechatId: String) {
+    fun setWechatVerification(
+        verified: Boolean,
+        wechatId: String,
+        preserveUnreadReconcileDiag: Boolean = false,
+    ) {
         val prevVerified = _wechatPrimaryVerified.value
         val prevId = _wechatVerifiedId.value
         _wechatPrimaryVerified.value = verified
@@ -149,7 +153,9 @@ object AgentRuntime {
             _wechatContactServerConfirmed.value = false
             _wechatContactRole.value = ""
         }
-        if ((prevVerified && !verified) || (verified && prevId.isNotBlank() && prevId != wechatId)) {
+        if ((prevVerified && !verified && !preserveUnreadReconcileDiag) ||
+            (verified && prevId.isNotBlank() && prevId != wechatId)
+        ) {
             resetUnreadReconcileDiag()
         }
     }
