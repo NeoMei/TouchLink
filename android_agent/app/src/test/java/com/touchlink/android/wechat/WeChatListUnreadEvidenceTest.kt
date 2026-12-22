@@ -1,9 +1,10 @@
 package com.touchlink.android.wechat
 
+import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.a11y.UiTreeExtractDiagStats
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.agent.UnreadReconcileRuntimeSync
 import com.touchlink.android.exec.CollectedObservation
-import com.touchlink.android.a11y.UiTreeExtractDiagStats
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadEvidenceEnvironmentSnapshot
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceDebugRecord
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome
@@ -11,7 +12,9 @@ import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListE
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceCoordinator.CapturedWindowBands
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceCoordinator.UserTapToken
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceCoordinator.WindowCaptureOutcome
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,7 +31,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 class WeChatListUnreadEvidenceTest {
 
@@ -2073,6 +2078,318 @@ class WeChatListUnreadEvidenceTest {
                 AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
                 AgentRuntime.setWechatVerification(false, "")
                 AgentRuntime.resetUnreadReconcileDiag()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun testAwaitSingleWindowCropsCaptureRecyclesUndeliveredCropsOnceAcrossCancelRaces() {
+        class QueuedTestDispatcher : CoroutineDispatcher() {
+            private val queue = ArrayDeque<Runnable>()
+
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                synchronized(queue) {
+                    queue.addLast(block)
+                }
+            }
+
+            fun pendingCount(): Int = synchronized(queue) { queue.size }
+
+            fun runAll() {
+                while (true) {
+                    val next = synchronized(queue) {
+                        if (queue.isEmpty()) null else queue.removeFirst()
+                    } ?: break
+                    next.run()
+                }
+            }
+        }
+
+        class FakeTwoCropResource {
+            val topRecycleCount = AtomicInteger(0)
+            val bottomRecycleCount = AtomicInteger(0)
+            fun recycleBoth() {
+                topRecycleCount.incrementAndGet()
+                bottomRecycleCount.incrementAndGet()
+            }
+        }
+
+        runBlocking {
+            // 1. Cancellation BEFORE callback arrives -> callback later invokes onCancellation, recycling both crops once
+            run {
+                val dispatcher = QueuedTestDispatcher()
+                val scope = CoroutineScope(SupervisorJob() + dispatcher)
+                val crops = FakeTwoCropResource()
+                var callback: ((Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>) -> Unit)? = null
+                var delivered: Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>? = null
+                var caughtCancel = false
+
+                val job = scope.launch {
+                    try {
+                        delivered = AgentAccessibilityService.awaitSingleWindowCropsCapture(
+                            recycleResource = { it.recycleBoth() },
+                        ) { onOutcome ->
+                            callback = onOutcome
+                        }
+                    } catch (_: CancellationException) {
+                        caughtCancel = true
+                    }
+                }
+
+                dispatcher.runAll()
+                assertTrue(callback != null)
+                assertTrue(job.isActive)
+
+                job.cancel()
+                dispatcher.runAll()
+                job.join()
+                assertTrue(caughtCancel)
+                assertEquals(null, delivered)
+                assertEquals(0, crops.topRecycleCount.get())
+                assertEquals(0, crops.bottomRecycleCount.get())
+
+                callback!!.invoke(null to crops)
+                callback!!.invoke(null to crops)
+                assertEquals(1, crops.topRecycleCount.get())
+                assertEquals(1, crops.bottomRecycleCount.get())
+                scope.cancel()
+            }
+
+            // 2. Cancellation AFTER cont.resume while active, BEFORE dispatcher delivers -> onCancellation recycles once
+            run {
+                val dispatcher = QueuedTestDispatcher()
+                val scope = CoroutineScope(SupervisorJob() + dispatcher)
+                val crops = FakeTwoCropResource()
+                var callback: ((Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>) -> Unit)? = null
+                var delivered: Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>? = null
+                var caughtCancel = false
+
+                val job = scope.launch {
+                    try {
+                        delivered = AgentAccessibilityService.awaitSingleWindowCropsCapture(
+                            recycleResource = { it.recycleBoth() },
+                        ) { onOutcome ->
+                            callback = onOutcome
+                        }
+                    } catch (_: CancellationException) {
+                        caughtCancel = true
+                    }
+                }
+
+                dispatcher.runAll()
+                assertTrue(job.isActive)
+                assertEquals(0, dispatcher.pendingCount())
+
+                // Callback resumes continuation while active; resumed dispatch is queued on dispatcher
+                callback!!.invoke(null to crops)
+                assertEquals(1, dispatcher.pendingCount())
+                assertEquals(null, delivered)
+                assertEquals(0, crops.topRecycleCount.get())
+                assertEquals(0, crops.bottomRecycleCount.get())
+
+                // Round is cancelled before dispatcher runs the queued delivery
+                job.cancel()
+                dispatcher.runAll()
+                job.join()
+
+                assertTrue(caughtCancel)
+                assertEquals(null, delivered)
+                assertEquals(1, crops.topRecycleCount.get())
+                assertEquals(1, crops.bottomRecycleCount.get())
+                scope.cancel()
+            }
+
+            // 2b. Coordinator integration: round cancelled between cont.resume and dispatcher delivery never loses crops
+            run {
+                val dispatcher = QueuedTestDispatcher()
+                val scope = CoroutineScope(SupervisorJob() + dispatcher)
+                val crops = FakeTwoCropResource()
+                var callback: ((Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>) -> Unit)? = null
+                val analyzerInvocations = AtomicInteger(0)
+
+                val coord = WeChatListUnreadEvidenceCoordinator(
+                    scope = scope,
+                    clockMs = { 100_000L },
+                    minTapIntervalMs = 0L,
+                    isAndroid14OrAbove = { true },
+                    hasWindowScreenshotCapability = { true },
+                    readEnvironmentSnapshot = { baseEnv(nowMs = 100_000L) },
+                    captureWindowTopBottom = { _, _ ->
+                        val (err, res) = AgentAccessibilityService.awaitSingleWindowCropsCapture(
+                            recycleResource = { it.recycleBoth() },
+                        ) { onOutcome ->
+                            callback = onOutcome
+                        }
+                        if (err != null || res == null) {
+                            res?.recycleBoth()
+                            WindowCaptureOutcome.Failure(err ?: UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE)
+                        } else {
+                            val lease = WeChatListUnreadEvidenceCoordinator.BitmapResourceLease {
+                                res.recycleBoth()
+                            }
+                            WindowCaptureOutcome.Success(
+                                CapturedWindowBands(
+                                    widthPx = 1080,
+                                    heightPx = 2400,
+                                    bottomPixelReader = { _, _ -> 0 },
+                                    topOcrBlocksProvider = { emptyList() },
+                                    bottomOcrBlocksProvider = { emptyList() },
+                                    release = { lease.release() },
+                                )
+                            )
+                        }
+                    },
+                    recognizeBandsAndAnalyze = { _ ->
+                        analyzerInvocations.incrementAndGet()
+                        WeChatListUnreadEvidenceAnalyzer.analyze(
+                            widthPx = 1080,
+                            heightPx = 2400,
+                            topOcrBlocks = emptyList(),
+                            bottomOcrBlocks = defaultBottomTabBlocks(),
+                            bottomPixelReader = buildSyntheticBottomPixelReader(includeBadgePill = false),
+                        )
+                    },
+                    onUiStateUpdated = {},
+                )
+
+                assertTrue(coord.triggerFromUserClick(UserTapToken()))
+                dispatcher.runAll()
+                assertTrue(callback != null)
+
+                // Callback resumes continuation while coordinator round is still active
+                callback!!.invoke(null to crops)
+                assertEquals(1, dispatcher.pendingCount())
+                assertEquals(0, crops.topRecycleCount.get())
+
+                // Coordinator cancels in-flight round before dispatcher delivers crops
+                coord.onBindingOrRoundInvalidated()
+                dispatcher.runAll()
+
+                assertEquals(0, analyzerInvocations.get())
+                assertEquals(1, crops.topRecycleCount.get())
+                assertEquals(1, crops.bottomRecycleCount.get())
+                scope.cancel()
+            }
+
+            // 3. Successful delivery preserves normal outcome and BitmapResourceLease single-release semantics
+            run {
+                val dispatcher = QueuedTestDispatcher()
+                val scope = CoroutineScope(SupervisorJob() + dispatcher)
+                val crops = FakeTwoCropResource()
+                var callback: ((Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>) -> Unit)? = null
+                var delivered: Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>? = null
+
+                val job = scope.launch {
+                    delivered = AgentAccessibilityService.awaitSingleWindowCropsCapture(
+                        recycleResource = { it.recycleBoth() },
+                    ) { onOutcome ->
+                        callback = onOutcome
+                    }
+                }
+
+                dispatcher.runAll()
+                callback!!.invoke(null to crops)
+                dispatcher.runAll()
+                job.join()
+
+                assertEquals(null, delivered?.first)
+                assertEquals(crops, delivered?.second)
+                assertEquals(0, crops.topRecycleCount.get())
+                assertEquals(0, crops.bottomRecycleCount.get())
+
+                val lease = WeChatListUnreadEvidenceCoordinator.BitmapResourceLease {
+                    delivered!!.second!!.recycleBoth()
+                }
+                assertTrue(lease.tryRetain())
+                lease.release() // owner release deferred while reader holds lease
+                assertEquals(0, crops.topRecycleCount.get())
+                lease.release() // reader release -> recycled strictly once
+                lease.release() // duplicate release -> no-op
+                assertEquals(1, crops.topRecycleCount.get())
+                assertEquals(1, crops.bottomRecycleCount.get())
+                scope.cancel()
+            }
+
+            // 4. Failure without resources (onFailure, cancel-on-null, sync throw, callback-then-throw)
+            run {
+                val dispatcher = QueuedTestDispatcher()
+                val scope = CoroutineScope(SupervisorJob() + dispatcher)
+                val noResourceRecycleCalls = AtomicInteger(0)
+
+                // 4a. Normal failure outcome (null crops)
+                var cb1: ((Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>) -> Unit)? = null
+                var res1: Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>? = null
+                val j1 = scope.launch {
+                    res1 = AgentAccessibilityService.awaitSingleWindowCropsCapture(
+                        recycleResource = { noResourceRecycleCalls.incrementAndGet() },
+                    ) { cb1 = it }
+                }
+                dispatcher.runAll()
+                cb1!!.invoke(UnreadListEvidenceReason.CAPTURE_REJECTED to null)
+                dispatcher.runAll()
+                j1.join()
+                assertEquals(UnreadListEvidenceReason.CAPTURE_REJECTED, res1?.first)
+                assertEquals(null, res1?.second)
+                assertEquals(0, noResourceRecycleCalls.get())
+
+                // 4b. Failure outcome cancelled after resume (null crops)
+                var cb2: ((Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>) -> Unit)? = null
+                var res2: Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>? = null
+                var cancel2 = false
+                val j2 = scope.launch {
+                    try {
+                        res2 = AgentAccessibilityService.awaitSingleWindowCropsCapture(
+                            recycleResource = { noResourceRecycleCalls.incrementAndGet() },
+                        ) { cb2 = it }
+                    } catch (_: CancellationException) {
+                        cancel2 = true
+                    }
+                }
+                dispatcher.runAll()
+                cb2!!.invoke(UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null)
+                j2.cancel()
+                dispatcher.runAll()
+                j2.join()
+                assertTrue(cancel2)
+                assertEquals(null, res2)
+                assertEquals(0, noResourceRecycleCalls.get())
+
+                // 4c. Synchronous exception before callback
+                var res3: Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>? = null
+                val j3 = scope.launch {
+                    res3 = AgentAccessibilityService.awaitSingleWindowCropsCapture(
+                        recycleResource = { noResourceRecycleCalls.incrementAndGet() },
+                    ) {
+                        throw SecurityException("boom")
+                    }
+                }
+                dispatcher.runAll()
+                j3.join()
+                assertEquals(UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE, res3?.first)
+                assertEquals(null, res3?.second)
+                assertEquals(0, noResourceRecycleCalls.get())
+
+                // 4d. Callback invokes resume with resource synchronously and then throws -> no Already-resumed crash, delivers cleanly
+                val crops4d = FakeTwoCropResource()
+                var res4d: Pair<UnreadListEvidenceReason?, FakeTwoCropResource?>? = null
+                val j4 = scope.launch {
+                    res4d = AgentAccessibilityService.awaitSingleWindowCropsCapture(
+                        recycleResource = { it.recycleBoth() },
+                    ) { onOutcome ->
+                        onOutcome(null to crops4d)
+                        throw IllegalStateException("post-callback throw")
+                    }
+                }
+                dispatcher.runAll()
+                j4.join()
+                assertEquals(null, res4d?.first)
+                assertEquals(crops4d, res4d?.second)
+                assertEquals(0, crops4d.topRecycleCount.get())
+                res4d!!.second!!.recycleBoth()
+                assertEquals(1, crops4d.topRecycleCount.get())
+                assertEquals(1, crops4d.bottomRecycleCount.get())
+
                 scope.cancel()
             }
         }

@@ -49,6 +49,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.max
@@ -848,6 +849,55 @@ class AgentAccessibilityService : AccessibilityService() {
                     adoptedNodeCount = 0,
                 ),
             )
+        }
+
+        /**
+         * Bridges an asynchronous single-window screenshot callback into a cancellable coroutine
+         * using `CancellableContinuation.resume(value, onCancellation)`.
+         *
+         * If the coroutine is cancelled before the callback fires OR after `resume` is called while
+         * the continuation is still queued on the dispatcher (before delivery to the caller),
+         * `onCancellation` safely recycles any non-null crop resource strictly once.
+         */
+        internal suspend fun <R : Any> awaitSingleWindowCropsCapture(
+            recycleResource: (R) -> Unit,
+            requestCapture: (
+                onOutcome: (Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, R?>) -> Unit,
+            ) -> Unit,
+        ): Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, R?> {
+            return suspendCancellableCoroutine { cont ->
+                val resumed = AtomicBoolean(false)
+                val releasedLock = Any()
+                val releasedResources = java.util.Collections.newSetFromMap(
+                    java.util.IdentityHashMap<R, Boolean>(),
+                )
+                fun releaseResourceOnce(resource: R?) {
+                    if (resource == null) return
+                    val shouldRelease = synchronized(releasedLock) {
+                        releasedResources.add(resource)
+                    }
+                    if (shouldRelease) {
+                        runCatching { recycleResource(resource) }
+                    }
+                }
+                val deliverOutcome: (Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, R?>) -> Unit =
+                    { outcome ->
+                        if (resumed.compareAndSet(false, true)) {
+                            cont.resume(outcome) { _, undelivered, _ ->
+                                releaseResourceOnce(undelivered.second)
+                            }
+                        } else {
+                            releaseResourceOnce(outcome.second)
+                        }
+                    }
+                try {
+                    requestCapture(deliverOutcome)
+                } catch (_: Throwable) {
+                    deliverOutcome(
+                        WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null,
+                    )
+                }
+            }
         }
     }
 
@@ -3263,6 +3313,7 @@ class AgentAccessibilityService : AccessibilityService() {
         val bottomPixels: IntArray,
     ) {
         private val bottomCropH: Int get() = (fullHeightPx - bottomBandTopPx).coerceAtLeast(1)
+        private val recycled = AtomicBoolean(false)
 
         fun readBottomPixel(px: Int, py: Int): Int {
             if (px !in 0 until fullWidthPx) return 0
@@ -3273,6 +3324,7 @@ class AgentAccessibilityService : AccessibilityService() {
         }
 
         fun recycle() {
+            if (!recycled.compareAndSet(false, true)) return
             if (!topCropBitmap.isRecycled) runCatching { topCropBitmap.recycle() }
             if (!bottomCropBitmap.isRecycled) runCatching { bottomCropBitmap.recycle() }
         }
@@ -3446,90 +3498,80 @@ class AgentAccessibilityService : AccessibilityService() {
             return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_OS_VERSION to null
         }
         lastScreenshotTimeMs = System.currentTimeMillis()
-        return suspendCancellableCoroutine { cont ->
-            try {
-                takeScreenshotOfWindow(
-                    windowId,
-                    screenshotExecutor,
-                    object : TakeScreenshotCallback {
-                        override fun onSuccess(screenshot: ScreenshotResult) {
-                            lastScreenshotTimeMs = System.currentTimeMillis()
-                            var hwBitmap: Bitmap? = null
-                            var softBitmap: Bitmap? = null
-                            var topCrop: Bitmap? = null
-                            var bottomCrop: Bitmap? = null
-                            val outcome = runCatching {
-                                hwBitmap = Bitmap.wrapHardwareBuffer(
-                                    screenshot.hardwareBuffer,
-                                    screenshot.colorSpace,
-                                )
-                                runCatching { screenshot.hardwareBuffer.close() }
-                                val hw = hwBitmap
-                                    ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
-                                val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
-                                    ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
-                                softBitmap = soft
-                                runCatching { hw.recycle() }
-                                hwBitmap = null
+        return awaitSingleWindowCropsCapture(
+            recycleResource = { it.recycle() },
+        ) { onOutcome ->
+            takeScreenshotOfWindow(
+                windowId,
+                screenshotExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        lastScreenshotTimeMs = System.currentTimeMillis()
+                        var hwBitmap: Bitmap? = null
+                        var softBitmap: Bitmap? = null
+                        var topCrop: Bitmap? = null
+                        var bottomCrop: Bitmap? = null
+                        val outcome = runCatching {
+                            hwBitmap = Bitmap.wrapHardwareBuffer(
+                                screenshot.hardwareBuffer,
+                                screenshot.colorSpace,
+                            )
+                            runCatching { screenshot.hardwareBuffer.close() }
+                            val hw = hwBitmap
+                                ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
+                            val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
+                            softBitmap = soft
+                            runCatching { hw.recycle() }
+                            hwBitmap = null
 
-                                val w = soft.width
-                                val h = soft.height
-                                val slices = WeChatListUnreadEvidenceAnalyzer.computeBandSlices(w, h)
-                                    ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION to null
-                                val tH = (slices.topBandBottomPx - slices.topBandTopPx).coerceAtLeast(1)
-                                val bH = (slices.bottomBandBottomPx - slices.bottomBandTopPx).coerceAtLeast(1)
-                                val tCrop = Bitmap.createBitmap(soft, 0, slices.topBandTopPx, w, tH)
-                                topCrop = tCrop
-                                val bCrop = Bitmap.createBitmap(soft, 0, slices.bottomBandTopPx, w, bH)
-                                bottomCrop = bCrop
-                                val bPixels = IntArray(w * bH)
-                                bCrop.getPixels(bPixels, 0, w, 0, 0, w, bH)
-                                val resCrops = UnreadEvidenceWindowCrops(
-                                    fullWidthPx = w,
-                                    fullHeightPx = h,
-                                    topBandBottomPx = slices.topBandBottomPx,
-                                    bottomBandTopPx = slices.bottomBandTopPx,
-                                    topCropBitmap = tCrop,
-                                    bottomCropBitmap = bCrop,
-                                    bottomPixels = bPixels,
-                                )
-                                topCrop = null
-                                bottomCrop = null
-                                null to resCrops
-                            }.getOrElse {
-                                runCatching { screenshot.hardwareBuffer.close() }
-                                WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
-                            }
-                            runCatching { hwBitmap?.recycle() }
-                            runCatching { softBitmap?.recycle() }
-                            if (outcome.second == null) {
-                                runCatching { topCrop?.recycle() }
-                                runCatching { bottomCrop?.recycle() }
-                            }
-                            if (cont.isActive) {
-                                cont.resume(outcome)
-                            } else {
-                                outcome.second?.recycle()
-                            }
+                            val w = soft.width
+                            val h = soft.height
+                            val slices = WeChatListUnreadEvidenceAnalyzer.computeBandSlices(w, h)
+                                ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION to null
+                            val tH = (slices.topBandBottomPx - slices.topBandTopPx).coerceAtLeast(1)
+                            val bH = (slices.bottomBandBottomPx - slices.bottomBandTopPx).coerceAtLeast(1)
+                            val tCrop = Bitmap.createBitmap(soft, 0, slices.topBandTopPx, w, tH)
+                            topCrop = tCrop
+                            val bCrop = Bitmap.createBitmap(soft, 0, slices.bottomBandTopPx, w, bH)
+                            bottomCrop = bCrop
+                            val bPixels = IntArray(w * bH)
+                            bCrop.getPixels(bPixels, 0, w, 0, 0, w, bH)
+                            val resCrops = UnreadEvidenceWindowCrops(
+                                fullWidthPx = w,
+                                fullHeightPx = h,
+                                topBandBottomPx = slices.topBandBottomPx,
+                                bottomBandTopPx = slices.bottomBandTopPx,
+                                topCropBitmap = tCrop,
+                                bottomCropBitmap = bCrop,
+                                bottomPixels = bPixels,
+                            )
+                            topCrop = null
+                            bottomCrop = null
+                            null to resCrops
+                        }.getOrElse {
+                            runCatching { screenshot.hardwareBuffer.close() }
+                            WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
                         }
+                        runCatching { hwBitmap?.recycle() }
+                        runCatching { softBitmap?.recycle() }
+                        if (outcome.second == null) {
+                            runCatching { topCrop?.recycle() }
+                            runCatching { bottomCrop?.recycle() }
+                        }
+                        onOutcome(outcome)
+                    }
 
-                        override fun onFailure(errorCode: Int) {
-                            val reason = if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
-                                WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.CAPTURE_REJECTED
-                            } else {
-                                WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE
-                            }
-                            if (cont.isActive) {
-                                cont.resume(reason to null)
-                            }
+                    override fun onFailure(errorCode: Int) {
+                        val reason = if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                            WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.CAPTURE_REJECTED
+                        } else {
+                            WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE
                         }
-                    },
-                )
-            } catch (_: Throwable) {
-                if (cont.isActive) {
-                    cont.resume(WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null)
-                }
-            }
+                        onOutcome(reason to null)
+                    }
+                },
+            )
         }
     }
 
