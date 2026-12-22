@@ -184,8 +184,12 @@ object LocalScreenOcrCapture {
     ): Int {
         if (!prioritizeIdentity) {
             val b = block.boundsNorm
-            if (b.size != 4) return 2
-            return if (b[1] <= 160 || b[1] >= 650) 0 else 1
+            if (b.size != 4) return 3
+            if (b[1] <= 160 || b[1] >= 650) return 0
+            val inTimeBarLane = !WeChatChatBackfillVerifier.hasBubbleContainerEvidence(block) &&
+                b[0] >= 250 && b[2] <= 750 &&
+                (abs(b[0] - (1000 - b[2])) <= 45 || WeChatChatBackfillVerifier.isTimeBarTextForSampling(block.text))
+            return if (inTimeBarLane) 1 else 2
         }
         val txt = block.text.trim()
         if (block.boundsNorm.size == 4 && block.boundsNorm[1] <= 560 && (
@@ -4612,7 +4616,12 @@ object LocalScreenOcrCapture {
             val key = if (blk.hasBubbleContainerProof && blk.bubbleId.isNotBlank()) {
                 "bid:${blk.bubbleId}"
             } else {
-                "idx:$idx"
+                val matchedSplitKey = belowGroups.entries.firstOrNull { (k, existing) ->
+                    k.startsWith("idx:") &&
+                        existing.size == 1 &&
+                        WeChatChatBackfillVerifier.isVerifiedSplitSectionTimeGroupForMediaBypass(existing[0], blk)
+                }?.key
+                matchedSplitKey ?: "idx:$idx"
             }
             belowGroups.getOrPut(key) { ArrayList() }.add(blk)
         }
@@ -4657,8 +4666,13 @@ object LocalScreenOcrCapture {
             }
             if (tLeft > tRight || tTop > tBottom) continue
 
-            if (allTimeBar) {
-                if (group.all { WeChatChatBackfillVerifier.isVerifiedSectionTimeTextForMediaBypass(it) }) {
+            val isSplitVerifiedTimeBarGroup = group.size == 2 &&
+                !allHaveContainerBounds &&
+                WeChatChatBackfillVerifier.isVerifiedSplitSectionTimeGroupForMediaBypass(group[0], group[1])
+            if (allTimeBar || isSplitVerifiedTimeBarGroup) {
+                if (isSplitVerifiedTimeBarGroup ||
+                    group.all { WeChatChatBackfillVerifier.isVerifiedSectionTimeTextForMediaBypass(it) }
+                ) {
                     val r = intArrayOf(
                         max(0, tLeft - 4),
                         max(mBottom + 1, tTop - 4),

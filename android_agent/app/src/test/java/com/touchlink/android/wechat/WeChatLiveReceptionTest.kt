@@ -10565,4 +10565,235 @@ class WeChatLiveReceptionTest {
                 .map { it.text },
         )
     }
+
+    @Test
+    fun testCompactAndSplitChineseTimeBarsCorroborateAndPreserveMediaBoundaryReception() = kotlinx.coroutines.runBlocking {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_compact_tb",
+            contactTitle = "紧凑时间客户",
+            contactWechatId = "wxid_cust_compact_tb",
+            verificationId = "cv_compact_tb",
+            subscriptionId = "sub_compact_tb",
+            baseTimeMs = 1_766_950_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 906, nowMs = 1_766_950_001_000L)
+
+        val canvas = 0xFFEDEDED.toInt()
+        val dividerGray = 0xFFD9D9D9.toInt()
+        val whiteBox = 0xFFFFFFFF.toInt()
+        val iconDark = 0xFF333333.toInt()
+        val textGray = 0xFF888888.toInt()
+        val linkBlue = 0xFF576B95.toInt()
+        val avatarFill = 0xFF3A7BD5.toInt()
+        val avatarStripe = 0xFF2B5EA8.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+        val rightCard = SyntheticRect(205, 580, 710, 320, whiteBox, whiteBox)
+        val rightAv = SyntheticRect(939, 580, 109, 109, 0xFF8C52FF.toInt())
+
+        fun isInCircle(px: Int, py: Int, cx: Int, cy: Int, r: Int): Boolean {
+            val dx = px - cx
+            val dy = py - cy
+            return dx * dx + dy * dy <= r * r
+        }
+
+        fun glyphStrokePixel(px: Int, py: Int, rx: Int, ry: Int, rw: Int, rh: Int): Boolean {
+            if (px !in rx until (rx + rw) || py !in ry until (ry + rh)) return false
+            val gx = px - rx
+            val gy = py - ry
+            val charCell = gx % 24
+            if (charCell >= 16) return false
+            return (gy in 4 until (rh - 4)) && ((charCell % 6 < 3) || (gy % 10 < 3))
+        }
+
+        fun buildCompactTimePixels(
+            shiftUpPx: Int = 0,
+            newBubble: SyntheticRect? = null,
+            newAvatar: SyntheticRect? = null,
+        ): (Int, Int) -> Int {
+            val avRect = SyntheticRect(32, 1512 - shiftUpPx, 109, 109, avatarFill, avatarStripe)
+            val mdRect = SyntheticRect(171, 1512 - shiftUpPx, 300, 540, mediaFill, mediaStripe)
+            val trX = 385
+            val trW = 308
+            val trSplitX = trX + 122
+            val trY = 2096 - shiftUpPx
+            val trH = 37
+            val divY = 2174
+            val barTop = 2198
+            val barBot = 2304
+            val barMidY = (barTop + barBot) / 2
+            val rcShifted = SyntheticRect(rightCard.x, rightCard.y - shiftUpPx, rightCard.w, rightCard.h, whiteBox, whiteBox)
+            val raShifted = SyntheticRect(rightAv.x, rightAv.y - shiftUpPx, rightAv.w, rightAv.h, 0xFF8C52FF.toInt())
+            return { px, py ->
+                when {
+                    py in divY until (divY + 2) -> dividerGray
+                    py in barTop..barBot && px in 156..820 -> whiteBox
+                    isInCircle(px, py, 82, barMidY, 38) -> iconDark
+                    isInCircle(px, py, 882, barMidY, 38) -> iconDark
+                    isInCircle(px, py, 990, barMidY, 38) -> iconDark
+                    rcShifted.contains(px, py) -> whiteBox
+                    raShifted.contains(px, py) -> 0xFF8C52FF.toInt()
+                    avRect.contains(px, py) -> avRect.colorAt(px, py)
+                    mdRect.contains(px, py) -> mdRect.colorAt(px, py)
+                    newAvatar != null && newAvatar.contains(px, py) -> newAvatar.colorAt(px, py)
+                    newBubble != null && newBubble.contains(px, py) -> newBubble.colorAt(px, py)
+                    glyphStrokePixel(px, py, trX, trY, trW, trH) -> if (px < trSplitX) textGray else linkBlue
+                    else -> canvas
+                }
+            }
+        }
+
+        val pixels = buildCompactTimePixels()
+
+        // 1) Compact no-space Chinese date+time timestamps ("昨天15:10", "12月22日18:05", "星期一晚上19:20")
+        //    above historical media + multi-line blurred right card -> ACTIVE baseline!
+        for (compactTime in listOf("昨天15:10", "12月22日18:05", "星期一晚上19:20", "2026年12月22日09:05")) {
+            val blocks = listOf(
+                OcrLineBlock("紧凑时间客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("卡片主标题行", intArrayOf(225, 256, 820, 286), confidence = 0.94f),
+                OcrLineBlock("卡片模糊短说明", intArrayOf(255, 304, 540, 332), confidence = 0.44f),
+                OcrLineBlock(compactTime, intArrayOf(395, 550, 605, 582), confidence = 0.95f),
+                OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            )
+            val eng = WeChatLiveReceptionEngine()
+            val res = eng.enableFromOcr(
+                recognizeSyntheticChatFrame(blocks, pixelReader = pixels),
+                obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals("compactTime=$compactTime", LiveReceptionStatus.ACTIVE, res.status)
+            assertEquals(0, res.newlyQueuedCount)
+        }
+
+        // 2) ML Kit low-conf time bar with space/fullwidth colon ("12月22日 18：05" 0.54f) vs PP-OCRv4 compact
+        //    secondary ("12月22日18:05" 0.98f), prioritized ahead of 8 low-conf right-card lines under MAX_SECOND_PASS_LINES!
+        val crowdedDriverBlocks = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = pixels,
+            recycleBitmap = {},
+            meRowReader = null,
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray) =
+                        when {
+                            b[1] in 540..590 -> LocalScreenOcrCapture.SecondaryLineResult("12月22日18:05", 0.98f)
+                            b[1] >= 800 -> LocalScreenOcrCapture.SecondaryLineResult("把图片添加到笔记", 0.99f)
+                            else -> LocalScreenOcrCapture.SecondaryLineResult("模糊描述", 0.51f)
+                        }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done ->
+                val raw = mutableListOf(
+                    OcrLineBlock("紧凑时间客户", intArrayOf(380, 55, 620, 110), confidence = 0.96f),
+                )
+                for (k in 0 until 8) {
+                    val yTop = 252 + k * 14
+                    raw.add(OcrLineBlock("卡片内短行$k", intArrayOf(255, yTop, 535, yTop + 12), confidence = 0.45f))
+                }
+                raw.add(OcrLineBlock("12月22日 18：05", intArrayOf(395, 550, 605, 582), confidence = 0.54f))
+                raw.add(OcrLineBlock("把图片 添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.52f))
+                done(Result.success(raw)) {}
+            },
+        )
+        val engCrowded = WeChatLiveReceptionEngine()
+        val resCrowded = engCrowded.enableFromOcr(
+            crowdedDriverBlocks, obs, guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, resCrowded.status)
+        assertEquals(0, resCrowded.newlyQueuedCount)
+
+        // 3) Horizontally split centered date + time blocks (even when right "18:05" has y1 2 units higher!)
+        //    above media on baseline AND below media on stepFromOcr!
+        val splitAboveBlocks = listOf(
+            OcrLineBlock("紧凑时间客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("卡片模糊短说明", intArrayOf(255, 304, 540, 332), confidence = 0.44f),
+            OcrLineBlock("18:05", intArrayOf(515, 550, 612, 580), confidence = 0.96f),
+            OcrLineBlock("12月22日", intArrayOf(385, 552, 498, 580), confidence = 0.95f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+        )
+        val engSplit = WeChatLiveReceptionEngine()
+        val resSplit = engSplit.enableFromOcr(
+            recognizeSyntheticChatFrame(splitAboveBlocks, pixelReader = pixels),
+            obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, resSplit.status)
+
+        val stepSplitPixels = buildCompactTimePixels(
+            shiftUpPx = 220,
+            newBubble = SyntheticRect(171, 2000, 460, 100, whiteBox),
+            newAvatar = SyntheticRect(32, 2000, 109, 109, avatarFill, avatarStripe),
+        )
+        val stepSplitBlocks = listOf(
+            OcrLineBlock("紧凑时间客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("卡片模糊短说明", intArrayOf(255, 211, 540, 239), confidence = 0.44f),
+            OcrLineBlock("12月22日18:05", intArrayOf(395, 458, 605, 488), confidence = 0.95f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 789, 642, 805), confidence = 0.95f),
+            OcrLineBlock("12月23日", intArrayOf(385, 816, 498, 836), confidence = 0.96f),
+            OcrLineBlock("09:15", intArrayOf(515, 815, 612, 836), confidence = 0.96f),
+            OcrLineBlock("好的麻烦今天发出", intArrayOf(175, 850, 520, 882), confidence = 0.97f),
+        )
+        val stepSplitRes = engSplit.stepFromOcr(
+            recognizeSyntheticChatFrame(stepSplitBlocks, pixelReader = stepSplitPixels),
+            obs.copy(nowMs = obs.nowMs + 2_000L), guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 2_000L, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, stepSplitRes.status)
+        assertEquals(1, stepSplitRes.newlyQueuedCount)
+        assertEquals("好的麻烦今天发出", engSplit.peekNextPending()?.contentText)
+
+        // Centered system recall notice below trailing row MUST still pause with LIVE_ANCHOR_LOST!
+        val recallBelowBlocks = listOf(
+            OcrLineBlock("紧凑时间客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("卡片模糊短说明", intArrayOf(255, 211, 540, 239), confidence = 0.44f),
+            OcrLineBlock("12月22日18:05", intArrayOf(395, 458, 605, 488), confidence = 0.95f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 789, 642, 805), confidence = 0.95f),
+            OcrLineBlock("对方撤回了一条消息", intArrayOf(360, 825, 640, 850), confidence = 0.98f),
+        )
+        val recallStep = engSplit.stepFromOcr(
+            recognizeSyntheticChatFrame(recallBelowBlocks, pixelReader = buildCompactTimePixels(shiftUpPx = 220)),
+            obs.copy(nowMs = obs.nowMs + 3_000L), guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 3_000L, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, recallStep.status)
+        assertEquals(0, recallStep.newlyQueuedCount)
+
+        // 4) Negative controls: glued numeric ISO date "2026-12-2218:05", digit-mismatched secondary, and low-conf split half MUST reject!
+        for ((negName, negBlocks) in listOf(
+            "glued_iso" to listOf(
+                OcrLineBlock("紧凑时间客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("卡片模糊短说明", intArrayOf(255, 304, 540, 332), confidence = 0.44f),
+                OcrLineBlock("2026-12-2218:05", intArrayOf(390, 550, 610, 582), confidence = 0.96f),
+                OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
+            "digit_mismatch_secondary" to listOf(
+                OcrLineBlock("紧凑时间客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("卡片模糊短说明", intArrayOf(255, 304, 540, 332), confidence = 0.44f),
+                OcrLineBlock(
+                    "12月22日 18:05",
+                    intArrayOf(395, 550, 605, 582),
+                    confidence = 0.54f,
+                    secondaryText = "12月22日18:06",
+                    secondaryConfidence = 0.98f,
+                ),
+                OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
+            "low_conf_split_half" to listOf(
+                OcrLineBlock("紧凑时间客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("卡片模糊短说明", intArrayOf(255, 304, 540, 332), confidence = 0.44f),
+                OcrLineBlock("12月22日", intArrayOf(385, 552, 498, 580), confidence = 0.95f),
+                OcrLineBlock("18:05", intArrayOf(515, 550, 612, 580), confidence = 0.48f),
+                OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
+        )) {
+            val eNeg = WeChatLiveReceptionEngine()
+            val rNeg = eNeg.enableFromOcr(
+                recognizeSyntheticChatFrame(negBlocks, pixelReader = pixels),
+                obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(negName, LiveReceptionStatus.IDLE, rNeg.status)
+        }
+    }
 }

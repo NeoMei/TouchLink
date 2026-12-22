@@ -3781,7 +3781,15 @@ class WeChatLiveReceptionEngine(
                     diagDetail = LiveDiagDetail.ANCHOR_LOST,
                 )
             }
-            if (strictlyBelow && trObs != null && item.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
+            val isVerifiedSectionTimeBelow = item.side == WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM &&
+                !item.isSystemNotice &&
+                item.hasCorroboratedConfidence &&
+                WeChatChatBackfillVerifier.isTimeBarTextForSampling(item.text)
+            if (strictlyBelow &&
+                trObs != null &&
+                item.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
+                !isVerifiedSectionTimeBelow
+            ) {
                 val detail = when (item.side) {
                     WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF -> LiveDiagDetail.RIGHT_SELF_LOW_CONF
                     WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM -> LiveDiagDetail.CENTERED_NOTICE_UNCERTAIN
