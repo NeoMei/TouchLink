@@ -2282,4 +2282,295 @@ class LocalScreenOcrCaptureTest {
         assertEquals("样例", verified.displayTitle)
         assertEquals("wxid_Pilot99Ab", verified.wechatId)
     }
+
+    @Test
+    fun recognizeWithDriverMeTabPrioritizesIdAndLandmarksOverNoiseAndPreservesCompletedOnLateTimeout() = runBlocking {
+        val wxid = "qa_oneplus_me"
+        // 22 low-confidence noise blocks BEFORE the WeChat ID, menu landmarks, and bottom tabs (> 24 total lines).
+        val noiseBlocks = (0 until 22).map { idx ->
+            OcrLineBlock(
+                text = "杂项状态_$idx",
+                boundsNorm = intArrayOf(650, 30 + idx * 12, 950, 40 + idx * 12),
+                confidence = 0.45f,
+            )
+        }
+        val meCoreBlocks = listOf(
+            OcrLineBlock("微信号：$wxid", intArrayOf(250, 161, 539, 181), confidence = 0.58f),
+            OcrLineBlock("服务", intArrayOf(137, 287, 223, 307), confidence = 0.88f),
+            OcrLineBlock("收藏", intArrayOf(137, 362, 223, 382), confidence = 0.51f),
+            OcrLineBlock("表情", intArrayOf(140, 617, 226, 637), confidence = 0.52f),
+            OcrLineBlock("设置", intArrayOf(140, 692, 226, 712), confidence = 0.50f),
+            OcrLineBlock("微信", intArrayOf(90, 956, 160, 976), confidence = 0.54f),
+            OcrLineBlock("通讯录", intArrayOf(315, 956, 435, 976), confidence = 0.54f),
+            OcrLineBlock("发现", intArrayOf(590, 956, 660, 976), confidence = 0.54f),
+            OcrLineBlock("我", intArrayOf(850, 956, 900, 976), confidence = 0.54f),
+        )
+        val combinedBlocks = noiseBlocks + meCoreBlocks
+        val recognizedOrder = mutableListOf<String>()
+        val mePixelReader: (Int, Int) -> Int = { px, py ->
+            val inRow = py in 660..740 || py in 830..920 || py in 1440..1530 || py in 1620..1710
+            when {
+                inRow && px in 990..1015 -> 0xFF909090.toInt()
+                inRow -> 0xFFFFFFFF.toInt()
+                else -> 0xFFEDEDED.toInt()
+            }
+        }
+        val stallRelease = CountDownLatch(1)
+        val closedLatch = CountDownLatch(1)
+        val res = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = mePixelReader,
+            recycleBitmap = {},
+            secondPassTimeoutMs = 120L,
+            secondPassInitTimeoutMs = 200L,
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        val match = combinedBlocks.first { it.boundsNorm.contentEquals(boundsNorm) }
+                        synchronized(recognizedOrder) { recognizedOrder.add(match.text) }
+                        if (match.text.startsWith("杂项状态_")) {
+                            stallRelease.await(2, TimeUnit.SECONDS)
+                        }
+                        return LocalScreenOcrCapture.SecondaryLineResult(match.text, 0.96f)
+                    }
+
+                    override fun close() {
+                        closedLatch.countDown()
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal -> onTerminal(Result.success(combinedBlocks)) {} },
+        )
+        stallRelease.countDown()
+        assertTrue(closedLatch.await(2, TimeUnit.SECONDS))
+        // Priority order MUST corroborate ID first, then Me landmarks/bottom tabs, BEFORE noise blocks!
+        assertEquals("微信号：$wxid", recognizedOrder.first())
+        assertTrue(
+            "expected ID + Me landmarks before noise, got=$recognizedOrder",
+            recognizedOrder.take(8).containsAll(listOf("微信号：$wxid", "收藏", "表情", "设置", "微信", "通讯录", "发现", "我")),
+        )
+        assertEquals(
+            WeChatChatBackfillVerifier.OcrSecondPassDiagState.PARTIAL_TIMEOUT_INFERENCE,
+            WeChatChatBackfillVerifier.resolveSecondPassDiagState(res),
+        )
+        val verified = WeChatChatBackfillVerifier.verifyMeTabFromOcr(res, wxid)
+        assertTrue(verified.errorCode, verified.ok)
+        assertEquals(wxid, verified.observedWechatId)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(res, "other_id").ok)
+
+        // Negative: if ID row itself stalls and times out before completion, verification MUST STILL reject.
+        val timeoutGate = CountDownLatch(1)
+        val timeoutClosed = CountDownLatch(1)
+        val idTimeoutRes = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = mePixelReader,
+            recycleBitmap = {},
+            secondPassTimeoutMs = 50L,
+            secondPassInitTimeoutMs = 200L,
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        timeoutGate.await(2, TimeUnit.SECONDS)
+                        return LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxid", 0.96f)
+                    }
+
+                    override fun close() {
+                        timeoutClosed.countDown()
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal -> onTerminal(Result.success(meCoreBlocks)) {} },
+        )
+        timeoutGate.countDown()
+        assertTrue(timeoutClosed.await(2, TimeUnit.SECONDS))
+        assertEquals(
+            WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE,
+            WeChatChatBackfillVerifier.resolveSecondPassDiagState(idTimeoutRes),
+        )
+        val idTimeoutVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(idTimeoutRes, wxid)
+        assertFalse(idTimeoutVerify.ok)
+        assertEquals("NOT_ME_TAB_SCREEN", idTimeoutVerify.errorCode)
+        val idTimeoutDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(idTimeoutRes, idTimeoutVerify.errorCode, wxid)
+        assertTrue(idTimeoutDiag, idTimeoutDiag.contains("second_pass=TIMEOUT_INFERENCE"))
+        assertTrue(idTimeoutDiag, idTimeoutDiag.contains("me_layout=MENU_ROWS_INSUFFICIENT"))
+
+        // And on uniform white background (bubble_zone=NONE), timeout STILL rejects with OCR_LOW_CONFIDENCE + ID_INCOMPLETE_LAYOUT + TIMEOUT_INFERENCE.
+        val flatGate = CountDownLatch(1)
+        val flatClosed = CountDownLatch(1)
+        val flatTimeoutRes = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+            recycleBitmap = {},
+            secondPassTimeoutMs = 50L,
+            secondPassInitTimeoutMs = 200L,
+            meRowReader = { emptyList() },
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(
+                        widthPx: Int,
+                        heightPx: Int,
+                        pixelReader: (Int, Int) -> Int,
+                        boundsNorm: IntArray,
+                    ): LocalScreenOcrCapture.SecondaryLineResult {
+                        flatGate.await(2, TimeUnit.SECONDS)
+                        return LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxid", 0.96f)
+                    }
+
+                    override fun close() {
+                        flatClosed.countDown()
+                    }
+                }
+            },
+            startRecognition = { _, onTerminal -> onTerminal(Result.success(meCoreBlocks)) {} },
+        )
+        flatGate.countDown()
+        assertTrue(flatClosed.await(2, TimeUnit.SECONDS))
+        val flatVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(flatTimeoutRes, wxid)
+        assertFalse(flatVerify.ok)
+        assertEquals("OCR_LOW_CONFIDENCE", flatVerify.errorCode)
+        val flatDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(flatTimeoutRes, flatVerify.errorCode, wxid)
+        assertTrue(flatDiag, flatDiag.contains("bubble_zone=NONE"))
+        assertTrue(flatDiag, flatDiag.contains("recheck=ID_INCOMPLETE_LAYOUT"))
+        assertTrue(flatDiag, flatDiag.contains("me_layout=MENU_ROWS_INSUFFICIENT"))
+        assertTrue(flatDiag, flatDiag.contains("second_pass=TIMEOUT_INFERENCE"))
+    }
+
+    @Test
+    fun recognizeWithDriverPartialTimeoutPreservesOnlyCompleteMeLayoutNeverIncompleteMenuChatOrProfile() = runBlocking {
+        val acct = "sample_782503"
+        fun blk(t: String, x: Int, y: Int, r: Int, score: Float = 0.46f) =
+            OcrLineBlock(t, intArrayOf(x, y, r, y + 20), score)
+
+        val core = listOf(
+            blk("微信号：$acct", 254, 155, 531),
+            blk("设置", 134, 692, 235),
+            blk("服务", 137, 285, 227, 0.99f),
+            blk("收藏", 136, 376, 208),
+            blk("表情", 139, 617, 218),
+            blk("微信", 90, 951, 155),
+            blk("通讯录", 323, 950, 430),
+            blk("我", 853, 958, 901),
+        )
+        val noise = (0..29).map { blk("样本杂项$it", 645, 275 + it * 19, 770) }
+        val chat = listOf(blk("蓝色款", 165, 426, 282), blk("灰色款", 179, 574, 297))
+        val profile = listOf(
+            blk("微信号：$acct", 254, 155, 531),
+            blk("服务", 137, 285, 227, 0.99f),
+            blk("收藏", 136, 376, 208),
+            blk("表情", 139, 617, 218),
+            blk("设置", 134, 692, 235),
+            blk("发消息", 380, 760, 560, 0.98f),
+        ) + noise.take(2)
+
+        for (k in listOf("healthy", "crowded", "timeoutId", "menuTimeout", "conflict", "lateOther", "mixed", "lateChat", "lateProfile")) {
+            val isChat = k == "lateChat"
+            val bs = when (k) {
+                "crowded" -> noise + core
+                "lateOther" -> core + noise.take(2)
+                "mixed" -> core + listOf(blk("输入消息", 74, 833, 245, 0.98f)) + noise.take(2)
+                "lateChat" -> chat
+                "lateProfile" -> profile
+                else -> core
+            }
+            val go = CountDownLatch(1)
+            val closed = CountDownLatch(1)
+            val out = LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = { _, _ -> 0xFFFFFFFF.toInt() },
+                recycleBitmap = {},
+                secondPassTimeoutMs = 150L,
+                secondPassInitTimeoutMs = 300L,
+                meRowReader = if (isChat) null else { _ -> emptyList() },
+                secondPassFactory = {
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun recognizeLine(
+                            widthPx: Int,
+                            heightPx: Int,
+                            pixelReader: (Int, Int) -> Int,
+                            boundsNorm: IntArray,
+                        ): LocalScreenOcrCapture.SecondaryLineResult {
+                            val t = bs.single { it.boundsNorm.contentEquals(boundsNorm) }.text
+                            if ((k == "timeoutId" && t.startsWith("微信号")) ||
+                                (k == "menuTimeout" && t == "设置") ||
+                                (k in listOf("lateOther", "mixed", "lateProfile") && t.contains("杂项")) ||
+                                (k == "lateChat" && t == "灰色款")
+                            ) {
+                                go.await(2, TimeUnit.SECONDS)
+                            }
+                            val retText = if (k == "conflict" && t.startsWith("微信号")) "微信号：sample_002503" else t
+                            return LocalScreenOcrCapture.SecondaryLineResult(retText, 0.98f)
+                        }
+
+                        override fun close() {
+                            closed.countDown()
+                        }
+                    }
+                },
+                startRecognition = { _, done -> done(Result.success(bs)) {} },
+            )
+            go.countDown()
+            assertTrue(k, closed.await(3, TimeUnit.SECONDS))
+
+            val ownOk = WeChatChatBackfillVerifier.verifyMeTabFromOcr(out, acct).ok
+            val wrongOk = WeChatChatBackfillVerifier.verifyMeTabFromOcr(out, "sample_002503").ok
+            val confirmed = out.count { WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(it) }
+            val spState = WeChatChatBackfillVerifier.resolveSecondPassDiagState(out)
+            assertFalse(k, wrongOk)
+            when (k) {
+                "healthy" -> {
+                    assertTrue(k, ownOk)
+                    assertEquals(k, 8, confirmed)
+                    assertEquals(k, WeChatChatBackfillVerifier.OcrSecondPassDiagState.COMPLETED, spState)
+                }
+                "crowded" -> {
+                    assertTrue(k, ownOk)
+                    assertEquals(k, WeChatChatBackfillVerifier.OcrSecondPassDiagState.LINE_BUDGET_CAP, spState)
+                }
+                "lateOther" -> {
+                    assertTrue(k, ownOk)
+                    assertEquals(k, 8, confirmed)
+                    assertEquals(k, WeChatChatBackfillVerifier.OcrSecondPassDiagState.PARTIAL_TIMEOUT_INFERENCE, spState)
+                }
+                "menuTimeout" -> {
+                    assertFalse("$k must NOT promote partial ID when menu is incomplete on timeout", ownOk)
+                    assertEquals("$k must preserve only original high-conf landmarks", 1, confirmed)
+                    assertEquals(k, WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE, spState)
+                }
+                "lateChat" -> {
+                    assertFalse(k, ownOk)
+                    assertEquals("$k must NOT promote first chat line when second line times out", 0, confirmed)
+                    assertEquals(k, WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE, spState)
+                }
+                "mixed" -> {
+                    assertFalse(k, ownOk)
+                    assertEquals("$k must NOT preserve partial results when chat input is present", 2, confirmed)
+                    assertEquals(k, WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE, spState)
+                }
+                "lateProfile" -> {
+                    assertFalse(k, ownOk)
+                    assertEquals("$k must NOT preserve partial results when profile landmarks are present", 2, confirmed)
+                    assertEquals(k, WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE, spState)
+                }
+                "timeoutId", "conflict" -> {
+                    assertFalse(k, ownOk)
+                }
+            }
+        }
+    }
 }
