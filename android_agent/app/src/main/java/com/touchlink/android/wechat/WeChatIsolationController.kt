@@ -1887,6 +1887,9 @@ object WeChatIsolationController {
         if (com.touchlink.android.BuildConfig.DEBUG && res.mediaBoundaryRejectDiag.isNotBlank()) {
             AgentRuntime.log("LIVE", res.mediaBoundaryRejectDiag)
         }
+        if (com.touchlink.android.BuildConfig.DEBUG && res.mediaBoundaryProbeDiag.isNotBlank()) {
+            AgentRuntime.log("LIVE", res.mediaBoundaryProbeDiag)
+        }
         if (com.touchlink.android.BuildConfig.DEBUG &&
             (res.status != LiveReceptionStatus.ACTIVE || res.errorCode.isNotBlank())
         ) {

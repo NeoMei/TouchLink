@@ -476,6 +476,7 @@ data class LiveReceptionStepResult(
     val restoredFromCheckpoint: Boolean = false,
     val debugDiagnostic: String = "",
     val mediaBoundaryRejectDiag: String = "",
+    val mediaBoundaryProbeDiag: String = "",
     val awaitingBottomConfirm: Boolean = false,
 )
 

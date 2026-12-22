@@ -1454,7 +1454,106 @@ object LocalScreenOcrCapture {
         val hasInputBarStructure: Boolean,
         val credibleInputTopPx: Int?,
         val credibleInputTopNorm: Int?,
+        val inputBarCategory: MediaProbeInputBarCategory = MediaProbeInputBarCategory.UNMEASURED,
+        val inputTopBucket: MediaProbeInputTopBucket = MediaProbeInputTopBucket.NONE,
+        val aspectBucket: MediaProbeFrameAspectBucket = MediaProbeFrameAspectBucket.UNKNOWN,
+        val marginBucket: MediaProbeFrameMarginBucket = MediaProbeFrameMarginBucket.UNKNOWN,
     )
+
+    internal fun classifyFrameAspectBucket(widthPx: Int, heightPx: Int): MediaProbeFrameAspectBucket {
+        if (widthPx <= 0 || heightPx <= 0) return MediaProbeFrameAspectBucket.UNKNOWN
+        val ratioMilli = (heightPx.toLong() * 1000L) / widthPx.toLong()
+        return when {
+            ratioMilli < 1200L -> MediaProbeFrameAspectBucket.LANDSCAPE_OR_SQ
+            ratioMilli < 1800L -> MediaProbeFrameAspectBucket.PORTRAIT_COMPACT
+            ratioMilli < 2100L -> MediaProbeFrameAspectBucket.PORTRAIT_STD
+            ratioMilli < 2500L -> MediaProbeFrameAspectBucket.PORTRAIT_TALL
+            else -> MediaProbeFrameAspectBucket.PORTRAIT_ULTRA_TALL
+        }
+    }
+
+    private fun classifyInputTopBucket(topNorm: Int?): MediaProbeInputTopBucket = when {
+        topNorm == null -> MediaProbeInputTopBucket.NONE
+        topNorm < 865 -> MediaProbeInputTopBucket.LT_865
+        topNorm <= 904 -> MediaProbeInputTopBucket.B865_904
+        topNorm <= 965 -> MediaProbeInputTopBucket.B905_965
+        else -> MediaProbeInputTopBucket.GT_965
+    }
+
+    private fun classifyFrameMarginBucket(
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        canvasRgb: Int?,
+    ): MediaProbeFrameMarginBucket {
+        if (widthPx < 200 || heightPx < 300) return MediaProbeFrameMarginBucket.UNKNOWN
+        fun rgbLuma(c: Int): Int = (((c shr 16) and 0xFF) * 299 + ((c shr 8) and 0xFF) * 587 + (c and 0xFF) * 114) / 1000
+        fun fromNormX(nx: Int): Int = ((nx.coerceIn(0, 1000) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        fun fromNormY(ny: Int): Int = ((ny.coerceIn(0, 1000) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+
+        val midYs = intArrayOf(fromNormY(300), fromNormY(450), fromNormY(600), fromNormY(750))
+        val innerRightX = fromNormX(880)
+        var innerLightHits = 0
+        for (py in midYs) {
+            if (rgbLuma(pixelReader(innerRightX, py)) >= 140) innerLightHits++
+        }
+        val leftOuterDark = run {
+            val x1 = fromNormX(2)
+            val x2 = fromNormX(8)
+            midYs.count { py -> rgbLuma(pixelReader(x1, py)) <= 32 || rgbLuma(pixelReader(x2, py)) <= 32 } >= 3
+        }
+        val rightOuterDark = run {
+            val x1 = fromNormX(992)
+            val x2 = fromNormX(998)
+            midYs.count { py -> rgbLuma(pixelReader(x1, py)) <= 32 || rgbLuma(pixelReader(x2, py)) <= 32 } >= 3
+        }
+
+        if (canvasRgb == null) {
+            return if ((leftOuterDark || rightOuterDark) && innerLightHits >= 3) {
+                MediaProbeFrameMarginBucket.SIDE_DARK_PILLAR
+            } else {
+                MediaProbeFrameMarginBucket.MARGIN_NON_UNIFORM
+            }
+        }
+        val probeXs = intArrayOf(fromNormX(200), fromNormX(400), fromNormX(600), fromNormX(800))
+        val topYs = intArrayOf(fromNormY(6), fromNormY(14))
+        var topDarkCount = 0
+        for (py in topYs) {
+            for (px in probeXs) {
+                if (rgbLuma(pixelReader(px, py)) <= 32) topDarkCount++
+            }
+        }
+        val topDark = topDarkCount >= 7
+
+        val canvasLuma = rgbLuma(canvasRgb)
+        if (canvasLuma <= 32 && innerLightHits >= 3) {
+            return if (topDark) {
+                MediaProbeFrameMarginBucket.TOP_AND_SIDE_DARK
+            } else {
+                MediaProbeFrameMarginBucket.SIDE_DARK_PILLAR
+            }
+        }
+        if (canvasLuma < 140) {
+            return MediaProbeFrameMarginBucket.NORMAL_CANVAS
+        }
+
+        val botYs = intArrayOf(fromNormY(986), fromNormY(994))
+        var botDarkCount = 0
+        for (py in botYs) {
+            for (px in probeXs) {
+                if (rgbLuma(pixelReader(px, py)) <= 32) botDarkCount++
+            }
+        }
+        val bottomDark = botDarkCount >= 7
+        val sideDark = leftOuterDark || rightOuterDark
+        return when {
+            topDark && sideDark -> MediaProbeFrameMarginBucket.TOP_AND_SIDE_DARK
+            sideDark -> MediaProbeFrameMarginBucket.SIDE_DARK_PILLAR
+            topDark -> MediaProbeFrameMarginBucket.TOP_DARK_BAR
+            bottomDark -> MediaProbeFrameMarginBucket.BOTTOM_DARK_ONLY
+            else -> MediaProbeFrameMarginBucket.NORMAL_CANVAS
+        }
+    }
 
     internal fun measureBottomInputBarForChat(
         blocks: List<OcrLineBlock>,
@@ -1462,10 +1561,38 @@ object LocalScreenOcrCapture {
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
         isCancelled: () -> Boolean = { false },
-    ): BottomInputBarMeasurement? {
-        if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) return null
-        if (isCancelled()) return null
-        if (!WeChatChatBackfillVerifier.looksLikeChatScreenForMediaSampling(blocks)) return null
+    ): BottomInputBarMeasurement? = measureBottomInputBarWithProbe(
+        blocks = blocks,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        pixelReader = pixelReader,
+        isCancelled = isCancelled,
+    ).first
+
+    private fun measureBottomInputBarWithProbe(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        isCancelled: () -> Boolean = { false },
+    ): Pair<BottomInputBarMeasurement?, HistoryMediaBaselineProbe> {
+        val aspectBucket = classifyFrameAspectBucket(widthPx, heightPx)
+        fun failProbe(
+            reason: MediaProbeRejectReason,
+            marginBucket: MediaProbeFrameMarginBucket = MediaProbeFrameMarginBucket.UNKNOWN,
+        ): Pair<BottomInputBarMeasurement?, HistoryMediaBaselineProbe> = null to HistoryMediaBaselineProbe(
+            stage = MediaProbeStage.INPUT_BAR_MEASURE,
+            reason = reason,
+            aspectBucket = aspectBucket,
+            marginBucket = marginBucket,
+        )
+        if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) {
+            return failProbe(MediaProbeRejectReason.MEAS_INVALID_FRAME)
+        }
+        if (isCancelled()) return failProbe(MediaProbeRejectReason.MEAS_CANCELLED)
+        if (!WeChatChatBackfillVerifier.looksLikeChatScreenForMediaSampling(blocks)) {
+            return failProbe(MediaProbeRejectReason.MEAS_NOT_CHAT_SCREEN)
+        }
 
         fun rgbDist(c1: Int, c2: Int): Int {
             val r = abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF))
@@ -1493,7 +1620,9 @@ object LocalScreenOcrCapture {
 
         val ocrInputChromeTopNorm = WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(blocks)
         val preBandBottomNorm = minOf(915, (ocrInputChromeTopNorm ?: 915) - 2)
-        if (preBandBottomNorm <= bandTopNorm + 80) return null
+        if (preBandBottomNorm <= bandTopNorm + 80) {
+            return failProbe(MediaProbeRejectReason.MEAS_BAND_TOO_SMALL)
+        }
 
         val bandTopPx = fromNormY(bandTopNorm)
         val preBandBottomPx = fromNormY(preBandBottomNorm)
@@ -1506,13 +1635,15 @@ object LocalScreenOcrCapture {
         ).distinct()
         val marginSamples = ArrayList<Int>(marginXs.size * 24)
         for (i in 0 until 24) {
-            if (isCancelled()) return null
+            if (isCancelled()) return failProbe(MediaProbeRejectReason.MEAS_CANCELLED)
             val py = bandTopPx + ((preBandBottomPx - bandTopPx) * i) / 23
             for (mx in marginXs) {
                 marginSamples.add(pixelReader(mx, py))
             }
         }
-        if (marginSamples.isEmpty()) return null
+        if (marginSamples.isEmpty()) {
+            return failProbe(MediaProbeRejectReason.MEAS_CANVAS_UNSTABLE)
+        }
         var bestCanvasRgb = marginSamples[0]
         var bestCount = 0
         for (cand in marginSamples) {
@@ -1523,7 +1654,8 @@ object LocalScreenOcrCapture {
             }
         }
         if (bestCount < (marginSamples.size * 3) / 4 || !isNeutralRgb(bestCanvasRgb)) {
-            return null
+            val mBucket = classifyFrameMarginBucket(widthPx, heightPx, pixelReader, null)
+            return failProbe(MediaProbeRejectReason.MEAS_CANVAS_UNSTABLE, mBucket)
         }
 
         val canvasRgb = bestCanvasRgb
@@ -1835,8 +1967,17 @@ object LocalScreenOcrCapture {
         val credibleInputTopNorm = credibleInputTopPx
             ?.takeIf { hasInputBarStructure && it > 0 }
             ?.let { ((it * 1000) / heightPx).coerceIn(780, 975) }
+        val inputBarCategory = when {
+            detectedPixelInputBarTopPx != null && ocrInputChromeTopNorm != null -> MediaProbeInputBarCategory.PIXEL_AND_OCR
+            detectedPixelInputBarTopPx != null -> MediaProbeInputBarCategory.PIXEL_ONLY
+            ocrInputChromeTopNorm != null -> MediaProbeInputBarCategory.OCR_ONLY_NO_PIXEL
+            else -> MediaProbeInputBarCategory.NONE_FALLBACK
+        }
+        val effectiveTopNormForBucket = detectedPixelInputBarTopPx?.let { toNormY(it) } ?: ocrInputChromeTopNorm
+        val inputTopBucket = classifyInputTopBucket(effectiveTopNormForBucket)
+        val marginBucket = classifyFrameMarginBucket(widthPx, heightPx, pixelReader, canvasRgb)
 
-        return BottomInputBarMeasurement(
+        val meas = BottomInputBarMeasurement(
             canvasRgb = canvasRgb,
             bandTopPx = bandTopPx,
             ocrInputChromeTopNorm = ocrInputChromeTopNorm,
@@ -1845,6 +1986,16 @@ object LocalScreenOcrCapture {
             hasInputBarStructure = hasInputBarStructure,
             credibleInputTopPx = credibleInputTopPx,
             credibleInputTopNorm = credibleInputTopNorm,
+            inputBarCategory = inputBarCategory,
+            inputTopBucket = inputTopBucket,
+            aspectBucket = aspectBucket,
+            marginBucket = marginBucket,
+        )
+        return meas to HistoryMediaBaselineProbe(
+            inputBarCategory = inputBarCategory,
+            inputTopBucket = inputTopBucket,
+            aspectBucket = aspectBucket,
+            marginBucket = marginBucket,
         )
     }
 
@@ -2125,17 +2276,20 @@ object LocalScreenOcrCapture {
         isCancelled: () -> Boolean = { false },
         precomputedInputBar: BottomInputBarMeasurement? = null,
     ): List<OcrLineBlock> {
-        if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) return blocks
-        val obs = detectHistoryMediaBoundaryObservation(
+        if (blocks.isEmpty()) return blocks
+        val (obs, probe) = detectHistoryMediaBoundaryObservationWithProbe(
             blocks = blocks,
             widthPx = widthPx,
             heightPx = heightPx,
             pixelReader = pixelReader,
             isCancelled = isCancelled,
             precomputedInputBar = precomputedInputBar,
-        ) ?: return blocks
+        )
         val out = blocks.toMutableList()
-        out[0] = out[0].copy(historyMediaBoundaryObservation = obs)
+        out[0] = out[0].copy(
+            historyMediaBoundaryObservation = obs,
+            historyMediaBaselineProbe = probe,
+        )
         return out
     }
 
@@ -2146,16 +2300,57 @@ object LocalScreenOcrCapture {
         pixelReader: (px: Int, py: Int) -> Int,
         isCancelled: () -> Boolean = { false },
         precomputedInputBar: BottomInputBarMeasurement? = null,
-    ): HistoryMediaBoundaryObservation? {
-        if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) return null
-        if (isCancelled()) return null
-        val bar = precomputedInputBar ?: measureBottomInputBarForChat(
-            blocks = blocks,
-            widthPx = widthPx,
-            heightPx = heightPx,
-            pixelReader = pixelReader,
-            isCancelled = isCancelled,
-        ) ?: return null
+    ): HistoryMediaBoundaryObservation? = detectHistoryMediaBoundaryObservationWithProbe(
+        blocks = blocks,
+        widthPx = widthPx,
+        heightPx = heightPx,
+        pixelReader = pixelReader,
+        isCancelled = isCancelled,
+        precomputedInputBar = precomputedInputBar,
+    ).first
+
+    internal fun detectHistoryMediaBoundaryObservationWithProbe(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        isCancelled: () -> Boolean = { false },
+        precomputedInputBar: BottomInputBarMeasurement? = null,
+    ): Pair<HistoryMediaBoundaryObservation?, HistoryMediaBaselineProbe> {
+        val aspectBucket = classifyFrameAspectBucket(widthPx, heightPx)
+        if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) {
+            return null to HistoryMediaBaselineProbe(
+                stage = MediaProbeStage.INPUT_BAR_MEASURE,
+                reason = MediaProbeRejectReason.MEAS_INVALID_FRAME,
+                aspectBucket = aspectBucket,
+            )
+        }
+        if (isCancelled()) {
+            return null to HistoryMediaBaselineProbe(
+                stage = MediaProbeStage.INPUT_BAR_MEASURE,
+                reason = MediaProbeRejectReason.MEAS_CANCELLED,
+                aspectBucket = aspectBucket,
+            )
+        }
+        val (bar, measProbe) = if (precomputedInputBar != null) {
+            precomputedInputBar to HistoryMediaBaselineProbe(
+                inputBarCategory = precomputedInputBar.inputBarCategory,
+                inputTopBucket = precomputedInputBar.inputTopBucket,
+                aspectBucket = precomputedInputBar.aspectBucket,
+                marginBucket = precomputedInputBar.marginBucket,
+            )
+        } else {
+            measureBottomInputBarWithProbe(
+                blocks = blocks,
+                widthPx = widthPx,
+                heightPx = heightPx,
+                pixelReader = pixelReader,
+                isCancelled = isCancelled,
+            )
+        }
+        if (bar == null) {
+            return null to measProbe
+        }
 
         fun rgbDist(c1: Int, c2: Int): Int {
             val r = abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF))
@@ -2194,7 +2389,12 @@ object LocalScreenOcrCapture {
             ?: 885
         val maxBubbleNorm = minOf(955, effectiveInputChromeTopNorm - 2)
         val bandBottomNorm = minOf(960, effectiveInputChromeTopNorm - 2)
-        if (bandBottomNorm <= bandTopNorm + 80) return null
+        if (bandBottomNorm <= bandTopNorm + 80) {
+            return null to measProbe.copy(
+                stage = MediaProbeStage.INPUT_BAR_MEASURE,
+                reason = MediaProbeRejectReason.MEAS_BAND_TOO_SMALL,
+            )
+        }
         val bandBottomPx = fromNormY(bandBottomNorm)
 
         fun rowNonCanvasFraction(
@@ -2241,11 +2441,21 @@ object LocalScreenOcrCapture {
         val xScanEnd = fromNormX(795)
         val gridCols = ((xScanEnd - xScanStart) / stepX) + 1
         val gridRows = ((bandBottomPx - bandTopPx) / stepY) + 1
-        if (gridCols < 4 || gridRows < 4) return null
+        if (gridCols < 4 || gridRows < 4) {
+            return null to measProbe.copy(
+                stage = MediaProbeStage.INPUT_BAR_MEASURE,
+                reason = MediaProbeRejectReason.MEAS_BAND_TOO_SMALL,
+            )
+        }
 
         val nonCanvasGrid = BooleanArray(gridRows * gridCols)
         for (r in 0 until gridRows) {
-            if (r % 16 == 0 && isCancelled()) return null
+            if (r % 16 == 0 && isCancelled()) {
+                return null to measProbe.copy(
+                    stage = MediaProbeStage.INPUT_BAR_MEASURE,
+                    reason = MediaProbeRejectReason.MEAS_CANCELLED,
+                )
+            }
             val py = (bandTopPx + r * stepY).coerceAtMost(bandBottomPx)
             val rowOff = r * gridCols
             for (c in 0 until gridCols) {
@@ -2265,6 +2475,8 @@ object LocalScreenOcrCapture {
         val visited = BooleanArray(gridRows * gridCols)
         val rawComponents = ArrayList<CoarseBox>()
         val queue = IntArray(gridRows * gridCols)
+        var sawOutOfLaneWideOrShifted = false
+        var sawSmallComponent = false
 
         for (sr in 0 until gridRows) {
             for (sc in 0 until gridCols) {
@@ -2312,6 +2524,10 @@ object LocalScreenOcrCapture {
                 val rn = toNormX(cRight)
                 if (ln in 85..285 && rn <= 800 && (rn - ln) >= 100) {
                     rawComponents.add(CoarseBox(cLeft, cTop, cRight, cBottom, count))
+                } else if ((rn - ln) >= 100) {
+                    sawOutOfLaneWideOrShifted = true
+                } else {
+                    sawSmallComponent = true
                 }
             }
         }
@@ -2491,11 +2707,35 @@ object LocalScreenOcrCapture {
         val minMediaWidthPx = max(40, (widthPx * 120) / 1000)
         val maxExpandY = max(120, (heightPx * 12) / 100)
         val maxExpandX = max(16, widthPx / 50)
+        var bestRejectDepth = 0
+        var bestRejectStage = MediaProbeStage.COARSE_COMPONENT
+        var bestRejectReason = when {
+            mergedBoxes.isNotEmpty() -> MediaProbeRejectReason.COARSE_TOO_SMALL
+            sawOutOfLaneWideOrShifted -> MediaProbeRejectReason.COARSE_OUT_OF_LANE
+            sawSmallComponent -> MediaProbeRejectReason.COARSE_TOO_SMALL
+            else -> MediaProbeRejectReason.NO_COARSE_COMPONENT
+        }
+        fun recordCandidateReject(depth: Int, stage: MediaProbeStage, reason: MediaProbeRejectReason) {
+            if (depth > bestRejectDepth) {
+                bestRejectDepth = depth
+                bestRejectStage = stage
+                bestRejectReason = reason
+            }
+        }
 
         for (coarse in mergedBoxes) {
-            if (isCancelled()) return null
-            if ((coarse.bottom - coarse.top + 1) < minMediaHeightPx / 2) continue
-            if ((coarse.right - coarse.left + 1) < minMediaWidthPx / 2) continue
+            if (isCancelled()) {
+                return null to measProbe.copy(
+                    stage = MediaProbeStage.INPUT_BAR_MEASURE,
+                    reason = MediaProbeRejectReason.MEAS_CANCELLED,
+                )
+            }
+            if ((coarse.bottom - coarse.top + 1) < minMediaHeightPx / 2 ||
+                (coarse.right - coarse.left + 1) < minMediaWidthPx / 2
+            ) {
+                recordCandidateReject(1, MediaProbeStage.COARSE_COMPONENT, MediaProbeRejectReason.COARSE_TOO_SMALL)
+                continue
+            }
 
             // Outward contour expansion up to clean background boundary, then 1px trim
             var refinedTop = coarse.top
@@ -2518,7 +2758,10 @@ object LocalScreenOcrCapture {
                         break
                     }
                 }
-                if (foundTop < 0) continue
+                if (foundTop < 0) {
+                    recordCandidateReject(2, MediaProbeStage.MEDIA_BOUNDS_OR_CLIP, MediaProbeRejectReason.CONTOUR_TRIM_FAILED)
+                    continue
+                }
                 refinedTop = foundTop
             }
 
@@ -2542,10 +2785,16 @@ object LocalScreenOcrCapture {
                         break
                     }
                 }
-                if (foundBot <= refinedTop) continue
+                if (foundBot <= refinedTop) {
+                    recordCandidateReject(2, MediaProbeStage.MEDIA_BOUNDS_OR_CLIP, MediaProbeRejectReason.CONTOUR_TRIM_FAILED)
+                    continue
+                }
                 refinedBottom = foundBot
             }
-            if (refinedBottom <= refinedTop) continue
+            if (refinedBottom <= refinedTop) {
+                recordCandidateReject(2, MediaProbeStage.MEDIA_BOUNDS_OR_CLIP, MediaProbeRejectReason.CONTOUR_TRIM_FAILED)
+                continue
+            }
 
             var refinedLeft = coarse.left
             var missLeft = 0
@@ -2567,7 +2816,10 @@ object LocalScreenOcrCapture {
                         break
                     }
                 }
-                if (foundLeft < 0) continue
+                if (foundLeft < 0) {
+                    recordCandidateReject(2, MediaProbeStage.MEDIA_BOUNDS_OR_CLIP, MediaProbeRejectReason.CONTOUR_TRIM_FAILED)
+                    continue
+                }
                 refinedLeft = foundLeft
             }
 
@@ -2591,14 +2843,23 @@ object LocalScreenOcrCapture {
                         break
                     }
                 }
-                if (foundRight <= refinedLeft) continue
+                if (foundRight <= refinedLeft) {
+                    recordCandidateReject(2, MediaProbeStage.MEDIA_BOUNDS_OR_CLIP, MediaProbeRejectReason.CONTOUR_TRIM_FAILED)
+                    continue
+                }
                 refinedRight = foundRight
             }
-            if (refinedRight <= refinedLeft) continue
+            if (refinedRight <= refinedLeft) {
+                recordCandidateReject(2, MediaProbeStage.MEDIA_BOUNDS_OR_CLIP, MediaProbeRejectReason.CONTOUR_TRIM_FAILED)
+                continue
+            }
 
             val mW = refinedRight - refinedLeft + 1
             val mH = refinedBottom - refinedTop + 1
-            if (mW < minMediaWidthPx || mH < minMediaHeightPx) continue
+            if (mW < minMediaWidthPx || mH < minMediaHeightPx) {
+                recordCandidateReject(3, MediaProbeStage.MEDIA_BOUNDS_OR_CLIP, MediaProbeRejectReason.MEDIA_TOO_SMALL)
+                continue
+            }
 
             val mediaNorm = intArrayOf(
                 toNormX(refinedLeft),
@@ -2606,24 +2867,50 @@ object LocalScreenOcrCapture {
                 toNormX(refinedRight + 1),
                 toNormY(refinedBottom + 1),
             )
-            if (mediaNorm[0] !in 105..265 || mediaNorm[2] > 780) continue
-            if ((mediaNorm[2] - mediaNorm[0]) < 135 || (mediaNorm[3] - mediaNorm[1]) < 80) continue
-            if (mediaNorm[1] < bandTopNorm + 2 || mediaNorm[3] > maxBubbleNorm) continue
+            if (mediaNorm[0] !in 105..265 || mediaNorm[2] > 780 ||
+                (mediaNorm[2] - mediaNorm[0]) < 135 || (mediaNorm[3] - mediaNorm[1]) < 80
+            ) {
+                recordCandidateReject(4, MediaProbeStage.MEDIA_STRUCTURE, MediaProbeRejectReason.MEDIA_NORM_BOUNDS_OUT)
+                continue
+            }
+            if (mediaNorm[1] < bandTopNorm + 2 || mediaNorm[3] > maxBubbleNorm) {
+                recordCandidateReject(5, MediaProbeStage.MEDIA_BOUNDS_OR_CLIP, MediaProbeRejectReason.TRUNCATED_BAND_OR_INPUT_BAR)
+                continue
+            }
 
             // Verify clean canvas borders above and below media (unclipped)
             val borderOff1 = max(4, heightPx / 450)
             val borderOff2 = max(8, heightPx / 250)
-            if (refinedTop < borderOff2 || refinedBottom > heightPx - borderOff2 - 1) continue
-            if (rowNonCanvasFraction(refinedTop - borderOff1, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f) continue
-            if (rowNonCanvasFraction(refinedTop - borderOff2, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f) continue
-            if (rowNonCanvasFraction(refinedBottom + borderOff1, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f) continue
-            if (rowNonCanvasFraction(refinedBottom + borderOff2, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f) continue
+            if (refinedTop < borderOff2 || refinedBottom > heightPx - borderOff2 - 1) {
+                recordCandidateReject(6, MediaProbeStage.MEDIA_BOUNDS_OR_CLIP, MediaProbeRejectReason.TRUNCATED_FRAME_EDGE)
+                continue
+            }
+            if (rowNonCanvasFraction(refinedTop - borderOff1, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f ||
+                rowNonCanvasFraction(refinedTop - borderOff2, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f ||
+                rowNonCanvasFraction(refinedBottom + borderOff1, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f ||
+                rowNonCanvasFraction(refinedBottom + borderOff2, refinedLeft, refinedRight, 13, insetPct = 5) > 0.15f
+            ) {
+                val hitsBandEdge = refinedTop <= bandTopPx + borderOff2 || refinedBottom >= bandBottomPx - borderOff2
+                recordCandidateReject(
+                    7,
+                    MediaProbeStage.MEDIA_BOUNDS_OR_CLIP,
+                    if (hitsBandEdge) {
+                        MediaProbeRejectReason.TRUNCATED_BAND_OR_INPUT_BAR
+                    } else {
+                        MediaProbeRejectReason.CLIPPED_ABOVE_OR_BELOW_DIRTY
+                    },
+                )
+                continue
+            }
 
             // Verify right side of media row is clean canvas
             val rightCheckXs = listOf(550, 650, 750, 850, 950)
                 .map { fromNormX(it) }
                 .filter { it >= refinedRight + max(12, widthPx / 80) && it <= widthPx - 12 }
-            if (rightCheckXs.isEmpty()) continue
+            if (rightCheckXs.isEmpty()) {
+                recordCandidateReject(8, MediaProbeStage.MEDIA_STRUCTURE, MediaProbeRejectReason.MEDIA_RIGHT_NOT_CANVAS)
+                continue
+            }
             var rightCanvasHits = 0
             var rightTotalChecks = 0
             for (i in 0 until 7) {
@@ -2633,7 +2920,10 @@ object LocalScreenOcrCapture {
                     if (isCanvas(pixelReader(rx, py))) rightCanvasHits++
                 }
             }
-            if (rightCanvasHits * 10 < rightTotalChecks * 9) continue
+            if (rightCanvasHits * 10 < rightTotalChecks * 9) {
+                recordCandidateReject(8, MediaProbeStage.MEDIA_STRUCTURE, MediaProbeRejectReason.MEDIA_RIGHT_NOT_CANVAS)
+                continue
+            }
 
             // Verify interior & inner-edge structure (tolerant of light interior texture / white blocks)
             var interiorNonCanvas = 0
@@ -2644,7 +2934,10 @@ object LocalScreenOcrCapture {
                     if (!isCanvas(pixelReader(px, py))) interiorNonCanvas++
                 }
             }
-            if (interiorNonCanvas < 16) continue // >= 25% of 64 interior points
+            if (interiorNonCanvas < 16) {
+                recordCandidateReject(9, MediaProbeStage.MEDIA_STRUCTURE, MediaProbeRejectReason.MEDIA_INTERIOR_OR_EDGE_WEAK)
+                continue // >= 25% of 64 interior points
+            }
 
             val edgeInsetX1 = max(2, minOf(3, mW / 60))
             val edgeInsetX2 = max(3, minOf(5, mW / 40))
@@ -2674,18 +2967,30 @@ object LocalScreenOcrCapture {
             val innerEdgeTotal = topEdgeHits + botEdgeHits + leftEdgeHits + rightEdgeHits
             val perimeterOk = innerEdgeTotal >= 18 ||
                 (topEdgeHits >= 4 && botEdgeHits >= 4 && leftEdgeHits >= 5 && rightEdgeHits >= 5)
-            if (!perimeterOk) continue
+            if (!perimeterOk) {
+                recordCandidateReject(9, MediaProbeStage.MEDIA_STRUCTURE, MediaProbeRejectReason.MEDIA_INTERIOR_OR_EDGE_WEAK)
+                continue
+            }
 
-            if (overlapsAnyMessageOcr(mediaNorm)) continue
+            if (overlapsAnyMessageOcr(mediaNorm)) {
+                recordCandidateReject(10, MediaProbeStage.MEDIA_OCR_OVERLAP, MediaProbeRejectReason.MEDIA_OCR_OVERLAP)
+                continue
+            }
 
             // Detect paired independent square left avatar aligned with media top
             val minGapPx = max(8, widthPx / 100)
             val axSearchStart = max(4, fromNormX(10))
             val axSearchEnd = refinedLeft - minGapPx
-            if (axSearchEnd <= axSearchStart + max(16, (widthPx * 5) / 100)) continue
+            if (axSearchEnd <= axSearchStart + max(16, (widthPx * 5) / 100)) {
+                recordCandidateReject(11, MediaProbeStage.AVATAR_SEARCH, MediaProbeRejectReason.AVATAR_MISSING)
+                continue
+            }
             val aySearchStart = max(bandTopPx, refinedTop - max(12, (heightPx * 8) / 1000))
             val aySearchEnd = minOf(refinedBottom, refinedTop + (widthPx * 220) / 1000)
-            if (aySearchEnd <= aySearchStart + 16) continue
+            if (aySearchEnd <= aySearchStart + 16) {
+                recordCandidateReject(11, MediaProbeStage.AVATAR_SEARCH, MediaProbeRejectReason.AVATAR_MISSING)
+                continue
+            }
 
             val aStep = max(2, widthPx / 260)
             var aCoarseLeft = Int.MAX_VALUE
@@ -2706,7 +3011,10 @@ object LocalScreenOcrCapture {
                 }
                 ay += aStep
             }
-            if (aCoarseLeft > aCoarseRight || aCoarseTop > aCoarseBottom) continue
+            if (aCoarseLeft > aCoarseRight || aCoarseTop > aCoarseBottom) {
+                recordCandidateReject(11, MediaProbeStage.AVATAR_SEARCH, MediaProbeRejectReason.AVATAR_MISSING)
+                continue
+            }
 
             var aTop = aCoarseTop
             for (ry in max(0, aCoarseTop - aStep)..minOf(aCoarseBottom, aCoarseTop + aStep)) {
@@ -2741,10 +3049,14 @@ object LocalScreenOcrCapture {
             val aH = aBottom - aTop + 1
             val minAvatarPx = max(16, (widthPx * 50) / 1000)
             val maxAvatarPx = (widthPx * 180) / 1000
-            if (aW !in minAvatarPx..maxAvatarPx || aH !in minAvatarPx..maxAvatarPx) continue
-            if (abs(aW - aH) > max(6, (maxOf(aW, aH) * 18) / 100)) continue
-            if (mH < (aH * 12) / 10) continue
-            if (abs(aTop - refinedTop) > max(6, (aH * 14) / 100)) continue
+            if (aW !in minAvatarPx..maxAvatarPx || aH !in minAvatarPx..maxAvatarPx ||
+                abs(aW - aH) > max(6, (maxOf(aW, aH) * 18) / 100) ||
+                mH < (aH * 12) / 10 ||
+                abs(aTop - refinedTop) > max(6, (aH * 14) / 100)
+            ) {
+                recordCandidateReject(12, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_SHAPE_OR_ALIGN)
+                continue
+            }
 
             val avatarNorm = intArrayOf(
                 toNormX(aLeft),
@@ -2752,19 +3064,38 @@ object LocalScreenOcrCapture {
                 toNormX(aRight + 1),
                 toNormY(aBottom + 1),
             )
-            if (avatarNorm[0] !in 8..95 || avatarNorm[2] > 210) continue
-            if (overlapsAnyMessageOcr(avatarNorm)) continue
+            if (avatarNorm[0] !in 8..95 || avatarNorm[2] > 210) {
+                recordCandidateReject(12, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_SHAPE_OR_ALIGN)
+                continue
+            }
+            if (overlapsAnyMessageOcr(avatarNorm)) {
+                recordCandidateReject(13, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_OVERLAP)
+                continue
+            }
 
             // Check avatar isolation: left, right gap to media, above, and below down to mediaBottom
-            if (aLeft < 4 || aTop < 8) continue
+            if (aLeft < 4 || aTop < 8) {
+                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                continue
+            }
             val leftGapX = max(1, aLeft - 4)
-            if (colNonCanvasFraction(leftGapX, aTop, aBottom, 7) > 0.15f) continue
-            if (rowNonCanvasFraction(aTop - 4, aLeft, aRight, 7) > 0.15f) continue
+            if (colNonCanvasFraction(leftGapX, aTop, aBottom, 7) > 0.15f ||
+                rowNonCanvasFraction(aTop - 4, aLeft, aRight, 7) > 0.15f
+            ) {
+                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                continue
+            }
 
             val gapWidth = refinedLeft - aRight - 1
-            if (gapWidth < minGapPx) continue
+            if (gapWidth < minGapPx) {
+                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                continue
+            }
             val gapMidX = (aRight + 1 + refinedLeft - 1) / 2
-            if (colNonCanvasFraction(gapMidX, aTop, aBottom, 7) > 0.12f) continue
+            if (colNonCanvasFraction(gapMidX, aTop, aBottom, 7) > 0.12f) {
+                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                continue
+            }
 
             // Space below avatar and left of media must be neutral canvas
             val belowAvatarStart = aBottom + 4
@@ -2779,7 +3110,10 @@ object LocalScreenOcrCapture {
                         if (!isCanvas(pixelReader(px, py))) belowNonCanvas++
                     }
                 }
-                if (belowTotal > 0 && belowNonCanvas * 10 > belowTotal) continue
+                if (belowTotal > 0 && belowNonCanvas * 10 > belowTotal) {
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                    continue
+                }
             }
 
             // Avatar interior fill check
@@ -2791,7 +3125,10 @@ object LocalScreenOcrCapture {
                     if (!isCanvas(pixelReader(px, py))) avatarNonCanvas++
                 }
             }
-            if (avatarNonCanvas < 14) continue // >= ~39% of 36 samples
+            if (avatarNonCanvas < 14) {
+                recordCandidateReject(14, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+                continue // >= ~39% of 36 samples
+            }
 
             validCandidates.add(
                 ValidCandidate(
@@ -2803,7 +3140,18 @@ object LocalScreenOcrCapture {
             )
         }
 
+        val noValidCandidateBucket = when (mergedBoxes.size) {
+            0 -> MediaProbeCandidateBucket.ZERO
+            1 -> MediaProbeCandidateBucket.COARSE_1_VALID_0
+            else -> MediaProbeCandidateBucket.COARSE_2_PLUS_VALID_0
+        }
+
         if (validCandidates.isEmpty()) {
+            val probe = measProbe.copy(
+                stage = bestRejectStage,
+                reason = bestRejectReason,
+                candidateBucket = noValidCandidateBucket,
+            )
             return HistoryMediaBoundaryObservation(
                 status = HistoryMediaBoundaryStatus.NONE,
                 candidateCount = 0,
@@ -2820,9 +3168,15 @@ object LocalScreenOcrCapture {
                 hasInputBarStructure = hasInputBarStructure,
                 inputBarTopPx = bar.credibleInputTopPx ?: 0,
                 rejectReasonCode = "NO_MEDIA_CANDIDATE",
-            )
+                baselineProbe = probe,
+            ) to probe
         }
         if (validCandidates.size > 1) {
+            val probe = measProbe.copy(
+                stage = MediaProbeStage.MULTI_CANDIDATE,
+                reason = MediaProbeRejectReason.MULTI_CANDIDATE,
+                candidateBucket = MediaProbeCandidateBucket.VALID_2_PLUS,
+            )
             return HistoryMediaBoundaryObservation(
                 status = HistoryMediaBoundaryStatus.DUPLICATE_OR_AMBIGUOUS,
                 candidateCount = validCandidates.size,
@@ -2839,7 +3193,8 @@ object LocalScreenOcrCapture {
                 hasInputBarStructure = hasInputBarStructure,
                 inputBarTopPx = bar.credibleInputTopPx ?: 0,
                 rejectReasonCode = "DUPLICATE_MEDIA",
-            )
+                baselineProbe = probe,
+            ) to probe
         }
 
         val unique = validCandidates[0]
@@ -3131,7 +3486,12 @@ object LocalScreenOcrCapture {
         }
 
         val firstHit = if (!hasInputBarStructure || inputBarTopPx <= mBottom + 2) null else findFirstUncoveredHit(coveredRects)
-        if (firstHit != null && firstHit.first == -1) return null
+        if (firstHit != null && firstHit.first == -1) {
+            return null to measProbe.copy(
+                stage = MediaProbeStage.INPUT_BAR_MEASURE,
+                reason = MediaProbeRejectReason.MEAS_CANCELLED,
+            )
+        }
 
         var trailingRowObs: TrailingHistoryRowObservation? = null
         var matchedTrailingOcrBlock: OcrLineBlock? = null
@@ -3716,6 +4076,11 @@ object LocalScreenOcrCapture {
             mdSamples[mdIdx++] = pixelReader((mRight - mdInX).coerceAtLeast(mLeft), vy)
         }
 
+        val finalProbe = measProbe.copy(
+            stage = if (hasNeutralBottomWhitespace) MediaProbeStage.NONE else MediaProbeStage.TRAILING_OR_BOTTOM,
+            reason = if (hasNeutralBottomWhitespace) MediaProbeRejectReason.NONE else MediaProbeRejectReason.TRAILING_OR_BOTTOM,
+            candidateBucket = MediaProbeCandidateBucket.VALID_1,
+        )
         return HistoryMediaBoundaryObservation(
             status = HistoryMediaBoundaryStatus.UNIQUE_COMPLETE,
             candidateCount = 1,
@@ -3734,6 +4099,7 @@ object LocalScreenOcrCapture {
             rejectReasonCode = rejectReasonCode,
             avatarInnerSamples = avSamples,
             mediaInnerSamples = mdSamples,
-        )
+            baselineProbe = finalProbe,
+        ) to finalProbe
     }
 }
