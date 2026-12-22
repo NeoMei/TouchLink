@@ -507,6 +507,70 @@ object LocalScreenOcrCapture {
                                         }
                                     }
 
+                                    val exactProbeCache = HashMap<String, WeChatChatBackfillVerifier.ProfileStripReadOutcome>()
+                                    fun readExactStrip(
+                                        stripBounds: IntArray,
+                                        menuBudgetRemaining: (() -> Boolean)? = null,
+                                        onMenuBudgetConsume: (() -> Unit)? = null,
+                                    ): WeChatChatBackfillVerifier.ProfileStripReadOutcome {
+                                        if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                            hitDeadline = true
+                                            return WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                        }
+                                        val cacheKey = if (stripBounds.size == 4) {
+                                            "${stripBounds[0]},${stripBounds[1]},${stripBounds[2]},${stripBounds[3]}"
+                                        } else {
+                                            null
+                                        }
+                                        if (cacheKey != null) {
+                                            exactProbeCache[cacheKey]?.let { return it }
+                                        }
+                                        if (menuBudgetRemaining != null && !menuBudgetRemaining()) {
+                                            return WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                                                interrupted = true,
+                                                budgetExhausted = true,
+                                            )
+                                        }
+                                        if (remainingLines <= 0) {
+                                            skippedForBudget = true
+                                            return WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                                                interrupted = true,
+                                                budgetExhausted = true,
+                                            )
+                                        }
+                                        remainingLines--
+                                        onMenuBudgetConsume?.invoke()
+                                        val callResult = runCatching {
+                                            openedVerifier.recognizeLineExact(
+                                                widthPx = widthPx,
+                                                heightPx = heightPx,
+                                                pixelReader = pixelReader,
+                                                boundsNorm = stripBounds,
+                                            )
+                                        }
+                                        return if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                            hitDeadline = true
+                                            WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                        } else if (callResult.isFailure) {
+                                            WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                        } else {
+                                            val sec = callResult.getOrNull()
+                                            val outcome = WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                                                result = sec?.let {
+                                                    SecondaryLineResult(
+                                                        text = it.text.trim(),
+                                                        confidence = sanitizeOcrConfidence(it.confidence),
+                                                    )
+                                                },
+                                                interrupted = false,
+                                            )
+                                            if (cacheKey != null) {
+                                                exactProbeCache[cacheKey] = outcome
+                                            }
+                                            outcome
+                                        }
+                                    }
+
                                     fun runProfileRecheck(currentBlocks: List<OcrLineBlock>): List<OcrLineBlock> {
                                         val segmentedOutput = assignBubbleContainersFromSampler(
                                             blocks = currentBlocks,
@@ -514,35 +578,8 @@ object LocalScreenOcrCapture {
                                             heightPx = heightPx,
                                             pixelReader = pixelReader,
                                         )
-                                        var remainingProfileProbes = PpOcrV4Codec.MAX_SECOND_PASS_LINES
-                                        fun probeExactStrip(stripBounds: IntArray): WeChatChatBackfillVerifier.ProfileStripReadOutcome {
-                                            if (aborted.get() || System.nanoTime() >= deadlineNs || remainingProfileProbes <= 0) {
-                                                return WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
-                                            }
-                                            remainingProfileProbes--
-                                            val callResult = runCatching {
-                                                openedVerifier.recognizeLineExact(
-                                                    widthPx = widthPx,
-                                                    heightPx = heightPx,
-                                                    pixelReader = pixelReader,
-                                                    boundsNorm = stripBounds,
-                                                )
-                                            }
-                                            return if (aborted.get() || System.nanoTime() >= deadlineNs || callResult.isFailure) {
-                                                WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
-                                            } else {
-                                                val sec = callResult.getOrNull()
-                                                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
-                                                    result = sec?.let {
-                                                        SecondaryLineResult(
-                                                            text = it.text.trim(),
-                                                            confidence = sanitizeOcrConfidence(it.confidence),
-                                                        )
-                                                    },
-                                                    interrupted = false,
-                                                )
-                                            }
-                                        }
+                                        fun probeExactStrip(stripBounds: IntArray): WeChatChatBackfillVerifier.ProfileStripReadOutcome =
+                                            readExactStrip(stripBounds)
                                         val idRechecked = WeChatChatBackfillVerifier.recheckProfileId(
                                             blocks = segmentedOutput,
                                             widthPx = widthPx,
@@ -550,7 +587,7 @@ object LocalScreenOcrCapture {
                                             pixelReader = pixelReader,
                                             readStrip = ::probeExactStrip,
                                         )
-                                        return if (!aborted.get() && System.nanoTime() < deadlineNs) {
+                                        return if (!aborted.get() && !hitDeadline && System.nanoTime() < deadlineNs && remainingLines > 0) {
                                             WeChatChatBackfillVerifier.recheckProfileTitle(
                                                 blocks = idRechecked,
                                                 widthPx = widthPx,
@@ -568,7 +605,9 @@ object LocalScreenOcrCapture {
                                         output = synchronized(partialLock) { partialBlocks.toList() }
                                         if (runBubbleAndProfileRecheck &&
                                             !aborted.get() &&
+                                            !hitDeadline &&
                                             System.nanoTime() < deadlineNs &&
+                                            remainingLines > 0 &&
                                             shouldConsiderProfileRecheck(output, widthPx, heightPx, pixelReader)
                                         ) {
                                             output = runProfileRecheck(output)
@@ -582,11 +621,14 @@ object LocalScreenOcrCapture {
                                         }
                                         runSecondPassLineIndices(priorityIndices, partialBlocks, syncStepB = false)
                                         output = synchronized(partialLock) { partialBlocks.toList() }
+                                        var profileRecheckAttempted = false
+                                        var meMenuConfirmed = false
                                         if (!aborted.get() && !hitDeadline) {
                                             if (runBubbleAndProfileRecheck &&
                                                 shouldConsiderProfileRecheck(output, widthPx, heightPx, pixelReader)
                                             ) {
                                                 if (System.nanoTime() < deadlineNs && remainingLines > 0) {
+                                                    profileRecheckAttempted = true
                                                     output = WeChatChatBackfillVerifier.attachMenuRegionRecheckState(
                                                         runProfileRecheck(output),
                                                         WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT,
@@ -614,50 +656,21 @@ object LocalScreenOcrCapture {
                                                     pixelReader = pixelReader,
                                                 )
                                                 if (skipReason != null) {
+                                                    if (skipReason == WeChatChatBackfillVerifier.MeMenuRegionRecheckState.ALREADY_COMPLETE) {
+                                                        meMenuConfirmed = true
+                                                    }
                                                     output = WeChatChatBackfillVerifier.attachMenuRegionRecheckState(output, skipReason)
                                                     synchronized(partialLock) {
                                                         completedStepBBlocks = output
                                                     }
                                                 } else if (System.nanoTime() < deadlineNs && remainingLines > 0) {
                                                     var remainingMenuProbes = 12
-                                                    fun probeMenuStrip(stripBounds: IntArray): WeChatChatBackfillVerifier.ProfileStripReadOutcome {
-                                                        if (aborted.get() || System.nanoTime() >= deadlineNs) {
-                                                            hitDeadline = true
-                                                            return WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
-                                                        }
-                                                        if (remainingMenuProbes <= 0) {
-                                                            return WeChatChatBackfillVerifier.ProfileStripReadOutcome(
-                                                                interrupted = true,
-                                                                budgetExhausted = true,
-                                                            )
-                                                        }
-                                                        remainingMenuProbes--
-                                                        val callResult = runCatching {
-                                                            openedVerifier.recognizeLineExact(
-                                                                widthPx = widthPx,
-                                                                heightPx = heightPx,
-                                                                pixelReader = pixelReader,
-                                                                boundsNorm = stripBounds,
-                                                            )
-                                                        }
-                                                        return if (aborted.get() || System.nanoTime() >= deadlineNs) {
-                                                            hitDeadline = true
-                                                            WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
-                                                        } else if (callResult.isFailure) {
-                                                            WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
-                                                        } else {
-                                                            val sec = callResult.getOrNull()
-                                                            WeChatChatBackfillVerifier.ProfileStripReadOutcome(
-                                                                result = sec?.let {
-                                                                    SecondaryLineResult(
-                                                                        text = it.text.trim(),
-                                                                        confidence = sanitizeOcrConfidence(it.confidence),
-                                                                    )
-                                                                },
-                                                                interrupted = false,
-                                                            )
-                                                        }
-                                                    }
+                                                    fun probeMenuStrip(stripBounds: IntArray): WeChatChatBackfillVerifier.ProfileStripReadOutcome =
+                                                        readExactStrip(
+                                                            stripBounds = stripBounds,
+                                                            menuBudgetRemaining = { remainingMenuProbes > 0 },
+                                                            onMenuBudgetConsume = { remainingMenuProbes-- },
+                                                        )
                                                     output = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
                                                         blocks = output,
                                                         widthPx = widthPx,
@@ -665,6 +678,9 @@ object LocalScreenOcrCapture {
                                                         pixelReader = pixelReader,
                                                         readStrip = ::probeMenuStrip,
                                                     )
+                                                    if (WeChatChatBackfillVerifier.meMenuRows(output).isNotEmpty()) {
+                                                        meMenuConfirmed = true
+                                                    }
                                                     synchronized(partialLock) {
                                                         completedStepBBlocks = output
                                                     }
@@ -688,9 +704,48 @@ object LocalScreenOcrCapture {
                                             }
                                         }
                                         if (!aborted.get() && !hitDeadline && deferredIndices.isNotEmpty()) {
+                                            val preStepCBlocks = output
                                             val stepCMutable = output.toMutableList()
                                             runSecondPassLineIndices(deferredIndices, stepCMutable, syncStepB = true)
                                             output = stepCMutable.toList()
+                                            val newlyObtainedProfileActionEvidence = !aborted.get() &&
+                                                !hitDeadline &&
+                                                runBubbleAndProfileRecheck &&
+                                                !profileRecheckAttempted &&
+                                                !meMenuConfirmed &&
+                                                WeChatChatBackfillVerifier.meMenuRows(output).isEmpty() &&
+                                                deferredIndices.any { idx ->
+                                                    idx < preStepCBlocks.size &&
+                                                        idx < output.size &&
+                                                        !WeChatChatBackfillVerifier.isHighConfidenceProfileActionBlock(preStepCBlocks[idx]) &&
+                                                        WeChatChatBackfillVerifier.isHighConfidenceProfileActionBlock(output[idx])
+                                                }
+                                            if (newlyObtainedProfileActionEvidence &&
+                                                shouldConsiderProfileRecheck(output, widthPx, heightPx, pixelReader)
+                                            ) {
+                                                if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                                    hitDeadline = true
+                                                } else if (remainingLines <= 0) {
+                                                    skippedForBudget = true
+                                                } else {
+                                                    profileRecheckAttempted = true
+                                                    val rechecked = runProfileRecheck(output)
+                                                    val currentMenuState = WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(
+                                                        rechecked,
+                                                        debugBuild = true,
+                                                    )
+                                                    output = if (rechecked.none { it.menuRegionRecheckState.isNotEmpty() } ||
+                                                        currentMenuState == WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_LABEL_MISSING
+                                                    ) {
+                                                        WeChatChatBackfillVerifier.attachMenuRegionRecheckState(
+                                                            rechecked,
+                                                            WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT,
+                                                        )
+                                                    } else {
+                                                        rechecked
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                     diagState = when {

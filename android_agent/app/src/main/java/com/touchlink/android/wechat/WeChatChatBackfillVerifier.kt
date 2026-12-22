@@ -541,6 +541,9 @@ object WeChatChatBackfillVerifier {
         return foldedPrimary == foldedSecondary
     }
 
+    internal fun isHighConfidenceProfileActionBlock(block: OcrLineBlock): Boolean =
+        resolveHighConfidenceLayoutText(block, PROFILE_ACTION_LANDMARKS) != null
+
     internal fun isSecondPassPriorityLandmark(block: OcrLineBlock): Boolean {
         val txt = block.text.trim()
         if (txt in ME_TAB_LANDMARKS || txt in HOME_TAB_SLOTS || txt in PROFILE_ACTION_LANDMARKS) {
