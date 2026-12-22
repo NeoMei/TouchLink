@@ -323,7 +323,47 @@ data class OcrLineBlock(
     internal val secondPassDiagState: String = "",
     internal val historyMediaBoundaryObservation: HistoryMediaBoundaryObservation? = null,
     internal val historyMediaBaselineProbe: HistoryMediaBaselineProbe? = null,
-)
+) {
+    // Preserve 17-arg Java call sites used by external acceptance probes.
+    constructor(
+        text: String,
+        boundsNorm: IntArray,
+        confidence: Float,
+        bubbleId: String,
+        bubbleBoundsNorm: IntArray?,
+        hasBubbleContainerProof: Boolean,
+        secondaryText: String,
+        secondaryConfidence: Float,
+        recheckedMeId: String,
+        recheckedProfileId: String,
+        recheckedProfileTitle: String,
+        profileTitleRecheckState: String,
+        recheckedMeMenuLandmark: String,
+        menuRegionRecheckState: String,
+        secondPassDiagState: String,
+        historyMediaBoundaryObservation: HistoryMediaBoundaryObservation?,
+        historyMediaBaselineProbe: HistoryMediaBaselineProbe?,
+    ) : this(
+        text = text,
+        boundsNorm = boundsNorm,
+        confidence = confidence,
+        bubbleId = bubbleId,
+        bubbleBoundsNorm = bubbleBoundsNorm,
+        hasBubbleContainerProof = hasBubbleContainerProof,
+        secondaryText = secondaryText,
+        secondaryConfidence = secondaryConfidence,
+        recheckedMeId = recheckedMeId,
+        recheckedProfileId = recheckedProfileId,
+        recheckedProfileTitle = recheckedProfileTitle,
+        profileTitleRecheckState = profileTitleRecheckState,
+        recheckedMeMenuLandmark = recheckedMeMenuLandmark,
+        menuRegionRecheckState = menuRegionRecheckState,
+        menuNonMeContextSource = "",
+        secondPassDiagState = secondPassDiagState,
+        historyMediaBoundaryObservation = historyMediaBoundaryObservation,
+        historyMediaBaselineProbe = historyMediaBaselineProbe,
+    )
+}
 
 data class ChatBackfillMessage(
     val text: String,
