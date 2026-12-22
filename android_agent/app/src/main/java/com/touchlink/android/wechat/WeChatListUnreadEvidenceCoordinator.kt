@@ -9,7 +9,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.atomic.AtomicBoolean
@@ -45,6 +47,104 @@ internal class WeChatListUnreadEvidenceCoordinator(
 ) {
 
     class UserTapToken internal constructor()
+
+    internal class UnreadReconcileExpiryScheduler(
+        private val scope: CoroutineScope,
+        private val clockMs: () -> Long = { System.currentTimeMillis() },
+        private val delayFn: suspend (Long) -> Unit = { delay(it) },
+        private val pruneIfExpired: (expectedDiag: UnreadReconcileDiagState, nowMs: Long) -> Boolean,
+        private val onExpiredCleared: () -> Unit,
+    ) {
+        private val lock = Any()
+        private var activeJob: Job? = null
+        private var activeToken: Long = 0L
+        private var activeDiag: UnreadReconcileDiagState? = null
+        private var stopped: Boolean = false
+
+        fun onDiagObserved(diag: UnreadReconcileDiagState) {
+            if (diag.kind == UnreadReconcileDiagKind.NONE || diag.expiresAtMs <= 0L) {
+                cancelCurrentTimer()
+                return
+            }
+            val nowMs = clockMs()
+            if (nowMs >= diag.expiresAtMs || nowMs < diag.recordedAtMs) {
+                cancelCurrentTimer()
+                val shouldPrune = synchronized(lock) { !stopped }
+                if (shouldPrune && pruneIfExpired(diag, nowMs)) {
+                    onExpiredCleared()
+                }
+                return
+            }
+            val prevToCancel: Job?
+            val token: Long
+            val nextJob: Job
+            synchronized(lock) {
+                if (stopped) return
+                if (activeDiag == diag && activeJob?.isActive == true) {
+                    return
+                }
+                prevToCancel = activeJob
+                token = ++activeToken
+                activeDiag = diag
+                nextJob = scope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        while (isActive) {
+                            val curNow = clockMs()
+                            if (curNow >= diag.expiresAtMs || curNow < diag.recordedAtMs) {
+                                val isCurrent = synchronized(lock) {
+                                    !stopped && activeToken == token && activeDiag == diag
+                                }
+                                if (isCurrent && pruneIfExpired(diag, curNow)) {
+                                    onExpiredCleared()
+                                }
+                                break
+                            }
+                            val remainingMs = (diag.expiresAtMs - curNow).coerceAtLeast(1L)
+                            delayFn(remainingMs)
+                        }
+                    } finally {
+                        synchronized(lock) {
+                            if (activeToken == token && activeJob === coroutineContext[Job]) {
+                                activeJob = null
+                                activeDiag = null
+                            }
+                        }
+                    }
+                }
+                activeJob = nextJob
+            }
+            prevToCancel?.cancel()
+            val canStart = synchronized(lock) { !stopped && activeToken == token && activeJob === nextJob }
+            if (canStart) {
+                nextJob.start()
+            } else {
+                nextJob.cancel()
+            }
+        }
+
+        private fun cancelCurrentTimer() {
+            val toCancel: Job?
+            synchronized(lock) {
+                activeToken++
+                toCancel = activeJob
+                activeJob = null
+                activeDiag = null
+            }
+            toCancel?.cancel()
+        }
+
+        fun shutdown() {
+            val toCancel: Job?
+            synchronized(lock) {
+                stopped = true
+                activeToken++
+                toCancel = activeJob
+                activeJob = null
+                activeDiag = null
+            }
+            toCancel?.cancel()
+        }
+    }
 
     internal class BitmapResourceLease(
         private val onRelease: () -> Unit,

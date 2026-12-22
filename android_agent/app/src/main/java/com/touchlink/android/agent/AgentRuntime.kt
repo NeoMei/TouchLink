@@ -436,6 +436,15 @@ object AgentRuntime {
         }
     }
 
+    private fun isUnreadReconcileDiagExpiredOrStaleLocked(
+        cur: UnreadReconcileDiagState,
+        nowMs: Long,
+    ): Boolean = cur.kind == UnreadReconcileDiagKind.NONE ||
+        nowMs >= cur.expiresAtMs ||
+        nowMs < cur.recordedAtMs ||
+        cur.bindingEpoch != currentBindingEpochLocked() ||
+        cur.kind == UnreadReconcileDiagKind.A11Y_DISABLED
+
     internal fun evaluateUnreadReconcileDiagForUi(
         a11yConnected: Boolean,
         diag: UnreadReconcileDiagState,
@@ -445,27 +454,39 @@ object AgentRuntime {
             return@synchronized UnreadReconcileDiagState(kind = UnreadReconcileDiagKind.A11Y_DISABLED)
         }
         if (diag.kind == UnreadReconcileDiagKind.NONE) return@synchronized diag
-        if (nowMs >= diag.expiresAtMs ||
-            nowMs < diag.recordedAtMs ||
-            diag.bindingEpoch != currentBindingEpochLocked() ||
-            diag.kind == UnreadReconcileDiagKind.A11Y_DISABLED
-        ) {
+        if (isUnreadReconcileDiagExpiredOrStaleLocked(diag, nowMs)) {
             return@synchronized UnreadReconcileDiagState()
         }
         diag
     }
 
-    internal fun pruneExpiredUnreadReconcileDiag(nowMs: Long = System.currentTimeMillis()) {
+    internal fun pruneExpiredUnreadReconcileDiag(nowMs: Long = System.currentTimeMillis()): Boolean {
         synchronized(unreadReconcileLock) {
             val cur = _unreadReconcileDiag.value
-            if (cur.kind == UnreadReconcileDiagKind.NONE) return
-            if (nowMs >= cur.expiresAtMs ||
-                nowMs < cur.recordedAtMs ||
-                cur.bindingEpoch != currentBindingEpochLocked() ||
-                cur.kind == UnreadReconcileDiagKind.A11Y_DISABLED
-            ) {
+            if (cur.kind == UnreadReconcileDiagKind.NONE) return false
+            if (isUnreadReconcileDiagExpiredOrStaleLocked(cur, nowMs)) {
                 clearUnreadReconcileDiagAndEvidenceLocked()
+                return true
             }
+            return false
+        }
+    }
+
+    internal fun pruneExpiredUnreadReconcileDiagIfMatching(
+        expectedDiag: UnreadReconcileDiagState,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        synchronized(unreadReconcileLock) {
+            val cur = _unreadReconcileDiag.value
+            if (cur.kind == UnreadReconcileDiagKind.NONE) return false
+            if (cur != expectedDiag) {
+                return false
+            }
+            if (isUnreadReconcileDiagExpiredOrStaleLocked(cur, nowMs)) {
+                clearUnreadReconcileDiagAndEvidenceLocked()
+                return true
+            }
+            return false
         }
     }
 
@@ -479,11 +500,7 @@ object AgentRuntime {
             }
             val cur = _unreadReconcileDiag.value
             if (cur.kind == UnreadReconcileDiagKind.NONE) return cur
-            if (nowMs >= cur.expiresAtMs ||
-                nowMs < cur.recordedAtMs ||
-                cur.bindingEpoch != currentBindingEpochLocked() ||
-                cur.kind == UnreadReconcileDiagKind.A11Y_DISABLED
-            ) {
+            if (isUnreadReconcileDiagExpiredOrStaleLocked(cur, nowMs)) {
                 clearUnreadReconcileDiagAndEvidenceLocked()
                 return UnreadReconcileDiagState()
             }

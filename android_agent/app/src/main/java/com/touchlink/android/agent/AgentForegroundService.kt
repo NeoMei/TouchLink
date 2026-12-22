@@ -820,6 +820,7 @@ class AgentForegroundService : Service() {
     private val verificationReportLock = Any()
     private lateinit var scopedVerifyCoordinator: ScopedCustomerVerificationCoordinator
     private lateinit var unreadEvidenceCoordinator: WeChatListUnreadEvidenceCoordinator
+    private lateinit var unreadExpiryScheduler: WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler
     private val unreadEvidenceTapToken = WeChatListUnreadEvidenceCoordinator.UserTapToken()
 
     private fun hasActiveMediaProjection(): Boolean =
@@ -1232,6 +1233,24 @@ class AgentForegroundService : Service() {
                 }
             },
         )
+        unreadExpiryScheduler = WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler(
+            scope = scope,
+            pruneIfExpired = { expectedDiag, nowMs ->
+                AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(expectedDiag, nowMs)
+            },
+            onExpiredCleared = {
+                if (::unreadEvidenceCoordinator.isInitialized) {
+                    unreadEvidenceCoordinator.onBindingOrRoundInvalidated()
+                }
+                floatingBall.updateUnreadHint(
+                    visible = false,
+                    checking = false,
+                    disclosure = WeChatListUnreadEvidenceAnalyzer.TEXT_LOCAL_ONLY_DISCLOSURE,
+                    resultText = "",
+                )
+            },
+        )
+        unreadExpiryScheduler.onDiagObserved(AgentRuntime.unreadReconcileDiag.value)
         scope.launch {
             combine(
                 AgentRuntime.unreadReconcileDiag,
@@ -1240,6 +1259,7 @@ class AgentForegroundService : Service() {
                 AgentRuntime.unreadListEvidenceUi,
                 AgentAccessibilityService.connected,
             ) { diag, primaryVerified, jwtExpired, evidenceUi, a11yConn ->
+                unreadExpiryScheduler.onDiagObserved(diag)
                 val eligible = a11yConn &&
                     diag.kind == UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT &&
                     diag.anchorWindowId > 0 &&
@@ -3134,6 +3154,9 @@ class AgentForegroundService : Service() {
             activeInstance = null
         }
         runCatching { unregisterReceiver(screenLockReceiver) }
+        if (::unreadExpiryScheduler.isInitialized) {
+            unreadExpiryScheduler.shutdown()
+        }
         if (::unreadEvidenceCoordinator.isInitialized) {
             unreadEvidenceCoordinator.onServiceDestroyed()
         }

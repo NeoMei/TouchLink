@@ -1060,4 +1060,312 @@ class WeChatListUnreadEvidenceTest {
             assertEquals(UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION, res.reason)
         }
     }
+
+    @Test
+    fun testServiceExpirySchedulerClearsDiagUiAndCoordinatorWithoutEventsOrPolling() {
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                AgentRuntime.resetUnreadReconcileDiag()
+                AgentRuntime.setPersonalJwtExpired(false)
+                val baseEpoch = UnreadReconcileBindingEpoch(
+                    subscriptionId = "sub_exp",
+                    deviceId = "dev_exp",
+                    bindingVersion = 4,
+                    primaryWechatId = "WxId_Exp_Exact",
+                    bindingIdentityEpoch = 1L,
+                    wsSessionEpoch = 2L,
+                    loginEpoch = 3L,
+                )
+                AgentRuntime.setWechatManagedProfile(
+                    WeChatManagedProfileState(
+                        active = true,
+                        subscriptionId = "sub_exp",
+                        deviceId = "dev_exp",
+                        bindingVersion = 4,
+                        wechatId = "WxId_Exp_Exact",
+                    )
+                )
+                val zeroObs = CollectedObservation(
+                    envelope = JSONObject()
+                        .put("pkg", WECHAT_PACKAGE)
+                        .put("activity", "com.tencent.mm.ui.LauncherUI")
+                        .put("wechat_window_source", "primary_verified")
+                        .put("isolation_blocked", false)
+                        .put("nodes", JSONArray()),
+                    snapshot = null,
+                    screenshotB64 = null,
+                    screenshotBlocked = false,
+                    somApplied = false,
+                    windowId = 61,
+                    treeDiagStats = UiTreeExtractDiagStats(
+                        rootNonNullCount = 1,
+                        rootZeroChildCount = 1,
+                        extractedNodeCount = 0,
+                    ),
+                )
+
+                fun recordDiagAt(tMs: Long): UnreadReconcileDiagState {
+                    val epoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
+                    assertTrue(
+                        AgentRuntime.recordUnreadReconcileObservation(
+                            purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                            includeTree = true,
+                            hasA11y = true,
+                            obs = zeroObs,
+                            nowMs = tMs,
+                            expectedBindingEpoch = epoch,
+                        )
+                    )
+                    return AgentRuntime.unreadReconcileDiag.value
+                }
+
+                // 1. Quiet WeChat after leaving MainActivity (no live reception, zero events) + in-flight CHECKING + completed UI:
+                // Early wakeup re-waits exact remaining ms without polling; at expiresAtMs, clears diag, AgentRuntime UI, coordinator & floating hint!
+                run {
+                    var fakeNow = 100_000L
+                    val diag1 = recordDiagAt(fakeNow)
+                    val expiresAt = diag1.expiresAtMs // 160_000L
+
+                    val delayCalls = java.util.Collections.synchronizedList(mutableListOf<Long>())
+                    var wakeGate1 = CompletableDeferred<Unit>()
+                    var delayWaiters = 0
+                    val gateEntered1 = CompletableDeferred<Unit>()
+                    val gateEntered2 = CompletableDeferred<Unit>()
+                    val floatingHints = java.util.Collections.synchronizedList(mutableListOf<Triple<Boolean, Boolean, String>>())
+                    val recognitionCancelled = CompletableDeferred<Unit>()
+                    val recognitionStarted = CompletableDeferred<Unit>()
+
+                    val env1 = baseEnv(epoch = AgentRuntime.captureUnreadReconcileBindingEpoch(), nowMs = fakeNow).copy(
+                        diagState = diag1,
+                        expectedBoundWechatId = "WxId_Exp_Exact",
+                        verifiedPrimaryWechatId = "WxId_Exp_Exact",
+                        guardObservedWechatId = "WxId_Exp_Exact",
+                        visibleWindows = listOf(
+                            VisibleWindowMeta(
+                                pkg = WECHAT_PACKAGE,
+                                windowTitle = "微信",
+                                windowId = 61,
+                                isFocused = true,
+                                isActive = true,
+                                osWindowUserMatchPrimary = true,
+                                rootReadable = true,
+                            )
+                        ),
+                    )
+                    val coord = WeChatListUnreadEvidenceCoordinator(
+                        scope = scope,
+                        clockMs = { fakeNow },
+                        isAndroid14OrAbove = { true },
+                        hasWindowScreenshotCapability = { true },
+                        readEnvironmentSnapshot = {
+                            env1.copy(diagState = AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, fakeNow))
+                        },
+                        captureWindowTopBottom = { _, _ ->
+                            WindowCaptureOutcome.Success(
+                                CapturedWindowBands(
+                                    widthPx = widthPx,
+                                    heightPx = heightPx,
+                                    bottomPixelReader = buildSyntheticBottomPixelReader(),
+                                    topOcrBlocksProvider = { emptyList() },
+                                    bottomOcrBlocksProvider = { emptyList() },
+                                    release = {},
+                                )
+                            )
+                        },
+                        recognizeBandsAndAnalyze = {
+                            recognitionStarted.complete(Unit)
+                            try {
+                                delay(60_000L)
+                            } finally {
+                                recognitionCancelled.complete(Unit)
+                            }
+                            error("unreachable")
+                        },
+                        onUiStateUpdated = { coordState ->
+                            val active = AgentRuntime.unreadReconcileDiag.value.kind == UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT
+                            val cleared = !coordState.checking && coordState.outcome == UnreadListEvidenceOutcome.NONE
+                            AgentRuntime.updateUnreadListEvidenceUiState(
+                                AgentRuntime.UnreadListEvidenceUiState(
+                                    visible = active,
+                                    checking = !cleared && coordState.checking,
+                                    outcome = if (cleared) UnreadListEvidenceOutcome.NONE else coordState.outcome,
+                                    reason = coordState.reason,
+                                    resultText = if (cleared) "" else coordState.statusText,
+                                )
+                            )
+                            floatingHints.add(Triple(active && !cleared, !cleared && coordState.checking, if (cleared) "" else coordState.statusText))
+                        },
+                    )
+                    assertTrue(coord.triggerFromUserClick(UserTapToken()))
+                    recognitionStarted.await()
+                    assertTrue(AgentRuntime.unreadListEvidenceUi.value.checking)
+
+                    lateinit var scheduler: WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler
+                    scheduler = WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler(
+                        scope = scope,
+                        clockMs = { fakeNow },
+                        delayFn = { ms ->
+                            delayCalls.add(ms)
+                            delayWaiters++
+                            if (delayWaiters == 1) {
+                                gateEntered1.complete(Unit)
+                            } else {
+                                gateEntered2.complete(Unit)
+                            }
+                            wakeGate1.await()
+                        },
+                        pruneIfExpired = { expectedDiag, nowMs ->
+                            AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(expectedDiag, nowMs)
+                        },
+                        onExpiredCleared = {
+                            coord.onBindingOrRoundInvalidated()
+                            floatingHints.add(Triple(false, false, ""))
+                        },
+                    )
+                    scheduler.onDiagObserved(diag1)
+                    gateEntered1.await()
+                    assertEquals(listOf(60_000L), delayCalls)
+
+                    // Early spurious wakeup at 140_000 (< 160_000) -> MUST NOT expire; schedules exact remaining 20_000ms (no polling)!
+                    fakeNow = 140_000L
+                    val prevGate = wakeGate1
+                    wakeGate1 = CompletableDeferred()
+                    prevGate.complete(Unit)
+                    gateEntered2.await()
+                    assertEquals(listOf(60_000L, 20_000L), delayCalls)
+                    assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, AgentRuntime.unreadReconcileDiag.value.kind)
+                    assertTrue(coord.snapshotState().checking)
+
+                    // Reach exact expiry without any WeChat accessibility events -> clears diag, entry UI, coordinator, floating hint & in-flight recognition!
+                    fakeNow = expiresAt
+                    wakeGate1.complete(Unit)
+                    recognitionCancelled.await()
+                    delay(30L)
+                    assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+                    assertFalse(AgentRuntime.unreadListEvidenceUi.value.visible)
+                    assertFalse(AgentRuntime.unreadListEvidenceUi.value.checking)
+                    assertEquals("", AgentRuntime.unreadListEvidenceUi.value.resultText)
+                    assertEquals(UnreadListEvidenceOutcome.NONE, coord.snapshotState().outcome)
+                    assertEquals("", coord.snapshotState().statusText)
+                    assertEquals(Triple(false, false, ""), floatingHints.last())
+                    // Only 2 waits total (60s + remainder after early wakeup), NO continuous polling!
+                    assertEquals(2, delayCalls.size)
+                    scheduler.shutdown()
+                }
+
+                // 2. Late expiry task from round 1 MUST NEVER clear round 2, AND shutdown prevents post-destroy clears!
+                run {
+                    var fakeNow = 300_000L
+                    val diagRound1 = recordDiagAt(fakeNow) // expires 360_000
+                    var clearedCount = 0
+                    val gateRound1 = CompletableDeferred<Unit>()
+                    val gateRound1Started = CompletableDeferred<Unit>()
+                    val gateRound2Started = CompletableDeferred<Unit>()
+                    val gateRound2 = CompletableDeferred<Unit>()
+                    val delayArgs = java.util.Collections.synchronizedList(mutableListOf<Long>())
+                    var callIdx = 0
+                    val scheduler = WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler(
+                        scope = scope,
+                        clockMs = { fakeNow },
+                        delayFn = { ms ->
+                            delayArgs.add(ms)
+                            callIdx++
+                            if (callIdx == 1) {
+                                gateRound1Started.complete(Unit)
+                                gateRound1.await()
+                            } else {
+                                gateRound2Started.complete(Unit)
+                                gateRound2.await()
+                            }
+                        },
+                        pruneIfExpired = { expectedDiag, nowMs ->
+                            AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(expectedDiag, nowMs)
+                        },
+                        onExpiredCleared = { clearedCount++ },
+                    )
+                    scheduler.onDiagObserved(diagRound1)
+                    gateRound1Started.await()
+
+                    // Advance to 320_000 & start round 2 (expires 380_000)
+                    fakeNow = 320_000L
+                    val diagRound2 = recordDiagAt(fakeNow)
+                    scheduler.onDiagObserved(diagRound2)
+                    gateRound2Started.await()
+                    assertEquals(listOf(60_000L, 60_000L), delayArgs)
+
+                    // Direct late expiry check for round 1 at 365_000 MUST NOT clear round 2!
+                    fakeNow = 365_000L
+                    assertFalse(AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(diagRound1, fakeNow))
+                    gateRound1.complete(Unit)
+                    delay(20L)
+                    assertEquals(0, clearedCount)
+                    assertEquals(diagRound2, AgentRuntime.unreadReconcileDiag.value)
+
+                    // Destroy/shutdown BEFORE round 2 gate fires -> no spurious expiry callback after destroy!
+                    fakeNow = 385_000L
+                    scheduler.shutdown()
+                    gateRound2.complete(Unit)
+                    delay(20L)
+                    assertEquals(0, clearedCount)
+                }
+
+                // 3. Service restart picks up existing AgentRuntime diag:
+                //    (a) future expiresAtMs schedules exact remaining time; (b) already expired prunes immediately!
+                run {
+                    var fakeNow = 500_000L
+                    val diagRestart = recordDiagAt(fakeNow) // expires 560_000
+                    fakeNow = 525_000L // service restarts 25s later -> only 35s left!
+                    var cleared = 0
+                    val restartDelay = java.util.Collections.synchronizedList(mutableListOf<Long>())
+                    val restartGate = CompletableDeferred<Unit>()
+                    val restartGateStarted = CompletableDeferred<Unit>()
+                    val scheduler2 = WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler(
+                        scope = scope,
+                        clockMs = { fakeNow },
+                        delayFn = { ms ->
+                            restartDelay.add(ms)
+                            restartGateStarted.complete(Unit)
+                            restartGate.await()
+                        },
+                        pruneIfExpired = { expectedDiag, nowMs ->
+                            AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(expectedDiag, nowMs)
+                        },
+                        onExpiredCleared = { cleared++ },
+                    )
+                    scheduler2.onDiagObserved(AgentRuntime.unreadReconcileDiag.value)
+                    restartGateStarted.await()
+                    assertEquals(listOf(35_000L), restartDelay)
+                    scheduler2.shutdown()
+                    restartGate.complete(Unit)
+
+                    // Now simulate restart AFTER expiresAtMs (565_000 >= 560_000) -> immediate prune with 0 delay calls!
+                    assertEquals(diagRestart, AgentRuntime.unreadReconcileDiag.value)
+                    fakeNow = 565_000L
+                    var immediateClears = 0
+                    val immediateDelay = java.util.Collections.synchronizedList(mutableListOf<Long>())
+                    val scheduler3 = WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler(
+                        scope = scope,
+                        clockMs = { fakeNow },
+                        delayFn = { ms -> immediateDelay.add(ms) },
+                        pruneIfExpired = { expectedDiag, nowMs ->
+                            AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(expectedDiag, nowMs)
+                        },
+                        onExpiredCleared = { immediateClears++ },
+                    )
+                    scheduler3.onDiagObserved(AgentRuntime.unreadReconcileDiag.value)
+                    assertTrue(immediateDelay.isEmpty())
+                    assertEquals(1, immediateClears)
+                    assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+                    assertFalse(AgentRuntime.unreadListEvidenceUi.value.visible)
+                    scheduler3.shutdown()
+                    assertEquals(0, cleared)
+                }
+            } finally {
+                AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
+                AgentRuntime.resetUnreadReconcileDiag()
+                scope.cancel()
+            }
+        }
+    }
 }

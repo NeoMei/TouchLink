@@ -464,12 +464,15 @@ private fun MainScreen(
         if (rawUnreadReconcileDiag.kind != UnreadReconcileDiagKind.NONE && rawUnreadReconcileDiag.expiresAtMs > 0L) {
             val nowMs = System.currentTimeMillis()
             if (nowMs >= rawUnreadReconcileDiag.expiresAtMs || nowMs < rawUnreadReconcileDiag.recordedAtMs) {
-                AgentRuntime.pruneExpiredUnreadReconcileDiag(nowMs)
+                AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(rawUnreadReconcileDiag, nowMs)
                 unreadExpiryNonce++
             } else {
                 val waitMs = (rawUnreadReconcileDiag.expiresAtMs - nowMs).coerceAtLeast(0L) + 50L
                 delay(waitMs)
-                AgentRuntime.pruneExpiredUnreadReconcileDiag(System.currentTimeMillis())
+                AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(
+                    rawUnreadReconcileDiag,
+                    System.currentTimeMillis(),
+                )
                 unreadExpiryNonce++
             }
         }
