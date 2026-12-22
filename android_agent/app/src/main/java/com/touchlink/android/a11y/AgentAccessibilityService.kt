@@ -1,6 +1,7 @@
 package com.touchlink.android.a11y
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.content.Context
@@ -35,6 +36,8 @@ import com.touchlink.android.wechat.WeChatBindingSnapshot
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer
+import com.touchlink.android.wechat.WeChatListUnreadEvidenceCoordinator
 import com.touchlink.android.wechat.WeChatSlot
 import com.touchlink.android.wechat.WeChatWindowSource
 import com.touchlink.android.wechat.WindowObservationInput
@@ -46,6 +49,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.max
@@ -874,6 +878,55 @@ class AgentAccessibilityService : AccessibilityService() {
                     adoptedNodeCount = 0,
                 ),
             )
+        }
+
+        /**
+         * Bridges an asynchronous single-window screenshot callback into a cancellable coroutine
+         * using `CancellableContinuation.resume(value, onCancellation)`.
+         *
+         * If the coroutine is cancelled before the callback fires OR after `resume` is called while
+         * the continuation is still queued on the dispatcher (before delivery to the caller),
+         * `onCancellation` safely recycles any non-null crop resource strictly once.
+         */
+        internal suspend fun <R : Any> awaitSingleWindowCropsCapture(
+            recycleResource: (R) -> Unit,
+            requestCapture: (
+                onOutcome: (Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, R?>) -> Unit,
+            ) -> Unit,
+        ): Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, R?> {
+            return suspendCancellableCoroutine { cont ->
+                val resumed = AtomicBoolean(false)
+                val releasedLock = Any()
+                val releasedResources = java.util.Collections.newSetFromMap(
+                    java.util.IdentityHashMap<R, Boolean>(),
+                )
+                fun releaseResourceOnce(resource: R?) {
+                    if (resource == null) return
+                    val shouldRelease = synchronized(releasedLock) {
+                        releasedResources.add(resource)
+                    }
+                    if (shouldRelease) {
+                        runCatching { recycleResource(resource) }
+                    }
+                }
+                val deliverOutcome: (Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, R?>) -> Unit =
+                    { outcome ->
+                        if (resumed.compareAndSet(false, true)) {
+                            cont.resume(outcome) { _, undelivered, _ ->
+                                releaseResourceOnce(undelivered.second)
+                            }
+                        } else {
+                            releaseResourceOnce(outcome.second)
+                        }
+                    }
+                try {
+                    requestCapture(deliverOutcome)
+                } catch (_: Throwable) {
+                    deliverOutcome(
+                        WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null,
+                    )
+                }
+            }
         }
     }
 
@@ -3320,6 +3373,278 @@ class AgentAccessibilityService : AccessibilityService() {
             tiny.recycle()
         }
         return String.format("%016x", bits)
+    }
+
+    internal data class UnreadEvidenceWindowCrops(
+        val fullWidthPx: Int,
+        val fullHeightPx: Int,
+        val topBandBottomPx: Int,
+        val bottomBandTopPx: Int,
+        val topCropBitmap: Bitmap,
+        val bottomCropBitmap: Bitmap,
+        val bottomPixels: IntArray,
+    ) {
+        private val bottomCropH: Int get() = (fullHeightPx - bottomBandTopPx).coerceAtLeast(1)
+        private val recycled = AtomicBoolean(false)
+
+        fun readBottomPixel(px: Int, py: Int): Int {
+            if (px !in 0 until fullWidthPx) return 0
+            val localY = py - bottomBandTopPx
+            if (localY !in 0 until bottomCropH) return 0
+            val idx = localY * fullWidthPx + px
+            return if (idx in bottomPixels.indices) bottomPixels[idx] else 0
+        }
+
+        fun recycle() {
+            if (!recycled.compareAndSet(false, true)) return
+            if (!topCropBitmap.isRecycled) runCatching { topCropBitmap.recycle() }
+            if (!bottomCropBitmap.isRecycled) runCatching { bottomCropBitmap.recycle() }
+        }
+    }
+
+    internal fun hasWindowScreenshotCapability(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
+        val caps = runCatching { serviceInfo?.capabilities ?: 0 }.getOrDefault(0)
+        return (caps and AccessibilityServiceInfo.CAPABILITY_CAN_TAKE_SCREENSHOT) != 0
+    }
+
+    internal fun inspectUnreadEvidenceEnvironmentSnapshot(
+        wsSessionActive: Boolean,
+        personalJwtExpired: Boolean,
+        activeTaskRunning: Boolean,
+        hasActiveMediaProjection: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): WeChatListUnreadEvidenceAnalyzer.UnreadEvidenceEnvironmentSnapshot {
+        val (screenW, screenH) = getScreenSize()
+        val inspected = inspectWindowsInternal(screenW, screenH, retainRoots = false)
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        var unexpectedNonWeChatOverlay = false
+        for (w in winList) {
+            val rect = Rect()
+            w.getBoundsInScreen(rect)
+            val hasVisibleBounds = rect.width() > 0 && rect.height() > 0 &&
+                rect.right > 0 && rect.bottom > 0 &&
+                rect.left < screenW && rect.top < screenH
+            val title = w.title?.toString()?.trim().orEmpty()
+            val rootNode = runCatching { w.root }.getOrNull()
+            val rPkg = rootNode?.packageName?.toString()?.trim().orEmpty()
+            @Suppress("DEPRECATION")
+            runCatching { rootNode?.recycle() }
+            when (w.type) {
+                AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> {
+                    unexpectedNonWeChatOverlay = true
+                }
+                AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY -> {
+                    if (hasVisibleBounds && rPkg != OWN_PACKAGE) {
+                        unexpectedNonWeChatOverlay = true
+                    }
+                }
+                AccessibilityWindowInfo.TYPE_APPLICATION -> {
+                    if (hasVisibleBounds && rPkg == OWN_PACKAGE) {
+                        unexpectedNonWeChatOverlay = true
+                    }
+                }
+                else -> {
+                    if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+                        hasVisibleBounds &&
+                        rPkg != OWN_PACKAGE
+                    ) {
+                        if (rPkg == "com.android.systemui") {
+                            if (WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = title)) {
+                                unexpectedNonWeChatOverlay = true
+                            }
+                        } else if (rPkg.isNotEmpty() || WeChatInAppAccountDetector.hasCloneTitleMarker(title)) {
+                            unexpectedNonWeChatOverlay = true
+                        }
+                    }
+                }
+            }
+        }
+
+        val engineState = WeChatIsolationController.engine.snapshotUnreadEvidenceEngineState(nowMs)
+        val diagState = AgentRuntime.resolveEffectiveUnreadReconcileDiag(
+            a11yConnected = connected.value && instance != null,
+            nowMs = nowMs,
+        )
+        val bindingEpoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
+        val singleWinId = inspected.visibleMetas.singleOrNull()?.windowId ?: -1
+        val observedAct = if (singleWinId > 0) {
+            getObservedWeChatActivityForWindow(singleWinId).ifBlank { engineState.currentActivity }
+        } else {
+            engineState.currentActivity
+        }
+        return WeChatListUnreadEvidenceAnalyzer.UnreadEvidenceEnvironmentSnapshot(
+            a11yEnabled = connected.value && instance != null,
+            diagState = diagState,
+            currentBindingEpoch = bindingEpoch,
+            screenUnlocked = isDeviceInteractiveAndUnlocked(),
+            wsSessionActive = wsSessionActive,
+            personalJwtExpired = personalJwtExpired,
+            activeTaskRunning = activeTaskRunning,
+            hasActiveOcrConsent = engineState.hasOcrConsentSuspension,
+            hasActiveMediaProjection = hasActiveMediaProjection,
+            hasActiveContinuity = engineState.hasContinuityVerification,
+            hasActiveInputting = engineState.hasActiveInputting,
+            imeVisible = inspected.imeVisible,
+            expectedBoundWechatId = engineState.boundWechatId,
+            verifiedPrimaryWechatId = engineState.verifiedPrimaryWechatId,
+            freshPrimaryProof = engineState.freshPrimaryProof,
+            guardAllowed = engineState.decision.allowed,
+            guardSource = engineState.currentSource,
+            guardInAppVerified = engineState.decision.inAppAccountVerified,
+            guardObservedWechatId = engineState.decision.observedWechatId,
+            inAppAccountSwitched = engineState.inAppAccountSwitched,
+            cloneOrChooserActive = engineState.cloneOrChooserActive,
+            visibleWindows = inspected.visibleMetas,
+            hasUnexpectedNonWeChatOverlay = unexpectedNonWeChatOverlay,
+            observedActivity = observedAct,
+        )
+    }
+
+    /**
+     * Captures ONLY the specified verified primary WeChat window via official Android 14+
+     * AccessibilityService.takeScreenshotOfWindow(windowId, ...).
+     * Never falls back to full-display capture, never downgrades, never bypasses secure flags,
+     * and extracts ONLY small top and bottom strips in memory before releasing hardware/full buffers.
+     */
+    internal suspend fun capturePrimaryWeChatWindowForUnreadEvidence(
+        expectedWindowId: Int,
+        overlayGate: CaptureOverlayGate? = null,
+        beforeShotCheck: () -> Boolean,
+    ): Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, UnreadEvidenceWindowCrops?> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_OS_VERSION to null
+        }
+        if (!hasWindowScreenshotCapability()) {
+            return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.CAPABILITY_DENIED to null
+        }
+        if (expectedWindowId <= 0) {
+            return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.WINDOW_OR_FOCUS_CHANGED to null
+        }
+        fun isLayoutSupportedPreShot(): Boolean {
+            val (screenW, screenH) = getScreenSize()
+            if (WeChatListUnreadEvidenceAnalyzer.computeBandSlices(screenW, screenH) == null) {
+                return false
+            }
+            val winList = runCatching { windows }.getOrNull().orEmpty()
+            val targetWin = winList.firstOrNull { it.id == expectedWindowId }
+            if (targetWin != null) {
+                val rect = Rect()
+                targetWin.getBoundsInScreen(rect)
+                if (WeChatListUnreadEvidenceAnalyzer.computeBandSlices(rect.width(), rect.height()) == null) {
+                    return false
+                }
+            }
+            return true
+        }
+        if (!isLayoutSupportedPreShot()) {
+            return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION to null
+        }
+        val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
+        if (elapsed in 0..1080L) {
+            delay(1080L - elapsed)
+        }
+        suspend fun runHiddenShot(): Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, UnreadEvidenceWindowCrops?> {
+            if (!isLayoutSupportedPreShot()) {
+                return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION to null
+            }
+            if (!beforeShotCheck()) {
+                return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.WINDOW_OR_FOCUS_CHANGED to null
+            }
+            return takeSingleWindowCropsOnce(expectedWindowId)
+        }
+        return if (overlayGate != null) {
+            overlayGate.withOverlayTemporarilyHidden {
+                runHiddenShot()
+            }
+        } else {
+            runHiddenShot()
+        }
+    }
+
+    private suspend fun takeSingleWindowCropsOnce(
+        windowId: Int,
+    ): Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, UnreadEvidenceWindowCrops?> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_OS_VERSION to null
+        }
+        lastScreenshotTimeMs = System.currentTimeMillis()
+        return awaitSingleWindowCropsCapture(
+            recycleResource = { it.recycle() },
+        ) { onOutcome ->
+            takeScreenshotOfWindow(
+                windowId,
+                screenshotExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        lastScreenshotTimeMs = System.currentTimeMillis()
+                        var hwBitmap: Bitmap? = null
+                        var softBitmap: Bitmap? = null
+                        var topCrop: Bitmap? = null
+                        var bottomCrop: Bitmap? = null
+                        val outcome = runCatching {
+                            hwBitmap = Bitmap.wrapHardwareBuffer(
+                                screenshot.hardwareBuffer,
+                                screenshot.colorSpace,
+                            )
+                            runCatching { screenshot.hardwareBuffer.close() }
+                            val hw = hwBitmap
+                                ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
+                            val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
+                            softBitmap = soft
+                            runCatching { hw.recycle() }
+                            hwBitmap = null
+
+                            val w = soft.width
+                            val h = soft.height
+                            val slices = WeChatListUnreadEvidenceAnalyzer.computeBandSlices(w, h)
+                                ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION to null
+                            val tH = (slices.topBandBottomPx - slices.topBandTopPx).coerceAtLeast(1)
+                            val bH = (slices.bottomBandBottomPx - slices.bottomBandTopPx).coerceAtLeast(1)
+                            val tCrop = Bitmap.createBitmap(soft, 0, slices.topBandTopPx, w, tH)
+                            topCrop = tCrop
+                            val bCrop = Bitmap.createBitmap(soft, 0, slices.bottomBandTopPx, w, bH)
+                            bottomCrop = bCrop
+                            val bPixels = IntArray(w * bH)
+                            bCrop.getPixels(bPixels, 0, w, 0, 0, w, bH)
+                            val resCrops = UnreadEvidenceWindowCrops(
+                                fullWidthPx = w,
+                                fullHeightPx = h,
+                                topBandBottomPx = slices.topBandBottomPx,
+                                bottomBandTopPx = slices.bottomBandTopPx,
+                                topCropBitmap = tCrop,
+                                bottomCropBitmap = bCrop,
+                                bottomPixels = bPixels,
+                            )
+                            topCrop = null
+                            bottomCrop = null
+                            null to resCrops
+                        }.getOrElse {
+                            runCatching { screenshot.hardwareBuffer.close() }
+                            WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
+                        }
+                        runCatching { hwBitmap?.recycle() }
+                        runCatching { softBitmap?.recycle() }
+                        if (outcome.second == null) {
+                            runCatching { topCrop?.recycle() }
+                            runCatching { bottomCrop?.recycle() }
+                        }
+                        onOutcome(outcome)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        val reason = if (errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW) {
+                            WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.CAPTURE_REJECTED
+                        } else {
+                            WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE
+                        }
+                        onOutcome(reason to null)
+                    }
+                },
+            )
+        }
     }
 
     private fun isNearlyBlack(bmp: Bitmap): Boolean {

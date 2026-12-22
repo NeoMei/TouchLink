@@ -51,6 +51,8 @@ class FloatingBallController(
     private val onTapOcrBackfill: (() -> Unit)? = null,
     private val onTapContactVerify: (() -> Unit)? = null,
     private val onTapToggleLiveReception: (() -> Unit)? = null,
+    private val onTapCheckUnreadHint: (() -> Unit)? = null,
+    private val onOverlayHiddenOrExited: (() -> Unit)? = null,
 ) : CaptureOverlayGate {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -62,8 +64,16 @@ class FloatingBallController(
     private var ocrPill: TextView? = null
     private var verifyPill: TextView? = null
     private var livePill: TextView? = null
+    private var unreadHintRow: LinearLayout? = null
+    private var unreadHintBtn: TextView? = null
+    private var unreadHintInfo: TextView? = null
     private var backfillEnabled: Boolean = false
     private var liveActiveState: Boolean = false
+    private var unreadHintVisible: Boolean = false
+    private var unreadHintChecking: Boolean = false
+    private var unreadHintDisclosureText: String = "仅在本机识别主微信顶栏和底栏，不上传"
+    private var unreadHintResultText: String = ""
+    private var lastUnreadHintSeq: Long = 0L
     private var titleView: TextView? = null
     private var subtitleView: TextView? = null
     private var iconBadge: OrbIconView? = null
@@ -147,7 +157,35 @@ class FloatingBallController(
 
     private val collapsedSizePx get() = dp(56)
     private val expandedWidthPx get() = if (backfillEnabled) dp(352) else dp(258)
-    private val cardHeightPx get() = dp(56)
+    private val baseCardHeightPx get() = dp(56)
+    private val unreadHintRowHeightPx get() = dp(44)
+    private val cardHeightPx
+        get() = if (isExpanded && !isRunningState && unreadHintVisible) {
+            baseCardHeightPx + unreadHintRowHeightPx
+        } else {
+            baseCardHeightPx
+        }
+
+    fun updateUnreadHint(
+        visible: Boolean,
+        checking: Boolean = false,
+        disclosure: String = "仅在本机识别主微信顶栏和底栏，不上传",
+        resultText: String = "",
+        stateSeq: Long = 0L,
+    ) {
+        mainHandler.post {
+            if (isShutdown) return@post
+            if (stateSeq > 0L) {
+                if (stateSeq < lastUnreadHintSeq) return@post
+                lastUnreadHintSeq = stateSeq
+            }
+            unreadHintVisible = visible
+            unreadHintChecking = checking
+            unreadHintDisclosureText = disclosure.ifBlank { "仅在本机识别主微信顶栏和底栏，不上传" }
+            unreadHintResultText = resultText
+            applyUnreadHintUiInternal()
+        }
+    }
 
     fun show(
         title: String = "TouchLink · 灵指",
@@ -191,6 +229,7 @@ class FloatingBallController(
     }
 
     fun hide() {
+        onOverlayHiddenOrExited?.invoke()
         runOnMainSyncOrPost {
             visibilityController.onOverlayHiddenOrRemoved()
             hideInternal()
@@ -199,6 +238,7 @@ class FloatingBallController(
 
     fun shutdown() {
         isShutdown = true
+        onOverlayHiddenOrExited?.invoke()
         visibilityController.onServiceShutdown()
         runOnMainSyncOrPost {
             hideInternal()
@@ -220,6 +260,12 @@ class FloatingBallController(
         ocrPill = null
         verifyPill = null
         livePill = null
+        unreadHintRow = null
+        unreadHintBtn = null
+        unreadHintInfo = null
+        unreadHintVisible = false
+        unreadHintChecking = false
+        unreadHintResultText = ""
         titleView = null
         subtitleView = null
         iconBadge = null
@@ -231,12 +277,17 @@ class FloatingBallController(
         isExpanded = true
 
         val card = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
+            orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL or Gravity.END
             background = buildGlassBackground()
             elevation = dp(4).toFloat()
             clipChildren = true
             clipToPadding = true
+        }
+
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
         }
 
         // Expandable left section: [ optional Stop pill ] + [ Title + Subtitle ]
@@ -375,8 +426,42 @@ class FloatingBallController(
         val badge = OrbIconView(context)
         badgeWrap.addView(badge, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
 
-        card.addView(content, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
-        card.addView(badgeWrap, LinearLayout.LayoutParams(collapsedSizePx, cardHeightPx))
+        topRow.addView(content, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        topRow.addView(badgeWrap, LinearLayout.LayoutParams(collapsedSizePx, baseCardHeightPx))
+
+        // Non-overlapping secondary row shown ONLY on eligible WECHAT_ZERO_CHILD_ROOT empty-tree reconcile.
+        val hintRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(2), dp(10), dp(6))
+            visibility = if (isExpanded && !isRunningState && unreadHintVisible) View.VISIBLE else View.GONE
+        }
+        val hintBtn = TextView(context).apply {
+            text = if (unreadHintChecking) "核查中…" else "查看未读提示"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#0284C7"))
+            }
+        }
+        val hintInfo = TextView(context).apply {
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            setPadding(dp(6), 0, 0, 0)
+        }
+        hintRow.addView(hintBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        hintRow.addView(hintInfo, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        card.addView(topRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, baseCardHeightPx))
+        card.addView(hintRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, unreadHintRowHeightPx))
 
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -410,6 +495,12 @@ class FloatingBallController(
         attachDragAndTap(textCol, card, lp) { onTapOpenApp() }
         // Right circular icon: ALWAYS toggles expand / collapse cleanly!
         attachDragAndTap(badgeWrap, card, lp) { toggleExpanded() }
+        // Explicit user tap only for local read-only top/bottom WeChat unread hint check
+        attachDragAndTap(hintBtn, card, lp) {
+            if (!unreadHintChecking) {
+                onTapCheckUnreadHint?.invoke()
+            }
+        }
 
         runCatching {
             wm.addView(card, lp)
@@ -420,10 +511,14 @@ class FloatingBallController(
             ocrPill = oPill
             verifyPill = vPill
             livePill = lPill
+            unreadHintRow = hintRow
+            unreadHintBtn = hintBtn
+            unreadHintInfo = hintInfo
             titleView = title
             subtitleView = subtitle
             iconBadge = badge
             params = lp
+            applyUnreadHintUiInternal()
         }
     }
 
@@ -482,6 +577,9 @@ class FloatingBallController(
         if (isExpanded) {
             content.visibility = View.VISIBLE
             content.alpha = 0f
+            unreadHintRow?.visibility = if (!isRunningState && unreadHintVisible) View.VISIBLE else View.GONE
+        } else {
+            unreadHintRow?.visibility = View.GONE
         }
 
         widthAnim?.cancel()
@@ -490,6 +588,7 @@ class FloatingBallController(
             interpolator = DecelerateInterpolator()
             addUpdateListener { anim ->
                 lp.width = anim.animatedValue as Int
+                lp.height = cardHeightPx
                 val frac = anim.animatedFraction
                 content.alpha = if (isExpanded) frac else (1f - frac)
                 if (rootCard === card) {
@@ -500,8 +599,10 @@ class FloatingBallController(
                 override fun onAnimationEnd(animation: Animator) {
                     if (!isExpanded) {
                         content.visibility = View.GONE
+                        unreadHintRow?.visibility = View.GONE
                     } else {
                         content.alpha = 1f
+                        applyUnreadHintUiInternal()
                     }
                 }
             })
@@ -531,12 +632,18 @@ class FloatingBallController(
         backfillPill?.visibility = if (!running && backfillEnabled && onTapA11yBackfill != null) View.VISIBLE else View.GONE
         ocrPill?.visibility = if (!running && backfillEnabled && onTapOcrBackfill != null) View.VISIBLE else View.GONE
         verifyPill?.visibility = if (!running && backfillEnabled && onTapContactVerify != null) View.VISIBLE else View.GONE
+        val targetW = if (isExpanded) expandedWidthPx else collapsedSizePx
+        val targetH = cardHeightPx
         val lp = params
         val card = rootCard
         if (lp != null && card != null) {
             var changed = false
-            if (isExpanded && lp.width != expandedWidthPx) {
-                lp.width = expandedWidthPx
+            if (isExpanded && lp.width != targetW) {
+                lp.width = targetW
+                changed = true
+            }
+            if (lp.height != targetH) {
+                lp.height = targetH
                 changed = true
             }
             if (visibilityController.isSuppressed()) {
@@ -552,7 +659,29 @@ class FloatingBallController(
                 runCatching { wm.updateViewLayout(card, lp) }
             }
         }
+        applyUnreadHintUiInternal()
         iconBadge?.setRunning(running)
+    }
+
+    private fun applyUnreadHintUiInternal() {
+        val showRow = isExpanded && !isRunningState && unreadHintVisible
+        unreadHintRow?.visibility = if (showRow) View.VISIBLE else View.GONE
+        unreadHintBtn?.apply {
+            text = if (unreadHintChecking) "核查中…" else "查看未读提示"
+            alpha = if (unreadHintChecking) 0.65f else 1f
+            isEnabled = !unreadHintChecking
+        }
+        unreadHintInfo?.text = if (unreadHintResultText.isNotBlank()) {
+            "$unreadHintResultText · $unreadHintDisclosureText"
+        } else {
+            unreadHintDisclosureText
+        }
+        val lp = params
+        val card = rootCard
+        if (lp != null && card != null && lp.height != cardHeightPx) {
+            lp.height = cardHeightPx
+            runCatching { wm.updateViewLayout(card, lp) }
+        }
     }
 
     /**
