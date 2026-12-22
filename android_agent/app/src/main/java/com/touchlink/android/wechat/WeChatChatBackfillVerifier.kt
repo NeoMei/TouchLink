@@ -54,6 +54,8 @@ data class OcrLineBlock(
     internal val recheckedProfileId: String = "",
     internal val recheckedProfileTitle: String = "",
     internal val profileTitleRecheckState: String = "",
+    internal val recheckedMeMenuLandmark: String = "",
+    internal val menuRegionRecheckState: String = "",
     internal val secondPassDiagState: String = "",
     internal val historyMediaBoundaryObservation: HistoryMediaBoundaryObservation? = null,
 )
@@ -290,6 +292,18 @@ object WeChatChatBackfillVerifier {
         block: OcrLineBlock,
         allowedLabels: Set<String>,
     ): String? {
+        if (block.recheckedMeMenuLandmark.isNotEmpty()) {
+            if (block.hasBubbleContainerProof) return null
+            val rec = block.recheckedMeMenuLandmark
+            if (rec in allowedLabels &&
+                rec in ME_TAB_LANDMARKS &&
+                block.secondaryText.trim() == rec &&
+                hasValidHighConfidence(block.secondaryConfidence)
+            ) {
+                return rec
+            }
+            return null
+        }
         val primary = block.text.trim()
         if (hasValidHighConfidence(block.confidence)) {
             return primary.takeIf { it in allowedLabels }
@@ -730,6 +744,14 @@ object WeChatChatBackfillVerifier {
         CANCELLED,
     }
 
+    internal enum class MeMenuRegionRecheckState {
+        NOT_RUN,
+        HIT,
+        MISSING_CANDIDATES,
+        INVALID_POSITION,
+        LOW_CONFIDENCE,
+    }
+
     private data class MeMenuLayoutAnalysis(
         val rows: Set<OcrLineBlock>,
         val detail: MeTabLayoutFailureDetail,
@@ -741,10 +763,20 @@ object WeChatChatBackfillVerifier {
             ?: OcrSecondPassDiagState.NOT_RUN
     }
 
+    internal fun resolveMenuRegionRecheckState(
+        blocks: List<OcrLineBlock>,
+        debugBuild: Boolean = com.touchlink.android.BuildConfig.DEBUG,
+    ): MeMenuRegionRecheckState {
+        if (!debugBuild) return MeMenuRegionRecheckState.NOT_RUN
+        val raw = blocks.firstOrNull { it.menuRegionRecheckState.isNotEmpty() }?.menuRegionRecheckState.orEmpty()
+        return MeMenuRegionRecheckState.entries.firstOrNull { it.name == raw }
+            ?: MeMenuRegionRecheckState.NOT_RUN
+    }
+
     // This only selects frames for a second background sample. Account identity
     // still requires a high-confidence exact match in verifyMeTabFromOcr.
     private fun analyzeMeMenuRows(blocks: List<OcrLineBlock>): MeMenuLayoutAnalysis {
-        val lines = blocks.filter { it.boundsNorm.size == 4 }
+        val lines = blocks.filter { it.boundsNorm.size == 4 && !it.hasBubbleContainerProof }
         val hasLabel = lines.any {
             it.boundsNorm[1] < 300 && (WECHAT_ID_LABEL_PREFIX_REGEX.matches(it.text.trim()) ||
                 WECHAT_ID_LABEL_ONLY_REGEX.matches(it.text.trim()))
@@ -1083,6 +1115,7 @@ object WeChatChatBackfillVerifier {
         blocks: List<OcrLineBlock>,
         errorCode: String,
         expectedWechatId: String = "",
+        debugBuild: Boolean = com.touchlink.android.BuildConfig.DEBUG,
     ): String = runCatching {
         val cleanErr = errorCode.trim()
         val hasMeTabLandmarks = blocks.any {
@@ -1180,14 +1213,17 @@ object WeChatChatBackfillVerifier {
 
         val recheckState = resolveMeRecheckDiagnostic(blocks, expectedWechatId.trim())
         val secondPassState = resolveSecondPassDiagState(blocks)
+        val menuRecheckState = resolveMenuRegionRecheckState(blocks, debugBuild = debugBuild)
+        val menuRecheckSuffix = if (debugBuild) " menu_recheck=${menuRecheckState.name}" else ""
         "me_cause=${cause.name} bubble_zone=${bubbleZone.name} bubble_class=${bubbleClass.name} " +
             "landmarks=${landmarkState.name} recheck=${recheckState.name} " +
-            "me_layout=${menuAnalysis.detail.name} second_pass=${secondPassState.name}"
+            "me_layout=${menuAnalysis.detail.name} second_pass=${secondPassState.name}$menuRecheckSuffix"
     }.getOrElse {
+        val menuRecheckSuffix = if (debugBuild) " menu_recheck=${MeMenuRegionRecheckState.NOT_RUN.name}" else ""
         "me_cause=${MeTabFailureCause.DIAGNOSTIC_ERROR.name} bubble_zone=${MeTabBubbleZone.NONE.name} " +
             "bubble_class=${MeTabBubbleCategory.NONE.name} landmarks=${MeTabLandmarkState.MISSING.name} " +
             "recheck=${MeTabRecheckState.ID_NOT_FOUND.name} " +
-            "me_layout=${MeTabLayoutFailureDetail.ID_LABEL_MISSING.name} second_pass=${OcrSecondPassDiagState.NOT_RUN.name}"
+            "me_layout=${MeTabLayoutFailureDetail.ID_LABEL_MISSING.name} second_pass=${OcrSecondPassDiagState.NOT_RUN.name}$menuRecheckSuffix"
     }
 
     private fun resolveMeRecheckDiagnostic(
@@ -2308,6 +2344,743 @@ object WeChatChatBackfillVerifier {
         val raw = blocks.firstOrNull { it.profileTitleRecheckState.isNotEmpty() }?.profileTitleRecheckState.orEmpty()
         return ProfileTitleRecheckState.entries.firstOrNull { it.name == raw }
             ?: ProfileTitleRecheckState.NOT_ATTEMPTED
+    }
+
+    private fun attachMenuRegionRecheckState(
+        blocks: List<OcrLineBlock>,
+        state: MeMenuRegionRecheckState,
+        debugBuild: Boolean = com.touchlink.android.BuildConfig.DEBUG,
+    ): List<OcrLineBlock> {
+        if (!debugBuild || blocks.isEmpty()) return blocks
+        val out = blocks.toMutableList()
+        out[0] = out[0].copy(menuRegionRecheckState = state.name)
+        return out
+    }
+
+    private fun isMeNonCandidateContextForMenuRecheck(blocks: List<OcrLineBlock>): Boolean {
+        if (blocks.isEmpty()) return true
+        if (detectOcrContextBlock(blocks) != null) return true
+        if (hasChatContextOcr(blocks)) return true
+        if (isProfileCandidateLayout(blocks)) return true
+        if (blocks.any {
+                val t = it.text.trim()
+                val st = it.secondaryText.trim()
+                (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: t) in PROFILE_ACTION_LANDMARKS ||
+                    st in PROFILE_ACTION_LANDMARKS ||
+                    t in NON_CHAT_PAGE_MARKERS ||
+                    st in NON_CHAT_PAGE_MARKERS
+            }
+        ) {
+            return true
+        }
+        val hasRightSelfMessage = blocks.any { b ->
+            b.boundsNorm.size == 4 &&
+                b.boundsNorm[1] in 240..855 &&
+                (b.boundsNorm[2] - b.boundsNorm[0]) >= 50 &&
+                b.text.trim() !in ME_TAB_LANDMARKS &&
+                classifySide(b.boundsNorm) == ChatBubbleSide.RIGHT_SELF
+        }
+        return hasRightSelfMessage
+    }
+
+    internal fun hasSufficientMeWechatIdLabelForMenuRecheck(blocks: List<OcrLineBlock>): Boolean {
+        if (isMeNonCandidateContextForMenuRecheck(blocks)) return false
+        val upper = blocks.filter { it.boundsNorm.size == 4 && !it.hasBubbleContainerProof && it.boundsNorm[1] in 0 until 300 }
+        if (upper.isEmpty()) return false
+
+        val allSeenIds = LinkedHashSet<String>()
+        for (b in blocks) {
+            meAccount(b.text.trim().removePrefix("|"))?.let { allSeenIds.add(it) }
+            meAccount(b.secondaryText.trim())?.let { allSeenIds.add(it) }
+            val reId = b.recheckedMeId.trim()
+            if (reId.isNotEmpty()) allSeenIds.add(reId)
+        }
+        if (allSeenIds.size > 1) return false
+
+        var hasCredibleInlineLabel = false
+        val splitLabels = ArrayList<OcrLineBlock>()
+        for (b in upper) {
+            val txt = b.text.trim()
+            val cleanPrefixTxt = txt.removePrefix("|")
+            val inlineId = meAccount(cleanPrefixTxt)
+            if (inlineId != null && WECHAT_ID_LABEL_PREFIX_REGEX.matches(cleanPrefixTxt)) {
+                val confOk = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true) ||
+                    (hasValidHighConfidence(b.secondaryConfidence) && meAccount(b.secondaryText) == inlineId) ||
+                    (b.recheckedMeId.isNotEmpty() && b.recheckedMeId == inlineId) ||
+                    (hasSpuriousIdStroke(b) && hasValidHighConfidence(b.confidence)) ||
+                    (b.confidence.isFinite() && b.confidence >= 0.40f)
+                if (confOk) {
+                    hasCredibleInlineLabel = true
+                }
+            } else if (WECHAT_ID_LABEL_ONLY_REGEX.matches(txt)) {
+                splitLabels.add(b)
+            }
+        }
+        if (hasCredibleInlineLabel) return true
+
+        for (labelBlock in splitLabels) {
+            val labelConfOk = hasCorroboratedTextConfidence(labelBlock, allowWechatIdLabelColonFold = true) ||
+                (labelBlock.confidence.isFinite() && labelBlock.confidence >= 0.50f)
+            if (!labelConfOk) continue
+            val labelRowY = (labelBlock.boundsNorm[1] + labelBlock.boundsNorm[3]) / 2
+            val adjMatches = upper.filter { b ->
+                if (b === labelBlock) return@filter false
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                val t = b.text.trim()
+                abs(cy - labelRowY) <= 16 &&
+                    (b.boundsNorm[0] - labelBlock.boundsNorm[2]) in -8..85 &&
+                    !WECHAT_ID_LABEL_ONLY_REGEX.matches(t) &&
+                    WeChatInAppAccountDetector.isValidFullWechatId(t)
+            }
+            if (adjMatches.size == 1) {
+                val adj = adjMatches[0]
+                val adjId = adj.text.trim()
+                if (allSeenIds.isEmpty() || allSeenIds == setOf(adjId)) {
+                    val adjConfOk = hasCorroboratedTextConfidence(adj, allowWechatIdLabelColonFold = false) ||
+                        (hasValidHighConfidence(adj.secondaryConfidence) && adj.secondaryText.trim() == adjId) ||
+                        (adj.confidence.isFinite() && adj.confidence >= 0.40f)
+                    if (adjConfOk) return true
+                }
+            }
+        }
+        return false
+    }
+
+    internal fun shouldConsiderMeMenuRegionRecheck(blocks: List<OcrLineBlock>): Boolean {
+        if (!hasSufficientMeWechatIdLabelForMenuRecheck(blocks)) return false
+        val detail = analyzeMeMenuRows(blocks).detail
+        return detail == MeTabLayoutFailureDetail.MENU_ROWS_INSUFFICIENT ||
+            detail == MeTabLayoutFailureDetail.BOTTOM_TABS_MISSING ||
+            detail == MeTabLayoutFailureDetail.MENU_ALIGNMENT_INVALID
+    }
+
+    private data class MeMenuCandidateStrip(
+        val tightNorm: IntArray,
+        val variants: List<IntArray>,
+        val positionValid: Boolean,
+    )
+
+    private fun rgbDistance(c1: Int, c2: Int): Int =
+        abs(((c1 ushr 16) and 0xFF) - ((c2 ushr 16) and 0xFF)) +
+            abs(((c1 ushr 8) and 0xFF) - ((c2 ushr 8) and 0xFF)) +
+            abs((c1 and 0xFF) - (c2 and 0xFF))
+
+    private fun detectUniformCardBgAtRow(
+        py: Int,
+        widthPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): Pair<Int, Int>? {
+        val sampleXs = intArrayOf(
+            ((widthPx * 560) / 1000).coerceIn(0, widthPx - 1),
+            ((widthPx * 640) / 1000).coerceIn(0, widthPx - 1),
+            ((widthPx * 720) / 1000).coerceIn(0, widthPx - 1),
+            ((widthPx * 800) / 1000).coerceIn(0, widthPx - 1),
+            ((widthPx * 860) / 1000).coerceIn(0, widthPx - 1),
+        )
+        val samples = IntArray(sampleXs.size) { pixelReader(sampleXs[it], py) }
+        for (candidate in samples) {
+            if (samples.count { rgbDistance(it, candidate) <= 18 } >= 4) {
+                return candidate to pixelLuma(candidate)
+            }
+        }
+        return null
+    }
+
+    private fun hasUniformFullWidthCardRow(
+        minX: Int,
+        maxX: Int,
+        minY: Int,
+        maxY: Int,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        rowBgRgb: Int,
+    ): Boolean {
+        val midY = ((minY + maxY) / 2).coerceIn(0, heightPx - 1)
+        val midX = ((minX + maxX) / 2).coerceIn(0, widthPx - 1)
+        val leftSamples = listOf(16, 32, 48).count { nx ->
+            val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
+        }
+        if (leftSamples < 2) return false
+        val rightSamples = listOf(960, 976, 988).count { nx ->
+            val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
+        }
+        if (rightSamples < 2) return false
+        val aboveY = (minY - maxOf(2, (maxY - minY + 1) / 5)).coerceIn(0, heightPx - 1)
+        val belowY = (maxY + maxOf(2, (maxY - minY + 1) / 5)).coerceIn(0, heightPx - 1)
+        val rightPadX = (maxX + maxOf(4, (maxY - minY + 1) / 3)).coerceIn(0, widthPx - 1)
+        if (rgbDistance(pixelReader(midX, aboveY), rowBgRgb) > 20 ||
+            rgbDistance(pixelReader(midX, belowY), rowBgRgb) > 20 ||
+            rgbDistance(pixelReader(rightPadX, midY), rowBgRgb) > 20
+        ) {
+            return false
+        }
+        // Reject tinted chat bubble containers whose padded border pixels were absorbed into the ink box.
+        val borderPts = listOf(
+            pixelReader(midX, minY),
+            pixelReader(midX, maxY),
+            pixelReader(minX, midY),
+            pixelReader(maxX, midY),
+        )
+        if (borderPts.all { rgbDistance(it, rowBgRgb) > 20 }) {
+            val rowBgLuma = pixelLuma(rowBgRgb)
+            var maxDeltaFromBg = 0
+            for (px in minX..maxX step maxOf(1, (maxX - minX) / 24)) {
+                val d = abs(pixelLuma(pixelReader(px, midY)) - rowBgLuma)
+                if (d > maxDeltaFromBg) maxDeltaFromBg = d
+            }
+            val allBordersMidContrast = borderPts.all { bp ->
+                val bDelta = abs(pixelLuma(bp) - rowBgLuma)
+                maxDeltaFromBg >= bDelta + 45 || borderPts.all { rgbDistance(it, bp) <= 24 } && maxDeltaFromBg >= 60 && bDelta in 12..120
+            }
+            if (allBordersMidContrast && borderPts.any { abs(pixelLuma(it) - rowBgLuma) + 45 <= maxDeltaFromBg }) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun pxToNormFloor(p: Int, total: Int): Int =
+        if (total <= 0) 0 else ((p * 1000) / total).coerceIn(0, 1000)
+
+    private fun pxToNormCeil(p: Int, total: Int): Int =
+        if (total <= 0) 0 else ((p * 1000 + total - 1) / total).coerceIn(0, 1000)
+
+    private fun scanMeMenuCandidatesFromPixels(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        searchTopNorm: Int,
+        searchBotNorm: Int,
+        anchorLeftNorm: Int?,
+    ): Pair<List<MeMenuCandidateStrip>, Boolean> {
+        val searchTopPx = ((searchTopNorm * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        val searchBotPx = (((searchBotNorm * heightPx) / 1000) - 1).coerceIn(searchTopPx, heightPx - 1)
+        val scanLeftPx = ((25 * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        val scanRightPx = ((700 * widthPx) / 1000).coerceIn(scanLeftPx, widthPx - 1)
+        val zoneH = searchBotPx - searchTopPx + 1
+        if (zoneH < 16 || scanRightPx - scanLeftPx < 24) return emptyList<MeMenuCandidateStrip>() to false
+
+        val lineHeightsPx = blocks.mapNotNull { b ->
+            if (b.boundsNorm.size != 4) return@mapNotNull null
+            val hn = b.boundsNorm[3] - b.boundsNorm[1]
+            if (hn in 12..46) ((hn * heightPx) / 1000) else null
+        }.sorted()
+        val estLineHPx = if (lineHeightsPx.isNotEmpty()) {
+            lineHeightsPx[lineHeightsPx.size / 2].coerceIn(14, maxOf(20, heightPx / 20))
+        } else {
+            ((20 * heightPx) / 1000).coerceIn(14, maxOf(20, heightPx / 20))
+        }
+        val minBandH = maxOf(6, (estLineHPx * 0.45f).toInt())
+        val maxSingleBandH = maxOf(minBandH + 6, (estLineHPx * 1.95f).toInt())
+        val minRowHits = maxOf(3, estLineHPx / 4)
+
+        val rowCounts = IntArray(zoneH)
+        val rowBgs = arrayOfNulls<Pair<Int, Int>>(zoneH)
+        for (ry in 0 until zoneH) {
+            val py = searchTopPx + ry
+            val bgPair = detectUniformCardBgAtRow(py, widthPx, pixelReader) ?: continue
+            rowBgs[ry] = bgPair
+            val (bgRgb, bgLuma) = bgPair
+            var hits = 0
+            for (px in scanLeftPx..scanRightPx) {
+                if (isInkPixel(pixelReader(px, py), bgRgb, bgLuma)) {
+                    hits++
+                }
+            }
+            rowCounts[ry] = hits
+        }
+
+        val rawBands = ArrayList<IntRange>()
+        var bandStart = -1
+        var gapRows = 0
+        for (ry in 0 until zoneH) {
+            if (rowCounts[ry] >= minRowHits) {
+                if (bandStart < 0) bandStart = ry
+                gapRows = 0
+            } else if (bandStart >= 0) {
+                gapRows++
+                if (gapRows > 1) {
+                    val bandEnd = (ry - gapRows).coerceAtLeast(bandStart)
+                    rawBands.add(bandStart..bandEnd)
+                    bandStart = -1
+                    gapRows = 0
+                }
+            }
+        }
+        if (bandStart >= 0) {
+            var end = zoneH - 1
+            while (end > bandStart && rowCounts[end] < minRowHits) end--
+            rawBands.add(bandStart..end)
+        }
+
+        val singleLineBands = ArrayList<IntRange>()
+        var sawOversizeMultiLineBlob = false
+        for (band in rawBands) {
+            val h = band.last - band.first + 1
+            if (h < minBandH) continue
+            if (h <= maxSingleBandH) {
+                singleLineBands.add(band)
+            } else {
+                val subThreshold = maxOf(minRowHits, (band.maxOf { rowCounts[it] } * 15) / 100)
+                var sStart = -1
+                var splitFound = false
+                for (ry in band) {
+                    if (rowCounts[ry] > subThreshold) {
+                        if (sStart < 0) sStart = ry
+                    } else if (sStart >= 0) {
+                        val sh = (ry - 1) - sStart + 1
+                        if (sh in minBandH..maxSingleBandH) {
+                            singleLineBands.add(sStart until ry)
+                            splitFound = true
+                        }
+                        sStart = -1
+                    }
+                }
+                if (sStart >= 0) {
+                    val sh = band.last - sStart + 1
+                    if (sh in minBandH..maxSingleBandH) {
+                        singleLineBands.add(sStart..band.last)
+                        splitFound = true
+                    }
+                }
+                if (!splitFound) sawOversizeMultiLineBlob = true
+            }
+        }
+
+        val out = ArrayList<MeMenuCandidateStrip>()
+        var sawInvalidPos = sawOversizeMultiLineBlob
+        for ((bandIdx, band) in singleLineBands.withIndex()) {
+            val bTopPx = searchTopPx + band.first
+            val bBotPx = searchTopPx + band.last
+            val bH = bBotPx - bTopPx + 1
+            val midRy = (band.first + band.last) / 2
+            val bgPair = rowBgs[midRy]
+                ?: (band.first..band.last).firstNotNullOfOrNull { rowBgs[it] }
+                ?: continue
+            val (bgRgb, bgLuma) = bgPair
+            val (_, bgChroma) = pixelChromaAndSat255(bgRgb)
+
+            val scanW = scanRightPx - scanLeftPx + 1
+            val colHits = IntArray(scanW)
+            for (i in 0 until scanW) {
+                val px = scanLeftPx + i
+                var hits = 0
+                for (py in bTopPx..bBotPx) {
+                    if (isInkPixel(pixelReader(px, py), bgRgb, bgLuma)) hits++
+                }
+                colHits[i] = hits
+            }
+
+            data class HorizChunk(val startPx: Int, val endPx: Int)
+            val splitGapPx = maxOf(3, (bH * 0.22f).toInt())
+            val chunks = ArrayList<HorizChunk>()
+            var cStart = -1
+            var lastActive = -1
+            for (i in 0 until scanW) {
+                if (colHits[i] > 0) {
+                    if (cStart < 0) cStart = i
+                    lastActive = i
+                } else if (cStart >= 0 && (i - lastActive) > splitGapPx) {
+                    chunks.add(HorizChunk(scanLeftPx + cStart, scanLeftPx + lastActive))
+                    cStart = -1
+                    lastActive = -1
+                }
+            }
+            if (cStart >= 0 && lastActive >= cStart) {
+                chunks.add(HorizChunk(scanLeftPx + cStart, scanLeftPx + lastActive))
+            }
+            if (chunks.isEmpty()) continue
+
+            fun chunkExtendsVerticallyOrHighChroma(chunk: HorizChunk): Boolean {
+                val topCheckY = (bTopPx - maxOf(2, bH / 6)).coerceAtLeast(0)
+                val botCheckY = (bBotPx + maxOf(2, bH / 6)).coerceAtMost(heightPx - 1)
+                var hasAccent = false
+                for (px in chunk.startPx..chunk.endPx) {
+                    if (topCheckY < bTopPx && isInkPixel(pixelReader(px, topCheckY), bgRgb, bgLuma)) return true
+                    if (botCheckY > bBotPx && isInkPixel(pixelReader(px, botCheckY), bgRgb, bgLuma)) return true
+                    for (py in bTopPx..bBotPx step maxOf(1, bH / 4)) {
+                        if (isHighChromaAccentPixel(pixelReader(px, py), bgChroma)) {
+                            hasAccent = true
+                        }
+                    }
+                }
+                return hasAccent
+            }
+
+            var firstTextIdx = 0
+            var leftGutterBoundaryPx = scanLeftPx
+            if (chunks.size >= 2) {
+                val c0 = chunks[0]
+                val c1 = chunks[1]
+                val c0X1Norm = pxToNormFloor(c0.startPx, widthPx)
+                val c1X1Norm = pxToNormFloor(c1.startPx, widthPx)
+                val gapToC1 = c1.startPx - c0.endPx - 1
+                val c0W = c0.endPx - c0.startPx + 1
+                val isIconLeading = c0X1Norm < 125 &&
+                    c0W <= (bH * 1.65f).toInt() &&
+                    c1X1Norm in 80..255 &&
+                    (
+                        gapToC1 >= maxOf(4, (bH * 0.40f).toInt()) ||
+                            (anchorLeftNorm != null && abs(c1X1Norm - anchorLeftNorm) + 12 < abs(c0X1Norm - anchorLeftNorm)) ||
+                            chunkExtendsVerticallyOrHighChroma(c0)
+                        )
+                if (isIconLeading) {
+                    firstTextIdx = 1
+                    leftGutterBoundaryPx = c0.endPx + maxOf(2, gapToC1 / 3)
+                }
+            }
+
+            val mergeGapPx = maxOf(8, (bH * 0.75f).toInt())
+            val maxTextRightPx = (520 * widthPx) / 1000
+            val runStartPx = chunks[firstTextIdx].startPx
+            var runEndPx = chunks[firstTextIdx].endPx
+            for (ci in (firstTextIdx + 1) until chunks.size) {
+                val nextChunk = chunks[ci]
+                if (nextChunk.startPx - runEndPx - 1 > mergeGapPx) break
+                if (nextChunk.endPx > maxTextRightPx && pxToNormCeil(nextChunk.endPx + 1, widthPx) > 550) break
+                runEndPx = nextChunk.endPx
+            }
+
+            var minX = Int.MAX_VALUE
+            var minY = Int.MAX_VALUE
+            var maxX = Int.MIN_VALUE
+            var maxY = Int.MIN_VALUE
+            for (py in bTopPx..bBotPx) {
+                for (px in runStartPx..runEndPx) {
+                    if (isInkPixel(pixelReader(px, py), bgRgb, bgLuma)) {
+                        if (px < minX) minX = px
+                        if (px > maxX) maxX = px
+                        if (py < minY) minY = py
+                        if (py > maxY) maxY = py
+                    }
+                }
+            }
+            if (maxX <= minX || maxY <= minY) continue
+            val tightH = maxY - minY + 1
+            val tightW = maxX - minX + 1
+            if (tightH < minBandH || tightH > maxSingleBandH || tightW < maxOf(tightH, estLineHPx)) {
+                sawInvalidPos = true
+                continue
+            }
+
+            if (!hasUniformFullWidthCardRow(minX, maxX, minY, maxY, widthPx, heightPx, pixelReader, bgRgb)) {
+                sawInvalidPos = true
+                continue
+            }
+
+            val tightNorm = clampNormalizedRect(
+                pxToNormFloor(minX, widthPx),
+                pxToNormFloor(minY, heightPx),
+                pxToNormCeil(maxX + 1, widthPx),
+                pxToNormCeil(maxY + 1, heightPx),
+            ) ?: continue
+
+            val posValid = tightNorm[0] in 80..235 &&
+                tightNorm[2] <= 510 &&
+                tightNorm[1] in searchTopNorm..searchBotNorm &&
+                (anchorLeftNorm == null || abs(tightNorm[0] - anchorLeftNorm) <= 45)
+            if (!posValid) {
+                sawInvalidPos = true
+                out.add(MeMenuCandidateStrip(tightNorm, emptyList(), positionValid = false))
+                continue
+            }
+
+            val prevBot = if (bandIdx > 0) searchTopPx + singleLineBands[bandIdx - 1].last else (searchTopPx - 1)
+            val nextTop = if (bandIdx + 1 < singleLineBands.size) searchTopPx + singleLineBands[bandIdx + 1].first else (searchBotPx + 1)
+            val padX = maxOf(2, tightH / 6)
+            val padY = maxOf(1, tightH / 8)
+            val safeL = (minX - padX).coerceAtLeast(leftGutterBoundaryPx).coerceIn(0, widthPx - 1)
+            val safeT = (minY - padY).coerceAtLeast(prevBot + 2).coerceIn(0, heightPx - 1)
+            val safeR = (maxX + 1 + padX).coerceAtMost(maxTextRightPx).coerceIn(safeL + 1, widthPx)
+            val safeB = (maxY + 1 + padY).coerceAtMost(nextTop - 1).coerceIn(safeT + 1, heightPx)
+            val paddedNorm = clampNormalizedRect(
+                pxToNormFloor(safeL, widthPx),
+                pxToNormFloor(safeT, heightPx),
+                pxToNormCeil(safeR, widthPx),
+                pxToNormCeil(safeB, heightPx),
+            )
+            val variants = if (paddedNorm != null && !paddedNorm.contentEquals(tightNorm)) {
+                listOf(tightNorm, paddedNorm)
+            } else {
+                listOf(tightNorm)
+            }
+            out.add(MeMenuCandidateStrip(tightNorm, variants, positionValid = true))
+        }
+        return out to sawInvalidPos
+    }
+
+    private data class ConfirmedMeMenuRowsExtraction(
+        val rows: List<Pair<String, OcrLineBlock>> = emptyList(),
+        val hasAlignmentOrOverlapConflict: Boolean = false,
+        val hasDuplicateLandmark: Boolean = false,
+    )
+
+    // Extracts already reliably confirmed independent menu rows for anchor, alignment,
+    // deduplication, overlap avoidance, and probe budgeting without changing fail-closed empty sets in meMenuRows().
+    private fun collectIndependentConfirmedMeMenuRows(
+        blocks: List<OcrLineBlock>,
+        bottomTabMinTopNorm: Int,
+    ): ConfirmedMeMenuRowsExtraction {
+        val maxMenuTopNorm = minOf(850, bottomTabMinTopNorm - 10)
+        val rawConfirmed = blocks.mapNotNull { line ->
+            val b = line.boundsNorm
+            if (b.size != 4 || line.hasBubbleContainerProof) return@mapNotNull null
+            if (b[0] !in 80..235 || b[2] > 510 || b[1] !in 205..maxMenuTopNorm) return@mapNotNull null
+            val label = resolveHighConfidenceLayoutText(line, ME_TAB_LANDMARKS) ?: return@mapNotNull null
+            label to line
+        }.sortedWith(compareBy<Pair<String, OcrLineBlock>> { it.second.boundsNorm[1] }.thenBy { it.second.boundsNorm[0] })
+
+        if (rawConfirmed.isEmpty()) return ConfirmedMeMenuRowsExtraction()
+
+        val seenLabels = HashSet<String>()
+        var hasDuplicate = false
+        for ((label, _) in rawConfirmed) {
+            if (!seenLabels.add(label)) {
+                hasDuplicate = true
+            }
+        }
+        val minX1 = rawConfirmed.minOf { it.second.boundsNorm[0] }
+        val maxX1 = rawConfirmed.maxOf { it.second.boundsNorm[0] }
+        val hasMisalignment = rawConfirmed.size >= 2 && (maxX1 - minX1 > 45)
+        val hasOverlapOrCrowded = rawConfirmed.zipWithNext().any { (a, b) ->
+            val ab = a.second.boundsNorm
+            val bb = b.second.boundsNorm
+            bb[1] - ab[1] < 35 || bb[1] <= ab[3]
+        }
+        return ConfirmedMeMenuRowsExtraction(
+            rows = rawConfirmed,
+            hasAlignmentOrOverlapConflict = hasMisalignment || hasOverlapOrCrowded,
+            hasDuplicateLandmark = hasDuplicate,
+        )
+    }
+
+    internal fun recheckMeTabMenuRegion(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        readStrip: (IntArray) -> ProfileStripReadOutcome,
+        debugBuild: Boolean = com.touchlink.android.BuildConfig.DEBUG,
+    ): List<OcrLineBlock> {
+        if (widthPx < 64 || heightPx < 64 || blocks.isEmpty()) {
+            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
+        }
+        if (isMeNonCandidateContextForMenuRecheck(blocks)) {
+            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
+        }
+        val initialAnalysis = analyzeMeMenuRows(blocks)
+        if (initialAnalysis.detail == MeTabLayoutFailureDetail.OK) {
+            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
+        }
+        if (!hasSufficientMeWechatIdLabelForMenuRecheck(blocks)) {
+            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
+        }
+
+        val upperLabels = blocks.filter {
+            it.boundsNorm.size == 4 &&
+                !it.hasBubbleContainerProof &&
+                it.boundsNorm[1] in 0 until 300 &&
+                (WECHAT_ID_LABEL_PREFIX_REGEX.matches(it.text.trim()) || WECHAT_ID_LABEL_ONLY_REGEX.matches(it.text.trim()))
+        }
+        val labelMaxBot = upperLabels.maxOfOrNull { it.boundsNorm[3] } ?: 185
+        val bottomTabMinTop = blocks.filter { b ->
+            b.boundsNorm.size == 4 &&
+                b.boundsNorm[1] >= 840 &&
+                (b.text.trim() in HOME_TAB_SLOTS_SET || b.secondaryText.trim() in HOME_TAB_SLOTS_SET)
+        }.minOfOrNull { it.boundsNorm[1] } ?: 860
+        val searchTopNorm = maxOf(190, labelMaxBot + 10)
+        val searchBotNorm = minOf(855, bottomTabMinTop - 10)
+        if (searchBotNorm <= searchTopNorm + 20) {
+            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.INVALID_POSITION, debugBuild)
+        }
+
+        val confirmedExtraction = collectIndependentConfirmedMeMenuRows(
+            blocks = blocks,
+            bottomTabMinTopNorm = bottomTabMinTop,
+        )
+        if (confirmedExtraction.hasAlignmentOrOverlapConflict || confirmedExtraction.hasDuplicateLandmark) {
+            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.INVALID_POSITION, debugBuild)
+        }
+        val existingConfirmedPairs = confirmedExtraction.rows
+        val existingConfirmedRows = existingConfirmedPairs.map { it.second }
+        val anchorLeftNorm = existingConfirmedRows.minOfOrNull { it.boundsNorm[0] }
+        val (candidates, sawScanInvalidPos) = scanMeMenuCandidatesFromPixels(
+            blocks = blocks,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = pixelReader,
+            searchTopNorm = searchTopNorm,
+            searchBotNorm = searchBotNorm,
+            anchorLeftNorm = anchorLeftNorm,
+        )
+
+        val rawMenuLikeOutOfPos = blocks.any { b ->
+            b.boundsNorm.size == 4 &&
+                (b.boundsNorm[1] in 160..870) &&
+                b.text.trim().any { c -> !c.isWhitespace() } &&
+                (ME_TAB_LANDMARKS.any { lm -> b.text.trim() == lm || b.secondaryText.trim() == lm }) &&
+                (b.boundsNorm[0] !in 80..235 || b.boundsNorm[2] > 510 || b.boundsNorm[1] !in searchTopNorm..searchBotNorm || b.hasBubbleContainerProof)
+        }
+        var invalidPositionSeen = sawScanInvalidPos || candidates.any { !it.positionValid } || rawMenuLikeOutOfPos
+
+        val unconfirmedValidCandidates = ArrayList<MeMenuCandidateStrip>()
+        for (cand in candidates) {
+            if (!cand.positionValid || cand.variants.isEmpty()) continue
+            val b = cand.tightNorm
+            val matchesConfirmedRow = existingConfirmedRows.any { ex ->
+                val eb = ex.boundsNorm
+                !(eb[3] + 6 < b[1] || b[3] + 6 < eb[1]) &&
+                    abs(b[1] - eb[1]) <= 15 &&
+                    abs(b[3] - eb[3]) <= 15
+            }
+            if (matchesConfirmedRow) {
+                continue
+            }
+            val overlapsOrCrowdedConfirmed = existingConfirmedRows.any { ex ->
+                val eb = ex.boundsNorm
+                !(eb[3] + 4 < b[1] || b[3] + 4 < eb[1]) || abs(b[1] - eb[1]) < 35
+            }
+            if (overlapsOrCrowdedConfirmed) {
+                invalidPositionSeen = true
+                continue
+            }
+            unconfirmedValidCandidates.add(cand)
+        }
+
+        if (unconfirmedValidCandidates.isEmpty()) {
+            val failState = if (invalidPositionSeen) {
+                MeMenuRegionRecheckState.INVALID_POSITION
+            } else {
+                MeMenuRegionRecheckState.MISSING_CANDIDATES
+            }
+            return attachMenuRegionRecheckState(blocks, failState, debugBuild)
+        }
+
+        val resolvedLandmarkNames = existingConfirmedPairs.map { it.first }.toMutableSet()
+        val acceptedBlocks = ArrayList<OcrLineBlock>()
+        var probedValidCount = 0
+        var lowConfCount = 0
+        var alignmentRejectedCount = 0
+        var duplicateRejectedCount = 0
+        var interruptedByBudgetOrTimeout = false
+
+        val maxCandidates = 6
+        var candidateProcessed = 0
+        for (cand in unconfirmedValidCandidates) {
+            if (candidateProcessed >= maxCandidates) break
+            val b = cand.tightNorm
+            candidateProcessed++
+            probedValidCount++
+
+            var matchedLabel: String? = null
+            var matchedConf = 0.0f
+            var conflictHit = false
+            val seenCandidateWords = LinkedHashSet<String>()
+
+            for ((vIdx, variant) in cand.variants.withIndex()) {
+                val outcome = readStrip(variant)
+                if (outcome.interrupted) {
+                    interruptedByBudgetOrTimeout = true
+                    break
+                }
+                val res = outcome.result ?: continue
+                val txt = res.text.trim()
+                if (txt.isEmpty()) continue
+                if ('\n' in txt || '\r' in txt) {
+                    conflictHit = true
+                    break
+                }
+                if (txt in PROFILE_ACTION_LANDMARKS || txt in NON_CHAT_PAGE_MARKERS || txt in CHAT_INPUT_OCR_CHROME) {
+                    return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
+                }
+                if (res.confidence.isFinite() && res.confidence > 0.0f) {
+                    seenCandidateWords.add(txt)
+                }
+                if (hasValidHighConfidence(res.confidence) && txt in ME_TAB_LANDMARKS) {
+                    if (matchedLabel == null) {
+                        matchedLabel = txt
+                        matchedConf = res.confidence
+                    } else if (matchedLabel != txt) {
+                        conflictHit = true
+                        break
+                    } else {
+                        matchedConf = minOf(matchedConf, res.confidence)
+                    }
+                    // If tight exact read already returned clean high-confidence whitelist match, stop unless checking next only when tight missed.
+                    if (vIdx == 0) break
+                }
+            }
+            if (interruptedByBudgetOrTimeout) break
+            if (conflictHit || seenCandidateWords.count { it in ME_TAB_LANDMARKS } > 1) {
+                lowConfCount++
+                continue
+            }
+            val finalLabel = matchedLabel
+            if (finalLabel == null || !hasValidHighConfidence(matchedConf)) {
+                lowConfCount++
+                continue
+            }
+            if (finalLabel in resolvedLandmarkNames) {
+                duplicateRejectedCount++
+                continue
+            }
+            val allCurrentRows = existingConfirmedRows + acceptedBlocks
+            if (allCurrentRows.isNotEmpty()) {
+                val minX1 = minOf(allCurrentRows.minOf { it.boundsNorm[0] }, b[0])
+                val maxX1 = maxOf(allCurrentRows.maxOf { it.boundsNorm[0] }, b[0])
+                val violatesSpacingOrOverlap = allCurrentRows.any { ex ->
+                    val eb = ex.boundsNorm
+                    abs(b[1] - eb[1]) < 35 || !(eb[3] < b[1] || b[3] < eb[1])
+                }
+                if (maxX1 - minX1 > 45 || violatesSpacingOrOverlap) {
+                    alignmentRejectedCount++
+                    continue
+                }
+            }
+            resolvedLandmarkNames.add(finalLabel)
+            acceptedBlocks.add(
+                OcrLineBlock(
+                    text = "",
+                    boundsNorm = b,
+                    confidence = 0.0f,
+                    secondaryText = finalLabel,
+                    secondaryConfidence = matchedConf,
+                    recheckedMeMenuLandmark = finalLabel,
+                ),
+            )
+        }
+
+        if (interruptedByBudgetOrTimeout || acceptedBlocks.isEmpty()) {
+            val failState = when {
+                interruptedByBudgetOrTimeout -> MeMenuRegionRecheckState.LOW_CONFIDENCE
+                duplicateRejectedCount > 0 || invalidPositionSeen || alignmentRejectedCount > 0 -> MeMenuRegionRecheckState.INVALID_POSITION
+                lowConfCount > 0 -> MeMenuRegionRecheckState.LOW_CONFIDENCE
+                probedValidCount == 0 -> MeMenuRegionRecheckState.MISSING_CANDIDATES
+                else -> MeMenuRegionRecheckState.LOW_CONFIDENCE
+            }
+            return attachMenuRegionRecheckState(blocks, failState, debugBuild)
+        }
+
+        if (duplicateRejectedCount > 0 || alignmentRejectedCount > 0) {
+            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.INVALID_POSITION, debugBuild)
+        }
+
+        val merged = blocks + acceptedBlocks
+        val postAnalysis = analyzeMeMenuRows(merged)
+        if (postAnalysis.detail == MeTabLayoutFailureDetail.OK) {
+            return attachMenuRegionRecheckState(merged, MeMenuRegionRecheckState.HIT, debugBuild)
+        }
+        val incompleteState = when {
+            postAnalysis.detail == MeTabLayoutFailureDetail.MENU_ALIGNMENT_INVALID -> MeMenuRegionRecheckState.INVALID_POSITION
+            duplicateRejectedCount > 0 || invalidPositionSeen || alignmentRejectedCount > 0 -> MeMenuRegionRecheckState.INVALID_POSITION
+            lowConfCount > 0 -> MeMenuRegionRecheckState.LOW_CONFIDENCE
+            else -> MeMenuRegionRecheckState.MISSING_CANDIDATES
+        }
+        return attachMenuRegionRecheckState(blocks, incompleteState, debugBuild)
     }
 
     internal fun shouldConsiderProfileIdRecheck(blocks: List<OcrLineBlock>): Boolean {

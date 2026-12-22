@@ -246,7 +246,9 @@ object LocalScreenOcrCapture {
         if (blocks.isEmpty() || widthPx <= 0 || heightPx <= 0) return blocks
         val shouldCheckProfile = runBubbleAndProfileRecheck &&
             shouldConsiderProfileRecheck(blocks, widthPx, heightPx, pixelReader)
-        if (blocks.none { needsSecondPass(it, recheckMeId) } && !shouldCheckProfile) {
+        val shouldCheckMeMenu = recheckMeId &&
+            WeChatChatBackfillVerifier.shouldConsiderMeMenuRegionRecheck(blocks)
+        if (blocks.none { needsSecondPass(it, recheckMeId) } && !shouldCheckProfile && !shouldCheckMeMenu) {
             val base = attachSecondPassDiagState(blocks, WeChatChatBackfillVerifier.OcrSecondPassDiagState.NOT_NEEDED)
             return if (runBubbleAndProfileRecheck) {
                 assignBubbleContainersFromSampler(base, widthPx, heightPx, pixelReader)
@@ -510,6 +512,53 @@ object LocalScreenOcrCapture {
                                                 readStrip = ::probeExactStrip,
                                             )
                                         }
+                                    } else if (recheckMeId &&
+                                        !aborted.get() &&
+                                        System.nanoTime() < deadlineNs
+                                    ) {
+                                        var remainingMenuProbes = 12
+                                        fun probeMenuStrip(stripBounds: IntArray): WeChatChatBackfillVerifier.ProfileStripReadOutcome {
+                                            if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                                hitDeadline = true
+                                                return WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                            }
+                                            if (remainingMenuProbes <= 0) {
+                                                return WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                            }
+                                            remainingMenuProbes--
+                                            val callResult = runCatching {
+                                                openedVerifier.recognizeLineExact(
+                                                    widthPx = widthPx,
+                                                    heightPx = heightPx,
+                                                    pixelReader = pixelReader,
+                                                    boundsNorm = stripBounds,
+                                                )
+                                            }
+                                            return if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                                hitDeadline = true
+                                                WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                            } else if (callResult.isFailure) {
+                                                WeChatChatBackfillVerifier.ProfileStripReadOutcome(interrupted = true)
+                                            } else {
+                                                val sec = callResult.getOrNull()
+                                                WeChatChatBackfillVerifier.ProfileStripReadOutcome(
+                                                    result = sec?.let {
+                                                        SecondaryLineResult(
+                                                            text = it.text.trim(),
+                                                            confidence = sanitizeOcrConfidence(it.confidence),
+                                                        )
+                                                    },
+                                                    interrupted = false,
+                                                )
+                                            }
+                                        }
+                                        output = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
+                                            blocks = output,
+                                            widthPx = widthPx,
+                                            heightPx = heightPx,
+                                            pixelReader = pixelReader,
+                                            readStrip = ::probeMenuStrip,
+                                        )
                                     }
                                     diagState = when {
                                         hitDeadline || aborted.get() -> {
@@ -1217,8 +1266,10 @@ object LocalScreenOcrCapture {
                                         if (isSubscribed()) {
                                             val needProfileCheck = (meRowReader != null) &&
                                                 shouldConsiderProfileRecheck(blocks, widthPx, heightPx, pixelReader)
+                                            val needMeMenuCheck = (meRowReader != null) &&
+                                                WeChatChatBackfillVerifier.shouldConsiderMeMenuRegionRecheck(blocks)
                                             if (secondPassFactory != null &&
-                                                (blocks.any { needsSecondPass(it, meRowReader != null) } || needProfileCheck)
+                                                (blocks.any { needsSecondPass(it, meRowReader != null) } || needProfileCheck || needMeMenuCheck)
                                             ) {
                                                 rawBlocksForSecondPass = blocks
                                                 deferReleaseToCoroutine = true
@@ -1907,7 +1958,7 @@ object LocalScreenOcrCapture {
         }
 
         val indexed = blocks.mapIndexed { idx, blk -> idx to blk }
-            .filter { (_, blk) -> blk.text.trim().isNotEmpty() && blk.boundsNorm.size == 4 }
+            .filter { (_, blk) -> (blk.text.trim().isNotEmpty() || blk.recheckedMeMenuLandmark.isNotEmpty()) && blk.boundsNorm.size == 4 }
             .sortedWith(compareBy<Pair<Int, OcrLineBlock>> { it.second.boundsNorm[1] }.thenBy { it.second.boundsNorm[0] })
 
         data class LineColorMeta(

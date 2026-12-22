@@ -520,5 +520,46 @@ class WeChatMeTabReceiptTest {
                 diagnosticDetail = preDiag,
             ),
         )
+
+        for (menuState in WeChatChatBackfillVerifier.MeMenuRegionRecheckState.entries) {
+            val withMenuState = onePlusMeBlocks.mapIndexed { idx, b ->
+                if (idx == 0) b.copy(menuRegionRecheckState = menuState.name) else b
+            }
+            assertEquals(menuState, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(withMenuState, debugBuild = true))
+            assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(withMenuState, debugBuild = false))
+
+            val menuDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(withMenuState, "OCR_LOW_CONFIDENCE", sensitiveWxid, debugBuild = true)
+            assertTrue(menuDiag, menuDiag.contains("menu_recheck=${menuState.name}"))
+            assertFalse(menuDiag, menuDiag.any { it.isDigit() })
+            assertFalse(menuDiag, menuDiag.contains(sensitiveWxid))
+
+            val releaseDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(withMenuState, "OCR_LOW_CONFIDENCE", sensitiveWxid, debugBuild = false)
+            assertFalse(releaseDiag, releaseDiag.contains("menu_recheck="))
+
+            val coordMenuLog = com.touchlink.android.agent.ScopedCustomerVerificationCoordinator.buildScopedDiagLogLine(
+                debugBuild = true,
+                eventName = "scoped_manual_step_diag",
+                attemptStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                resultStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                diagnosticDetail = menuDiag,
+            )!!
+            assertTrue(coordMenuLog, coordMenuLog.contains("menu_recheck=${menuState.name}"))
+            assertFalse(coordMenuLog, coordMenuLog.contains("guard_detail="))
+        }
+
+        // Security invariants for recheckedMeMenuLandmark: reject bubble, low confidence, out-of-bounds, and non-whitelist
+        val bubbledRecheck = listOf(
+            OcrLineBlock("微信号：$sensitiveWxid", intArrayOf(250, 161, 539, 181), confidence = 0.92f),
+            OcrLineBlock("", intArrayOf(137, 287, 223, 307), confidence = 0.0f, secondaryText = "服务", secondaryConfidence = 0.95f, recheckedMeMenuLandmark = "服务", hasBubbleContainerProof = true),
+            OcrLineBlock("", intArrayOf(137, 362, 223, 382), confidence = 0.0f, secondaryText = "收藏", secondaryConfidence = 0.95f, recheckedMeMenuLandmark = "收藏"),
+            OcrLineBlock("", intArrayOf(140, 617, 226, 637), confidence = 0.0f, secondaryText = "表情", secondaryConfidence = 0.95f, recheckedMeMenuLandmark = "表情"),
+            OcrLineBlock("", intArrayOf(140, 692, 226, 712), confidence = 0.0f, secondaryText = "设置", secondaryConfidence = 0.95f, recheckedMeMenuLandmark = "设置"),
+        )
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(bubbledRecheck, sensitiveWxid).ok)
+        val lowConfRecheck = bubbledRecheck.mapIndexed { idx, b ->
+            if (idx == 1) b.copy(hasBubbleContainerProof = false, secondaryConfidence = 0.65f) else b
+        }
+        assertTrue(WeChatChatBackfillVerifier.meMenuRows(lowConfRecheck).isEmpty())
     }
 }
