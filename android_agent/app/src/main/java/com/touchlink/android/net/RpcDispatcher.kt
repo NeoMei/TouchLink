@@ -301,25 +301,41 @@ class RpcDispatcher(
         debugEnabled: Boolean = BuildConfig.DEBUG,
     ): JSONObject {
         val result = JSONObject().put("ok", true).put("observation", obs.envelope)
-        if (BuildConfig.DEBUG && debugEnabled && includeTree) {
-            val envCount = obs.envelope.optJSONArray("nodes")?.length() ?: 0
-            val rpcCount = result.optJSONObject("observation")?.optJSONArray("nodes")?.length() ?: 0
-            if (rpcCount == 0) {
-                val diag = formatObserveTreeDiagnostic(
-                    stats = obs.treeDiagStats,
-                    includeTree = true,
-                    bridgeNull = obs.snapshot == null && obs.treeDiagStats == null,
-                    guardAllowed = obs.treeDiagStats?.guardAllowed ?: !obs.envelope.optBoolean("isolation_blocked", false),
-                    postGuardAllowed = obs.treeDiagStats?.postGuardAllowed ?: !obs.envelope.optBoolean("isolation_blocked", false),
-                    guardStrippedNodes = obs.treeDiagStats?.guardStrippedNodes ?: false,
-                    envelopeNodeCount = envCount,
-                    rpcNodeCount = rpcCount,
-                    debugEnabled = true,
-                )
-                AgentRuntime.log("OBS_DIAG", diag)
-            }
+        val rpcCount = result.optJSONObject("observation")?.optJSONArray("nodes")?.length() ?: 0
+        val diag = resolveObserveRpcDiagnostic(
+            obs = obs,
+            includeTree = includeTree,
+            rpcNodeCount = rpcCount,
+            debugEnabled = debugEnabled,
+        )
+        if (!diag.isNullOrBlank()) {
+            AgentRuntime.log("OBS_DIAG", diag)
         }
         return result
+    }
+
+    internal fun resolveObserveRpcDiagnostic(
+        obs: CollectedObservation,
+        includeTree: Boolean,
+        rpcNodeCount: Int,
+        debugEnabled: Boolean = BuildConfig.DEBUG,
+    ): String? {
+        if (!BuildConfig.DEBUG || !debugEnabled || !includeTree || rpcNodeCount != 0) return null
+        val envCount = obs.envelope.optJSONArray("nodes")?.length() ?: 0
+        if (obs.debugDiagnostic.isNotBlank() && envCount == rpcNodeCount) {
+            return obs.debugDiagnostic
+        }
+        return formatObserveTreeDiagnostic(
+            stats = obs.treeDiagStats,
+            includeTree = true,
+            bridgeNull = obs.bridgeNull || (obs.snapshot == null && obs.treeDiagStats == null),
+            guardAllowed = obs.treeDiagStats?.guardAllowed ?: !obs.envelope.optBoolean("isolation_blocked", false),
+            postGuardAllowed = obs.treeDiagStats?.postGuardAllowed ?: !obs.envelope.optBoolean("isolation_blocked", false),
+            guardStrippedNodes = obs.treeDiagStats?.guardStrippedNodes ?: false,
+            envelopeNodeCount = envCount,
+            rpcNodeCount = rpcNodeCount,
+            debugEnabled = true,
+        )
     }
 
     private suspend fun handleExec(params: JSONObject): JSONObject {

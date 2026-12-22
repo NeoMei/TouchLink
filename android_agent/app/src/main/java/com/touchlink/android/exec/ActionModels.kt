@@ -110,6 +110,7 @@ data class CollectedObservation(
     val somApplied: Boolean,
     internal val treeDiagStats: UiTreeExtractDiagStats? = null,
     internal val debugDiagnostic: String = "",
+    internal val bridgeNull: Boolean = false,
 )
 
 internal fun formatObserveTreeDiagnostic(
@@ -729,10 +730,11 @@ class ObservationCollector internal constructor(
                 postGuardAllowed = postGuardAllowedValue,
                 guardStrippedNodes = stripped,
             )
+            val bridgeNullValue = includeTree && capturedForGuard == null
             val diagLine = formatObserveTreeDiagnostic(
                 stats = baseStats,
                 includeTree = includeTree,
-                bridgeNull = includeTree && capturedForGuard == null,
+                bridgeNull = bridgeNullValue,
                 guardAllowed = guardDecision.allowed,
                 postGuardAllowed = postGuardAllowedValue,
                 guardStrippedNodes = stripped,
@@ -747,6 +749,7 @@ class ObservationCollector internal constructor(
                 somApplied = false,
                 treeDiagStats = baseStats,
                 debugDiagnostic = diagLine,
+                bridgeNull = bridgeNullValue,
             )
         }
 
@@ -915,10 +918,11 @@ class ObservationCollector internal constructor(
             postGuardAllowed = true,
             guardStrippedNodes = stripped,
         )
+        val bridgeNullValue = includeTree && capturedForGuard == null
         val diagLine = formatObserveTreeDiagnostic(
             stats = finalStats,
             includeTree = includeTree,
-            bridgeNull = includeTree && capturedForGuard == null,
+            bridgeNull = bridgeNullValue,
             guardAllowed = guardDecision.allowed,
             postGuardAllowed = true,
             guardStrippedNodes = stripped,
@@ -934,6 +938,7 @@ class ObservationCollector internal constructor(
             somApplied = somApplied,
             treeDiagStats = finalStats,
             debugDiagnostic = diagLine,
+            bridgeNull = bridgeNullValue,
         )
     }
 
