@@ -1,6 +1,17 @@
 # https://touchlink.quukk.com/robots.txt
 # 灵指 TouchLink — Hybrid Soft + Hardware Mobile Agent & Task Bounty Platform
+
 User-agent: *
+User-agent: Googlebot
+User-agent: Bingbot
+User-agent: Baiduspider
+User-agent: GPTBot
+User-agent: OAI-SearchBot
+User-agent: ChatGPT-User
+User-agent: ClaudeBot
+User-agent: PerplexityBot
+User-agent: Google-Extended
+User-agent: Applebot-Extended
 Allow: /
 Allow: /en/
 Allow: /hardware
@@ -16,42 +27,5 @@ Disallow: /ws/
 Disallow: /console
 Disallow: /metrics
 Disallow: /setup
-
-User-agent: Googlebot
-Allow: /
-Disallow: /api/
-
-User-agent: Bingbot
-Allow: /
-Disallow: /api/
-
-User-agent: Baiduspider
-Allow: /
-Disallow: /api/
-
-User-agent: GPTBot
-Allow: /
-Disallow: /api/
-
-User-agent: OAI-SearchBot
-Allow: /
-Disallow: /api/
-
-User-agent: ChatGPT-User
-Allow: /
-
-User-agent: ClaudeBot
-Allow: /
-Disallow: /api/
-
-User-agent: PerplexityBot
-Allow: /
-Disallow: /api/
-
-User-agent: Google-Extended
-Allow: /
-
-User-agent: Applebot-Extended
-Allow: /
 
 Sitemap: https://touchlink.quukk.com/sitemap.xml

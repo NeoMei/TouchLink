@@ -209,7 +209,7 @@ def create_app(
         site_dir = (Path(__file__).resolve().parent.parent / settings.site_dist_dir).resolve()
     brand_dir = site_dir / "brand"
     if brand_dir.is_dir():
-        app.mount("/brand", StaticFiles(directory=str(brand_dir)), name="site-brand")
+        app.mount("/brand", StaticFiles(directory=str(brand_dir), html=True), name="site-brand")
 
     @app.get("/", include_in_schema=False)
     async def root_homepage():
@@ -230,6 +230,17 @@ def create_app(
         if en_index.is_file():
             return FileResponse(en_index)
         return RedirectResponse(url="/", status_code=302)
+
+    @app.get("/en/brand", include_in_schema=False)
+    async def en_brand_redirect():
+        return RedirectResponse(url="/en/brand/", status_code=301)
+
+    @app.get("/en/brand/", include_in_schema=False)
+    async def en_brand_page():
+        en_brand_index = site_dir / "en" / "brand" / "index.html"
+        if en_brand_index.is_file():
+            return FileResponse(en_brand_index)
+        return JSONResponse(status_code=404, content={"detail": "English brand page not found."})
 
     @app.get("/setup", include_in_schema=False)
     @app.get("/setup/", include_in_schema=False)
@@ -350,13 +361,34 @@ def create_app(
             ]
         )
 
-    for _static_name in ("site.css", "robots.txt", "sitemap.xml", "llms.txt", "favicon.svg"):
+    @app.get("/.well-known/llms.txt", include_in_schema=False)
+    async def wellknown_llms():
+        return RedirectResponse(url="/llms.txt", status_code=301)
+
+    @app.get("/.well-known/agent-manifest.json", include_in_schema=False)
+    async def wellknown_agent_manifest():
+        return RedirectResponse(url="/agent-manifest.json", status_code=301)
+
+    _site_media_types = {
+        "llms.txt": "text/markdown; charset=utf-8",
+        "llms-full.txt": "text/markdown; charset=utf-8",
+        "agent-manifest.json": "application/json; charset=utf-8",
+    }
+    for _static_name in (
+        "site.css",
+        "robots.txt",
+        "sitemap.xml",
+        "llms.txt",
+        "llms-full.txt",
+        "agent-manifest.json",
+        "favicon.svg",
+    ):
         def _make_site_file_handler(filename: str):
             async def _serve_site_file():
                 target = site_dir / filename
                 if target.is_file():
-                    return FileResponse(target)
-                return RedirectResponse(url="/", status_code=404)
+                    return FileResponse(target, media_type=_site_media_types.get(filename))
+                return JSONResponse(status_code=404, content={"detail": "Not found."})
             return _serve_site_file
         app.add_api_route(f"/{_static_name}", _make_site_file_handler(_static_name), methods=["GET"], include_in_schema=False)
 
