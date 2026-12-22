@@ -2721,6 +2721,243 @@ class WeChatConsentProgressTest {
             // Newer round remains healthy & restorable!
             assertTrue(WeChatIsolationController.engine.hasActiveOcrConsentSuspension(81_200L))
             assertTrue(WeChatIsolationController.engine.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 81_250L, visibleWindows = listOf(wechatFocused)))
+
+            // 6. Wildcard session IDs (-1L and 0L) MUST NEVER probe, clear transient timer, or start capture
+            for (badSid in listOf(-1L, 0L)) {
+                val base = 90_000L + if (badSid == 0L) 2_000L else 0L
+                val realSid = setupTransientLive(base, confirmResult = true, mode = "live_baseline")
+                assertTrue(realSid > 0L)
+                var wildcardProbeCalls = 0
+                var wildcardCaptureStarted = false
+                assertFalse(
+                    WeChatIsolationController.noteLiveOcrForegroundServiceEntered(
+                        expectedConsentSessionId = badSid,
+                        ocrMode = "live_baseline",
+                        nowMs = base + 560L,
+                    )
+                )
+                val probeRes = AgentForegroundService.probeLiveTransientPrimaryMetadataOnce(
+                    controller = WeChatIsolationController,
+                    isUnlocked = { true },
+                    preconditionProvider = {
+                        wildcardProbeCalls++
+                        AgentAccessibilityService.OcrWindowPrecondition(
+                            ok = true, pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 23,
+                            visibleWindows = listOf(wechatFocused), osWindowUserMatchPrimary = true,
+                        )
+                    },
+                    clockMs = { base + 600L },
+                    expectedConsentSessionId = badSid,
+                    ocrMode = "live_baseline",
+                )
+                assertFalse("wildcard sid=$badSid must be ineligible", probeRes.eligible)
+                assertEquals(0, wildcardProbeCalls)
+                var threwMismatch = false
+                try {
+                    runBlocking {
+                        AgentForegroundService.runBoundedLiveTransientSettleAndCapture(
+                            controller = WeChatIsolationController,
+                            isUnlocked = { true },
+                            preconditionProvider = {
+                                wildcardProbeCalls++
+                                AgentAccessibilityService.OcrWindowPrecondition(
+                                    ok = true, pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 23,
+                                    visibleWindows = listOf(wechatFocused), osWindowUserMatchPrimary = true,
+                                )
+                            },
+                            clockMs = { base + 610L },
+                            expectedConsentSessionId = badSid,
+                            ocrMode = "live_baseline",
+                            settleSliceMs = listOf(1L, 1L, 1L),
+                            captureWaitProbeDelaysMs = listOf(1L),
+                        ) {
+                            wildcardCaptureStarted = true
+                            "BAD"
+                        }
+                    }
+                } catch (e: IllegalStateException) {
+                    threwMismatch = e.message?.startsWith("OCR_CONSENT_MISMATCH") == true
+                }
+                assertTrue("wildcard sid=$badSid must reject before capture", threwMismatch)
+                assertFalse("wildcard sid=$badSid must not invoke captureBlock", wildcardCaptureStarted)
+                assertEquals(0, wildcardProbeCalls)
+                // Real session transient timer MUST remain untouched (still expires past 1500ms if unrecovered)
+                assertTrue(WeChatIsolationController.engine.hasActiveOcrConsentSuspension(base + 1_900L))
+                assertFalse(WeChatIsolationController.engine.hasActiveOcrConsentSuspension(base + 2_050L))
+            }
+
+            // 7. Mid-settle replacement (even after slice 1 cleared transient) MUST abort old task without running captureBlock or disturbing newer session
+            run {
+                var captureStartedOld = false
+                var replacedDuringSettle = false
+                var threwMidSettle = false
+                val sidOld2 = setupTransientLive(105_000L, confirmResult = true, mode = "live_baseline")
+                var newSidCreated = -1L
+                var sliceProbeCount = 0
+                try {
+                    runBlocking {
+                        AgentForegroundService.runBoundedLiveTransientSettleAndCapture(
+                            controller = WeChatIsolationController,
+                            isUnlocked = { true },
+                            preconditionProvider = {
+                                sliceProbeCount++
+                                // Slice 1 clears transient timer; then immediately simulate newer session replacing old round mid-settle
+                                val res = AgentAccessibilityService.OcrWindowPrecondition(
+                                    ok = true, pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 23,
+                                    visibleWindows = listOf(wechatFocused), osWindowUserMatchPrimary = true,
+                                )
+                                replacedDuringSettle = true
+                                WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 23, nowMs = 105_700L, ocrMode = "live_baseline")
+                                assertTrue(WeChatIsolationController.confirmOcrConsentActivityWindow(windowId = 25, nowMs = 105_720L))
+                                newSidCreated = WeChatIsolationController.noteLiveOcrSystemConsentResult(
+                                    ocrMode = "live_baseline",
+                                    ownWindowId = 25,
+                                    nowMs = 105_750L,
+                                )
+                                res
+                            },
+                            clockMs = { 105_650L },
+                            expectedConsentSessionId = sidOld2,
+                            ocrMode = "live_baseline",
+                            settleSliceMs = listOf(5L, 5L),
+                        ) {
+                            captureStartedOld = true
+                            "SHOULD_NOT_CAPTURE"
+                        }
+                    }
+                } catch (e: IllegalStateException) {
+                    threwMidSettle = e.message?.startsWith("OCR_CONSENT_MISMATCH") == true
+                }
+                assertTrue(replacedDuringSettle)
+                assertTrue(newSidCreated > sidOld2)
+                assertTrue("replaced mid-settle must abort", threwMidSettle)
+                assertFalse("replaced old task must NOT start captureBlock", captureStartedOld)
+                assertEquals(1, sliceProbeCount)
+                assertTrue(WeChatIsolationController.engine.hasActiveOcrConsentSuspension(105_800L))
+                assertTrue(WeChatIsolationController.engine.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 105_850L, visibleWindows = listOf(wechatFocused)))
+                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("mode=LIVE_BASELINE"))
+            }
+
+            // 8. Wrong mode consent result ("live_increment" when started as "live_baseline") MUST return -1L, keep unconfirmed, and preserve original round
+            run {
+                val g = WeChatIsolationController.engine
+                val unconfSidCheck = setupTransientLive(110_000L, confirmResult = false, mode = "live_baseline")
+                assertEquals(-1L, unconfSidCheck)
+                val wrongModeSid = WeChatIsolationController.noteLiveOcrSystemConsentResult(
+                    ocrMode = "live_increment",
+                    ownWindowId = 24,
+                    nowMs = 110_550L,
+                )
+                assertEquals(-1L, wrongModeSid)
+                // Must still be UNCONFIRMED -> probe ineligible
+                assertFalse(
+                    AgentForegroundService.probeLiveTransientPrimaryMetadataOnce(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = { error("unconfirmed after wrong mode must not probe") },
+                        clockMs = { 110_600L },
+                        expectedConsentSessionId = 1L,
+                        ocrMode = "live_increment",
+                    ).eligible
+                )
+                assertTrue(g.formatLiveTimingDiagnostic().contains("mode=LIVE_BASELINE"))
+                // Original live_baseline confirmation STILL succeeds cleanly!
+                val validSid = WeChatIsolationController.noteLiveOcrSystemConsentResult(
+                    ocrMode = "live_baseline",
+                    ownWindowId = 24,
+                    nowMs = 110_620L,
+                )
+                assertTrue(validSid > 0L)
+                val okStep = AgentForegroundService.probeLiveTransientPrimaryMetadataOnce(
+                    controller = WeChatIsolationController,
+                    isUnlocked = { true },
+                    preconditionProvider = {
+                        AgentAccessibilityService.OcrWindowPrecondition(
+                            ok = true, pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 23,
+                            visibleWindows = listOf(wechatFocused), osWindowUserMatchPrimary = true,
+                        )
+                    },
+                    clockMs = { 110_650L },
+                    expectedConsentSessionId = validSid,
+                    ocrMode = "live_baseline",
+                )
+                assertTrue(okStep.ok)
+                assertTrue(okStep.clearedTransientTimer)
+            }
+
+            // 9. Stale preSampleContext + deviceUnlocked=false MUST check ownership FIRST and NEVER discard newer round!
+            run {
+                val g = WeChatIsolationController.engine
+                val oldSid = setupTransientLive(120_000L, confirmResult = true, mode = "live_baseline")
+                val oldPreCtx = g.captureOcrPreSampleContext()
+                assertTrue(oldPreCtx.hadActiveSnapshot)
+                assertEquals(oldSid, oldPreCtx.consentSessionId)
+
+                // Replace with a newer live_baseline session
+                WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = 23, nowMs = 121_000L, ocrMode = "live_baseline")
+                assertTrue(WeChatIsolationController.confirmOcrConsentActivityWindow(windowId = 25, nowMs = 121_050L))
+                val newSid = WeChatIsolationController.noteLiveOcrSystemConsentResult(
+                    ocrMode = "live_baseline",
+                    ownWindowId = 25,
+                    nowMs = 121_100L,
+                )
+                assertTrue(newSid > oldSid)
+
+                // Late lock sample from OLD round arrives -> MUST ignore without discarding new round!
+                val staleLockRes = g.confirmTransientPrimaryWechatReadableIfMatching(
+                    pkg = "",
+                    windowTitle = "",
+                    windowId = -1,
+                    sampleStartedAtMs = 120_600L,
+                    nowMs = 121_150L,
+                    triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+                    preSampleContext = oldPreCtx,
+                    expectedConsentSessionId = oldSid,
+                    deviceUnlocked = false,
+                )
+                assertFalse(staleLockRes.ok)
+                assertEquals("OCR_CONSENT_MISMATCH", staleLockRes.errorCode)
+                assertTrue("new session must survive stale lock", g.hasActiveOcrConsentSuspension(121_200L))
+                val diagAfterStale = g.formatLiveTimingDiagnostic()
+                assertTrue(diagAfterStale, diagAfterStale.contains("mode=LIVE_BASELINE"))
+                assertTrue(diagAfterStale, diagAfterStale.contains("timeout_site=NONE"))
+
+                // Also verify evaluateAndConfirmOcrWindowPrecondition with old sid + locked MUST NOT discard new round
+                var preCondThrew = ""
+                try {
+                    AgentForegroundService.evaluateAndConfirmOcrWindowPrecondition(
+                        controller = WeChatIsolationController,
+                        preconditionProvider = { error("must fail ownership/lock without probing") },
+                        isUnlocked = { false },
+                        clockMs = { 121_210L },
+                        triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.POST_CAPTURE_CHECK,
+                        expectedWindowId = 23,
+                        expectedConsentSessionId = oldSid,
+                        expectedOcrMode = "live_baseline",
+                    )
+                } catch (e: IllegalStateException) {
+                    preCondThrew = e.message.orEmpty()
+                }
+                assertTrue(preCondThrew.startsWith("OCR_CONSENT_MISMATCH"))
+                assertTrue("new session must still survive stale precondition lock", g.hasActiveOcrConsentSuspension(121_220L))
+
+                // Current round's own real lock DOES terminate current round with SCREEN_LOCKED
+                val curPreCtx = g.captureOcrPreSampleContext()
+                val curLockRes = g.confirmTransientPrimaryWechatReadableIfMatching(
+                    pkg = "",
+                    windowTitle = "",
+                    windowId = -1,
+                    sampleStartedAtMs = 121_230L,
+                    nowMs = 121_240L,
+                    triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+                    preSampleContext = curPreCtx,
+                    expectedConsentSessionId = newSid,
+                    deviceUnlocked = false,
+                )
+                assertFalse(curLockRes.ok)
+                assertEquals("SCREEN_LOCKED", curLockRes.errorCode)
+                assertFalse(g.hasActiveOcrConsentSuspension(121_250L))
+            }
         } finally {
             WeChatIsolationController.engine.updateConfig(WeChatIsolationConfig())
             WeChatIsolationController.engine.resetAllVerificationForManagedChange()

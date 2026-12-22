@@ -830,6 +830,18 @@ object WeChatIsolationController {
         nowMs = nowMs,
     )
 
+    internal fun isActiveConfirmedLiveConsentSession(
+        expectedConsentSessionId: Long,
+        ocrMode: String,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+    ): Boolean = engine.isActiveConfirmedLiveConsentSession(
+        expectedConsentSessionId = expectedConsentSessionId,
+        ocrMode = ocrMode,
+        expectedFlowId = expectedFlowId,
+        expectedVerificationEpoch = expectedVerificationEpoch,
+    )
+
     internal fun isLiveTransientMetadataProbeEligible(
         expectedConsentSessionId: Long = -1L,
         ocrMode: String,
@@ -924,6 +936,7 @@ object WeChatIsolationController {
         requireFocusedPrimaryForTransientClear: Boolean = false,
         requireConfirmedLiveConsent: Boolean = false,
         expectedOcrMode: String = "",
+        expectedConsentSessionId: Long = -1L,
         deviceUnlocked: Boolean = true,
     ): WeChatGuardEngine.TransientReadableConfirmOutcome = engine.confirmTransientPrimaryWechatReadableIfMatching(
         pkg = pkg,
@@ -942,6 +955,7 @@ object WeChatIsolationController {
         requireFocusedPrimaryForTransientClear = requireFocusedPrimaryForTransientClear,
         requireConfirmedLiveConsent = requireConfirmedLiveConsent,
         expectedOcrMode = expectedOcrMode,
+        expectedConsentSessionId = expectedConsentSessionId,
         deviceUnlocked = deviceUnlocked,
     )
 

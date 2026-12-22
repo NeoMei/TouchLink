@@ -156,6 +156,9 @@ class AgentForegroundService : Service() {
             if (cleanMode != "live_baseline" && cleanMode != "live_increment") {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false)
             }
+            if (expectedConsentSessionId <= 0L) {
+                return LiveTransientProbeStepResult(eligible = false, shouldContinue = false)
+            }
             if (!controller.isLiveTransientMetadataProbeEligible(
                     expectedConsentSessionId = expectedConsentSessionId,
                     ocrMode = cleanMode,
@@ -166,6 +169,9 @@ class AgentForegroundService : Service() {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false)
             }
             val preSampleContext = controller.captureOcrPreSampleContext()
+            if (!preSampleContext.hadActiveSnapshot || preSampleContext.consentSessionId != expectedConsentSessionId) {
+                return LiveTransientProbeStepResult(eligible = false, shouldContinue = false)
+            }
             val sampleStartedAtMs = clockMs()
             val unlocked = isUnlocked()
             if (!unlocked) {
@@ -174,6 +180,8 @@ class AgentForegroundService : Service() {
                     pkg = "",
                     windowTitle = "",
                     windowId = -1,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedVerificationEpoch,
                     sampleStartedAtMs = sampleStartedAtMs,
                     nowMs = sampleDoneMs,
                     triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.LIVE_METADATA_PROBE,
@@ -183,6 +191,7 @@ class AgentForegroundService : Service() {
                     requireFocusedPrimaryForTransientClear = true,
                     requireConfirmedLiveConsent = true,
                     expectedOcrMode = cleanMode,
+                    expectedConsentSessionId = expectedConsentSessionId,
                     deviceUnlocked = false,
                 )
                 return LiveTransientProbeStepResult(
@@ -235,6 +244,7 @@ class AgentForegroundService : Service() {
                     requireFocusedPrimaryForTransientClear = true,
                     requireConfirmedLiveConsent = true,
                     expectedOcrMode = cleanMode,
+                    expectedConsentSessionId = expectedConsentSessionId,
                     deviceUnlocked = true,
                 )
                 return LiveTransientProbeStepResult(
@@ -271,6 +281,7 @@ class AgentForegroundService : Service() {
                 requireFocusedPrimaryForTransientClear = true,
                 requireConfirmedLiveConsent = true,
                 expectedOcrMode = cleanMode,
+                expectedConsentSessionId = expectedConsentSessionId,
                 deviceUnlocked = true,
             )
             if (!confirm.ok) {
@@ -310,8 +321,23 @@ class AgentForegroundService : Service() {
             captureWaitProbeDelaysMs: List<Long> = listOf(300L, 350L),
             captureBlock: suspend (captureFinishedProbeStopper: () -> Unit) -> R,
         ): R {
+            val cleanMode = ocrMode.trim()
+            fun ensureSameActiveSessionOrAbort() {
+                if (expectedConsentSessionId <= 0L ||
+                    !controller.isActiveConfirmedLiveConsentSession(
+                        expectedConsentSessionId = expectedConsentSessionId,
+                        ocrMode = cleanMode,
+                        expectedFlowId = expectedFlowId,
+                        expectedVerificationEpoch = expectedVerificationEpoch,
+                    )
+                ) {
+                    throw IllegalStateException("OCR_CONSENT_MISMATCH: 单次授权会话标识无效或已被替换，已中止本机识字")
+                }
+            }
+            ensureSameActiveSessionOrAbort()
             var probingSettle = true
             for (sliceMs in settleSliceMs) {
+                ensureSameActiveSessionOrAbort()
                 if (probingSettle) {
                     val step = probeLiveTransientPrimaryMetadataOnce(
                         controller = controller,
@@ -319,7 +345,7 @@ class AgentForegroundService : Service() {
                         preconditionProvider = preconditionProvider,
                         clockMs = clockMs,
                         expectedConsentSessionId = expectedConsentSessionId,
-                        ocrMode = ocrMode,
+                        ocrMode = cleanMode,
                         expectedFlowId = expectedFlowId,
                         expectedVerificationEpoch = expectedVerificationEpoch,
                     )
@@ -333,7 +359,9 @@ class AgentForegroundService : Service() {
                 if (sliceMs > 0L) {
                     delay(sliceMs)
                 }
+                ensureSameActiveSessionOrAbort()
             }
+            ensureSameActiveSessionOrAbort()
             return coroutineScope {
                 val captureActive = AtomicBoolean(true)
                 val probeFailure = AtomicReference<IllegalStateException?>(null)
@@ -345,9 +373,23 @@ class AgentForegroundService : Service() {
                 val companionProbeJob = launch {
                     for (delayMs in captureWaitProbeDelaysMs) {
                         if (!captureActive.get()) break
+                        if (!controller.isActiveConfirmedLiveConsentSession(
+                                expectedConsentSessionId = expectedConsentSessionId,
+                                ocrMode = cleanMode,
+                                expectedFlowId = expectedFlowId,
+                                expectedVerificationEpoch = expectedVerificationEpoch,
+                            )
+                        ) {
+                            probeFailure.compareAndSet(
+                                null,
+                                IllegalStateException("OCR_CONSENT_MISMATCH: 采集期间单次授权会话已被替换，已中止本轮"),
+                            )
+                            captureDeferred.cancel(CancellationException("Live session superseded"))
+                            break
+                        }
                         if (!controller.isLiveTransientMetadataProbeEligible(
                                 expectedConsentSessionId = expectedConsentSessionId,
-                                ocrMode = ocrMode,
+                                ocrMode = cleanMode,
                                 expectedFlowId = expectedFlowId,
                                 expectedVerificationEpoch = expectedVerificationEpoch,
                             )
@@ -358,13 +400,27 @@ class AgentForegroundService : Service() {
                             delay(delayMs)
                         }
                         if (!captureActive.get()) break
+                        if (!controller.isActiveConfirmedLiveConsentSession(
+                                expectedConsentSessionId = expectedConsentSessionId,
+                                ocrMode = cleanMode,
+                                expectedFlowId = expectedFlowId,
+                                expectedVerificationEpoch = expectedVerificationEpoch,
+                            )
+                        ) {
+                            probeFailure.compareAndSet(
+                                null,
+                                IllegalStateException("OCR_CONSENT_MISMATCH: 采集期间单次授权会话已被替换，已中止本轮"),
+                            )
+                            captureDeferred.cancel(CancellationException("Live session superseded"))
+                            break
+                        }
                         val step = probeLiveTransientPrimaryMetadataOnce(
                             controller = controller,
                             isUnlocked = isUnlocked,
                             preconditionProvider = preconditionProvider,
                             clockMs = clockMs,
                             expectedConsentSessionId = expectedConsentSessionId,
-                            ocrMode = ocrMode,
+                            ocrMode = cleanMode,
                             expectedFlowId = expectedFlowId,
                             expectedVerificationEpoch = expectedVerificationEpoch,
                         )
@@ -395,40 +451,77 @@ class AgentForegroundService : Service() {
         internal fun evaluateAndConfirmOcrWindowPrecondition(
             controller: WeChatIsolationController = WeChatIsolationController,
             preconditionProvider: () -> AgentAccessibilityService.OcrWindowPrecondition,
+            isUnlocked: (() -> Boolean)? = null,
             clockMs: () -> Long = { System.currentTimeMillis() },
             triggerPath: WeChatGuardEngine.OcrConsentTriggerPath,
             timingSite: WeChatGuardEngine.LiveTimingSite = WeChatGuardEngine.LiveTimingSite.NONE,
             expectedWindowId: Int = -1,
             expectedFlowId: String = "",
             expectedVerificationEpoch: Long = -1L,
+            expectedConsentSessionId: Long = -1L,
+            expectedOcrMode: String = "",
             mismatchMessage: String = "WINDOW_CONTEXT_CHANGED: 截屏前微信窗口已切换，已中止本机识字",
             requireActiveConsent: Boolean = true,
         ): Pair<AgentAccessibilityService.OcrWindowPrecondition, Long> {
             val preSampleContext = controller.captureOcrPreSampleContext()
             val sampleStartedAtMs = clockMs()
+            if (isUnlocked != null && !isUnlocked()) {
+                val sampleDoneMs = clockMs()
+                val res = controller.confirmTransientPrimaryWechatReadableIfMatching(
+                    pkg = "",
+                    windowTitle = "",
+                    windowId = -1,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedVerificationEpoch,
+                    sampleStartedAtMs = sampleStartedAtMs,
+                    nowMs = sampleDoneMs,
+                    triggerPath = triggerPath,
+                    requireActiveConsent = requireActiveConsent,
+                    preSampleContext = preSampleContext,
+                    timingSite = timingSite,
+                    expectedOcrMode = expectedOcrMode,
+                    expectedConsentSessionId = expectedConsentSessionId,
+                    deviceUnlocked = false,
+                )
+                throw IllegalStateException("${res.errorCode.ifBlank { "SCREEN_LOCKED" }}: ${res.reasonZh.ifBlank { "屏幕已锁定或熄屏，已中止本机识字" }}")
+            }
             val pre = preconditionProvider()
             val sampleCompletedAtMs = clockMs()
             if (!pre.ok) {
-                controller.engine.recordCaptureCheckFailureIfNeeded(
-                    reason = pre.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" },
-                    triggerPath = triggerPath,
-                    visibleWindows = pre.visibleWindows,
-                    windowId = pre.windowId,
-                    nowMs = sampleCompletedAtMs,
-                    timingSite = timingSite,
+                val staleSession = expectedConsentSessionId > 0L &&
+                    controller.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)
+                if (!staleSession) {
+                    controller.engine.recordCaptureCheckFailureIfNeeded(
+                        reason = pre.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" },
+                        triggerPath = triggerPath,
+                        visibleWindows = pre.visibleWindows,
+                        windowId = pre.windowId,
+                        nowMs = sampleCompletedAtMs,
+                        timingSite = timingSite,
+                    )
+                }
+                throw IllegalStateException(
+                    if (staleSession) "OCR_CONSENT_MISMATCH: 检测到新一轮单次授权会话，已忽略陈旧校验"
+                    else "${pre.errorCode}: ${pre.reasonZh}"
                 )
-                throw IllegalStateException("${pre.errorCode}: ${pre.reasonZh}")
             }
             if (expectedWindowId > 0 && pre.windowId > 0 && expectedWindowId != pre.windowId) {
-                controller.engine.recordCaptureCheckFailureIfNeeded(
-                    reason = "WINDOW_CONTEXT_CHANGED",
-                    triggerPath = triggerPath,
-                    visibleWindows = pre.visibleWindows,
-                    windowId = pre.windowId,
-                    nowMs = sampleCompletedAtMs,
-                    timingSite = timingSite,
+                val staleSession = expectedConsentSessionId > 0L &&
+                    controller.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)
+                if (!staleSession) {
+                    controller.engine.recordCaptureCheckFailureIfNeeded(
+                        reason = "WINDOW_CONTEXT_CHANGED",
+                        triggerPath = triggerPath,
+                        visibleWindows = pre.visibleWindows,
+                        windowId = pre.windowId,
+                        nowMs = sampleCompletedAtMs,
+                        timingSite = timingSite,
+                    )
+                }
+                throw IllegalStateException(
+                    if (staleSession) "OCR_CONSENT_MISMATCH: 检测到新一轮单次授权会话，已忽略陈旧校验"
+                    else mismatchMessage
                 )
-                throw IllegalStateException(mismatchMessage)
             }
             val confirm = controller.confirmTransientPrimaryWechatReadableIfMatching(
                 pkg = pre.pkg,
@@ -444,6 +537,9 @@ class AgentForegroundService : Service() {
                 requireActiveConsent = requireActiveConsent,
                 preSampleContext = preSampleContext,
                 timingSite = timingSite,
+                expectedOcrMode = expectedOcrMode,
+                expectedConsentSessionId = expectedConsentSessionId,
+                deviceUnlocked = true,
             )
             if (!confirm.ok) {
                 throw IllegalStateException("${confirm.errorCode}: ${confirm.reasonZh}")
@@ -1000,17 +1096,19 @@ class AgentForegroundService : Service() {
             }
             return
         }
-        if (isLiveOcrMode && WeChatIsolationController.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)) {
+        if (isLiveOcrMode && (expectedConsentSessionId <= 0L ||
+                !WeChatIsolationController.noteLiveOcrForegroundServiceEntered(
+                    expectedConsentSessionId = expectedConsentSessionId,
+                    ocrMode = ocrMode,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedEpoch,
+                    nowMs = System.currentTimeMillis(),
+                ))
+        ) {
+            if (!WeChatIsolationController.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)) {
+                reportOcrLaunchError(ocrMode, "OCR_CONSENT_MISMATCH: 单次授权会话无效或已失效，请重试", "OCR_CONSENT_MISMATCH")
+            }
             return
-        }
-        if (isLiveOcrMode) {
-            WeChatIsolationController.noteLiveOcrForegroundServiceEntered(
-                expectedConsentSessionId = expectedConsentSessionId,
-                ocrMode = ocrMode,
-                expectedFlowId = expectedFlowId,
-                expectedVerificationEpoch = expectedEpoch,
-                nowMs = System.currentTimeMillis(),
-            )
         }
         val settings = SettingsStore(this).load()
         WeChatIsolationController.syncSettings(settings)
@@ -1050,17 +1148,26 @@ class AgentForegroundService : Service() {
                                 WeChatGuardEngine.LiveTimingSite.BEFORE_CAPTURE_2
                             }
                             val svc = AgentAccessibilityService.instance
-                                ?: throw IllegalStateException("A11Y_DISABLED: 无障碍服务未开启，已中止本机识字")
-                            if (!svc.isDeviceInteractiveAndUnlocked()) {
-                                throw IllegalStateException("SCREEN_LOCKED: 屏幕已锁定或熄屏，已中止本机识字")
-                            }
+                                ?: run {
+                                    if (!WeChatIsolationController.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)) {
+                                        WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                                            reason = "A11Y_DISABLED",
+                                            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+                                            timingSite = preSite,
+                                        )
+                                    }
+                                    throw IllegalStateException("A11Y_DISABLED: 无障碍服务未开启，已中止本机识字")
+                                }
                             val (pre, _) = evaluateAndConfirmOcrWindowPrecondition(
                                 preconditionProvider = { svc.evaluateOcrWindowPrecondition() },
+                                isUnlocked = { svc.isDeviceInteractiveAndUnlocked() },
                                 triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
                                 timingSite = preSite,
                                 expectedWindowId = capturedPreWinId,
                                 expectedFlowId = expectedFlowId,
                                 expectedVerificationEpoch = expectedEpoch,
+                                expectedConsentSessionId = if (isLiveOcrMode) expectedConsentSessionId else -1L,
+                                expectedOcrMode = if (isLiveOcrMode) ocrMode else "",
                                 mismatchMessage = "WINDOW_CONTEXT_CHANGED: 截屏前微信窗口已切换，已中止本机识字",
                                 requireActiveConsent = requireActiveConsent,
                             )
@@ -1072,28 +1179,25 @@ class AgentForegroundService : Service() {
                             stopCompanionProbe?.invoke()
                             val svc = AgentAccessibilityService.instance
                                 ?: run {
-                                    WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
-                                        reason = "A11Y_DISABLED",
-                                        triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
-                                        timingSite = WeChatGuardEngine.LiveTimingSite.AFTER_CAPTURE,
-                                    )
+                                    if (!WeChatIsolationController.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)) {
+                                        WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                                            reason = "A11Y_DISABLED",
+                                            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+                                            timingSite = WeChatGuardEngine.LiveTimingSite.AFTER_CAPTURE,
+                                        )
+                                    }
                                     throw IllegalStateException("A11Y_DISABLED: 无障碍服务已断开，已中止本机识字")
                                 }
-                            if (!svc.isDeviceInteractiveAndUnlocked()) {
-                                WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
-                                    reason = "SCREEN_LOCKED",
-                                    triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
-                                    timingSite = WeChatGuardEngine.LiveTimingSite.AFTER_CAPTURE,
-                                )
-                                throw IllegalStateException("SCREEN_LOCKED: 屏幕已锁定或熄屏，已中止本机识字")
-                            }
                             evaluateAndConfirmOcrWindowPrecondition(
                                 preconditionProvider = { svc.evaluateOcrWindowPrecondition() },
+                                isUnlocked = { svc.isDeviceInteractiveAndUnlocked() },
                                 triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
                                 timingSite = WeChatGuardEngine.LiveTimingSite.AFTER_CAPTURE,
                                 expectedWindowId = capturedPreWinId,
                                 expectedFlowId = expectedFlowId,
                                 expectedVerificationEpoch = expectedEpoch,
+                                expectedConsentSessionId = if (isLiveOcrMode) expectedConsentSessionId else -1L,
+                                expectedOcrMode = if (isLiveOcrMode) ocrMode else "",
                                 mismatchMessage = "WINDOW_CONTEXT_CHANGED: 截屏期间微信窗口已切换，已丢弃画面",
                                 requireActiveConsent = requireActiveConsent,
                             )
@@ -1128,26 +1232,25 @@ class AgentForegroundService : Service() {
                 }
                 val svc = AgentAccessibilityService.instance
                 if (svc == null) {
-                    WeChatIsolationController.cancelOcrConsentSuspension()
-                    reportOcrLaunchError(ocrMode, "A11Y_DISABLED: 无障碍服务已断开，已中止本机识字")
+                    if (!WeChatIsolationController.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)) {
+                        WeChatIsolationController.cancelOcrConsentSuspension()
+                        reportOcrLaunchError(ocrMode, "A11Y_DISABLED: 无障碍服务已断开，已中止本机识字")
+                    }
                     return@launch
                 }
-                if (!svc.isDeviceInteractiveAndUnlocked()) {
-                    WeChatIsolationController.cancelOcrConsentSuspension()
-                    WeChatIsolationController.onScreenLockedOrOff()
-                    reportOcrLaunchError(ocrMode, "SCREEN_LOCKED: 屏幕已锁定或熄屏，请解锁后重试")
-                    return@launch
-                }
-                    val (postCheck, _) = evaluateAndConfirmOcrWindowPrecondition(
-                        preconditionProvider = { svc.evaluateOcrWindowPrecondition() },
-                        triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.POST_CAPTURE_CHECK,
-                        timingSite = WeChatGuardEngine.LiveTimingSite.POST_CAPTURE_CHECK,
-                        expectedWindowId = capturedPreWinId,
-                        expectedFlowId = expectedFlowId,
-                        expectedVerificationEpoch = expectedEpoch,
-                        mismatchMessage = "WINDOW_CONTEXT_CHANGED: 识别期间微信窗口已切换，已中止处理",
-                        requireActiveConsent = requireActiveConsent,
-                    )
+                val (postCheck, _) = evaluateAndConfirmOcrWindowPrecondition(
+                    preconditionProvider = { svc.evaluateOcrWindowPrecondition() },
+                    isUnlocked = { svc.isDeviceInteractiveAndUnlocked() },
+                    triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.POST_CAPTURE_CHECK,
+                    timingSite = WeChatGuardEngine.LiveTimingSite.POST_CAPTURE_CHECK,
+                    expectedWindowId = capturedPreWinId,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedEpoch,
+                    expectedConsentSessionId = if (isLiveOcrMode) expectedConsentSessionId else -1L,
+                    expectedOcrMode = if (isLiveOcrMode) ocrMode else "",
+                    mismatchMessage = "WINDOW_CONTEXT_CHANGED: 识别期间微信窗口已切换，已中止处理",
+                    requireActiveConsent = requireActiveConsent,
+                )
                 val fgPkg = postCheck.pkg
                 val winTitle = postCheck.windowTitle
                 val winId = postCheck.windowId
