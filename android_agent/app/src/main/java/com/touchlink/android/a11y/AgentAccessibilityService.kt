@@ -253,9 +253,26 @@ class AgentAccessibilityService : AccessibilityService() {
 
         internal fun isAllowedUnreadListActivity(activity: String): Boolean {
             val clean = activity.trim()
+            if (clean.isEmpty()) return false
             if (WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(clean, emptyList())) return false
-            if (clean.isEmpty()) return true
             return clean.substringAfterLast('.') == "LauncherUI"
+        }
+
+        private fun hasValidBindingAndEpochConsistency(
+            epoch: UnreadReconcileBindingEpoch,
+            binding: WeChatBindingSnapshot,
+            observedWechatId: String,
+        ): Boolean {
+            val epSub = epoch.subscriptionId.trim()
+            val epDev = epoch.deviceId.trim()
+            val epWx = epoch.primaryWechatId.trim()
+            val epVer = epoch.bindingVersion
+            if (epSub.isEmpty() || epDev.isEmpty() || epVer <= 0 || epWx.isEmpty()) return false
+            if (!binding.managedProfileActive) return false
+            if (binding.cleanSubscriptionId != epSub) return false
+            if (binding.validBindingVersion != epVer) return false
+            if (observedWechatId.trim() != epWx) return false
+            return true
         }
 
         internal fun <T> evaluateUnreadReconcilePreRereadEligibility(
@@ -273,14 +290,11 @@ class AgentAccessibilityService : AccessibilityService() {
             if (includeScreenshot) return UnreadCacheRereadSkipReason.SCREENSHOT_NOT_ALLOWED
             if (!pass1.screenUnlocked) return UnreadCacheRereadSkipReason.SCREEN_LOCKED
             if (pass1.consentOrContinuityActive) return UnreadCacheRereadSkipReason.CONSENT_OR_CONTINUITY_ACTIVE
-            if (expectedBindingEpoch != null && expectedBindingEpoch != pass1.bindingEpoch) {
+            if (expectedBindingEpoch == null || expectedBindingEpoch != pass1.bindingEpoch) {
                 return UnreadCacheRereadSkipReason.BINDING_EPOCH_MISMATCH
             }
             if (pass1.visibleWindowCount != 1 || pass1.appWindowCount != 1 || pass1.rootNonNullCount != 1) {
                 return UnreadCacheRereadSkipReason.NO_SINGLE_WINDOW
-            }
-            if (pass1.rootZeroChildCount != 1 || pass1.rootToken == null || pass1.snapshot.nodes.isNotEmpty()) {
-                return UnreadCacheRereadSkipReason.NOT_ZERO_CHILD
             }
             if (pass1.windowId <= 0 || pass1.entryWindowId != pass1.windowId || pass1.rootWindowId != pass1.windowId) {
                 return UnreadCacheRereadSkipReason.INVALID_WINDOW_ID
@@ -311,6 +325,18 @@ class AgentAccessibilityService : AccessibilityService() {
             ) {
                 return UnreadCacheRereadSkipReason.GUARD_NOT_PRIMARY_VERIFIED
             }
+            if (!hasValidBindingAndEpochConsistency(
+                    epoch = pass1.bindingEpoch,
+                    binding = pass1.bindingSnapshot,
+                    observedWechatId = pass1.guardDecision.observedWechatId,
+                )
+            ) {
+                return UnreadCacheRereadSkipReason.BINDING_INVALID
+            }
+            // Check non-empty first read after full security/binding/window guards on all Android API levels.
+            if (pass1.rootZeroChildCount != 1 || pass1.rootToken == null || pass1.snapshot.nodes.isNotEmpty()) {
+                return UnreadCacheRereadSkipReason.NOT_ZERO_CHILD
+            }
             if (apiLevel < Build.VERSION_CODES.TIRAMISU) {
                 return UnreadCacheRereadSkipReason.API_BELOW_33
             }
@@ -331,7 +357,14 @@ class AgentAccessibilityService : AccessibilityService() {
             ) {
                 return UnreadCacheRereadOutcome.REJECTED_IDENTITY_OR_GUARD
             }
-            if (pass2.bindingEpoch != pass1.bindingEpoch || pass2.bindingSnapshot != pass1.bindingSnapshot) {
+            if (pass2.bindingEpoch != pass1.bindingEpoch ||
+                pass2.bindingSnapshot != pass1.bindingSnapshot ||
+                !hasValidBindingAndEpochConsistency(
+                    epoch = pass2.bindingEpoch,
+                    binding = pass2.bindingSnapshot,
+                    observedWechatId = pass2.guardDecision.observedWechatId,
+                )
+            ) {
                 return UnreadCacheRereadOutcome.REJECTED_EPOCH_CHANGED
             }
             if (pass2.visibleWindowCount != 1 ||
@@ -368,6 +401,30 @@ class AgentAccessibilityService : AccessibilityService() {
             return UnreadCacheRereadOutcome.ADOPTED
         }
 
+        internal fun <T> shouldPersistUnreadReconcileSnapshotCache(
+            flowRes: UnreadReconcileRereadFlowResult<T>,
+        ): Boolean {
+            val chosen = flowRes.selectedPass
+            if (!chosen.guardDecision.allowed) return false
+            return flowRes.adopted ||
+                chosen.snapshot.nodes.isEmpty() ||
+                (flowRes.diag.skipReason == UnreadCacheRereadSkipReason.NOT_ZERO_CHILD &&
+                    chosen.rootZeroChildCount == 0 &&
+                    chosen.snapshot.nodes.isNotEmpty())
+        }
+
+        private fun <T> safeEmptyFallbackSnapshot(pass: UnreadReconcileWindowSnapshot<T>): UnreadReconcileWindowSnapshot<T> {
+            if (pass.snapshot.nodes.isEmpty()) return pass
+            val stats = pass.snapshot.debugStats?.copy(extractedNodeCount = 0)
+            return pass.copy(
+                snapshot = pass.snapshot.copy(
+                    nodes = emptyList(),
+                    truncatedNodes = 0,
+                    debugStats = stats,
+                )
+            )
+        }
+
         internal fun <T> executeUnreadReconcileSubtreeRereadFlow(
             purpose: String,
             includeTree: Boolean,
@@ -390,7 +447,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 pass1 = pass1,
                 apiLevel = apiLevel,
             )
-            // If pre-check only failed on API < 33 OR already passed, allow 2nd normal refresh first when pass1 only refreshed once.
+            // Only attempt 2nd normal refresh if every non-API pre-check already passed cleanly.
             val canTrySecondNormalRefresh = (skipReason == UnreadCacheRereadSkipReason.NONE ||
                 skipReason == UnreadCacheRereadSkipReason.API_BELOW_33) &&
                 pass1.rootRefreshedCount < 2 &&
@@ -398,45 +455,99 @@ class AgentAccessibilityService : AccessibilityService() {
             var basePass = pass1
             if (canTrySecondNormalRefresh) {
                 val afterSecondRefresh = secondNormalRefreshAndRecheck(pass1.rootToken!!)
-                if (afterSecondRefresh != null) {
-                    val secondOutcome = evaluateUnreadReconcilePostRereadAdoption(pass1, afterSecondRefresh)
-                    if (secondOutcome == UnreadCacheRereadOutcome.ADOPTED) {
-                        return UnreadReconcileRereadFlowResult(
-                            selectedPass = afterSecondRefresh,
-                            adopted = true,
-                            diag = UnreadCacheRereadDiag(
-                                purposeReconcile = isReconcile,
-                                attempted = false,
-                                skipReason = UnreadCacheRereadSkipReason.NONE,
-                                outcome = UnreadCacheRereadOutcome.SECOND_REFRESH_RECOVERED,
-                                preRefreshCount = afterSecondRefresh.rootRefreshedCount,
-                                preZeroChildCount = pass1.rootZeroChildCount,
-                                adopted = true,
-                                adoptedNodeCount = afterSecondRefresh.snapshot.nodes.size,
-                            ),
-                        )
-                    }
-                    if (!afterSecondRefresh.guardDecision.allowed) {
-                        return UnreadReconcileRereadFlowResult(
-                            selectedPass = afterSecondRefresh,
-                            adopted = false,
-                            diag = UnreadCacheRereadDiag(
-                                purposeReconcile = isReconcile,
-                                attempted = false,
-                                skipReason = UnreadCacheRereadSkipReason.GUARD_NOT_PRIMARY_VERIFIED,
-                                outcome = UnreadCacheRereadOutcome.REJECTED_IDENTITY_OR_GUARD,
-                                preRefreshCount = afterSecondRefresh.rootRefreshedCount,
-                                preZeroChildCount = afterSecondRefresh.rootZeroChildCount,
-                            ),
-                        )
-                    }
-                    basePass = afterSecondRefresh
+                if (afterSecondRefresh == null || afterSecondRefresh.rootRefreshedCount < 2) {
+                    return UnreadReconcileRereadFlowResult(
+                        selectedPass = safeEmptyFallbackSnapshot(pass1),
+                        adopted = false,
+                        diag = UnreadCacheRereadDiag(
+                            purposeReconcile = isReconcile,
+                            attempted = false,
+                            skipReason = UnreadCacheRereadSkipReason.SECOND_REFRESH_UNAVAILABLE,
+                            outcome = UnreadCacheRereadOutcome.NOT_ATTEMPTED,
+                            preRefreshCount = afterSecondRefresh?.rootRefreshedCount ?: pass1.rootRefreshedCount,
+                            preZeroChildCount = pass1.rootZeroChildCount,
+                        ),
+                    )
                 }
+                val secondCheckOutcome = evaluateUnreadReconcilePostRereadAdoption(pass1, afterSecondRefresh)
+                if (secondCheckOutcome == UnreadCacheRereadOutcome.ADOPTED) {
+                    return UnreadReconcileRereadFlowResult(
+                        selectedPass = afterSecondRefresh,
+                        adopted = true,
+                        diag = UnreadCacheRereadDiag(
+                            purposeReconcile = isReconcile,
+                            attempted = false,
+                            skipReason = UnreadCacheRereadSkipReason.NONE,
+                            outcome = UnreadCacheRereadOutcome.SECOND_REFRESH_RECOVERED,
+                            preRefreshCount = afterSecondRefresh.rootRefreshedCount,
+                            preZeroChildCount = pass1.rootZeroChildCount,
+                            adopted = true,
+                            adoptedNodeCount = afterSecondRefresh.snapshot.nodes.size,
+                        ),
+                    )
+                }
+                // Still empty? Re-verify ALL pre-reread eligibility & match with pass1 BEFORE allowing clearCachedSubtree!
+                if (secondCheckOutcome != UnreadCacheRereadOutcome.REJECTED_STILL_EMPTY ||
+                    afterSecondRefresh.rootZeroChildCount != 1 ||
+                    afterSecondRefresh.snapshot.nodes.isNotEmpty()
+                ) {
+                    val chosenErrPass = if (!afterSecondRefresh.guardDecision.allowed) {
+                        safeEmptyFallbackSnapshot(afterSecondRefresh)
+                    } else {
+                        safeEmptyFallbackSnapshot(pass1)
+                    }
+                    val mappedSkip = when (secondCheckOutcome) {
+                        UnreadCacheRereadOutcome.REJECTED_EPOCH_CHANGED -> UnreadCacheRereadSkipReason.BINDING_EPOCH_MISMATCH
+                        UnreadCacheRereadOutcome.REJECTED_NOT_FOCUSED -> UnreadCacheRereadSkipReason.NOT_FOCUSED_OR_ACTIVE
+                        UnreadCacheRereadOutcome.REJECTED_OCCLUDED_OR_CLONE -> UnreadCacheRereadSkipReason.OCCLUDED_OR_FALLBACK
+                        UnreadCacheRereadOutcome.REJECTED_WINDOW_CHANGED -> UnreadCacheRereadSkipReason.NOT_PRIMARY_PACKAGE
+                        else -> UnreadCacheRereadSkipReason.GUARD_NOT_PRIMARY_VERIFIED
+                    }
+                    return UnreadReconcileRereadFlowResult(
+                        selectedPass = chosenErrPass,
+                        adopted = false,
+                        diag = UnreadCacheRereadDiag(
+                            purposeReconcile = isReconcile,
+                            attempted = false,
+                            skipReason = mappedSkip,
+                            outcome = secondCheckOutcome,
+                            preRefreshCount = afterSecondRefresh.rootRefreshedCount,
+                            preZeroChildCount = afterSecondRefresh.rootZeroChildCount,
+                        ),
+                    )
+                }
+                val secondPreSkip = evaluateUnreadReconcilePreRereadEligibility(
+                    purpose = purpose,
+                    includeTree = includeTree,
+                    includeScreenshot = includeScreenshot,
+                    expectedBindingEpoch = expectedBindingEpoch,
+                    pass1 = afterSecondRefresh,
+                    apiLevel = apiLevel,
+                )
+                if (secondPreSkip != UnreadCacheRereadSkipReason.NONE) {
+                    return UnreadReconcileRereadFlowResult(
+                        selectedPass = safeEmptyFallbackSnapshot(pass1),
+                        adopted = false,
+                        diag = UnreadCacheRereadDiag(
+                            purposeReconcile = isReconcile,
+                            attempted = false,
+                            skipReason = secondPreSkip,
+                            outcome = UnreadCacheRereadOutcome.NOT_ATTEMPTED,
+                            preRefreshCount = afterSecondRefresh.rootRefreshedCount,
+                            preZeroChildCount = afterSecondRefresh.rootZeroChildCount,
+                        ),
+                    )
+                }
+                basePass = afterSecondRefresh
             }
 
             if (skipReason != UnreadCacheRereadSkipReason.NONE) {
+                val preserveValidFirstRead = skipReason == UnreadCacheRereadSkipReason.NOT_ZERO_CHILD &&
+                    basePass.guardDecision.allowed &&
+                    basePass.rootZeroChildCount == 0 &&
+                    basePass.snapshot.nodes.isNotEmpty()
                 return UnreadReconcileRereadFlowResult(
-                    selectedPass = basePass,
+                    selectedPass = if (preserveValidFirstRead) basePass else safeEmptyFallbackSnapshot(basePass),
                     adopted = false,
                     diag = UnreadCacheRereadDiag(
                         purposeReconcile = isReconcile,
@@ -451,7 +562,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
             val targetRoot = basePass.rootToken
                 ?: return UnreadReconcileRereadFlowResult(
-                    selectedPass = basePass,
+                    selectedPass = safeEmptyFallbackSnapshot(basePass),
                     adopted = false,
                     diag = UnreadCacheRereadDiag(
                         purposeReconcile = isReconcile,
@@ -464,7 +575,7 @@ class AgentAccessibilityService : AccessibilityService() {
             val cleared = runCatching { clearSubtreeOnce(targetRoot) }.getOrDefault(false)
             if (!cleared) {
                 return UnreadReconcileRereadFlowResult(
-                    selectedPass = basePass,
+                    selectedPass = safeEmptyFallbackSnapshot(basePass),
                     adopted = false,
                     diag = UnreadCacheRereadDiag(
                         purposeReconcile = isReconcile,
@@ -484,7 +595,7 @@ class AgentAccessibilityService : AccessibilityService() {
             val pass2 = recollectOnce()
             if (pass2 == null) {
                 return UnreadReconcileRereadFlowResult(
-                    selectedPass = basePass,
+                    selectedPass = safeEmptyFallbackSnapshot(basePass),
                     adopted = false,
                     diag = UnreadCacheRereadDiag(
                         purposeReconcile = isReconcile,
@@ -525,10 +636,10 @@ class AgentAccessibilityService : AccessibilityService() {
 
             // If guard itself blocked on pass2 (e.g. clone/other app appeared), MUST honor pass2 blocked decision!
             val fallbackPass = if (!pass2.guardDecision.allowed) {
-                pass2
+                safeEmptyFallbackSnapshot(pass2)
             } else {
                 recyclePass2()
-                basePass
+                safeEmptyFallbackSnapshot(basePass)
             }
             return UnreadReconcileRereadFlowResult(
                 selectedPass = fallbackPass,
@@ -2037,16 +2148,63 @@ class AgentAccessibilityService : AccessibilityService() {
                 pass1 = p1,
                 secondNormalRefreshAndRecheck = { rootNode ->
                     val refreshed = runCatching { rootNode.refresh() }.getOrDefault(false)
-                    val refreshedDiag = c1.diag.copy(
-                        rootRefreshedCount = c1.diag.rootRefreshedCount + (if (refreshed) 1 else 0),
-                        rootZeroChildCount = if (rootNode.childCount == 0) 1 else 0,
+                    // Re-inspect real live visible windows/focus/occlusion rather than reusing stale c1 metadata.
+                    val freshMetaCheck = inspectWindowsInternal(w, h, retainRoots = false)
+                    val refreshedCount = c1.diag.rootRefreshedCount + (if (refreshed) 1 else 0)
+                    val refreshedZeroCount = if (rootNode.childCount == 0) 1 else 0
+                    val updatedEntryPkg = runCatching { rootNode.packageName?.toString()?.trim().orEmpty() }.getOrDefault("")
+                    val updatedEntryWinId = runCatching { rootNode.windowId }.getOrDefault(-1)
+                    val updatedEntries = if (c1.appWindows.size == 1 && freshMetaCheck.visibleMetas.size == 1) {
+                        val fm = freshMetaCheck.visibleMetas.single()
+                        listOf(
+                            c1.appWindows.single().copy(
+                                pkg = updatedEntryPkg.ifBlank { fm.pkg },
+                                windowTitle = fm.windowTitle,
+                                windowId = if (updatedEntryWinId > 0) updatedEntryWinId else fm.windowId,
+                            )
+                        )
+                    } else {
+                        c1.appWindows
+                    }
+                    val freshCollected = CollectedWindows(
+                        appWindows = updatedEntries,
+                        visibleMetas = freshMetaCheck.visibleMetas,
+                        imeVisible = freshMetaCheck.imeVisible,
+                        imeBoundsNorm = freshMetaCheck.imeBoundsNorm,
+                        diag = WindowCollectDiag(
+                            rawWindowCount = freshMetaCheck.diag.rawWindowCount,
+                            rootNonNullCount = c1.diag.rootNonNullCount,
+                            rootRefreshedCount = refreshedCount,
+                            rootZeroChildCount = refreshedZeroCount,
+                            usedActiveRootFallback = c1.diag.usedActiveRootFallback || freshMetaCheck.diag.usedActiveRootFallback,
+                        ),
                     )
-                    capturePass(
-                        reuseCollected = c1.copy(diag = refreshedDiag),
-                    ).second
+                    capturePass(reuseCollected = freshCollected).second
                 },
                 clearSubtreeOnce = { rootNode ->
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    // Re-verify live windows/focus/occlusion & API 33+ right before touching clearCachedSubtree!
+                    val preClearMetas = inspectWindowsInternal(w, h, retainRoots = false)
+                    val preClearSingle = preClearMetas.visibleMetas.singleOrNull()
+                    val preClearUnlocked = isDeviceInteractiveAndUnlocked()
+                    val preClearEpoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
+                    val preClearBinding = WeChatIsolationController.engine.currentBindingSnapshot()
+                    val preClearAbnormalIme = UiTreeExtractor.isAbnormalImeBounds(preClearMetas.imeVisible, preClearMetas.imeBoundsNorm)
+                    val preClearSafe = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        preClearUnlocked &&
+                        !WeChatIsolationController.engine.hasActiveOcrConsentSuspension() &&
+                        !WeChatIsolationController.engine.hasActiveContinuityVerification() &&
+                        preClearEpoch == p1.bindingEpoch &&
+                        preClearBinding == p1.bindingSnapshot &&
+                        preClearSingle != null &&
+                        preClearSingle.windowId == p1.windowId &&
+                        preClearSingle.pkg == WECHAT_PACKAGE &&
+                        preClearSingle.isFocused &&
+                        preClearSingle.isActive &&
+                        preClearSingle.rootReadable &&
+                        preClearSingle.osWindowUserMatchPrimary != false &&
+                        !WeChatInAppAccountDetector.hasCloneTitleMarker(preClearSingle.windowTitle) &&
+                        !preClearAbnormalIme
+                    if (preClearSafe) {
                         clearCachedSubtree(rootNode)
                     } else {
                         false
@@ -2073,7 +2231,7 @@ class AgentAccessibilityService : AccessibilityService() {
             if (!chosen.guardDecision.allowed) {
                 _currentActivity.value = ""
                 clearObservationCaches()
-            } else {
+            } else if (shouldPersistUnreadReconcileSnapshotCache(flowRes)) {
                 lastSnapshot = chosen.snapshot
                 synchronized(snapshotCacheLock) {
                     snapshotCache[chosen.snapshot.snapshotId] = chosen.snapshot
