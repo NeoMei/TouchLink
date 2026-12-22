@@ -54,6 +54,7 @@ data class OcrLineBlock(
     internal val recheckedProfileId: String = "",
     internal val recheckedProfileTitle: String = "",
     internal val profileTitleRecheckState: String = "",
+    internal val secondPassDiagState: String = "",
     internal val historyMediaBoundaryObservation: HistoryMediaBoundaryObservation? = null,
 )
 
@@ -274,6 +275,17 @@ object WeChatChatBackfillVerifier {
         return foldedPrimary == foldedSecondary
     }
 
+    internal fun isSecondPassPriorityLandmark(block: OcrLineBlock): Boolean {
+        val txt = block.text.trim()
+        if (txt in ME_TAB_LANDMARKS || txt in HOME_TAB_SLOTS || txt in PROFILE_ACTION_LANDMARKS) {
+            return true
+        }
+        val b = block.boundsNorm
+        if (b.size != 4) return false
+        if (b[0] in 75..260 && b[2] <= 520 && b[1] in 200..855) return true
+        return b[1] >= 860
+    }
+
     internal fun resolveHighConfidenceLayoutText(
         block: OcrLineBlock,
         allowedLabels: Set<String>,
@@ -361,6 +373,7 @@ object WeChatChatBackfillVerifier {
     private val ME_TAB_LANDMARKS = setOf("服务", "支付", "收藏", "朋友圈", "卡包", "表情", "设置", "Services", "Pay", "Favorites", "Moments", "Settings")
     private val ME_TAB_EXCLUSIVE_LANDMARKS = setOf("服务", "支付", "卡包", "表情", "设置", "Services", "Pay", "Settings")
     private val HOME_TAB_SLOTS = listOf("微信", "通讯录", "发现", "我")
+    private val HOME_TAB_SLOTS_SET = HOME_TAB_SLOTS.toSet()
     private val CHAT_INPUT_OCR_CHROME = setOf("发送", "Send", "按住 说话", "Hold to Talk", "切换到按住说话", "切换到键盘", "更多功能按钮")
     private val NON_CHAT_HEADER_TITLES = setOf(
         "设置",
@@ -696,40 +709,80 @@ object WeChatChatBackfillVerifier {
         )
     }
 
+    internal enum class MeTabLayoutFailureDetail {
+        OK,
+        ID_LABEL_MISSING,
+        MENU_ROWS_INSUFFICIENT,
+        BOTTOM_TABS_MISSING,
+        MENU_ALIGNMENT_INVALID,
+    }
+
+    internal enum class OcrSecondPassDiagState {
+        NOT_RUN,
+        NOT_NEEDED,
+        COMPLETED,
+        LINE_BUDGET_CAP,
+        TIMEOUT_INIT,
+        TIMEOUT_INFERENCE,
+        PARTIAL_TIMEOUT_INFERENCE,
+        SKIPPED_IN_FLIGHT,
+        VERIFIER_UNAVAILABLE,
+        CANCELLED,
+    }
+
+    private data class MeMenuLayoutAnalysis(
+        val rows: Set<OcrLineBlock>,
+        val detail: MeTabLayoutFailureDetail,
+    )
+
+    internal fun resolveSecondPassDiagState(blocks: List<OcrLineBlock>): OcrSecondPassDiagState {
+        val raw = blocks.firstOrNull { it.secondPassDiagState.isNotEmpty() }?.secondPassDiagState.orEmpty()
+        return OcrSecondPassDiagState.entries.firstOrNull { it.name == raw }
+            ?: OcrSecondPassDiagState.NOT_RUN
+    }
+
     // This only selects frames for a second background sample. Account identity
     // still requires a high-confidence exact match in verifyMeTabFromOcr.
-    internal fun meMenuRows(blocks: List<OcrLineBlock>): Set<OcrLineBlock> {
+    private fun analyzeMeMenuRows(blocks: List<OcrLineBlock>): MeMenuLayoutAnalysis {
         val lines = blocks.filter { it.boundsNorm.size == 4 }
         val hasLabel = lines.any {
             it.boundsNorm[1] < 300 && (WECHAT_ID_LABEL_PREFIX_REGEX.matches(it.text.trim()) ||
                 WECHAT_ID_LABEL_ONLY_REGEX.matches(it.text.trim()))
         }
-        if (!hasLabel) return emptySet()
+        if (!hasLabel) return MeMenuLayoutAnalysis(emptySet(), MeTabLayoutFailureDetail.ID_LABEL_MISSING)
         val rows = lines.mapNotNull { line ->
             val b = line.boundsNorm
             if (b[0] !in 80..235 || b[2] > 510 || b[1] !in 205..850) return@mapNotNull null
             resolveHighConfidenceLayoutText(line, ME_TAB_LANDMARKS)?.let { it to line }
         }.distinctBy { it.first }.sortedBy { it.second.boundsNorm[1] }
         val exclusive = rows.count { it.first in ME_TAB_EXCLUSIVE_LANDMARKS }
-        if (rows.size < 2 || exclusive == 0) return emptySet()
+        if (rows.size < 2 || exclusive == 0) {
+            return MeMenuLayoutAnalysis(emptySet(), MeTabLayoutFailureDetail.MENU_ROWS_INSUFFICIENT)
+        }
         val tabs = lines.mapNotNull { line ->
             val b = line.boundsNorm
-            val slot = HOME_TAB_SLOTS.indexOf(line.text.trim())
-            if (slot >= 0 && b[1] >= 860 && abs((b[0] + b[2]) / 2 - (125 + slot * 250)) <= 95 &&
-                hasCorroboratedTextConfidence(line)
-            ) slot else null
+            val resolvedTab = resolveHighConfidenceLayoutText(line, HOME_TAB_SLOTS_SET) ?: return@mapNotNull null
+            val slot = HOME_TAB_SLOTS.indexOf(resolvedTab)
+            if (slot >= 0 && b[1] >= 860 && abs((b[0] + b[2]) / 2 - (125 + slot * 250)) <= 95) slot else null
         }.toSet()
         // Some captures clip the bottom labels. In their absence require a
         // column of four distinct, separated menu items with two exclusive labels.
         if (tabs.size < 2) {
-            if (rows.size < 4 || exclusive < 2) return emptySet()
+            if (rows.size < 4 || exclusive < 2) {
+                return MeMenuLayoutAnalysis(emptySet(), MeTabLayoutFailureDetail.BOTTOM_TABS_MISSING)
+            }
             val bounds = rows.map { it.second.boundsNorm }
             if (bounds.maxOf { it[0] } - bounds.minOf { it[0] } > 45 ||
                 bounds.zipWithNext().any { (a, b) -> b[1] - a[1] < 35 }
-            ) return emptySet()
+            ) {
+                return MeMenuLayoutAnalysis(emptySet(), MeTabLayoutFailureDetail.MENU_ALIGNMENT_INVALID)
+            }
         }
-        return rows.map { it.second }.toSet()
+        return MeMenuLayoutAnalysis(rows.map { it.second }.toSet(), MeTabLayoutFailureDetail.OK)
     }
+
+    internal fun meMenuRows(blocks: List<OcrLineBlock>): Set<OcrLineBlock> =
+        analyzeMeMenuRows(blocks).rows
 
     // A weak or misplaced known menu label must not be treated as a new row.
     internal fun canResampleMeRow(line: OcrLineBlock, menuRows: Set<OcrLineBlock>): Boolean =
@@ -992,7 +1045,8 @@ object WeChatChatBackfillVerifier {
             else -> MeTabLandmarkState.MISSING
         }
 
-        val menuRows = meMenuRows(blocks)
+        val menuAnalysis = analyzeMeMenuRows(blocks)
+        val menuRows = menuAnalysis.rows
         val bubbleBlocks = blocks.filter { it.hasBubbleContainerProof }
         val zoneSet = LinkedHashSet<MeTabBubbleZone>()
         val categorySet = LinkedHashSet<MeTabBubbleCategory>()
@@ -1070,12 +1124,15 @@ object WeChatChatBackfillVerifier {
         }
 
         val recheckState = resolveMeRecheckDiagnostic(blocks, expectedWechatId.trim())
+        val secondPassState = resolveSecondPassDiagState(blocks)
         "me_cause=${cause.name} bubble_zone=${bubbleZone.name} bubble_class=${bubbleClass.name} " +
-            "landmarks=${landmarkState.name} recheck=${recheckState.name}"
+            "landmarks=${landmarkState.name} recheck=${recheckState.name} " +
+            "me_layout=${menuAnalysis.detail.name} second_pass=${secondPassState.name}"
     }.getOrElse {
         "me_cause=${MeTabFailureCause.DIAGNOSTIC_ERROR.name} bubble_zone=${MeTabBubbleZone.NONE.name} " +
             "bubble_class=${MeTabBubbleCategory.NONE.name} landmarks=${MeTabLandmarkState.MISSING.name} " +
-            "recheck=${MeTabRecheckState.ID_NOT_FOUND.name}"
+            "recheck=${MeTabRecheckState.ID_NOT_FOUND.name} " +
+            "me_layout=${MeTabLayoutFailureDetail.ID_LABEL_MISSING.name} second_pass=${OcrSecondPassDiagState.NOT_RUN.name}"
     }
 
     private fun resolveMeRecheckDiagnostic(
