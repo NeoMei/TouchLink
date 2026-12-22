@@ -439,6 +439,19 @@ class FloatingOverlayCoordinator {
             "CONTINUITY_CANCELLED" to "核验已取消，可重验",
             "SESSION_EXPIRED" to "核验已过期，请重验",
             "BINDING_VERSION_CHANGED" to "主号绑定已变更",
+            "USER_INPUT_ACTIVE" to "正在输入或有草稿，已停止",
+            "DIALOG_ACTIVE" to "存在弹窗，请关闭后重试",
+            "CONSENT_DIALOG_ACTIVE" to "等待授权中，已停止切换",
+            "CONTINUITY_VERIFICATION_ACTIVE" to "连续核验中，已停止切换",
+            "RETURN_TO_LIST_FAILED" to "未能安全返回会话列表",
+            "RETURN_TO_PRIVATE_CHAT_FAILED" to "未能安全返回目标私聊",
+            "WINDOW_CONTEXT_CHANGED" to "微信窗口已变化，请重试",
+            "AMBIGUOUS_CONTACT_NAME" to "存在重名联系人，请手动核验",
+            "CONTACT_NOT_FOUND" to "未搜到唯一目标客户",
+            "CONTROLLED_CHAT_REQUIRED" to "请先停留在已核验私聊",
+            "LIVE_RECEPTION_NOT_ACTIVE" to "请先开启实时接待",
+            "LIVE_RECEPTION_STOPPED" to "实时接待已停止",
+            "PENDING_LIVE_UPLOAD" to "消息上传中，请稍后重试",
         )
 
         private val STACK_FRAME_REGEX = Regex("\\s+at\\s+[A-Za-z0-9_.$]+\\([^)]*\\).*", RegexOption.DOT_MATCHES_ALL)

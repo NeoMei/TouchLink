@@ -53,6 +53,7 @@ object WeChatIsolationController {
     private var scopedCaptureActiveProbe: (() -> Boolean)? = null
 
     internal val scopedConsentManager = ScopedConsentPromptSessionManager()
+    internal val programmaticSearchTracker = WeChatProgrammaticSearchTracker()
 
     @Volatile
     private var prepareFlowActive: Boolean = false
@@ -110,6 +111,8 @@ object WeChatIsolationController {
         prepareFlowActive = active
         if (!active) {
             prepareResumeOnly = false
+            engine.revokePrepareWindowTransition()
+            programmaticSearchTracker.clear()
         }
     }
 
@@ -117,6 +120,8 @@ object WeChatIsolationController {
         synchronized(managedLock) {
             prepareFlowActive = false
             prepareResumeOnly = false
+            engine.revokePrepareWindowTransition()
+            programmaticSearchTracker.clear()
         }
         if (!succeeded) {
             liveEngine.clearSwitchCheckpoints()
@@ -295,6 +300,7 @@ object WeChatIsolationController {
             }
             prepareFlowActive = true
             prepareResumeOnly = resumeOnly
+            programmaticSearchTracker.clear()
             liveSessionEpoch++
             engine.setLiveReceptionContinuity(false)
             engine.clearContactVerificationForPrepare()
