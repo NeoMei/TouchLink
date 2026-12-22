@@ -4140,6 +4140,8 @@ class WeChatGuardEngine(
             (lastWeChatInputAtMs > 0L && (nowMs - lastWeChatInputAtMs) in 0L..windowMs)
     }
 
+    fun lastWeChatInputTimestampMs(): Long = synchronized(lock) { lastWeChatInputAtMs }
+
     fun latestProofTimestampMs(): Long = synchronized(lock) {
         maxOf(verifiedPrimaryAtMs, verifiedContactSession?.verifiedAtMs ?: 0L)
     }

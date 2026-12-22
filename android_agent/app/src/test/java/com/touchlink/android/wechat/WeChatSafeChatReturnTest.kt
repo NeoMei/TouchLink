@@ -1,0 +1,974 @@
+package com.touchlink.android.wechat
+
+import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.model.AgentSettings
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+
+class WeChatSafeChatReturnTest {
+    private val settings = AgentSettings(
+        deviceId = "dev_safe_ret_1",
+        deviceToken = "tok_secret_safe_ret",
+        wechatDualModeSameDevice = true,
+        wechatCsCloneSlot = "primary",
+        wechatCsBoundName = "受管主客服",
+        wechatCsBoundId = "wxid_primary_cs_01",
+        wechatCsSubscriptionId = "sub_safe_1",
+        wechatCsBindingVersion = 9,
+    )
+
+    private val managedProfile = WeChatManagedProfileState(
+        active = true,
+        syncStatus = ManagedProfileSyncStatus.SYNCED_PENDING_VERIFY,
+        deviceId = "dev_safe_ret_1",
+        subscriptionId = "sub_safe_1",
+        bindingVersion = 9,
+        cloneSlot = "primary",
+        wechatId = "wxid_primary_cs_01",
+        wechatAccountName = "受管主客服",
+        syncedAtMs = 10_000L,
+    )
+
+    @Before
+    fun setUp() {
+        AgentRuntime.clearLogs()
+        AgentRuntime.setDevicePaused(false)
+        WeChatIsolationController.setPrepareFlowActive(false)
+        WeChatIsolationController.finishControlledPrepareSwitch(false)
+        WeChatIsolationController.scopedConsentManager.invalidateAll()
+        WeChatIsolationController.clearManagedProfile(settings = settings)
+        WeChatIsolationController.syncSettings(settings)
+        WeChatIsolationController.applyManagedProfile(managedProfile, settings)
+    }
+
+    @After
+    fun tearDown() {
+        WeChatIsolationController.setPrepareFlowActive(false)
+        WeChatIsolationController.finishControlledPrepareSwitch(false)
+        WeChatIsolationController.scopedConsentManager.invalidateAll()
+        WeChatIsolationController.disableLiveReception("test teardown")
+        WeChatIsolationController.onScreenLockedOrOff()
+        WeChatIsolationController.clearManagedProfile(settings = settings)
+        AgentRuntime.setDevicePaused(false)
+        AgentRuntime.clearLogs()
+    }
+
+    companion object {
+        private var sharedTestNowMs = 1_000_000L
+    }
+
+    private fun nextBaseMs(): Long {
+        sharedTestNowMs += 50_000L
+        return sharedTestNowMs
+    }
+
+    private fun node(
+        id: Int,
+        text: String = "",
+        desc: String = "",
+        cls: String = "TextView",
+        res: String = "",
+        bounds: IntArray = intArrayOf(120, 220, 720, 290),
+        flags: List<String> = emptyList(),
+        win: String = "app",
+        hint: String = "",
+    ) = UiNodeSummary(
+        id = id,
+        cls = cls,
+        res = res,
+        text = text,
+        desc = desc,
+        bounds = bounds,
+        flags = flags,
+        win = win,
+        hint = hint,
+    )
+
+    private fun meTabNodes(wechatId: String = "wxid_primary_cs_01", nickname: String = "受管主客服"): List<UiNodeSummary> = listOf(
+        node(1, text = nickname, bounds = intArrayOf(220, 140, 620, 200)),
+        node(2, text = "微信号：$wechatId", bounds = intArrayOf(220, 220, 760, 275)),
+        node(3, text = "服务", bounds = intArrayOf(120, 420, 900, 500), flags = listOf("clickable")),
+        node(4, text = "收藏", bounds = intArrayOf(120, 520, 900, 600), flags = listOf("clickable")),
+        node(5, text = "朋友圈", bounds = intArrayOf(120, 620, 900, 700), flags = listOf("clickable")),
+        node(6, text = "设置", bounds = intArrayOf(120, 800, 900, 880), flags = listOf("clickable")),
+    )
+
+    private fun chatNodes(
+        title: String,
+        bodyNodes: List<UiNodeSummary> = listOf(node(10, text = "你好", bounds = intArrayOf(145, 240, 480, 300))),
+        withBackButton: Boolean = true,
+        inputText: String = "",
+        inputFlags: List<String> = listOf("editable"),
+    ): List<UiNodeSummary> = buildList {
+        if (withBackButton) {
+            add(node(1, desc = "返回", cls = "ImageButton", bounds = intArrayOf(20, 50, 95, 125), flags = listOf("clickable")))
+        }
+        add(node(2, text = title, bounds = intArrayOf(180, 55, 620, 125)))
+        add(node(3, desc = "聊天信息", cls = "ImageButton", bounds = intArrayOf(890, 50, 975, 125), flags = listOf("clickable")))
+        addAll(bodyNodes)
+        add(
+            node(
+                90,
+                text = inputText,
+                hint = "输入消息",
+                cls = "EditText",
+                bounds = intArrayOf(140, 890, 760, 960),
+                flags = inputFlags,
+            )
+        )
+        add(node(91, text = "发送", cls = "Button", bounds = intArrayOf(800, 890, 950, 960), flags = listOf("clickable")))
+    }
+
+    private fun chatListNodes(): List<UiNodeSummary> = listOf(
+        node(1, text = "微信", bounds = intArrayOf(60, 55, 200, 125)),
+        node(2, desc = "搜索", cls = "ImageButton", res = "search_btn", bounds = intArrayOf(820, 55, 900, 125), flags = listOf("clickable")),
+        node(3, text = "客户甲", bounds = intArrayOf(150, 220, 480, 280), flags = listOf("clickable")),
+        node(4, text = "微信", bounds = intArrayOf(60, 900, 200, 970), flags = listOf("clickable")),
+        node(5, text = "通讯录", bounds = intArrayOf(300, 900, 450, 970), flags = listOf("clickable")),
+        node(6, text = "发现", bounds = intArrayOf(550, 900, 700, 970), flags = listOf("clickable")),
+        node(7, text = "我", bounds = intArrayOf(800, 900, 940, 970), flags = listOf("clickable")),
+    )
+
+    private fun contactsTabNodes(): List<UiNodeSummary> = listOf(
+        node(1, text = "通讯录", bounds = intArrayOf(60, 55, 260, 125)),
+        node(2, desc = "搜索", cls = "ImageButton", res = "search_btn", bounds = intArrayOf(820, 55, 900, 125), flags = listOf("clickable")),
+        node(3, text = "新的朋友", bounds = intArrayOf(150, 200, 480, 260), flags = listOf("clickable")),
+        node(4, text = "群聊", bounds = intArrayOf(150, 290, 480, 350), flags = listOf("clickable")),
+        node(5, text = "微信", bounds = intArrayOf(60, 900, 200, 970), flags = listOf("clickable")),
+        node(6, text = "通讯录", bounds = intArrayOf(300, 900, 450, 970), flags = listOf("clickable")),
+        node(7, text = "发现", bounds = intArrayOf(550, 900, 700, 970), flags = listOf("clickable")),
+        node(8, text = "我", bounds = intArrayOf(800, 900, 940, 970), flags = listOf("clickable")),
+    )
+
+    private fun unknownPageNodes(withBackButton: Boolean = true): List<UiNodeSummary> = buildList {
+        if (withBackButton) {
+            add(node(1, desc = "返回", cls = "ImageButton", bounds = intArrayOf(20, 50, 95, 125), flags = listOf("clickable")))
+        }
+        add(node(2, text = "外部网页活动页", bounds = intArrayOf(180, 55, 620, 125)))
+        add(node(3, text = "立即领取优惠", bounds = intArrayOf(180, 420, 680, 490), flags = listOf("clickable")))
+    }
+
+    private fun searchScreenNodes(
+        query: String = "",
+        results: List<UiNodeSummary> = emptyList(),
+        sectionTitle: String = "联系人",
+    ): List<UiNodeSummary> = buildList {
+        add(node(1, desc = "返回", cls = "ImageButton", bounds = intArrayOf(20, 50, 95, 125), flags = listOf("clickable")))
+        add(node(2, text = query, cls = "EditText", res = "search_input", bounds = intArrayOf(120, 55, 860, 130), flags = listOf("editable")))
+        if (results.isNotEmpty()) {
+            add(node(3, text = sectionTitle, bounds = intArrayOf(40, 160, 260, 205)))
+            addAll(results)
+        }
+    }
+
+    private fun chatInfoNodes(contactTitle: String): List<UiNodeSummary> = listOf(
+        node(1, desc = "返回", cls = "ImageButton", bounds = intArrayOf(20, 50, 95, 125), flags = listOf("clickable")),
+        node(2, text = "聊天信息", bounds = intArrayOf(180, 55, 450, 125)),
+        node(3, text = contactTitle, bounds = intArrayOf(80, 240, 260, 340), flags = listOf("clickable")),
+    )
+
+    private fun profileNodes(displayTitle: String, wechatIdLine: String): List<UiNodeSummary> = listOf(
+        node(1, desc = "返回", cls = "ImageButton", bounds = intArrayOf(20, 50, 95, 125), flags = listOf("clickable")),
+        node(2, text = displayTitle, bounds = intArrayOf(240, 170, 680, 240)),
+        node(3, text = wechatIdLine, bounds = intArrayOf(240, 320, 760, 380)),
+        node(4, text = "发消息", cls = "Button", bounds = intArrayOf(120, 640, 880, 720), flags = listOf("clickable")),
+        node(5, text = "音视频通话", cls = "Button", bounds = intArrayOf(120, 740, 880, 820), flags = listOf("clickable")),
+    )
+
+    private fun obsInput(
+        nodes: List<UiNodeSummary>,
+        nowMs: Long = 100_000L,
+        pkg: String = WECHAT_PACKAGE,
+        activity: String = ".ui.LauncherUI",
+        imeVisible: Boolean = false,
+        hasFocusedEditable: Boolean = false,
+        windowTitle: String = "微信",
+        windowId: Int = 101,
+        osWindowUserMatchPrimary: Boolean? = null,
+        visibleWindows: List<VisibleWindowMeta>? = null,
+    ) = WindowObservationInput(
+        pkg = pkg,
+        activity = activity,
+        windowTitle = windowTitle,
+        windowId = windowId,
+        nodeCount = nodes.size,
+        imeVisible = imeVisible,
+        hasFocusedEditable = hasFocusedEditable,
+        nodes = nodes,
+        osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+        nowMs = nowMs,
+        visibleWindows = visibleWindows ?: listOf(
+            VisibleWindowMeta(
+                pkg = pkg,
+                windowTitle = windowTitle,
+                windowId = windowId,
+                isFocused = true,
+                isActive = true,
+                osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+                rootReadable = true,
+            )
+        ),
+    )
+
+    private enum class Screen {
+        CHAT_OTHER,
+        CONTACTS_TAB,
+        CHAT_LIST,
+        SEARCH,
+        CHAT_TARGET,
+        CHAT_INFO_TARGET,
+        PROFILE_TARGET,
+        UNKNOWN_PAGE,
+    }
+
+    private inner class SafeReturnHost(
+        initialScreen: Screen = Screen.CHAT_OTHER,
+        private val otherChatName: String = "张经理",
+        private val targetName: String = "客户林女士",
+        private val targetWechatId: String = "wxid_cust_lin_88",
+    ) : PrepareHostBridge {
+        var screen: Screen = initialScreen
+        var nowMs: Long = 100_000L
+        var searchQuery: String = ""
+        var otherChatBody: List<UiNodeSummary> = listOf(node(10, text = "先报价199", bounds = intArrayOf(145, 240, 480, 300)))
+        var targetChatBody: List<UiNodeSummary> = listOf(
+            node(10, text = "你好", bounds = intArrayOf(145, 200, 480, 260)),
+            node(11, text = "请问有货吗", bounds = intArrayOf(145, 290, 520, 350)),
+        )
+        var otherChatWithBackButton: Boolean = true
+        var noProgressOnOtherChatBack: Boolean = false
+        var noProgressOnProfileReturn: Boolean = false
+        var backFromOtherLandsOnContactsTab: Boolean = false
+        var backFromOtherLandsOnUnknown: Boolean = false
+        var unknownHasBackButton: Boolean = true
+        var imeVisible: Boolean = false
+        var focusedEditable: Boolean = false
+        var otherChatInputText: String = ""
+        var targetChatInputText: String = ""
+        var windowIdOverride: Int = 101
+        var windowTitleOverride: String = "微信"
+        var osWindowMatchOverride: Boolean? = null
+        var visibleWindowsOverride: List<VisibleWindowMeta>? = null
+        var customNodesOverride: List<UiNodeSummary>? = null
+        var searchResultsOverride: List<UiNodeSummary>? = null
+        var searchSectionTitle: String = "联系人"
+        var profileWechatIdOverride: String? = null
+        var profileWithoutSendBtn: Boolean = false
+        var verifyAckId: String = "cv_srv_lin_1"
+        var captureCount = 0
+        var onCaptureWithIndex: ((Screen, Int) -> Unit)? = null
+
+        val actions = mutableListOf<String>()
+        var performBackCount = 0
+        var stoppedLiveCount = 0
+        val startedTokens = mutableListOf<Long>()
+
+        override fun isA11yConnected(): Boolean = true
+        override fun isDeviceUnlocked(): Boolean = true
+        override fun isDevicePaused(): Boolean = AgentRuntime.devicePaused.value
+        override fun isWsRegistered(): Boolean = true
+        override fun currentDeviceId(): String = "dev_safe_ret_1"
+        override fun isPendingUploadActive(): Boolean = WeChatIsolationController.liveEngine.getPendingCount() > 0
+
+        override fun captureWeChatObservation(): Pair<WindowObservationInput, GuardDecision>? {
+            captureCount++
+            onCaptureWithIndex?.invoke(screen, captureCount)
+            nowMs += 50L
+            val nodes = customNodesOverride ?: when (screen) {
+                Screen.CHAT_OTHER -> chatNodes(
+                    title = otherChatName,
+                    bodyNodes = otherChatBody,
+                    withBackButton = otherChatWithBackButton,
+                    inputText = otherChatInputText,
+                )
+                Screen.CONTACTS_TAB -> contactsTabNodes()
+                Screen.CHAT_LIST -> chatListNodes()
+                Screen.SEARCH -> searchScreenNodes(
+                    query = searchQuery,
+                    sectionTitle = searchSectionTitle,
+                    results = searchResultsOverride ?: if (searchQuery == targetWechatId) {
+                        listOf(
+                            node(10, text = targetName, bounds = intArrayOf(150, 240, 560, 295), flags = listOf("clickable")),
+                            node(11, text = "微信号：$targetWechatId", bounds = intArrayOf(150, 300, 640, 345)),
+                        )
+                    } else {
+                        emptyList()
+                    },
+                )
+                Screen.CHAT_TARGET -> chatNodes(
+                    title = targetName,
+                    bodyNodes = targetChatBody,
+                    inputText = targetChatInputText,
+                )
+                Screen.CHAT_INFO_TARGET -> chatInfoNodes(targetName)
+                Screen.PROFILE_TARGET -> {
+                    val base = profileNodes(targetName, profileWechatIdOverride ?: "微信号：$targetWechatId")
+                    if (profileWithoutSendBtn) base.filterNot { it.text == "发消息" } else base
+                }
+                Screen.UNKNOWN_PAGE -> unknownPageNodes(withBackButton = unknownHasBackButton)
+            }
+            val input = obsInput(
+                nodes = nodes,
+                nowMs = nowMs,
+                imeVisible = imeVisible,
+                hasFocusedEditable = focusedEditable,
+                windowTitle = windowTitleOverride,
+                windowId = windowIdOverride,
+                osWindowUserMatchPrimary = osWindowMatchOverride,
+                visibleWindows = visibleWindowsOverride,
+            )
+            val decision = WeChatIsolationController.engine.onWindowObservation(input)
+            WeChatIsolationController.updateRuntimeVerification(decision)
+            return input to decision
+        }
+
+        override suspend fun clickNode(summary: UiNodeSummary): Boolean {
+            actions.add("click:${summary.text.ifBlank { summary.desc }}")
+            when (screen) {
+                Screen.CHAT_OTHER -> {
+                    if (summary.desc == "返回") {
+                        when {
+                            noProgressOnOtherChatBack -> Unit
+                            backFromOtherLandsOnUnknown -> screen = Screen.UNKNOWN_PAGE
+                            backFromOtherLandsOnContactsTab -> screen = Screen.CONTACTS_TAB
+                            else -> screen = Screen.CHAT_LIST
+                        }
+                    }
+                }
+                Screen.CONTACTS_TAB -> {
+                    if (summary.text == "微信") {
+                        screen = Screen.CHAT_LIST
+                    }
+                }
+                Screen.CHAT_LIST -> {
+                    if (summary.desc == "搜索" || summary.res == "search_btn") {
+                        screen = Screen.SEARCH
+                    }
+                }
+                Screen.SEARCH -> {
+                    if (summary.text == targetName) {
+                        imeVisible = false
+                        focusedEditable = false
+                        screen = Screen.CHAT_TARGET
+                    }
+                }
+                Screen.CHAT_TARGET -> {
+                    if (summary.desc == "聊天信息") {
+                        screen = Screen.CHAT_INFO_TARGET
+                    }
+                }
+                Screen.CHAT_INFO_TARGET -> {
+                    if (summary.text == targetName) {
+                        screen = Screen.PROFILE_TARGET
+                    }
+                }
+                Screen.PROFILE_TARGET -> {
+                    if (!noProgressOnProfileReturn && (summary.text == "发消息" || summary.desc == "返回")) {
+                        screen = Screen.CHAT_TARGET
+                    }
+                }
+                Screen.UNKNOWN_PAGE -> Unit
+            }
+            return true
+        }
+
+        override suspend fun setNodeText(summary: UiNodeSummary, text: String): Boolean {
+            actions.add("setText:${summary.res}:$text")
+            if (screen == Screen.SEARCH) {
+                searchQuery = text
+                return true
+            }
+            return false
+        }
+
+        override suspend fun performBack(): Boolean {
+            performBackCount++
+            actions.add("GLOBAL_BACK")
+            return true
+        }
+
+        override suspend fun waitSettled(minMs: Long, quietMs: Long, maxMs: Long) {
+            nowMs += minMs
+        }
+
+        override suspend fun pushContactVerifiedWithAck(payload: JSONObject, timeoutMs: Long): JSONObject {
+            return JSONObject()
+                .put("ok", true)
+                .put("accepted", true)
+                .put("contact_verification_id", verifyAckId)
+                .put("subscription_id", "sub_safe_1")
+                .put("binding_version", 9)
+        }
+
+        override fun prepareControlledSwitchOut(
+            expectedLiveIdentity: WeChatLiveReceptionEngine.LiveReceptionIdentity,
+            req: PreparePrivateChatRequest,
+            nowMs: Long,
+            reasonZh: String,
+            windowInput: WindowObservationInput?,
+        ): WeChatIsolationController.ControlledSwitchOutOutcome {
+            return WeChatIsolationController.prepareControlledSwitchOut(
+                expectedLiveIdentity = expectedLiveIdentity,
+                expectedPrimaryWechatId = req.verifiedWechatId,
+                expectedSubscriptionId = req.subscriptionId,
+                expectedBindingVersion = req.bindingVersion,
+                deviceId = currentDeviceId(),
+                nowMs = nowMs,
+                reasonZh = reasonZh,
+                isExternalUploadInFlight = { false },
+                stopLiveLoop = { stoppedLiveCount++ },
+                windowInput = windowInput,
+                resumeOnly = req.resumeOnly,
+                targetStableContactId = req.stableContactId,
+                targetRoleWire = req.role.liveWire(),
+                targetDisplayName = req.displayName,
+            )
+        }
+
+        override fun enableLiveReceptionAfterPrepare(
+            windowInput: WindowObservationInput,
+            decision: GuardDecision,
+            resumeOnly: Boolean,
+        ): LiveReceptionStepResult {
+            return WeChatIsolationController.enableLiveReception(
+                windowInput = windowInput,
+                guardDecision = decision,
+                wsOnline = true,
+                screenUnlocked = true,
+                resumeOnly = resumeOnly,
+            )
+        }
+
+        override fun onLiveSessionStarted(sessionToken: Long) {
+            startedTokens.add(sessionToken)
+        }
+    }
+
+    private fun seedCustomerThenManagerActive(
+        nowMs: Long = nextBaseMs(),
+        custBody: List<UiNodeSummary> = listOf(node(10, text = "你好", bounds = intArrayOf(145, 200, 480, 260))),
+    ): Long {
+        val meInput = obsInput(meTabNodes(), nowMs = nowMs)
+        val meDec = WeChatIsolationController.engine.onWindowObservation(meInput)
+        assertTrue(meDec.allowed)
+        WeChatIsolationController.updateRuntimeVerification(meDec)
+
+        fun verifyAndActivate(
+            role: ContactVerificationRole,
+            name: String,
+            wxid: String,
+            body: List<UiNodeSummary>,
+            receiptId: String,
+            baseMs: Long,
+        ) {
+            val chatIn = obsInput(chatNodes(name, body), nowMs = baseMs + 20L)
+            val profIn = obsInput(profileNodes(name, "微信号：$wxid"), nowMs = baseMs + 40L)
+            WeChatIsolationController.engine.startContactVerificationFlow(
+                role = role,
+                targetDisplayName = name,
+                nowMs = baseMs,
+                expectedStableContactId = wxid,
+            )
+            WeChatIsolationController.stepContactVerificationForPrepare(chatIn)
+            val ver = WeChatIsolationController.stepContactVerificationForPrepare(profIn)
+            assertTrue(ver.ok)
+            val eval = WeChatIsolationController.confirmContactVerificationFromServer(
+                localVerificationId = ver.session!!.verificationId,
+                ack = JSONObject()
+                    .put("ok", true)
+                    .put("accepted", true)
+                    .put("contact_verification_id", receiptId)
+                    .put("subscription_id", "sub_safe_1")
+                    .put("binding_version", 9),
+                error = null,
+                nowMs = baseMs + 60L,
+            )
+            assertTrue(eval.ok)
+            val enterIn = obsInput(chatNodes(name, body), nowMs = baseMs + 80L)
+            val enterDec = WeChatIsolationController.engine.onWindowObservation(enterIn)
+            val live = WeChatIsolationController.enableLiveReception(enterIn, enterDec, wsOnline = true, screenUnlocked = true)
+            assertEquals(LiveReceptionStatus.ACTIVE, live.status)
+        }
+
+        verifyAndActivate(
+            role = ContactVerificationRole.CUSTOMER,
+            name = "客户林女士",
+            wxid = "wxid_cust_lin_88",
+            body = custBody,
+            receiptId = "cv_seed_cust",
+            baseMs = nowMs + 100L,
+        )
+        val custChatIn = obsInput(chatNodes("客户林女士", custBody), nowMs = nowMs + 200L)
+        val custDec = WeChatIsolationController.engine.onWindowObservation(custChatIn)
+        assertTrue(custDec.allowed)
+        val out = WeChatIsolationController.prepareControlledSwitchOut(
+            expectedLiveIdentity = WeChatIsolationController.liveEngine.snapshotIdentity(),
+            expectedPrimaryWechatId = "wxid_primary_cs_01",
+            expectedSubscriptionId = "sub_safe_1",
+            expectedBindingVersion = 9,
+            deviceId = "dev_safe_ret_1",
+            nowMs = nowMs + 220L,
+            reasonZh = "test switch to manager",
+            isExternalUploadInFlight = { false },
+            stopLiveLoop = {},
+            windowInput = custChatIn,
+        )
+        assertTrue(out.ok)
+        verifyAndActivate(
+            role = ContactVerificationRole.MANAGER,
+            name = "张经理",
+            wxid = "wxid_mgr_z_01",
+            body = listOf(node(10, text = "先报价199", bounds = intArrayOf(145, 240, 480, 300))),
+            receiptId = "cv_seed_mgr",
+            baseMs = nowMs + 300L,
+        )
+        WeChatIsolationController.finishControlledPrepareSwitch(true)
+        return nowMs + 500L
+    }
+
+    private fun targetParams(
+        stableContactId: String = "wxid_cust_lin_88",
+        displayName: String = "客户林女士",
+        role: String = "customer",
+        resumeOnly: Boolean = false,
+    ): JSONObject = JSONObject().apply {
+        put("subscription_id", "sub_safe_1")
+        put("binding_version", 9)
+        put("verified_wechat_id", "wxid_primary_cs_01")
+        put("stable_contact_id", stableContactId)
+        put("display_name", displayName)
+        put("role", role)
+        if (resumeOnly) put("resume_only", true)
+    }
+
+    @Test
+    fun safeReturnFromMisplacedManagerChatViaContactsTabRestoresCustomerWithServerConfirmAndZeroGlobalBack() = runBlocking {
+        val baseNow = seedCustomerThenManagerActive()
+        val host = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = baseNow
+            backFromOtherLandsOnContactsTab = true
+            targetChatBody = listOf(
+                node(10, text = "你好", bounds = intArrayOf(145, 200, 480, 260)),
+                node(11, text = "请问能便宜点吗", bounds = intArrayOf(145, 290, 520, 350)),
+            )
+        }
+        val preparer = WeChatPrivateChatPreparer(WeChatIsolationController, host)
+        val res = preparer.prepare(targetParams(resumeOnly = true))
+
+        assertTrue(res.errorCode, res.ok)
+        assertEquals("cv_srv_lin_1", res.contactVerificationId)
+        assertEquals(0, host.performBackCount)
+        assertEquals(
+            listOf(
+                "click:返回",
+                "click:微信",
+                "click:搜索",
+                "setText:search_input:wxid_cust_lin_88",
+                "click:客户林女士",
+                "click:聊天信息",
+                "click:客户林女士",
+                "click:发消息",
+            ),
+            host.actions,
+        )
+        assertTrue(host.actions.none { it.contains("发送") })
+        assertEquals(LiveReceptionStatus.ACTIVE, WeChatIsolationController.liveEngine.getStatus())
+        assertEquals("wxid_cust_lin_88", WeChatIsolationController.liveEngine.snapshotIdentity().stableContactId)
+        assertEquals(
+            listOf("请问能便宜点吗"),
+            WeChatIsolationController.liveEngine.peekAllPending().map { it.contentText },
+        )
+    }
+
+    @Test
+    fun unknownPageOrMissingBackButtonNeverExecutesGlobalBackAndStopsWithActionableHint() = runBlocking {
+        val base1 = seedCustomerThenManagerActive()
+        val hostUnknown = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base1
+            backFromOtherLandsOnUnknown = true
+            unknownHasBackButton = true
+        }
+        val resUnknown = WeChatPrivateChatPreparer(WeChatIsolationController, hostUnknown).prepare(targetParams())
+        assertFalse(resUnknown.ok)
+        assertEquals("RETURN_TO_LIST_FAILED", resUnknown.errorCode)
+        assertEquals(0, hostUnknown.performBackCount)
+        assertEquals(listOf("click:返回"), hostUnknown.actions)
+        assertTrue(resUnknown.recoveryHintZh.contains("会话列表"))
+        assertTrue(AgentRuntime.wechatContactVerifyStatus.value.contains("会话列表"))
+        assertEquals(setOf("ok", "error_code"), resUnknown.toJson().keys().asSequence().toSet())
+
+        val base2 = seedCustomerThenManagerActive(nowMs = hostUnknown.nowMs + 5_000L)
+        val hostNoBackBtn = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base2
+            otherChatWithBackButton = false
+        }
+        val resNoBack = WeChatPrivateChatPreparer(WeChatIsolationController, hostNoBackBtn).prepare(targetParams())
+        assertFalse(resNoBack.ok)
+        assertEquals("RETURN_TO_LIST_FAILED", resNoBack.errorCode)
+        assertEquals(0, hostNoBackBtn.performBackCount)
+        assertTrue(hostNoBackBtn.actions.isEmpty())
+    }
+
+    @Test
+    fun noProgressRepeatedBackStopsAfterSingleAttemptEvenWithNewChatMessage() = runBlocking {
+        val base1 = seedCustomerThenManagerActive()
+        val host = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base1
+            noProgressOnOtherChatBack = true
+            onCaptureWithIndex = { s, count ->
+                if (s == Screen.CHAT_OTHER && count > 2) {
+                    otherChatBody = listOf(
+                        node(10, text = "先报价199", bounds = intArrayOf(145, 240, 480, 300)),
+                        node(11, text = "刚收到一条新消息", bounds = intArrayOf(145, 330, 560, 390)),
+                    )
+                }
+            }
+        }
+        val res = WeChatPrivateChatPreparer(WeChatIsolationController, host).prepare(targetParams())
+        assertFalse(res.ok)
+        assertEquals("RETURN_TO_LIST_FAILED", res.errorCode)
+        assertEquals(0, host.performBackCount)
+        assertEquals(1, host.actions.count { it == "click:返回" })
+        assertTrue(res.recoveryHintZh.contains("防误退"))
+
+        val base2 = seedCustomerThenManagerActive(nowMs = host.nowMs + 5_000L)
+        val hostProfileStuck = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base2
+            noProgressOnProfileReturn = true
+        }
+        val resProfileStuck = WeChatPrivateChatPreparer(WeChatIsolationController, hostProfileStuck).prepare(targetParams())
+        assertFalse(resProfileStuck.ok)
+        assertEquals("RETURN_TO_PRIVATE_CHAT_FAILED", resProfileStuck.errorCode)
+        assertEquals(0, hostProfileStuck.performBackCount)
+        assertEquals(1, hostProfileStuck.actions.count { it == "click:发消息" })
+        assertNull(WeChatIsolationController.engine.getActiveVerifiedContact(hostProfileStuck.nowMs + 10L))
+    }
+
+    @Test
+    fun preActionRaceWithKeyboardFocusDraftUserInputAndWindowChangeAbortsBeforeClick() = runBlocking {
+        // Race 1: keyboard appears right before verifiedClick on CHAT_OTHER (3rd capture)
+        val base1 = seedCustomerThenManagerActive()
+        val hostImeRace = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base1
+            onCaptureWithIndex = { s, count ->
+                if (s == Screen.CHAT_OTHER && count == 3) {
+                    imeVisible = true
+                }
+            }
+        }
+        val resIme = WeChatPrivateChatPreparer(WeChatIsolationController, hostImeRace).prepare(targetParams())
+        assertFalse(resIme.ok)
+        assertEquals("USER_INPUT_ACTIVE", resIme.errorCode)
+        assertTrue(hostImeRace.actions.isEmpty())
+        assertTrue(resIme.recoveryHintZh.contains("键盘"))
+
+        // Race 2: user types/focuses input (onWeChatInputActivity) while on CHAT_LIST before search click
+        val base2 = seedCustomerThenManagerActive(nowMs = hostImeRace.nowMs + 5_000L)
+        val hostUserInput = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base2
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.CHAT_LIST) {
+                    WeChatIsolationController.engine.onWeChatInputActivity(nowMs = nowMs + 10L, isEditable = true)
+                }
+            }
+        }
+        val resUserInput = WeChatPrivateChatPreparer(WeChatIsolationController, hostUserInput).prepare(targetParams())
+        assertFalse(resUserInput.ok)
+        assertEquals("USER_INPUT_ACTIVE", resUserInput.errorCode)
+        assertFalse(hostUserInput.actions.contains("click:搜索"))
+
+        // Race 3: user modifies search query text during search polling
+        val base3 = seedCustomerThenManagerActive(nowMs = hostUserInput.nowMs + 5_000L)
+        val hostSearchTamper = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base3
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.SEARCH && searchQuery == "wxid_cust_lin_88") {
+                    searchQuery = "wxid_user_edited"
+                }
+            }
+        }
+        val resTamper = WeChatPrivateChatPreparer(WeChatIsolationController, hostSearchTamper).prepare(targetParams())
+        assertFalse(resTamper.ok)
+        assertEquals("USER_INPUT_ACTIVE", resTamper.errorCode)
+        assertFalse(hostSearchTamper.actions.contains("click:客户林女士"))
+
+        // Race 4: windowId changes mid-flight
+        val base4 = seedCustomerThenManagerActive(nowMs = hostSearchTamper.nowMs + 5_000L)
+        val hostWinChange = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base4
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.CHAT_LIST) {
+                    windowIdOverride = 202
+                }
+            }
+        }
+        val resWin = WeChatPrivateChatPreparer(WeChatIsolationController, hostWinChange).prepare(targetParams())
+        assertFalse(resWin.ok)
+        assertTrue(resWin.errorCode in setOf("WINDOW_CONTEXT_CHANGED", "WECHAT_PRIMARY_UNVERIFIED"))
+        assertFalse(hostWinChange.actions.contains("click:搜索"))
+    }
+
+    @Test
+    fun dialogConsentWaitingUnknownSourceDualChooserAndEmptyNodesStopWithoutBypassOrScreenshot() = runBlocking {
+        // 1. Dialog node (win = "dialog")
+        val base1 = seedCustomerThenManagerActive()
+        val hostDialog = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base1
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.CHAT_LIST) {
+                    customNodesOverride = chatListNodes() + node(99, text = "确认退出？", win = "dialog")
+                }
+            }
+        }
+        val resDialog = WeChatPrivateChatPreparer(WeChatIsolationController, hostDialog).prepare(targetParams())
+        assertFalse(resDialog.ok)
+        assertEquals("DIALOG_ACTIVE", resDialog.errorCode)
+        assertTrue(resDialog.recoveryHintZh.contains("弹窗"))
+
+        // 2. Consent waiting (scopedConsentManager pending prompt)
+        val base2 = seedCustomerThenManagerActive(nowMs = hostDialog.nowMs + 5_000L)
+        val beginConsent = WeChatIsolationController.scopedConsentManager.beginScopedConsentRequest(
+            flowId = "flow_wait_1",
+            epoch = 1L,
+            subscriptionId = "sub_safe_1",
+            bindingVersion = 9,
+            apiLevel = 35,
+        )
+        assertNotNull(beginConsent.first)
+        val hostConsent = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base2
+        }
+        val resConsent = WeChatPrivateChatPreparer(WeChatIsolationController, hostConsent).prepare(targetParams())
+        assertFalse(resConsent.ok)
+        assertEquals("CONSENT_DIALOG_ACTIVE", resConsent.errorCode)
+        assertTrue(hostConsent.actions.isEmpty())
+        assertTrue(resConsent.recoveryHintZh.contains("授权"))
+        WeChatIsolationController.scopedConsentManager.invalidateAll()
+
+        // 3. Unknown source (multiple visible windows)
+        val base3 = seedCustomerThenManagerActive(nowMs = hostConsent.nowMs + 5_000L)
+        val hostMultiWin = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base3
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.CHAT_LIST) {
+                    visibleWindowsOverride = listOf(
+                        VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 101, isFocused = true, isActive = true, rootReadable = true),
+                        VisibleWindowMeta(pkg = "com.other.app", windowTitle = "浮窗", windowId = 102, rootReadable = true),
+                    )
+                }
+            }
+        }
+        val resMultiWin = WeChatPrivateChatPreparer(WeChatIsolationController, hostMultiWin).prepare(targetParams())
+        assertFalse(resMultiWin.ok)
+        assertEquals("WECHAT_SOURCE_UNKNOWN", resMultiWin.errorCode)
+        assertFalse(hostMultiWin.actions.contains("click:搜索"))
+
+        // 4. Dual-app chooser
+        val base4 = seedCustomerThenManagerActive(nowMs = hostMultiWin.nowMs + 5_000L)
+        val hostChooser = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base4
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.CHAT_LIST) {
+                    customNodesOverride = listOf(
+                        node(1, text = "选择要打开的应用", win = "app"),
+                        node(2, text = "微信", flags = listOf("clickable")),
+                        node(3, text = "微信(分身)", flags = listOf("clickable")),
+                    )
+                }
+            }
+        }
+        val resChooser = WeChatPrivateChatPreparer(WeChatIsolationController, hostChooser).prepare(targetParams())
+        assertFalse(resChooser.ok)
+        assertEquals("DUAL_APP_CHOOSER_ACTIVE", resChooser.errorCode)
+
+        // 5. Unreadable / empty A11y nodes never bypass consent or screenshot
+        val base5 = seedCustomerThenManagerActive(nowMs = hostChooser.nowMs + 5_000L)
+        val hostEmpty = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base5
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.CHAT_LIST) {
+                    osWindowMatchOverride = true
+                    customNodesOverride = emptyList()
+                }
+            }
+        }
+        val resEmpty = WeChatPrivateChatPreparer(WeChatIsolationController, hostEmpty).prepare(targetParams())
+        assertFalse(resEmpty.ok)
+        assertEquals("A11Y_NODES_EMPTY", resEmpty.errorCode)
+        assertFalse(WeChatIsolationController.scopedConsentManager.hasAnyPendingPrompt())
+        assertTrue(resEmpty.recoveryHintZh.contains("未私自截屏"))
+    }
+
+    @Test
+    fun searchNeverClicksByTitleOnlyOrGroupSectionAndRejectsGroupOrMismatch() = runBlocking {
+        // 1. Title-only row without 微信号 line -> CONTACT_NOT_FOUND, never clicked
+        val base1 = seedCustomerThenManagerActive()
+        val hostTitleOnly = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base1
+            searchResultsOverride = listOf(
+                node(10, text = "客户林女士", bounds = intArrayOf(150, 240, 560, 295), flags = listOf("clickable")),
+            )
+        }
+        val resTitleOnly = WeChatPrivateChatPreparer(WeChatIsolationController, hostTitleOnly).prepare(targetParams())
+        assertFalse(resTitleOnly.ok)
+        assertEquals("CONTACT_NOT_FOUND", resTitleOnly.errorCode)
+        assertFalse(hostTitleOnly.actions.contains("click:客户林女士"))
+
+        // 2. Row under "群聊" section -> GROUP_CHAT_FORBIDDEN, never clicked
+        val base2 = seedCustomerThenManagerActive(nowMs = hostTitleOnly.nowMs + 5_000L)
+        val hostGroupSection = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base2
+            searchSectionTitle = "群聊"
+        }
+        val resGroupSection = WeChatPrivateChatPreparer(WeChatIsolationController, hostGroupSection).prepare(targetParams())
+        assertFalse(resGroupSection.ok)
+        assertEquals("GROUP_CHAT_FORBIDDEN", resGroupSection.errorCode)
+        assertFalse(hostGroupSection.actions.contains("click:客户林女士"))
+
+        // 3. Profile incomplete/masked 微信号 -> stops cleanly
+        val base3 = seedCustomerThenManagerActive(nowMs = hostGroupSection.nowMs + 5_000L)
+        val hostMaskedId = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base3
+            profileWechatIdOverride = "微信号：wxid_cust_***"
+        }
+        val resMasked = WeChatPrivateChatPreparer(WeChatIsolationController, hostMaskedId).prepare(targetParams())
+        assertFalse(resMasked.ok)
+        assertEquals("CONTACT_WECHAT_ID_INCOMPLETE", resMasked.errorCode)
+        assertEquals(LiveReceptionStatus.IDLE, WeChatIsolationController.liveEngine.getStatus())
+        assertNull(WeChatIsolationController.engine.getActiveVerifiedContact(hostMaskedId.nowMs + 10L))
+    }
+
+    @Test
+    fun profileReturnFallsBackToVerifiedBackButtonWhenSendButtonAbsentWithoutGlobalBack() = runBlocking {
+        val base1 = seedCustomerThenManagerActive()
+        val host = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base1
+            profileWithoutSendBtn = true
+        }
+        val res = WeChatPrivateChatPreparer(WeChatIsolationController, host).prepare(targetParams())
+        assertTrue(res.errorCode, res.ok)
+        assertEquals(0, host.performBackCount)
+        assertTrue(host.actions.last() == "click:返回")
+        assertEquals(LiveReceptionStatus.ACTIVE, WeChatIsolationController.liveEngine.getStatus())
+    }
+
+    @Test
+    fun duplicateListRowsGroupChatAndUnknownReturnPageStopSafelyWithActionableHints() = runBlocking {
+        // 1. Duplicate displayName in search (one matching wxid, one different wxid) -> AMBIGUOUS_CONTACT_NAME
+        val base1 = seedCustomerThenManagerActive()
+        val hostDup = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base1
+            searchResultsOverride = listOf(
+                node(10, text = "客户林女士", bounds = intArrayOf(150, 240, 560, 295), flags = listOf("clickable")),
+                node(11, text = "微信号：wxid_cust_lin_88", bounds = intArrayOf(150, 300, 640, 345)),
+                node(12, text = "客户林女士", bounds = intArrayOf(150, 440, 560, 495), flags = listOf("clickable")),
+                node(13, text = "微信号：wxid_other_lin_02", bounds = intArrayOf(150, 500, 640, 545)),
+            )
+        }
+        val resDup = WeChatPrivateChatPreparer(WeChatIsolationController, hostDup).prepare(targetParams())
+        assertFalse(resDup.ok)
+        assertEquals("AMBIGUOUS_CONTACT_NAME", resDup.errorCode)
+        assertFalse(hostDup.actions.contains("click:客户林女士"))
+        assertTrue(resDup.recoveryHintZh.contains("重名"))
+
+        // 2. Group chat entered after search -> GROUP_CHAT_FORBIDDEN
+        val base2 = seedCustomerThenManagerActive(nowMs = nextBaseMs())
+        val hostGroup = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base2
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.CHAT_TARGET) {
+                    customNodesOverride = chatNodes("客户林女士(3)")
+                }
+            }
+        }
+        val resGroup = WeChatPrivateChatPreparer(WeChatIsolationController, hostGroup).prepare(targetParams())
+        assertFalse(resGroup.ok)
+        assertEquals("GROUP_CHAT_FORBIDDEN", resGroup.errorCode)
+        assertFalse(hostGroup.actions.contains("click:聊天信息"))
+        assertTrue(resGroup.recoveryHintZh.contains("群聊"))
+
+        // 3. Returning from profile lands on unknown page -> clears verification, never calls global Back
+        val base3 = seedCustomerThenManagerActive(nowMs = nextBaseMs())
+        var sentVerifyAck = false
+        val hostUnknownReturn = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base3
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.CHAT_TARGET && sentVerifyAck) {
+                    customNodesOverride = unknownPageNodes(withBackButton = true)
+                } else if (s == Screen.PROFILE_TARGET) {
+                    sentVerifyAck = true
+                }
+            }
+        }
+        val resUnknownRet = WeChatPrivateChatPreparer(WeChatIsolationController, hostUnknownReturn).prepare(targetParams())
+        assertFalse(resUnknownRet.ok)
+        assertEquals("RETURN_TO_PRIVATE_CHAT_FAILED", resUnknownRet.errorCode)
+        assertEquals(0, hostUnknownReturn.performBackCount)
+        assertNull(WeChatIsolationController.engine.getActiveVerifiedContact(hostUnknownReturn.nowMs + 10L))
+        assertTrue(resUnknownRet.recoveryHintZh.contains("返回"))
+    }
+
+    @Test
+    fun draftInMisplacedChatStopsBeforeSwitchOutAndAllRecoveryHintsAreCleanChinese() = runBlocking {
+        val base1 = seedCustomerThenManagerActive()
+        val hostDraft = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base1
+            otherChatInputText = "正在编辑的经理指令草稿"
+        }
+        val resDraft = WeChatPrivateChatPreparer(WeChatIsolationController, hostDraft).prepare(targetParams())
+        assertFalse(resDraft.ok)
+        assertEquals("USER_INPUT_ACTIVE", resDraft.errorCode)
+        assertEquals(0, hostDraft.stoppedLiveCount)
+        assertTrue(hostDraft.actions.isEmpty())
+        assertEquals(LiveReceptionStatus.ACTIVE, WeChatIsolationController.liveEngine.getStatus())
+        assertTrue(resDraft.recoveryHintZh.contains("草稿"))
+
+        val codes = listOf(
+            "USER_INPUT_ACTIVE",
+            "DIALOG_ACTIVE",
+            "CONSENT_DIALOG_ACTIVE",
+            "CONTINUITY_VERIFICATION_ACTIVE",
+            "CLONE_WINDOW_FORBIDDEN",
+            "DUAL_APP_CHOOSER_ACTIVE",
+            "WECHAT_SOURCE_UNKNOWN",
+            "A11Y_NODES_EMPTY",
+            "A11Y_DISABLED",
+            "SCREEN_LOCKED",
+            "DEVICE_PAUSED",
+            "LIVE_RECEPTION_STOPPED",
+            "LIVE_RECEPTION_NOT_ACTIVE",
+            "CONTROLLED_CHAT_REQUIRED",
+            "NOT_IN_WECHAT",
+            "NOT_IN_PRIVATE_CHAT",
+            "GROUP_CHAT_FORBIDDEN",
+            "WECHAT_PRIMARY_UNVERIFIED",
+            "WINDOW_CONTEXT_CHANGED",
+            "PENDING_LIVE_UPLOAD",
+            "RETURN_TO_LIST_FAILED",
+            "RETURN_TO_PRIVATE_CHAT_FAILED",
+            "AMBIGUOUS_CONTACT_NAME",
+            "CONTACT_NOT_FOUND",
+            "CONTACT_WECHAT_ID_MISMATCH",
+            "CONTACT_WECHAT_ID_INCOMPLETE",
+            "PROFILE_NAVIGATION_FAILED",
+            "SERVER_VERIFY_REJECTED",
+            "FOLLOW_CHECKPOINT_MISSING",
+            "PREPARE_FAILED",
+        )
+        for (code in codes) {
+            val hint = WeChatUiGuidance.prepareRecoveryHint(code)
+            assertTrue("Missing Chinese recovery hint for $code", hint.any { it in '\u4e00'..'\u9fff' })
+            assertFalse(hint.contains("wxid_"))
+            assertFalse(hint.contains(code))
+        }
+    }
+}

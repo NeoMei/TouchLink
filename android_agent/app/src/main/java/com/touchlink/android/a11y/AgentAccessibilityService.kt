@@ -2786,7 +2786,60 @@ class AgentAccessibilityService : AccessibilityService() {
         )
     }
 
-    fun clickUiNodeSummary(summary: UiNodeSummary): Boolean {
+    private fun isSafeSinglePrimaryWeChatCollectedWindow(
+        collected: CollectedWindows,
+        screenW: Int,
+        screenH: Int,
+        allowSearchIme: Boolean,
+    ): Boolean {
+        if (!isDeviceInteractiveAndUnlocked()) return false
+        if (collected.appWindows.size != 1 || collected.visibleMetas.size != 1) return false
+        val meta = collected.visibleMetas.single()
+        if (meta.isDialog ||
+            !meta.rootReadable ||
+            meta.pkg.isBlank() ||
+            !WeChatInAppAccountDetector.isWeChatPackage(meta.pkg) ||
+            meta.osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(meta.windowTitle)
+        ) {
+            return false
+        }
+        if (WeChatIsolationController.engine.hasActiveOcrConsentSuspension() ||
+            WeChatIsolationController.scopedConsentManager.hasAnyPendingPrompt() ||
+            WeChatIsolationController.engine.hasActiveContinuityVerification()
+        ) {
+            return false
+        }
+        val focused = findFocusedEditableNode()
+        val focusedOutOfSearch = try {
+            if (focused == null) {
+                false
+            } else if (!allowSearchIme) {
+                true
+            } else {
+                val r = Rect()
+                focused.getBoundsInScreen(r)
+                val ny1 = if (screenH > 0) (r.top.coerceIn(0, screenH) * 1000) / screenH else 0
+                ny1 > 220
+            }
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { focused?.recycle() }
+        }
+        if (focusedOutOfSearch) return false
+        if (!allowSearchIme && collected.imeVisible) return false
+        return true
+    }
+
+    fun clickUiNodeSummary(
+        summary: UiNodeSummary,
+        allowSearchIme: Boolean = false,
+    ): Boolean {
+        if (summary.bounds.size == 4 && summary.bounds[1] >= 520 &&
+            summary.text.trim() in setOf("发送", "Send")
+        ) {
+            return false
+        }
         val (screenW, screenH) = getScreenSize()
         val collected = collectInteractiveWindows(screenW, screenH)
         if (collected.appWindows.isEmpty()) return false
@@ -2811,6 +2864,9 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         }
         try {
+            if (!isSafeSinglePrimaryWeChatCollectedWindow(collected, screenW, screenH, allowSearchIme = allowSearchIme)) {
+                return false
+            }
             for (win in collected.appWindows) {
                 visit(win.root, 0)
                 if (matched != null) break
@@ -2823,7 +2879,12 @@ class AgentAccessibilityService : AccessibilityService() {
         }
         val target = matched ?: return false
         return try {
-            performClickUpTree(target)
+            val targetPkg = target.packageName?.toString().orEmpty()
+            if (!WeChatInAppAccountDetector.isWeChatPackage(targetPkg)) {
+                false
+            } else {
+                performClickUpTree(target)
+            }
         } finally {
             @Suppress("DEPRECATION")
             runCatching { target.recycle() }
@@ -2831,6 +2892,9 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     fun setTextOnUiNodeSummary(summary: UiNodeSummary, text: String): Boolean {
+        if (summary.bounds.size != 4 || summary.bounds[1] > 220) {
+            return false
+        }
         val (screenW, screenH) = getScreenSize()
         val collected = collectInteractiveWindows(screenW, screenH)
         if (collected.appWindows.isEmpty()) return false
@@ -2855,6 +2919,9 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         }
         try {
+            if (!isSafeSinglePrimaryWeChatCollectedWindow(collected, screenW, screenH, allowSearchIme = true)) {
+                return false
+            }
             for (win in collected.appWindows) {
                 visit(win.root, 0)
                 if (matched != null) break
@@ -2867,7 +2934,10 @@ class AgentAccessibilityService : AccessibilityService() {
         }
         val target = matched ?: return false
         return try {
-            if (target.isPassword || !target.isEditable) {
+            target.getBoundsInScreen(rect)
+            val ny1 = if (screenH > 0) (rect.top.coerceIn(0, screenH) * 1000) / screenH else 999
+            val targetPkg = target.packageName?.toString().orEmpty()
+            if (target.isPassword || !target.isEditable || ny1 > 220 || !WeChatInAppAccountDetector.isWeChatPackage(targetPkg)) {
                 false
             } else {
                 target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
