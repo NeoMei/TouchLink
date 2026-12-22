@@ -169,76 +169,97 @@ class TouchLinkUnitTest {
     }
 
     @Test
-    fun phantomFullScreenImeDoesNotOccludeChatNodesWhileRealKeyboardStillOccludes() {
-        // Phantom full-screen / top-anchored IME bounds MUST NOT occlude chat UI nodes
+    fun imeOcclusionPreservesFullScreenAndTallImeSafetyWhileClassifyingAbnormalBounds() {
         val fullScreenIme = intArrayOf(0, 0, 1000, 1000)
         val topAnchoredIme = intArrayOf(0, 60, 1000, 990)
-        assertEquals(null, UiTreeExtractor.effectiveImeOcclusionBounds(true, fullScreenIme))
-        assertEquals(null, UiTreeExtractor.effectiveImeOcclusionBounds(true, topAnchoredIme))
-        assertEquals(null, UiTreeExtractor.effectiveImeOcclusionBounds(false, intArrayOf(0, 560, 1000, 1000)))
-        assertFalse(UiTreeExtractor.isNodeOccludedByIme(500, 920, isFocused = false, effectiveImeBounds = null))
+        val realKeyboard = intArrayOf(0, 560, 1000, 1000)
 
-        // Real bottom keyboard (e.g. y=560..1000) STILL occludes unfocused bottom nodes while keeping top/mid nodes
-        val realKeyboard = UiTreeExtractor.effectiveImeOcclusionBounds(true, intArrayOf(0, 560, 1000, 1000))
-        assertNotNull(realKeyboard)
-        assertTrue(UiTreeExtractor.isNodeOccludedByIme(500, 620, isFocused = false, effectiveImeBounds = realKeyboard))
-        assertFalse(UiTreeExtractor.isNodeOccludedByIme(500, 620, isFocused = true, effectiveImeBounds = realKeyboard))
-        assertFalse(UiTreeExtractor.isNodeOccludedByIme(500, 540, isFocused = false, effectiveImeBounds = realKeyboard))
+        // Abnormal full-screen / top-anchored IME bounds MUST still keep unfocused covered nodes occluded
+        assertTrue(UiTreeExtractor.isAbnormalImeBounds(true, fullScreenIme))
+        assertTrue(UiTreeExtractor.isAbnormalImeBounds(true, topAnchoredIme))
+        assertFalse(UiTreeExtractor.isAbnormalImeBounds(true, realKeyboard))
+        assertFalse(UiTreeExtractor.isAbnormalImeBounds(false, fullScreenIme))
+
+        assertTrue(UiTreeExtractor.isNodeOccludedByIme(920, isFocused = false, imeVisible = true, imeBounds = fullScreenIme))
+        assertTrue(UiTreeExtractor.isNodeOccludedByIme(450, isFocused = false, imeVisible = true, imeBounds = fullScreenIme))
+        assertTrue(UiTreeExtractor.isNodeOccludedByIme(620, isFocused = false, imeVisible = true, imeBounds = topAnchoredIme))
+        assertFalse(UiTreeExtractor.isNodeOccludedByIme(450, isFocused = true, imeVisible = true, imeBounds = fullScreenIme))
+        assertFalse(UiTreeExtractor.isNodeOccludedByIme(450, isFocused = false, imeVisible = false, imeBounds = fullScreenIme))
+
+        // Real bottom keyboard (e.g. y=560..1000) occludes unfocused bottom nodes while keeping top/mid nodes
+        assertTrue(UiTreeExtractor.isNodeOccludedByIme(620, isFocused = false, imeVisible = true, imeBounds = realKeyboard))
+        assertFalse(UiTreeExtractor.isNodeOccludedByIme(620, isFocused = true, imeVisible = true, imeBounds = realKeyboard))
+        assertFalse(UiTreeExtractor.isNodeOccludedByIme(540, isFocused = false, imeVisible = true, imeBounds = realKeyboard))
     }
 
     @Test
-    fun staleEmptyRootRecoveryRequiresExactSameSingleWindowAndNonEmptyActiveChildren() {
-        assertTrue(
-            AgentAccessibilityService.shouldRecoverStaleEmptyRoot(
-                singleWindowPkg = WECHAT_PACKAGE,
-                primaryRootChildCount = 0,
-                activeRootPkg = WECHAT_PACKAGE,
-                singleWindowId = 41,
-                activeRootWindowId = 41,
-                activeRootChildCount = 6,
-            )
+    fun staleEmptyRootRecoveryRequiresExactSameSinglePositiveWeChatWindowAndRefreshedActiveRoot() {
+        fun check(
+            singleWindowPkg: String = WECHAT_PACKAGE,
+            primaryRootPkg: String = WECHAT_PACKAGE,
+            primaryRootChildCount: Int = 0,
+            singleWindowId: Int = 41,
+            primaryRootWindowId: Int = 41,
+            activeRootPkg: String = WECHAT_PACKAGE,
+            activeRootWindowId: Int = 41,
+            activeRootChildCount: Int = 6,
+            activeRootRefreshed: Boolean = true,
+            isFocusedOrActive: Boolean = true,
+            visibleWindowCount: Int = 1,
+            appWindowCount: Int = 1,
+            hasCloneOrUncertainIdentity: Boolean = false,
+            isOccluded: Boolean = false,
+        ): Boolean = AgentAccessibilityService.shouldRecoverStaleEmptyRoot(
+            singleWindowPkg = singleWindowPkg,
+            primaryRootPkg = primaryRootPkg,
+            primaryRootChildCount = primaryRootChildCount,
+            singleWindowId = singleWindowId,
+            primaryRootWindowId = primaryRootWindowId,
+            activeRootPkg = activeRootPkg,
+            activeRootWindowId = activeRootWindowId,
+            activeRootChildCount = activeRootChildCount,
+            activeRootRefreshed = activeRootRefreshed,
+            isFocusedOrActive = isFocusedOrActive,
+            visibleWindowCount = visibleWindowCount,
+            appWindowCount = appWindowCount,
+            hasCloneOrUncertainIdentity = hasCloneOrUncertainIdentity,
+            isOccluded = isOccluded,
         )
+
+        // Positive: single unobstructed non-clone focused WeChat window, refreshed active root, exact positive IDs
+        assertTrue(check())
+
         // Non-empty primary root -> no swap needed
-        assertFalse(
-            AgentAccessibilityService.shouldRecoverStaleEmptyRoot(
-                singleWindowPkg = WECHAT_PACKAGE,
-                primaryRootChildCount = 3,
-                activeRootPkg = WECHAT_PACKAGE,
-                singleWindowId = 41,
-                activeRootWindowId = 41,
-                activeRootChildCount = 6,
-            )
+        assertFalse(check(primaryRootChildCount = 3))
+
+        // Invalid / non-positive window IDs must NEVER match or bypass identity checks
+        val invalidIdPairs = listOf(
+            41 to -1,
+            -1 to 41,
+            -1 to -1,
+            0 to 41,
+            41 to 0,
+            0 to 0,
         )
-        // Mismatched windowId or package -> strictly rejected
-        assertFalse(
-            AgentAccessibilityService.shouldRecoverStaleEmptyRoot(
-                singleWindowPkg = WECHAT_PACKAGE,
-                primaryRootChildCount = 0,
-                activeRootPkg = WECHAT_PACKAGE,
-                singleWindowId = 41,
-                activeRootWindowId = 42,
-                activeRootChildCount = 6,
-            )
-        )
-        assertFalse(
-            AgentAccessibilityService.shouldRecoverStaleEmptyRoot(
-                singleWindowPkg = WECHAT_PACKAGE,
-                primaryRootChildCount = 0,
-                activeRootPkg = "com.android.settings",
-                singleWindowId = 41,
-                activeRootWindowId = 41,
-                activeRootChildCount = 6,
-            )
-        )
-        assertFalse(
-            AgentAccessibilityService.shouldRecoverStaleEmptyRoot(
-                singleWindowPkg = WECHAT_PACKAGE,
-                primaryRootChildCount = 0,
-                activeRootPkg = WECHAT_PACKAGE,
-                singleWindowId = 41,
-                activeRootWindowId = 41,
-                activeRootChildCount = 0,
-            )
-        )
+        for ((singleId, activeId) in invalidIdPairs) {
+            assertFalse(check(singleWindowId = singleId, primaryRootWindowId = singleId, activeRootWindowId = activeId))
+            assertFalse(check(singleWindowId = singleId, primaryRootWindowId = activeId, activeRootWindowId = activeId))
+        }
+        assertFalse(check(primaryRootWindowId = -1))
+        assertFalse(check(primaryRootWindowId = 0))
+        assertFalse(check(primaryRootWindowId = 42))
+
+        // Mismatched windowId or package, non-WeChat, failed refresh, unfocused, occluded, multi-window, clone, empty active
+        assertFalse(check(singleWindowId = 41, activeRootWindowId = 42))
+        assertFalse(check(activeRootPkg = "com.android.settings"))
+        assertFalse(check(primaryRootPkg = "com.android.settings"))
+        assertFalse(check(singleWindowPkg = "com.android.settings", primaryRootPkg = "com.android.settings", activeRootPkg = "com.android.settings"))
+        assertFalse(check(activeRootRefreshed = false))
+        assertFalse(check(isFocusedOrActive = false))
+        assertFalse(check(visibleWindowCount = 2))
+        assertFalse(check(appWindowCount = 2))
+        assertFalse(check(hasCloneOrUncertainIdentity = true))
+        assertFalse(check(isOccluded = true))
+        assertFalse(check(activeRootChildCount = 0))
     }
 }

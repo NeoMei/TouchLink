@@ -139,9 +139,9 @@ internal fun formatObserveTreeDiagnostic(
         "meta=${eff.visibleMetaCount}/${eff.readableMetaCount} root_ok=${eff.rootNonNullCount} " +
         "root_ref=${eff.rootRefreshedCount} zero_child=${eff.rootZeroChildCount} " +
         "active_fb=${eff.usedActiveRootFallback} visit=${eff.visitedNodeCount} bounds=${eff.validBoundsCount} " +
-        "mean=${eff.meaningfulCount} ime_eff=${eff.imeEffective} ime_drop=${eff.imeOccludedCount} " +
-        "modal_drop=${eff.modalOccludedCount} dedup=${eff.dedupedCount} ext=${eff.extractedNodeCount} " +
-        "ext_blk=${eff.extractorBlocked} guard=${eff.guardAllowed}/${eff.postGuardAllowed} " +
+        "mean=${eff.meaningfulCount} ime_eff=${eff.imeEffective} ime_abn=${eff.imeAbnormalBounds} " +
+        "ime_drop=${eff.imeOccludedCount} modal_drop=${eff.modalOccludedCount} dedup=${eff.dedupedCount} " +
+        "ext=${eff.extractedNodeCount} ext_blk=${eff.extractorBlocked} guard=${eff.guardAllowed}/${eff.postGuardAllowed} " +
         "guard_strip=${eff.guardStrippedNodes} inc_tree=$includeTree " +
         "env_n=$envelopeNodeCount rpc_n=$rpcNodeCount"
 }

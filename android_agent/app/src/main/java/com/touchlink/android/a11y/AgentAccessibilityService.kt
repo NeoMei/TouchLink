@@ -185,16 +185,28 @@ class AgentAccessibilityService : AccessibilityService() {
 
         internal fun shouldRecoverStaleEmptyRoot(
             singleWindowPkg: String,
+            primaryRootPkg: String,
             primaryRootChildCount: Int,
-            activeRootPkg: String,
             singleWindowId: Int,
+            primaryRootWindowId: Int,
+            activeRootPkg: String,
             activeRootWindowId: Int,
             activeRootChildCount: Int,
+            activeRootRefreshed: Boolean,
+            isFocusedOrActive: Boolean,
+            visibleWindowCount: Int,
+            appWindowCount: Int,
+            hasCloneOrUncertainIdentity: Boolean = false,
+            isOccluded: Boolean = false,
         ): Boolean {
-            if (primaryRootChildCount > 0) return false
-            if (activeRootPkg.isBlank() || activeRootPkg != singleWindowPkg) return false
-            if (singleWindowId > 0 && activeRootWindowId > 0 && activeRootWindowId != singleWindowId) return false
-            return activeRootChildCount > 0
+            if (!WeChatInAppAccountDetector.isWeChatPackage(singleWindowPkg)) return false
+            if (visibleWindowCount != 1 || appWindowCount != 1) return false
+            if (hasCloneOrUncertainIdentity || isOccluded || !isFocusedOrActive) return false
+            if (primaryRootChildCount > 0 || activeRootChildCount <= 0 || !activeRootRefreshed) return false
+            if (singleWindowId <= 0 || primaryRootWindowId <= 0 || activeRootWindowId <= 0) return false
+            if (singleWindowId != primaryRootWindowId || primaryRootWindowId != activeRootWindowId) return false
+            if (primaryRootPkg != singleWindowPkg || activeRootPkg != singleWindowPkg) return false
+            return true
         }
 
         internal fun matchesSummaryValues(
@@ -802,22 +814,18 @@ class AgentAccessibilityService : AccessibilityService() {
         val rawMetas = ArrayList<RawWin>()
         var rootNonNullCount = 0
         var rootRefreshedCount = 0
-        var sawOwnPackageWindow = false
         for (w in winList) {
             val rect = Rect()
             w.getBoundsInScreen(rect)
             if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
                 if (rect.width() > 0 && rect.height() > 0) {
-                    val normIme = intArrayOf(
+                    imeVisible = true
+                    imeBoundsNorm = intArrayOf(
                         ((rect.left.coerceIn(0, screenW) * 1000) / screenW).coerceIn(0, 1000),
                         ((rect.top.coerceIn(0, screenH) * 1000) / screenH).coerceIn(0, 1000),
                         ((rect.right.coerceIn(0, screenW) * 1000) / screenW).coerceIn(0, 1000),
                         ((rect.bottom.coerceIn(0, screenH) * 1000) / screenH).coerceIn(0, 1000),
                     )
-                    if (UiTreeExtractor.effectiveImeOcclusionBounds(true, normIme) != null) {
-                        imeVisible = true
-                        imeBoundsNorm = normIme
-                    }
                 }
                 continue
             }
@@ -851,8 +859,11 @@ class AgentAccessibilityService : AccessibilityService() {
             val r = w.root
             if (r != null) {
                 rootNonNullCount++
-                if (retainRoots && runCatching { r.refresh() }.getOrDefault(false)) {
-                    rootRefreshedCount++
+                val prePkg = r.packageName?.toString()?.trim().orEmpty()
+                if (retainRoots && WeChatInAppAccountDetector.isWeChatPackage(prePkg)) {
+                    if (runCatching { r.refresh() }.getOrDefault(false)) {
+                        rootRefreshedCount++
+                    }
                 }
             }
             val rPkg = r?.packageName?.toString()?.trim().orEmpty()
@@ -862,7 +873,6 @@ class AgentAccessibilityService : AccessibilityService() {
             if (rPkg == OWN_PACKAGE ||
                 (rPkg == "com.android.systemui" && !WeChatInAppAccountDetector.hasCloneTitleMarker(title))
             ) {
-                if (rPkg == OWN_PACKAGE) sawOwnPackageWindow = true
                 @Suppress("DEPRECATION")
                 runCatching { r?.recycle() }
                 val ownMainForeground = rPkg == OWN_PACKAGE &&
@@ -975,20 +985,35 @@ class AgentAccessibilityService : AccessibilityService() {
             if (rawApps.size == 1 && metas.size == 1) {
                 val primary = rawApps[0]
                 val primaryRoot = primary.root
-                if (primaryRoot != null && primaryRoot.childCount == 0 && !WeChatInAppAccountDetector.hasCloneTitleMarker(primary.title)) {
+                if (primaryRoot != null &&
+                    WeChatInAppAccountDetector.isWeChatPackage(primary.pkg) &&
+                    primaryRoot.childCount == 0
+                ) {
+                    val primaryRootPkg = primaryRoot.packageName?.toString()?.trim().orEmpty()
+                    val primaryRootWinId = primaryRoot.windowId
+                    val hasCloneOrUncertain = !primary.rootReadable ||
+                        WeChatInAppAccountDetector.hasCloneTitleMarker(primary.title)
+                    val imeAbn = UiTreeExtractor.isAbnormalImeBounds(imeVisible, imeBoundsNorm)
                     val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
                     if (activeRoot != null) {
-                        if (runCatching { activeRoot.refresh() }.getOrDefault(false)) {
-                            rootRefreshedCount++
-                        }
+                        val activeRefreshed = runCatching { activeRoot.refresh() }.getOrDefault(false)
+                        if (activeRefreshed) rootRefreshedCount++
                         val activePkg = activeRoot.packageName?.toString()?.trim().orEmpty()
                         val accept = shouldRecoverStaleEmptyRoot(
                             singleWindowPkg = primary.pkg,
+                            primaryRootPkg = primaryRootPkg,
                             primaryRootChildCount = primaryRoot.childCount,
-                            activeRootPkg = activePkg,
                             singleWindowId = primary.winId,
+                            primaryRootWindowId = primaryRootWinId,
+                            activeRootPkg = activePkg,
                             activeRootWindowId = activeRoot.windowId,
                             activeRootChildCount = activeRoot.childCount,
+                            activeRootRefreshed = activeRefreshed,
+                            isFocusedOrActive = primary.focused || primary.active,
+                            visibleWindowCount = metas.size,
+                            appWindowCount = rawApps.size,
+                            hasCloneOrUncertainIdentity = hasCloneOrUncertain,
+                            isOccluded = imeAbn,
                         )
                         if (accept) {
                             @Suppress("DEPRECATION")
@@ -1043,7 +1068,7 @@ class AgentAccessibilityService : AccessibilityService() {
             )
         }
 
-        if (winList.isNotEmpty() && sawOwnPackageWindow) {
+        if (winList.isNotEmpty()) {
             return CollectedWindows(
                 emptyList(),
                 emptyList(),
@@ -1059,8 +1084,11 @@ class AgentAccessibilityService : AccessibilityService() {
 
         val fallback = getActiveAppRoot()
         if (fallback != null) {
-            if (retainRoots && runCatching { fallback.refresh() }.getOrDefault(false)) {
-                rootRefreshedCount++
+            val preFbPkg = fallback.packageName?.toString()?.trim().orEmpty()
+            if (retainRoots && WeChatInAppAccountDetector.isWeChatPackage(preFbPkg)) {
+                if (runCatching { fallback.refresh() }.getOrDefault(false)) {
+                    rootRefreshedCount++
+                }
             }
             val rect = Rect()
             fallback.getBoundsInScreen(rect)

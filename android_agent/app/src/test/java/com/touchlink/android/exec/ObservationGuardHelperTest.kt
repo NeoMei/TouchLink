@@ -491,7 +491,12 @@ class ObservationGuardHelperTest {
             ObserveTreeDiagStage.IME_OCCLUDED_ALL to UiTreeExtractDiagStats(
                 rawWindowCount = 2, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
                 rootNonNullCount = 1, visitedNodeCount = 24, validBoundsCount = 18, meaningfulCount = 8,
-                imeEffective = true, imeOccludedCount = 8, extractedNodeCount = 0, guardAllowed = true, postGuardAllowed = true,
+                imeEffective = true, imeAbnormalBounds = false, imeOccludedCount = 8, extractedNodeCount = 0, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.IME_ABNORMAL_OCCLUDED_ALL to UiTreeExtractDiagStats(
+                rawWindowCount = 2, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, visitedNodeCount = 24, validBoundsCount = 18, meaningfulCount = 8,
+                imeEffective = true, imeAbnormalBounds = true, imeOccludedCount = 8, extractedNodeCount = 0, guardAllowed = true, postGuardAllowed = true,
             ),
             ObserveTreeDiagStage.FILTERED_EMPTY to UiTreeExtractDiagStats(
                 rawWindowCount = 1, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
@@ -508,7 +513,7 @@ class ObservationGuardHelperTest {
         val diagPattern = Regex(
             "^OBS_TREE_DIAG stage=[A-Z_]+ raw_win=\\d+ app_win=\\d+ meta=\\d+/\\d+ " +
                 "root_ok=\\d+ root_ref=\\d+ zero_child=\\d+ active_fb=(true|false) " +
-                "visit=\\d+ bounds=\\d+ mean=\\d+ ime_eff=(true|false) ime_drop=\\d+ " +
+                "visit=\\d+ bounds=\\d+ mean=\\d+ ime_eff=(true|false) ime_abn=(true|false) ime_drop=\\d+ " +
                 "modal_drop=\\d+ dedup=\\d+ ext=\\d+ ext_blk=(true|false) " +
                 "guard=(true|false)/(true|false) guard_strip=(true|false) inc_tree=(true|false) env_n=\\d+ rpc_n=\\d+$"
         )

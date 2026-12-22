@@ -73,6 +73,7 @@ enum class ObserveTreeDiagStage {
     ZERO_CHILD_ROOT,
     FILTERED_EMPTY,
     IME_OCCLUDED_ALL,
+    IME_ABNORMAL_OCCLUDED_ALL,
     BLOCKED_EXTRACTOR,
     GUARD_BLOCKED,
     INCLUDE_TREE_FALSE,
@@ -93,6 +94,7 @@ data class UiTreeExtractDiagStats(
     val validBoundsCount: Int = 0,
     val meaningfulCount: Int = 0,
     val imeEffective: Boolean = false,
+    val imeAbnormalBounds: Boolean = false,
     val imeOccludedCount: Int = 0,
     val modalOccludedCount: Int = 0,
     val dedupedCount: Int = 0,
@@ -117,7 +119,7 @@ data class UiTreeExtractDiagStats(
         (appWindowCount == 0 || rootNonNullCount == 0) && extractedNodeCount == 0 -> ObserveTreeDiagStage.NO_APP_ROOT
         rootZeroChildCount > 0 && visitedNodeCount <= rootNonNullCount -> ObserveTreeDiagStage.ZERO_CHILD_ROOT
         extractedNodeCount == 0 && imeEffective && imeOccludedCount > 0 && imeOccludedCount >= meaningfulCount ->
-            ObserveTreeDiagStage.IME_OCCLUDED_ALL
+            if (imeAbnormalBounds) ObserveTreeDiagStage.IME_ABNORMAL_OCCLUDED_ALL else ObserveTreeDiagStage.IME_OCCLUDED_ALL
         extractedNodeCount == 0 -> ObserveTreeDiagStage.FILTERED_EMPTY
         envelopeNodeCount == 0 || rpcNodeCount == 0 -> ObserveTreeDiagStage.RPC_EMPTY
         else -> ObserveTreeDiagStage.OK
@@ -216,35 +218,30 @@ object UiTreeExtractor {
     ): String = if (!preserveFullText && rawDesc.length > 200) rawDesc.take(200) else rawDesc
 
     /**
-     * Ignores abnormal full-screen or top-anchored IME container windows reported by some OEMs when
-     * no real soft keyboard is obscuring the viewport.
+     * Classifies full-screen or top-anchored IME bounds for debug diagnostics only.
+     * Occlusion filtering MUST preserve standard IME bounds checks so actually occluded nodes
+     * never become clickable.
      */
-    internal fun effectiveImeOcclusionBounds(
+    internal fun isAbnormalImeBounds(
         imeVisible: Boolean,
         imeBounds: IntArray?,
-    ): IntArray? {
-        if (!imeVisible || imeBounds == null || imeBounds.size != 4) return null
+    ): Boolean {
+        if (!imeVisible || imeBounds == null || imeBounds.size != 4) return false
         val left = imeBounds[0]
         val top = imeBounds[1]
         val right = imeBounds[2]
         val bottom = imeBounds[3]
-        if (right <= left || bottom <= top) return null
-        if (top !in 200..960) return null
-        if ((bottom - top) > 780) return null
-        return imeBounds
+        if (right <= left || bottom <= top) return true
+        return top < 200 || (bottom - top) > 780
     }
 
     internal fun isNodeOccludedByIme(
-        nodeCenterXNorm: Int,
         nodeCenterYNorm: Int,
         isFocused: Boolean,
-        effectiveImeBounds: IntArray?,
-    ): Boolean {
-        if (effectiveImeBounds == null || isFocused) return false
-        return nodeCenterXNorm in effectiveImeBounds[0]..effectiveImeBounds[2] &&
-            nodeCenterYNorm >= effectiveImeBounds[1] + 10 &&
-            nodeCenterYNorm <= effectiveImeBounds[3]
-    }
+        imeVisible: Boolean,
+        imeBounds: IntArray?,
+    ): Boolean = imeVisible && imeBounds != null && imeBounds.size >= 4 &&
+        nodeCenterYNorm >= imeBounds[1] + 10 && !isFocused
 
     fun nextSnapshotId(): String = "snap_${snapshotSeq.getAndIncrement()}"
 
@@ -361,7 +358,8 @@ object UiTreeExtractor {
                 rotation = rotation,
                 debugStats = UiTreeExtractDiagStats(
                     appWindowCount = 0,
-                    imeEffective = effectiveImeOcclusionBounds(imeVisible, imeBounds) != null,
+                    imeEffective = imeVisible && imeBounds != null,
+                    imeAbnormalBounds = isAbnormalImeBounds(imeVisible, imeBounds),
                 ),
             )
         }
@@ -411,7 +409,8 @@ object UiTreeExtractor {
         val rect = Rect()
         var loadingDetected = false
         var sawWeChatNode = false
-        val effectiveIme = effectiveImeOcclusionBounds(imeVisible, imeBounds)
+        val imeActive = imeVisible && imeBounds != null && imeBounds.size >= 4
+        val imeAbnormal = isAbnormalImeBounds(imeVisible, imeBounds)
         var visitedNodeCount = 0
         var validBoundsCount = 0
         var meaningfulCount = 0
@@ -505,7 +504,7 @@ object UiTreeExtractor {
                     val occludedByModal = entry.zOrder > 0 && upperModalNormRects.any { m ->
                         cx in m[0]..m[2] && cy in m[1]..m[3]
                     }
-                    val occludedByIme = isNodeOccludedByIme(cx, cy, node.isFocused, effectiveIme)
+                    val occludedByIme = isNodeOccludedByIme(cy, node.isFocused, imeVisible, imeBounds)
                     if (occludedByModal) modalOccludedCount++
                     if (occludedByIme) imeOccludedCount++
 
@@ -579,7 +578,8 @@ object UiTreeExtractor {
                     visitedNodeCount = visitedNodeCount,
                     validBoundsCount = validBoundsCount,
                     meaningfulCount = meaningfulCount,
-                    imeEffective = effectiveIme != null,
+                    imeEffective = imeActive,
+                    imeAbnormalBounds = imeAbnormal,
                     imeOccludedCount = imeOccludedCount,
                     modalOccludedCount = modalOccludedCount,
                     extractorBlocked = true,
@@ -680,7 +680,8 @@ object UiTreeExtractor {
                 visitedNodeCount = visitedNodeCount,
                 validBoundsCount = validBoundsCount,
                 meaningfulCount = meaningfulCount,
-                imeEffective = effectiveIme != null,
+                imeEffective = imeActive,
+                imeAbnormalBounds = imeAbnormal,
                 imeOccludedCount = imeOccludedCount,
                 modalOccludedCount = modalOccludedCount,
                 dedupedCount = deduped.size,
