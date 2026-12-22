@@ -115,6 +115,35 @@ class AgentAccessibilityService : AccessibilityService() {
         @Volatile
         var recorderCallback: ((event: AccessibilityEvent, screenW: Int, screenH: Int) -> Unit)? = null
 
+        internal fun shouldIncludeNonAppSystemUiWindowForConsentInspection(
+            hasPendingConsentSnapshot: Boolean,
+            pkg: String,
+            windowId: Int,
+            windowTitle: String,
+            isFocused: Boolean,
+            isConfirmedProjectionWindow: Boolean,
+        ): Boolean {
+            if (!hasPendingConsentSnapshot) return false
+            if (pkg.trim() != "com.android.systemui") return false
+            if (WeChatInAppAccountDetector.hasCloneTitleMarker(windowTitle)) return false
+            if (WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = windowTitle)) return false
+            if (windowId <= 0) return false
+            return isConfirmedProjectionWindow ||
+                (isFocused && WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(pkg = pkg, windowTitle = windowTitle))
+        }
+
+        internal fun shouldIncludeUnconfirmedNonAppOcclusionForConsentInspection(
+            hasPendingConsentSnapshot: Boolean,
+            pkg: String,
+            isFocused: Boolean,
+            isActive: Boolean,
+        ): Boolean {
+            if (!hasPendingConsentSnapshot) return false
+            if (!isFocused && !isActive) return false
+            if (pkg.trim() == OWN_PACKAGE && !isFocused) return false
+            return true
+        }
+
         internal fun combinePreResultWindowProbeSamples(
             metasBefore: List<VisibleWindowMeta>,
             fgPkg: String,
@@ -1049,7 +1078,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     windowTitle = nonWeChatWindowTitle,
                     visibleWindows = visibleMetas,
                     projectionControlsPresent = pkg == "com.android.systemui" &&
-                        WeChatIsolationController.engine.hasActiveOcrConsentSuspension(now) &&
+                        WeChatIsolationController.engine.hasPendingOcrConsentSnapshotReadOnly(now) &&
                         hasProjectionControls(event.windowId),
                 )
                 val systemUiTitleForScoped = if (pkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE) {
@@ -1457,6 +1486,7 @@ class AgentAccessibilityService : AccessibilityService() {
         val rawMetas = ArrayList<RawWin>()
         var rootNonNullCount = 0
         var rootRefreshedCount = 0
+        val hasPendingConsent = WeChatIsolationController.engine.hasPendingOcrConsentSnapshotReadOnly()
         for (w in winList) {
             val rect = Rect()
             w.getBoundsInScreen(rect)
@@ -1482,6 +1512,48 @@ class AgentAccessibilityService : AccessibilityService() {
                 if (rPkg != OWN_PACKAGE &&
                     (WeChatInAppAccountDetector.isWeChatPackage(rPkg) ||
                         WeChatInAppAccountDetector.hasCloneTitleMarker(title))
+                ) {
+                    rawMetas.add(
+                        RawWin(
+                            root = null,
+                            bounds = rect,
+                            layer = w.layer,
+                            focused = w.isFocused,
+                            active = w.isActive,
+                            pkg = rPkg,
+                            title = title,
+                            winId = winId,
+                            rootReadable = false,
+                        )
+                    )
+                } else if (shouldIncludeNonAppSystemUiWindowForConsentInspection(
+                        hasPendingConsentSnapshot = hasPendingConsent,
+                        pkg = rPkg,
+                        windowId = winId,
+                        windowTitle = title,
+                        isFocused = w.isFocused,
+                        isConfirmedProjectionWindow = WeChatIsolationController.engine.isConfirmedOcrProjectionWindowId(winId),
+                    )
+                ) {
+                    rawMetas.add(
+                        RawWin(
+                            root = null,
+                            bounds = rect,
+                            layer = w.layer,
+                            focused = w.isFocused,
+                            active = w.isActive,
+                            pkg = rPkg,
+                            title = title,
+                            winId = winId,
+                            rootReadable = true,
+                        )
+                    )
+                } else if (shouldIncludeUnconfirmedNonAppOcclusionForConsentInspection(
+                        hasPendingConsentSnapshot = hasPendingConsent,
+                        pkg = rPkg,
+                        isFocused = w.isFocused,
+                        isActive = w.isActive,
+                    )
                 ) {
                     rawMetas.add(
                         RawWin(
@@ -1525,7 +1597,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     rect.width() >= screenW / 2 &&
                     rect.height() >= screenH / 2 &&
                     (w.isFocused || w.isActive)
-                if ((WeChatIsolationController.engine.hasActiveOcrConsentSuspension() &&
+                if ((WeChatIsolationController.engine.hasPendingOcrConsentSnapshotReadOnly() &&
                         (hasVisibleBounds || w.isActive || w.isFocused)) ||
                     ownMainForeground
                 ) {
@@ -2248,7 +2320,7 @@ class AgentAccessibilityService : AccessibilityService() {
             val currentEpoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
             val bindingSnap = WeChatIsolationController.engine.currentBindingSnapshot()
             val unlocked = isDeviceInteractiveAndUnlocked()
-            val consentOrCont = WeChatIsolationController.engine.hasActiveOcrConsentSuspension() ||
+            val consentOrCont = WeChatIsolationController.engine.hasPendingOcrConsentSnapshotReadOnly() ||
                 WeChatIsolationController.engine.hasActiveContinuityVerification()
             val guardDecision = WeChatIsolationController.engine.onWindowObservation(
                 WeChatIsolationController.toWindowInput(
