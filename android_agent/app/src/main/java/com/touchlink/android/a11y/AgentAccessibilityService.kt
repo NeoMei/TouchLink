@@ -405,11 +405,21 @@ class AgentAccessibilityService : AccessibilityService() {
             flowRes: UnreadReconcileRereadFlowResult<T>,
         ): Boolean {
             val chosen = flowRes.selectedPass
-            if (!chosen.guardDecision.allowed) return false
+            if (!chosen.guardDecision.allowed ||
+                !chosen.screenUnlocked ||
+                chosen.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(chosen.windowTitle) ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(chosen.entryTitle)
+            ) {
+                return false
+            }
             return flowRes.adopted ||
                 chosen.snapshot.nodes.isEmpty() ||
-                (flowRes.diag.skipReason == UnreadCacheRereadSkipReason.NOT_ZERO_CHILD &&
-                    chosen.rootZeroChildCount == 0 &&
+                (!flowRes.diag.attempted &&
+                    flowRes.diag.outcome == UnreadCacheRereadOutcome.NOT_ATTEMPTED &&
+                    flowRes.diag.skipReason != UnreadCacheRereadSkipReason.NONE &&
+                    flowRes.diag.skipReason != UnreadCacheRereadSkipReason.INCLUDE_TREE_FALSE &&
+                    flowRes.diag.skipReason != UnreadCacheRereadSkipReason.SECOND_REFRESH_UNAVAILABLE &&
                     chosen.snapshot.nodes.isNotEmpty())
         }
 
@@ -542,12 +552,20 @@ class AgentAccessibilityService : AccessibilityService() {
             }
 
             if (skipReason != UnreadCacheRereadSkipReason.NONE) {
-                val preserveValidFirstRead = skipReason == UnreadCacheRereadSkipReason.NOT_ZERO_CHILD &&
+                // Separate reread eligibility from normal first-read delivery:
+                // if no extra reread was attempted and the existing guard allowed an unlocked non-clone non-empty tree
+                // (e.g. NON_WECHAT desktop/app, valid firstValid WeChat list, or allowed activeRoot fallback),
+                // preserve the original first-read tree, diagnostics, and normal cache behavior.
+                val preserveAllowedFirstRead = includeTree &&
+                    skipReason != UnreadCacheRereadSkipReason.INCLUDE_TREE_FALSE &&
                     basePass.guardDecision.allowed &&
-                    basePass.rootZeroChildCount == 0 &&
+                    basePass.screenUnlocked &&
+                    basePass.osWindowUserMatchPrimary != false &&
+                    !WeChatInAppAccountDetector.hasCloneTitleMarker(basePass.windowTitle) &&
+                    !WeChatInAppAccountDetector.hasCloneTitleMarker(basePass.entryTitle) &&
                     basePass.snapshot.nodes.isNotEmpty()
                 return UnreadReconcileRereadFlowResult(
-                    selectedPass = if (preserveValidFirstRead) basePass else safeEmptyFallbackSnapshot(basePass),
+                    selectedPass = if (preserveAllowedFirstRead) basePass else safeEmptyFallbackSnapshot(basePass),
                     adopted = false,
                     diag = UnreadCacheRereadDiag(
                         purposeReconcile = isReconcile,

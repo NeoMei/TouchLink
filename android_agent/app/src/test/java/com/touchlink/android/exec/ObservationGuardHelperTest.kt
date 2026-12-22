@@ -1957,41 +1957,40 @@ class ObservationGuardHelperTest {
             assertTrue(AgentAccessibilityService.shouldPersistUnreadReconcileSnapshotCache(validFirstRes))
         }
 
-        val riskyPopulatedPasses = listOf(
+        val blockedPopulatedPasses = listOf(
+            UnreadCacheRereadSkipReason.SCREEN_LOCKED to makePass(
+                snapshot = populatedSnap,
+                rootZeroChildCount = 0,
+                screenUnlocked = false,
+            ),
             UnreadCacheRereadSkipReason.CLONE_OR_UNVERIFIED_IDENTITY to makePass(
                 snapshot = populatedSnap,
                 rootZeroChildCount = 0,
                 osWindowUserMatchPrimary = false,
             ),
-            UnreadCacheRereadSkipReason.NOT_PRIMARY_PACKAGE to makePass(
+            UnreadCacheRereadSkipReason.CLONE_OR_UNVERIFIED_IDENTITY to makePass(
                 snapshot = populatedSnap,
                 rootZeroChildCount = 0,
-                rootPkg = "qa.other",
+                windowTitle = "微信(分身)",
             ),
-            UnreadCacheRereadSkipReason.WRONG_SCREEN_ACTIVITY to makePass(
+            UnreadCacheRereadSkipReason.GUARD_NOT_PRIMARY_VERIFIED to makePass(
                 snapshot = populatedSnap,
                 rootZeroChildCount = 0,
-                activity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI",
-            ),
-            UnreadCacheRereadSkipReason.BINDING_INVALID to makePass(
-                snapshot = populatedSnap,
-                rootZeroChildCount = 0,
-                bindingSnapshot = WeChatBindingSnapshot(),
-            ),
-            UnreadCacheRereadSkipReason.BINDING_INVALID to makePass(
-                snapshot = populatedSnap,
-                rootZeroChildCount = 0,
-                guardDecision = primaryAllowed.copy(observedWechatId = "wxid_other_owner"),
+                guardDecision = GuardDecision(
+                    allowed = false,
+                    errorCode = "CLONE_WINDOW_FORBIDDEN",
+                    source = WeChatWindowSource.CLONE_B,
+                ),
             ),
         )
-        for ((expectedReason, riskyPass) in riskyPopulatedPasses) {
+        for ((expectedReason, blockedPass) in blockedPopulatedPasses) {
             var clears = 0
             val res = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
                 purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
                 includeTree = true,
                 includeScreenshot = false,
                 expectedBindingEpoch = epoch1,
-                pass1 = riskyPass,
+                pass1 = blockedPass,
                 apiLevel = 35,
                 clearSubtreeOnce = { clears++; true },
                 recollectOnce = { error("must not recollect") },
@@ -1999,7 +1998,74 @@ class ObservationGuardHelperTest {
             assertFalse(res.adopted)
             assertEquals(0, clears)
             assertEquals(expectedReason, res.diag.skipReason)
-            assertTrue("risky pass $expectedReason must strip nodes", res.selectedPass.snapshot.nodes.isEmpty())
+            assertTrue("blocked pass $expectedReason must strip nodes", res.selectedPass.snapshot.nodes.isEmpty())
+            assertFalse(AgentAccessibilityService.shouldPersistUnreadReconcileSnapshotCache(res))
+        }
+
+        // Desktop / other NON_WECHAT app and primary WeChat activeRoot fallback allowed by existing guard
+        // MUST preserve valid first-read nodes and cache behavior on BOTH API 32 and API 36 without attempting reread.
+        val desktopNodes = listOf(node(10, text = "微信", bounds = intArrayOf(100, 400, 260, 560)))
+        val desktopSnap = populatedSnap.copy(
+            pkg = "com.android.launcher3",
+            activity = "com.android.launcher3.Launcher",
+            nodes = desktopNodes,
+            snapshotId = "snap_desktop",
+        )
+        for (api in listOf(32, 36)) {
+            var desktopClears = 0
+            val desktopRes = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+                purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                includeTree = true,
+                includeScreenshot = false,
+                expectedBindingEpoch = epoch1,
+                pass1 = makePass(
+                    snapshot = desktopSnap,
+                    guardDecision = GuardDecision(allowed = true, source = WeChatWindowSource.NON_WECHAT),
+                    pkg = "com.android.launcher3",
+                    entryPkg = "com.android.launcher3",
+                    rootPkg = "com.android.launcher3",
+                    activity = "com.android.launcher3.Launcher",
+                    windowTitle = "桌面",
+                    entryTitle = "桌面",
+                    rootRefreshedCount = 1,
+                    rootZeroChildCount = 0,
+                ),
+                apiLevel = api,
+                secondNormalRefreshAndRecheck = { error("desktop NON_WECHAT must not trigger 2nd refresh") },
+                clearSubtreeOnce = { desktopClears++; true },
+                recollectOnce = { error("desktop NON_WECHAT must not trigger recollect") },
+            )
+            assertFalse("api=$api", desktopRes.adopted)
+            assertEquals("api=$api", 0, desktopClears)
+            assertEquals("api=$api", 0, desktopRes.diag.rereadCalls)
+            assertEquals("api=$api", desktopNodes, desktopRes.selectedPass.snapshot.nodes)
+            assertTrue("api=$api desktop cache preserved", AgentAccessibilityService.shouldPersistUnreadReconcileSnapshotCache(desktopRes))
+
+            for (zeroCnt in listOf(0, 1)) {
+                var fbClears = 0
+                val fallbackRes = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+                    purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                    includeTree = true,
+                    includeScreenshot = false,
+                    expectedBindingEpoch = epoch1,
+                    pass1 = makePass(
+                        snapshot = populatedSnap.copy(snapshotId = "snap_fb_${api}_$zeroCnt"),
+                        rootRefreshedCount = 1,
+                        rootZeroChildCount = zeroCnt,
+                        usedActiveRootFallback = true,
+                    ),
+                    apiLevel = api,
+                    secondNormalRefreshAndRecheck = { error("activeRoot fallback must not trigger 2nd refresh") },
+                    clearSubtreeOnce = { fbClears++; true },
+                    recollectOnce = { error("activeRoot fallback must not trigger recollect") },
+                )
+                assertFalse("api=$api z=$zeroCnt", fallbackRes.adopted)
+                assertEquals("api=$api z=$zeroCnt", 0, fbClears)
+                assertEquals("api=$api z=$zeroCnt", 0, fallbackRes.diag.rereadCalls)
+                assertEquals("api=$api z=$zeroCnt", UnreadCacheRereadSkipReason.OCCLUDED_OR_FALLBACK, fallbackRes.diag.skipReason)
+                assertEquals("api=$api z=$zeroCnt", populatedNodes, fallbackRes.selectedPass.snapshot.nodes)
+                assertTrue("api=$api z=$zeroCnt fallback cache preserved", AgentAccessibilityService.shouldPersistUnreadReconcileSnapshotCache(fallbackRes))
+            }
         }
 
         // 3c) Second normal refresh risk scenarios (empty first pass with rootRefreshedCount=1 -> risky 2nd pass)
@@ -2426,6 +2492,9 @@ class ObservationGuardHelperTest {
         )
 
         var scenarioApi = 36
+        var currentWindowPkg = WECHAT_PACKAGE
+        var currentWindowAct = "com.tencent.mm.ui.LauncherUI"
+        var currentWindowId = 57
         var scenarioPass1Factory: (UnreadReconcileBindingEpoch) -> AgentAccessibilityService.UnreadReconcileWindowSnapshot<String> = { error("unset") }
         var scenarioSecondFactory: ((UnreadReconcileBindingEpoch) -> AgentAccessibilityService.UnreadReconcileWindowSnapshot<String>?) = { null }
         var secondRefreshCalls = 0
@@ -2436,9 +2505,9 @@ class ObservationGuardHelperTest {
         val bridge = object : ObservationBridge {
             override fun hasA11y(): Boolean = true
             override fun isDeviceUnlocked(): Boolean = true
-            override fun currentPackage(): String = WECHAT_PACKAGE
-            override fun currentActivity(): String = "com.tencent.mm.ui.LauncherUI"
-            override fun currentActiveWindowId(): Int = 57
+            override fun currentPackage(): String = currentWindowPkg
+            override fun currentActivity(): String = currentWindowAct
+            override fun currentActiveWindowId(): Int = currentWindowId
             override fun captureUiTree(maxNodes: Int, maskPasswords: Boolean, updateCache: Boolean): UiTreeSnapshot? = null
             override fun captureUiTreeForObserve(
                 maxNodes: Int,
@@ -2587,8 +2656,15 @@ class ObservationGuardHelperTest {
         }
 
         try {
+            fun resetBridgeToPrimaryWeChat() {
+                currentWindowPkg = WECHAT_PACKAGE
+                currentWindowAct = "com.tencent.mm.ui.LauncherUI"
+                currentWindowId = 57
+            }
+
             // 1. firstValid (API 36) & firstValidOld (API 32) through full applyDecisionToObservation + RpcDispatcher.handleObserve
             for (api in listOf(36, 32)) {
+                resetBridgeToPrimaryWeChat()
                 scenarioApi = api
                 secondRefreshCalls = 0
                 clearCalls = 0
@@ -2621,7 +2697,197 @@ class ObservationGuardHelperTest {
                 assertTrue(cacheLogs[0].message.contains("clear_calls=0"))
             }
 
-            // 2. Empty first pass -> second pass risky with nodes -> strictly blocks and returns 0 RPC nodes
+            // 2. Desktop / NON_WECHAT app (API 32 & 36) MUST preserve desktop nodes & normal cache through final RPC so server can open WeChat
+            val desktopNodes = listOf(node(11, text = "微信", bounds = intArrayOf(120, 420, 260, 560)))
+            for (api in listOf(32, 36)) {
+                scenarioApi = api
+                secondRefreshCalls = 0
+                clearCalls = 0
+                rereadCalls = 0
+                cachedSnapshot = null
+                currentWindowPkg = "com.android.launcher3"
+                currentWindowAct = "com.android.launcher3.Launcher"
+                currentWindowId = 12
+                scenarioPass1Factory = { ep ->
+                    val desktopDec = engine.onWindowObservation(
+                        WindowObservationInput(
+                            pkg = "com.android.launcher3",
+                            activity = "com.android.launcher3.Launcher",
+                            windowTitle = "桌面",
+                            windowId = 12,
+                            nodeCount = desktopNodes.size,
+                            nodes = desktopNodes,
+                            nowMs = System.currentTimeMillis(),
+                            visibleWindows = listOf(VisibleWindowMeta(pkg = "com.android.launcher3", windowId = 12, rootReadable = true, isFocused = true, isActive = true)),
+                        )
+                    )
+                    assertTrue(desktopDec.allowed)
+                    assertEquals(WeChatWindowSource.NON_WECHAT, desktopDec.source)
+                    AgentAccessibilityService.UnreadReconcileWindowSnapshot(
+                        rootToken = "desktop_root",
+                        snapshot = UiTreeSnapshot(
+                            tsMs = System.currentTimeMillis(),
+                            pkg = "com.android.launcher3",
+                            activity = "com.android.launcher3.Launcher",
+                            screenW = 1080,
+                            screenH = 2400,
+                            treeHash = "h_desktop_$api",
+                            nodes = desktopNodes,
+                            windowCount = 1,
+                            snapshotId = "s_desktop_$api",
+                            debugStats = UiTreeExtractDiagStats(
+                                rawWindowCount = 1,
+                                appWindowCount = 1,
+                                visibleMetaCount = 1,
+                                readableMetaCount = 1,
+                                rootNonNullCount = 1,
+                                rootRefreshedCount = 1,
+                                rootZeroChildCount = 0,
+                                extractedNodeCount = desktopNodes.size,
+                                guardAllowed = true,
+                                postGuardAllowed = true,
+                            ),
+                        ),
+                        guardDecision = desktopDec,
+                        pkg = "com.android.launcher3",
+                        entryPkg = "com.android.launcher3",
+                        rootPkg = "com.android.launcher3",
+                        windowId = 12,
+                        entryWindowId = 12,
+                        rootWindowId = 12,
+                        activity = "com.android.launcher3.Launcher",
+                        isFocused = true,
+                        isActive = true,
+                        rootReadable = true,
+                        osWindowUserMatchPrimary = true,
+                        windowTitle = "桌面",
+                        entryTitle = "桌面",
+                        visibleWindowCount = 1,
+                        appWindowCount = 1,
+                        rootNonNullCount = 1,
+                        rootRefreshedCount = 1,
+                        rootZeroChildCount = 0,
+                        usedActiveRootFallback = false,
+                        abnormalImeBounds = false,
+                        bindingEpoch = ep,
+                        bindingSnapshot = engine.currentBindingSnapshot(),
+                        screenUnlocked = true,
+                        consentOrContinuityActive = false,
+                    )
+                }
+                val deskRpc = runBlocking {
+                    dispatcher.handleObserve(
+                        org.json.JSONObject()
+                            .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                            .put("include_tree", true)
+                            .put("include_screenshot", false)
+                    )
+                }
+                assertTrue(deskRpc.getBoolean("ok"))
+                assertEquals(0, secondRefreshCalls)
+                assertEquals(0, clearCalls)
+                assertEquals(0, rereadCalls)
+                val rpcDeskNodes = deskRpc.getJSONObject("observation").getJSONArray("nodes")
+                assertEquals("api=$api desktop RPC nodes preserved", 1, rpcDeskNodes.length())
+                assertEquals("微信", rpcDeskNodes.getJSONObject(0).getString("text"))
+                assertNotNull("api=$api desktop cache updated", cachedSnapshot)
+                assertEquals(1, cachedSnapshot!!.nodes.size)
+            }
+
+            // Re-verify Primary WeChat after returning from launcher (since NON_WECHAT clears ephemeral primary proof)
+            resetBridgeToPrimaryWeChat()
+            val reverifyNow = System.currentTimeMillis()
+            engine.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.LauncherUI",
+                    windowTitle = "微信",
+                    windowId = 57,
+                    nodeCount = 4,
+                    nodes = meNodes("wxid_cs_primary"),
+                    nowMs = reverifyNow,
+                    visibleWindows = listOf(winMeta),
+                )
+            )
+            assertTrue(engine.verifyPrimaryFromLocalOcr("wxid_cs_primary", windowId = 57, nowMs = reverifyNow).allowed)
+
+            // 3. Primary WeChat activeRoot fallback (API 32 & 36) MUST preserve nodes & cache without reread
+            for (api in listOf(32, 36)) {
+                scenarioApi = api
+                secondRefreshCalls = 0
+                clearCalls = 0
+                rereadCalls = 0
+                cachedSnapshot = null
+                scenarioPass1Factory = { ep ->
+                    buildSnapshot(ep, listNodes, refreshedCount = 1, zeroChildCount = 0).copy(usedActiveRootFallback = true)
+                }
+                val fbRpc = runBlocking {
+                    dispatcher.handleObserve(
+                        org.json.JSONObject()
+                            .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                            .put("include_tree", true)
+                            .put("include_screenshot", false)
+                    )
+                }
+                assertTrue(fbRpc.getBoolean("ok"))
+                assertEquals(0, secondRefreshCalls)
+                assertEquals(0, clearCalls)
+                assertEquals(0, rereadCalls)
+                val rpcFbNodes = fbRpc.getJSONObject("observation").getJSONArray("nodes")
+                assertEquals("api=$api activeRoot fallback RPC nodes preserved", 2, rpcFbNodes.length())
+                assertNotNull("api=$api activeRoot fallback cache updated", cachedSnapshot)
+            }
+
+            // 4. Existing guard blocked (clone / multi-window) MUST NEVER output nodes or update cache
+            run {
+                scenarioApi = 36
+                secondRefreshCalls = 0
+                clearCalls = 0
+                rereadCalls = 0
+                cachedSnapshot = null
+                scenarioPass1Factory = { ep ->
+                    val blockedDec = GuardDecision(
+                        allowed = false,
+                        errorCode = "CLONE_WINDOW_FORBIDDEN",
+                        source = WeChatWindowSource.CLONE_B,
+                    )
+                    buildSnapshot(ep, listNodes, refreshedCount = 1, zeroChildCount = 0).copy(
+                        guardDecision = blockedDec,
+                        osWindowUserMatchPrimary = false,
+                    )
+                }
+                val blockedRpc = runBlocking {
+                    dispatcher.handleObserve(
+                        org.json.JSONObject()
+                            .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                            .put("include_tree", true)
+                            .put("include_screenshot", false)
+                    )
+                }
+                assertTrue(blockedRpc.getBoolean("ok"))
+                assertEquals(0, clearCalls)
+                assertEquals(0, rereadCalls)
+                assertEquals(0, blockedRpc.getJSONObject("observation").getJSONArray("nodes").length())
+                assertNull(cachedSnapshot)
+            }
+
+            // Re-verify Primary WeChat after clone cleared verification
+            val reverify2 = System.currentTimeMillis()
+            engine.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.LauncherUI",
+                    windowTitle = "微信",
+                    windowId = 57,
+                    nodeCount = 4,
+                    nodes = meNodes("wxid_cs_primary"),
+                    nowMs = reverify2,
+                    visibleWindows = listOf(winMeta),
+                )
+            )
+            assertTrue(engine.verifyPrimaryFromLocalOcr("wxid_cs_primary", windowId = 57, nowMs = reverify2).allowed)
+
+            // 5. Empty first pass -> second pass risky with nodes & empty stillEmpty -> strictly blocks and returns 0 RPC nodes
             for (api in listOf(36, 32)) {
                 scenarioApi = api
                 secondRefreshCalls = 0
