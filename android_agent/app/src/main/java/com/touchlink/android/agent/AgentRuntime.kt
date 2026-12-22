@@ -103,6 +103,7 @@ object AgentRuntime {
     private var unreadDeviceId: String = ""
     private var unreadBindingVersion: Int = 0
     private var unreadPrimaryWechatId: String = ""
+    private var unreadBindingIdentityEpoch: Long = 0L
     private var unreadWsSessionEpoch: Long = 0L
     private var unreadLoginEpoch: Long = 0L
     private val _unreadReconcileDiag = MutableStateFlow(UnreadReconcileDiagState())
@@ -220,6 +221,7 @@ object AgentRuntime {
         deviceId = unreadDeviceId,
         bindingVersion = unreadBindingVersion,
         primaryWechatId = unreadPrimaryWechatId,
+        bindingIdentityEpoch = unreadBindingIdentityEpoch,
         wsSessionEpoch = unreadWsSessionEpoch,
         loginEpoch = unreadLoginEpoch,
     )
@@ -239,6 +241,7 @@ object AgentRuntime {
             unreadDeviceId = d
             unreadBindingVersion = v
             unreadPrimaryWechatId = w
+            unreadBindingIdentityEpoch++
             _unreadReconcileDiag.value = UnreadReconcileDiagState()
         }
     }

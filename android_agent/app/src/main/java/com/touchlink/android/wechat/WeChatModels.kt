@@ -551,6 +551,7 @@ internal data class UnreadReconcileBindingEpoch(
     val deviceId: String = "",
     val bindingVersion: Int = 0,
     val primaryWechatId: String = "",
+    val bindingIdentityEpoch: Long = 0L,
     val wsSessionEpoch: Long = 0L,
     val loginEpoch: Long = 0L,
 )

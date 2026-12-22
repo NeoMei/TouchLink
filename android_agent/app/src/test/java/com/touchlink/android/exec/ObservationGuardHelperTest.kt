@@ -20,6 +20,7 @@ import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatIsolationConfig
+import com.touchlink.android.wechat.WeChatManagedProfileState
 import com.touchlink.android.wechat.WeChatWindowSource
 import com.touchlink.android.wechat.WindowObservationInput
 import kotlinx.coroutines.CoroutineScope
@@ -1116,6 +1117,224 @@ class ObservationGuardHelperTest {
             }
         } finally {
             bridge.onBeforeTakeScreenshot = null
+            AgentRuntime.resetUnreadReconcileDiag()
+            rpcScope.cancel()
+        }
+    }
+
+    @Test
+    fun unreadReconcileRejectsStaleObservationAcrossAbaIdentityRoundTripsAndPreservesSameTupleRefresh() {
+        val engine = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundAccountName = "客服A",
+                boundWechatId = "wxid_aba_1",
+                subscriptionId = "sub_aba_1",
+                bindingVersion = 1,
+                managedProfileActive = true,
+            )
+        )
+        val bridge = FakeObservationBridge(engine)
+        val collector = ObservationCollector(engine, bridge)
+        val app = Application()
+        val sc = ScreenCaptureManager(app)
+        val router = HybridActionRouter(IntentExecutor(app), A11yExecutor(), Esp32Executor(app))
+        val rpcScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
+        AgentRuntime.resetUnreadReconcileDiag()
+        try {
+            val dispatcher = RpcDispatcher(
+                context = app,
+                scope = rpcScope,
+                router = router,
+                batchRunner = BatchRunner(router, collector),
+                observer = collector,
+                screenCapture = sc,
+                onTaskUiUpdate = { _, _, _ -> },
+            )
+
+            val t0 = System.currentTimeMillis()
+            fun collectWeChatZeroChildObs(atMs: Long): CollectedObservation {
+                bridge.a11yEnabled = true
+                bridge.nowMs = atMs
+                engine.verifyPrimaryFromLocalOcr("wxid_aba_1", windowId = 41, nowMs = atMs)
+                AgentRuntime.onAccessibilityConnectedChanged(true)
+                bridge.pkg = WECHAT_PACKAGE
+                bridge.activity = ".ui.LauncherUI"
+                bridge.windowId = 41
+                bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 41, zOrder = 0))
+                bridge.nodes = emptyList()
+                bridge.customDebugStats = UiTreeExtractDiagStats(
+                    rawWindowCount = 1, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                    rootNonNullCount = 1, rootRefreshedCount = 2, rootZeroChildCount = 1, visitedNodeCount = 1,
+                )
+                return runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
+            }
+
+            // Initial tuple A
+            AgentRuntime.setWechatManagedProfile(
+                WeChatManagedProfileState(
+                    active = true,
+                    subscriptionId = "sub_aba_1",
+                    deviceId = "dev_aba_1",
+                    bindingVersion = 1,
+                    wechatId = "wxid_aba_1",
+                )
+            )
+            val zeroChildObs = collectWeChatZeroChildObs(t0)
+
+            // 1) Same-tuple idempotent refresh MUST NOT increment bindingIdentityEpoch or wipe valid state
+            val epochBeforeRefresh = AgentRuntime.captureUnreadReconcileBindingEpoch()
+            assertTrue(
+                AgentRuntime.recordUnreadReconcileObservation(
+                    purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                    includeTree = true,
+                    hasA11y = true,
+                    obs = zeroChildObs,
+                    nowMs = t0 + 100L,
+                    expectedBindingEpoch = epochBeforeRefresh,
+                ),
+            )
+            assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, AgentRuntime.unreadReconcileDiag.value.kind)
+            AgentRuntime.updateBindingEpochIdentity(" sub_aba_1 ", " dev_aba_1 ", 1, " wxid_aba_1 ")
+            AgentRuntime.setWechatManagedProfile(
+                WeChatManagedProfileState(
+                    active = true,
+                    subscriptionId = "sub_aba_1",
+                    deviceId = "dev_aba_1",
+                    bindingVersion = 1,
+                    wechatId = "wxid_aba_1",
+                )
+            )
+            val epochAfterRefresh = AgentRuntime.captureUnreadReconcileBindingEpoch()
+            assertEquals(epochBeforeRefresh, epochAfterRefresh)
+            assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, AgentRuntime.unreadReconcileDiag.value.kind)
+            AgentRuntime.resetUnreadReconcileDiag()
+
+            // 2) ABA across deviceId, subscriptionId, primaryWechatId, and bindingVersion:
+            //    oldEpoch captured before A -> B -> A MUST NOT match after switching back to A, and fresh state is preserved.
+            val abaTransitions = listOf(
+                "device_aba" to arrayOf("sub_aba_1", "dev_aba_2", 1, "wxid_aba_1"),
+                "subscription_aba" to arrayOf("sub_aba_2", "dev_aba_1", 1, "wxid_aba_1"),
+                "primary_wechat_aba" to arrayOf("sub_aba_1", "dev_aba_1", 1, "wxid_aba_2"),
+                "binding_version_aba" to arrayOf("sub_aba_1", "dev_aba_1", 2, "wxid_aba_1"),
+            )
+            for ((label, alt) in abaTransitions) {
+                AgentRuntime.updateBindingEpochIdentity("sub_aba_1", "dev_aba_1", 1, "wxid_aba_1")
+                AgentRuntime.resetUnreadReconcileDiag()
+                val oldEpoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
+                AgentRuntime.updateBindingEpochIdentity(
+                    subscriptionId = alt[0] as String,
+                    deviceId = alt[1] as String,
+                    bindingVersion = alt[2] as Int,
+                    primaryWechatId = alt[3] as String,
+                )
+                AgentRuntime.updateBindingEpochIdentity("sub_aba_1", "dev_aba_1", 1, "wxid_aba_1")
+                val newEpoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
+                assertTrue(
+                    "$label expected strictly increasing bindingIdentityEpoch: old=${oldEpoch.bindingIdentityEpoch}, new=${newEpoch.bindingIdentityEpoch}",
+                    newEpoch.bindingIdentityEpoch > oldEpoch.bindingIdentityEpoch,
+                )
+                assertFalse(
+                    "$label expected stale oldEpoch after ABA switch to be rejected",
+                    AgentRuntime.recordUnreadReconcileObservation(
+                        purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                        includeTree = true,
+                        hasA11y = true,
+                        obs = zeroChildObs,
+                        nowMs = t0 + 200L,
+                        expectedBindingEpoch = oldEpoch,
+                    ),
+                )
+                assertEquals(label, UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+                // Record fresh post-switch observation under newEpoch, then prove late stale oldEpoch CANNOT overwrite it.
+                val freshOtherObs = CollectedObservation(
+                    envelope = org.json.JSONObject()
+                        .put("pkg", "com.android.settings")
+                        .put("activity", ".Settings")
+                        .put("isolation_blocked", true)
+                        .put("block_error_code", "NOT_IN_WECHAT")
+                        .put("node_count", 0),
+                    snapshot = null,
+                    treeDiagStats = null,
+                    screenshotB64 = null,
+                    screenshotBlocked = false,
+                    somApplied = false,
+                    hasA11y = true,
+                )
+                assertTrue(
+                    label,
+                    AgentRuntime.recordUnreadReconcileObservation(
+                        purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                        includeTree = true,
+                        hasA11y = true,
+                        obs = freshOtherObs,
+                        nowMs = t0 + 250L,
+                        expectedBindingEpoch = newEpoch,
+                    ),
+                )
+                assertEquals(label, UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED, AgentRuntime.unreadReconcileDiag.value.kind)
+                assertEquals(label, newEpoch.bindingIdentityEpoch, AgentRuntime.unreadReconcileDiag.value.bindingEpoch.bindingIdentityEpoch)
+
+                assertFalse(
+                    label,
+                    AgentRuntime.recordUnreadReconcileObservation(
+                        purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                        includeTree = true,
+                        hasA11y = true,
+                        obs = zeroChildObs,
+                        nowMs = t0 + 300L,
+                        expectedBindingEpoch = oldEpoch,
+                    ),
+                )
+                assertEquals(label, UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED, AgentRuntime.unreadReconcileDiag.value.kind)
+                assertEquals(label, newEpoch.bindingIdentityEpoch, AgentRuntime.unreadReconcileDiag.value.bindingEpoch.bindingIdentityEpoch)
+            }
+
+            // 3) Async RpcDispatcher.handleObserve pinned before A -> B -> A mid-flight switch drops stale frame and preserves fresh state
+            AgentRuntime.updateBindingEpochIdentity("sub_aba_1", "dev_aba_1", 1, "wxid_aba_1")
+            AgentRuntime.resetUnreadReconcileDiag()
+            bridge.onBeforeTakeScreenshot = {
+                AgentRuntime.updateBindingEpochIdentity("sub_aba_1", "dev_aba_2", 1, "wxid_aba_1")
+                AgentRuntime.updateBindingEpochIdentity("sub_aba_1", "dev_aba_1", 1, "wxid_aba_1")
+                val freshEpoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
+                val freshObs = CollectedObservation(
+                    envelope = org.json.JSONObject()
+                        .put("pkg", WECHAT_PACKAGE)
+                        .put("activity", ".ui.LauncherUI")
+                        .put("wechat_window_source", "clone_b")
+                        .put("isolation_blocked", true)
+                        .put("block_error_code", "CLONE_WINDOW_FORBIDDEN")
+                        .put("node_count", 0),
+                    snapshot = null,
+                    treeDiagStats = null,
+                    screenshotB64 = null,
+                    screenshotBlocked = false,
+                    somApplied = false,
+                    hasA11y = true,
+                )
+                AgentRuntime.recordUnreadReconcileObservation(
+                    purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                    includeTree = true,
+                    hasA11y = true,
+                    obs = freshObs,
+                    nowMs = t0 + 400L,
+                    expectedBindingEpoch = freshEpoch,
+                )
+            }
+            runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("include_tree", true)
+                        .put("include_screenshot", true)
+                        .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                )
+            }
+            assertEquals(UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED, AgentRuntime.unreadReconcileDiag.value.kind)
+        } finally {
+            bridge.onBeforeTakeScreenshot = null
+            AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
             AgentRuntime.resetUnreadReconcileDiag()
             rpcScope.cancel()
         }
