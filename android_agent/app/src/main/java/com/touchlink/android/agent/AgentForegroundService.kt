@@ -652,8 +652,8 @@ class AgentForegroundService : Service() {
                 return WeChatGuardEngine.PreResultWaitRecheckOutcome(ok = true, eligible = false)
             }
             val sampleStartedAtMs = clockMs()
-            val unlocked = isUnlocked()
-            if (!unlocked) {
+            val unlockedBefore = isUnlocked()
+            if (!unlockedBefore) {
                 val sampleDoneMs = clockMs()
                 return controller.confirmLivePreResultWaitingWindowIfMatching(
                     pkg = "",
@@ -670,6 +670,7 @@ class AgentForegroundService : Service() {
                 )
             }
             val pre = preconditionProvider()
+            val unlockedAfter = isUnlocked()
             val sampleCompletedAtMs = clockMs()
             return controller.confirmLivePreResultWaitingWindowIfMatching(
                 pkg = pre.pkg,
@@ -683,8 +684,10 @@ class AgentForegroundService : Service() {
                 expectedConsentSessionId = expectedConsentSessionId,
                 sampleStartedAtMs = sampleStartedAtMs,
                 nowMs = sampleCompletedAtMs,
-                deviceUnlocked = true,
+                deviceUnlocked = unlockedBefore && unlockedAfter,
                 preSampleContext = preSampleContext,
+                conflictingEvidence = pre.conflictingEvidence,
+                probeErrorCode = pre.errorCode,
             )
         }
 
@@ -726,11 +729,73 @@ class AgentForegroundService : Service() {
         }
     }
 
+    internal class PreResultMonitorSlot {
+        private val lock = Any()
+        private var activeJob: Job? = null
+        private var activeSessionId: Long = -1L
+        private var activeToken: Long = 0L
+
+        fun replaceAndTrack(sessionId: Long, launcher: () -> Job): Job {
+            val previousJob: Job?
+            val token: Long
+            val nextJob: Job
+            synchronized(lock) {
+                previousJob = activeJob
+                token = ++activeToken
+                activeSessionId = sessionId
+                nextJob = launcher()
+                activeJob = nextJob
+            }
+            previousJob?.cancel()
+            nextJob.invokeOnCompletion {
+                synchronized(lock) {
+                    if (activeToken == token && activeJob === nextJob) {
+                        activeJob = null
+                        activeSessionId = -1L
+                    }
+                }
+            }
+            return nextJob
+        }
+
+        fun cancelIfMatches(
+            expectedConsentSessionId: Long,
+            superseded: Boolean = false,
+        ): Boolean {
+            if (superseded || expectedConsentSessionId <= 0L) {
+                return false
+            }
+            val toCancel: Job?
+            synchronized(lock) {
+                if (activeSessionId != expectedConsentSessionId) {
+                    return false
+                }
+                toCancel = activeJob
+                activeJob = null
+                activeSessionId = -1L
+            }
+            toCancel?.cancel()
+            return true
+        }
+
+        fun cancelAll() {
+            val toCancel: Job?
+            synchronized(lock) {
+                toCancel = activeJob
+                activeJob = null
+                activeSessionId = -1L
+            }
+            toCancel?.cancel()
+        }
+
+        internal fun currentSessionId(): Long = synchronized(lock) { activeSessionId }
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var loopJob: Job? = null
     private var liveLoopJob: Job? = null
-    private var preResultConsentMonitorJob: Job? = null
+    private val preResultMonitorSlot = PreResultMonitorSlot()
     private lateinit var liveFlushCoordinator: LiveReceptionFlushCoordinator
     private lateinit var capture: ScreenCaptureManager
     private lateinit var floatingBall: FloatingBallController
@@ -750,6 +815,7 @@ class AgentForegroundService : Service() {
     private val screenLockReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                preResultMonitorSlot.cancelAll()
                 AgentAccessibilityService.instance?.clearObservedWeChatActivityForLock()
                 WeChatIsolationController.onScreenLockedOrOff()
                 scopedVerifyCoordinator.onControllerInvalidated("SCREEN_LOCKED", "屏幕已锁定或熄屏，请解锁后重新核验")
@@ -1170,10 +1236,9 @@ class AgentForegroundService : Service() {
             expectedWindowId = pre.windowId,
             ocrMode = ocrMode,
         )
-        if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
-            val pendingSid = WeChatIsolationController.currentPendingConsentSessionId()
-            preResultConsentMonitorJob?.cancel()
-            preResultConsentMonitorJob = if (pendingSid > 0L) {
+        val pendingSid = WeChatIsolationController.currentPendingConsentSessionId()
+        if ((ocrMode == "live_baseline" || ocrMode == "live_increment") && pendingSid > 0L) {
+            preResultMonitorSlot.replaceAndTrack(pendingSid) {
                 scope.launch {
                     runBoundedLivePreResultConsentMonitor(
                         controller = WeChatIsolationController,
@@ -1193,9 +1258,9 @@ class AgentForegroundService : Service() {
                         expectedVerificationEpoch = capturedEpoch,
                     )
                 }
-            } else {
-                null
             }
+        } else if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
+            preResultMonitorSlot.cancelAll()
         }
         try {
             startActivity(
@@ -1205,17 +1270,44 @@ class AgentForegroundService : Service() {
                     targetCustomer = targetCustomer,
                     expectedFlowId = capturedFlowId,
                     expectedVerificationEpoch = capturedEpoch,
+                    expectedConsentSessionId = pendingSid,
                 )
             )
         } catch (_: RuntimeException) {
-            preResultConsentMonitorJob?.cancel()
-            preResultConsentMonitorJob = null
-            WeChatIsolationController.cancelOcrConsentSuspension()
+            preResultMonitorSlot.cancelIfMatches(pendingSid)
+            WeChatIsolationController.cancelOcrConsentSuspensionIfMatching(
+                expectedConsentSessionId = pendingSid,
+                expectedFlowId = capturedFlowId,
+                expectedVerificationEpoch = capturedEpoch,
+            )
             reportOcrLaunchError(ocrMode, "未能打开授权弹窗，请重试", "OCR_CONSENT_LAUNCH_FAILED")
         }
     }
 
-    fun notifyOneShotOcrCancelled(ocrMode: String, message: String) {
+    fun notifyOneShotOcrCancelled(
+        ocrMode: String,
+        message: String,
+        expectedConsentSessionId: Long = -1L,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+    ) {
+        val superseded = WeChatIsolationController.engine.isOcrConsentSupersededByNewerSession(
+            expectedFlowId = expectedFlowId,
+            expectedVerificationEpoch = expectedVerificationEpoch,
+            expectedConsentSessionId = expectedConsentSessionId,
+        )
+        val isLive = ocrMode == "live_baseline" || ocrMode == "live_increment"
+        if (isLive) {
+            preResultMonitorSlot.cancelIfMatches(
+                expectedConsentSessionId = expectedConsentSessionId,
+                superseded = superseded,
+            )
+            if (superseded || (expectedConsentSessionId <= 0L && preResultMonitorSlot.currentSessionId() > 0L)) {
+                return
+            }
+        } else if (superseded) {
+            return
+        }
         reportOcrLaunchError(ocrMode, message, "OCR_CONSENT_CANCELLED")
     }
 
@@ -1293,16 +1385,34 @@ class AgentForegroundService : Service() {
         val expectedFlowId = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_EXPECTED_FLOW_ID).orEmpty()
         val expectedEpoch = intent.getLongExtra(OneShotOcrConsentActivity.EXTRA_EXPECTED_VERIFICATION_EPOCH, -1L)
         val expectedConsentSessionId = intent.getLongExtra(EXTRA_CONSENT_SESSION_ID, -1L)
+        val launchedConsentSessionId = intent.getLongExtra(
+            OneShotOcrConsentActivity.EXTRA_EXPECTED_CONSENT_SESSION_ID,
+            -1L,
+        )
+        val callbackSessionId = if (expectedConsentSessionId > 0L) expectedConsentSessionId else launchedConsentSessionId
         val isLiveOcrMode = ocrMode == "live_baseline" || ocrMode == "live_increment"
+        val supersededByNewerSession = WeChatIsolationController.engine.isOcrConsentSupersededByNewerSession(
+            expectedFlowId = expectedFlowId,
+            expectedVerificationEpoch = expectedEpoch,
+            expectedConsentSessionId = callbackSessionId,
+        ) || (isLiveOcrMode && callbackSessionId <= 0L && preResultMonitorSlot.currentSessionId() > 0L)
         if (isLiveOcrMode) {
-            preResultConsentMonitorJob?.cancel()
-            preResultConsentMonitorJob = null
+            preResultMonitorSlot.cancelIfMatches(
+                expectedConsentSessionId = callbackSessionId,
+                superseded = supersededByNewerSession,
+            )
+            if (supersededByNewerSession) {
+                return
+            }
         }
         if (projData == null) {
-            if (!WeChatIsolationController.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)) {
-                WeChatIsolationController.cancelOcrConsentSuspension(
+            if (!supersededByNewerSession) {
+                WeChatIsolationController.cancelOcrConsentSuspensionIfMatching(
                     reasonZh = "OCR_CONSENT_CANCELLED: 缺少单次屏幕识字授权，请重试",
                     errorCode = "OCR_CONSENT_CANCELLED",
+                    expectedConsentSessionId = callbackSessionId,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedEpoch,
                 )
                 reportOcrLaunchError(ocrMode, "OCR_CONSENT_CANCELLED: 缺少单次屏幕识字授权，请重试", "OCR_CONSENT_CANCELLED")
             }
@@ -1317,7 +1427,13 @@ class AgentForegroundService : Service() {
                     nowMs = System.currentTimeMillis(),
                 ))
         ) {
-            if (!WeChatIsolationController.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)) {
+            if (!supersededByNewerSession &&
+                !WeChatIsolationController.engine.isOcrConsentSupersededByNewerSession(
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedEpoch,
+                    expectedConsentSessionId = callbackSessionId,
+                )
+            ) {
                 reportOcrLaunchError(ocrMode, "OCR_CONSENT_MISMATCH: 单次授权会话无效或已失效，请重试", "OCR_CONSENT_MISMATCH")
             }
             return
@@ -2638,8 +2754,7 @@ class AgentForegroundService : Service() {
             activeInstance = null
         }
         runCatching { unregisterReceiver(screenLockReceiver) }
-        preResultConsentMonitorJob?.cancel()
-        preResultConsentMonitorJob = null
+        preResultMonitorSlot.cancelAll()
         scopedVerifyCoordinator.shutdown()
         stopLiveWatchLoop()
         WeChatIsolationController.setScopedConsentResultListener(null)

@@ -808,22 +808,26 @@ object WeChatIsolationController {
         expectedVerificationEpoch: Long = -1L,
         ownWindowId: Int = -1,
         nowMs: Long = System.currentTimeMillis(),
+        expectedConsentSessionId: Long = -1L,
     ): Long = engine.noteLiveOcrSystemConsentResult(
         ocrMode = ocrMode,
         expectedFlowId = expectedFlowId,
         expectedVerificationEpoch = expectedVerificationEpoch,
         ownWindowId = ownWindowId,
         nowMs = nowMs,
+        expectedConsentSessionId = expectedConsentSessionId,
     )
 
     internal fun noteLiveOcrSystemConsentCancelledOrEmpty(
         ocrMode: String,
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
+        expectedConsentSessionId: Long = -1L,
     ) = engine.noteLiveOcrSystemConsentCancelledOrEmpty(
         ocrMode = ocrMode,
         expectedFlowId = expectedFlowId,
         expectedVerificationEpoch = expectedVerificationEpoch,
+        expectedConsentSessionId = expectedConsentSessionId,
     )
 
     internal fun currentPendingConsentSessionId(): Long = engine.currentPendingConsentSessionId()
@@ -858,6 +862,8 @@ object WeChatIsolationController {
         nowMs: Long = System.currentTimeMillis(),
         deviceUnlocked: Boolean = true,
         preSampleContext: WeChatGuardEngine.OcrPreSampleContext? = null,
+        conflictingEvidence: Boolean = false,
+        probeErrorCode: String = "",
     ): WeChatGuardEngine.PreResultWaitRecheckOutcome = engine.confirmLivePreResultWaitingWindowIfMatching(
         pkg = pkg,
         activity = activity,
@@ -872,6 +878,8 @@ object WeChatIsolationController {
         nowMs = nowMs,
         deviceUnlocked = deviceUnlocked,
         preSampleContext = preSampleContext,
+        conflictingEvidence = conflictingEvidence,
+        probeErrorCode = probeErrorCode,
     )
 
     internal fun noteLiveOcrForegroundServiceEntered(
@@ -922,6 +930,7 @@ object WeChatIsolationController {
         expectedVerificationEpoch: Long = -1L,
         nowMs: Long = System.currentTimeMillis(),
         expectedPreviousBridgeWindowId: Int = -1,
+        expectedConsentSessionId: Long = -1L,
     ): Boolean {
         val guardOk = engine.confirmAndNoteOcrConsentActivityWindow(
             windowId = windowId,
@@ -929,6 +938,7 @@ object WeChatIsolationController {
             expectedVerificationEpoch = expectedVerificationEpoch,
             nowMs = nowMs,
             expectedPreviousBridgeWindowId = expectedPreviousBridgeWindowId,
+            expectedConsentSessionId = expectedConsentSessionId,
         )
         if (!guardOk) {
             return false
@@ -942,6 +952,34 @@ object WeChatIsolationController {
             AgentRuntime.setWechatLiveState(res)
             liveStateListener?.invoke(res)
             return false
+        }
+        return true
+    }
+
+    internal fun cancelOcrConsentSuspensionIfMatching(
+        reasonZh: String = "用户取消单次屏幕识字授权，实时接待已暂停，请重新核验",
+        errorCode: String = "OCR_CONSENT_CANCELLED",
+        expectedConsentSessionId: Long = -1L,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+    ): Boolean {
+        val discarded = engine.cancelOcrConsentSuspensionIfMatching(
+            reasonCode = errorCode,
+            expectedConsentSessionId = expectedConsentSessionId,
+            expectedFlowId = expectedFlowId,
+            expectedVerificationEpoch = expectedVerificationEpoch,
+        )
+        if (!discarded) {
+            return false
+        }
+        val invalidated = liveEngine.cancelOcrConsentSuspension(reasonZh, errorCode)
+        if (invalidated) {
+            engine.setLiveReceptionContinuity(false)
+            engine.onScreenLockedOrOff()
+            updateRuntimeVerification(engine.checkScreenshotAllowed())
+            val res = liveEngine.snapshotState()
+            AgentRuntime.setWechatLiveState(res)
+            liveStateListener?.invoke(res)
         }
         return true
     }

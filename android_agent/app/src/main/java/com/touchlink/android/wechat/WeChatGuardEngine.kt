@@ -182,6 +182,9 @@ class WeChatGuardEngine(
         val transientStartedAtMs: Long? = null,
         val floorAtSampleStartMs: Long? = null,
         val activeTransientOrigin: OcrTransientWindowOrigin = OcrTransientWindowOrigin.NONE,
+        val observedPkgAtStart: String = "",
+        val observedWindowIdAtStart: Int = -1,
+        val transientUnreadableWindowIdAtStart: Int? = null,
     )
 
     internal data class TransientReadableConfirmOutcome(
@@ -1048,7 +1051,20 @@ class WeChatGuardEngine(
         expectedVerificationEpoch: Long = -1L,
         ownWindowId: Int = -1,
         nowMs: Long = System.currentTimeMillis(),
+        expectedConsentSessionId: Long = -1L,
     ): Long = synchronized(lock) {
+        if (expectedConsentSessionId > 0L) {
+            val activeSnap = pendingOcrConsentSnapshot
+            if (activeSnap != null && activeSnap.consentSessionId != expectedConsentSessionId) {
+                return@synchronized -1L
+            }
+            if (activeSnap == null &&
+                liveTimingState.consentSessionId > 0L &&
+                liveTimingState.consentSessionId != expectedConsentSessionId
+            ) {
+                return@synchronized -1L
+            }
+        }
         fun rejectResult(failure: LiveResultRegisterFailure): Long {
             liveTimingState = liveTimingState.copy(
                 consentResultCallback = LiveConsentResultCallback.RESULT_OK,
@@ -1134,10 +1150,20 @@ class WeChatGuardEngine(
         ocrMode: String,
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
+        expectedConsentSessionId: Long = -1L,
     ) = synchronized(lock) {
         val cleanMode = ocrMode.trim()
         if (cleanMode != "live_baseline" && cleanMode != "live_increment") return@synchronized
         val snap = pendingOcrConsentSnapshot
+        if (expectedConsentSessionId > 0L) {
+            if (snap != null && snap.consentSessionId != expectedConsentSessionId) return@synchronized
+            if (snap == null &&
+                liveTimingState.consentSessionId > 0L &&
+                liveTimingState.consentSessionId != expectedConsentSessionId
+            ) {
+                return@synchronized
+            }
+        }
         if (snap != null) {
             val cleanFlow = expectedFlowId.trim()
             if (cleanFlow.isNotEmpty() && snap.pendingVerificationFlow?.flowId != cleanFlow) return@synchronized
@@ -1242,6 +1268,8 @@ class WeChatGuardEngine(
         nowMs: Long,
         deviceUnlocked: Boolean = true,
         preSampleContext: OcrPreSampleContext? = null,
+        conflictingEvidence: Boolean = false,
+        probeErrorCode: String = "",
     ): PreResultWaitRecheckOutcome = synchronized(lock) {
         val snap = pendingOcrConsentSnapshot
             ?: return@synchronized PreResultWaitRecheckOutcome(ok = false, eligible = false)
@@ -1432,6 +1460,52 @@ class WeChatGuardEngine(
                 ok = false,
                 errorCode = "CLONE_WINDOW_FORBIDDEN",
                 reasonZh = "检测到分身或切换账号风险，已中止等待授权",
+            )
+        }
+
+        val singleIfAny = visibleWindows.singleOrNull()
+        val preCleanPkg = pkg.trim()
+        val pkgConflictsWithSingle = singleIfAny != null &&
+            preCleanPkg.isNotBlank() &&
+            singleIfAny.pkg.trim().isNotBlank() &&
+            preCleanPkg != singleIfAny.pkg.trim()
+        val winIdConflictsWithSingle = singleIfAny != null &&
+            windowId > 0 &&
+            singleIfAny.windowId > 0 &&
+            windowId != singleIfAny.windowId
+        val unexpectedForeignPkgOnEmptyVisible = visibleWindows.isEmpty() &&
+            preCleanPkg.isNotBlank() &&
+            preCleanPkg != "com.android.systemui" &&
+            preCleanPkg != WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE
+        val midSampleWindowMutated = preSampleContext != null &&
+            (preSampleContext.observedWindowIdAtStart != currentWindowId ||
+                preSampleContext.observedPkgAtStart != currentPkg ||
+                preSampleContext.transientUnreadableWindowIdAtStart != snap.transientUnreadableWindowId)
+        if (conflictingEvidence ||
+            probeErrorCode == "CONFLICTING_WINDOW_EVIDENCE" ||
+            probeErrorCode == "WINDOW_CHANGED_DURING_PROBE" ||
+            pkgConflictsWithSingle ||
+            winIdConflictsWithSingle ||
+            unexpectedForeignPkgOnEmptyVisible ||
+            midSampleWindowMutated
+        ) {
+            markPreRecheckOutcome(LivePreResultRecheckOutcome.REJECTED)
+            discardConsentLocked(
+                code = "CONFLICTING_WINDOW_EVIDENCE",
+                ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
+                eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
+                triggerPath = OcrConsentTriggerPath.SUSPENSION_CHECK,
+                visible = visibleWindows,
+                eventWindowId = windowId,
+                diagSnap = snap,
+            )
+            invalidateContinuityVerificationLocked(bumpEpoch = true)
+            markIsolationBlockedLocked(nowMs)
+            currentSource = WeChatWindowSource.UNKNOWN
+            return@synchronized PreResultWaitRecheckOutcome(
+                ok = false,
+                errorCode = "WECHAT_SOURCE_UNKNOWN",
+                reasonZh = "采样期间窗口状态不一致或发生切换，已中止本轮等待授权",
             )
         }
 
@@ -1765,7 +1839,14 @@ class WeChatGuardEngine(
         expectedVerificationEpoch: Long = -1L,
         nowMs: Long = System.currentTimeMillis(),
         expectedPreviousBridgeWindowId: Int = -1,
+        expectedConsentSessionId: Long = -1L,
     ): Boolean = synchronized(lock) {
+        val preCheckSnap = pendingOcrConsentSnapshot
+        if (expectedConsentSessionId > 0L &&
+            (preCheckSnap == null || preCheckSnap.consentSessionId != expectedConsentSessionId)
+        ) {
+            return@synchronized false
+        }
         if (expireTransientDeferralIfNeededLocked(
                 nowMs = nowMs,
                 eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
@@ -1879,6 +1960,37 @@ class WeChatGuardEngine(
                 triggerPath = OcrConsentTriggerPath.CANCEL,
             )
         }
+    }
+
+    internal fun cancelOcrConsentSuspensionIfMatching(
+        reasonCode: String = "OCR_CONSENT_CANCELLED",
+        expectedConsentSessionId: Long = -1L,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+    ): Boolean = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot ?: return@synchronized false
+        val cleanMode = snap.consentOcrMode.trim()
+        val isLiveSnap = cleanMode == "live_baseline" || cleanMode == "live_increment"
+        if (expectedConsentSessionId > 0L) {
+            if (snap.consentSessionId != expectedConsentSessionId) {
+                return@synchronized false
+            }
+        } else if (isLiveSnap) {
+            return@synchronized false
+        }
+        val cleanFlow = expectedFlowId.trim()
+        if (cleanFlow.isNotEmpty() && snap.pendingVerificationFlow?.flowId != cleanFlow) {
+            return@synchronized false
+        }
+        if (expectedVerificationEpoch >= 0L && snap.verificationEpoch != expectedVerificationEpoch) {
+            return@synchronized false
+        }
+        discardConsentLocked(
+            code = reasonCode.ifBlank { "OCR_CONSENT_CANCELLED" },
+            eventKind = OcrConsentEventKind.CANCEL,
+            triggerPath = OcrConsentTriggerPath.CANCEL,
+        )
+        true
     }
 
     private fun readableCheckBucketRelativeTo(
@@ -2085,6 +2197,9 @@ class WeChatGuardEngine(
             transientStartedAtMs = snap.transientUnreadableStartedAtMs,
             floorAtSampleStartMs = snap.transientMonotonicFloorMs,
             activeTransientOrigin = snap.activeTransientOrigin,
+            observedPkgAtStart = currentPkg,
+            observedWindowIdAtStart = currentWindowId,
+            transientUnreadableWindowIdAtStart = snap.transientUnreadableWindowId,
         )
     }
 
@@ -2638,8 +2753,19 @@ class WeChatGuardEngine(
     internal fun isOcrConsentSupersededByNewerSession(
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
+        expectedConsentSessionId: Long = -1L,
     ): Boolean = synchronized(lock) {
-        val snap = pendingOcrConsentSnapshot ?: return@synchronized false
+        val snap = pendingOcrConsentSnapshot
+        if (expectedConsentSessionId > 0L) {
+            if (snap != null) {
+                return@synchronized snap.consentSessionId != expectedConsentSessionId
+            }
+            if (liveTimingState.consentSessionId > 0L && liveTimingState.consentSessionId != expectedConsentSessionId) {
+                return@synchronized true
+            }
+            return@synchronized false
+        }
+        if (snap == null) return@synchronized false
         val cleanFlow = expectedFlowId.trim()
         if (cleanFlow.isNotEmpty() && snap.pendingVerificationFlow?.flowId != cleanFlow) {
             return@synchronized true
@@ -2660,7 +2786,14 @@ class WeChatGuardEngine(
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
         nowMs: Long = System.currentTimeMillis(),
+        expectedConsentSessionId: Long = -1L,
     ): Boolean = synchronized(lock) {
+        if (expectedConsentSessionId > 0L) {
+            val activeSnap = pendingOcrConsentSnapshot ?: return@synchronized false
+            if (activeSnap.consentSessionId != expectedConsentSessionId) {
+                return@synchronized false
+            }
+        }
         if (expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.SUSPENSION_EXPIRY, OcrConsentTriggerPath.SUSPENSION_CHECK) != null) {
             return@synchronized false
         }
@@ -3532,6 +3665,7 @@ class WeChatGuardEngine(
         )?.let { blocked ->
             return blocked
         }
+
         if (visibleWindows.isEmpty()) {
             expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.FOREGROUND_OR_WINDOW, OcrConsentTriggerPath.FOREGROUND_OR_WINDOW, visibleWindows, windowId)
                 ?.let { return it }
