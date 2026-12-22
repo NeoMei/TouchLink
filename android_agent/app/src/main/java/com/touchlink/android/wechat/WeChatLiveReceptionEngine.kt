@@ -166,6 +166,7 @@ class WeChatLiveReceptionEngine(
         val mediaInnerSamples: IntArray,
         val trailingRow: ActiveHistoryTrailingRow? = null,
         val requiresRoundedAvatarSilhouette: Boolean = false,
+        val requiresOversizeNaturalAvatarTexture: Boolean = false,
     ) {
         fun deepCopy(): ActiveHistoryMediaBoundary = ActiveHistoryMediaBoundary(
             frameWidthPx = frameWidthPx,
@@ -178,6 +179,7 @@ class WeChatLiveReceptionEngine(
             mediaInnerSamples = mediaInnerSamples.copyOf(),
             trailingRow = trailingRow?.deepCopy(),
             requiresRoundedAvatarSilhouette = requiresRoundedAvatarSilhouette,
+            requiresOversizeNaturalAvatarTexture = requiresOversizeNaturalAvatarTexture,
         )
     }
 
@@ -3317,11 +3319,13 @@ class WeChatLiveReceptionEngine(
         if (mediaObs.avatarBoundsNorm.size != 4) return false
         val ob = blk.boundsNorm
         if (ob.size != 4 || !ob.contentEquals(targetBounds)) return false
-        val allowSilhouetteEdgeTouch = mediaObs.hasValidRoundedAvatarSilhouetteProof()
+        val allowSilhouetteEdgeTouch = mediaObs.hasValidOutsideOcrRoundedAvatarSilhouetteProof()
+        val allowOversizeNaturalTexture = mediaObs.hasValidOversizeNaturalAvatarSilhouetteProof()
         if (WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(
                 blk = blk,
                 avatarNorm = mediaObs.avatarBoundsNorm,
                 allowSilhouetteEdgeTouch = allowSilhouetteEdgeTouch,
+                allowOversizeNaturalTexture = allowOversizeNaturalTexture,
             ) != WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE
         ) {
             return false
@@ -3469,6 +3473,17 @@ class WeChatLiveReceptionEngine(
                         blk = blk,
                         avatarNorm = mediaObs.avatarBoundsNorm,
                         allowSilhouetteEdgeTouch = false,
+                        allowOversizeNaturalTexture = false,
+                    ) != WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE
+            }
+        val usedOversizeNaturalAvatarRecovery = effectiveBlocks.size < ocrBlocks.size &&
+            ocrBlocks.any { blk ->
+                isValidatedAvatarTextureOcrMatch(blk, mediaObs) &&
+                    WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(
+                        blk = blk,
+                        avatarNorm = mediaObs.avatarBoundsNorm,
+                        allowSilhouetteEdgeTouch = mediaObs.hasValidOutsideOcrRoundedAvatarSilhouetteProof(),
+                        allowOversizeNaturalTexture = false,
                     ) != WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE
             }
         return BaselineMediaResolveOutcome.Resolved(
@@ -3492,6 +3507,7 @@ class WeChatLiveReceptionEngine(
                     )
                 },
                 requiresRoundedAvatarSilhouette = usedAvatarSilhouetteRecovery,
+                requiresOversizeNaturalAvatarTexture = usedOversizeNaturalAvatarRecovery,
             )
         )
     }
@@ -3638,6 +3654,7 @@ class WeChatLiveReceptionEngine(
     ): Boolean {
         if (curr.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE || curr.candidateCount != 1) return false
         if (prev.requiresRoundedAvatarSilhouette && !curr.hasValidRoundedAvatarSilhouetteProof()) return false
+        if (prev.requiresOversizeNaturalAvatarTexture && !curr.hasValidOversizeNaturalAvatarSilhouetteProof()) return false
         if (curr.avatarBoundsNorm.size != 4 || curr.mediaBoundsNorm.size != 4) return false
         if (curr.avatarBoundsPx.size != 4 || curr.mediaBoundsPx.size != 4) return false
 
