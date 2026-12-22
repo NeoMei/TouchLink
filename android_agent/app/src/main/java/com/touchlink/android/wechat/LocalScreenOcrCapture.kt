@@ -1663,13 +1663,7 @@ object LocalScreenOcrCapture {
 
         val detectedPixelInputBarTopPx = findBottomInputBarTopPx()
         val hasInputBarStructure = detectedPixelInputBarTopPx != null || ocrInputChromeTopPx != null
-        val credibleInputTopPx = when {
-            detectedPixelInputBarTopPx != null && ocrInputChromeTopPx != null ->
-                minOf(detectedPixelInputBarTopPx, ocrInputChromeTopPx)
-            detectedPixelInputBarTopPx != null -> detectedPixelInputBarTopPx
-            ocrInputChromeTopPx != null -> ocrInputChromeTopPx
-            else -> null
-        }
+        val credibleInputTopPx = detectedPixelInputBarTopPx ?: ocrInputChromeTopPx
         val credibleInputTopNorm = credibleInputTopPx
             ?.takeIf { hasInputBarStructure && it > 0 }
             ?.let { ((it * 1000) / heightPx).coerceIn(780, 975) }
@@ -1833,7 +1827,7 @@ object LocalScreenOcrCapture {
             WeChatChatBackfillVerifier.computeCredibleMaxMessageBottomNorm(
                 measuredInputBarTopNorm = measuredInputBarTopNorm,
                 ocrInputTopY = precomputedInputBar?.ocrInputChromeTopNorm
-                    ?: WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(blocks),
+                    ?: WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(blocks, measuredInputBarTopNorm),
             )
         } else {
             null
@@ -2027,13 +2021,9 @@ object LocalScreenOcrCapture {
         val ocrInputChromeTopPx = bar.ocrInputChromeTopPx
         val detectedPixelInputBarTopPx = bar.detectedPixelInputBarTopPx
         val hasInputBarStructure = bar.hasInputBarStructure
-        val effectiveInputChromeTopNorm = when {
-            detectedPixelInputBarTopPx != null && ocrInputChromeTopNorm != null ->
-                minOf(toNormY(detectedPixelInputBarTopPx), ocrInputChromeTopNorm)
-            detectedPixelInputBarTopPx != null -> toNormY(detectedPixelInputBarTopPx)
-            ocrInputChromeTopNorm != null -> ocrInputChromeTopNorm
-            else -> 885
-        }
+        val effectiveInputChromeTopNorm = detectedPixelInputBarTopPx?.let { toNormY(it) }
+            ?: ocrInputChromeTopNorm
+            ?: 885
         val maxBubbleNorm = minOf(955, effectiveInputChromeTopNorm - 2)
         val bandBottomNorm = minOf(960, effectiveInputChromeTopNorm - 2)
         if (bandBottomNorm <= bandTopNorm + 80) return null
@@ -2695,8 +2685,6 @@ object LocalScreenOcrCapture {
         val mH = mBottom - mTop + 1
 
         val inputBarTopPx = when {
-            detectedPixelInputBarTopPx != null && ocrInputChromeTopPx != null ->
-                minOf(detectedPixelInputBarTopPx, ocrInputChromeTopPx)
             detectedPixelInputBarTopPx != null -> detectedPixelInputBarTopPx
             ocrInputChromeTopPx != null -> {
                 val btnTopLimit = max(mBottom + 2, ocrInputChromeTopPx - max(24, heightPx / 60))

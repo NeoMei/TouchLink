@@ -5498,6 +5498,152 @@ class WeChatLiveReceptionTest {
             assertFalse(parsed.hasUncertainInboundBoundary)
             assertTrue(parsed.items.isEmpty())
         }
+
+        // 6. Right-side chat bubble "发送" / "Send" at x>=700, y=600 MUST NOT override 915 input bar or drop y=800..825 customer message
+        val (custGuard, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_band_01",
+            contactTitle = "边界客户",
+            contactWechatId = "wxid_cust_band_1",
+            verificationId = "cv_band_cust_1",
+            subscriptionId = "sub_band_1",
+            baseTimeMs = 1_766_900_000_000L,
+        )
+        for (selfText in listOf("发送", "Send")) {
+            val sendBubblePx = SyntheticRect(
+                x = (700 * widthPx) / 1000,
+                y = (594 * heightPx) / 1000,
+                w = (152 * widthPx) / 1000,
+                h = (44 * heightPx) / 1000,
+                fillRgb = 0xFF95EC69.toInt(),
+            )
+            val custBubblePx = leftBubbleRect(800, 825, 520)
+            val pixels = buildToolbarPixels(listOf(sendBubblePx, custBubblePx))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock(selfText, intArrayOf(710, 600, 840, 632), confidence = 0.96f),
+                OcrLineBlock("请问今天能发货吗", intArrayOf(150, 800, 520, 825), confidence = 0.96f),
+                OcrLineBlock("发送", intArrayOf(820, 922, 950, 958)),
+            )
+            assertFalse(WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(blocks[1]))
+            assertTrue(WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(blocks[3]))
+            assertEquals(922, WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(blocks))
+            assertEquals(909, WeChatChatBackfillVerifier.computeCredibleMaxMessageBottomNorm(915, 855))
+
+            val barMeas = LocalScreenOcrCapture.measureBottomInputBarForChat(blocks, widthPx, heightPx, pixels)
+            assertNotNull(barMeas)
+            assertTrue(barMeas!!.hasInputBarStructure)
+            assertEquals(2174, barMeas.credibleInputTopPx)
+            assertEquals((2174 * 1000) / 2376, barMeas.credibleInputTopNorm)
+
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            assertTrue("$selfText bubble must keep proof", sampled[1].hasBubbleContainerProof)
+            assertTrue("customer bubble 800..825 must keep proof", sampled[2].hasBubbleContainerProof)
+            assertFalse("bottom Send chrome must stay unbubbled", sampled[3].hasBubbleContainerProof)
+
+            val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                blocks = sampled,
+                requiredTargetName = "边界客户",
+            )
+            assertTrue(parsed.ok)
+            assertEquals(2, parsed.items.size)
+            assertEquals(WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF, parsed.items[0].side)
+            assertEquals(selfText, parsed.items[0].text)
+            assertEquals(WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND, parsed.items[1].side)
+            assertEquals("请问今天能发货吗", parsed.items[1].text)
+
+            val backfillRes = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = sampled,
+                targetCustomerName = "边界客户",
+                guardDecision = custGuard,
+                expectedWechatId = "wxid_cs_band_01",
+                verifiedContact = custSess,
+            )
+            assertTrue(backfillRes.errorCode, backfillRes.ok)
+            assertEquals(1, backfillRes.inboundMessages.size)
+            assertEquals("请问今天能发货吗", backfillRes.inboundMessages[0].text)
+
+            // Unverified OCR-only "发送"/"Send" at x>=700, y=600 WITHOUT pixel toolbar MUST NOT synthesize an input bar
+            val noToolbarPixels: (Int, Int) -> Int = { px, py ->
+                if (sendBubblePx.contains(px, py) || custBubblePx.contains(px, py)) {
+                    if (sendBubblePx.contains(px, py)) 0xFF95EC69.toInt() else bubbleWhite
+                } else {
+                    canvas
+                }
+            }
+            val noBarBlocks = blocks.dropLast(1)
+            assertNull(WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(noBarBlocks))
+            val noBarMeas = LocalScreenOcrCapture.measureBottomInputBarForChat(noBarBlocks, widthPx, heightPx, noToolbarPixels)
+            assertNotNull(noBarMeas)
+            assertFalse(noBarMeas!!.hasInputBarStructure)
+            assertNull(noBarMeas.detectedPixelInputBarTopPx)
+            assertNull(noBarMeas.ocrInputChromeTopNorm)
+            assertNull(noBarMeas.credibleInputTopNorm)
+        }
+
+        // 7. Backfill extractVerifiedInbound MUST propagate measuredInputBarTopNorm to final parseVisiblePrivateChat:
+        //    850..862 + 868..880 merged message above 915 bar is preserved, while unmeasured lacks proof and stays conservative.
+        run {
+            val straddleBubble = leftBubbleRect(850, 880, 502)
+            val pixels = buildToolbarPixels(listOf(straddleBubble))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("跨线第一句", intArrayOf(150, 850, 502, 862), confidence = 0.96f),
+                OcrLineBlock("跨线第二句", intArrayOf(150, 868, 440, 880), confidence = 0.96f),
+                OcrLineBlock("发送", intArrayOf(820, 922, 950, 958)),
+            )
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            val custBackfill = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = sampled,
+                targetCustomerName = "边界客户",
+                guardDecision = custGuard,
+                expectedWechatId = "wxid_cs_band_01",
+                conservativeManagerMode = false,
+                verifiedContact = custSess,
+            )
+            assertTrue(custBackfill.errorCode, custBackfill.ok)
+            assertEquals(1, custBackfill.inboundMessages.size)
+            assertEquals("跨线第一句 跨线第二句", custBackfill.inboundMessages[0].text)
+
+            val (mgrGuard, mgrSess) = prepareVerifiedOcrSession(
+                role = ContactVerificationRole.MANAGER,
+                primaryWechatId = "wxid_cs_band_01",
+                contactTitle = "边界客户",
+                contactWechatId = "wxid_mgr_band_1",
+                verificationId = "cv_band_mgr_2",
+                subscriptionId = "sub_band_1",
+                baseTimeMs = 1_766_900_000_000L,
+            )
+            val mgrBackfill = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = sampled,
+                targetCustomerName = "边界客户",
+                guardDecision = mgrGuard,
+                expectedWechatId = "wxid_cs_band_01",
+                conservativeManagerMode = true,
+                verifiedContact = mgrSess,
+            )
+            assertTrue(mgrBackfill.errorCode, mgrBackfill.ok)
+            assertEquals(1, mgrBackfill.inboundMessages.size)
+            assertEquals("跨线第一句 跨线第二句", mgrBackfill.inboundMessages[0].text)
+
+            // Without measured 915 bar proof, 850..880 fallback stays conservative (not merged above 870)
+            val unmeasuredBlocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("跨线第一句", intArrayOf(150, 850, 502, 862), confidence = 0.96f),
+                OcrLineBlock("跨线第二句", intArrayOf(150, 868, 440, 880), confidence = 0.96f),
+            )
+            val custConservative = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = unmeasuredBlocks,
+                targetCustomerName = "边界客户",
+                guardDecision = custGuard,
+                expectedWechatId = "wxid_cs_band_01",
+                conservativeManagerMode = false,
+                verifiedContact = custSess,
+            )
+            assertTrue(custConservative.ok)
+            assertEquals(1, custConservative.inboundMessages.size)
+            assertEquals("跨线第一句", custConservative.inboundMessages[0].text)
+        }
     }
 
     private enum class BottomToolbarMode {
