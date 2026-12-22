@@ -3386,207 +3386,18 @@ object LocalScreenOcrCapture {
                     hasMultiToneInterior &&
                     (colorSpan >= 28 || lumaSpread >= 18)
 
-                // Full-avatar 12x12 multi-region dense irregular natural-texture measurement (independent of OCR exclusion):
-                // rejects solid, gradient, periodic checkerboard/stripe, and flat+text overlays.
-                val fullGridRgb = IntArray(144)
-                val fullGridPx = IntArray(144)
-                val fullGridPy = IntArray(144)
-                val fullClusters = ArrayList<Int>(24)
-                val fullCounts = ArrayList<Int>(24)
-                val quadClusters = Array(4) { ArrayList<Int>(12) }
-                val quadCounts = Array(4) { ArrayList<Int>(12) }
-                val quadFg = IntArray(4)
-                val quadMinLuma = IntArray(4) { 255 }
-                val quadMaxLuma = IntArray(4)
-                val quadMinR = IntArray(4) { 255 }
-                val quadMaxR = IntArray(4)
-                val quadMinG = IntArray(4) { 255 }
-                val quadMaxG = IntArray(4)
-                val quadMinB = IntArray(4) { 255 }
-                val quadMaxB = IntArray(4)
-                var fullFgTotal = 0
-                var minRG = 255
-                var maxRG = -255
-                var minGB = 255
-                var maxGB = -255
-                var minRB = 255
-                var maxRB = -255
-
-                for (iy in 0 until 12) {
-                    val py = inT + (inH * iy) / 11
-                    for (ix in 0 until 12) {
-                        val px = inL + (inW * ix) / 11
-                        val idx = iy * 12 + ix
-                        val rgb = pixelReader(px, py)
-                        fullGridRgb[idx] = rgb
-                        fullGridPx[idx] = px
-                        fullGridPy[idx] = py
-                        if (!isCanvas(rgb)) {
-                            fullFgTotal++
-                            val qi = (if (iy < 6) 0 else 2) + (if (ix < 6) 0 else 1)
-                            quadFg[qi]++
-                            val r = (rgb shr 16) and 0xFF
-                            val g = (rgb shr 8) and 0xFF
-                            val b = rgb and 0xFF
-                            minRG = minOf(minRG, r - g)
-                            maxRG = maxOf(maxRG, r - g)
-                            minGB = minOf(minGB, g - b)
-                            maxGB = maxOf(maxGB, g - b)
-                            minRB = minOf(minRB, r - b)
-                            maxRB = maxOf(maxRB, r - b)
-                            val luma = rgbLuma(rgb)
-                            quadMinLuma[qi] = minOf(quadMinLuma[qi], luma)
-                            quadMaxLuma[qi] = maxOf(quadMaxLuma[qi], luma)
-                            quadMinR[qi] = minOf(quadMinR[qi], r)
-                            quadMaxR[qi] = maxOf(quadMaxR[qi], r)
-                            quadMinG[qi] = minOf(quadMinG[qi], g)
-                            quadMaxG[qi] = maxOf(quadMaxG[qi], g)
-                            quadMinB[qi] = minOf(quadMinB[qi], b)
-                            quadMaxB[qi] = maxOf(quadMaxB[qi], b)
-
-                            var matched = -1
-                            for (ci in fullClusters.indices) {
-                                if (rgbDist(rgb, fullClusters[ci]) <= 20) {
-                                    matched = ci
-                                    break
-                                }
-                            }
-                            if (matched >= 0) {
-                                fullCounts[matched] = fullCounts[matched] + 1
-                            } else {
-                                fullClusters.add(rgb)
-                                fullCounts.add(1)
-                            }
-
-                            val qc = quadClusters[qi]
-                            val qn = quadCounts[qi]
-                            var qMatched = -1
-                            for (ci in qc.indices) {
-                                if (rgbDist(rgb, qc[ci]) <= 20) {
-                                    qMatched = ci
-                                    break
-                                }
-                            }
-                            if (qMatched >= 0) {
-                                qn[qMatched] = qn[qMatched] + 1
-                            } else {
-                                qc.add(rgb)
-                                qn.add(1)
-                            }
-                        }
-                    }
-                }
-
-                val texStride = max(2, minOf(inW, inH) / 24)
-                val texClusters = ArrayList<Int>(24)
-                val texCounts = ArrayList<Int>(24)
-                val texQuadHits = IntArray(4)
-                var fullFlatCount = 0
-                var fullSmoothLinearCount = 0
-                var fullNonLinearTexCount = 0
-
-                for (iy in 1 until 11) {
-                    for (ix in 1 until 11) {
-                        val idx = iy * 12 + ix
-                        val px = fullGridPx[idx]
-                        val py = fullGridPy[idx]
-                        val c = fullGridRgb[idx]
-                        val cL = pixelReader((px - texStride).coerceAtLeast(aLeft), py)
-                        val cR = pixelReader((px + texStride).coerceAtMost(aRight), py)
-                        val cT = pixelReader(px, (py - texStride).coerceAtLeast(aTop))
-                        val cB = pixelReader(px, (py + texStride).coerceAtMost(aBottom))
-                        val dS = maxOf(rgbDist(c, cL), rgbDist(c, cR), rgbDist(c, cT), rgbDist(c, cB))
-                        val lapX = abs(((cL shr 16) and 0xFF) - 2 * ((c shr 16) and 0xFF) + ((cR shr 16) and 0xFF)) +
-                            abs(((cL shr 8) and 0xFF) - 2 * ((c shr 8) and 0xFF) + ((cR shr 8) and 0xFF)) +
-                            abs((cL and 0xFF) - 2 * (c and 0xFF) + (cR and 0xFF))
-                        val lapY = abs(((cT shr 16) and 0xFF) - 2 * ((c shr 16) and 0xFF) + ((cB shr 16) and 0xFF)) +
-                            abs(((cT shr 8) and 0xFF) - 2 * ((c shr 8) and 0xFF) + ((cB shr 8) and 0xFF)) +
-                            abs((cT and 0xFF) - 2 * (c and 0xFF) + (cB and 0xFF))
-                        val lapMax = maxOf(lapX, lapY)
-                        if (dS <= 4) {
-                            fullFlatCount++
-                        } else if (lapMax <= 6) {
-                            fullSmoothLinearCount++
-                        }
-                        if (lapMax >= 8) {
-                            fullNonLinearTexCount++
-                            val qi = (if (iy < 6) 0 else 2) + (if (ix < 6) 0 else 1)
-                            texQuadHits[qi]++
-                            var tm = -1
-                            for (ci in texClusters.indices) {
-                                if (rgbDist(c, texClusters[ci]) <= 20) {
-                                    tm = ci
-                                    break
-                                }
-                            }
-                            if (tm >= 0) {
-                                texCounts[tm] = texCounts[tm] + 1
-                            } else {
-                                texClusters.add(c)
-                                texCounts.add(1)
-                            }
-                        }
-                    }
-                }
-
-                val shiftPairs = arrayOf(
-                    4 to 0, 6 to 0, 8 to 0, 10 to 0, 12 to 0, 16 to 0,
-                    0 to 4, 0 to 6, 0 to 8, 0 to 10, 0 to 12, 0 to 16,
-                    6 to -6, 8 to -8, 6 to 6, 8 to 8,
+                val fullAnalysis = AvatarNaturalTextureAnalyzer.analyzeFullGrid(
+                    aLeft = aLeft,
+                    aTop = aTop,
+                    aRight = aRight,
+                    aBottom = aBottom,
+                    inL = inL,
+                    inT = inT,
+                    inR = inR,
+                    inB = inB,
+                    isCanvas = ::isCanvas,
+                    pixelReader = pixelReader,
                 )
-                var maxPeriodicMatchPct = 0
-                for ((sx, sy) in shiftPairs) {
-                    var tot = 0
-                    var hit = 0
-                    for (iy in 1..8) {
-                        for (ix in 1..8) {
-                            val idx = iy * 12 + ix
-                            val px = fullGridPx[idx]
-                            val py = fullGridPy[idx]
-                            val nx = px + sx
-                            val ny = py + sy
-                            if (nx !in inL..inR || ny !in inT..inB) continue
-                            tot++
-                            if (rgbDist(fullGridRgb[idx], pixelReader(nx, ny)) <= 10) hit++
-                        }
-                    }
-                    if (tot >= 16) {
-                        maxPeriodicMatchPct = maxOf(maxPeriodicMatchPct, (hit * 100) / tot)
-                    }
-                }
-
-                val fullNonCanvasPct = (fullFgTotal * 100) / 144
-                val minQuadNonCanvasPct = ((quadFg.minOrNull() ?: 0) * 100) / 36
-                var activeMultiToneQuadrants = 0
-                for (qi in 0 until 4) {
-                    val qMaxC = quadCounts[qi].maxOrNull() ?: 0
-                    val qNonDom = (quadFg[qi] - qMaxC).coerceAtLeast(0)
-                    val qLumaSpread = if (quadFg[qi] > 0) quadMaxLuma[qi] - quadMinLuma[qi] else 0
-                    val qColorSpan = if (quadFg[qi] > 0) {
-                        (quadMaxR[qi] - quadMinR[qi]) + (quadMaxG[qi] - quadMinG[qi]) + (quadMaxB[qi] - quadMinB[qi])
-                    } else {
-                        0
-                    }
-                    if (quadFg[qi] >= 20 &&
-                        quadClusters[qi].size >= 3 &&
-                        qNonDom >= 8 &&
-                        (qLumaSpread >= 12 || qColorSpan >= 20) &&
-                        texQuadHits[qi] >= 5
-                    ) {
-                        activeMultiToneQuadrants++
-                    }
-                }
-                val fullSortedCounts = fullCounts.sortedDescending()
-                val fullTop1 = fullSortedCounts.getOrElse(0) { 0 }
-                val fullTop2 = fullTop1 + fullSortedCounts.getOrElse(1) { 0 }
-                val fullDominantClusterPct = if (fullFgTotal > 0) (fullTop1 * 100) / fullFgTotal else 100
-                val fullTopTwoClustersPct = if (fullFgTotal > 0) (fullTop2 * 100) / fullFgTotal else 100
-                val fullOpponentColorSpan = if (fullFgTotal > 0) (maxRG - minRG) + (maxGB - minGB) + (maxRB - minRB) else 0
-                val texSortedCounts = texCounts.sortedDescending()
-                val texTop1 = texSortedCounts.getOrElse(0) { 0 }
-                val texTop2 = texTop1 + texSortedCounts.getOrElse(1) { 0 }
-                val texTopOnePct = if (fullNonLinearTexCount > 0) (texTop1 * 100) / fullNonLinearTexCount else 100
-                val texTopTwoPct = if (fullNonLinearTexCount > 0) (texTop2 * 100) / fullNonLinearTexCount else 100
 
                 val proof = AvatarSilhouetteProof(
                     avatarWidthPx = aW,
@@ -3608,24 +3419,25 @@ object LocalScreenOcrCapture {
                     interiorDistinctClusterCount = distinctClusters,
                     interiorNonDominantFgCount = nonDominantFg,
                     interiorOutsideOcrFgCount = outFg,
-                    fullGridSampleCount = 144,
-                    fullGridNonCanvasPct = fullNonCanvasPct,
-                    fullGridMinQuadrantNonCanvasPct = minQuadNonCanvasPct,
-                    fullGridActiveMultiToneQuadrants = activeMultiToneQuadrants,
-                    fullGridClusterCount = fullClusters.size,
-                    fullGridSignificantClusterCount = fullCounts.count { it >= 2 },
-                    fullGridDominantClusterPct = fullDominantClusterPct,
-                    fullGridTopTwoClustersPct = fullTopTwoClustersPct,
-                    fullGridOpponentColorSpan = fullOpponentColorSpan,
-                    fullGridFlatCount = fullFlatCount,
-                    fullGridSmoothLinearCount = fullSmoothLinearCount,
-                    fullGridNonLinearTextureCount = fullNonLinearTexCount,
-                    fullGridTextureClusterCount = texClusters.size,
-                    fullGridTextureTopOnePct = texTopOnePct,
-                    fullGridTextureTopTwoPct = texTopTwoPct,
-                    fullGridMaxPeriodicMatchPct = maxPeriodicMatchPct,
+                    fullGridSampleCount = fullAnalysis.fullGridSampleCount,
+                    fullGridNonCanvasPct = fullAnalysis.fullGridNonCanvasPct,
+                    fullGridMinQuadrantNonCanvasPct = fullAnalysis.fullGridMinQuadrantNonCanvasPct,
+                    fullGridActiveMultiToneQuadrants = fullAnalysis.fullGridActiveMultiToneQuadrants,
+                    fullGridClusterCount = fullAnalysis.fullGridClusterCount,
+                    fullGridSignificantClusterCount = fullAnalysis.fullGridSignificantClusterCount,
+                    fullGridDominantClusterPct = fullAnalysis.fullGridDominantClusterPct,
+                    fullGridTopTwoClustersPct = fullAnalysis.fullGridTopTwoClustersPct,
+                    fullGridOpponentColorSpan = fullAnalysis.fullGridOpponentColorSpan,
+                    fullGridFlatCount = fullAnalysis.fullGridFlatCount,
+                    fullGridSmoothLinearCount = fullAnalysis.fullGridSmoothLinearCount,
+                    fullGridNonLinearTextureCount = fullAnalysis.fullGridNonLinearTextureCount,
+                    fullGridTextureClusterCount = fullAnalysis.fullGridTextureClusterCount,
+                    fullGridTextureTopOnePct = fullAnalysis.fullGridTextureTopOnePct,
+                    fullGridTextureTopTwoPct = fullAnalysis.fullGridTextureTopTwoPct,
+                    fullGridMaxPeriodicMatchPct = fullAnalysis.fullGridMaxPeriodicMatchPct,
+                    dominantDispersedProof = fullAnalysis.dominantDispersedProof,
                 )
-                val fullBoxNaturalOk = proof.hasOversizeNaturalTextureProofFields()
+                val fullBoxNaturalOk = proof.hasAnyOversizeNaturalTextureProofFields()
                 return AvatarSilhouetteEvaluation(
                     geometryOk = true,
                     outsideOcrTotal = outTotal,
@@ -3867,7 +3679,7 @@ object LocalScreenOcrCapture {
                 val isPxOversize = obPxW * 100 > coreW * 65 ||
                     obPxH * 100 > coreH * 50 ||
                     (obPxW * obPxH) * 100 > (coreW * coreH) * 28
-                if (isPxOversize) {
+                if (isPxOversize || (!allowSilhouette && allowOversizeNatural)) {
                     val quantTolPxX = max(1, widthPx / 1000)
                     val quantTolPxY = max(1, heightPx / 1000)
                     if (ob[0] < coreNorm[0] || ob[2] > coreNorm[2] ||
@@ -3987,7 +3799,7 @@ object LocalScreenOcrCapture {
                 }
                 val minOutsidePct = if (allowSilhouette || allowOversizeNatural) 65 else 35
                 val minOutsideHits = if (allowSilhouette) 12 else 10
-                val outsideFillFail = if (allowOversizeNatural && isPxOversize) {
+                val outsideFillFail = if (allowOversizeNatural) {
                     outsideOcrTotal > 0 && outsideOcrNonCanvas * 100 < outsideOcrTotal * 65
                 } else {
                     outsideOcrTotal == 0 || outsideOcrNonCanvas < max(minOutsideHits, (outsideOcrTotal * minOutsidePct) / 100)

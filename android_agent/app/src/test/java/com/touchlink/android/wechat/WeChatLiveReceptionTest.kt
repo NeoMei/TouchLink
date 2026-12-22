@@ -9127,4 +9127,573 @@ class WeChatLiveReceptionTest {
             assertEquals(0, stepRes.newlyQueuedCount)
         }
     }
+
+    @Test
+    fun testDominantBackgroundDispersedRichAvatarProofAndStrictRejections() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_av_dom_01",
+            contactTitle = "主色散布细节客户",
+            contactWechatId = "wxid_cust_av_dom_1",
+            verificationId = "cv_av_dom_1",
+            subscriptionId = "sub_av_dom_1",
+            baseTimeMs = 1_767_230_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 998, nowMs = 1_767_230_001_000L)
+        val canvas = 0xFFEDEDED.toInt()
+        val inputRgb = 0xFFF7F7F7.toInt()
+        val dividerGray = 0xFFD9D9D9.toInt()
+        val textGray = 0xFF888888.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+
+        fun mkRgb(r: Int, g: Int, b: Int): Int =
+            (0xFF shl 24) or ((r.coerceIn(0, 255) and 0xFF) shl 16) or ((g.coerceIn(0, 255) and 0xFF) shl 8) or (b.coerceIn(0, 255) and 0xFF)
+
+        fun glyphStrokePixel(px: Int, py: Int, rx: Int, ry: Int, rw: Int, rh: Int): Boolean {
+            if (px !in rx until (rx + rw) || py !in ry until (ry + rh)) return false
+            val gx = px - rx
+            val gy = py - ry
+            if (gx % 24 >= 16) return false
+            return (gy in 4 until (rh - 4)) && ((gx % 6 < 3) || (gy % 10 < 3))
+        }
+
+        fun inRoundedSquare(px: Int, py: Int, l: Int, t: Int, r: Int, b: Int, radius: Int): Boolean {
+            if (px !in l..r || py !in t..b) return false
+            if (radius <= 0) return true
+            val dx = when {
+                px < l + radius -> (l + radius) - px
+                px > r - radius -> px - (r - radius)
+                else -> 0
+            }
+            val dy = when {
+                py < t + radius -> (t + radius) - py
+                py > b - radius -> py - (b - radius)
+                else -> 0
+            }
+            if (dx == 0 || dy == 0) return true
+            return dx * dx + dy * dy <= radius * radius
+        }
+
+        // Textured dominant backdrop (within one dominant cluster rgbDist <= 20, yet natural micro texture so flatCount <= 20).
+        fun dominantBackdropRgb(sx: Double, sy: Double, hash: Int, baseR: Int, baseG: Int, baseB: Int): Int {
+            val nr = ((hash and 3) - 1)
+            val ng = (((hash shr 2) and 3) - 1)
+            val nb = (((hash shr 4) and 3) - 1)
+            val wave = 2.0 * kotlin.math.sin(sx * 0.28 + sy * 0.19) + 1.5 * kotlin.math.cos(sx * 0.15 - sy * 0.26)
+            return mkRgb((baseR + wave + nr).toInt(), (baseG + wave * 0.8 + ng).toInt(), (baseB - wave * 0.6 + nb).toInt())
+        }
+
+        // Positive 1: Large dominant cool-blue backdrop (~58-68%) + spatially dispersed portrait & foliage/blossom details across 4 quadrants
+        fun dominantDispersedPortraitRgb(dx: Int, dy: Int, size: Int): Int {
+            val sx = (dx * 109.0) / size.coerceAtLeast(1)
+            val sy = (dy * 109.0) / size.coerceAtLeast(1)
+            val hash = ((dx * 73 + dy * 139) xor (dx * 19 - dy * 47))
+            val nr = ((hash and 7) - 3)
+            val ng = (((hash shr 3) and 7) - 3)
+            val nb = (((hash shr 6) and 7) - 3)
+
+            // Center subject: face + hair + shoulders
+            val dFace = kotlin.math.hypot((sx - 54.0) * 1.15, (sy - 50.0) * 0.95)
+            if (dFace < 16.0) {
+                if (sy < 43.0 + 2.0 * kotlin.math.sin(sx * 0.3)) {
+                    return mkRgb((46 + 6 * kotlin.math.sin(sx * 0.3) + nr).toInt(), 34 + ng, 30 + nb)
+                }
+                if (kotlin.math.hypot(sx - 48.0, sy - 49.0) < 3.0 || kotlin.math.hypot(sx - 60.0, sy - 49.0) < 3.0) {
+                    return mkRgb(28 + nr, 24 + ng, 26 + nb)
+                }
+                return mkRgb((224 - dFace * 1.0 + nr).toInt(), (176 - dFace * 0.9 + ng).toInt(), (148 - dFace * 0.8 + nb).toInt())
+            }
+            if (sy > 70.0 && kotlin.math.abs(sx - 54.0) < 28.0) {
+                return mkRgb((44 + 4 * kotlin.math.sin(sx * 0.25) + nr).toInt(), (86 + 3 * kotlin.math.cos(sy * 0.2) + ng).toInt(), (132 + 4 * kotlin.math.sin(sx * 0.18) + nb).toInt())
+            }
+            // Dispersed outer-quadrant rich botanical / ornament accents (Q0, Q1, Q2, Q3 outer regions)
+            val dLeafQ0 = kotlin.math.hypot(sx - 20.0, sy - 20.0)
+            if (dLeafQ0 < 10.5) {
+                return if (sx + sy < 38.0) {
+                    mkRgb((64 + dLeafQ0 * 2.0 + nr).toInt(), (138 - dLeafQ0 * 1.5 + ng).toInt(), (72 + nb).toInt())
+                } else {
+                    mkRgb((232 - dLeafQ0 * 1.8 + nr).toInt(), (122 + dLeafQ0 * 1.5 + ng).toInt(), (78 + nb).toInt())
+                }
+            }
+            val dAccentQ1 = kotlin.math.hypot(sx - 89.0, sy - 22.0)
+            if (dAccentQ1 < 10.5) {
+                return if (sx > 88.0) {
+                    mkRgb((235 - dAccentQ1 * 1.5 + nr).toInt(), (182 - dAccentQ1 * 1.2 + ng).toInt(), (68 + nb).toInt())
+                } else {
+                    mkRgb((132 + dAccentQ1 * 1.4 + nr).toInt(), (92 + ng).toInt(), (168 - dAccentQ1 * 1.2 + nb).toInt())
+                }
+            }
+            val dAccentQ2 = kotlin.math.hypot(sx - 18.0, sy - 86.0)
+            if (dAccentQ2 < 10.5) {
+                return if (sy < 85.0) {
+                    mkRgb((52 + nr).toInt(), (152 - dAccentQ2 * 1.8 + ng).toInt(), (142 + dAccentQ2 + nb).toInt())
+                } else {
+                    mkRgb((204 - dAccentQ2 * 1.6 + nr).toInt(), (82 + dAccentQ2 * 1.2 + ng).toInt(), (108 + nb).toInt())
+                }
+            }
+            val dAccentQ3 = kotlin.math.hypot(sx - 88.0, sy - 86.0)
+            if (dAccentQ3 < 10.5) {
+                return if (sx < 87.0) {
+                    mkRgb((188 - dAccentQ3 * 1.4 + nr).toInt(), (108 + dAccentQ3 * 1.5 + ng).toInt(), (56 + nb).toInt())
+                } else {
+                    mkRgb((88 + nr).toInt(), (142 - dAccentQ3 * 1.5 + ng).toInt(), (192 - dAccentQ3 * 1.0 + nb).toInt())
+                }
+            }
+            return dominantBackdropRgb(sx, sy, hash, 208, 222, 236)
+        }
+
+        // Positive 2: Warm amber-cream dominant backdrop (~68-74%) + dispersed multi-tone scene details
+        // (pushes both 12x12 dominantClusterPct > 55 and 36-sample secondary top1 > 16 / top2 > 24)
+        fun dominantDispersedWarmSceneRgb(dx: Int, dy: Int, size: Int): Int {
+            val sx = (dx * 109.0) / size.coerceAtLeast(1)
+            val sy = (dy * 109.0) / size.coerceAtLeast(1)
+            val hash = ((dx * 89 + dy * 151) xor (dx * 23 - dy * 53))
+            val nr = ((hash and 3) - 1)
+            val ng = (((hash shr 2) and 3) - 1)
+            val nb = (((hash shr 4) and 3) - 1)
+            return when {
+                kotlin.math.hypot(sx - 20.0, sy - 22.0) < 13.0 ->
+                    mkRgb((198 + 18 * kotlin.math.sin(sx * 0.25) + nr).toInt(), (72 + 12 * kotlin.math.cos(sy * 0.2) + ng).toInt(), (82 + nb).toInt())
+                kotlin.math.hypot(sx - 88.0, sy - 22.0) < 13.0 ->
+                    mkRgb((48 + nr).toInt(), (128 + 15 * kotlin.math.sin(sy * 0.25) + ng).toInt(), (138 + 15 * kotlin.math.cos(sx * 0.2) + nb).toInt())
+                kotlin.math.hypot(sx - 22.0, sy - 86.0) < 13.0 ->
+                    mkRgb((64 + 14 * kotlin.math.cos(sx * 0.2) + nr).toInt(), (142 + ng).toInt(), (78 + 12 * kotlin.math.sin(sy * 0.25) + nb).toInt())
+                kotlin.math.hypot(sx - 88.0, sy - 86.0) < 13.0 ->
+                    mkRgb((94 + nr).toInt(), (76 + 14 * kotlin.math.sin(sx * 0.2) + ng).toInt(), (166 + 14 * kotlin.math.cos(sy * 0.2) + nb).toInt())
+                kotlin.math.hypot(sx - 54.0, sy - 54.0) < 15.5 ->
+                    mkRgb((42 + 12 * kotlin.math.sin(sx * 0.3) + nr).toInt(), (66 + 14 * kotlin.math.cos(sy * 0.3) + ng).toInt(), (112 + nb).toInt())
+                else -> dominantBackdropRgb(sx, sy, hash, 232, 214, 192)
+            }
+        }
+
+        // Negative: Central-only detail patch (dominant backdrop everywhere outside central circle)
+        fun centralDetailOnlyRgb(dx: Int, dy: Int, size: Int, radiusPct: Double): Int {
+            val sx = (dx * 109.0) / size.coerceAtLeast(1)
+            val sy = (dy * 109.0) / size.coerceAtLeast(1)
+            val hash = ((dx * 73 + dy * 139) xor (dx * 19 - dy * 47))
+            val nr = ((hash and 7) - 3)
+            val ng = (((hash shr 3) and 7) - 3)
+            val nb = (((hash shr 6) and 7) - 3)
+            val dCenter = kotlin.math.hypot(sx - 54.5, sy - 54.5)
+            val maxR = (109.0 * radiusPct) / 100.0
+            if (dCenter <= maxR) {
+                return when {
+                    dCenter < maxR * 0.35 -> mkRgb((212 - dCenter + nr).toInt(), (88 + dCenter + ng).toInt(), (96 + nb).toInt())
+                    sx < 54.5 && sy < 54.5 -> mkRgb((58 + nr).toInt(), (138 + 18 * kotlin.math.sin(sx * 0.3) + ng).toInt(), (84 + nb).toInt())
+                    sx >= 54.5 && sy < 54.5 -> mkRgb((224 + nr).toInt(), (168 + 16 * kotlin.math.cos(sy * 0.3) + ng).toInt(), (72 + nb).toInt())
+                    sx < 54.5 -> mkRgb((72 + nr).toInt(), (122 + ng).toInt(), (186 + 16 * kotlin.math.sin(sy * 0.3) + nb).toInt())
+                    else -> mkRgb((146 + nr).toInt(), (82 + ng).toInt(), (168 + 16 * kotlin.math.cos(sx * 0.3) + nb).toInt())
+                }
+            }
+            return dominantBackdropRgb(sx, sy, hash, 208, 222, 236)
+        }
+
+        fun buildScenePixels(
+            widthPx: Int = 1080,
+            heightPx: Int = 2400,
+            shiftUpPx: Int = 0,
+            avatarFillMode: String = "dominant_dispersed_portrait",
+            roundedAvatar: Boolean = true,
+            dirtyOuterRing: Boolean = false,
+            brokenTopEdge: Boolean = false,
+            detachedLeftLine: Boolean = false,
+            detachedRightLine: Boolean = false,
+            newMsgAvatar: SyntheticRect? = null,
+            newMsgBubble: SyntheticRect? = null,
+        ): (Int, Int) -> Int {
+            val scaleX = widthPx / 1080.0
+            val scaleY = heightPx / 2400.0
+            val avL = (32 * scaleX).toInt()
+            val avSize = (109 * scaleX).toInt()
+            val avR = avL + avSize - 1
+            val avT = (1512 * scaleY).toInt() - shiftUpPx
+            val avB = avT + avSize - 1
+            val cornerR = if (roundedAvatar) maxOf(6, (avSize * 13) / 100) else 0
+            val mdL = (171 * scaleX).toInt()
+            val mdR = (470 * scaleX).toInt()
+            val mdT = avT
+            val mdB = (2050 * scaleY).toInt() - shiftUpPx
+            val trX = (384 * scaleX).toInt()
+            val trW = (310 * scaleX).toInt()
+            val trY = (2096 * scaleY).toInt() - shiftUpPx
+            val trH = maxOf(20, (37 * scaleY).toInt())
+            val inputTopPx = (2200 * scaleY).toInt()
+            val noisePal = intArrayOf(
+                0xFFE63946.toInt(), 0xFF2A9D8F.toInt(), 0xFFE9C46A.toInt(),
+                0xFF264653.toInt(), 0xFFF4A261.toInt(), 0xFF8338EC.toInt(),
+            )
+            return { px, py ->
+                val dx = px - avL
+                val dy = py - avT
+                val sx = (dx * 109.0) / avSize.coerceAtLeast(1)
+                val sy = (dy * 109.0) / avSize.coerceAtLeast(1)
+                val hash = ((dx * 73 + dy * 139) xor (dx * 19 - dy * 47))
+                when {
+                    py in (inputTopPx - 4) until inputTopPx -> dividerGray
+                    py >= inputTopPx -> inputRgb
+                    detachedLeftLine && dx in -5..-3 && dy in 25..75 -> 0xFF1F2937.toInt()
+                    detachedRightLine && dx in 111..113 && dy in 25..75 -> 0xFF1F2937.toInt()
+                    dirtyOuterRing && px in (avR + 3)..(avR + 5) && py in (avT + 30)..(avT + 42) -> 0xFF1F2937.toInt()
+                    brokenTopEdge && py in avT..(avT + 2) && px in (avL + avSize / 3)..(avL + (avSize * 2) / 3) -> canvas
+                    inRoundedSquare(px, py, avL, avT, avR, avB, cornerR) -> when (avatarFillMode) {
+                        "dominant_dispersed_portrait" -> dominantDispersedPortraitRgb(dx, dy, avSize)
+                        "dominant_dispersed_warm_scene" -> dominantDispersedWarmSceneRgb(dx, dy, avSize)
+                        "central_detail_only" -> centralDetailOnlyRgb(dx, dy, avSize, radiusPct = 24.0)
+                        "central_detail_large_62pct" -> centralDetailOnlyRgb(dx, dy, avSize, radiusPct = 31.0)
+                        "dominant_plus_salt_pepper_noise" -> {
+                            val pick = ((dx * 97 + dy * 193) xor (dx * 37 + dy * 11)) and 31
+                            if (pick < 9) noisePal[(pick + dx + dy) % noisePal.size] else dominantBackdropRgb(sx, sy, hash, 208, 222, 236)
+                        }
+                        "dominant_plus_jitter_noise" -> {
+                            val h = (((dx * 73856093) xor (dy * 19349663)) * 0x45d9f3b)
+                            val jr = ((h ushr 2) and 63) - 31
+                            val jg = ((h ushr 10) and 63) - 31
+                            val jb = ((h ushr 18) and 63) - 31
+                            mkRgb(180 + jr, 196 + jg, 214 + jb)
+                        }
+                        "dominant_plus_mild_jitter_noise" -> {
+                            val h = (((dx * 73856093) xor (dy * 19349663)) * 0x45d9f3b)
+                            val jr = ((h ushr 2) and 31) - 15
+                            val jg = ((h ushr 10) and 31) - 15
+                            val jb = ((h ushr 18) and 31) - 15
+                            mkRgb(180 + jr, 196 + jg, 214 + jb)
+                        }
+                        "dominant_diagonal_periodic" -> {
+                            val u = (dx + dy).mod(14)
+                            val v = (dx - dy).mod(14)
+                            when {
+                                u < 3 && v < 3 -> 0xFFE63946.toInt()
+                                u < 3 -> 0xFF2A9D8F.toInt()
+                                v < 3 -> 0xFFF4A261.toInt()
+                                else -> dominantBackdropRgb(sx, sy, hash, 208, 222, 236)
+                            }
+                        }
+                        "dominant_slanted_periodic" -> {
+                            when ((2 * dx + dy).mod(12)) {
+                                in 0..1 -> 0xFFD62828.toInt()
+                                in 2..3 -> 0xFF2A9D8F.toInt()
+                                in 4..5 -> 0xFFE9C46A.toInt()
+                                else -> dominantBackdropRgb(sx, sy, hash, 208, 222, 236)
+                            }
+                        }
+                        "dominant_color_blocks" -> when {
+                            dx in 14..32 && dy in 14..32 -> 0xFFE63946.toInt()
+                            dx in 76..94 && dy in 14..32 -> 0xFF2A9D8F.toInt()
+                            dx in 14..32 && dy in 76..94 -> 0xFFF4A261.toInt()
+                            dx in 76..94 && dy in 76..94 -> 0xFF6D28D9.toInt()
+                            dx in 44..64 && dy in 44..64 -> 0xFF1D4ED8.toInt()
+                            else -> dominantBackdropRgb(sx, sy, hash, 208, 222, 236)
+                        }
+                        "dominant_two_tone_glyphs" -> {
+                            val stroke = (kotlin.math.abs(dx - 24) <= 3 && dy in 16..42) ||
+                                (kotlin.math.abs(dy - 28) <= 3 && dx in 14..34) ||
+                                (kotlin.math.abs(dx - 84) <= 3 && dy in 16..42) ||
+                                (kotlin.math.abs(dy - 28) <= 3 && dx in 74..94) ||
+                                (kotlin.math.abs(dx - 24) <= 3 && dy in 68..94) ||
+                                (kotlin.math.abs(dy - 82) <= 3 && dx in 14..34) ||
+                                (kotlin.math.abs(dx - 84) <= 3 && dy in 68..94) ||
+                                (kotlin.math.abs(dy - 82) <= 3 && dx in 74..94)
+                            if (stroke) 0xFF1E293B.toInt() else dominantBackdropRgb(sx, sy, hash, 208, 222, 236)
+                        }
+                        "dominant_multicolor_glyphs" -> when {
+                            kotlin.math.abs(dx - 24) <= 3 && dy in 14..42 -> 0xFFD62828.toInt()
+                            kotlin.math.abs(dy - 28) <= 3 && dx in 72..96 -> 0xFF003049.toInt()
+                            kotlin.math.abs(dx - 24) <= 3 && dy in 66..94 -> 0xFF2A9D8F.toInt()
+                            kotlin.math.abs(dy - 80) <= 3 && dx in 72..96 -> 0xFFF77F00.toInt()
+                            kotlin.math.abs(dx - 54) <= 3 && dy in 40..68 -> 0xFF6D28D9.toInt()
+                            else -> dominantBackdropRgb(sx, sy, hash, 208, 222, 236)
+                        }
+                        "half_solid_half_dispersed" -> {
+                            if (dy < avSize / 2) 0xFF3A7BD5.toInt() else dominantDispersedPortraitRgb(dx, dy, avSize)
+                        }
+                        "grad_plus_dispersed_text" -> when {
+                            kotlin.math.abs(dx - 24) <= 3 && dy in 16..42 -> 0xFFD62828.toInt()
+                            kotlin.math.abs(dy - 28) <= 3 && dx in 72..96 -> 0xFF003049.toInt()
+                            kotlin.math.abs(dx - 24) <= 3 && dy in 68..94 -> 0xFF2A9D8F.toInt()
+                            kotlin.math.abs(dy - 82) <= 3 && dx in 72..96 -> 0xFFF77F00.toInt()
+                            else -> mkRgb(35 + dx * 2, 85 + (dy * 3) / 2, 220 - dx)
+                        }
+                        else -> 0xFF3A7BD5.toInt()
+                    }
+                    px in mdL..mdR && py in mdT..mdB ->
+                        if ((px - mdL) % 24 < 12) mediaFill else mediaStripe
+                    newMsgAvatar != null && newMsgAvatar.contains(px, py) -> newMsgAvatar.colorAt(px, py)
+                    newMsgBubble != null && newMsgBubble.contains(px, py) -> newMsgBubble.colorAt(px, py)
+                    glyphStrokePixel(px, py, trX, trY, trW, trH) -> textGray
+                    else -> canvas
+                }
+            }
+        }
+
+        val trailingText = "长按图片可保存"
+        val baseBlocks = listOf(
+            OcrLineBlock("主色散布细节客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧消息模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock(trailingText, intArrayOf(356, 873, 642, 889), confidence = 0.93f),
+        )
+        val fullAvatarBoxHigh = OcrLineBlock("微", intArrayOf(29, 630, 130, 675), confidence = 0.94f)
+        val nearAvatarBoxLow = OcrLineBlock("晴", intArrayOf(30, 631, 128, 674), confidence = 0.48f)
+        val nearMidAvatarBox = OcrLineBlock("云", intArrayOf(30, 632, 94, 664), confidence = 0.91f)
+
+        // 1. Positive E2E: dominant-backdrop + spatially-dispersed rich details MUST fail the 4 Branch-A thresholds
+        // yet pass the independent strict Branch-B proof + secondary sample check + dual-frame polling + scroll delivery.
+        for ((label, mode, avBlk) in listOf(
+            Triple("portrait_full", "dominant_dispersed_portrait", fullAvatarBoxHigh),
+            Triple("portrait_near", "dominant_dispersed_portrait", nearAvatarBoxLow),
+            Triple("portrait_near_mid", "dominant_dispersed_portrait", nearMidAvatarBox),
+            Triple("warm_scene_full", "dominant_dispersed_warm_scene", fullAvatarBoxHigh),
+        )) {
+            val sampled = recognizeSyntheticChatFrame(
+                blocks = baseBlocks + avBlk,
+                widthPx = 1080,
+                heightPx = 2400,
+                pixelReader = buildScenePixels(avatarFillMode = mode),
+            )
+            val obsDet = sampled.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
+            assertNotNull(label, obsDet)
+            assertEquals(label, HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, obsDet!!.status)
+            val proof = obsDet.avatarSilhouetteProof!!
+            assertFalse("$label expected Branch A to remain strict and reject", proof.hasOversizeNaturalTextureProofFields())
+            assertFalse(
+                "$label expected 36-sample balanced check to reject high-dominant sample distribution",
+                AvatarNaturalTextureAnalyzer.hasValidBalancedSamples(obsDet.avatarInnerSamples),
+            )
+            assertTrue(
+                "$label expected dominant/top2/texTop1/texTop2 to exceed Branch A limits: " +
+                    "dom=${proof.fullGridDominantClusterPct} top2=${proof.fullGridTopTwoClustersPct} " +
+                    "tex1=${proof.fullGridTextureTopOnePct} tex2=${proof.fullGridTextureTopTwoPct}",
+                proof.fullGridDominantClusterPct > 42 &&
+                    proof.fullGridTopTwoClustersPct > 65 &&
+                    proof.fullGridTextureTopOnePct > 32 &&
+                    proof.fullGridTextureTopTwoPct > 50,
+            )
+            assertTrue(label, proof.dominantDispersedProof?.isValid(proof) == true)
+            assertTrue(label, obsDet.hasValidOversizeNaturalAvatarSilhouetteProof())
+            assertTrue(label, obsDet.hasValidRoundedAvatarSilhouetteProof())
+
+            val eng = WeChatLiveReceptionEngine()
+            val baseRes = eng.enableFromOcr(
+                sampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.ACTIVE, baseRes.status)
+            assertEquals(label, 0, baseRes.newlyQueuedCount)
+
+            val stationary = eng.stepFromOcr(
+                sampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_000L, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.ACTIVE, stationary.status)
+
+            val shiftUpPx = 240
+            val shiftNorm = (shiftUpPx * 1000) / 2400
+            val stepBlocks = listOf(
+                OcrLineBlock("主色散布细节客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧消息模糊", intArrayOf(500, 350 - shiftNorm, 845, 395 - shiftNorm), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560 - shiftNorm, 560, 595 - shiftNorm), confidence = 0.96f),
+                avBlk.copy(boundsNorm = intArrayOf(avBlk.boundsNorm[0], avBlk.boundsNorm[1] - shiftNorm, avBlk.boundsNorm[2], avBlk.boundsNorm[3] - shiftNorm)),
+                OcrLineBlock(trailingText, intArrayOf(356, 873 - shiftNorm, 642, 889 - shiftNorm), confidence = 0.93f),
+                OcrLineBlock("报价发一下", intArrayOf(180, 845, 520, 875), confidence = 0.96f),
+            )
+            val stepSampled = recognizeSyntheticChatFrame(
+                blocks = stepBlocks,
+                widthPx = 1080,
+                heightPx = 2400,
+                pixelReader = buildScenePixels(
+                    shiftUpPx = shiftUpPx,
+                    avatarFillMode = mode,
+                    newMsgAvatar = SyntheticRect(32, 2000, 109, 109, 0xFF3A7BD5.toInt(), 0xFF2B5EA8.toInt()),
+                    newMsgBubble = SyntheticRect(171, 2000, 420, 120, 0xFFFFFFFF.toInt()),
+                ),
+            )
+            val stepRes = eng.stepFromOcr(
+                stepSampled, obs.copy(nowMs = obs.nowMs + 2_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 2_000L, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.ACTIVE, stepRes.status)
+            assertEquals(label, 1, stepRes.newlyQueuedCount)
+            assertEquals(label, "报价发一下", eng.peekNextPending()?.contentText)
+
+            val backfillRes = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = sampled,
+                targetCustomerName = "主色散布细节客户",
+                guardDecision = guardDec,
+                expectedWechatId = "wxid_cs_av_dom_01",
+            )
+            assertFalse(label, backfillRes.ok)
+        }
+
+        // 1b. Different resolution (720x1600) + frame 2 without avatar OCR stays ACTIVE
+        run {
+            val fullBox720 = OcrLineBlock("微", intArrayOf(29, 630, 129, 675), confidence = 0.94f)
+            val sampled720 = recognizeSyntheticChatFrame(
+                blocks = baseBlocks + fullBox720,
+                widthPx = 720,
+                heightPx = 1600,
+                pixelReader = buildScenePixels(widthPx = 720, heightPx = 1600, avatarFillMode = "dominant_dispersed_portrait"),
+            )
+            val eng720 = WeChatLiveReceptionEngine()
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                eng720.enableFromOcr(
+                    sampled720, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val stepNoBox720 = recognizeSyntheticChatFrame(
+                blocks = baseBlocks,
+                widthPx = 720,
+                heightPx = 1600,
+                pixelReader = buildScenePixels(widthPx = 720, heightPx = 1600, avatarFillMode = "dominant_dispersed_portrait"),
+            )
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                eng720.stepFromOcr(
+                    stepNoBox720, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_000L, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+        }
+
+        // 2. Strict negative rejections: central-only detail, noise, diagonal/slanted periodic, color blocks, glyphs, half-solid, grad+text
+        fun assertDomReject(
+            label: String,
+            extraBlocks: List<OcrLineBlock>,
+            pixels: (Int, Int) -> Int,
+            expectedReason: MediaProbeRejectReason? = null,
+        ) {
+            val sampled = recognizeSyntheticChatFrame(
+                blocks = baseBlocks + extraBlocks,
+                widthPx = 1080,
+                heightPx = 2400,
+                pixelReader = pixels,
+            )
+            val eng = WeChatLiveReceptionEngine()
+            val res = eng.enableFromOcr(
+                sampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.IDLE, res.status)
+            assertEquals(label, 0, res.newlyQueuedCount)
+            assertEquals(label, 0, eng.getPendingCount())
+            if (com.touchlink.android.BuildConfig.DEBUG && expectedReason != null) {
+                assertTrue(
+                    "$label expected ${expectedReason.name} got ${res.mediaBoundaryProbeDiag}",
+                    res.mediaBoundaryProbeDiag.contains("reason=${expectedReason.name}"),
+                )
+            }
+        }
+
+        for (badMode in listOf(
+            "central_detail_only",
+            "central_detail_large_62pct",
+            "dominant_plus_salt_pepper_noise",
+            "dominant_plus_jitter_noise",
+            "dominant_plus_mild_jitter_noise",
+            "dominant_diagonal_periodic",
+            "dominant_slanted_periodic",
+            "dominant_color_blocks",
+            "dominant_two_tone_glyphs",
+            "dominant_multicolor_glyphs",
+            "half_solid_half_dispersed",
+            "grad_plus_dispersed_text",
+        )) {
+            assertDomReject(
+                "dom_neg_$badMode",
+                listOf(fullAvatarBoxHigh),
+                buildScenePixels(avatarFillMode = badMode),
+                MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LOW_TEXTURE,
+            )
+        }
+
+        // Strict containment 1-norm cross-out + strong isolation checks on dominant_dispersed_portrait
+        assertDomReject("dom_cross_left_1norm", listOf(OcrLineBlock("微", intArrayOf(28, 630, 130, 675), confidence = 0.94f)), buildScenePixels(), MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
+        assertDomReject("dom_cross_right_1norm", listOf(OcrLineBlock("微", intArrayOf(29, 630, 131, 675), confidence = 0.94f)), buildScenePixels(), MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
+        assertDomReject("dom_cross_top_1norm", listOf(OcrLineBlock("微", intArrayOf(29, 629, 130, 675), confidence = 0.94f)), buildScenePixels(), MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
+        assertDomReject("dom_cross_bot_1norm", listOf(OcrLineBlock("微", intArrayOf(29, 630, 130, 676), confidence = 0.94f)), buildScenePixels(), MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
+        assertDomReject("dom_sharp_rect", listOf(fullAvatarBoxHigh), buildScenePixels(roundedAvatar = false), MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE)
+        assertDomReject("dom_dirty_ring", listOf(fullAvatarBoxHigh), buildScenePixels(dirtyOuterRing = true), MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE)
+        assertDomReject("dom_broken_edge", listOf(fullAvatarBoxHigh), buildScenePixels(brokenTopEdge = true), MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE)
+        assertDomReject("dom_detached_left", listOf(fullAvatarBoxHigh), buildScenePixels(detachedLeftLine = true), MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
+        assertDomReject("dom_detached_right", listOf(fullAvatarBoxHigh), buildScenePixels(detachedRightLine = true), MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE)
+
+        // Secondary sample defense-in-depth: valid dominantDispersedProof paired with forged central-only / two-tone / linear / checker samples MUST reject
+        run {
+            val validObs = recognizeSyntheticChatFrame(
+                blocks = baseBlocks + fullAvatarBoxHigh,
+                widthPx = 1080,
+                heightPx = 2400,
+                pixelReader = buildScenePixels(avatarFillMode = "dominant_dispersed_portrait"),
+            ).firstNotNullOf { it.historyMediaBoundaryObservation }
+
+            val centralSamples = IntArray(48) { idx ->
+                if (idx < 36) {
+                    val ix = idx % 6
+                    val iy = idx / 6
+                    if (ix in 2..3 && iy in 2..3) {
+                        intArrayOf(0xFFE63946.toInt(), 0xFF2A9D8F.toInt(), 0xFFF4A261.toInt(), 0xFF6D28D9.toInt())[(ix - 2) * 2 + (iy - 2)]
+                    } else {
+                        0xFFD0DEE8.toInt()
+                    }
+                } else 0xFFD0DEE8.toInt()
+            }
+            val twoToneSamples = IntArray(48) { idx ->
+                if (idx < 36 && (idx % 3 == 0)) 0xFF1E293B.toInt() else 0xFFD0DEE8.toInt()
+            }
+            for (forgedSamples in listOf(centralSamples, twoToneSamples)) {
+                val forgedObs = validObs.copy(avatarInnerSamples = forgedSamples)
+                val forgedBlocks = baseBlocks.mapIndexed { i, b ->
+                    if (i == 0) b.copy(historyMediaBoundaryObservation = forgedObs) else b
+                } + fullAvatarBoxHigh
+                val eng = WeChatLiveReceptionEngine()
+                assertEquals(
+                    LiveReceptionStatus.IDLE,
+                    eng.enableFromOcr(
+                        forgedBlocks, obs, guardDec, custSess,
+                        wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                    ).status,
+                )
+            }
+        }
+
+        // Cross-frame polling: if frame 2 degrades to central-only / noise / diagonal periodic / glyphs / half-solid / sharp rect -> PAUSED LIVE_ANCHOR_LOST
+        for (badPixels in listOf(
+            buildScenePixels(avatarFillMode = "central_detail_only"),
+            buildScenePixels(avatarFillMode = "dominant_plus_salt_pepper_noise"),
+            buildScenePixels(avatarFillMode = "dominant_diagonal_periodic"),
+            buildScenePixels(avatarFillMode = "dominant_multicolor_glyphs"),
+            buildScenePixels(avatarFillMode = "half_solid_half_dispersed"),
+            buildScenePixels(roundedAvatar = false),
+        )) {
+            val goodBase = recognizeSyntheticChatFrame(
+                blocks = baseBlocks + fullAvatarBoxHigh,
+                widthPx = 1080,
+                heightPx = 2400,
+                pixelReader = buildScenePixels(avatarFillMode = "dominant_dispersed_portrait"),
+            )
+            val eng = WeChatLiveReceptionEngine()
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                eng.enableFromOcr(
+                    goodBase, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val badStep = recognizeSyntheticChatFrame(
+                blocks = baseBlocks + fullAvatarBoxHigh,
+                widthPx = 1080,
+                heightPx = 2400,
+                pixelReader = badPixels,
+            )
+            val stepRes = eng.stepFromOcr(
+                badStep, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_000L, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.PAUSED, stepRes.status)
+            assertEquals("LIVE_ANCHOR_LOST", stepRes.errorCode)
+            assertEquals(0, stepRes.newlyQueuedCount)
+        }
+    }
 }

@@ -177,24 +177,33 @@ data class AvatarSilhouetteProof(
     val fullGridTextureTopOnePct: Int = 100,
     val fullGridTextureTopTwoPct: Int = 100,
     val fullGridMaxPeriodicMatchPct: Int = 100,
+    val dominantDispersedProof: AvatarDominantDispersedTextureProof? = null,
 ) {
-    internal fun hasOversizeNaturalTextureProofFields(): Boolean =
+    internal fun hasBaseOversizeNaturalTextureFields(): Boolean =
         fullGridSampleCount >= 144 &&
             fullGridNonCanvasPct >= 75 &&
             fullGridMinQuadrantNonCanvasPct >= 50 &&
             fullGridActiveMultiToneQuadrants >= 3 &&
             fullGridClusterCount >= 8 &&
             fullGridSignificantClusterCount >= 5 &&
-            fullGridDominantClusterPct <= 42 &&
-            fullGridTopTwoClustersPct <= 65 &&
             fullGridOpponentColorSpan >= 48 &&
             fullGridFlatCount <= 20 &&
             (fullGridFlatCount + fullGridSmoothLinearCount) <= 64 &&
             fullGridNonLinearTextureCount >= 36 &&
             fullGridTextureClusterCount >= 10 &&
+            (dominantDispersedProof == null || dominantDispersedProof.hasSmoothMacroTexture())
+
+    internal fun hasOversizeNaturalTextureProofFields(): Boolean =
+        hasBaseOversizeNaturalTextureFields() &&
+            fullGridDominantClusterPct <= 42 &&
+            fullGridTopTwoClustersPct <= 65 &&
             fullGridTextureTopOnePct <= 32 &&
             fullGridTextureTopTwoPct <= 50 &&
             fullGridMaxPeriodicMatchPct <= 68
+
+    internal fun hasAnyOversizeNaturalTextureProofFields(): Boolean =
+        hasOversizeNaturalTextureProofFields() ||
+            (dominantDispersedProof?.isValid(this) == true)
 }
 
 data class HistoryMediaBoundaryObservation(
@@ -280,72 +289,12 @@ data class HistoryMediaBoundaryObservation(
     internal fun hasValidOversizeNaturalAvatarSilhouetteProof(): Boolean {
         val proof = avatarSilhouetteProof ?: return false
         if (!hasValidBaseRoundedSilhouetteGeometry(proof)) return false
-        if (!proof.hasOversizeNaturalTextureProofFields()) return false
-
-        // Independent check on captured 36 interior pixel samples so a forged proof cannot bypass solid/checkerboard avatars.
-        val sampleCenters = ArrayList<Int>(16)
-        val sampleCounts = ArrayList<Int>(16)
-        var minRG = 255
-        var maxRG = -255
-        var minGB = 255
-        var maxGB = -255
-        var minRB = 255
-        var maxRB = -255
-        for (i in 0 until 36) {
-            val rgb = avatarInnerSamples[i]
-            val r = (rgb shr 16) and 0xFF
-            val g = (rgb shr 8) and 0xFF
-            val b = rgb and 0xFF
-            minRG = minOf(minRG, r - g)
-            maxRG = maxOf(maxRG, r - g)
-            minGB = minOf(minGB, g - b)
-            maxGB = maxOf(maxGB, g - b)
-            minRB = minOf(minRB, r - b)
-            maxRB = maxOf(maxRB, r - b)
-            var matched = -1
-            for (ci in sampleCenters.indices) {
-                val c = sampleCenters[ci]
-                val dist = abs(r - ((c shr 16) and 0xFF)) +
-                    abs(g - ((c shr 8) and 0xFF)) +
-                    abs(b - (c and 0xFF))
-                if (dist <= 20) {
-                    matched = ci
-                    break
-                }
-            }
-            if (matched >= 0) {
-                sampleCounts[matched] = sampleCounts[matched] + 1
-            } else {
-                sampleCenters.add(rgb)
-                sampleCounts.add(1)
-            }
-        }
-        val oppSpan = (maxRG - minRG) + (maxGB - minGB) + (maxRB - minRB)
-        val sortedCounts = sampleCounts.sortedDescending()
-        val top1 = sortedCounts.getOrElse(0) { 36 }
-        val top2 = top1 + sortedCounts.getOrElse(1) { 0 }
-        var innerLapHits = 0
-        for (iy in 1..4) {
-            for (ix in 1..4) {
-                val c = avatarInnerSamples[iy * 6 + ix]
-                val cL = avatarInnerSamples[iy * 6 + (ix - 1)]
-                val cR = avatarInnerSamples[iy * 6 + (ix + 1)]
-                val cT = avatarInnerSamples[(iy - 1) * 6 + ix]
-                val cB = avatarInnerSamples[(iy + 1) * 6 + ix]
-                val lx = abs(((cL shr 16) and 0xFF) - 2 * ((c shr 16) and 0xFF) + ((cR shr 16) and 0xFF)) +
-                    abs(((cL shr 8) and 0xFF) - 2 * ((c shr 8) and 0xFF) + ((cR shr 8) and 0xFF)) +
-                    abs((cL and 0xFF) - 2 * (c and 0xFF) + (cR and 0xFF))
-                val ly = abs(((cT shr 16) and 0xFF) - 2 * ((c shr 16) and 0xFF) + ((cB shr 16) and 0xFF)) +
-                    abs(((cT shr 8) and 0xFF) - 2 * ((c shr 8) and 0xFF) + ((cB shr 8) and 0xFF)) +
-                    abs((cT and 0xFF) - 2 * (c and 0xFF) + (cB and 0xFF))
-                if (maxOf(lx, ly) >= 12) innerLapHits++
-            }
-        }
-        return sampleCenters.size >= 6 &&
-            top1 <= 16 &&
-            top2 <= 24 &&
-            oppSpan >= 48 &&
-            innerLapHits >= 5
+        val balancedOk = proof.hasOversizeNaturalTextureProofFields() &&
+            AvatarNaturalTextureAnalyzer.hasValidBalancedSamples(avatarInnerSamples)
+        if (balancedOk) return true
+        val dispersedProof = proof.dominantDispersedProof ?: return false
+        return dispersedProof.isValid(proof) &&
+            AvatarNaturalTextureAnalyzer.hasValidDominantDispersedSamples(avatarInnerSamples)
     }
 
     internal fun hasValidRoundedAvatarSilhouetteProof(): Boolean =
@@ -1086,7 +1035,7 @@ object WeChatChatBackfillVerifier {
                 else -> AvatarTextureOcrRejectKind.LARGE_BOX
             }
         }
-        if (touchesInnerOrRoundingEdge && !allowSilhouetteEdgeTouch) {
+        if (touchesInnerOrRoundingEdge && !allowSilhouetteEdgeTouch && !allowOversizeNaturalTexture) {
             return AvatarTextureOcrRejectKind.INNER_NO_SILHOUETTE
         }
         return AvatarTextureOcrRejectKind.NONE
