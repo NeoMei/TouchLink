@@ -2813,6 +2813,51 @@ object WeChatChatBackfillVerifier {
         return out to sawInvalidPos
     }
 
+    private data class ConfirmedMeMenuRowsExtraction(
+        val rows: List<Pair<String, OcrLineBlock>> = emptyList(),
+        val hasAlignmentOrOverlapConflict: Boolean = false,
+        val hasDuplicateLandmark: Boolean = false,
+    )
+
+    // Extracts already reliably confirmed independent menu rows for anchor, alignment,
+    // deduplication, overlap avoidance, and probe budgeting without changing fail-closed empty sets in meMenuRows().
+    private fun collectIndependentConfirmedMeMenuRows(
+        blocks: List<OcrLineBlock>,
+        bottomTabMinTopNorm: Int,
+    ): ConfirmedMeMenuRowsExtraction {
+        val maxMenuTopNorm = minOf(850, bottomTabMinTopNorm - 10)
+        val rawConfirmed = blocks.mapNotNull { line ->
+            val b = line.boundsNorm
+            if (b.size != 4 || line.hasBubbleContainerProof) return@mapNotNull null
+            if (b[0] !in 80..235 || b[2] > 510 || b[1] !in 205..maxMenuTopNorm) return@mapNotNull null
+            val label = resolveHighConfidenceLayoutText(line, ME_TAB_LANDMARKS) ?: return@mapNotNull null
+            label to line
+        }.sortedWith(compareBy<Pair<String, OcrLineBlock>> { it.second.boundsNorm[1] }.thenBy { it.second.boundsNorm[0] })
+
+        if (rawConfirmed.isEmpty()) return ConfirmedMeMenuRowsExtraction()
+
+        val seenLabels = HashSet<String>()
+        var hasDuplicate = false
+        for ((label, _) in rawConfirmed) {
+            if (!seenLabels.add(label)) {
+                hasDuplicate = true
+            }
+        }
+        val minX1 = rawConfirmed.minOf { it.second.boundsNorm[0] }
+        val maxX1 = rawConfirmed.maxOf { it.second.boundsNorm[0] }
+        val hasMisalignment = rawConfirmed.size >= 2 && (maxX1 - minX1 > 45)
+        val hasOverlapOrCrowded = rawConfirmed.zipWithNext().any { (a, b) ->
+            val ab = a.second.boundsNorm
+            val bb = b.second.boundsNorm
+            bb[1] - ab[1] < 35 || bb[1] <= ab[3]
+        }
+        return ConfirmedMeMenuRowsExtraction(
+            rows = rawConfirmed,
+            hasAlignmentOrOverlapConflict = hasMisalignment || hasOverlapOrCrowded,
+            hasDuplicateLandmark = hasDuplicate,
+        )
+    }
+
     internal fun recheckMeTabMenuRegion(
         blocks: List<OcrLineBlock>,
         widthPx: Int,
@@ -2853,15 +2898,16 @@ object WeChatChatBackfillVerifier {
             return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.INVALID_POSITION, debugBuild)
         }
 
-        val existingResolvedRows = initialAnalysis.rows.toList()
-        if (existingResolvedRows.size >= 2) {
-            val minX1 = existingResolvedRows.minOf { it.boundsNorm[0] }
-            val maxX1 = existingResolvedRows.maxOf { it.boundsNorm[0] }
-            if (maxX1 - minX1 > 45) {
-                return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.INVALID_POSITION, debugBuild)
-            }
+        val confirmedExtraction = collectIndependentConfirmedMeMenuRows(
+            blocks = blocks,
+            bottomTabMinTopNorm = bottomTabMinTop,
+        )
+        if (confirmedExtraction.hasAlignmentOrOverlapConflict || confirmedExtraction.hasDuplicateLandmark) {
+            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.INVALID_POSITION, debugBuild)
         }
-        val anchorLeftNorm = existingResolvedRows.minOfOrNull { it.boundsNorm[0] }
+        val existingConfirmedPairs = confirmedExtraction.rows
+        val existingConfirmedRows = existingConfirmedPairs.map { it.second }
+        val anchorLeftNorm = existingConfirmedRows.minOfOrNull { it.boundsNorm[0] }
         val (candidates, sawScanInvalidPos) = scanMeMenuCandidatesFromPixels(
             blocks = blocks,
             widthPx = widthPx,
@@ -2872,7 +2918,6 @@ object WeChatChatBackfillVerifier {
             anchorLeftNorm = anchorLeftNorm,
         )
 
-        val validCandidates = candidates.filter { it.positionValid && it.variants.isNotEmpty() }
         val rawMenuLikeOutOfPos = blocks.any { b ->
             b.boundsNorm.size == 4 &&
                 (b.boundsNorm[1] in 160..870) &&
@@ -2880,9 +2925,33 @@ object WeChatChatBackfillVerifier {
                 (ME_TAB_LANDMARKS.any { lm -> b.text.trim() == lm || b.secondaryText.trim() == lm }) &&
                 (b.boundsNorm[0] !in 80..235 || b.boundsNorm[2] > 510 || b.boundsNorm[1] !in searchTopNorm..searchBotNorm || b.hasBubbleContainerProof)
         }
-        val invalidPositionSeen = sawScanInvalidPos || candidates.any { !it.positionValid } || rawMenuLikeOutOfPos
+        var invalidPositionSeen = sawScanInvalidPos || candidates.any { !it.positionValid } || rawMenuLikeOutOfPos
 
-        if (validCandidates.isEmpty()) {
+        val unconfirmedValidCandidates = ArrayList<MeMenuCandidateStrip>()
+        for (cand in candidates) {
+            if (!cand.positionValid || cand.variants.isEmpty()) continue
+            val b = cand.tightNorm
+            val matchesConfirmedRow = existingConfirmedRows.any { ex ->
+                val eb = ex.boundsNorm
+                !(eb[3] + 6 < b[1] || b[3] + 6 < eb[1]) &&
+                    abs(b[1] - eb[1]) <= 15 &&
+                    abs(b[3] - eb[3]) <= 15
+            }
+            if (matchesConfirmedRow) {
+                continue
+            }
+            val overlapsOrCrowdedConfirmed = existingConfirmedRows.any { ex ->
+                val eb = ex.boundsNorm
+                !(eb[3] + 4 < b[1] || b[3] + 4 < eb[1]) || abs(b[1] - eb[1]) < 35
+            }
+            if (overlapsOrCrowdedConfirmed) {
+                invalidPositionSeen = true
+                continue
+            }
+            unconfirmedValidCandidates.add(cand)
+        }
+
+        if (unconfirmedValidCandidates.isEmpty()) {
             val failState = if (invalidPositionSeen) {
                 MeMenuRegionRecheckState.INVALID_POSITION
             } else {
@@ -2891,24 +2960,19 @@ object WeChatChatBackfillVerifier {
             return attachMenuRegionRecheckState(blocks, failState, debugBuild)
         }
 
-        val resolvedLandmarkNames = existingResolvedRows.mapNotNull {
-            resolveHighConfidenceLayoutText(it, ME_TAB_LANDMARKS)
-        }.toMutableSet()
+        val resolvedLandmarkNames = existingConfirmedPairs.map { it.first }.toMutableSet()
         val acceptedBlocks = ArrayList<OcrLineBlock>()
         var probedValidCount = 0
         var lowConfCount = 0
         var alignmentRejectedCount = 0
+        var duplicateRejectedCount = 0
         var interruptedByBudgetOrTimeout = false
 
         val maxCandidates = 6
         var candidateProcessed = 0
-        for (cand in validCandidates) {
+        for (cand in unconfirmedValidCandidates) {
             if (candidateProcessed >= maxCandidates) break
             val b = cand.tightNorm
-            val overlapsExistingResolved = existingResolvedRows.any { ex ->
-                !(ex.boundsNorm[3] + 10 < b[1] || b[3] + 10 < ex.boundsNorm[1])
-            }
-            if (overlapsExistingResolved) continue
             candidateProcessed++
             probedValidCount++
 
@@ -2961,16 +3025,18 @@ object WeChatChatBackfillVerifier {
                 continue
             }
             if (finalLabel in resolvedLandmarkNames) {
+                duplicateRejectedCount++
                 continue
             }
-            val allCurrentRows = existingResolvedRows + acceptedBlocks
+            val allCurrentRows = existingConfirmedRows + acceptedBlocks
             if (allCurrentRows.isNotEmpty()) {
                 val minX1 = minOf(allCurrentRows.minOf { it.boundsNorm[0] }, b[0])
                 val maxX1 = maxOf(allCurrentRows.maxOf { it.boundsNorm[0] }, b[0])
-                val minGapY = allCurrentRows.minOf { ex ->
-                    if (b[1] >= ex.boundsNorm[1]) b[1] - ex.boundsNorm[1] else ex.boundsNorm[1] - b[1]
+                val violatesSpacingOrOverlap = allCurrentRows.any { ex ->
+                    val eb = ex.boundsNorm
+                    abs(b[1] - eb[1]) < 35 || !(eb[3] < b[1] || b[3] < eb[1])
                 }
-                if (maxX1 - minX1 > 45 || minGapY < 35) {
+                if (maxX1 - minX1 > 45 || violatesSpacingOrOverlap) {
                     alignmentRejectedCount++
                     continue
                 }
@@ -2991,12 +3057,16 @@ object WeChatChatBackfillVerifier {
         if (interruptedByBudgetOrTimeout || acceptedBlocks.isEmpty()) {
             val failState = when {
                 interruptedByBudgetOrTimeout -> MeMenuRegionRecheckState.LOW_CONFIDENCE
+                duplicateRejectedCount > 0 || invalidPositionSeen || alignmentRejectedCount > 0 -> MeMenuRegionRecheckState.INVALID_POSITION
                 lowConfCount > 0 -> MeMenuRegionRecheckState.LOW_CONFIDENCE
-                invalidPositionSeen || alignmentRejectedCount > 0 -> MeMenuRegionRecheckState.INVALID_POSITION
                 probedValidCount == 0 -> MeMenuRegionRecheckState.MISSING_CANDIDATES
                 else -> MeMenuRegionRecheckState.LOW_CONFIDENCE
             }
             return attachMenuRegionRecheckState(blocks, failState, debugBuild)
+        }
+
+        if (duplicateRejectedCount > 0 || alignmentRejectedCount > 0) {
+            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.INVALID_POSITION, debugBuild)
         }
 
         val merged = blocks + acceptedBlocks
@@ -3006,8 +3076,8 @@ object WeChatChatBackfillVerifier {
         }
         val incompleteState = when {
             postAnalysis.detail == MeTabLayoutFailureDetail.MENU_ALIGNMENT_INVALID -> MeMenuRegionRecheckState.INVALID_POSITION
+            duplicateRejectedCount > 0 || invalidPositionSeen || alignmentRejectedCount > 0 -> MeMenuRegionRecheckState.INVALID_POSITION
             lowConfCount > 0 -> MeMenuRegionRecheckState.LOW_CONFIDENCE
-            invalidPositionSeen || alignmentRejectedCount > 0 -> MeMenuRegionRecheckState.INVALID_POSITION
             else -> MeMenuRegionRecheckState.MISSING_CANDIDATES
         }
         return attachMenuRegionRecheckState(blocks, incompleteState, debugBuild)
