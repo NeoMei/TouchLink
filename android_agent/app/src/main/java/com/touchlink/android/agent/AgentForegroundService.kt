@@ -647,7 +647,7 @@ class AgentForegroundService : Service() {
             val preSampleContext = controller.captureOcrPreSampleContext()
             if (!preSampleContext.hadActiveSnapshot ||
                 preSampleContext.consentSessionId != expectedConsentSessionId ||
-                preSampleContext.transientStartedAtMs == null
+                (preSampleContext.transientStartedAtMs == null && !preSampleContext.preResultSelectorDisappearedWait)
             ) {
                 return WeChatGuardEngine.PreResultWaitRecheckOutcome(ok = true, eligible = false)
             }

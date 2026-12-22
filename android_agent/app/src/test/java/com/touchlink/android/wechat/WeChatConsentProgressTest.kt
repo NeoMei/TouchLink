@@ -3989,24 +3989,24 @@ class WeChatConsentProgressTest {
                 assertTrue(g.formatLiveTimingDiagnostic().contains("pre_recheck=CLEARED_PRIMARY_READABLE"))
             }
 
-            // 4. Without fresh proof (unreadable / empty windows / old sample before transient) -> NEVER clears 1500ms; expires strictly!
+            // 4. Without fresh proof (unreadable window / empty windows without confirmed system selector) -> NEVER clears 1500ms; expires strictly!
             run {
                 val base = 200_000L
                 val sidNoProof = startPreResultLiveTransient(base)
                 val g = WeChatIsolationController.engine
-                // Empty fallback must NOT clear!
-                val emptyRes = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                // Unreadable primary window (unread=1) must NOT clear!
+                val unreadableRes = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
                     controller = WeChatIsolationController,
                     isUnlocked = { true },
                     preconditionProvider = {
                         AgentAccessibilityService.OcrWindowPrecondition(
-                            ok = false, pkg = "com.android.systemui", windowId = 27, visibleWindows = emptyList(),
+                            ok = false, pkg = WECHAT_PACKAGE, windowId = 23, visibleWindows = listOf(unreadablePrimary),
                         )
                     },
                     clockMs = { base + 900L },
                     expectedConsentSessionId = sidNoProof,
                 )
-                assertTrue(emptyRes.ok && emptyRes.shouldContinue)
+                assertTrue(unreadableRes.ok && unreadableRes.shouldContinue)
                 assertTrue(g.formatLiveTimingDiagnostic().contains("pre_recheck=STILL_UNREADABLE"))
                 // Still expires at transientStart(base+400) + 1501 = base + 1901L!
                 assertFalse(g.hasActiveOcrConsentSuspension(base + 1_901L))
@@ -4017,6 +4017,11 @@ class WeChatConsentProgressTest {
                 assertTrue(diag, diag.contains("timeout_phase=BEFORE_RESULT_CALLBACK"))
                 assertTrue(diag, diag.contains("result_cb=RESULT_OK"))
                 assertTrue(diag, diag.contains("reg_fail=NO_SNAPSHOT"))
+
+                // Missing confirmed system selector (sys_cnt=0) with empty windows also MUST expire at +1501ms!
+                val baseNoSys = 210_000L
+                startPreResultLiveTransient(baseNoSys, withSysPicker = false)
+                assertFalse(g.hasActiveOcrConsentSuspension(baseNoSys + 1_901L))
             }
 
             // 5. Sample started BEFORE transient interval OR concurrent interval replacement MUST NOT clear!
@@ -4706,6 +4711,626 @@ class WeChatConsentProgressTest {
                 }
             }
         } finally {
+            WeChatIsolationController.engine.updateConfig(WeChatIsolationConfig())
+            WeChatIsolationController.engine.resetAllVerificationForManagedChange()
+        }
+    }
+
+    @Test
+    fun testVerifiedCustomerLiveBaselineSelectorDisappearedPrimaryWindowRecoversAndInterceptsAllRisks() {
+        val winId = 23
+        val wechatFocused = VisibleWindowMeta(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = winId,
+            isFocused = true,
+            isActive = true,
+            osWindowUserMatchPrimary = true,
+            rootReadable = true,
+        )
+        val unreadablePrimary = VisibleWindowMeta(
+            pkg = "",
+            windowTitle = "",
+            windowId = winId,
+            isFocused = true,
+            isActive = true,
+            rootReadable = false,
+        )
+        val chatBlocks = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 60, 620, 110)),
+            OcrLineBlock("15:10", intArrayOf(440, 170, 560, 205)),
+            OcrLineBlock("历史消息一条", intArrayOf(150, 240, 640, 300), bubbleId = "b_h1", bubbleBoundsNorm = intArrayOf(130, 225, 660, 315), hasBubbleContainerProof = true),
+            OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+        )
+        val wrongCustomerChatBlocks = listOf(
+            OcrLineBlock("陈先生", intArrayOf(380, 60, 620, 110)),
+            OcrLineBlock("15:11", intArrayOf(440, 170, 560, 205)),
+            OcrLineBlock("你好", intArrayOf(150, 240, 640, 300), bubbleId = "b_h2", bubbleBoundsNorm = intArrayOf(130, 225, 660, 315), hasBubbleContainerProof = true),
+            OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+        )
+
+        fun setupVerifiedCustomerAndStartLiveSelector(
+            baseMs: Long,
+            mode: String = "live_baseline",
+            withBridge: Boolean = true,
+            sysWindowCount: Int = 2,
+        ): Long {
+            val g = WeChatIsolationController.engine
+            WeChatIsolationController.liveEngine.resetSession("selector_replay_reset")
+            g.updateConfig(
+                WeChatIsolationConfig(
+                    sameDeviceDualMode = true,
+                    boundWechatId = "wxid_cs_primary",
+                    subscriptionId = "sub_selector_replay",
+                    bindingVersion = 7,
+                    managedProfileActive = true,
+                )
+            )
+            g.resetAllVerificationForManagedChange()
+            g.updateProfileProbe(ProfileProbeSnapshot(cloneProfileDetected = true))
+            g.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.LauncherUI",
+                    windowTitle = "微信",
+                    windowId = winId,
+                    nowMs = baseMs,
+                    visibleWindows = listOf(wechatFocused),
+                )
+            )
+
+            // 6-step primary + customer identity verification (matches event 381: verified=true, newMessage=false)
+            assertEquals(
+                "need_primary_me_tab",
+                g.startContactVerificationFlow(
+                    role = ContactVerificationRole.CUSTOMER,
+                    targetDisplayName = "林女士",
+                    nowMs = baseMs,
+                    expectedStableContactId = "wxid_cust_lin",
+                ).step,
+            )
+            val flowId = g.currentPendingVerificationFlowId()
+            val epoch = g.currentContactVerificationEpoch()
+            val scope = ProjectionScopeSignals(
+                projectionSessionId = "proj_replay_$baseMs",
+                userChoiceConfigUsed = true,
+                callbackRegistered = true,
+                projectionActive = true,
+                projectionStopped = false,
+                capturedContentVisible = true,
+                occludedVisibilityDropObserved = true,
+                unexpectedResizeObserved = false,
+                systemAppSelectorSucceeded = true,
+                selectorBackedOut = false,
+                selectorActivityName = ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY,
+                selectorPromptFlowId = flowId,
+                selectorPromptEpoch = epoch,
+                visibilityCallbackCount = 1,
+                targetDisappearedObserved = false,
+            )
+            val baseEnv = ContinuityEnvironmentSnapshot(
+                nowMs = baseMs + 20L,
+                flowId = flowId,
+                role = ContactVerificationRole.CUSTOMER,
+                epoch = epoch,
+                bindingSnapshot = WeChatBindingSnapshot(
+                    subscriptionId = "sub_selector_replay",
+                    bindingVersion = 7,
+                    managedProfileActive = true,
+                ),
+                scopeSignals = scope,
+                observedPkg = WECHAT_PACKAGE,
+                reportedWindowId = winId,
+                visibleWindows = listOf(wechatFocused),
+            )
+            assertTrue(g.beginContinuityContactVerification("proj_replay_$baseMs", baseMs + 10L, nowMs = baseMs + 20L).ok)
+            val meTabBlocks = listOf(
+                OcrLineBlock("客服主号", intArrayOf(220, 140, 560, 210)),
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 215, 760, 265)),
+                OcrLineBlock("服务", intArrayOf(140, 420, 290, 470)),
+                OcrLineBlock("收藏", intArrayOf(140, 520, 290, 570)),
+                OcrLineBlock("微信", intArrayOf(70, 900, 190, 960)),
+                OcrLineBlock("通讯录", intArrayOf(320, 900, 460, 960)),
+                OcrLineBlock("发现", intArrayOf(560, 900, 700, 960)),
+                OcrLineBlock("我", intArrayOf(800, 900, 920, 960)),
+            )
+            val chatInfoBlocks = listOf(
+                OcrLineBlock("聊天信息", intArrayOf(120, 55, 360, 105)),
+                OcrLineBlock("林女士", intArrayOf(100, 180, 240, 225)),
+                OcrLineBlock("查找聊天内容", intArrayOf(100, 360, 420, 410)),
+                OcrLineBlock("消息免打扰", intArrayOf(100, 480, 380, 530)),
+                OcrLineBlock("置顶聊天", intArrayOf(100, 560, 340, 610)),
+            )
+            val profileBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(260, 160, 560, 220)),
+                OcrLineBlock("昵称：林女士", intArrayOf(260, 222, 580, 240)),
+                OcrLineBlock("微信号：wxid_cust_lin", intArrayOf(260, 242, 760, 290)),
+                OcrLineBlock("设置备注和标签", intArrayOf(100, 420, 480, 470)),
+                OcrLineBlock("朋友权限", intArrayOf(100, 500, 340, 550)),
+                OcrLineBlock("发消息", intArrayOf(360, 690, 640, 750)),
+            )
+            assertTrue(g.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.LauncherUI"), meTabBlocks, nowMs = baseMs + 20L).ok)
+            assertTrue(g.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.LauncherUI", nowMs = baseMs + 30L), chatBlocks, nowMs = baseMs + 30L).ok)
+            assertTrue(g.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 72, visibleWindows = listOf(wechatFocused.copy(windowId = 72)), nowMs = baseMs + 40L), chatInfoBlocks, nowMs = baseMs + 40L).ok)
+            assertTrue(g.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 73, visibleWindows = listOf(wechatFocused.copy(windowId = 73)), nowMs = baseMs + 50L), profileBlocks, nowMs = baseMs + 50L).ok)
+            assertTrue(g.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 72, visibleWindows = listOf(wechatFocused.copy(windowId = 72)), nowMs = baseMs + 60L), chatInfoBlocks, nowMs = baseMs + 60L).ok)
+            val s6 = g.stepContinuityContactVerification(baseEnv.copy(observedActivity = "com.tencent.mm.ui.LauncherUI", nowMs = baseMs + 70L), chatBlocks, nowMs = baseMs + 70L)
+            assertTrue(s6.verified)
+            assertNotNull(
+                g.confirmServerContactVerification(
+                    localVerificationId = s6.verificationResult!!.session!!.verificationId,
+                    serverVerificationId = "cv_replay_srv_$baseMs",
+                    subscriptionId = "sub_selector_replay",
+                    bindingVersion = 7,
+                    nowMs = baseMs + 80L,
+                )
+            )
+
+            // User taps 接待 (live_baseline / live_increment) -> bridge(24) -> sys(26, 27) -> EXPECTED_PRIMARY transient
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = winId, nowMs = baseMs + 100L, ocrMode = mode)
+            if (withBridge) {
+                assertTrue(WeChatIsolationController.confirmOcrConsentActivityWindow(windowId = 24, nowMs = baseMs + 200L))
+            }
+            if (sysWindowCount >= 1) {
+                g.onForegroundOrWindowChanged(picker.pkg, "MediaProjectionPermissionActivity", 26, baseMs + 250L)
+            }
+            if (sysWindowCount >= 2) {
+                // SystemUI second window / dialog prompt while pre_stage stays SUSPENDED_SYSTEM_PROMPT or SUSPENDED_SYSTEM_PICKER
+                g.onForegroundOrWindowChanged(
+                    pkg = "com.android.systemui",
+                    activity = "android.app.Dialog",
+                    windowId = 27,
+                    nowMs = baseMs + 300L,
+                    windowTitle = "共享单个应用",
+                    projectionControlsPresent = true,
+                )
+            }
+            val dec = g.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "微信",
+                    windowId = winId,
+                    nowMs = baseMs + 400L,
+                    visibleWindows = listOf(unreadablePrimary),
+                )
+            )
+            assertEquals("OCR_CONSENT_SUSPENDED", dec.errorCode)
+            return g.currentPendingConsentSessionId()
+        }
+
+        try {
+            // 1. Exact f06320b failure replay -> MUST now preserve restricted suspension within 25s limit
+            //    while disabling business ops, and recover to BASELINE_SET / ACTIVE upon RESULT_OK + same primary WeChat + same customer!
+            for ((idx, mode) in listOf("live_baseline", "live_increment").withIndex()) {
+                val baseMs = 1_000_000L + idx * 100_000L
+                val sid = setupVerifiedCustomerAndStartLiveSelector(baseMs, mode = mode)
+                assertTrue(sid > 0L)
+                val g = WeChatIsolationController.engine
+
+                // During single-app selection: original WeChat disappears & probe yields vis=0, unread=0 (clean empty sample).
+                val emptyPrecond = AgentAccessibilityService.combinePreResultWindowProbeSamples(
+                    metasBefore = emptyList(),
+                    fgPkg = "",
+                    fgTitle = "",
+                    fgWinId = -1,
+                    metasAfter = emptyList(),
+                )
+                val nowClock = AtomicLong(baseMs + 700L)
+                val step1 = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                    controller = WeChatIsolationController,
+                    isUnlocked = { true },
+                    preconditionProvider = { emptyPrecond },
+                    clockMs = { nowClock.get() },
+                    expectedConsentSessionId = sid,
+                )
+                assertTrue("$mode vis=0 clean selector wait must succeed", step1.ok)
+
+                // Past 1500ms (+2s, +5s, +8s, still < 25s total deadline): restricted suspension stays alive, business stays disabled!
+                for (tOffset in listOf(2_000L, 5_000L, 8_000L)) {
+                    nowClock.set(baseMs + tOffset)
+                    assertTrue("$mode must stay suspended at +$tOffset", g.hasActiveOcrConsentSuspension(nowClock.get()))
+                    assertFalse("$mode primary must stay revoked during selector wait", g.isOcrPrimaryVerified())
+                    assertNull("$mode contact must stay revoked during selector wait", g.getActiveVerifiedContact(nowClock.get()))
+                    assertFalse("$mode screenshot must be blocked", g.checkScreenshotAllowed(nowClock.get()).allowed)
+                    assertFalse("$mode action must be blocked", g.checkActionAllowed(org.json.JSONObject().put("type", "click"), nowClock.get()).allowed)
+                    // Monitor continues polling safely while vis=0 persists
+                    val pollStep = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = { emptyPrecond },
+                        clockMs = { nowClock.get() },
+                        expectedConsentSessionId = sid,
+                    )
+                    assertTrue("$mode continued vis=0 poll at +$tOffset must succeed", pollStep.ok)
+                }
+
+                // RESULT_OK arrives at +8_200ms -> registers cleanly, settles & returns to SAME primary WeChat(23) + SAME customer!
+                nowClock.set(baseMs + 8_200L)
+                assertEquals(
+                    sid,
+                    WeChatIsolationController.noteLiveOcrSystemConsentResult(
+                        ocrMode = mode,
+                        ownWindowId = 24,
+                        nowMs = nowClock.get(),
+                        expectedConsentSessionId = sid,
+                    ),
+                )
+                assertTrue(
+                    WeChatIsolationController.noteLiveOcrForegroundServiceEntered(
+                        expectedConsentSessionId = sid,
+                        ocrMode = mode,
+                        nowMs = baseMs + 8_240L,
+                    )
+                )
+                runBlocking {
+                    var capClock = baseMs + 8_260L
+                    val out = AgentForegroundService.runBoundedLiveTransientSettleAndCapture(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = {
+                            capClock += 20L
+                            AgentAccessibilityService.OcrWindowPrecondition(
+                                ok = true,
+                                pkg = WECHAT_PACKAGE,
+                                windowTitle = "微信",
+                                windowId = winId,
+                                visibleWindows = listOf(wechatFocused),
+                                osWindowUserMatchPrimary = true,
+                            )
+                        },
+                        clockMs = { capClock },
+                        expectedConsentSessionId = sid,
+                        ocrMode = mode,
+                        settleSliceMs = listOf(1L),
+                        captureWaitProbeDelaysMs = listOf(1L),
+                    ) { stopProbe ->
+                        AgentForegroundService.evaluateAndConfirmOcrWindowPrecondition(
+                            controller = WeChatIsolationController,
+                            preconditionProvider = {
+                                AgentAccessibilityService.OcrWindowPrecondition(
+                                    ok = true, pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = winId,
+                                    visibleWindows = listOf(wechatFocused), osWindowUserMatchPrimary = true,
+                                )
+                            },
+                            clockMs = { capClock + 10L },
+                            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+                            timingSite = WeChatGuardEngine.LiveTimingSite.BEFORE_CAPTURE_1,
+                            expectedWindowId = winId,
+                            expectedConsentSessionId = sid,
+                            expectedOcrMode = mode,
+                        )
+                        stopProbe()
+                        AgentForegroundService.evaluateAndConfirmOcrWindowPrecondition(
+                            controller = WeChatIsolationController,
+                            preconditionProvider = {
+                                AgentAccessibilityService.OcrWindowPrecondition(
+                                    ok = true, pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = winId,
+                                    visibleWindows = listOf(wechatFocused), osWindowUserMatchPrimary = true,
+                                )
+                            },
+                            clockMs = { capClock + 20L },
+                            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+                            timingSite = WeChatGuardEngine.LiveTimingSite.AFTER_CAPTURE,
+                            expectedWindowId = winId,
+                            expectedConsentSessionId = sid,
+                            expectedOcrMode = mode,
+                        )
+                        "OK"
+                    }
+                    assertEquals("OK", out)
+                }
+                val evalNow = baseMs + 8_400L
+                assertTrue(
+                    WeChatIsolationController.restoreOcrConsentIfMatching(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = winId,
+                        osWindowUserMatchPrimary = true,
+                        nowMs = evalNow,
+                        visibleWindows = listOf(wechatFocused),
+                    )
+                )
+                assertTrue(g.isOcrPrimaryVerified())
+                assertNotNull(g.getActiveVerifiedContact(evalNow))
+                if (mode == "live_baseline") {
+                    val baselineRes = WeChatIsolationController.enableLiveReceptionFromOcr(
+                        ocrBlocks = chatBlocks,
+                        windowInput = WindowObservationInput(
+                            pkg = WECHAT_PACKAGE,
+                            windowTitle = "微信",
+                            windowId = winId,
+                            visibleWindows = listOf(wechatFocused),
+                            nowMs = evalNow,
+                        ),
+                        guardDecision = g.checkScreenshotAllowed(evalNow),
+                        wsOnline = true,
+                        screenUnlocked = true,
+                        explicitOneTimeUserConsent = true,
+                    )
+                    assertEquals(LiveReceptionStatus.ACTIVE, baselineRes.status)
+                    assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", baselineRes.debugDiagnostic)
+                }
+                val timingDiag = g.formatLiveTimingDiagnostic()
+                assertTrue(timingDiag, timingDiag.contains("result_cb=RESULT_OK"))
+                assertTrue(timingDiag, timingDiag.contains("reg_fail=NONE"))
+                assertTrue(timingDiag, timingDiag.contains("timeout_phase=NONE"))
+            }
+
+            // 2. Negative: Missing bridge (own_reg=false) or missing system selector (sys_cnt=0) -> vis=0 NEVER bypasses 1500ms!
+            for ((idx, pair) in listOf(false to 2, true to 0).withIndex()) {
+                val baseMs = 1_300_000L + idx * 50_000L
+                val sid = setupVerifiedCustomerAndStartLiveSelector(baseMs, withBridge = pair.first, sysWindowCount = pair.second)
+                val g = WeChatIsolationController.engine
+                val res = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                    controller = WeChatIsolationController,
+                    isUnlocked = { true },
+                    preconditionProvider = {
+                        AgentAccessibilityService.combinePreResultWindowProbeSamples(emptyList(), "", "", -1, emptyList())
+                    },
+                    clockMs = { baseMs + 700L },
+                    expectedConsentSessionId = sid,
+                )
+                assertFalse("missing evidence (${pair.first}, ${pair.second}) must not be eligible", res.eligible)
+                assertFalse(g.hasActiveOcrConsentSuspension(baseMs + 1_901L))
+            }
+
+            // 3. Negative: Foreign app switch, unknown overlay, blocked SystemUI, clone, screen lock during vis=0 wait -> immediate reject!
+            val riskPayloads = listOf(
+                "switch_app_fg" to Pair(
+                    true,
+                    AgentAccessibilityService.combinePreResultWindowProbeSamples(
+                        emptyList(), "com.android.settings", "设置", 90, emptyList(),
+                    )
+                ),
+                "unknown_unregistered_id_on_empty" to Pair(
+                    true,
+                    AgentAccessibilityService.OcrWindowPrecondition(
+                        ok = false, pkg = "", windowId = 999, visibleWindows = emptyList(),
+                    )
+                ),
+                "blocked_systemui_shade" to Pair(
+                    true,
+                    AgentAccessibilityService.OcrWindowPrecondition(
+                        ok = false, pkg = "com.android.systemui", windowId = 27,
+                        observedActivity = "NotificationShadeDialog", visibleWindows = emptyList(),
+                    )
+                ),
+                "unknown_overlay_win" to Pair(
+                    true,
+                    AgentAccessibilityService.OcrWindowPrecondition(
+                        ok = false, pkg = "", windowId = 95,
+                        visibleWindows = listOf(VisibleWindowMeta(pkg = "", windowId = 95, rootReadable = false)),
+                    )
+                ),
+                "clone_window" to Pair(
+                    true,
+                    AgentAccessibilityService.OcrWindowPrecondition(
+                        ok = false, pkg = WECHAT_PACKAGE, windowId = winId,
+                        visibleWindows = listOf(wechatFocused.copy(osWindowUserMatchPrimary = false)),
+                    )
+                ),
+                "locked" to Pair(false, AgentAccessibilityService.OcrWindowPrecondition(ok = true)),
+            )
+            riskPayloads.forEachIndexed { idx, (label, pair) ->
+                val baseMs = 1_500_000L + idx * 50_000L
+                val sid = setupVerifiedCustomerAndStartLiveSelector(baseMs)
+                val g = WeChatIsolationController.engine
+                val emptyPrecond = AgentAccessibilityService.combinePreResultWindowProbeSamples(emptyList(), "", "", -1, emptyList())
+                assertTrue(
+                    AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = { emptyPrecond },
+                        clockMs = { baseMs + 700L },
+                        expectedConsentSessionId = sid,
+                    ).ok
+                )
+                // At +2500ms (during vis=0 restricted wait), risk occurs -> immediately intercepted!
+                val riskStep = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                    controller = WeChatIsolationController,
+                    isUnlocked = { pair.first },
+                    preconditionProvider = { pair.second },
+                    clockMs = { baseMs + 2_500L },
+                    expectedConsentSessionId = sid,
+                )
+                assertFalse("$label must reject during selector wait", riskStep.ok)
+                assertFalse("$label must destroy suspension", g.hasActiveOcrConsentSuspension(baseMs + 2_550L))
+                assertEquals(-1L, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = baseMs + 2_600L, expectedConsentSessionId = sid))
+            }
+
+            // 4. Negative: Cancel, Total 25s Expiry, Stale Callback, Wrong Return Window, Wrong Customer, Empty Restore after RESULT_OK
+            // 4a. Cancel during vis=0 wait
+            run {
+                val baseMs = 1_900_000L
+                val sid = setupVerifiedCustomerAndStartLiveSelector(baseMs)
+                val g = WeChatIsolationController.engine
+                val emptyPrecond = AgentAccessibilityService.combinePreResultWindowProbeSamples(emptyList(), "", "", -1, emptyList())
+                assertTrue(
+                    AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = { emptyPrecond },
+                        clockMs = { baseMs + 700L },
+                        expectedConsentSessionId = sid,
+                    ).ok
+                )
+                WeChatIsolationController.noteLiveOcrSystemConsentCancelledOrEmpty("live_baseline", expectedConsentSessionId = sid)
+                assertTrue(WeChatIsolationController.cancelOcrConsentSuspensionIfMatching(expectedConsentSessionId = sid))
+                assertFalse(g.hasActiveOcrConsentSuspension(baseMs + 2_000L))
+                assertEquals(-1L, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = baseMs + 2_100L, expectedConsentSessionId = sid))
+            }
+
+            // 4b. Total 25s deadline NEVER extended (expires at createdAt + 25_001 = base + 25_101L)
+            run {
+                val baseMs = 2_000_000L
+                val sid = setupVerifiedCustomerAndStartLiveSelector(baseMs)
+                val g = WeChatIsolationController.engine
+                val emptyPrecond = AgentAccessibilityService.combinePreResultWindowProbeSamples(emptyList(), "", "", -1, emptyList())
+                assertTrue(
+                    AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = { emptyPrecond },
+                        clockMs = { baseMs + 700L },
+                        expectedConsentSessionId = sid,
+                    ).ok
+                )
+                assertTrue(g.hasActiveOcrConsentSuspension(baseMs + 25_100L))
+                assertFalse(g.hasActiveOcrConsentSuspension(baseMs + 25_101L))
+                assertEquals(-1L, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = baseMs + 25_200L, expectedConsentSessionId = sid))
+            }
+
+            // 4c. Stale callback from previous session must not hijack or cancel newer session
+            run {
+                val sidOld = setupVerifiedCustomerAndStartLiveSelector(2_100_000L)
+                val sidNew = setupVerifiedCustomerAndStartLiveSelector(2_110_000L)
+                assertTrue(sidNew > sidOld)
+                assertEquals(-1L, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = 2_110_800L, expectedConsentSessionId = sidOld))
+                assertFalse(WeChatIsolationController.cancelOcrConsentSuspensionIfMatching(expectedConsentSessionId = sidOld))
+                assertTrue(WeChatIsolationController.engine.hasActiveOcrConsentSuspension(2_110_850L))
+            }
+
+            // 4d. After RESULT_OK: empty visibleWindows on restore (no guessing!), changed WeChat window ID, or wrong customer MUST fail!
+            run {
+                val baseMs = 2_200_000L
+                val sid = setupVerifiedCustomerAndStartLiveSelector(baseMs)
+                val emptyPrecond = AgentAccessibilityService.combinePreResultWindowProbeSamples(emptyList(), "", "", -1, emptyList())
+                assertTrue(
+                    AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = { emptyPrecond },
+                        clockMs = { baseMs + 700L },
+                        expectedConsentSessionId = sid,
+                    ).ok
+                )
+                assertEquals(sid, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = baseMs + 8_200L, expectedConsentSessionId = sid))
+                // Empty restore without visible primary proof -> MUST reject!
+                assertFalse(
+                    WeChatIsolationController.restoreOcrConsentIfMatching(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = winId,
+                        osWindowUserMatchPrimary = true,
+                        nowMs = baseMs + 8_300L,
+                        visibleWindows = emptyList(),
+                    )
+                )
+            }
+
+            run {
+                val baseMs = 2_300_000L
+                val sid = setupVerifiedCustomerAndStartLiveSelector(baseMs)
+                val emptyPrecond = AgentAccessibilityService.combinePreResultWindowProbeSamples(emptyList(), "", "", -1, emptyList())
+                assertTrue(
+                    AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = { emptyPrecond },
+                        clockMs = { baseMs + 700L },
+                        expectedConsentSessionId = sid,
+                    ).ok
+                )
+                assertEquals(sid, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = baseMs + 8_200L, expectedConsentSessionId = sid))
+                // Changed WeChat windowId=44 -> MUST reject!
+                assertFalse(
+                    WeChatIsolationController.restoreOcrConsentIfMatching(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = 44,
+                        osWindowUserMatchPrimary = true,
+                        nowMs = baseMs + 8_300L,
+                        visibleWindows = listOf(wechatFocused.copy(windowId = 44)),
+                    )
+                )
+            }
+
+            run {
+                val baseMs = 2_400_000L
+                val sid = setupVerifiedCustomerAndStartLiveSelector(baseMs)
+                val g = WeChatIsolationController.engine
+                val emptyPrecond = AgentAccessibilityService.combinePreResultWindowProbeSamples(emptyList(), "", "", -1, emptyList())
+                assertTrue(
+                    AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = { emptyPrecond },
+                        clockMs = { baseMs + 700L },
+                        expectedConsentSessionId = sid,
+                    ).ok
+                )
+                assertEquals(sid, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = baseMs + 8_200L, expectedConsentSessionId = sid))
+                val evalNow = baseMs + 8_300L
+                assertTrue(
+                    WeChatIsolationController.restoreOcrConsentIfMatching(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = winId,
+                        osWindowUserMatchPrimary = true,
+                        nowMs = evalNow,
+                        visibleWindows = listOf(wechatFocused),
+                    )
+                )
+                // Different customer chat screen ("陈先生" instead of verified "林女士") -> MUST reject baseline!
+                val wrongCustomerRes = WeChatIsolationController.enableLiveReceptionFromOcr(
+                    ocrBlocks = wrongCustomerChatBlocks,
+                    windowInput = WindowObservationInput(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = winId,
+                        visibleWindows = listOf(wechatFocused),
+                        nowMs = evalNow,
+                    ),
+                    guardDecision = g.checkScreenshotAllowed(evalNow),
+                    wsOnline = true,
+                    screenUnlocked = true,
+                    explicitOneTimeUserConsent = true,
+                )
+                assertNotEquals(LiveReceptionStatus.ACTIVE, wrongCustomerRes.status)
+            }
+
+            // 5. AgentAccessibilityService read-only inspection & non-app SystemUI selector inclusion checks
+            run {
+                val baseMs = 2_500_000L
+                setupVerifiedCustomerAndStartLiveSelector(baseMs)
+                val g = WeChatIsolationController.engine
+                // Read-only check past 1500ms does NOT mutate or discard pending snapshot!
+                assertTrue(g.hasPendingOcrConsentSnapshotReadOnly(baseMs + 2_000L))
+                assertTrue(g.isConfirmedOcrProjectionWindowId(27))
+                assertFalse(g.isConfirmedOcrProjectionWindowId(999))
+                assertTrue(
+                    AgentAccessibilityService.shouldIncludeNonAppSystemUiWindowForConsentInspection(
+                        hasPendingConsentSnapshot = true,
+                        pkg = "com.android.systemui",
+                        windowId = 27,
+                        windowTitle = "",
+                        isFocused = true,
+                        isConfirmedProjectionWindow = true,
+                    )
+                )
+                assertFalse(
+                    AgentAccessibilityService.shouldIncludeNonAppSystemUiWindowForConsentInspection(
+                        hasPendingConsentSnapshot = true,
+                        pkg = "com.android.systemui",
+                        windowId = 27,
+                        windowTitle = "notification shade",
+                        isFocused = true,
+                        isConfirmedProjectionWindow = true,
+                    )
+                )
+                assertFalse(
+                    AgentAccessibilityService.shouldIncludeNonAppSystemUiWindowForConsentInspection(
+                        hasPendingConsentSnapshot = true,
+                        pkg = "com.android.settings",
+                        windowId = 27,
+                        windowTitle = "",
+                        isFocused = true,
+                        isConfirmedProjectionWindow = false,
+                    )
+                )
+            }
+        } finally {
+            WeChatIsolationController.liveEngine.resetSession("selector_replay_cleanup")
             WeChatIsolationController.engine.updateConfig(WeChatIsolationConfig())
             WeChatIsolationController.engine.resetAllVerificationForManagedChange()
         }
