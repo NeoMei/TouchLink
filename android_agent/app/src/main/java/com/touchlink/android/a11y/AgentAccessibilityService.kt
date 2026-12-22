@@ -86,7 +86,7 @@ data class ScreenshotCaptureResult(
 
 class AgentAccessibilityService : AccessibilityService() {
     companion object {
-        private const val OWN_PACKAGE = "com.touchlink.android"
+        internal const val OWN_PACKAGE = "com.touchlink.android"
 
         @Volatile
         var instance: AgentAccessibilityService? = null
@@ -274,6 +274,7 @@ class AgentAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _connected.value = true
+        AgentRuntime.onAccessibilityConnectedChanged(true)
         AgentRuntime.log("A11Y", "无障碍服务已连接 (API ${Build.VERSION.SDK_INT})")
         eventListener?.invoke("A11Y_STATE_CHANGED", JSONObject().put("enabled", true))
     }
@@ -692,6 +693,7 @@ class AgentAccessibilityService : AccessibilityService() {
             instance = null
         }
         _connected.value = false
+        AgentRuntime.onAccessibilityConnectedChanged(false)
         eventListener?.invoke("A11Y_STATE_CHANGED", JSONObject().put("enabled", false))
         AgentRuntime.log("A11Y", "无障碍服务已断开")
         runCatching { screenshotExecutor.shutdownNow() }
