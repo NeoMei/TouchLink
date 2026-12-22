@@ -796,10 +796,67 @@ object WeChatIsolationController {
     fun beginOcrConsentSuspension(
         expectedWindowId: Int,
         nowMs: Long = System.currentTimeMillis(),
+        ocrMode: String = "",
     ) {
-        engine.beginOcrConsentSuspension(expectedWindowId, nowMs)
+        engine.beginOcrConsentSuspension(expectedWindowId, nowMs, ocrMode)
         liveEngine.beginOcrConsentSuspension(expectedWindowId, nowMs)
     }
+
+    internal fun noteLiveOcrSystemConsentResult(
+        ocrMode: String,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+        ownWindowId: Int = -1,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Long = engine.noteLiveOcrSystemConsentResult(
+        ocrMode = ocrMode,
+        expectedFlowId = expectedFlowId,
+        expectedVerificationEpoch = expectedVerificationEpoch,
+        ownWindowId = ownWindowId,
+        nowMs = nowMs,
+    )
+
+    internal fun noteLiveOcrForegroundServiceEntered(
+        expectedConsentSessionId: Long = -1L,
+        ocrMode: String,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = engine.noteLiveOcrForegroundServiceEntered(
+        expectedConsentSessionId = expectedConsentSessionId,
+        ocrMode = ocrMode,
+        expectedFlowId = expectedFlowId,
+        expectedVerificationEpoch = expectedVerificationEpoch,
+        nowMs = nowMs,
+    )
+
+    internal fun isActiveConfirmedLiveConsentSession(
+        expectedConsentSessionId: Long,
+        ocrMode: String,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+    ): Boolean = engine.isActiveConfirmedLiveConsentSession(
+        expectedConsentSessionId = expectedConsentSessionId,
+        ocrMode = ocrMode,
+        expectedFlowId = expectedFlowId,
+        expectedVerificationEpoch = expectedVerificationEpoch,
+    )
+
+    internal fun isLiveTransientMetadataProbeEligible(
+        expectedConsentSessionId: Long = -1L,
+        ocrMode: String,
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+    ): Boolean = engine.isLiveTransientMetadataProbeEligible(
+        expectedConsentSessionId = expectedConsentSessionId,
+        ocrMode = ocrMode,
+        expectedFlowId = expectedFlowId,
+        expectedVerificationEpoch = expectedVerificationEpoch,
+    )
+
+    internal fun beginLiveCaptureProbeFence(): Long = engine.beginLiveCaptureProbeFence()
+
+    internal fun stopLiveCaptureProbeFence(token: Long) = engine.stopLiveCaptureProbeFence(token)
 
     fun confirmOcrConsentActivityWindow(
         windowId: Int,
@@ -879,6 +936,14 @@ object WeChatIsolationController {
         triggerPath: WeChatGuardEngine.OcrConsentTriggerPath,
         requireActiveConsent: Boolean = true,
         preSampleContext: WeChatGuardEngine.OcrPreSampleContext? = null,
+        timingSite: WeChatGuardEngine.LiveTimingSite = WeChatGuardEngine.LiveTimingSite.NONE,
+        requireFocusedPrimaryForTransientClear: Boolean = false,
+        requireConfirmedLiveConsent: Boolean = false,
+        expectedOcrMode: String = "",
+        expectedConsentSessionId: Long = -1L,
+        deviceUnlocked: Boolean = true,
+        requireActiveExpectedPrimaryOrigin: Boolean = false,
+        expectedCaptureProbeToken: Long = -1L,
     ): WeChatGuardEngine.TransientReadableConfirmOutcome = engine.confirmTransientPrimaryWechatReadableIfMatching(
         pkg = pkg,
         windowTitle = windowTitle,
@@ -892,6 +957,14 @@ object WeChatIsolationController {
         triggerPath = triggerPath,
         requireActiveConsent = requireActiveConsent,
         preSampleContext = preSampleContext,
+        timingSite = timingSite,
+        requireFocusedPrimaryForTransientClear = requireFocusedPrimaryForTransientClear,
+        requireConfirmedLiveConsent = requireConfirmedLiveConsent,
+        expectedOcrMode = expectedOcrMode,
+        expectedConsentSessionId = expectedConsentSessionId,
+        deviceUnlocked = deviceUnlocked,
+        requireActiveExpectedPrimaryOrigin = requireActiveExpectedPrimaryOrigin,
+        expectedCaptureProbeToken = expectedCaptureProbeToken,
     )
 
     fun restoreOcrConsentIfMatching(

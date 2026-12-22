@@ -689,6 +689,17 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         }
         val data = res.data
         if (res.resultCode == RESULT_OK && data != null) {
+            val consentSessionId = if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
+                WeChatIsolationController.noteLiveOcrSystemConsentResult(
+                    ocrMode = ocrMode,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedVerificationEpoch,
+                    ownWindowId = coordinator.registeredWindowId(),
+                    nowMs = System.currentTimeMillis(),
+                )
+            } else {
+                -1L
+            }
             val svc = Intent(this, AgentForegroundService::class.java).apply {
                 action = AgentForegroundService.ACTION_RUN_ONESHOT_OCR_BACKFILL
                 putExtra(AgentForegroundService.EXTRA_RESULT_CODE, res.resultCode)
@@ -697,6 +708,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
                 putExtra(EXTRA_TARGET_CUSTOMER, targetCustomer)
                 putExtra(EXTRA_EXPECTED_FLOW_ID, expectedFlowId)
                 putExtra(EXTRA_EXPECTED_VERIFICATION_EPOCH, expectedVerificationEpoch)
+                putExtra(AgentForegroundService.EXTRA_CONSENT_SESSION_ID, consentSessionId)
             }
             ContextCompat.startForegroundService(this, svc)
         } else {
