@@ -6,14 +6,16 @@
   <title>TouchLink | Hybrid Soft + Hardware Mobile Agent &amp; Task Bounty Platform</title>
   <meta name="description" content="TouchLink by quukk turns any standard Android phone into a programmable, physical-level mobile agent without root. Combining L1 Intents, L2 Android Accessibility recording, L3 ESP32-S3 BLE HID physical touch, execution attestation, and escrow-settled task bounties.">
   <meta name="keywords" content="TouchLink,Mobile Agent,ESP32 BLE HID,Android Automation,No-Root Mobile Automation,Workflow Recording,Task Bounty Platform,Escrow Settlement,quukk">
-  <meta name="robots" content="index, follow, max-image-preview:large">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
   <meta name="theme-color" content="#F5F7FA">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="canonical" href="https://touchlink.quukk.com/en/">
   <link rel="alternate" hreflang="zh-CN" href="https://touchlink.quukk.com/">
   <link rel="alternate" hreflang="en" href="https://touchlink.quukk.com/en/">
   <link rel="alternate" hreflang="x-default" href="https://touchlink.quukk.com/">
-  <link rel="alternate" type="text/plain" href="/llms.txt">
+  <link rel="alternate" type="text/plain" title="LLMs Index" href="/llms.txt">
+  <link rel="alternate" type="text/plain" title="LLMs Full Reference" href="/llms-full.txt">
+  <link rel="describedby" type="application/json" href="/agent-manifest.json">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="TouchLink">
   <meta property="og:title" content="TouchLink | Hybrid Soft + Hardware Mobile Agent Platform">
@@ -34,35 +36,65 @@
   {
     "@context": "https://schema.org",
     "@graph": [
-      {
-        "@type": "Organization",
-        "@id": "https://touchlink.quukk.com/#organization",
-        "name": "TouchLink",
-        "url": "https://touchlink.quukk.com/en/",
-        "logo": {
-          "@type": "ImageObject",
-          "url": "https://touchlink.quukk.com/brand/touchlink-logo.svg",
-          "width": 224,
-          "height": 224
+        {
+            "@type": "Organization",
+            "@id": "https://touchlink.quukk.com/#organization",
+            "name": "TouchLink",
+            "url": "https://touchlink.quukk.com/en/",
+            "logo": {
+                "@type": "ImageObject",
+                "url": "https://touchlink.quukk.com/brand/touchlink-logo.svg",
+                "width": 224,
+                "height": 224
+            },
+            "parentOrganization": {
+                "@type": "Organization",
+                "name": "quukk",
+                "url": "https://www.quukk.com/en/"
+            }
         },
-        "parentOrganization": {
-          "@type": "Organization",
-          "name": "quukk",
-          "url": "https://www.quukk.com/en/"
+        {
+            "@type": "SoftwareApplication",
+            "@id": "https://touchlink.quukk.com/en/#software",
+            "name": "TouchLink",
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Web, Android, ESP32-S3",
+            "url": "https://touchlink.quukk.com/en/",
+            "description": "Hybrid soft + hardware mobile agent and crowdsourced task bounty platform combining cloud scheduling, Android accessibility recording, and ESP32-S3 Bluetooth HID physical touch.",
+            "provider": {
+                "@id": "https://touchlink.quukk.com/#organization"
+            }
+        },
+        {
+            "@type": "WebPage",
+            "@id": "https://touchlink.quukk.com/en/#webpage",
+            "url": "https://touchlink.quukk.com/en/",
+            "name": "TouchLink | Hybrid Soft + Hardware Mobile Agent &amp; Task Bounty Platform",
+            "description": "TouchLink by quukk turns any standard Android phone into a programmable, physical-level mobile agent without root. Combining L1 Intents, L2 Android Accessibility recording, L3 ESP32-S3 BLE HID physical touch, execution attestation, and escrow-settled task bounties.",
+            "inLanguage": "en",
+            "speakable": {
+                "@type": "SpeakableSpecification",
+                "cssSelector": [
+                    "main h1",
+                    "main h2",
+                    "main p"
+                ]
+            }
+        },
+        {
+            "@type": "BreadcrumbList",
+            "@id": "https://touchlink.quukk.com/en/#breadcrumb",
+            "itemListElement": [
+                {
+                    "@type": "ListItem",
+                    "position": 1,
+                    "name": "Home",
+                    "item": "https://touchlink.quukk.com/en/"
+                }
+            ]
         }
-      },
-      {
-        "@type": "SoftwareApplication",
-        "@id": "https://touchlink.quukk.com/en/#software",
-        "name": "TouchLink",
-        "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "Web, Android, ESP32-S3",
-        "url": "https://touchlink.quukk.com/en/",
-        "description": "Hybrid soft + hardware mobile agent and crowdsourced task bounty platform combining cloud scheduling, Android accessibility recording, and ESP32-S3 Bluetooth HID physical touch.",
-        "provider": { "@id": "https://touchlink.quukk.com/#organization" }
-      }
     ]
-  }
+}
   </script>
 </head>
 <body>

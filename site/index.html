@@ -6,14 +6,16 @@
   <title>灵指 TouchLink｜软硬协同手机智能体与移动任务悬赏平台</title>
   <meta name="description" content="灵指（TouchLink）是 quukk 旗下软硬协同手机智能体（Mobile Agent）与移动任务悬赏平台。融合 L1 Intent、L2 Android 无障碍感知与操作录制、L3 ESP32-S3 蓝牙物理级 HID 触控，免 Root 驱动真机自动执行微信视频号归档、数据采集与跨 App 工作流，并内置任务悬赏与双式托管结算。">
   <meta name="keywords" content="灵指,TouchLink,手机智能体,Mobile Agent,ESP32 BLE HID,手机自动化,免Root自动化,Android无障碍录制,任务悬赏平台,微信视频号自动归档,软硬协同自动化,托管结算,quukk">
-  <meta name="robots" content="index, follow, max-image-preview:large">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
   <meta name="theme-color" content="#F5F7FA">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="canonical" href="https://touchlink.quukk.com/">
   <link rel="alternate" hreflang="zh-CN" href="https://touchlink.quukk.com/">
   <link rel="alternate" hreflang="en" href="https://touchlink.quukk.com/en/">
   <link rel="alternate" hreflang="x-default" href="https://touchlink.quukk.com/">
-  <link rel="alternate" type="text/plain" href="/llms.txt">
+  <link rel="alternate" type="text/plain" title="LLMs Index" href="/llms.txt">
+  <link rel="alternate" type="text/plain" title="LLMs Full Reference" href="/llms-full.txt">
+  <link rel="describedby" type="application/json" href="/agent-manifest.json">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="灵指 TouchLink">
   <meta property="og:title" content="灵指 TouchLink｜软硬协同手机智能体与移动任务悬赏平台">
@@ -36,106 +38,145 @@
   {
     "@context": "https://schema.org",
     "@graph": [
-      {
-        "@type": "Organization",
-        "@id": "https://touchlink.quukk.com/#organization",
-        "name": "TouchLink",
-        "alternateName": "灵指",
-        "url": "https://touchlink.quukk.com/",
-        "logo": {
-          "@type": "ImageObject",
-          "url": "https://touchlink.quukk.com/brand/touchlink-logo.svg",
-          "width": 224,
-          "height": 224
+        {
+            "@type": "Organization",
+            "@id": "https://touchlink.quukk.com/#organization",
+            "name": "TouchLink",
+            "alternateName": "灵指",
+            "url": "https://touchlink.quukk.com/",
+            "logo": {
+                "@type": "ImageObject",
+                "url": "https://touchlink.quukk.com/brand/touchlink-logo.svg",
+                "width": 224,
+                "height": 224
+            },
+            "parentOrganization": {
+                "@type": "Organization",
+                "name": "quukk",
+                "url": "https://www.quukk.com/"
+            }
         },
-        "parentOrganization": {
-          "@type": "Organization",
-          "name": "quukk",
-          "url": "https://www.quukk.com/"
+        {
+            "@type": "WebSite",
+            "@id": "https://touchlink.quukk.com/#website",
+            "name": "灵指 TouchLink",
+            "url": "https://touchlink.quukk.com/",
+            "inLanguage": [
+                "zh-CN",
+                "en"
+            ],
+            "publisher": {
+                "@id": "https://touchlink.quukk.com/#organization"
+            }
+        },
+        {
+            "@type": "SoftwareApplication",
+            "@id": "https://touchlink.quukk.com/#software",
+            "name": "灵指 TouchLink",
+            "alternateName": [
+                "灵指",
+                "TouchLink",
+                "TouchLink Mobile Agent"
+            ],
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Web, Android, ESP32-S3",
+            "url": "https://touchlink.quukk.com/",
+            "description": "面向个人与智能组织的软硬协同手机智能体与任务悬赏平台，支持云端任务蓝图编排、手机端无障碍操作录制、ESP32-S3 蓝牙物理级 HID 触控执行、执行过程存证回放及统一账号与托管结算。",
+            "featureList": [
+                "L1 Intent + L2 Android 无障碍感知 + L3 ESP32-S3 蓝牙物理 HID 三层混合执行",
+                "手机端一键录制操作流，自动生成可复用的声明式 Workflow DSL 任务蓝图",
+                "支持平台官方发单与用户 C2C 悬赏发单，集成站内充值与双式托管账本",
+                "关键步骤截图留痕与 attestation_hash 存证校验，支持时间线回放与自动/人工验收",
+                "内置微信视频号内容自动提取归档（AgentWiki 联动）、跨 App 巡检与自主 Agent 模板"
+            ],
+            "provider": {
+                "@id": "https://touchlink.quukk.com/#organization"
+            }
+        },
+        {
+            "@type": "FAQPage",
+            "@id": "https://touchlink.quukk.com/#faq",
+            "mainEntity": [
+                {
+                    "@type": "Question",
+                    "name": "什么是灵指（TouchLink）？",
+                    "acceptedAnswer": {
+                        "@type": "Answer",
+                        "text": "灵指（TouchLink）是 quukk 智能组织生态下的软硬协同手机智能体与任务悬赏平台。它由云端中枢控制台、Android 感知与录制端、以及 ESP32-S3 蓝牙物理级 HID 硬件三端协同构成，可以把手机操作录制为标准任务蓝图并调度真机自动执行。"
+                    }
+                },
+                {
+                    "@type": "Question",
+                    "name": "为什么需要搭配 ESP32-S3 蓝牙 HID 硬件？纯软件不行吗？",
+                    "acceptedAnswer": {
+                        "@type": "Answer",
+                        "text": "纯软件方案（仅靠无障碍点击或 ADB 注入）在主流 App 中极易遇到隐藏控件树、安全键盘拦截或注入风控。ESP32-S3 通过标准蓝牙 HID 协议模拟真实物理手指触控、弧线滑动与键盘输入，无需手机 Root、无需长期连接 USB 数据线，在保证拟人稳定性的同时支持软件与硬件自动降级切换。"
+                    }
+                },
+                {
+                    "@type": "Question",
+                    "name": "普通 Android 手机使用灵指需要 Root 或解锁 Bootloader 吗？",
+                    "acceptedAnswer": {
+                        "@type": "Answer",
+                        "text": "不需要。灵指 Android 端仅使用系统标准无障碍服务（Accessibility）与蓝牙 BLE 通信即可工作，无需 Root、无需刷机，也不会破坏手机系统安全机制。"
+                    }
+                },
+                {
+                    "@type": "Question",
+                    "name": "个人用户如何在手机上录制任务、接单执行或发布悬赏？",
+                    "acceptedAnswer": {
+                        "@type": "Answer",
+                        "text": "在 Android App 内点击「录制工坊」即可记录一次真实操作并上传为可复用任务蓝图；在「任务广场」可直接认领公开或私有任务执行并回传存证结果领取奖励金；也可以使用灵指账户余额在手机端或 Web 控制台发布悬赏，让其他真机节点协作完成。"
+                    }
+                },
+                {
+                    "@type": "Question",
+                    "name": "任务悬赏的资金安全与结果真实性如何保障？",
+                    "acceptedAnswer": {
+                        "@type": "Answer",
+                        "text": "灵指内置统一账户与站内充值体系，并在平台内采用双式托管账本（Escrow Ledger）：发单时按单冻结预算，执行端需上报步骤日志、关键截图与 attestation_hash 存证，经自动验真或发单方复核通过后才释放奖励金，未成交预算随时可退回可用余额。"
+                    }
+                },
+                {
+                    "@type": "Question",
+                    "name": "灵指内置了哪些开箱即用的任务模板？",
+                    "acceptedAnswer": {
+                        "@type": "Answer",
+                        "text": "内置包括微信视频号内容自动提取分析并归档至 AgentWiki（wechat_video_archive）、微信与抖音未读巡检、通用自主跨 App 探索（general_agent）以及声明式公开页面核验 DSL 模板，同时支持用户自行上传与分享新的蓝图。"
+                    }
+                }
+            ]
+        },
+        {
+            "@type": "WebPage",
+            "@id": "https://touchlink.quukk.com/#webpage",
+            "url": "https://touchlink.quukk.com/",
+            "name": "灵指 TouchLink｜软硬协同手机智能体与移动任务悬赏平台",
+            "description": "灵指（TouchLink）是 quukk 旗下软硬协同手机智能体（Mobile Agent）与移动任务悬赏平台。融合 L1 Intent、L2 Android 无障碍感知与操作录制、L3 ESP32-S3 蓝牙物理级 HID 触控，免 Root 驱动真机自动执行微信视频号归档、数据采集与跨 App 工作流，并内置任务悬赏与双式托管结算。",
+            "inLanguage": "zh-CN",
+            "speakable": {
+                "@type": "SpeakableSpecification",
+                "cssSelector": [
+                    "main h1",
+                    "main h2",
+                    "main p"
+                ]
+            }
+        },
+        {
+            "@type": "BreadcrumbList",
+            "@id": "https://touchlink.quukk.com/#breadcrumb",
+            "itemListElement": [
+                {
+                    "@type": "ListItem",
+                    "position": 1,
+                    "name": "首页",
+                    "item": "https://touchlink.quukk.com/"
+                }
+            ]
         }
-      },
-      {
-        "@type": "WebSite",
-        "@id": "https://touchlink.quukk.com/#website",
-        "name": "灵指 TouchLink",
-        "url": "https://touchlink.quukk.com/",
-        "inLanguage": ["zh-CN", "en"],
-        "publisher": { "@id": "https://touchlink.quukk.com/#organization" }
-      },
-      {
-        "@type": "SoftwareApplication",
-        "@id": "https://touchlink.quukk.com/#software",
-        "name": "灵指 TouchLink",
-        "alternateName": ["灵指", "TouchLink", "TouchLink Mobile Agent"],
-        "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "Web, Android, ESP32-S3",
-        "url": "https://touchlink.quukk.com/",
-        "description": "面向个人与智能组织的软硬协同手机智能体与任务悬赏平台，支持云端任务蓝图编排、手机端无障碍操作录制、ESP32-S3 蓝牙物理级 HID 触控执行、执行过程存证回放及统一账号与托管结算。",
-        "featureList": [
-          "L1 Intent + L2 Android 无障碍感知 + L3 ESP32-S3 蓝牙物理 HID 三层混合执行",
-          "手机端一键录制操作流，自动生成可复用的声明式 Workflow DSL 任务蓝图",
-          "支持平台官方发单与用户 C2C 悬赏发单，集成站内充值与双式托管账本",
-          "关键步骤截图留痕与 attestation_hash 存证校验，支持时间线回放与自动/人工验收",
-          "内置微信视频号内容自动提取归档（AgentWiki 联动）、跨 App 巡检与自主 Agent 模板"
-        ],
-        "provider": { "@id": "https://touchlink.quukk.com/#organization" }
-      },
-      {
-        "@type": "FAQPage",
-        "@id": "https://touchlink.quukk.com/#faq",
-        "mainEntity": [
-          {
-            "@type": "Question",
-            "name": "什么是灵指（TouchLink）？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "灵指（TouchLink）是 quukk 智能组织生态下的软硬协同手机智能体与任务悬赏平台。它由云端中枢控制台、Android 感知与录制端、以及 ESP32-S3 蓝牙物理级 HID 硬件三端协同构成，可以把手机操作录制为标准任务蓝图并调度真机自动执行。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "为什么需要搭配 ESP32-S3 蓝牙 HID 硬件？纯软件不行吗？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "纯软件方案（仅靠无障碍点击或 ADB 注入）在主流 App 中极易遇到隐藏控件树、安全键盘拦截或注入风控。ESP32-S3 通过标准蓝牙 HID 协议模拟真实物理手指触控、弧线滑动与键盘输入，无需手机 Root、无需长期连接 USB 数据线，在保证拟人稳定性的同时支持软件与硬件自动降级切换。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "普通 Android 手机使用灵指需要 Root 或解锁 Bootloader 吗？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "不需要。灵指 Android 端仅使用系统标准无障碍服务（Accessibility）与蓝牙 BLE 通信即可工作，无需 Root、无需刷机，也不会破坏手机系统安全机制。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "个人用户如何在手机上录制任务、接单执行或发布悬赏？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "在 Android App 内点击「录制工坊」即可记录一次真实操作并上传为可复用任务蓝图；在「任务广场」可直接认领公开或私有任务执行并回传存证结果领取奖励金；也可以使用灵指账户余额在手机端或 Web 控制台发布悬赏，让其他真机节点协作完成。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "任务悬赏的资金安全与结果真实性如何保障？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "灵指内置统一账户与站内充值体系，并在平台内采用双式托管账本（Escrow Ledger）：发单时按单冻结预算，执行端需上报步骤日志、关键截图与 attestation_hash 存证，经自动验真或发单方复核通过后才释放奖励金，未成交预算随时可退回可用余额。"
-            }
-          },
-          {
-            "@type": "Question",
-            "name": "灵指内置了哪些开箱即用的任务模板？",
-            "acceptedAnswer": {
-              "@type": "Answer",
-              "text": "内置包括微信视频号内容自动提取分析并归档至 AgentWiki（wechat_video_archive）、微信与抖音未读巡检、通用自主跨 App 探索（general_agent）以及声明式公开页面核验 DSL 模板，同时支持用户自行上传与分享新的蓝图。"
-            }
-          }
-        ]
-      }
     ]
-  }
+}
   </script>
 </head>
 <body>

@@ -1,0 +1,38 @@
+# 灵指 TouchLink (https://touchlink.quukk.com/)
+
+> 灵指（TouchLink）是 quukk 智能组织生态旗下的软硬协同手机智能体（Mobile Agent）与移动任务悬赏平台。通过云端中枢调度（Server）、Android 端无障碍感知与操作录制（App）、以及 ESP32-S3 蓝牙物理级 HID 执行器（Hardware），将任意标准 Android 手机升级为免 Root、免数据线、可编排、可验证的物理级移动智能体节点。
+
+## 官方入口与机器可读发现
+
+- [中文官网](https://touchlink.quukk.com/): 产品架构、三层混合执行与移动任务悬赏说明。
+- [English Homepage](https://touchlink.quukk.com/en/): Hybrid Soft + Hardware Mobile Agent & Task Bounty Platform.
+- [官方 ESP32-S3 硬件专页](https://touchlink.quukk.com/hardware): 1.83 英寸瓷白状态屏、急停保护与背面二维码一扫配对蓝牙 + Wi-Fi。
+- [完整技术说明 llms-full.txt](https://touchlink.quukk.com/llms-full.txt): 面向大语言模型与 AI 搜索引擎的完整架构、存证账本与 FAQ。
+- [智能体能力清单 agent-manifest.json](https://touchlink.quukk.com/agent-manifest.json): 结构化产品元数据、三层协议栈与公开页面清单。
+- [品牌与标志规范（中文）](https://touchlink.quukk.com/brand/) · [Brand & Mark Guidelines (EN)](https://touchlink.quukk.com/en/brand/)
+- [所属智能组织母站 quukk](https://www.quukk.com/)
+
+## 核心架构（三层混合执行）
+- **L1 Intent / DeepLink**：系统级秒开应用与页面路由，零额外交互开销。
+- **L2 Android Accessibility（无障碍感知与录制）**：实时读取界面语义树与结构化文本，支持在手机端直接录制用户操作流并导出为标准声明式 Workflow DSL。
+- **L3 ESP32-S3 BLE HID 硬件触控与键盘**：通过标准蓝牙人机接口协议执行真实物理触控、拟人贝塞尔弧线滑动与键盘输入，无需 Root、无需 USB ADB 调试线，有效规避软件注入拦截与风控。
+
+## 平台核心能力
+- **任务蓝图（Task Blueprint）**：支持内置模板（如微信视频号自动归档至天枢 AgentWiki、跨 App 巡检）、手机端录制上传与 JSON Workflow DSL。
+- **任务悬赏与众包（Task Bounty）**：支持官方发单与用户 C2C 悬赏发单，内置双式托管账本按单冻结预算、验真后自动释放奖励金。
+- **执行过程存证（Execution Attestation）**：关键步骤留存现场截图与动作序列哈希（`attestation_hash`），支持时间线回放与自动/人工验收。
+
+## 为什么选择软硬协同而非纯软件手机自动化？
+
+1. **免 Root、免长期插 USB 调试线**：纯 ADB 方案离开电脑或重启手机即断连，Root 方案破坏金融与企业 App 安全合规；灵指仅使用标准 Android 无障碍感知配合蓝牙 BLE HID 即可独立运行。
+2. **突破无障碍隐藏控件与安全键盘限制**：当目标 App 采用自绘引擎（Flutter / 游戏引擎 / WebView Canvas）或禁止软件注入点击时，L3 ESP32-S3 通过标准蓝牙外设协议完成真实物理级点击与滑动。
+3. **可验证的众包悬赏闭环**：通过步骤级截图快照与 `attestation_hash` 哈希链结合双式托管账本（Escrow Ledger），让陌生真机节点之间的任务委托具备可审计的交付凭证。
+
+## 在 quukk 智能组织生态中的定位
+
+- **灵指（TouchLink） vs 璇玑（XuanGene，https://www.xuangene.com/）**：璇玑编排 Windows / Linux / macOS 服务器与桌面机器的工作流；灵指专门解决真实智能手机 App 生态中的物理级自动化与移动任务悬赏。
+- **与天枢（AgentWiki，https://agentwiki.quukk.com/）协同**：灵指采集的微信视频号、移动端图文与巡检结果可直接归档写入天枢知识空间，供桌面编程与研究智能体检索引用。
+
+## English Full Summary (TouchLink Mobile Agent)
+
+**TouchLink (灵指)** (`https://touchlink.quukk.com/en/`) is a hybrid software + hardware mobile agent and task bounty platform in the **quukk** ecosystem (`https://www.quukk.com/en/`). By combining Cloud WSS/REST orchestration, an Android Accessibility perception & workflow-recording app (L1 Intent + L2 UI tree), and an official **ESP32-S3 Bluetooth BLE HID physical touch & keyboard actuator** (L3 with a 1.83-inch status display, physical emergency-stop button, and single-scan QR Bluetooth + 2.4GHz Wi-Fi provisioning), TouchLink turns standard unrooted Android phones into verifiable physical agent nodes with screenshot attestation (`attestation_hash`) and double-entry escrow task settlement.
