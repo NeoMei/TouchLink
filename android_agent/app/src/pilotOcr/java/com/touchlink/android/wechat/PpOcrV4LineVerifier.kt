@@ -156,6 +156,24 @@ internal class PpOcrV4LineVerifier private constructor(
                     runCatching { session.close() }
                     return null
                 }
+                // Warm up ONNX execution providers & arena memory once during cold-init budget
+                // so the first real verification/baseline frame does not spend inference timeout on JIT setup.
+                runCatching {
+                    val warmShape = longArrayOf(
+                        1L,
+                        3L,
+                        PpOcrV4Codec.INPUT_HEIGHT.toLong(),
+                        PpOcrV4Codec.MIN_PADDED_WIDTH.toLong(),
+                    )
+                    val warmBuf = FloatBuffer.allocate(
+                        3 * PpOcrV4Codec.INPUT_HEIGHT * PpOcrV4Codec.MIN_PADDED_WIDTH,
+                    )
+                    OnnxTensor.createTensor(env, warmBuf, warmShape).use { warmTensor ->
+                        OrtSession.RunOptions().use { warmOpts ->
+                            session.run(mapOf(inputName to warmTensor), warmOpts).close()
+                        }
+                    }
+                }
                 CompiledModel(
                     env = env,
                     session = session,

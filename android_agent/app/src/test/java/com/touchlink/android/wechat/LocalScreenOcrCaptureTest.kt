@@ -4277,4 +4277,42 @@ class LocalScreenOcrCaptureTest {
         }
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(recheckedStrong, wxid).ok)
     }
+
+    @Test
+    fun chatModeSecondPassPrioritizesHeaderAndBottomBandBeforeMidHistory() = runBlocking {
+        val midHistory = (0 until 24).map { idx ->
+            val y = 180 + idx * 18
+            OcrLineBlock("历史消息$idx", intArrayOf(510, y, 860, y + 14), confidence = 0.45f)
+        }
+        val headerBlock = OcrLineBlock("目标客户", intArrayOf(380, 65, 620, 110), confidence = 0.55f)
+        val bottomTrailingBlock = OcrLineBlock("把图片 添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.52f)
+        val inputBlocks = listOf(midHistory.first()) + midHistory.drop(1) + listOf(headerBlock, bottomTrailingBlock)
+
+        val out = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = { _, _ -> 0xFFEDEDED.toInt() },
+            recycleBitmap = {},
+            meRowReader = null,
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray): LocalScreenOcrCapture.SecondaryLineResult =
+                        when {
+                            b[1] == 65 -> LocalScreenOcrCapture.SecondaryLineResult("目标客户", 0.99f)
+                            b[1] == 882 -> LocalScreenOcrCapture.SecondaryLineResult("把图片添加到笔记", 0.99f)
+                            else -> LocalScreenOcrCapture.SecondaryLineResult("历史", 0.90f)
+                        }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done -> done(Result.success(inputBlocks)) {} },
+        )
+
+        val outHeader = out.single { it.boundsNorm[1] == 65 }
+        val outBottom = out.single { it.boundsNorm[1] == 882 }
+        assertEquals("目标客户", outHeader.secondaryText)
+        assertEquals(0.99f, outHeader.secondaryConfidence, 0.0001f)
+        assertEquals("把图片添加到笔记", outBottom.secondaryText)
+        assertEquals(0.99f, outBottom.secondaryConfidence, 0.0001f)
+    }
 }

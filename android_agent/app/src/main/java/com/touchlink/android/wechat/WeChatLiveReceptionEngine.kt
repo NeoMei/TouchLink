@@ -149,6 +149,7 @@ class WeChatLiveReceptionEngine(
         val samples: IntArray,
         val meanLumaDiffFromCanvas: Int,
         val strokeDensityPct: Int,
+        val canonicalTextHash: String = "",
     ) {
         fun deepCopy(): ActiveHistoryTrailingRow = ActiveHistoryTrailingRow(
             boundsPx = boundsPx.copyOf(),
@@ -157,6 +158,7 @@ class WeChatLiveReceptionEngine(
             samples = samples.copyOf(),
             meanLumaDiffFromCanvas = meanLumaDiffFromCanvas,
             strokeDensityPct = strokeDensityPct,
+            canonicalTextHash = canonicalTextHash,
         )
     }
 
@@ -3503,8 +3505,8 @@ class WeChatLiveReceptionEngine(
         val tb = trailingRow.boundsNorm
         return item.bounds[1] >= mediaBottomNorm - 4 &&
             item.bounds[3] <= tb[3] + 4 &&
-            abs(item.bounds[0] - tb[0]) <= 12 &&
-            abs(item.bounds[2] - tb[2]) <= 12 &&
+            abs(item.bounds[0] - tb[0]) <= 35 &&
+            abs(item.bounds[2] - tb[2]) <= 35 &&
             abs(item.bounds[1] - tb[1]) <= 8 &&
             abs(item.bounds[3] - tb[3]) <= 8
     }
@@ -3664,7 +3666,7 @@ class WeChatLiveReceptionEngine(
                 hasBlurredRightAboveBoundary = true
             }
         }
-        if (!hasBlurredRightAboveBoundary) {
+        if (!hasBlurredRightAboveBoundary && matchedTrailingCount == 0) {
             return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.NO_BLURRED_RIGHT_ABOVE)
         }
 
@@ -3678,8 +3680,8 @@ class WeChatLiveReceptionEngine(
                     blk.boundsNorm.size == 4 &&
                     blk.boundsNorm[1] >= mediaBottomNorm - 4 &&
                     blk.boundsNorm[3] <= trObs.boundsNorm[3] + 4 &&
-                    abs(blk.boundsNorm[0] - trObs.boundsNorm[0]) <= 12 &&
-                    abs(blk.boundsNorm[2] - trObs.boundsNorm[2]) <= 12 &&
+                    abs(blk.boundsNorm[0] - trObs.boundsNorm[0]) <= 35 &&
+                    abs(blk.boundsNorm[2] - trObs.boundsNorm[2]) <= 35 &&
                     WeChatChatBackfillVerifier.sha256TextForMediaBoundary(blk.text) == trObs.textHash
                 !isTrBlock && blk.boundsNorm[3] > boundaryTopNorm + 4
             }
@@ -3725,6 +3727,7 @@ class WeChatLiveReceptionEngine(
                         samples = tr.samples.copyOf(),
                         meanLumaDiffFromCanvas = tr.meanLumaDiffFromCanvas,
                         strokeDensityPct = tr.strokeDensityPct,
+                        canonicalTextHash = tr.canonicalTextHash,
                     )
                 },
                 requiresRoundedAvatarSilhouette = usedAvatarSilhouetteRecovery,
@@ -3860,7 +3863,8 @@ class WeChatLiveReceptionEngine(
             if (cy !in 148..maxBubbleY) continue
             if (WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(blk)) continue
             if (!WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(blk) &&
-                WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.text)
+                (WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.text) ||
+                    (blk.secondaryText.isNotEmpty() && WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.secondaryText)))
             ) {
                 return true
             }
@@ -3940,7 +3944,11 @@ class WeChatLiveReceptionEngine(
         val cTr = curr.trailingRow
         if ((pTr == null) != (cTr == null)) return false
         if (pTr != null && cTr != null) {
-            if (pTr.textHash != cTr.textHash) return false
+            val exactHashMatches = pTr.textHash == cTr.textHash
+            val canonicalHashMatches = pTr.canonicalTextHash.isNotEmpty() &&
+                cTr.canonicalTextHash.isNotEmpty() &&
+                pTr.canonicalTextHash == cTr.canonicalTextHash
+            if (!exactHashMatches && !canonicalHashMatches) return false
             if (pTr.boundsNorm.size != 4 || cTr.boundsNorm.size != 4 || pTr.boundsPx.size != 4 || cTr.boundsPx.size != 4) {
                 return false
             }
