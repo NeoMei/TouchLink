@@ -3420,16 +3420,23 @@ object WeChatChatBackfillVerifier {
         if (listOf(16, 32, 48).count { rgbDistance(readNorm(it, cy), rowBgRgb) <= 20 } < 2) return false
         if (listOf(972, 982, 990).count { rgbDistance(readNorm(it, cy), rowBgRgb) <= 20 } < 2) return false
 
-        var lxPx = ((x1 * widthPx) / 1000).coerceIn(0, widthPx - 1)
-        var rxPx = ((x2 * widthPx) / 1000).coerceIn(lxPx + 1, widthPx - 1)
-        var tyPx = ((y1 * heightPx) / 1000).coerceIn(0, heightPx - 1)
-        var byPx = ((y2 * heightPx) / 1000).coerceIn(tyPx + 1, heightPx - 1)
+        val initLxPx = ((x1 * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        val initRxPx = ((x2 * widthPx) / 1000).coerceIn(initLxPx + 1, widthPx - 1)
+        val initTyPx = ((y1 * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        val initByPx = ((y2 * heightPx) / 1000).coerceIn(initTyPx + 1, heightPx - 1)
+        var lxPx = initLxPx
+        var rxPx = initRxPx
+        var tyPx = initTyPx
+        var byPx = initByPx
 
         val minLxPx = ((655 * widthPx) / 1000).coerceIn(0, widthPx - 1)
-        val maxRxPx = ((932 * widthPx) / 1000).coerceIn(minLxPx + 1, widthPx - 1)
+        val maxRxPx = ((922 * widthPx) / 1000).coerceIn(minLxPx + 1, widthPx - 1)
         val maxVertExpandPx = maxOf(64, (72 * heightPx) / 1000)
-        val minTyPx = maxOf((215 * heightPx) / 1000, tyPx - maxVertExpandPx).coerceIn(0, heightPx - 1)
-        val maxByPx = minOf((872 * heightPx) / 1000, byPx + maxVertExpandPx).coerceIn(minTyPx + 1, heightPx - 1)
+        val minTyPx = maxOf((215 * heightPx) / 1000, initTyPx - maxVertExpandPx).coerceIn(0, heightPx - 1)
+        val maxByPx = minOf((872 * heightPx) / 1000, initByPx + maxVertExpandPx).coerceIn(minTyPx + 1, heightPx - 1)
+        val padYPx = maxOf(16, (12 * heightPx) / 1000)
+        val maxHorizGapPx = maxOf(4, (4 * widthPx) / 1000)
+        val maxVertGapPx = maxOf(20, (14 * heightPx) / 1000)
         val leftTitleRefPx = ((250 * widthPx) / 1000).coerceIn(0, widthPx - 1)
         val divOutsideStepPx = maxOf(3, (4 * heightPx) / 1000)
 
@@ -3457,7 +3464,6 @@ object WeChatChatBackfillVerifier {
         }
 
         fun rowHasThumbContent(py: Int, xLo: Int, xHi: Int): Boolean {
-            if (isThinHorizontalDividerRow(py, (xLo + xHi) / 2)) return false
             var hits = 0
             var px = xLo
             while (px <= xHi) {
@@ -3470,24 +3476,69 @@ object WeChatChatBackfillVerifier {
             return false
         }
 
-        while (lxPx > minLxPx && columnHasThumbContent(lxPx - 1, tyPx, byPx)) {
-            lxPx--
+        fun expandHorizontal(yLo: Int, yHi: Int) {
+            var gapL = 0
+            var pxL = lxPx - 1
+            while (pxL > minLxPx) {
+                if (columnHasThumbContent(pxL, yLo, yHi)) {
+                    lxPx = pxL
+                    gapL = 0
+                } else {
+                    gapL++
+                    if (gapL > maxHorizGapPx) break
+                }
+                pxL--
+            }
+            var gapR = 0
+            var pxR = rxPx + 1
+            while (pxR < maxRxPx) {
+                if (columnHasThumbContent(pxR, yLo, yHi)) {
+                    rxPx = pxR
+                    gapR = 0
+                } else {
+                    gapR++
+                    if (gapR > maxHorizGapPx) break
+                }
+                pxR++
+            }
         }
-        while (rxPx < maxRxPx && columnHasThumbContent(rxPx + 1, tyPx, byPx)) {
-            rxPx++
+
+        fun expandVertical(xLo: Int, xHi: Int) {
+            val midProbePx = (xLo + xHi) / 2
+            var gapU = 0
+            var pyU = tyPx - 1
+            while (pyU > minTyPx) {
+                if (isThinHorizontalDividerRow(pyU, midProbePx)) break
+                if (rowHasThumbContent(pyU, xLo, xHi)) {
+                    tyPx = pyU
+                    gapU = 0
+                } else {
+                    gapU++
+                    if (gapU > maxVertGapPx) break
+                }
+                pyU--
+            }
+            var gapD = 0
+            var pyD = byPx + 1
+            while (pyD < maxByPx) {
+                if (isThinHorizontalDividerRow(pyD, midProbePx)) break
+                if (rowHasThumbContent(pyD, xLo, xHi)) {
+                    byPx = pyD
+                    gapD = 0
+                } else {
+                    gapD++
+                    if (gapD > maxVertGapPx) break
+                }
+                pyD++
+            }
         }
-        while (tyPx > minTyPx && rowHasThumbContent(tyPx - 1, lxPx, rxPx)) {
-            tyPx--
-        }
-        while (byPx < maxByPx && rowHasThumbContent(byPx + 1, lxPx, rxPx)) {
-            byPx++
-        }
-        while (lxPx > minLxPx && columnHasThumbContent(lxPx - 1, tyPx, byPx)) {
-            lxPx--
-        }
-        while (rxPx < maxRxPx && columnHasThumbContent(rxPx + 1, tyPx, byPx)) {
-            rxPx++
-        }
+
+        val yPadLo = maxOf(minTyPx, initTyPx - padYPx)
+        val yPadHi = minOf(maxByPx, initByPx + padYPx)
+        expandHorizontal(yPadLo, yPadHi)
+        expandVertical(lxPx, rxPx)
+        expandHorizontal(minOf(tyPx, yPadLo), maxOf(byPx, yPadHi))
+        expandVertical(lxPx, rxPx)
         if (lxPx <= minLxPx || rxPx >= maxRxPx || tyPx <= minTyPx || byPx >= maxByPx) return false
 
         val cwPx = rxPx - lxPx + 1
@@ -3584,17 +3635,23 @@ object WeChatChatBackfillVerifier {
             if (maxFlat * 100 >= outerNonBg.size * 80) return false
         }
 
-        // 2) Sample 9x9 interior grid + mid-ring to verify multi-tone image/poster content (including white-framed
-        //    grayscale or dark-card video covers) while rejecting sparse text boxes and white-framed flat fills.
+        // 2) Sample 9x9 interior grid (strictly inside any thin border frame) + mid-ring to verify multi-tone
+        //    image/poster content while rejecting sparse text boxes and bordered flat-colored fills.
+        val insetGrid = maxOf(insetOut + 2, minOf(cwPx, chPx) / 10)
+        val gxLo = lxPx + insetGrid
+        val gxHi = rxPx - insetGrid
+        val gyLo = tyPx + insetGrid
+        val gyHi = byPx - insetGrid
+        if (gxHi <= gxLo + 4 || gyHi <= gyLo + 4) return false
         val samples = ArrayList<Int>(136)
         for (gy in 0..8) {
-            val sy = yLo + ((yHi - yLo) * gy) / 8
+            val sy = gyLo + ((gyHi - gyLo) * gy) / 8
             for (gx in 0..8) {
-                val sx = xLo + ((xHi - xLo) * gx) / 8
+                val sx = gxLo + ((gxHi - gxLo) * gx) / 8
                 samples.add(readClampedPx(sx, sy))
             }
         }
-        val insetMid = maxOf(insetOut + 2, minOf(cwPx, chPx) / 6)
+        val insetMid = maxOf(insetGrid + 2, minOf(cwPx, chPx) / 6)
         val mxLo = lxPx + insetMid
         val mxHi = rxPx - insetMid
         val myLo = tyPx + insetMid

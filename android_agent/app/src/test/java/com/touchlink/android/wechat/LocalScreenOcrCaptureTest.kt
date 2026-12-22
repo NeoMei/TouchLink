@@ -4284,6 +4284,7 @@ class LocalScreenOcrCaptureTest {
             withMenuRowPixels: Boolean,
             flatSolidBubbleFill: Int? = null,
             whiteFramedPoster: Boolean = false,
+            whiteCaptionStrip: Boolean = false,
             whiteFramedFlatFill: Int? = null,
             thumbLeftNorm: Int = 785,
             thumbRightNorm: Int = 875,
@@ -4311,6 +4312,9 @@ class LocalScreenOcrCaptureTest {
                     if (nx in 934..952 && menuBands.any { (_, ry) -> ny in (ry.first + 5)..(ry.last - 5) }) {
                         color = 0xFF909090.toInt()
                     }
+                    if (whiteCaptionStrip && nx in 560..768 && ny in 551..564) {
+                        color = 0xFF888888.toInt()
+                    }
                 }
                 if (nx in thumbLeftNorm..thumbRightNorm && ny in 538..578) {
                     val onThinBorder = nx <= thumbLeftNorm + 1 || nx >= thumbRightNorm - 1 || ny <= 539 || ny >= 577
@@ -4320,6 +4324,17 @@ class LocalScreenOcrCaptureTest {
                             nx in (thumbLeftNorm + 6)..(thumbRightNorm - 6) && ny in 542..576 -> {
                                 if (nx in (thumbLeftNorm + 24)..(thumbRightNorm - 24) && ny in 557..563) rowInk else whiteFramedFlatFill
                             }
+                            else -> rowBg
+                        }
+                    } else if (whiteCaptionStrip) {
+                        // Upper multi-tone photo + lower rowBg-colored white caption strip with inter-glyph whitespace
+                        // and thin dark frame around caption (so ring (2,2) triggers SUSPECTED_BUBBLE unless expanded).
+                        color = when {
+                            onThinBorder -> 0xFF3A3A3A.toInt()
+                            ny <= 557 && nx < (thumbLeftNorm + thumbRightNorm) / 2 -> 0xFF2E6BC6.toInt()
+                            ny <= 557 -> 0xFFE68A2E.toInt()
+                            ny in 563..575 && (nx in 796..799 || nx in 861..864 || ny == 563 || ny == 575) -> 0xFF3A3A3A.toInt()
+                            ny in 566..572 && (nx in 805..819 || nx in 838..852) -> rowInk
                             else -> rowBg
                         }
                     } else if (whiteFramedPoster) {
@@ -4420,6 +4435,17 @@ class LocalScreenOcrCaptureTest {
         val posterVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(bottomCaptionPosterOut, wxid)
         assertTrue("Expected white-framed bottom-caption poster thumbnail to pass, got ${posterVerify.errorCode}", posterVerify.ok)
         assertEquals(wxid, posterVerify.observedWechatId)
+
+        // Positive 3: thumbnail whose caption sits on a rowBg-colored white strip with inter-glyph whitespace
+        val whiteCaptionStripOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("热 词", intArrayOf(800, 565, 860, 573), confidence = 0.90f)),
+            pixelFn = buildThumbnailRowPixels(withMenuRowPixels = true, whiteCaptionStrip = true),
+        )
+        assertDebugMenuStateOrReleaseHidden(whiteCaptionStripOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+        assertFalse(whiteCaptionStripOut.any { it.hasBubbleContainerProof })
+        val whiteStripVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(whiteCaptionStripOut, wxid)
+        assertTrue("Expected white-caption-strip thumbnail to pass, got ${whiteStripVerify.errorCode}", whiteStripVerify.ok)
+        assertEquals(wxid, whiteStripVerify.observedWechatId)
 
         // Counterexample A: compact 1:1 square FLAT-SOLID green chat bubble on a Me-tab row MUST still reject!
         val squareFlatBubbleOut = runMeThumbnailDriver(
