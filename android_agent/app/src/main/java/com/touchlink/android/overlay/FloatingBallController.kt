@@ -53,6 +53,7 @@ class FloatingBallController(
     private val onTapToggleLiveReception: (() -> Unit)? = null,
     private val onTapCheckUnreadHint: (() -> Unit)? = null,
     private val onOverlayHiddenOrExited: (() -> Unit)? = null,
+    private val onTapConfirmLatestBottom: (() -> Unit)? = null,
 ) : CaptureOverlayGate {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -74,6 +75,7 @@ class FloatingBallController(
     private var unreadHintDisclosureText: String = "仅在本机识别主微信顶栏和底栏，不上传"
     private var unreadHintResultText: String = ""
     private var lastUnreadHintSeq: Long = 0L
+    private var awaitingBottomConfirmState: Boolean = false
     private var titleView: TextView? = null
     private var subtitleView: TextView? = null
     private var iconBadge: OrbIconView? = null
@@ -193,11 +195,13 @@ class FloatingBallController(
         running: Boolean = false,
         showBackfillActions: Boolean = false,
         liveActive: Boolean = false,
+        awaitingBottomConfirm: Boolean = false,
     ) {
         mainHandler.post {
             if (isShutdown) return@post
             backfillEnabled = showBackfillActions
             liveActiveState = liveActive
+            awaitingBottomConfirmState = awaitingBottomConfirm
             if (!Settings.canDrawOverlays(context)) return@post
             visibilityController.onShowRequested()
             if (rootCard == null) {
@@ -213,6 +217,7 @@ class FloatingBallController(
         running: Boolean,
         showBackfillActions: Boolean? = null,
         liveActive: Boolean? = null,
+        awaitingBottomConfirm: Boolean? = null,
     ) {
         mainHandler.post {
             if (isShutdown) return@post
@@ -221,6 +226,9 @@ class FloatingBallController(
             }
             if (liveActive != null) {
                 liveActiveState = liveActive
+            }
+            if (awaitingBottomConfirm != null) {
+                awaitingBottomConfirmState = awaitingBottomConfirm
             }
             if (rootCard != null) {
                 updateInternal(title, subtitle, running)
@@ -365,7 +373,11 @@ class FloatingBallController(
         }
 
         val lPill = TextView(context).apply {
-            text = if (liveActiveState) "停接" else "接待"
+            text = when {
+                liveActiveState -> "停接"
+                awaitingBottomConfirmState -> "已到底"
+                else -> "接待"
+            }
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             typeface = Typeface.DEFAULT_BOLD
@@ -373,11 +385,23 @@ class FloatingBallController(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor(if (liveActiveState) "#DC2626" else "#0D9488"))
+                setColor(
+                    Color.parseColor(
+                        when {
+                            liveActiveState -> "#DC2626"
+                            awaitingBottomConfirmState -> "#D97706"
+                            else -> "#0D9488"
+                        }
+                    )
+                )
             }
-            visibility = if (backfillEnabled && onTapToggleLiveReception != null) View.VISIBLE else View.GONE
+            visibility = if (backfillEnabled && (onTapToggleLiveReception != null || onTapConfirmLatestBottom != null)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         }
-        val lPillLp = LinearLayout.LayoutParams(dp(36), dp(28)).apply {
+        val lPillLp = LinearLayout.LayoutParams(dp(42), dp(28)).apply {
             rightMargin = dp(4)
         }
 
@@ -487,7 +511,17 @@ class FloatingBallController(
         // Dedicated Stop button (only visible when expanded + running)
         attachDragAndTap(stop, card, lp) { onTapStop() }
         // User-initiated WeChat single-chat A11y backfill & One-time consent OCR triggers
-        attachDragAndTap(lPill, card, lp) { onTapToggleLiveReception?.invoke() }
+        attachDragAndTap(lPill, card, lp) {
+            val isExplicitBottomConfirmTap = !isRunningState &&
+                !liveActiveState &&
+                awaitingBottomConfirmState &&
+                lPill.text?.toString() == "已到底"
+            if (isExplicitBottomConfirmTap && onTapConfirmLatestBottom != null) {
+                onTapConfirmLatestBottom.invoke()
+            } else {
+                onTapToggleLiveReception?.invoke()
+            }
+        }
         attachDragAndTap(bPill, card, lp) { onTapA11yBackfill?.invoke() }
         attachDragAndTap(oPill, card, lp) { onTapOcrBackfill?.invoke() }
         attachDragAndTap(vPill, card, lp) { onTapContactVerify?.invoke() }
@@ -625,9 +659,25 @@ class FloatingBallController(
         subtitleView?.text = subtitle
         stopPill?.visibility = if (running) View.VISIBLE else View.GONE
         livePill?.apply {
-            visibility = if (!running && backfillEnabled && onTapToggleLiveReception != null) View.VISIBLE else View.GONE
-            text = if (liveActiveState) "停接" else "接待"
-            (background as? GradientDrawable)?.setColor(Color.parseColor(if (liveActiveState) "#DC2626" else "#0D9488"))
+            visibility = if (!running && backfillEnabled && (onTapToggleLiveReception != null || onTapConfirmLatestBottom != null)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+            text = when {
+                liveActiveState -> "停接"
+                awaitingBottomConfirmState -> "已到底"
+                else -> "接待"
+            }
+            (background as? GradientDrawable)?.setColor(
+                Color.parseColor(
+                    when {
+                        liveActiveState -> "#DC2626"
+                        awaitingBottomConfirmState -> "#D97706"
+                        else -> "#0D9488"
+                    }
+                )
+            )
         }
         backfillPill?.visibility = if (!running && backfillEnabled && onTapA11yBackfill != null) View.VISIBLE else View.GONE
         ocrPill?.visibility = if (!running && backfillEnabled && onTapOcrBackfill != null) View.VISIBLE else View.GONE

@@ -1280,7 +1280,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     } else {
                         false
                     }
-                    WeChatIsolationController.onWeChatScroll(scrolledUp)
+                    WeChatIsolationController.onWeChatScroll(scrolledUp, windowId = event.windowId)
                     maybeRunPassiveWeChatProbe(now, force = false)
                 }
             }
