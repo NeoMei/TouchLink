@@ -854,6 +854,10 @@ object WeChatIsolationController {
         expectedVerificationEpoch = expectedVerificationEpoch,
     )
 
+    internal fun beginLiveCaptureProbeFence(): Long = engine.beginLiveCaptureProbeFence()
+
+    internal fun stopLiveCaptureProbeFence(token: Long) = engine.stopLiveCaptureProbeFence(token)
+
     fun confirmOcrConsentActivityWindow(
         windowId: Int,
         expectedFlowId: String = "",
@@ -938,6 +942,8 @@ object WeChatIsolationController {
         expectedOcrMode: String = "",
         expectedConsentSessionId: Long = -1L,
         deviceUnlocked: Boolean = true,
+        requireActiveExpectedPrimaryOrigin: Boolean = false,
+        expectedCaptureProbeToken: Long = -1L,
     ): WeChatGuardEngine.TransientReadableConfirmOutcome = engine.confirmTransientPrimaryWechatReadableIfMatching(
         pkg = pkg,
         windowTitle = windowTitle,
@@ -957,6 +963,8 @@ object WeChatIsolationController {
         expectedOcrMode = expectedOcrMode,
         expectedConsentSessionId = expectedConsentSessionId,
         deviceUnlocked = deviceUnlocked,
+        requireActiveExpectedPrimaryOrigin = requireActiveExpectedPrimaryOrigin,
+        expectedCaptureProbeToken = expectedCaptureProbeToken,
     )
 
     fun restoreOcrConsentIfMatching(

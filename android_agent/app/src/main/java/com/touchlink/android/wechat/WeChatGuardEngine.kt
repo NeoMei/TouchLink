@@ -142,6 +142,7 @@ class WeChatGuardEngine(
         val verificationEpoch: Long = -1L,
         val transientStartedAtMs: Long? = null,
         val floorAtSampleStartMs: Long? = null,
+        val activeTransientOrigin: OcrTransientWindowOrigin = OcrTransientWindowOrigin.NONE,
     )
 
     internal data class TransientReadableConfirmOutcome(
@@ -149,6 +150,8 @@ class WeChatGuardEngine(
         val clearedTransientTimer: Boolean = false,
         val errorCode: String = "",
         val reasonZh: String = "",
+        val staleExpectedPrimaryProbeIgnored: Boolean = false,
+        val probeStopped: Boolean = false,
     )
 
     enum class OcrConsentTransitionStage {
@@ -1127,7 +1130,27 @@ class WeChatGuardEngine(
         ) {
             return@synchronized false
         }
-        pendingOcrConsentSnapshot?.transientUnreadableStartedAtMs != null
+        val snap = pendingOcrConsentSnapshot ?: return@synchronized false
+        snap.transientUnreadableStartedAtMs != null &&
+            snap.activeTransientOrigin == OcrTransientWindowOrigin.EXPECTED_PRIMARY
+    }
+
+    private var nextLiveCaptureProbeToken: Long = 1L
+    private val activeLiveCaptureProbeTokens = LinkedHashSet<Long>()
+
+    internal fun beginLiveCaptureProbeFence(): Long = synchronized(lock) {
+        val token = nextLiveCaptureProbeToken++
+        if (nextLiveCaptureProbeToken <= 0L) {
+            nextLiveCaptureProbeToken = 1L
+        }
+        activeLiveCaptureProbeTokens.add(token)
+        token
+    }
+
+    internal fun stopLiveCaptureProbeFence(token: Long): Unit = synchronized(lock) {
+        if (token > 0L) {
+            activeLiveCaptureProbeTokens.remove(token)
+        }
     }
 
     internal fun noteOcrConsentActivityWindow(windowId: Int, nowMs: Long = System.currentTimeMillis()) {
@@ -1471,6 +1494,7 @@ class WeChatGuardEngine(
             verificationEpoch = snap.verificationEpoch,
             transientStartedAtMs = snap.transientUnreadableStartedAtMs,
             floorAtSampleStartMs = snap.transientMonotonicFloorMs,
+            activeTransientOrigin = snap.activeTransientOrigin,
         )
     }
 
@@ -1493,7 +1517,15 @@ class WeChatGuardEngine(
         expectedOcrMode: String = "",
         expectedConsentSessionId: Long = -1L,
         deviceUnlocked: Boolean = true,
+        requireActiveExpectedPrimaryOrigin: Boolean = false,
+        expectedCaptureProbeToken: Long = -1L,
     ): TransientReadableConfirmOutcome = synchronized(lock) {
+        if (expectedCaptureProbeToken > 0L && expectedCaptureProbeToken !in activeLiveCaptureProbeTokens) {
+            return@synchronized TransientReadableConfirmOutcome(
+                ok = true,
+                probeStopped = true,
+            )
+        }
         var snap = pendingOcrConsentSnapshot
         if (snap == null) {
             val alreadyFailed = firstConsentFailureAttribution != null ||
@@ -1560,7 +1592,7 @@ class WeChatGuardEngine(
             }
             val newUnreadableIntervalStarted = snap.transientUnreadableStartedAtMs != null &&
                 snap.transientDeferralSeq != preSampleContext.transientDeferralSeq
-            if (newUnreadableIntervalStarted) {
+            if (!requireActiveExpectedPrimaryOrigin && newUnreadableIntervalStarted) {
                 // Never let a sample taken before a new unreadable interval began clear the new timer.
                 return@synchronized TransientReadableConfirmOutcome(
                     ok = false,
@@ -1625,6 +1657,20 @@ class WeChatGuardEngine(
                 ok = false,
                 errorCode = "OCR_CONSENT_MISMATCH",
                 reasonZh = "核验会话或绑定配置已变更，已中止恢复",
+            )
+        }
+
+        if (requireActiveExpectedPrimaryOrigin &&
+            (snap.transientUnreadableStartedAtMs == null ||
+                snap.activeTransientOrigin != OcrTransientWindowOrigin.EXPECTED_PRIMARY ||
+                (preSampleContext != null &&
+                    (preSampleContext.activeTransientOrigin != OcrTransientWindowOrigin.EXPECTED_PRIMARY ||
+                        snap.transientDeferralSeq != preSampleContext.transientDeferralSeq)))
+        ) {
+            // Origin cleared or transitioned (e.g., to CONFIRMED_SYSTEM fade within 550ms); never treat as OTHER_APP or CLOCK_ROLLBACK.
+            return@synchronized TransientReadableConfirmOutcome(
+                ok = true,
+                staleExpectedPrimaryProbeIgnored = true,
             )
         }
 

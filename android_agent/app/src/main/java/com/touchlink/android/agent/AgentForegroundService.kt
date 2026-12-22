@@ -62,6 +62,7 @@ import com.touchlink.android.wechat.WeChatUiGuidance
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -140,6 +141,7 @@ class AgentForegroundService : Service() {
             val clearedTransientTimer: Boolean = false,
             val errorCode: String = "",
             val reasonZh: String = "",
+            val probeStopped: Boolean = false,
         )
 
         internal fun probeLiveTransientPrimaryMetadataOnce(
@@ -151,7 +153,12 @@ class AgentForegroundService : Service() {
             ocrMode: String,
             expectedFlowId: String = "",
             expectedVerificationEpoch: Long = -1L,
+            expectedCaptureProbeToken: Long = -1L,
+            probeStoppedChecker: () -> Boolean = { false },
         ): LiveTransientProbeStepResult {
+            if (probeStoppedChecker()) {
+                return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
+            }
             val cleanMode = ocrMode.trim()
             if (cleanMode != "live_baseline" && cleanMode != "live_increment") {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false)
@@ -169,13 +176,23 @@ class AgentForegroundService : Service() {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false)
             }
             val preSampleContext = controller.captureOcrPreSampleContext()
-            if (!preSampleContext.hadActiveSnapshot || preSampleContext.consentSessionId != expectedConsentSessionId) {
+            if (!preSampleContext.hadActiveSnapshot ||
+                preSampleContext.consentSessionId != expectedConsentSessionId ||
+                preSampleContext.transientStartedAtMs == null ||
+                preSampleContext.activeTransientOrigin != WeChatGuardEngine.OcrTransientWindowOrigin.EXPECTED_PRIMARY
+            ) {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false)
             }
             val sampleStartedAtMs = clockMs()
             val unlocked = isUnlocked()
+            if (probeStoppedChecker()) {
+                return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
+            }
             if (!unlocked) {
                 val sampleDoneMs = clockMs()
+                if (probeStoppedChecker()) {
+                    return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
+                }
                 val res = controller.confirmTransientPrimaryWechatReadableIfMatching(
                     pkg = "",
                     windowTitle = "",
@@ -193,7 +210,25 @@ class AgentForegroundService : Service() {
                     expectedOcrMode = cleanMode,
                     expectedConsentSessionId = expectedConsentSessionId,
                     deviceUnlocked = false,
+                    requireActiveExpectedPrimaryOrigin = true,
+                    expectedCaptureProbeToken = expectedCaptureProbeToken,
                 )
+                if (res.probeStopped) {
+                    return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
+                }
+                if (res.staleExpectedPrimaryProbeIgnored) {
+                    val stillEligible = controller.isLiveTransientMetadataProbeEligible(
+                        expectedConsentSessionId = expectedConsentSessionId,
+                        ocrMode = cleanMode,
+                        expectedFlowId = expectedFlowId,
+                        expectedVerificationEpoch = expectedVerificationEpoch,
+                    )
+                    return LiveTransientProbeStepResult(
+                        eligible = stillEligible,
+                        shouldContinue = stillEligible,
+                        ok = true,
+                    )
+                }
                 return LiveTransientProbeStepResult(
                     eligible = true,
                     shouldContinue = false,
@@ -204,6 +239,9 @@ class AgentForegroundService : Service() {
             }
             val pre = preconditionProvider()
             val sampleCompletedAtMs = clockMs()
+            if (probeStoppedChecker()) {
+                return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
+            }
             val single = pre.visibleWindows.singleOrNull()
             val stillExpectedUnreadable = !pre.ok &&
                 pre.visibleWindows.size == 1 &&
@@ -246,7 +284,25 @@ class AgentForegroundService : Service() {
                     expectedOcrMode = cleanMode,
                     expectedConsentSessionId = expectedConsentSessionId,
                     deviceUnlocked = true,
+                    requireActiveExpectedPrimaryOrigin = true,
+                    expectedCaptureProbeToken = expectedCaptureProbeToken,
                 )
+                if (failRes.probeStopped) {
+                    return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
+                }
+                if (failRes.staleExpectedPrimaryProbeIgnored) {
+                    val stillEligible = controller.isLiveTransientMetadataProbeEligible(
+                        expectedConsentSessionId = expectedConsentSessionId,
+                        ocrMode = cleanMode,
+                        expectedFlowId = expectedFlowId,
+                        expectedVerificationEpoch = expectedVerificationEpoch,
+                    )
+                    return LiveTransientProbeStepResult(
+                        eligible = stillEligible,
+                        shouldContinue = stillEligible,
+                        ok = true,
+                    )
+                }
                 return LiveTransientProbeStepResult(
                     eligible = true,
                     shouldContinue = false,
@@ -283,7 +339,12 @@ class AgentForegroundService : Service() {
                 expectedOcrMode = cleanMode,
                 expectedConsentSessionId = expectedConsentSessionId,
                 deviceUnlocked = true,
+                requireActiveExpectedPrimaryOrigin = true,
+                expectedCaptureProbeToken = expectedCaptureProbeToken,
             )
+            if (confirm.probeStopped) {
+                return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
+            }
             if (!confirm.ok) {
                 return LiveTransientProbeStepResult(
                     eligible = true,
@@ -293,15 +354,15 @@ class AgentForegroundService : Service() {
                     reasonZh = confirm.reasonZh,
                 )
             }
-            val shouldContinue = !confirm.clearedTransientTimer &&
-                controller.isLiveTransientMetadataProbeEligible(
-                    expectedConsentSessionId = expectedConsentSessionId,
-                    ocrMode = cleanMode,
-                    expectedFlowId = expectedFlowId,
-                    expectedVerificationEpoch = expectedVerificationEpoch,
-                )
+            val stillEligible = controller.isLiveTransientMetadataProbeEligible(
+                expectedConsentSessionId = expectedConsentSessionId,
+                ocrMode = cleanMode,
+                expectedFlowId = expectedFlowId,
+                expectedVerificationEpoch = expectedVerificationEpoch,
+            )
+            val shouldContinue = !confirm.clearedTransientTimer && stillEligible
             return LiveTransientProbeStepResult(
-                eligible = true,
+                eligible = if (confirm.staleExpectedPrimaryProbeIgnored) stillEligible else true,
                 shouldContinue = shouldContinue,
                 ok = true,
                 clearedTransientTimer = confirm.clearedTransientTimer,
@@ -335,26 +396,20 @@ class AgentForegroundService : Service() {
                 }
             }
             ensureSameActiveSessionOrAbort()
-            var probingSettle = true
             for (sliceMs in settleSliceMs) {
                 ensureSameActiveSessionOrAbort()
-                if (probingSettle) {
-                    val step = probeLiveTransientPrimaryMetadataOnce(
-                        controller = controller,
-                        isUnlocked = isUnlocked,
-                        preconditionProvider = preconditionProvider,
-                        clockMs = clockMs,
-                        expectedConsentSessionId = expectedConsentSessionId,
-                        ocrMode = cleanMode,
-                        expectedFlowId = expectedFlowId,
-                        expectedVerificationEpoch = expectedVerificationEpoch,
-                    )
-                    if (!step.ok) {
-                        throw IllegalStateException("${step.errorCode}: ${step.reasonZh}")
-                    }
-                    if (!step.shouldContinue) {
-                        probingSettle = false
-                    }
+                val step = probeLiveTransientPrimaryMetadataOnce(
+                    controller = controller,
+                    isUnlocked = isUnlocked,
+                    preconditionProvider = preconditionProvider,
+                    clockMs = clockMs,
+                    expectedConsentSessionId = expectedConsentSessionId,
+                    ocrMode = cleanMode,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedVerificationEpoch,
+                )
+                if (!step.ok) {
+                    throw IllegalStateException("${step.errorCode}: ${step.reasonZh}")
                 }
                 if (sliceMs > 0L) {
                     delay(sliceMs)
@@ -363,16 +418,44 @@ class AgentForegroundService : Service() {
             }
             ensureSameActiveSessionOrAbort()
             return coroutineScope {
-                val captureActive = AtomicBoolean(true)
-                val probeFailure = AtomicReference<IllegalStateException?>(null)
-                val captureDeferred = async {
-                    captureBlock {
-                        captureActive.set(false)
+                val probeGateLock = Any()
+                var captureStopped = false
+                var probeFailure: IllegalStateException? = null
+                val captureFenceToken = controller.beginLiveCaptureProbeFence()
+                var companionProbeJobRef: Job? = null
+                val stopProbe: () -> Unit = {
+                    val shouldStop = synchronized(probeGateLock) {
+                        if (captureStopped) {
+                            false
+                        } else {
+                            captureStopped = true
+                            true
+                        }
+                    }
+                    if (shouldStop) {
+                        controller.stopLiveCaptureProbeFence(captureFenceToken)
+                        companionProbeJobRef?.cancel()
                     }
                 }
-                val companionProbeJob = launch {
+                val isProbeStopped: () -> Boolean = {
+                    synchronized(probeGateLock) { captureStopped }
+                }
+                val captureDeferred = async(start = CoroutineStart.LAZY) {
+                    captureBlock {
+                        stopProbe()
+                    }
+                }
+                val companionProbeJob = launch(start = CoroutineStart.LAZY) {
+                    fun recordProbeFailureIfActive(err: IllegalStateException, cancelMsg: String) {
+                        synchronized(probeGateLock) {
+                            if (!captureStopped && probeFailure == null) {
+                                probeFailure = err
+                                captureDeferred.cancel(CancellationException(cancelMsg))
+                            }
+                        }
+                    }
                     for (delayMs in captureWaitProbeDelaysMs) {
-                        if (!captureActive.get()) break
+                        if (isProbeStopped()) break
                         if (!controller.isActiveConfirmedLiveConsentSession(
                                 expectedConsentSessionId = expectedConsentSessionId,
                                 ocrMode = cleanMode,
@@ -380,26 +463,16 @@ class AgentForegroundService : Service() {
                                 expectedVerificationEpoch = expectedVerificationEpoch,
                             )
                         ) {
-                            probeFailure.compareAndSet(
-                                null,
+                            recordProbeFailureIfActive(
                                 IllegalStateException("OCR_CONSENT_MISMATCH: 采集期间单次授权会话已被替换，已中止本轮"),
+                                "Live session superseded",
                             )
-                            captureDeferred.cancel(CancellationException("Live session superseded"))
-                            break
-                        }
-                        if (!controller.isLiveTransientMetadataProbeEligible(
-                                expectedConsentSessionId = expectedConsentSessionId,
-                                ocrMode = cleanMode,
-                                expectedFlowId = expectedFlowId,
-                                expectedVerificationEpoch = expectedVerificationEpoch,
-                            )
-                        ) {
                             break
                         }
                         if (delayMs > 0L) {
                             delay(delayMs)
                         }
-                        if (!captureActive.get()) break
+                        if (isProbeStopped()) break
                         if (!controller.isActiveConfirmedLiveConsentSession(
                                 expectedConsentSessionId = expectedConsentSessionId,
                                 ocrMode = cleanMode,
@@ -407,11 +480,10 @@ class AgentForegroundService : Service() {
                                 expectedVerificationEpoch = expectedVerificationEpoch,
                             )
                         ) {
-                            probeFailure.compareAndSet(
-                                null,
+                            recordProbeFailureIfActive(
                                 IllegalStateException("OCR_CONSENT_MISMATCH: 采集期间单次授权会话已被替换，已中止本轮"),
+                                "Live session superseded",
                             )
-                            captureDeferred.cancel(CancellationException("Live session superseded"))
                             break
                         }
                         val step = probeLiveTransientPrimaryMetadataOnce(
@@ -423,26 +495,36 @@ class AgentForegroundService : Service() {
                             ocrMode = cleanMode,
                             expectedFlowId = expectedFlowId,
                             expectedVerificationEpoch = expectedVerificationEpoch,
+                            expectedCaptureProbeToken = captureFenceToken,
+                            probeStoppedChecker = isProbeStopped,
                         )
-                        if (!step.ok) {
-                            probeFailure.compareAndSet(null, IllegalStateException("${step.errorCode}: ${step.reasonZh}"))
-                            captureDeferred.cancel(CancellationException("Live transient probe rejected: ${step.errorCode}"))
+                        if (step.probeStopped) {
                             break
                         }
-                        if (!step.shouldContinue) {
+                        if (!step.ok) {
+                            recordProbeFailureIfActive(
+                                IllegalStateException("${step.errorCode}: ${step.reasonZh}"),
+                                "Live transient probe rejected: ${step.errorCode}",
+                            )
+                            break
+                        }
+                        if (isProbeStopped()) {
                             break
                         }
                     }
                 }
+                companionProbeJobRef = companionProbeJob
+                companionProbeJob.start()
+                captureDeferred.start()
                 try {
                     val result = captureDeferred.await()
-                    probeFailure.get()?.let { throw it }
+                    synchronized(probeGateLock) { probeFailure }?.let { throw it }
                     result
                 } catch (ce: CancellationException) {
-                    probeFailure.get()?.let { throw it }
+                    synchronized(probeGateLock) { probeFailure }?.let { throw it }
                     throw ce
                 } finally {
-                    captureActive.set(false)
+                    stopProbe()
                     companionProbeJob.cancel()
                 }
             }
