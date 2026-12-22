@@ -12,6 +12,8 @@ import com.touchlink.android.exec.ExecPolicy
 import com.touchlink.android.exec.HybridActionRouter
 import com.touchlink.android.exec.ObservationCollector
 import com.touchlink.android.exec.formatObserveTreeDiagnostic
+import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
+import com.touchlink.android.wechat.UnreadReconcileBindingEpoch
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatPrivateChatPreparer
 import kotlinx.coroutines.CancellationException
@@ -283,7 +285,7 @@ class RpcDispatcher(
         return JSONObject().put("ok", true).put("count", arr.length()).put("apps", arr)
     }
 
-    private suspend fun handleObserve(params: JSONObject): JSONObject {
+    internal suspend fun handleObserve(params: JSONObject): JSONObject {
         val includeTree = params.optBoolean("include_tree", true)
         val includeScreenshot = params.optBoolean("include_screenshot", false)
         val somOverlay = params.optBoolean("som_overlay", false)
@@ -291,8 +293,15 @@ class RpcDispatcher(
         val maxDim = params.optInt("screenshot_max_dim", 1440).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
         val maskPwd = params.optBoolean("mask_passwords", true)
+        val preCaptureEpoch = if (includeTree &&
+            params.optString("purpose", "").trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE
+        ) {
+            AgentRuntime.captureUnreadReconcileBindingEpoch()
+        } else {
+            null
+        }
         val obs = observer.collectDetailed(includeTree, includeScreenshot, quality, maxNodes, maskPwd, maxDim, somOverlay)
-        recordUnreadReconcileIfRequested(params, obs, includeTree)
+        recordUnreadReconcileIfRequested(params, obs, includeTree, expectedBindingEpoch = preCaptureEpoch)
         return buildObserveRpcResult(obs, includeTree)
     }
 
@@ -301,13 +310,15 @@ class RpcDispatcher(
         obs: CollectedObservation,
         includeTree: Boolean,
         nowMs: Long = System.currentTimeMillis(),
-    ) {
-        AgentRuntime.recordUnreadReconcileObservation(
+        expectedBindingEpoch: UnreadReconcileBindingEpoch? = null,
+    ): Boolean {
+        return AgentRuntime.recordUnreadReconcileObservation(
             purpose = params.optString("purpose", ""),
             includeTree = includeTree,
             hasA11y = obs.hasA11y,
             obs = obs,
             nowMs = nowMs,
+            expectedBindingEpoch = expectedBindingEpoch,
         )
     }
 

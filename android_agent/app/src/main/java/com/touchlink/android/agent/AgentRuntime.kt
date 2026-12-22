@@ -283,14 +283,18 @@ object AgentRuntime {
         }
     }
 
+    internal fun captureUnreadReconcileBindingEpoch(): UnreadReconcileBindingEpoch =
+        synchronized(unreadReconcileLock) { currentBindingEpochLocked() }
+
     internal fun recordUnreadReconcileObservation(
         purpose: String,
         includeTree: Boolean,
         hasA11y: Boolean,
         obs: CollectedObservation,
         nowMs: Long = System.currentTimeMillis(),
-    ) {
-        if (!includeTree) return
+        expectedBindingEpoch: UnreadReconcileBindingEpoch? = null,
+    ): Boolean {
+        if (!includeTree) return false
         val cleanPurpose = purpose.trim()
         if (cleanPurpose != OBSERVE_PURPOSE_UNREAD_RECONCILE) {
             // Never attribute other RPCs or other apps' empty trees to unread reconciliation;
@@ -307,9 +311,12 @@ object AgentRuntime {
                     nowMs = nowMs,
                 )
             }
-            return
+            return false
         }
         synchronized(unreadReconcileLock) {
+            if (expectedBindingEpoch != null && expectedBindingEpoch != currentBindingEpochLocked()) {
+                return false
+            }
             val pkg = obs.envelope.optString("pkg", "").trim()
             val activity = obs.envelope.optString("activity", "").trim()
             val winSource = obs.envelope.optString("wechat_window_source", "").trim()
@@ -324,7 +331,7 @@ object AgentRuntime {
                     UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED
                 nodeCount > 0 -> {
                     _unreadReconcileDiag.value = UnreadReconcileDiagState()
-                    return
+                    return true
                 }
                 else -> {
                     val stats = obs.treeDiagStats
@@ -348,6 +355,7 @@ object AgentRuntime {
                 recordedAtMs = nowMs,
                 expiresAtMs = nowMs + UNREAD_RECONCILE_DIAG_TTL_MS,
             )
+            return true
         }
     }
 
@@ -381,6 +389,39 @@ object AgentRuntime {
                     _unreadReconcileDiag.value = UnreadReconcileDiagState()
                 }
             } else if (cleanPkg.isNotBlank()) {
+                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+            }
+        }
+    }
+
+    internal fun evaluateUnreadReconcileDiagForUi(
+        a11yConnected: Boolean,
+        diag: UnreadReconcileDiagState,
+        nowMs: Long = System.currentTimeMillis(),
+    ): UnreadReconcileDiagState = synchronized(unreadReconcileLock) {
+        if (!a11yConnected) {
+            return@synchronized UnreadReconcileDiagState(kind = UnreadReconcileDiagKind.A11Y_DISABLED)
+        }
+        if (diag.kind == UnreadReconcileDiagKind.NONE) return@synchronized diag
+        if (nowMs >= diag.expiresAtMs ||
+            nowMs < diag.recordedAtMs ||
+            diag.bindingEpoch != currentBindingEpochLocked() ||
+            diag.kind == UnreadReconcileDiagKind.A11Y_DISABLED
+        ) {
+            return@synchronized UnreadReconcileDiagState()
+        }
+        diag
+    }
+
+    internal fun pruneExpiredUnreadReconcileDiag(nowMs: Long = System.currentTimeMillis()) {
+        synchronized(unreadReconcileLock) {
+            val cur = _unreadReconcileDiag.value
+            if (cur.kind == UnreadReconcileDiagKind.NONE) return
+            if (nowMs >= cur.expiresAtMs ||
+                nowMs < cur.recordedAtMs ||
+                cur.bindingEpoch != currentBindingEpochLocked() ||
+                cur.kind == UnreadReconcileDiagKind.A11Y_DISABLED
+            ) {
                 _unreadReconcileDiag.value = UnreadReconcileDiagState()
             }
         }

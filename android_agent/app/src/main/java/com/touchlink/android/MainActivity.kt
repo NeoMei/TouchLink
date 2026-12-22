@@ -454,17 +454,31 @@ private fun MainScreen(
     val wechatManagedProfile by AgentRuntime.wechatManagedProfile.collectAsState()
     val personalJwtExpired by AgentRuntime.personalJwtExpired.collectAsState()
     val rawUnreadReconcileDiag by AgentRuntime.unreadReconcileDiag.collectAsState()
-    var unreadDiagTickMs by remember { mutableStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(rawUnreadReconcileDiag.kind, rawUnreadReconcileDiag.expiresAtMs) {
-        unreadDiagTickMs = System.currentTimeMillis()
+    var unreadExpiryNonce by remember(rawUnreadReconcileDiag) { mutableStateOf(0) }
+    LaunchedEffect(
+        rawUnreadReconcileDiag.kind,
+        rawUnreadReconcileDiag.recordedAtMs,
+        rawUnreadReconcileDiag.expiresAtMs,
+    ) {
         if (rawUnreadReconcileDiag.kind != UnreadReconcileDiagKind.NONE && rawUnreadReconcileDiag.expiresAtMs > 0L) {
-            val waitMs = (rawUnreadReconcileDiag.expiresAtMs - System.currentTimeMillis()).coerceAtLeast(0L) + 50L
-            delay(waitMs)
-            unreadDiagTickMs = System.currentTimeMillis()
+            val nowMs = System.currentTimeMillis()
+            if (nowMs >= rawUnreadReconcileDiag.expiresAtMs || nowMs < rawUnreadReconcileDiag.recordedAtMs) {
+                AgentRuntime.pruneExpiredUnreadReconcileDiag(nowMs)
+                unreadExpiryNonce++
+            } else {
+                val waitMs = (rawUnreadReconcileDiag.expiresAtMs - nowMs).coerceAtLeast(0L) + 50L
+                delay(waitMs)
+                AgentRuntime.pruneExpiredUnreadReconcileDiag(System.currentTimeMillis())
+                unreadExpiryNonce++
+            }
         }
     }
-    val effectiveUnreadDiag = remember(a11yConnected, rawUnreadReconcileDiag, unreadDiagTickMs) {
-        AgentRuntime.resolveEffectiveUnreadReconcileDiag(a11yConnected, unreadDiagTickMs)
+    val effectiveUnreadDiag = remember(a11yConnected, rawUnreadReconcileDiag, unreadExpiryNonce) {
+        AgentRuntime.evaluateUnreadReconcileDiagForUi(
+            a11yConnected = a11yConnected,
+            diag = rawUnreadReconcileDiag,
+            nowMs = System.currentTimeMillis(),
+        )
     }
     val unreadReconcileUi = remember(a11yConnected, effectiveUnreadDiag) {
         WeChatUiGuidance.unreadReconcileDiagnosticSummary(

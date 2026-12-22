@@ -914,4 +914,210 @@ class ObservationGuardHelperTest {
             rpcScope.cancel()
         }
     }
+
+    @Test
+    fun unreadReconcileUiClockRaceAndAsyncRpcEpochChangeDoNotCorruptOrOverwrite() {
+        val engine = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundAccountName = "客服A",
+                boundWechatId = "wxid_async_1",
+                subscriptionId = "sub_async_1",
+                bindingVersion = 1,
+                managedProfileActive = true,
+            )
+        )
+        val bridge = FakeObservationBridge(engine)
+        val collector = ObservationCollector(engine, bridge)
+        val app = Application()
+        val sc = ScreenCaptureManager(app)
+        val router = HybridActionRouter(IntentExecutor(app), A11yExecutor(), Esp32Executor(app))
+        val rpcScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val dispatcher = RpcDispatcher(
+                context = app,
+                scope = rpcScope,
+                router = router,
+                batchRunner = BatchRunner(router, collector),
+                observer = collector,
+                screenCapture = sc,
+                onTaskUiUpdate = { _, _, _ -> },
+            )
+            val wallNow = System.currentTimeMillis()
+            AgentRuntime.resetUnreadReconcileDiag()
+            AgentRuntime.clearLogs()
+            AgentRuntime.onAccessibilityConnectedChanged(true)
+
+            // Part 1: Compose UI read-only clock & expiry timing (never wipe new state with stale tick T0 during composition)
+            val t0PriorComposition = wallNow - 10_000L
+            bridge.nowMs = wallNow
+            engine.verifyPrimaryFromLocalOcr("wxid_async_1", windowId = 41, nowMs = wallNow)
+            AgentRuntime.updateBindingEpochIdentity("sub_async_1", "dev_async_1", 1, "wxid_async_1")
+            bridge.pkg = WECHAT_PACKAGE
+            bridge.activity = ".ui.LauncherUI"
+            bridge.windowId = 41
+            bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信", windowId = 41, zOrder = 0))
+            bridge.nodes = emptyList()
+            bridge.customDebugStats = UiTreeExtractDiagStats(
+                rawWindowCount = 1, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, rootRefreshedCount = 2, rootZeroChildCount = 1, visitedNodeCount = 1,
+            )
+
+            runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("include_tree", true)
+                        .put("include_screenshot", false)
+                        .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                )
+            }
+            val rawAfterRecord = AgentRuntime.unreadReconcileDiag.value
+            assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, rawAfterRecord.kind)
+
+            // Simulated read-only composition check with stale timestamp T0 MUST NOT mutate backing state!
+            assertEquals(
+                UnreadReconcileDiagKind.NONE,
+                AgentRuntime.evaluateUnreadReconcileDiagForUi(true, rawAfterRecord, nowMs = t0PriorComposition).kind,
+            )
+            assertEquals(
+                "Read-only UI evaluation must not wipe backing state",
+                UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT,
+                AgentRuntime.unreadReconcileDiag.value.kind,
+            )
+            // Real-clock evaluation right at composition & before TTL returns WECHAT_ZERO_CHILD_ROOT ("first != NONE")
+            val firstEval = AgentRuntime.evaluateUnreadReconcileDiagForUi(
+                true,
+                rawAfterRecord,
+                nowMs = maxOf(System.currentTimeMillis(), rawAfterRecord.recordedAtMs),
+            )
+            assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, firstEval.kind)
+            // LaunchedEffect prunes only after TTL expiry ("later == NONE") or true clock regression
+            AgentRuntime.pruneExpiredUnreadReconcileDiag(rawAfterRecord.expiresAtMs - 1L)
+            assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, AgentRuntime.unreadReconcileDiag.value.kind)
+            AgentRuntime.pruneExpiredUnreadReconcileDiag(rawAfterRecord.expiresAtMs)
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+            // Re-arm and confirm true clock regression pruning outside composition clears state cleanly
+            val tClockRegress = System.currentTimeMillis()
+            bridge.nowMs = tClockRegress
+            engine.verifyPrimaryFromLocalOcr("wxid_async_1", windowId = 41, nowMs = tClockRegress)
+            runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("include_tree", true)
+                        .put("include_screenshot", false)
+                        .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                )
+            }
+            val raw2 = AgentRuntime.unreadReconcileDiag.value
+            assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, raw2.kind)
+            AgentRuntime.pruneExpiredUnreadReconcileDiag(raw2.recordedAtMs - 1L)
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+            // Part 2: Async RpcDispatcher.handleObserve epoch TOCTOU — mid-flight subscription / WS / login switch
+            // 2a) Mid-flight subscription & primary WeChat switch + fresh state on sub_async_2 MUST NOT be overwritten
+            AgentRuntime.resetUnreadReconcileDiag()
+            val tAsync = System.currentTimeMillis()
+            bridge.nowMs = tAsync
+            engine.updateConfig(
+                WeChatIsolationConfig(
+                    sameDeviceDualMode = true,
+                    boundAccountName = "客服A",
+                    boundWechatId = "wxid_async_1",
+                    subscriptionId = "sub_async_1",
+                    bindingVersion = 1,
+                    managedProfileActive = true,
+                )
+            )
+            engine.verifyPrimaryFromLocalOcr("wxid_async_1", windowId = 41, nowMs = tAsync)
+            AgentRuntime.updateBindingEpochIdentity("sub_async_1", "dev_async_1", 1, "wxid_async_1")
+            bridge.onBeforeTakeScreenshot = {
+                // Simulate mid-flight subscription/account switch while collectDetailed is running for sub_async_1
+                AgentRuntime.updateBindingEpochIdentity("sub_async_2", "dev_async_1", 1, "wxid_async_2")
+                val freshOtherAppObs = CollectedObservation(
+                    snapshot = null,
+                    envelope = org.json.JSONObject().put("pkg", "com.android.settings").put("wechat_window_source", "non_wechat"),
+                    screenshotB64 = null,
+                    screenshotBlocked = false,
+                    somApplied = false,
+                    hasA11y = true,
+                )
+                AgentRuntime.recordUnreadReconcileObservation(
+                    purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                    includeTree = true,
+                    hasA11y = true,
+                    obs = freshOtherAppObs,
+                    nowMs = tAsync + 50L,
+                )
+            }
+            runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("include_tree", true)
+                        .put("include_screenshot", true)
+                        .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                )
+            }
+            val afterSubSwitch = AgentRuntime.unreadReconcileDiag.value
+            assertEquals("sub_async_2", afterSubSwitch.bindingEpoch.subscriptionId)
+            assertEquals(UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED, afterSubSwitch.kind)
+
+            // 2b) Mid-flight WS session reconnect (bumpWsSessionEpoch) discards stale ZERO_CHILD_ROOT result
+            AgentRuntime.resetUnreadReconcileDiag()
+            val tWs = System.currentTimeMillis()
+            bridge.nowMs = tWs
+            engine.verifyPrimaryFromLocalOcr("wxid_async_1", windowId = 41, nowMs = tWs)
+            AgentRuntime.updateBindingEpochIdentity("sub_async_1", "dev_async_1", 1, "wxid_async_1")
+            bridge.onBeforeTakeScreenshot = {
+                AgentRuntime.bumpWsSessionEpoch()
+            }
+            runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("include_tree", true)
+                        .put("include_screenshot", true)
+                        .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                )
+            }
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+            // 2c) Mid-flight login epoch change (bumpLoginEpoch) discards stale result
+            AgentRuntime.resetUnreadReconcileDiag()
+            val tLogin = System.currentTimeMillis()
+            bridge.nowMs = tLogin
+            engine.verifyPrimaryFromLocalOcr("wxid_async_1", windowId = 41, nowMs = tLogin)
+            bridge.onBeforeTakeScreenshot = {
+                AgentRuntime.bumpLoginEpoch()
+            }
+            runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("include_tree", true)
+                        .put("include_screenshot", true)
+                        .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                )
+            }
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+
+            // 2d) Non-reconcile observe RPC leaves unread diag unaffected and never stores plain text or wxid in logs/UI
+            bridge.onBeforeTakeScreenshot = null
+            runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("include_tree", true)
+                        .put("include_screenshot", false)
+                        .put("purpose", "other_rpc")
+                )
+            }
+            assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+            val logJoined = AgentRuntime.logs.value.joinToString("\n") { it.message }
+            for (secret in listOf("wxid_async_1", "wxid_async_2", "sub_async_1", "sub_async_2")) {
+                assertFalse(logJoined.contains(secret))
+            }
+        } finally {
+            bridge.onBeforeTakeScreenshot = null
+            AgentRuntime.resetUnreadReconcileDiag()
+            rpcScope.cancel()
+        }
+    }
 }
