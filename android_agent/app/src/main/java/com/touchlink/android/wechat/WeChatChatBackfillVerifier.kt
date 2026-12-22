@@ -784,6 +784,61 @@ object WeChatChatBackfillVerifier {
     internal fun meMenuRows(blocks: List<OcrLineBlock>): Set<OcrLineBlock> =
         analyzeMeMenuRows(blocks).rows
 
+    internal fun canPreservePartialMeTabOnTimeout(blocks: List<OcrLineBlock>): Boolean {
+        if (blocks.isEmpty()) return false
+        if (detectOcrContextBlock(blocks) != null) return false
+        if (hasChatContextOcr(blocks)) return false
+        if (blocks.any {
+                val t = it.text.trim()
+                val st = it.secondaryText.trim()
+                t in PROFILE_ACTION_LANDMARKS || st in PROFILE_ACTION_LANDMARKS ||
+                    t in NON_CHAT_PAGE_MARKERS || st in NON_CHAT_PAGE_MARKERS
+            }
+        ) {
+            return false
+        }
+        if (analyzeMeMenuRows(blocks).detail != MeTabLayoutFailureDetail.OK) return false
+
+        val upper = blocks.filter { it.boundsNorm.size != 4 || it.boundsNorm[1] <= 560 }
+        val seenIds = LinkedHashSet<String>()
+        for (b in upper) {
+            meAccount(b.text.trim().removePrefix("|"))?.let { seenIds.add(it) }
+            meAccount(b.secondaryText.trim())?.let { seenIds.add(it) }
+        }
+        val directRows = upper.filter { meAccount(it.text.trim().removePrefix("|")) != null }
+        if (directRows.size > 1) return false
+        val directRow = directRows.singleOrNull()
+        if (directRow != null) {
+            val id = meAccount(directRow.text.trim().removePrefix("|")) ?: return false
+            if (seenIds != setOf(id)) return false
+            if (hasSpuriousIdStroke(directRow)) {
+                return hasValidHighConfidence(directRow.secondaryConfidence) &&
+                    meAccount(directRow.secondaryText) == id
+            }
+            return hasCorroboratedTextConfidence(directRow, allowWechatIdLabelColonFold = true)
+        }
+
+        val labelBlock = upper.firstOrNull {
+            WECHAT_ID_LABEL_ONLY_REGEX.matches(it.text.trim()) && it.boundsNorm.size == 4
+        } ?: return false
+        if (!hasCorroboratedTextConfidence(labelBlock, allowWechatIdLabelColonFold = true)) return false
+        val labelRowY = (labelBlock.boundsNorm[1] + labelBlock.boundsNorm[3]) / 2
+        val adjValues = upper.filter { b ->
+            if (b.boundsNorm.size != 4) return@filter false
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            val txt = b.text.trim()
+            abs(cy - labelRowY) <= 16 &&
+                (b.boundsNorm[0] - labelBlock.boundsNorm[2]) in -8..85 &&
+                !WECHAT_ID_LABEL_ONLY_REGEX.matches(txt) &&
+                WeChatInAppAccountDetector.isValidFullWechatId(txt)
+        }
+        if (adjValues.size != 1) return false
+        val adj = adjValues[0]
+        val adjId = adj.text.trim()
+        if (seenIds.isNotEmpty() && seenIds != setOf(adjId)) return false
+        return hasCorroboratedTextConfidence(adj, allowWechatIdLabelColonFold = false)
+    }
+
     // A weak or misplaced known menu label must not be treated as a new row.
     internal fun canResampleMeRow(line: OcrLineBlock, menuRows: Set<OcrLineBlock>): Boolean =
         line in menuRows || line.text.trim() !in ME_TAB_LANDMARKS

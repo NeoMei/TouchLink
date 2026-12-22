@@ -279,12 +279,15 @@ object LocalScreenOcrCapture {
             val snap = synchronized(partialLock) {
                 if (inferred && completedLinesCount > 0) partialBlocks.toList() else null
             }
+            val canPreserve = recheckMeId &&
+                snap != null &&
+                WeChatChatBackfillVerifier.canPreservePartialMeTabOnTimeout(snap)
             val state = when {
-                snap != null -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.PARTIAL_TIMEOUT_INFERENCE
+                canPreserve -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.PARTIAL_TIMEOUT_INFERENCE
                 inferred -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE
                 else -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INIT
             }
-            return attachSecondPassDiagState(snap ?: blocks, state)
+            return attachSecondPassDiagState(if (canPreserve) snap!! else blocks, state)
         }
         fun abortActiveWork() {
             val active = synchronized(activeVerifierRef) {
@@ -510,11 +513,8 @@ object LocalScreenOcrCapture {
                                     }
                                     diagState = when {
                                         hitDeadline || aborted.get() -> {
-                                            if (completedLinesCount > 0) {
-                                                WeChatChatBackfillVerifier.OcrSecondPassDiagState.PARTIAL_TIMEOUT_INFERENCE
-                                            } else {
-                                                WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE
-                                            }
+                                            output = snapshotTimedOutOutput()
+                                            WeChatChatBackfillVerifier.resolveSecondPassDiagState(output)
                                         }
                                         skippedForBudget -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.LINE_BUDGET_CAP
                                         else -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.COMPLETED
@@ -535,6 +535,10 @@ object LocalScreenOcrCapture {
                         secondPassInFlight.set(false)
                         if (aborted.get()) {
                             finishCaller(snapshotTimedOutOutput())
+                        } else if (diagState == WeChatChatBackfillVerifier.OcrSecondPassDiagState.PARTIAL_TIMEOUT_INFERENCE ||
+                            diagState == WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE
+                        ) {
+                            finishCaller(output)
                         } else {
                             finishCaller(attachSecondPassDiagState(output, diagState))
                         }
