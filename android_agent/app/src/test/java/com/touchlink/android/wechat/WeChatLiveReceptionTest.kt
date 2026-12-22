@@ -3744,8 +3744,61 @@ class WeChatLiveReceptionTest {
             val liveLogs = AgentRuntime.logs.value.filter { it.tag == "LIVE" }.map { it.message }
             assertTrue(liveLogs.contains("LIVE_DIAG phase=BASELINE result=REJECT detail=CONTINUITY_INVALID"))
             assertTrue(liveLogs.contains(expectedGuardRej))
+            val attrLineRej = engine.formatLiveGuardAttributionDiagnostic()
+            assertTrue(attrLineRej, attrLineRej.startsWith("LIVE_GUARD_ATTR "))
+            assertTrue(attrLineRej, attrLineRej.contains("first_fail=SYSTEM_OTHER"))
+            assertTrue(attrLineRej, attrLineRej.contains("trigger=PASSIVE_PROBE"))
+            assertTrue(attrLineRej, liveLogs.contains(attrLineRej))
+            assertEquals("", engine.formatLiveGuardAttributionDiagnostic(debugEnabled = false))
             assertTrue(liveLogs.none {
                 it.contains("陈女士") || it.contains("wxid_") || it.contains("sub_6step") || it.contains("71") || it.contains("899")
+            })
+
+            // 4) Negative on live_increment path: unregistered unreadable window on return preserves first failure & records increment LIVE_GUARD_ATTR
+            AgentRuntime.clearLogs()
+            controller.beginOcrConsentSuspension(expectedWindowId = winId, nowMs = tReturn + 1_000L)
+            assertTrue(engine.confirmAndNoteOcrConsentActivityWindow(windowId = 72, nowMs = tReturn + 1_050L))
+            engine.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = ".ui.LauncherUI",
+                    windowId = winId,
+                    nowMs = tReturn + 1_150L,
+                    visibleWindows = listOf(
+                        VisibleWindowMeta(pkg = "", windowId = 991, isFocused = true, isActive = true, rootReadable = false),
+                        wechatMeta,
+                    ),
+                ),
+            )
+            // Subsequent before/after capture checks must NOT overwrite the first PASSIVE_PROBE attribution
+            engine.recordCaptureCheckFailureIfNeeded(
+                reason = "WINDOW_CONTEXT_CHANGED",
+                triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+                visibleWindows = listOf(wechatMeta),
+                windowId = winId,
+            )
+            assertFalse(controller.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", winId, nowMs = tReturn + 1_300L, visibleWindows = listOf(wechatMeta)))
+            val incRej = controller.stepLiveReceptionFromOcr(
+                ocrBlocks = chatBlocks,
+                windowInput = emptyObs.copy(nowMs = tReturn + 1_300L),
+                guardDecision = engine.checkScreenshotAllowed(tReturn + 1_300L),
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+            assertTrue(incRej.errorCode.isNotBlank())
+            val incLogs = AgentRuntime.logs.value.filter { it.tag == "LIVE" }.map { it.message }
+            val incAttr = engine.formatLiveGuardAttributionDiagnostic()
+            assertTrue(incAttr, incAttr.contains("pre_stage=SUSPENDED_BRIDGE"))
+            assertTrue(incAttr, incAttr.contains("own_reg=true"))
+            assertTrue(incAttr, incAttr.contains("unread_unreg=true"))
+            assertTrue(incAttr, incAttr.contains("unread_focus=true"))
+            assertTrue(incAttr, incAttr.contains("first_fail=UNREADABLE_WINDOW"))
+            assertTrue(incAttr, incAttr.contains("trigger=PASSIVE_PROBE"))
+            assertTrue(incLogs.contains(incAttr))
+            assertTrue(incLogs.any { it.startsWith("LIVE_GUARD ") && it.contains("cause=CONSENT_LOST") })
+            assertTrue(incLogs.none {
+                it.contains("陈女士") || it.contains("wxid_") || it.contains("sub_6step") || it.contains("71") || it.contains("72") || it.contains("991")
             })
         } finally {
             controller.applyManagedProfile(WeChatManagedProfileState(), AgentSettings())
