@@ -392,7 +392,21 @@ class WeChatOcrLiveVerificationTest {
         assertTrue(reEnableRejected.awaitingBottomConfirm)
 
         val confirmReturn = liveEngine.confirmReturnedToLatestPosition(
-            input = reEnableInput.copy(nowMs = 30_200L),
+            input = reEnableInput.copy(
+                nowMs = 30_200L,
+                osWindowUserMatchPrimary = true,
+                visibleWindows = listOf(
+                    VisibleWindowMeta(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = reEnableInput.windowId,
+                        isFocused = true,
+                        isActive = true,
+                        osWindowUserMatchPrimary = true,
+                        rootReadable = true,
+                    )
+                ),
+            ),
             guardDecision = engine.checkScreenshotAllowed(30_200L),
             contactSession = engine.getActiveVerifiedContact(30_200L),
             screenUnlocked = true,

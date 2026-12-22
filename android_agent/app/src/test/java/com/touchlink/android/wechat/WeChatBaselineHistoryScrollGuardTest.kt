@@ -1,6 +1,7 @@
 package com.touchlink.android.wechat
 
 import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.agent.AgentForegroundService
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.overlay.FloatingOverlayCoordinator
@@ -479,6 +480,98 @@ class WeChatBaselineHistoryScrollGuardTest {
         )
         assertEquals("A11Y_NODES_EMPTY", emptyNodesRes.errorCode)
 
+        // Missing visibleWindows -> must reject.
+        val missingVisibleRes = live.confirmReturnedToLatestPosition(
+            input = primaryWindowInput(nowMs = t0 + 720L).copy(visibleWindows = emptyList()),
+            guardDecision = guardDecision,
+            contactSession = sess,
+            screenUnlocked = true,
+            ocrBlocks = ocrChatBlocks(),
+            nowMs = t0 + 720L,
+        )
+        assertEquals("WINDOW_CONTEXT_CHANGED", missingVisibleRes.errorCode)
+
+        // Sole WeChat window without focus -> must reject.
+        val unfocusedRes = live.confirmReturnedToLatestPosition(
+            input = primaryWindowInput(nowMs = t0 + 740L).copy(
+                visibleWindows = listOf(
+                    VisibleWindowMeta(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = chatWindowId,
+                        isFocused = false,
+                        isActive = true,
+                        osWindowUserMatchPrimary = true,
+                        rootReadable = true,
+                    )
+                ),
+            ),
+            guardDecision = guardDecision,
+            contactSession = sess,
+            screenUnlocked = true,
+            ocrBlocks = ocrChatBlocks(),
+            nowMs = t0 + 740L,
+        )
+        assertEquals("WINDOW_CONTEXT_CHANGED", unfocusedRes.errorCode)
+
+        // Sole WeChat window marked as dialog -> must reject.
+        val dialogRes = live.confirmReturnedToLatestPosition(
+            input = primaryWindowInput(nowMs = t0 + 760L).copy(
+                visibleWindows = listOf(
+                    VisibleWindowMeta(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = chatWindowId,
+                        isDialog = true,
+                        isFocused = true,
+                        isActive = true,
+                        osWindowUserMatchPrimary = true,
+                        rootReadable = true,
+                    )
+                ),
+            ),
+            guardDecision = guardDecision,
+            contactSession = sess,
+            screenUnlocked = true,
+            ocrBlocks = ocrChatBlocks(),
+            nowMs = t0 + 760L,
+        )
+        assertEquals("WINDOW_CONTEXT_CHANGED", dialogRes.errorCode)
+
+        // Non-positive windowId -> must reject.
+        val nonPositiveWinRes = live.confirmReturnedToLatestPosition(
+            input = primaryWindowInput(nowMs = t0 + 780L, windowId = 0).copy(
+                visibleWindows = listOf(
+                    VisibleWindowMeta(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = 0,
+                        isFocused = true,
+                        isActive = true,
+                        osWindowUserMatchPrimary = true,
+                        rootReadable = true,
+                    )
+                ),
+            ),
+            guardDecision = guardDecision,
+            contactSession = sess.copy(windowId = -1),
+            screenUnlocked = true,
+            ocrBlocks = ocrChatBlocks(),
+            nowMs = t0 + 780L,
+        )
+        assertEquals("WINDOW_CONTEXT_CHANGED", nonPositiveWinRes.errorCode)
+
+        // Screen locked -> must reject.
+        val lockedConfirmRes = live.confirmReturnedToLatestPosition(
+            input = primaryWindowInput(nowMs = t0 + 790L),
+            guardDecision = guardDecision,
+            contactSession = sess,
+            screenUnlocked = false,
+            ocrBlocks = ocrChatBlocks(),
+            nowMs = t0 + 790L,
+        )
+        assertEquals("SCREEN_LOCKED", lockedConfirmRes.errorCode)
+
         // Verify none of the invalid attempts unlocked baseline creation.
         val stillBlocked = live.enableFromOcr(
             ocrBlocks = ocrChatBlocks(),
@@ -652,5 +745,180 @@ class WeChatBaselineHistoryScrollGuardTest {
             guard.updateConfig(WeChatIsolationConfig())
             AgentRuntime.setWechatLiveState(WeChatIsolationController.liveEngine.snapshotState())
         }
+    }
+
+    @Test
+    fun pendingLiveBottomConfirmSlotNeverConsumesAcrossCustomerWindowConsentOrWithoutExplicitTap() {
+        val slot = AgentForegroundService.LiveBottomConfirmSlot()
+        val live = WeChatLiveReceptionEngine()
+        val guardDecision = primaryGuardDecision()
+        val sessA = verifiedCustomerSession(windowId = chatWindowId, verifiedAtMs = 10_600L)
+        val sessB = sessA.copy(
+            verificationId = "v_hist_2",
+            stableContactId = "wxid_cust_wang",
+            displayTitle = "王先生",
+            profileNickname = "王先生",
+            chatWindowTitle = "王先生",
+            serverVerificationId = "cv_srv_hist_2",
+            verifiedAtMs = 12_000L,
+            expiresAtMs = 912_000L,
+        )
+
+        // Rejected baseline sets awaiting confirm scoped strictly to sessA + chatWindowId.
+        live.onWeChatScrollEvent(scrolledUp = true, windowId = chatWindowId, nowMs = 50_000L)
+        val rejectedA = live.enableFromOcr(
+            ocrBlocks = ocrChatBlocks(),
+            input = primaryWindowInput(nowMs = 50_100L),
+            guardDecision = guardDecision,
+            contactSession = sessA,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = 50_100L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals("HISTORY_BASELINE_SCROLL_REJECTED", rejectedA.errorCode)
+        assertTrue(live.isAwaitingLatestBottomConfirmFor(sessA, chatWindowId))
+        assertFalse(live.isAwaitingLatestBottomConfirmFor(sessB, chatWindowId))
+        assertFalse(live.isAwaitingLatestBottomConfirmFor(sessA, 45))
+        assertFalse(live.isAwaitingLatestBottomConfirmFor(sessA, 0))
+
+        // 1. Without explicit tap on 「已到底」, slot must NOT arm.
+        assertFalse(
+            slot.arm(
+                AgentForegroundService.PendingLiveBottomConfirmTicket(
+                    consentSessionId = 101L,
+                    ocrMode = "live_baseline",
+                    verificationEpoch = 7L,
+                    windowId = chatWindowId,
+                    primaryWechatId = sessA.primaryWechatId,
+                    stableContactId = sessA.stableContactId,
+                    serverVerificationId = sessA.serverVerificationId,
+                    liveSessionEpoch = 3L,
+                    scrollBlockAtMs = live.currentHistoryScrollBlockAtMs(),
+                    explicitUserBottomConfirmTap = false,
+                )
+            )
+        )
+        assertNull(slot.peekForTest())
+
+        // 2. Arm with explicit tap for sessA / window 23 / consent 102, then test cross-customer, cross-window, cross-consent rejections.
+        fun armValidTicket(consentId: Long = 102L, scrollAtMs: Long = live.currentHistoryScrollBlockAtMs()) {
+            assertTrue(
+                slot.arm(
+                    AgentForegroundService.PendingLiveBottomConfirmTicket(
+                        consentSessionId = consentId,
+                        ocrMode = "live_baseline",
+                        verificationEpoch = 7L,
+                        windowId = chatWindowId,
+                        primaryWechatId = sessA.primaryWechatId,
+                        stableContactId = sessA.stableContactId,
+                        serverVerificationId = sessA.serverVerificationId,
+                        liveSessionEpoch = 3L,
+                        scrollBlockAtMs = scrollAtMs,
+                        explicitUserBottomConfirmTap = true,
+                    )
+                )
+            )
+        }
+
+        // Different customer -> rejected and cleared (not reusable).
+        armValidTicket(102L)
+        assertFalse(
+            slot.consumeIfMatches(
+                consentSessionId = 102L,
+                ocrMode = "live_baseline",
+                verificationEpoch = 7L,
+                windowId = chatWindowId,
+                primaryWechatId = sessB.primaryWechatId,
+                stableContactId = sessB.stableContactId,
+                serverVerificationId = sessB.serverVerificationId,
+                liveSessionEpoch = 3L,
+                scrollBlockAtMs = live.currentHistoryScrollBlockAtMs(),
+                awaitingBottomConfirmActive = true,
+            )
+        )
+        assertNull(slot.peekForTest())
+
+        // Different window -> rejected.
+        armValidTicket(103L)
+        assertFalse(
+            slot.consumeIfMatches(
+                consentSessionId = 103L,
+                ocrMode = "live_baseline",
+                verificationEpoch = 7L,
+                windowId = 45,
+                primaryWechatId = sessA.primaryWechatId,
+                stableContactId = sessA.stableContactId,
+                serverVerificationId = sessA.serverVerificationId,
+                liveSessionEpoch = 3L,
+                scrollBlockAtMs = live.currentHistoryScrollBlockAtMs(),
+                awaitingBottomConfirmActive = true,
+            )
+        )
+
+        // Different consentSessionId -> rejected.
+        armValidTicket(104L)
+        assertFalse(
+            slot.consumeIfMatches(
+                consentSessionId = 105L,
+                ocrMode = "live_baseline",
+                verificationEpoch = 7L,
+                windowId = chatWindowId,
+                primaryWechatId = sessA.primaryWechatId,
+                stableContactId = sessA.stableContactId,
+                serverVerificationId = sessA.serverVerificationId,
+                liveSessionEpoch = 3L,
+                scrollBlockAtMs = live.currentHistoryScrollBlockAtMs(),
+                awaitingBottomConfirmActive = true,
+            )
+        )
+
+        // Different verificationEpoch -> rejected.
+        armValidTicket(106L)
+        assertFalse(
+            slot.consumeIfMatches(
+                consentSessionId = 106L,
+                ocrMode = "live_baseline",
+                verificationEpoch = 8L,
+                windowId = chatWindowId,
+                primaryWechatId = sessA.primaryWechatId,
+                stableContactId = sessA.stableContactId,
+                serverVerificationId = sessA.serverVerificationId,
+                liveSessionEpoch = 3L,
+                scrollBlockAtMs = live.currentHistoryScrollBlockAtMs(),
+                awaitingBottomConfirmActive = true,
+            )
+        )
+
+        // Exact match -> consumed once, and second consume fails.
+        armValidTicket(107L)
+        assertTrue(
+            slot.consumeIfMatches(
+                consentSessionId = 107L,
+                ocrMode = "live_baseline",
+                verificationEpoch = 7L,
+                windowId = chatWindowId,
+                primaryWechatId = sessA.primaryWechatId,
+                stableContactId = sessA.stableContactId,
+                serverVerificationId = sessA.serverVerificationId,
+                liveSessionEpoch = 3L,
+                scrollBlockAtMs = live.currentHistoryScrollBlockAtMs(),
+                awaitingBottomConfirmActive = live.isAwaitingLatestBottomConfirmFor(sessA, chatWindowId),
+            )
+        )
+        assertFalse(
+            slot.consumeIfMatches(
+                consentSessionId = 107L,
+                ocrMode = "live_baseline",
+                verificationEpoch = 7L,
+                windowId = chatWindowId,
+                primaryWechatId = sessA.primaryWechatId,
+                stableContactId = sessA.stableContactId,
+                serverVerificationId = sessA.serverVerificationId,
+                liveSessionEpoch = 3L,
+                scrollBlockAtMs = live.currentHistoryScrollBlockAtMs(),
+                awaitingBottomConfirmActive = live.isAwaitingLatestBottomConfirmFor(sessA, chatWindowId),
+            )
+        )
     }
 }

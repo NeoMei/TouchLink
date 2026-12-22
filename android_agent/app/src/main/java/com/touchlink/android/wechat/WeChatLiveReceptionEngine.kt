@@ -115,6 +115,14 @@ class WeChatLiveReceptionEngine(
         val method: String,
     )
 
+    private data class AwaitingBottomConfirmScope(
+        val primaryWechatId: String,
+        val stableContactId: String,
+        val serverVerificationId: String,
+        val windowId: Int,
+        val verifiedAtMs: Long,
+    )
+
     private var deliveredCount: Int = 0
     private var recentScrollUpAtMs: Long = 0L
     private var pendingScrollUpWarning: Boolean = false
@@ -123,6 +131,7 @@ class WeChatLiveReceptionEngine(
     private var historyScrollBlockWindowId: Int = -1
     private var historyScrollBlockScope: ScrollUpOriginScope? = null
     private var awaitingLatestBottomConfirm: Boolean = false
+    private var awaitingBottomConfirmScope: AwaitingBottomConfirmScope? = null
     private var latestBottomConfirmation: LatestBottomConfirmation? = null
     private var nextSessionToken: Long = 1L
     private var activeSessionToken: Long = 0L
@@ -208,6 +217,29 @@ class WeChatLiveReceptionEngine(
     fun isOcrMode(): Boolean = synchronized(lock) { status != LiveReceptionStatus.IDLE && activeOcrMode }
 
     fun isAwaitingLatestBottomConfirm(): Boolean = synchronized(lock) { awaitingLatestBottomConfirm }
+
+    fun isAwaitingLatestBottomConfirmFor(
+        contactSession: VerifiedContactSession?,
+        windowId: Int,
+        requirePositiveWindowId: Boolean = true,
+    ): Boolean = synchronized(lock) {
+        if (!awaitingLatestBottomConfirm) return@synchronized false
+        val scope = awaitingBottomConfirmScope ?: return@synchronized false
+        val sess = contactSession ?: return@synchronized false
+        if (requirePositiveWindowId && windowId <= 0) return@synchronized false
+        val windowMatches = if (windowId > 0) {
+            scope.windowId <= 0 || scope.windowId == windowId
+        } else {
+            true
+        }
+        scope.primaryWechatId == sess.primaryWechatId &&
+            scope.stableContactId == sess.stableContactId &&
+            scope.serverVerificationId == sess.serverVerificationId &&
+            scope.verifiedAtMs == sess.verifiedAtMs &&
+            windowMatches
+    }
+
+    internal fun currentHistoryScrollBlockAtMs(): Long = synchronized(lock) { historyScrollBlockAtMs }
 
     fun canResumeOcrIncrement(
         guardDecision: GuardDecision? = null,
@@ -800,15 +832,21 @@ class WeChatLiveReceptionEngine(
         fun rejectConfirm(
             code: String,
             msgZh: String,
-        ): LiveReceptionStepResult = LiveReceptionStepResult(
-            status = status,
-            pendingCount = pendingQueue.size,
-            deliveredCount = deliveredCount,
-            errorCode = code,
-            messageZh = msgZh,
-            sessionToken = activeSessionToken,
-            awaitingBottomConfirm = historyScrollBlockActive || awaitingLatestBottomConfirm,
-        )
+        ): LiveReceptionStepResult {
+            latestBottomConfirmation = null
+            if (historyScrollBlockActive) {
+                awaitingLatestBottomConfirm = true
+            }
+            return LiveReceptionStepResult(
+                status = status,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = code,
+                messageZh = msgZh,
+                sessionToken = activeSessionToken,
+                awaitingBottomConfirm = historyScrollBlockActive || awaitingLatestBottomConfirm,
+            )
+        }
 
         if (!screenUnlocked) {
             return@synchronized rejectConfirm(
@@ -835,37 +873,70 @@ class WeChatLiveReceptionEngine(
                 "当前窗口不是唯一主微信私聊窗口，已拒绝解除上翻历史限制",
             )
         }
-        if (input.visibleWindows.isNotEmpty()) {
-            val hasClone = input.visibleWindows.any {
-                it.osWindowUserMatchPrimary == false || WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
-            }
-            if (hasClone) {
-                return@synchronized rejectConfirm(
-                    "CLONE_WINDOW_FORBIDDEN",
-                    "检测到分身或异常窗口，已拒绝解除上翻历史限制",
-                )
-            }
-            val hasUnreadable = input.visibleWindows.any { !it.rootReadable || it.pkg.isBlank() }
-            if (hasUnreadable) {
-                return@synchronized rejectConfirm(
-                    "UNREADABLE_WINDOW",
-                    "存在不可读或未知叠加窗口，已拒绝解除上翻历史限制",
-                )
-            }
-            val wechatWins = input.visibleWindows.filter { WeChatInAppAccountDetector.isWeChatPackage(it.pkg) }
-            if (wechatWins.size != 1 || input.visibleWindows.size != 1) {
-                return@synchronized rejectConfirm(
-                    "WINDOW_CONTEXT_CHANGED",
-                    "当前可见窗口不是唯一主微信窗口，已拒绝解除上翻历史限制",
-                )
-            }
-            val soleWinId = wechatWins.single().windowId
-            if (soleWinId > 0 && input.windowId > 0 && soleWinId != input.windowId) {
-                return@synchronized rejectConfirm(
-                    "WINDOW_CONTEXT_CHANGED",
-                    "可见主微信窗口编号不一致，已拒绝解除上翻历史限制",
-                )
-            }
+        if (input.windowId <= 0) {
+            return@synchronized rejectConfirm(
+                "WINDOW_CONTEXT_CHANGED",
+                "缺少有效的正数微信窗口编号，已拒绝解除上翻历史限制",
+            )
+        }
+        if (WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = input.windowTitle)) {
+            return@synchronized rejectConfirm(
+                "WINDOW_CONTEXT_CHANGED",
+                "检测到系统授权或异常窗口标记，已拒绝解除上翻历史限制",
+            )
+        }
+        if (input.visibleWindows.isEmpty()) {
+            return@synchronized rejectConfirm(
+                "WINDOW_CONTEXT_CHANGED",
+                "缺少当前可见主微信窗口证据，已拒绝解除上翻历史限制",
+            )
+        }
+        val hasClone = input.visibleWindows.any {
+            it.osWindowUserMatchPrimary == false || WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
+        }
+        if (hasClone) {
+            return@synchronized rejectConfirm(
+                "CLONE_WINDOW_FORBIDDEN",
+                "检测到分身或异常窗口，已拒绝解除上翻历史限制",
+            )
+        }
+        val hasUnreadable = input.visibleWindows.any { !it.rootReadable || it.pkg.isBlank() }
+        if (hasUnreadable) {
+            return@synchronized rejectConfirm(
+                "UNREADABLE_WINDOW",
+                "存在不可读或未知叠加窗口，已拒绝解除上翻历史限制",
+            )
+        }
+        if (input.visibleWindows.size != 1) {
+            return@synchronized rejectConfirm(
+                "WINDOW_CONTEXT_CHANGED",
+                "当前可见窗口不是唯一主微信窗口，已拒绝解除上翻历史限制",
+            )
+        }
+        val soleWin = input.visibleWindows.single()
+        if (!WeChatInAppAccountDetector.isWeChatPackage(soleWin.pkg)) {
+            return@synchronized rejectConfirm(
+                "WINDOW_CONTEXT_CHANGED",
+                "当前可见窗口不是主微信窗口，已拒绝解除上翻历史限制",
+            )
+        }
+        if (soleWin.windowId <= 0 || soleWin.windowId != input.windowId) {
+            return@synchronized rejectConfirm(
+                "WINDOW_CONTEXT_CHANGED",
+                "可见主微信窗口编号缺失或不一致，已拒绝解除上翻历史限制",
+            )
+        }
+        if (!soleWin.isFocused) {
+            return@synchronized rejectConfirm(
+                "WINDOW_CONTEXT_CHANGED",
+                "当前主微信窗口未处于焦点状态，已拒绝解除上翻历史限制",
+            )
+        }
+        if (soleWin.isDialog || WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = soleWin.windowTitle)) {
+            return@synchronized rejectConfirm(
+                "WINDOW_CONTEXT_CHANGED",
+                "检测到对话框或弹窗遮挡，已拒绝解除上翻历史限制",
+            )
         }
         val sess = contactSession!!
         if (sess.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE && sess.sourceProof != SOURCE_PROOF_A11Y_CONTACT_PROFILE) {
@@ -981,6 +1052,7 @@ class WeChatLiveReceptionEngine(
         pendingScrollUpWarning = false
         recentScrollUpAtMs = 0L
         awaitingLatestBottomConfirm = false
+        awaitingBottomConfirmScope = null
         latestBottomConfirmation = confirmed
 
         if (status == LiveReceptionStatus.PAUSED &&
@@ -1148,6 +1220,13 @@ class WeChatLiveReceptionEngine(
             }
             val (code, msg, _) = baselineGuardRejection
             awaitingLatestBottomConfirm = true
+            awaitingBottomConfirmScope = AwaitingBottomConfirmScope(
+                primaryWechatId = sess.primaryWechatId,
+                stableContactId = sess.stableContactId,
+                serverVerificationId = sess.serverVerificationId,
+                windowId = input.windowId,
+                verifiedAtMs = sess.verifiedAtMs,
+            )
             return if (requireSwitchCheckpointRestore) {
                 pauseAndResetOnInvalidLocked(
                     reasonZh = msg,
@@ -1616,6 +1695,13 @@ class WeChatLiveReceptionEngine(
         if (baselineGuardRejection != null) {
             val (code, msg, detail) = baselineGuardRejection
             awaitingLatestBottomConfirm = true
+            awaitingBottomConfirmScope = AwaitingBottomConfirmScope(
+                primaryWechatId = sess.primaryWechatId,
+                stableContactId = sess.stableContactId,
+                serverVerificationId = sess.serverVerificationId,
+                windowId = input.windowId,
+                verifiedAtMs = sess.verifiedAtMs,
+            )
             val rejectedRes = when (status) {
                 LiveReceptionStatus.PAUSED -> {
                     lastErrorCode = code
@@ -2649,16 +2735,18 @@ class WeChatLiveReceptionEngine(
         sess: VerifiedContactSession,
         windowId: Int,
         observedHeaderTitle: String,
+        nowMs: Long,
     ): Boolean {
         val conf = latestBottomConfirmation ?: return false
         if (conf.confirmedAtMs < historyScrollBlockAtMs) return false
+        if (nowMs < conf.confirmedAtMs || (nowMs - conf.confirmedAtMs) > 60_000L) return false
         if (conf.primaryWechatId != sess.primaryWechatId ||
             conf.stableContactId != sess.stableContactId ||
             conf.serverVerificationId != sess.serverVerificationId
         ) {
             return false
         }
-        if (conf.windowId > 0 && windowId > 0 && conf.windowId != windowId) {
+        if (conf.windowId <= 0 || windowId <= 0 || conf.windowId != windowId) {
             return false
         }
         return WeChatInAppAccountDetector.titlesMatch(observedHeaderTitle, conf.headerTitle)
@@ -2683,12 +2771,11 @@ class WeChatLiveReceptionEngine(
         if (!isHistoryScrollBlockApplicableLocked(sess)) {
             return null
         }
-        val windowMatchesBlock = historyScrollBlockWindowId <= 0 ||
-            input.windowId <= 0 ||
-            input.windowId == historyScrollBlockWindowId
+        val windowMatchesBlock = input.windowId > 0 &&
+            (historyScrollBlockWindowId <= 0 || input.windowId == historyScrollBlockWindowId)
         val hasBottomNodeProof = windowMatchesBlock &&
             WeChatChatBackfillVerifier.hasAtBottomScrollableNodeProof(input.nodes)
-        val hasExplicitConfirm = hasMatchingBottomConfirmationLocked(sess, input.windowId, observedHeaderTitle)
+        val hasExplicitConfirm = hasMatchingBottomConfirmationLocked(sess, input.windowId, observedHeaderTitle, nowMs)
         if (hasBottomNodeProof || hasExplicitConfirm) {
             return null
         }
@@ -2936,6 +3023,9 @@ class WeChatLiveReceptionEngine(
             clearSwitchCheckpointsLocked()
         }
         if (invalidateSession) {
+            awaitingLatestBottomConfirm = false
+            awaitingBottomConfirmScope = null
+            latestBottomConfirmation = null
             activeSessionToken = 0L
             activeReceptionSessionId = ""
             pendingOcrConsentSnapshot = null
@@ -3001,6 +3091,8 @@ class WeChatLiveReceptionEngine(
         assignedDedupeKeys.clear()
         deliveredDedupeKeys.clear()
         deliveredCount = 0
+        awaitingLatestBottomConfirm = false
+        awaitingBottomConfirmScope = null
         if (clearHistoryScrollBlock) {
             recentScrollUpAtMs = 0L
             pendingScrollUpWarning = false
@@ -3008,7 +3100,6 @@ class WeChatLiveReceptionEngine(
             historyScrollBlockAtMs = 0L
             historyScrollBlockWindowId = -1
             historyScrollBlockScope = null
-            awaitingLatestBottomConfirm = false
             latestBottomConfirmation = null
         }
     }

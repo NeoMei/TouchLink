@@ -51,6 +51,7 @@ class FloatingBallController(
     private val onTapOcrBackfill: (() -> Unit)? = null,
     private val onTapContactVerify: (() -> Unit)? = null,
     private val onTapToggleLiveReception: (() -> Unit)? = null,
+    private val onTapConfirmLatestBottom: (() -> Unit)? = null,
 ) : CaptureOverlayGate {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -343,7 +344,11 @@ class FloatingBallController(
                     )
                 )
             }
-            visibility = if (backfillEnabled && onTapToggleLiveReception != null) View.VISIBLE else View.GONE
+            visibility = if (backfillEnabled && (onTapToggleLiveReception != null || onTapConfirmLatestBottom != null)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         }
         val lPillLp = LinearLayout.LayoutParams(dp(42), dp(28)).apply {
             rightMargin = dp(4)
@@ -421,7 +426,17 @@ class FloatingBallController(
         // Dedicated Stop button (only visible when expanded + running)
         attachDragAndTap(stop, card, lp) { onTapStop() }
         // User-initiated WeChat single-chat A11y backfill & One-time consent OCR triggers
-        attachDragAndTap(lPill, card, lp) { onTapToggleLiveReception?.invoke() }
+        attachDragAndTap(lPill, card, lp) {
+            val isExplicitBottomConfirmTap = !isRunningState &&
+                !liveActiveState &&
+                awaitingBottomConfirmState &&
+                lPill.text?.toString() == "已到底"
+            if (isExplicitBottomConfirmTap && onTapConfirmLatestBottom != null) {
+                onTapConfirmLatestBottom.invoke()
+            } else {
+                onTapToggleLiveReception?.invoke()
+            }
+        }
         attachDragAndTap(bPill, card, lp) { onTapA11yBackfill?.invoke() }
         attachDragAndTap(oPill, card, lp) { onTapOcrBackfill?.invoke() }
         attachDragAndTap(vPill, card, lp) { onTapContactVerify?.invoke() }
@@ -543,7 +558,11 @@ class FloatingBallController(
         subtitleView?.text = subtitle
         stopPill?.visibility = if (running) View.VISIBLE else View.GONE
         livePill?.apply {
-            visibility = if (!running && backfillEnabled && onTapToggleLiveReception != null) View.VISIBLE else View.GONE
+            visibility = if (!running && backfillEnabled && (onTapToggleLiveReception != null || onTapConfirmLatestBottom != null)) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
             text = when {
                 liveActiveState -> "停接"
                 awaitingBottomConfirmState -> "已到底"

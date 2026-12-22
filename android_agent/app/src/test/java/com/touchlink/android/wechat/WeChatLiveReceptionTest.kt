@@ -674,7 +674,21 @@ class WeChatLiveReceptionTest {
         assertEquals(LiveReceptionStatus.PAUSED, unconfirmedReEnable.status)
         assertEquals("HISTORY_BASELINE_SCROLL_REJECTED", unconfirmedReEnable.errorCode)
         assertTrue(unconfirmedReEnable.awaitingBottomConfirm)
-        val confirmReEnter = live.confirmReturnedToLatestPosition(reEnter, guard.onWindowObservation(reEnter), guard.getActiveVerifiedContact(reEnter.nowMs), true)
+        val reEnterConfirm = reEnter.copy(
+            osWindowUserMatchPrimary = true,
+            visibleWindows = listOf(
+                VisibleWindowMeta(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "微信",
+                    windowId = reEnter.windowId,
+                    isFocused = true,
+                    isActive = true,
+                    osWindowUserMatchPrimary = true,
+                    rootReadable = true,
+                )
+            ),
+        )
+        val confirmReEnter = live.confirmReturnedToLatestPosition(reEnterConfirm, guard.onWindowObservation(reEnterConfirm), guard.getActiveVerifiedContact(reEnterConfirm.nowMs), true)
         assertEquals("", confirmReEnter.errorCode)
         assertEquals(
             LiveReceptionStatus.ACTIVE,
@@ -757,9 +771,23 @@ class WeChatLiveReceptionTest {
         assertTrue(upSameTailStep.messageZh.contains("重新核对"))
         assertTrue(upSameTailStep.messageZh.contains("补收"))
 
+        val enterConfirm = enter.copy(
+            osWindowUserMatchPrimary = true,
+            visibleWindows = listOf(
+                VisibleWindowMeta(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "微信",
+                    windowId = enter.windowId,
+                    isFocused = true,
+                    isActive = true,
+                    osWindowUserMatchPrimary = true,
+                    rootReadable = true,
+                )
+            ),
+        )
         assertEquals(
             "",
-            live.confirmReturnedToLatestPosition(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true).errorCode
+            live.confirmReturnedToLatestPosition(enterConfirm, guard.onWindowObservation(enterConfirm), guard.getActiveVerifiedContact(enterConfirm.nowMs), true).errorCode
         )
         live.enable(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true, true)
         val shiftedMiddleSameTail = listOf(
@@ -2761,9 +2789,23 @@ class WeChatLiveReceptionTest {
             node(6, text = "好的", bounds = intArrayOf(145, 560, 360, 620)),
         )
         val enterHist = chatScreen("李女士", historyWithRepeat, nowMs = 1_766_220_050_000L)
+        val enterHistConfirm = enterHist.copy(
+            osWindowUserMatchPrimary = true,
+            visibleWindows = listOf(
+                VisibleWindowMeta(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "微信",
+                    windowId = enterHist.windowId,
+                    isFocused = true,
+                    isActive = true,
+                    osWindowUserMatchPrimary = true,
+                    rootReadable = true,
+                )
+            ),
+        )
         assertEquals(
             "",
-            live.confirmReturnedToLatestPosition(enterHist, guard.onWindowObservation(enterHist), guard.getActiveVerifiedContact(enterHist.nowMs), true).errorCode,
+            live.confirmReturnedToLatestPosition(enterHistConfirm, guard.onWindowObservation(enterHistConfirm), guard.getActiveVerifiedContact(enterHistConfirm.nowMs), true).errorCode,
         )
         assertEquals(
             LiveReceptionStatus.ACTIVE,
