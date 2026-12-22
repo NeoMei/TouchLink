@@ -10348,5 +10348,86 @@ class WeChatLiveReceptionTest {
         assertEquals(LiveReceptionStatus.PAUSED, stepChanged.status)
         assertEquals("LIVE_ANCHOR_LOST", stepChanged.errorCode)
         assertEquals(0, stepChanged.newlyQueuedCount)
+
+        // 5) Multi-line right-aligned rich card above media with shorter inner lines (x1=240..360, x2=540..680)
+        //    resolves RIGHT_SELF via pixel card container extent, while centered uncontained notice pill / left card still block!
+        val richRightCard = SyntheticRect(205, 680, 710, 340, 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt())
+        fun buildRichRightCardPixels(): (Int, Int) -> Int {
+            val base = buildDualToneLayoutPixels()
+            return { px, py ->
+                if (richRightCard.contains(px, py)) 0xFFFFFFFF.toInt() else base(px, py)
+            }
+        }
+        val richCardBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("商品规格卡片长标题第一行", intArrayOf(225, 300, 820, 330), confidence = 0.92f),
+            OcrLineBlock("短副标题说明", intArrayOf(255, 348, 560, 376), confidence = 0.45f),
+            OcrLineBlock("规格摘要子项", intArrayOf(360, 392, 660, 420), confidence = 0.91f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+        )
+        val engRich = WeChatLiveReceptionEngine()
+        val sampledRich = recognizeSyntheticChatFrame(richCardBlocks, pixelReader = buildRichRightCardPixels())
+        val resRich = engRich.enableFromOcr(
+            sampledRich,
+            obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, resRich.status)
+        assertEquals(0, resRich.newlyQueuedCount)
+
+        // Risk keyword ("订单") inside a right-aligned card MUST still refuse card-side recovery and reject!
+        val riskRightCardBlocks = richCardBlocks.map {
+            if (it.text == "规格摘要子项") it.copy(text = "订单摘要子项", confidence = 0.55f) else it
+        }
+        val engRiskCard = WeChatLiveReceptionEngine()
+        assertEquals(
+            LiveReceptionStatus.IDLE,
+            engRiskCard.enableFromOcr(
+                recognizeSyntheticChatFrame(riskRightCardBlocks, pixelReader = buildRichRightCardPixels()),
+                obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            ).status,
+        )
+
+        // Uncontained centered/ambiguous gray notice pill [360..640] above media MUST remain AMBIGUOUS and reject!
+        val centerPill = SyntheticRect(388, 820, 304, 80, 0xFFDADADA.toInt(), 0xFFDADADA.toInt())
+        val centerPillPixels: (Int, Int) -> Int = { px, py ->
+            if (centerPill.contains(px, py)) 0xFFDADADA.toInt() else dualPixels(px, py)
+        }
+        val centerPillBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 310, 845, 338), confidence = 0.42f),
+            OcrLineBlock("某条居中未知胶囊提示", intArrayOf(375, 350, 625, 374), confidence = 0.55f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+        )
+        val engPill = WeChatLiveReceptionEngine()
+        val resPill = engPill.enableFromOcr(
+            recognizeSyntheticChatFrame(centerPillBlocks, pixelReader = centerPillPixels),
+            obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.IDLE, resPill.status)
+
+        // Left-aligned card [171..771] at y=420..660 (clear right margin) with indented inner line [270..560]
+        // MUST resolve LEFT_INBOUND and reject low-conf inbound with OCR_LOW_CONFIDENCE!
+        val leftRichCard = SyntheticRect(171, 420, 600, 240, 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt())
+        val leftRichAv = SyntheticRect(32, 420, 109, 109, avatarFill, avatarStripe)
+        val leftCardPixels: (Int, Int) -> Int = { px, py ->
+            when {
+                leftRichCard.contains(px, py) -> 0xFFFFFFFF.toInt()
+                leftRichAv.contains(px, py) -> leftRichAv.colorAt(px, py)
+                else -> dualPixels(px, py)
+            }
+        }
+        val leftCardBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("客户缩略图旁模糊短行", intArrayOf(270, 210, 560, 240), confidence = 0.45f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+        )
+        val engLeftCard = WeChatLiveReceptionEngine()
+        val resLeftCard = engLeftCard.enableFromOcr(
+            recognizeSyntheticChatFrame(leftCardBlocks, pixelReader = leftCardPixels),
+            obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.IDLE, resLeftCard.status)
+        assertEquals("OCR_LOW_CONFIDENCE", resLeftCard.errorCode)
     }
 }

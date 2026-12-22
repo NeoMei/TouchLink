@@ -2341,6 +2341,8 @@ object LocalScreenOcrCapture {
             val side: Int,
             val canvasRgb: Int?,
             val bubbleRgb: Int?,
+            val cardLeftNorm: Int? = null,
+            val cardRightNorm: Int? = null,
         )
 
         // An icon, arrow or badge can occupy the entire three-pixel column
@@ -2411,6 +2413,150 @@ object LocalScreenOcrCapture {
         }
 
         val menuRows = WeChatChatBackfillVerifier.meMenuRows(blocks)
+        val allowChatCardExtentSide = menuRows.isEmpty() &&
+            WeChatChatBackfillVerifier.looksLikeChatScreenForMediaSampling(blocks)
+
+        fun resolveChatCardExtentMeta(origIdx: Int, blk: OcrLineBlock, b: IntArray, cy: Int): LineColorMeta? {
+            if (!allowChatCardExtentSide) return null
+            val txt = blk.text.trim()
+            if (txt.isEmpty() || WeChatChatBackfillVerifier.isTimeBarTextForSampling(txt)) return null
+            if (WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(txt)) return null
+            if (blk.secondaryText.isNotEmpty() && WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.secondaryText)) {
+                return null
+            }
+            val outerSamples = listOf(
+                readNorm(8, (cy - 6).coerceIn(0, 999)),
+                readNorm(8, cy.coerceIn(0, 999)),
+                readNorm(8, (cy + 6).coerceIn(0, 999)),
+                readNorm(16, (cy - 6).coerceIn(0, 999)),
+                readNorm(16, cy.coerceIn(0, 999)),
+                readNorm(16, (cy + 6).coerceIn(0, 999)),
+            )
+            val cv = outerSamples.firstOrNull { ref -> outerSamples.count { rgbDist(it, ref) <= 20 } >= 4 }
+                ?: sampleCanvasRgb(2, cy)
+                ?: return null
+            val cx = ((b[0] + b[2]) / 2).coerceIn(0, 999)
+            val nearProbes = listOf(
+                readNorm((b[0] - 10).coerceIn(0, 999), cy.coerceIn(0, 999)),
+                readNorm((b[2] + 10).coerceIn(0, 999), cy.coerceIn(0, 999)),
+                readNorm(cx, (b[1] - 6).coerceIn(0, 999)),
+                readNorm(cx, (b[3] + 6).coerceIn(0, 999)),
+            ).filter { rgbDist(it, cv) >= 18 }
+            if (nearProbes.size < 2) return null
+            val fill = nearProbes.firstOrNull { ref -> nearProbes.count { rgbDist(it, ref) <= 20 } >= 2 }
+                ?: return null
+            val railTop = (b[1] - 6).coerceIn(145, 950)
+            val railMid = cy.coerceIn(145, 950)
+            val railBot = (b[3] + 6).coerceIn(145, 950)
+            val rails = intArrayOf(railMid, railTop, railBot)
+            fun isCardPx(nx: Int, ny: Int): Boolean {
+                val p = readNorm(nx, ny)
+                val dCv = rgbDist(p, cv)
+                val dFill = rgbDist(p, fill)
+                return dCv >= 16 && dFill <= 24 && dFill < dCv
+            }
+            fun isCanvasPx(nx: Int, ny: Int): Boolean = rgbDist(readNorm(nx, ny), cv) <= 16
+
+            var rx = b[2].coerceIn(0, 999)
+            var gapR = 0
+            var nxR = (b[2] + 6).coerceAtMost(920)
+            while (nxR <= 915) {
+                if (rails.any { isCardPx(nxR, it) }) {
+                    rx = nxR
+                    gapR = 0
+                } else if (rails.all { isCanvasPx(nxR, it) }) {
+                    break
+                } else {
+                    gapR++
+                    if (gapR > 14) break
+                }
+                nxR += 6
+            }
+
+            var lx = b[0].coerceIn(0, 999)
+            var gapL = 0
+            var nxL = (b[0] - 6).coerceAtLeast(20)
+            while (nxL >= 20) {
+                if (rails.any { isCardPx(nxL, it) }) {
+                    lx = nxL
+                    gapL = 0
+                } else if (rails.all { isCanvasPx(nxL, it) }) {
+                    break
+                } else {
+                    gapL++
+                    if (gapL > 14) break
+                }
+                nxL -= 6
+            }
+
+            var cardTopNorm = b[1].coerceIn(145, 950)
+            var nyUp = (b[1] - 8).coerceAtLeast(145)
+            var gapUp = 0
+            while (nyUp >= 145) {
+                if (isCardPx(cx, nyUp) || isCardPx(((lx + cx) / 2).coerceIn(0, 999), nyUp)) {
+                    cardTopNorm = nyUp
+                    gapUp = 0
+                } else if (isCanvasPx(cx, nyUp)) {
+                    break
+                } else {
+                    gapUp++
+                    if (gapUp > 8) break
+                }
+                nyUp -= 8
+            }
+
+            val ml = lx.coerceIn(0, 1000)
+            val mr = 1000 - rx.coerceIn(0, 1000)
+            val avatarProbeYs = intArrayOf(
+                railMid,
+                (b[1] - 32).coerceIn(145, 950),
+                (b[3] + 32).coerceIn(145, 950),
+                (cardTopNorm + 14).coerceIn(145, 950),
+                (cardTopNorm + 32).coerceIn(145, 950),
+                (cardTopNorm + 50).coerceIn(145, 950),
+            )
+            val cSide = when {
+                mr <= 235 && ml >= mr + 45 && lx >= 145 -> 2
+                ml <= 235 && mr >= ml + 45 && rx in 146..855 -> 1
+                rx - lx >= 600 && mr <= 190 && ml >= 170 && ml >= mr + 24 && lx >= 145 -> {
+                    val hasRightAvatarFg = avatarProbeYs.any { ay ->
+                        ((rx + 18).coerceAtMost(968)..968 step 12).count { ax ->
+                            rgbDist(readNorm(ax, ay), cv) >= 24
+                        } >= 2
+                    }
+                    val leftAvatarSlotClear = (32..120 step 22).count { ax ->
+                        rgbDist(readNorm(ax, railMid), cv) <= 20
+                    } >= 4
+                    if (hasRightAvatarFg && leftAvatarSlotClear) 2 else 0
+                }
+                rx - lx >= 600 && ml <= 190 && mr >= 170 && mr >= ml + 24 && rx <= 855 -> {
+                    val hasLeftAvatarFg = avatarProbeYs.any { ay ->
+                        (32..(lx - 18).coerceAtLeast(32) step 12).count { ax ->
+                            rgbDist(readNorm(ax, ay), cv) >= 24
+                        } >= 2
+                    }
+                    val rightAvatarSlotClear = (880..968 step 22).count { ax ->
+                        rgbDist(readNorm(ax, railMid), cv) <= 20
+                    } >= 4
+                    if (hasLeftAvatarFg && rightAvatarSlotClear) 1 else 0
+                }
+                else -> 0
+            }
+            if (cSide == 2) {
+                if (rx > 910) return null
+                val leftMarginChecks = listOf(16, 48, 88, (lx - 18).coerceAtLeast(16))
+                if (leftMarginChecks.count { rgbDist(readNorm(it, railMid), cv) <= 20 } < 3) return null
+                return LineColorMeta(origIdx, 2, cv, fill, cardLeftNorm = lx, cardRightNorm = rx)
+            }
+            if (cSide == 1) {
+                if (lx < 110) return null
+                val rightMarginChecks = listOf(984, 952, 912, (rx + 18).coerceAtMost(984))
+                if (rightMarginChecks.count { rgbDist(readNorm(it, railMid), cv) <= 20 } < 3) return null
+                return LineColorMeta(origIdx, 1, cv, fill, cardLeftNorm = lx, cardRightNorm = rx)
+            }
+            return null
+        }
+
         val metas = indexed.map { (origIdx, blk) ->
             if (WeChatChatBackfillVerifier.hasBubbleContainerEvidence(blk)) {
                 return@map LineColorMeta(origIdx, 0, null, null)
@@ -2425,7 +2571,11 @@ object LocalScreenOcrCapture {
             }
             val side = if (inBand) classifyMessageSide(b) else 0
             if (side == 0) {
-                LineColorMeta(origIdx, 0, null, null)
+                if (inBand) {
+                    resolveChatCardExtentMeta(origIdx, blk, b, cy) ?: LineColorMeta(origIdx, 0, null, null)
+                } else {
+                    LineColorMeta(origIdx, 0, null, null)
+                }
             } else {
                 val canvas = sampleCanvasRgb(side, cy)
                 val bubble = if (canvas != null) sampleBubbleRgb(b, canvas) else null
@@ -2468,10 +2618,12 @@ object LocalScreenOcrCapture {
             }
             val gid = if (joinedGroup > 0) joinedGroup else nextGroupId++
             groupAssignments[i] = gid
+            val curLeft = (blk.boundsNorm[0] - 12).coerceIn(0, 1000)
+            val curRight = (blk.boundsNorm[2] + 12).coerceIn(0, 1000)
             val curBox = intArrayOf(
-                (blk.boundsNorm[0] - 12).coerceIn(0, 1000),
+                if (meta.cardLeftNorm != null) minOf(curLeft, meta.cardLeftNorm) else curLeft,
                 (blk.boundsNorm[1] - 10).coerceIn(0, 1000),
-                (blk.boundsNorm[2] + 12).coerceIn(0, 1000),
+                if (meta.cardRightNorm != null) maxOf(curRight, meta.cardRightNorm) else curRight,
                 (blk.boundsNorm[3] + 10).coerceIn(0, 1000),
             )
             val existing = groupBounds[gid]
