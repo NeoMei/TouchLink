@@ -92,6 +92,9 @@ object AgentRuntime {
     private val _wechatLivePendingCount = MutableStateFlow(0)
     val wechatLivePendingCount: StateFlow<Int> = _wechatLivePendingCount.asStateFlow()
 
+    private val _wechatLiveInterruptedUnconfirmedCount = MutableStateFlow(0)
+    val wechatLiveInterruptedUnconfirmedCount: StateFlow<Int> = _wechatLiveInterruptedUnconfirmedCount.asStateFlow()
+
     private val _wechatManagedProfile = MutableStateFlow(WeChatManagedProfileState())
     val wechatManagedProfile: StateFlow<WeChatManagedProfileState> = _wechatManagedProfile.asStateFlow()
 
@@ -210,6 +213,7 @@ object AgentRuntime {
         _wechatLiveStatusText.value = res.messageZh
         _wechatLiveDeliveredCount.value = res.deliveredCount
         _wechatLivePendingCount.value = res.pendingCount
+        _wechatLiveInterruptedUnconfirmedCount.value = res.unconfirmedCountAtInterruption
     }
 
     fun setWechatContactVerifyStatus(msg: String) {

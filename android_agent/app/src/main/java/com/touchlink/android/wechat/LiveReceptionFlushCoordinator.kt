@@ -20,10 +20,12 @@ class LiveReceptionFlushCoordinator(
     private val onConnectionDropped: (Long) -> Unit,
     private val onLog: (String, String) -> Unit = { _, _ -> },
     private val retryDelayMs: Long = 1500L,
+    private val nowMsProvider: (() -> Long)? = null,
 ) {
     private val stateLock = Any()
     private val sessionMutexes = LinkedHashMap<Long, Mutex>()
     private val activeJobs = LinkedHashMap<Long, Job>()
+    private val claimedInvalidations = LinkedHashSet<Pair<Long, Long>>()
     private var inFlightUploadCount: Int = 0
 
     private fun mutexForSession(token: Long): Mutex = synchronized(stateLock) {
@@ -31,11 +33,65 @@ class LiveReceptionFlushCoordinator(
         if (existing != null) return@synchronized existing
         val created = Mutex()
         sessionMutexes[token] = created
-        while (sessionMutexes.size > 12) {
+        while (sessionMutexes.size > MAX_SESSION_MUTEXES) {
             val oldestKey = sessionMutexes.keys.firstOrNull { it != token } ?: break
             sessionMutexes.remove(oldestKey)
         }
         created
+    }
+
+    private fun tryClaimInvalidationCallback(sessionToken: Long, invalidationSeq: Long): Boolean {
+        if (sessionToken <= 0L || invalidationSeq <= 0L) return false
+        return synchronized(stateLock) {
+            val key = sessionToken to invalidationSeq
+            if (!claimedInvalidations.add(key)) {
+                return@synchronized false
+            }
+            while (claimedInvalidations.size > MAX_CLAIMED_INVALIDATIONS) {
+                val oldest = claimedInvalidations.firstOrNull() ?: break
+                claimedInvalidations.remove(oldest)
+            }
+            true
+        }
+    }
+
+    private fun dispatchInvalidationIfCurrent(
+        expectedSessionToken: Long,
+        invalidationSeq: Long,
+        snapshot: LiveReceptionStepResult,
+        eval: LiveAckEvaluation,
+        logMessage: String,
+    ) {
+        if (!liveEngine.matchesInvalidationGeneration(
+                expectedSessionToken = expectedSessionToken,
+                invalidationSeq = invalidationSeq,
+                expectedErrorCode = eval.errorCode,
+            )
+        ) {
+            return
+        }
+        onStateSnapshot(snapshot)
+        if (!liveEngine.matchesInvalidationGeneration(
+                expectedSessionToken = expectedSessionToken,
+                invalidationSeq = invalidationSeq,
+                expectedErrorCode = eval.errorCode,
+            )
+        ) {
+            return
+        }
+        onLog("LIVE", logMessage)
+        if (!liveEngine.matchesInvalidationGeneration(
+                expectedSessionToken = expectedSessionToken,
+                invalidationSeq = invalidationSeq,
+                expectedErrorCode = eval.errorCode,
+            )
+        ) {
+            return
+        }
+        if (!tryClaimInvalidationCallback(expectedSessionToken, invalidationSeq)) {
+            return
+        }
+        onSessionInvalidatedByServer(eval)
     }
 
     fun launchFlush(
@@ -45,14 +101,15 @@ class LiveReceptionFlushCoordinator(
         if (expectedSessionToken <= 0L || expectedSessionToken != liveEngine.currentSessionToken()) {
             return null
         }
-        return synchronized(stateLock) {
+        val staleJobsToCancel = ArrayList<Job>()
+        val launched = synchronized(stateLock) {
             val existing = activeJobs[expectedSessionToken]
             if (existing != null && existing.isActive) {
                 return@synchronized existing
             }
             val staleTokens = activeJobs.keys.filter { it != expectedSessionToken }
             for (stale in staleTokens) {
-                activeJobs.remove(stale)?.cancel()
+                activeJobs.remove(stale)?.let { staleJobsToCancel.add(it) }
             }
             val job = scope.launch {
                 try {
@@ -68,6 +125,10 @@ class LiveReceptionFlushCoordinator(
             activeJobs[expectedSessionToken] = job
             job
         }
+        for (staleJob in staleJobsToCancel) {
+            staleJob.cancel()
+        }
+        return launched
     }
 
     fun isFlushing(): Boolean = synchronized(stateLock) {
@@ -101,7 +162,30 @@ class LiveReceptionFlushCoordinator(
                     }
                     break
                 }
-                val peeked = liveEngine.peekNextPendingWithToken() ?: break
+                val checkNowMs = nowMsProvider?.invoke()
+                if (checkNowMs != null) {
+                    val expiredResult = liveEngine.expireIfReceiptExpiredWithGeneration(
+                        nowMs = checkNowMs,
+                        expectedSessionToken = expectedSessionToken,
+                    )
+                    if (expiredResult != null) {
+                        val expiredSnap = expiredResult.snapshot
+                        dispatchInvalidationIfCurrent(
+                            expectedSessionToken = expectedSessionToken,
+                            invalidationSeq = expiredResult.invalidationSeq,
+                            snapshot = expiredSnap,
+                            eval = LiveAckEvaluation(
+                                accepted = false,
+                                errorCode = expiredSnap.errorCode,
+                                recoverableHintZh = expiredSnap.messageZh,
+                                shouldInvalidateContactSession = true,
+                            ),
+                            logMessage = "联系人核验回执已到期，已停止旧队列上传并销毁核验凭证 unconfirmed=${expiredSnap.unconfirmedCountAtInterruption}",
+                        )
+                        break
+                    }
+                }
+                val peeked = liveEngine.peekNextPendingWithToken(checkNowMs) ?: break
                 if (peeked.first != expectedSessionToken) {
                     break
                 }
@@ -119,31 +203,25 @@ class LiveReceptionFlushCoordinator(
                     } catch (t: Throwable) {
                         errObj = t
                     }
-                    val eval = liveEngine.onLivePushOutcome(
+                    val outcome = liveEngine.onLivePushOutcomeWithGeneration(
                         dedupeKey = next.dedupeKey,
                         ack = ackObj,
                         error = errObj,
                         expectedSessionToken = expectedSessionToken,
                     )
+                    val eval = outcome.evaluation
                     if (eval.staleSessionIgnored) {
                         shouldBreak = true
                     } else {
-                        val snap = liveEngine.snapshotState()
+                        val snap = outcome.snapshot
                         if (eval.shouldInvalidateContactSession) {
-                            if (snap.status == LiveReceptionStatus.PAUSED &&
-                                snap.sessionToken == 0L &&
-                                snap.errorCode == eval.errorCode
-                            ) {
-                                onStateSnapshot(snap)
-                                val latest = liveEngine.snapshotState()
-                                if (latest.status == LiveReceptionStatus.PAUSED &&
-                                    latest.sessionToken == 0L &&
-                                    latest.errorCode == eval.errorCode
-                                ) {
-                                    onLog("LIVE", "服务端校验会话失效，已销毁核验凭证 code=${eval.errorCode}")
-                                    onSessionInvalidatedByServer(eval)
-                                }
-                            }
+                            dispatchInvalidationIfCurrent(
+                                expectedSessionToken = expectedSessionToken,
+                                invalidationSeq = outcome.invalidationSeq,
+                                snapshot = snap,
+                                eval = eval,
+                                logMessage = "服务端校验会话失效，已销毁核验凭证 code=${eval.errorCode}",
+                            )
                             shouldBreak = true
                         } else if (liveEngine.currentSessionToken() != expectedSessionToken ||
                             snap.sessionToken != expectedSessionToken
@@ -152,13 +230,18 @@ class LiveReceptionFlushCoordinator(
                         } else {
                             onStateSnapshot(snap)
                             if (!eval.accepted) {
-                                if (!isWsOnline()) {
-                                    onConnectionDropped(expectedSessionToken)
+                                if (liveEngine.currentSessionToken() != expectedSessionToken) {
+                                    shouldBreak = true
+                                } else if (!isWsOnline()) {
+                                    if (liveEngine.currentSessionToken() == expectedSessionToken) {
+                                        onConnectionDropped(expectedSessionToken)
+                                    }
+                                    shouldBreak = true
                                 } else {
                                     onLog("LIVE", "实时消息待重试未丢弃 code=${eval.errorCode}")
-                                    shouldDelayRetry = true
+                                    shouldDelayRetry = liveEngine.currentSessionToken() == expectedSessionToken
+                                    shouldBreak = true
                                 }
-                                shouldBreak = true
                             } else {
                                 onLog("LIVE", "实时消息已确认入库 role=${next.roleWire} count=${snap.deliveredCount}")
                             }
@@ -177,5 +260,10 @@ class LiveReceptionFlushCoordinator(
                 }
             }
         }
+    }
+
+    private companion object {
+        private const val MAX_SESSION_MUTEXES = 12
+        private const val MAX_CLAIMED_INVALIDATIONS = 64
     }
 }

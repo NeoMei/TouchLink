@@ -1024,16 +1024,21 @@ class AgentForegroundService : Service() {
                 reportLiveOverlay(snap)
             },
             onSessionInvalidatedByServer = {
-                WeChatIsolationController.engine.onScreenLockedOrOff()
-                WeChatIsolationController.updateRuntimeVerification(
-                    WeChatIsolationController.engine.checkScreenshotAllowed()
-                )
-                stopLiveWatchLoop()
+                if (WeChatIsolationController.liveEngine.currentSessionToken() == 0L &&
+                    WeChatIsolationController.liveEngine.getStatus() == LiveReceptionStatus.PAUSED
+                ) {
+                    WeChatIsolationController.engine.onScreenLockedOrOff()
+                    WeChatIsolationController.updateRuntimeVerification(
+                        WeChatIsolationController.engine.checkScreenshotAllowed()
+                    )
+                    stopLiveWatchLoop()
+                }
             },
             onConnectionDropped = { token ->
                 WeChatIsolationController.onConnectionStateChanged(false, expectedSessionToken = token)
             },
             onLog = { tag, msg -> AgentRuntime.log(tag, msg) },
+            nowMsProvider = { System.currentTimeMillis() },
         )
         rpcDispatcher.setPrivateChatPreparer(
             WeChatPrivateChatPreparer(
@@ -2621,6 +2626,7 @@ class AgentForegroundService : Service() {
                             )
                         }
                         WeChatIsolationController.expireOcrConsentSuspensionIfNeeded()
+                        WeChatIsolationController.expireLiveSessionIfReceiptExpired()
                     }
                 } else {
                     if (WeChatIsolationController.liveEngine.currentSessionToken() == expectedToken) {
@@ -2664,6 +2670,7 @@ class AgentForegroundService : Service() {
             awaitingBottomConfirm = res.awaitingBottomConfirm ||
                 res.errorCode == "HISTORY_BASELINE_SCROLL_REJECTED" ||
                 res.errorCode == "CHAT_NOT_AT_BOTTOM",
+            unconfirmedCountAtInterruption = res.unconfirmedCountAtInterruption,
         ) ?: return
         mainHandler.post {
             applyOverlayRenderState(render)

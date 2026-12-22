@@ -8,6 +8,7 @@ data class FloatingOverlayRenderState(
     val showBackfillActions: Boolean,
     val liveActive: Boolean,
     val awaitingBottomConfirm: Boolean = false,
+    val unconfirmedCountAtInterruption: Int = 0,
 )
 
 class FloatingOverlayCoordinator {
@@ -17,6 +18,7 @@ class FloatingOverlayCoordinator {
         val showBackfillActions: Boolean,
         val liveActive: Boolean,
         val awaitingBottomConfirm: Boolean = false,
+        val unconfirmedCountAtInterruption: Int = 0,
     )
 
     private val lock = Any()
@@ -53,6 +55,7 @@ class FloatingOverlayCoordinator {
                 showBackfillActions = rec.showBackfillActions,
                 liveActive = rec.liveActive,
                 awaitingBottomConfirm = rec.awaitingBottomConfirm,
+                unconfirmedCountAtInterruption = rec.unconfirmedCountAtInterruption,
             )
         }
         FloatingOverlayRenderState(
@@ -72,14 +75,16 @@ class FloatingOverlayCoordinator {
         liveActive: Boolean,
         isShow: Boolean = false,
         awaitingBottomConfirm: Boolean = false,
+        unconfirmedCountAtInterruption: Int = 0,
     ): FloatingOverlayRenderState? = synchronized(lock) {
-        val displaySubtitle = formatReceptionSubtitle(subtitle)
+        val displaySubtitle = formatReceptionSubtitle(subtitle, unconfirmedCountAtInterruption)
         lastReceptionState = ReceptionOverlayState(
             title = title,
             subtitle = displaySubtitle,
             showBackfillActions = showBackfillActions,
             liveActive = liveActive,
             awaitingBottomConfirm = awaitingBottomConfirm,
+            unconfirmedCountAtInterruption = unconfirmedCountAtInterruption,
         )
         if (taskRunning) {
             return@synchronized null
@@ -92,6 +97,7 @@ class FloatingOverlayCoordinator {
             showBackfillActions = showBackfillActions,
             liveActive = liveActive,
             awaitingBottomConfirm = awaitingBottomConfirm,
+            unconfirmedCountAtInterruption = unconfirmedCountAtInterruption,
         )
     }
 
@@ -152,12 +158,15 @@ class FloatingOverlayCoordinator {
         lastReceptionState = null
     }
 
-    private fun formatReceptionSubtitle(raw: String): String {
+    private fun formatReceptionSubtitle(
+        raw: String,
+        unconfirmedCountAtInterruption: Int = 0,
+    ): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
 
         val (code, body) = extractLeadingCode(trimmed)
-        mapKnownReceptionPrompt(code, body)?.let { return it }
+        mapKnownReceptionPrompt(code, body, unconfirmedCountAtInterruption)?.let { return it }
 
         if (code.isNotEmpty() && body.isBlank()) {
             return mapBareErrorCode(code)
@@ -190,7 +199,11 @@ class FloatingOverlayCoordinator {
         return "" to text
     }
 
-    private fun mapKnownReceptionPrompt(code: String, body: String): String? {
+    private fun mapKnownReceptionPrompt(
+        code: String,
+        body: String,
+        unconfirmedCountAtInterruption: Int = 0,
+    ): String? {
         OCR_CAPTURE_PROMPTS[code]?.let { return it }
 
         val isPrimaryUnverified =
@@ -207,15 +220,34 @@ class FloatingOverlayCoordinator {
             return "去我页核验主微信"
         }
 
+        val parsedUnconfirmed = INTERRUPTED_UNCONFIRMED_COUNT_REGEX.find(body)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.toIntOrNull()
+            ?.coerceAtLeast(0)
+            ?: 0
+        val effectiveUnconfirmed = if (unconfirmedCountAtInterruption > 0) {
+            unconfirmedCountAtInterruption
+        } else {
+            parsedUnconfirmed
+        }
+        val isReceiptRejectionCode = code in setOf("STABLE_CONTACT_MISMATCH", "BINDING_VERSION_MISMATCH")
         val isExpired =
             code in EXPIRED_CONTACT_CODES ||
                 (code.contains("EXPIRED") && !code.contains("PERSONAL_AUTH")) ||
-                ((body.contains("联系人") || body.contains("联系会话") || body.contains("核验会话")) &&
+                (isReceiptRejectionCode && (effectiveUnconfirmed > 0 || body.contains("核对中断期间消息") || body.contains("联系回执"))) ||
+                ((body.contains("联系人") || body.contains("联系会话") || body.contains("核验会话") || body.contains("联系回执")) &&
                     (body.contains("过期") || body.contains("失效"))) ||
                 body.contains("核验已过期") ||
                 body.contains("会话已过期") ||
                 body.contains("重新核验联系人")
         if (isExpired) {
+            if (effectiveUnconfirmed > 0) {
+                return "有 ${effectiveUnconfirmed} 条未确认，请重新核验同一客户并核对中断期间消息"
+            }
+            if (body.contains("重新核验同一客户") && body.contains("核对中断期间消息")) {
+                return "请重新核验同一客户并核对中断期间消息"
+            }
             return "重新核验联系人"
         }
 
@@ -330,6 +362,7 @@ class FloatingOverlayCoordinator {
     }
 
     private companion object {
+        private val INTERRUPTED_UNCONFIRMED_COUNT_REGEX = Regex("中断前有\\s*(\\d+)\\s*条消息尚未确认")
         private val LEADING_BRACKET_CODE_REGEX = Regex("^\\s*\\[([A-Z][A-Z0-9_]{2,})]\\s*(.*)$", RegexOption.DOT_MATCHES_ALL)
         private val LEADING_COLON_CODE_REGEX = Regex("^\\s*([A-Z][A-Z0-9_]{2,})\\s*[:：\\-]\\s*(.*)$", RegexOption.DOT_MATCHES_ALL)
         private val BARE_CODE_REGEX = Regex("^\\s*([A-Z][A-Z0-9_]{2,})(?:\\.{3}|…)?\\s*$")
