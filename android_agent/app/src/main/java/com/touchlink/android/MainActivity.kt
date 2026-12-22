@@ -451,6 +451,7 @@ private fun MainScreen(
     val wechatLiveStatusText by AgentRuntime.wechatLiveStatusText.collectAsState()
     val wechatLiveDeliveredCount by AgentRuntime.wechatLiveDeliveredCount.collectAsState()
     val wechatLivePendingCount by AgentRuntime.wechatLivePendingCount.collectAsState()
+    val wechatLiveInterruptedUnconfirmedCount by AgentRuntime.wechatLiveInterruptedUnconfirmedCount.collectAsState()
     val wechatManagedProfile by AgentRuntime.wechatManagedProfile.collectAsState()
     val personalJwtExpired by AgentRuntime.personalJwtExpired.collectAsState()
     val rawUnreadReconcileDiag by AgentRuntime.unreadReconcileDiag.collectAsState()
@@ -1590,8 +1591,13 @@ private fun MainScreen(
                         fontSize = 12.sp,
                         color = TouchLinkColors.InkPrimary,
                     )
+                    val interruptedSuffix = if (wechatLiveInterruptedUnconfirmedCount > 0) {
+                        " | 中断前未确认 $wechatLiveInterruptedUnconfirmedCount 条"
+                    } else {
+                        ""
+                    }
                     Text(
-                        text = "实时状态：${wechatLiveStatus.labelZh} | 已确认 $wechatLiveDeliveredCount 条 | 待确认 $wechatLivePendingCount 条\n$wechatLiveStatusText",
+                        text = "实时状态：${wechatLiveStatus.labelZh} | 已确认 $wechatLiveDeliveredCount 条 | 待确认 $wechatLivePendingCount 条$interruptedSuffix\n$wechatLiveStatusText",
                         fontSize = 11.sp,
                         color = when (wechatLiveStatus) {
                             LiveReceptionStatus.ACTIVE -> TouchLinkColors.BrandDark

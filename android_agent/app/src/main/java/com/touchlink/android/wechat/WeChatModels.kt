@@ -478,6 +478,7 @@ data class LiveReceptionStepResult(
     val mediaBoundaryRejectDiag: String = "",
     val mediaBoundaryProbeDiag: String = "",
     val awaitingBottomConfirm: Boolean = false,
+    val unconfirmedCountAtInterruption: Int = 0,
 )
 
 data class ContactVerificationResult(

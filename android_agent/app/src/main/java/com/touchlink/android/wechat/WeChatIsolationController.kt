@@ -1933,10 +1933,11 @@ object WeChatIsolationController {
         )
         if (res.contactSessionInvalidated) {
             engine.setLiveReceptionContinuity(false)
+            engine.clearContactVerificationForPrepare()
             if (!screenUnlocked) {
                 engine.onScreenLockedOrOff()
             }
-            updateRuntimeVerification(guardDecision)
+            updateRuntimeVerification(if (!screenUnlocked) engine.checkScreenshotAllowed(windowInput.nowMs) else guardDecision)
             AgentRuntime.log("LIVE", "本机识字实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
         } else {
             engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
@@ -2127,10 +2128,11 @@ object WeChatIsolationController {
                 )
                 if (res.contactSessionInvalidated) {
                     engine.setLiveReceptionContinuity(false)
+                    engine.clearContactVerificationForPrepare()
                     if (!screenUnlocked) {
                         engine.onScreenLockedOrOff()
                     }
-                    updateRuntimeVerification(decision)
+                    updateRuntimeVerification(if (!screenUnlocked) engine.checkScreenshotAllowed(windowInput.nowMs) else decision)
                     AgentRuntime.log("LIVE", "实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
                 } else {
                     engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
@@ -2164,6 +2166,21 @@ object WeChatIsolationController {
                 if (wsOnline) "网络已恢复，实时接待恢复就绪" else "网络或服务已断开，实时接待已暂停"
             )
         }
+    }
+
+    fun expireLiveSessionIfReceiptExpired(nowMs: Long = System.currentTimeMillis()): Boolean {
+        val res = synchronized(managedLock) {
+            val expired = liveEngine.expireIfReceiptExpired(nowMs) ?: return@synchronized null
+            liveSessionEpoch++
+            engine.setLiveReceptionContinuity(false)
+            engine.clearContactVerificationForPrepare()
+            updateRuntimeVerification(engine.checkScreenshotAllowed(nowMs))
+            AgentRuntime.setWechatLiveState(expired)
+            expired
+        } ?: return false
+        liveStateListener?.invoke(res)
+        AgentRuntime.log("LIVE", "联系人核验回执已到期，实时接待已暂停并销毁会话凭证 unconfirmed=${res.unconfirmedCountAtInterruption}")
+        return true
     }
 
     fun onScreenLockedOrOff() {

@@ -20,6 +20,7 @@ class LiveReceptionFlushCoordinator(
     private val onConnectionDropped: (Long) -> Unit,
     private val onLog: (String, String) -> Unit = { _, _ -> },
     private val retryDelayMs: Long = 1500L,
+    private val nowMsProvider: (() -> Long)? = null,
 ) {
     private val stateLock = Any()
     private val sessionMutexes = LinkedHashMap<Long, Mutex>()
@@ -101,7 +102,27 @@ class LiveReceptionFlushCoordinator(
                     }
                     break
                 }
-                val peeked = liveEngine.peekNextPendingWithToken() ?: break
+                val checkNowMs = nowMsProvider?.invoke()
+                if (checkNowMs != null) {
+                    val expiredSnap = liveEngine.expireIfReceiptExpired(
+                        nowMs = checkNowMs,
+                        expectedSessionToken = expectedSessionToken,
+                    )
+                    if (expiredSnap != null) {
+                        onStateSnapshot(expiredSnap)
+                        onLog("LIVE", "联系人核验回执已到期，已停止旧队列上传并销毁核验凭证 unconfirmed=${expiredSnap.unconfirmedCountAtInterruption}")
+                        onSessionInvalidatedByServer(
+                            LiveAckEvaluation(
+                                accepted = false,
+                                errorCode = expiredSnap.errorCode,
+                                recoverableHintZh = expiredSnap.messageZh,
+                                shouldInvalidateContactSession = true,
+                            )
+                        )
+                        break
+                    }
+                }
+                val peeked = liveEngine.peekNextPendingWithToken(checkNowMs) ?: break
                 if (peeked.first != expectedSessionToken) {
                     break
                 }

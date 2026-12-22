@@ -72,6 +72,7 @@ class WeChatLiveReceptionEngine(
     private var activePrimaryWechatId: String = ""
     private var activeStableContactId: String = ""
     private var activeServerVerificationId: String = ""
+    private var activeServerExpiresAtMs: Long = 0L
     private var activeRoleWire: String = ""
     private var activeHeaderTitle: String = ""
     private var activeSubscriptionId: String = ""
@@ -124,6 +125,7 @@ class WeChatLiveReceptionEngine(
     )
 
     private var deliveredCount: Int = 0
+    private var unconfirmedCountAtInterruption: Int = 0
     private var recentScrollUpAtMs: Long = 0L
     private var pendingScrollUpWarning: Boolean = false
     private var historyScrollBlockActive: Boolean = false
@@ -193,6 +195,7 @@ class WeChatLiveReceptionEngine(
         val activePrimaryWechatId: String,
         val activeStableContactId: String,
         val activeServerVerificationId: String,
+        val activeServerExpiresAtMs: Long = 0L,
         val activeRoleWire: String,
         val activeHeaderTitle: String,
         val activeSubscriptionId: String,
@@ -316,6 +319,7 @@ class WeChatLiveReceptionEngine(
             activePrimaryWechatId = activePrimaryWechatId,
             activeStableContactId = activeStableContactId,
             activeServerVerificationId = activeServerVerificationId,
+            activeServerExpiresAtMs = activeServerExpiresAtMs,
             activeRoleWire = activeRoleWire,
             activeHeaderTitle = activeHeaderTitle,
             activeSubscriptionId = activeSubscriptionId,
@@ -351,6 +355,21 @@ class WeChatLiveReceptionEngine(
 
     fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
         val snap = pendingOcrConsentSnapshot
+        if (snap != null &&
+            snap.activeServerExpiresAtMs > 0L &&
+            snap.activeServerVerificationId.isNotBlank() &&
+            nowMs >= snap.activeServerExpiresAtMs
+        ) {
+            pendingOcrConsentSnapshot = null
+            if (status != LiveReceptionStatus.IDLE && activeSessionToken > 0L) {
+                pauseAndResetOnInvalidLocked(
+                    "联系人服务端核验回执已超过 900 秒有效期，实时接待已暂停，请重新核验同一客户并核对中断期间消息",
+                    "CONTACT_SESSION_EXPIRED",
+                    invalidateSession = true,
+                )
+                return@synchronized true
+            }
+        }
         if (snap != null && (nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs)) {
             pendingOcrConsentSnapshot = null
             if (status != LiveReceptionStatus.IDLE) {
@@ -387,6 +406,20 @@ class WeChatLiveReceptionEngine(
     ): Boolean = synchronized(lock) {
         val snap = pendingOcrConsentSnapshot
         pendingOcrConsentSnapshot = null
+        if (snap != null &&
+            snap.activeServerExpiresAtMs > 0L &&
+            snap.activeServerVerificationId.isNotBlank() &&
+            nowMs >= snap.activeServerExpiresAtMs
+        ) {
+            if (status != LiveReceptionStatus.IDLE && activeSessionToken > 0L) {
+                pauseAndResetOnInvalidLocked(
+                    "联系人服务端核验回执已超过 900 秒有效期，实时接待已暂停，请重新核验同一客户并核对中断期间消息",
+                    "CONTACT_SESSION_EXPIRED",
+                    invalidateSession = true,
+                )
+            }
+            return@synchronized false
+        }
         if (snap == null || nowMs > snap.expiresAtMs || nowMs < snap.createdAtMs) {
             if (status != LiveReceptionStatus.IDLE && (snap != null || lastErrorCode == "OCR_CONSENT_SUSPENDED")) {
                 pauseAndResetOnInvalidLocked(
@@ -437,6 +470,7 @@ class WeChatLiveReceptionEngine(
         activePrimaryWechatId = snap.activePrimaryWechatId
         activeStableContactId = snap.activeStableContactId
         activeServerVerificationId = snap.activeServerVerificationId
+        activeServerExpiresAtMs = snap.activeServerExpiresAtMs
         activeRoleWire = snap.activeRoleWire
         activeHeaderTitle = snap.activeHeaderTitle
         activeSubscriptionId = snap.activeSubscriptionId
@@ -1369,6 +1403,7 @@ class WeChatLiveReceptionEngine(
             activePrimaryWechatId = sess.primaryWechatId
             activeStableContactId = sess.stableContactId
             activeServerVerificationId = sess.serverVerificationId
+            activeServerExpiresAtMs = if (sess.serverVerificationId.isNotBlank()) sess.effectiveServerExpiresAtMs() else 0L
             activeRoleWire = sess.role.liveWire()
             activeHeaderTitle = parsed.observedHeaderTitle
             activeSubscriptionId = sess.subscriptionId
@@ -1436,6 +1471,7 @@ class WeChatLiveReceptionEngine(
         activePrimaryWechatId = sess.primaryWechatId
         activeStableContactId = sess.stableContactId
         activeServerVerificationId = sess.serverVerificationId
+        activeServerExpiresAtMs = if (sess.serverVerificationId.isNotBlank()) sess.effectiveServerExpiresAtMs() else 0L
         activeRoleWire = sess.role.liveWire()
         activeHeaderTitle = parsed.observedHeaderTitle
         activeSubscriptionId = sess.subscriptionId
@@ -1883,6 +1919,7 @@ class WeChatLiveReceptionEngine(
         activePrimaryWechatId = sess.primaryWechatId
         activeStableContactId = sess.stableContactId
         activeServerVerificationId = sess.serverVerificationId
+        activeServerExpiresAtMs = if (sess.serverVerificationId.isNotBlank()) sess.effectiveServerExpiresAtMs() else 0L
         activeRoleWire = sess.role.liveWire()
         activeHeaderTitle = parsed.observedHeaderTitle
         activeSubscriptionId = sess.subscriptionId
@@ -1924,6 +1961,9 @@ class WeChatLiveReceptionEngine(
                 deliveredCount = deliveredCount,
                 messageZh = statusMessageZh,
             )
+        }
+        if (status == LiveReceptionStatus.PAUSED && activeSessionToken <= 0L) {
+            return snapshotState()
         }
 
         if (!screenUnlocked) {
@@ -2153,6 +2193,14 @@ class WeChatLiveReceptionEngine(
                 errorCode = "LIVE_NOT_ACTIVE",
                 messageZh = "尚未建立私聊实时基线，请先返回已核验私聊并点「接待」",
             ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.SESSION_NOT_ACTIVE)
+        }
+        if (status == LiveReceptionStatus.PAUSED && activeSessionToken <= 0L) {
+            val detail = if (lastErrorCode in RECEIPT_INTERRUPTION_ERROR_CODES) {
+                LiveDiagDetail.CONTINUITY_INVALID
+            } else {
+                LiveDiagDetail.SESSION_NOT_ACTIVE
+            }
+            return snapshotState().withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, detail)
         }
         if (!explicitOneTimeUserConsent) {
             return LiveReceptionStepResult(
@@ -2779,7 +2827,38 @@ class WeChatLiveReceptionEngine(
         pendingOcrConsentSnapshot = null
         clearSwitchCheckpointsLocked()
         if (status == LiveReceptionStatus.IDLE) return@synchronized
+        if (activeSessionToken <= 0L) {
+            if (errorCode in BINDING_OR_ACCOUNT_RESET_CODES) {
+                unconfirmedCountAtInterruption = 0
+                lastErrorCode = errorCode
+                statusMessageZh = reasonZh
+            }
+            return@synchronized
+        }
         pauseAndResetOnInvalidLocked(reasonZh, errorCode, invalidateSession = true)
+    }
+
+    fun expireIfReceiptExpired(
+        nowMs: Long = System.currentTimeMillis(),
+        expectedSessionToken: Long? = null,
+    ): LiveReceptionStepResult? = synchronized(lock) {
+        if (status == LiveReceptionStatus.IDLE || activeSessionToken <= 0L) {
+            return@synchronized null
+        }
+        if (expectedSessionToken != null && expectedSessionToken != activeSessionToken) {
+            return@synchronized null
+        }
+        if (activeServerVerificationId.isBlank() ||
+            activeServerExpiresAtMs <= 0L ||
+            nowMs < activeServerExpiresAtMs
+        ) {
+            return@synchronized null
+        }
+        pauseAndResetOnInvalidLocked(
+            reasonZh = "联系人服务端核验回执已超过 900 秒有效期，实时接待已暂停，请重新核验同一客户并核对中断期间消息",
+            errorCode = "CONTACT_SESSION_EXPIRED",
+            invalidateSession = true,
+        )
     }
 
     fun peekNextPending(): LiveInboundMessage? = synchronized(lock) {
@@ -2787,8 +2866,15 @@ class WeChatLiveReceptionEngine(
         pendingQueue.firstOrNull()
     }
 
-    fun peekNextPendingWithToken(): Pair<Long, LiveInboundMessage>? = synchronized(lock) {
+    fun peekNextPendingWithToken(nowMs: Long? = null): Pair<Long, LiveInboundMessage>? = synchronized(lock) {
         if (status != LiveReceptionStatus.ACTIVE || activeSessionToken <= 0L) return@synchronized null
+        if (nowMs != null &&
+            activeServerVerificationId.isNotBlank() &&
+            activeServerExpiresAtMs > 0L &&
+            nowMs >= activeServerExpiresAtMs
+        ) {
+            return@synchronized null
+        }
         val next = pendingQueue.firstOrNull() ?: return@synchronized null
         activeSessionToken to next
     }
@@ -2803,7 +2889,9 @@ class WeChatLiveReceptionEngine(
         error: Throwable?,
         expectedSessionToken: Long? = null,
     ): LiveAckEvaluation = synchronized(lock) {
-        if (expectedSessionToken != null && (expectedSessionToken <= 0L || expectedSessionToken != activeSessionToken)) {
+        if ((expectedSessionToken != null && (expectedSessionToken <= 0L || expectedSessionToken != activeSessionToken)) ||
+            (expectedSessionToken == null && activeSessionToken <= 0L)
+        ) {
             return@synchronized LiveAckEvaluation(
                 accepted = false,
                 errorCode = "STALE_SESSION_IGNORED",
@@ -2859,6 +2947,7 @@ class WeChatLiveReceptionEngine(
             messageZh = statusMessageZh,
             sessionToken = activeSessionToken,
             awaitingBottomConfirm = awaitingLatestBottomConfirm,
+            unconfirmedCountAtInterruption = unconfirmedCountAtInterruption,
         )
     }
 
@@ -2949,6 +3038,17 @@ class WeChatLiveReceptionEngine(
         }
         if (!allowEmptyNodes && !WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)) {
             return "A11Y_NODES_EMPTY" to "当前微信窗口文本受系统限制不可读（无需重开无障碍）；请在目标私聊点「核验」/「接待」并按次选主微信同意单次识字"
+        }
+        if (status != LiveReceptionStatus.IDLE &&
+            activeSessionToken > 0L &&
+            activeServerVerificationId.isNotBlank() &&
+            activeServerExpiresAtMs > 0L &&
+            nowMs >= activeServerExpiresAtMs &&
+            (contactSession == null ||
+                (contactSession.stableContactId == activeStableContactId &&
+                    contactSession.serverVerificationId == activeServerVerificationId))
+        ) {
+            return "CONTACT_SESSION_EXPIRED" to "联系人服务端核验回执已超过 900 秒有效期，实时接待已暂停，请重新核验同一客户并核对中断期间消息"
         }
         if (contactSession == null || contactSession.stableContactId.isBlank()) {
             return "CONTACT_UNVERIFIED" to "尚未核验当前聊天对方的微信号，请先打开对方个人资料页完成核验"
@@ -3154,19 +3254,52 @@ class WeChatLiveReceptionEngine(
             (sess.profileNickname.isNotBlank() && WeChatInAppAccountDetector.titlesMatch(headerTitle, sess.profileNickname))
     }
 
+    private fun formatReceiptInterruptionMessageZh(
+        errorCode: String,
+        unconfirmedCount: Int,
+    ): String {
+        val isLocalExpiry = errorCode == "CONTACT_SESSION_EXPIRED"
+        return if (unconfirmedCount > 0) {
+            if (isLocalExpiry) {
+                "联系人核验回执已超过 900 秒有效期，实时接待已暂停；中断前有 ${unconfirmedCount} 条消息尚未确认，请重新核验同一客户并核对中断期间消息"
+            } else {
+                "服务端校验联系回执已失效，实时接待已暂停；中断前有 ${unconfirmedCount} 条消息尚未确认，请重新核验同一客户并核对中断期间消息"
+            }
+        } else {
+            if (isLocalExpiry) {
+                "联系人服务端核验回执已超过 900 秒有效期，实时接待已暂停，请重新核验同一客户并核对中断期间消息"
+            } else {
+                "服务端校验联系会话已失效，实时接待已暂停，请重新核验同一客户并核对中断期间消息"
+            }
+        }
+    }
+
     private fun pauseAndResetOnInvalidLocked(
         reasonZh: String,
         errorCode: String,
         invalidateSession: Boolean,
         clearCheckpoints: Boolean = invalidateSession,
     ): LiveReceptionStepResult {
+        val wasValidSession = activeSessionToken > 0L
+        val isReceiptInterruption = errorCode in RECEIPT_INTERRUPTION_ERROR_CODES
+        val capturedUnconfirmed = if (invalidateSession && wasValidSession && isReceiptInterruption) {
+            pendingQueue.size
+        } else {
+            0
+        }
+        val effectiveMsgZh = if (invalidateSession && wasValidSession && isReceiptInterruption) {
+            formatReceiptInterruptionMessageZh(errorCode, capturedUnconfirmed)
+        } else {
+            reasonZh
+        }
         status = LiveReceptionStatus.PAUSED
         lastErrorCode = errorCode
-        statusMessageZh = reasonZh
+        statusMessageZh = effectiveMsgZh
         if (clearCheckpoints) {
             clearSwitchCheckpointsLocked()
         }
         if (invalidateSession) {
+            unconfirmedCountAtInterruption = capturedUnconfirmed
             awaitingLatestBottomConfirm = false
             awaitingBottomConfirmScope = null
             latestBottomConfirmation = null
@@ -3174,24 +3307,34 @@ class WeChatLiveReceptionEngine(
             activeReceptionSessionId = ""
             pendingOcrConsentSnapshot = null
             activeHistoryMediaBoundary = null
-            activeServerVerificationId = ""
+            activePrimaryWechatId = ""
             activeStableContactId = ""
+            activeServerVerificationId = ""
+            activeServerExpiresAtMs = 0L
+            activeRoleWire = ""
             activeHeaderTitle = ""
+            activeSubscriptionId = ""
+            activeBindingVersion = null
             activeWindowId = -1
+            activeSourceProof = SOURCE_PROOF_A11Y_LIVE_CHAT
+            activeOcrMode = false
             anchorHistory.clear()
             lastObservedAnchors.clear()
             occurrenceCounts.clear()
             progressKeys.clear()
             pendingQueue.clear()
+            assignedDedupeKeys.clear()
+            deliveredDedupeKeys.clear()
         }
         return LiveReceptionStepResult(
             status = status,
             pendingCount = pendingQueue.size,
             deliveredCount = deliveredCount,
             errorCode = errorCode,
-            messageZh = reasonZh,
+            messageZh = effectiveMsgZh,
             contactSessionInvalidated = invalidateSession,
             sessionToken = activeSessionToken,
+            unconfirmedCountAtInterruption = unconfirmedCountAtInterruption,
         )
     }
 
@@ -3219,6 +3362,7 @@ class WeChatLiveReceptionEngine(
         activePrimaryWechatId = ""
         activeStableContactId = ""
         activeServerVerificationId = ""
+        activeServerExpiresAtMs = 0L
         activeRoleWire = ""
         activeHeaderTitle = ""
         activeSubscriptionId = ""
@@ -3235,6 +3379,7 @@ class WeChatLiveReceptionEngine(
         assignedDedupeKeys.clear()
         deliveredDedupeKeys.clear()
         deliveredCount = 0
+        unconfirmedCountAtInterruption = 0
         awaitingLatestBottomConfirm = false
         awaitingBottomConfirmScope = null
         if (clearHistoryScrollBlock) {
@@ -3849,6 +3994,23 @@ class WeChatLiveReceptionEngine(
         private const val ANCHOR_UNIFORM_SHIFT_SPREAD_TOLERANCE = 48
         private const val MAX_SWITCH_CHECKPOINTS = 16
         private const val MAX_SWITCH_CHECKPOINT_AGE_MS = 1_800_000L
+
+        private val RECEIPT_INTERRUPTION_ERROR_CODES = setOf(
+            "CONTACT_SESSION_EXPIRED",
+            "CONTACT_VERIFICATION_EXPIRED",
+            "CONTACT_VERIFICATION_INVALID",
+            "CONTACT_VERIFICATION_NOT_FOUND",
+            "STABLE_CONTACT_MISMATCH",
+            "BINDING_VERSION_MISMATCH",
+        )
+
+        private val BINDING_OR_ACCOUNT_RESET_CODES = setOf(
+            "WECHAT_CONFIG_CHANGED",
+            "PRIMARY_BINDING_EMPTY",
+            "PRIMARY_SYNC_FAILED",
+            "PERSONAL_AUTH_INVALID",
+            "MANAGED_PROFILE_REQUIRED",
+        )
 
         private val RECOVERABLE_OCR_PAUSE_CODES = setOf(
             "OCR_LOW_CONFIDENCE",
