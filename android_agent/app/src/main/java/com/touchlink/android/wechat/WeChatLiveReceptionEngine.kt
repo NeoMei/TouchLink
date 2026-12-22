@@ -3315,33 +3315,12 @@ class WeChatLiveReceptionEngine(
         if (mediaObs.avatarBoundsNorm.size != 4) return false
         val ob = blk.boundsNorm
         if (ob.size != 4 || !ob.contentEquals(targetBounds)) return false
-        if (ob[2] <= ob[0] || ob[3] <= ob[1]) return false
-        val cleanText = blk.text.trim()
-        if (cleanText.isEmpty() || cleanText.contains('\n') || cleanText.contains('\r') || cleanText.length > 16) {
-            return false
-        }
-        if (WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(cleanText)) return false
-        if (blk.secondaryText.isNotBlank() &&
-            WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.secondaryText)
+        if (WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(blk, mediaObs.avatarBoundsNorm) !=
+            WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE
         ) {
             return false
         }
-        if (WeChatChatBackfillVerifier.sha256TextForMediaBoundary(cleanText) != targetHash) return false
-        val av = mediaObs.avatarBoundsNorm
-        val avW = (av[2] - av[0]).coerceAtLeast(1)
-        val avH = (av[3] - av[1]).coerceAtLeast(1)
-        val minInsetX = maxOf(3, avW / 25)
-        val minInsetY = maxOf(2, avH / 25)
-        if (ob[0] < av[0] + minInsetX || ob[2] > av[2] - minInsetX ||
-            ob[1] < av[1] + minInsetY || ob[3] > av[3] - minInsetY
-        ) {
-            return false
-        }
-        val obW = ob[2] - ob[0]
-        val obH = ob[3] - ob[1]
-        return obW * 100 <= avW * 62 &&
-            obH * 100 <= avH * 45 &&
-            (obW * obH) * 100 <= (avW * avH) * 25
+        return WeChatChatBackfillVerifier.sha256TextForMediaBoundary(blk.text) == targetHash
     }
 
     private fun resolveEffectiveOcrStateForMediaBoundary(
