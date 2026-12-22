@@ -6086,6 +6086,24 @@ class WeChatLiveReceptionTest {
                 OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
                 OcrLineBlock("图片操作提示", intArrayOf(465, 882, 642, 898), confidence = 0.92f),
             ),
+            "bare_word_image_only" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("图片", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
+            "bare_word_add_only" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("添加", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
+            "loose_add_sentence" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("把图片发我再添加", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
         )
         for ((label, badOcrBlocks) in negativeOcrCases) {
             val badSampled = recognizeSyntheticChatFrame(badOcrBlocks, pixelReader = validPixels)
@@ -6102,6 +6120,136 @@ class WeChatLiveReceptionTest {
             assertEquals(label, LiveReceptionStatus.IDLE, res.status)
             assertEquals(label, 0, res.newlyQueuedCount)
             assertEquals(label, 0, e.getPendingCount())
+        }
+
+        // 5. Strict 8-char WeChat image add hints across 3 resolutions + exact solid #576b95 suffix block rejection
+        val acceptedAddHints = listOf("将图片添加到相册", "把图片添加至收藏", "将图片添加为表情", "将图片 添加到相册")
+        for (okText in acceptedAddHints) {
+            assertTrue(okText, WeChatChatBackfillVerifier.isTrailingImageHintTextForMediaBoundary(okText))
+        }
+        val rejectedAddHints = listOf(
+            "图片",
+            "添加",
+            "图片添加",
+            "添加图片",
+            "添加到相册",
+            "把图片发我再添加",
+            "我的图片可以添加至",
+            "请把图片添加到相册",
+            "将图片添加到订单",
+            "把图片添加至群聊",
+            "将图片添加为密码",
+            "把图片添加给朋友",
+            "把图片添加到相?",
+        )
+        for (badText in rejectedAddHints) {
+            assertFalse(badText, WeChatChatBackfillVerifier.isTrailingImageHintTextForMediaBoundary(badText))
+        }
+
+        val addHintResolutions = listOf(
+            Triple(720, 1600, "将图片添加到相册"),
+            Triple(1080, 2376, "将图片添加到相册"),
+            Triple(1440, 3200, "把图片添加至收藏"),
+        )
+        for ((wPx, hPx, addHintText) in addHintResolutions) {
+            val resBlocks = listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock(addHintText, intArrayOf(355, 882, 642, 898), confidence = 0.94f),
+            )
+            val resPixels = buildLinkTrailingPixels(widthPx = wPx, heightPx = hPx)
+            val resObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = resBlocks,
+                widthPx = wPx,
+                heightPx = hPx,
+                pixelReader = resPixels,
+            )
+            assertNotNull("${wPx}x${hPx}", resObs)
+            assertEquals("${wPx}x${hPx}", HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, resObs!!.status)
+            assertFalse("${wPx}x${hPx} ${resObs.rejectReasonCode}", resObs.hasUnexplainedContentBelowMedia)
+            assertNotNull("${wPx}x${hPx}", resObs.trailingRow)
+
+            val sampled = recognizeSyntheticChatFrame(resBlocks, pixelReader = resPixels, widthPx = wPx, heightPx = hPx)
+            val e = WeChatLiveReceptionEngine()
+            val enRes = e.enableFromOcr(
+                sampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals("${wPx}x${hPx}", LiveReceptionStatus.ACTIVE, enRes.status)
+            assertEquals("${wPx}x${hPx}", 0, enRes.newlyQueuedCount)
+            assertEquals("${wPx}x${hPx}", 0, e.getPendingCount())
+
+            val repRes = e.stepFromOcr(
+                sampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals("${wPx}x${hPx}", LiveReceptionStatus.ACTIVE, repRes.status)
+            assertEquals("${wPx}x${hPx}", 0, repRes.newlyQueuedCount)
+        }
+
+        // Exact 1080x2376 glyph geometry x384..693 y2096..2132 (gray prefix 384..503, #576b95 suffix from x504):
+        // Normal glyphs PASS, while overlaying solid #576b95 rect x510..690 y2099..2131 MUST BE REJECTED!
+        run {
+            val baseGlyphPixels = buildLinkTrailingPixels(widthPx = 1080, heightPx = 2376)
+            fun buildMeasuredGlyphPixels(withSolidSuffixBlock: Boolean): (Int, Int) -> Int {
+                return { px, py ->
+                    when {
+                        py in 2096..2132 && px in 384..693 -> {
+                            val inSolid = withSolidSuffixBlock && px in 510..690 && py in 2099..2131
+                            if (inSolid) {
+                                wechatLinkBlue
+                            } else {
+                                val hit = glyphStrokeInfo(px, py, 384, 2096, 310, 37)
+                                if (hit.first) {
+                                    if (px < 504) neutralGray else if (hit.third) wechatLinkAa else wechatLinkBlue
+                                } else {
+                                    canvas
+                                }
+                            }
+                        }
+                        else -> baseGlyphPixels(px, py)
+                    }
+                }
+            }
+            val measuredBlocks = listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("将图片添加到相册", intArrayOf(355, 882, 642, 898), confidence = 0.95f),
+            )
+            val normalObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = measuredBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = buildMeasuredGlyphPixels(withSolidSuffixBlock = false),
+            )
+            assertNotNull(normalObs)
+            assertEquals(HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, normalObs!!.status)
+            assertFalse(normalObs.hasUnexplainedContentBelowMedia)
+            assertNotNull(normalObs.trailingRow)
+
+            val solidSuffixPixels = buildMeasuredGlyphPixels(withSolidSuffixBlock = true)
+            val solidSuffixObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = measuredBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = solidSuffixPixels,
+            )
+            assertNotNull(solidSuffixObs)
+            assertTrue(solidSuffixObs!!.hasUnexplainedContentBelowMedia)
+            assertNull(solidSuffixObs.trailingRow)
+            assertEquals("TRAILING_MORPHOLOGY", solidSuffixObs.rejectReasonCode)
+
+            val solidSampled = recognizeSyntheticChatFrame(measuredBlocks, pixelReader = solidSuffixPixels)
+            val solidEng = WeChatLiveReceptionEngine()
+            val solidRes = solidEng.enableFromOcr(
+                solidSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.IDLE, solidRes.status)
+            assertEquals(0, solidRes.newlyQueuedCount)
+            assertEquals(0, solidEng.getPendingCount())
         }
     }
 }

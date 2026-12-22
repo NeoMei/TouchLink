@@ -3267,6 +3267,108 @@ object LocalScreenOcrCapture {
                         rejectReasonCode = "TRAILING_MORPHOLOGY"
                         return null
                     }
+                    // Verify the link-blue suffix renders actual glyph strokes with interior/inter-char canvas gaps
+                    // (rejects solid #576b95 blocks covering the suffix while keeping real CJK/ASCII glyphs)
+                    val denseStepX = max(1, rW / 180)
+                    val denseStepY = max(1, rH / 16)
+                    var linkMinX = Int.MAX_VALUE
+                    var linkMaxX = Int.MIN_VALUE
+                    var linkMinY = Int.MAX_VALUE
+                    var linkMaxY = Int.MIN_VALUE
+                    var pxScan = rowL
+                    while (pxScan <= rowR) {
+                        var pyScan = rowT
+                        while (pyScan <= rowB) {
+                            if (isWeChatLinkBlueGrayRgb(pixelReader(pxScan, pyScan))) {
+                                if (pxScan < linkMinX) linkMinX = pxScan
+                                if (pxScan > linkMaxX) linkMaxX = pxScan
+                                if (pyScan < linkMinY) linkMinY = pyScan
+                                if (pyScan > linkMaxY) linkMaxY = pyScan
+                            }
+                            pyScan += denseStepY
+                        }
+                        pxScan += denseStepX
+                    }
+                    if (linkMinX > linkMaxX || linkMinY > linkMaxY) {
+                        rejectReasonCode = "TRAILING_MORPHOLOGY"
+                        return null
+                    }
+                    val linkW = linkMaxX - linkMinX + 1
+                    val linkH = linkMaxY - linkMinY + 1
+                    if (linkW < max(16, rW / 7) || linkH < max(8, rH / 3)) {
+                        rejectReasonCode = "TRAILING_MORPHOLOGY"
+                        return null
+                    }
+                    val insetY = max(1, linkH / 6)
+                    val coreTop = if (linkMinY + insetY <= linkMaxY - insetY) linkMinY + insetY else linkMinY
+                    val coreBot = if (linkMinY + insetY <= linkMaxY - insetY) linkMaxY - insetY else linkMaxY
+                    val sx = max(1, linkW / 120)
+                    val sy = max(1, linkH / 16)
+                    var suffixTotal = 0
+                    var suffixCanvas = 0
+                    var coreTotal = 0
+                    var coreCanvas = 0
+                    var colCount = 0
+                    var openCols = 0
+                    var gapCols = 0
+                    var denseSolidCols = 0
+                    val qTotal = IntArray(4)
+                    val qCanvas = IntArray(4)
+                    val qCoreTotal = IntArray(4)
+                    val qCoreCanvas = IntArray(4)
+                    var xCol = linkMinX
+                    while (xCol <= linkMaxX) {
+                        val q = (((xCol - linkMinX) * 4) / linkW).coerceIn(0, 3)
+                        var colTotal = 0
+                        var colCanvas = 0
+                        var yRow = linkMinY
+                        while (yRow <= linkMaxY) {
+                            val isCv = isCanvas(pixelReader(xCol, yRow))
+                            suffixTotal++
+                            qTotal[q]++
+                            colTotal++
+                            if (isCv) {
+                                suffixCanvas++
+                                qCanvas[q]++
+                                colCanvas++
+                            }
+                            if (yRow in coreTop..coreBot) {
+                                coreTotal++
+                                qCoreTotal[q]++
+                                if (isCv) {
+                                    coreCanvas++
+                                    qCoreCanvas[q]++
+                                }
+                            }
+                            yRow += sy
+                        }
+                        if (colTotal > 0) {
+                            colCount++
+                            if (colCanvas * 100 >= colTotal * 30) openCols++
+                            if (colCanvas * 100 >= colTotal * 65) gapCols++
+                            if (colCanvas * 100 <= colTotal * 12) denseSolidCols++
+                        }
+                        xCol += sx
+                    }
+                    val quartersHaveBg = (0 until 4).all { q ->
+                        qTotal[q] > 0 && qCanvas[q] * 100 >= qTotal[q] * 18 &&
+                            qCoreTotal[q] > 0 && qCoreCanvas[q] * 100 >= qCoreTotal[q] * 12
+                    }
+                    val suffixGlyphMorphologyOk =
+                        suffixTotal > 0 &&
+                            coreTotal > 0 &&
+                            colCount >= 8 &&
+                            suffixCanvas * 100 >= suffixTotal * 28 &&
+                            coreCanvas * 100 >= coreTotal * 22 &&
+                            quartersHaveBg &&
+                            openCols * 100 >= colCount * 40 &&
+                            gapCols >= 2 &&
+                            gapCols * 100 >= colCount * 4 &&
+                            denseSolidCols * 100 <= colCount * 45
+                    if (!suffixGlyphMorphologyOk) {
+                        rejectReasonCode = "TRAILING_MORPHOLOGY"
+                        return null
+                    }
                     isDualToneLinkRow = true
                     splitNormX = toNormX(rowL + (rW * firstLinkCol) / sweepCols)
                 }

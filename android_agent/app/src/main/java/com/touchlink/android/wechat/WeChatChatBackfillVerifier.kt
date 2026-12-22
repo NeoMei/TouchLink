@@ -562,6 +562,10 @@ object WeChatChatBackfillVerifier {
         "expired",
     )
 
+    private val TRAILING_IMAGE_ADD_HINT_REGEX = Regex(
+        "^[\\u4E00-\\u9FFF]图片\\s?添加[为到至][\\u4E00-\\u9FFF]{2}$"
+    )
+
     internal fun isTrailingImageHintTextForMediaBoundary(rawText: String): Boolean {
         val clean = rawText.trim().replace(Regex("\\s+"), " ")
         if (clean.length !in 4..28) return false
@@ -571,6 +575,7 @@ object WeChatChatBackfillVerifier {
         val box = VisibleTextBox(text = clean, cls = "OcrLine", bounds = intArrayOf(350, 800, 650, 825))
         if (isNavigationChromeBox(box, 955) || isNewMessagePillBox(box) || clean in CHAT_INPUT_OCR_CHROME) return false
         if (clean.any { it == '？' || it == '?' || it == '！' || it == '!' }) return false
+        if (TRAILING_IMAGE_ADD_HINT_REGEX.matches(clean)) return true
         val hasNoun = TRAILING_IMAGE_HINT_MEDIA_NOUNS.any { clean.contains(it, ignoreCase = true) }
         val hasCue = TRAILING_IMAGE_HINT_ACTION_OR_STATE_CUES.any { clean.contains(it, ignoreCase = true) }
         return hasNoun && hasCue
