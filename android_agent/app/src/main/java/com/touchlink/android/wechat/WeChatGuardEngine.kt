@@ -5479,6 +5479,46 @@ class WeChatGuardEngine(
         return ""
     }
 
+    internal data class UnreadEvidenceEngineState(
+        val boundWechatId: String,
+        val verifiedPrimaryWechatId: String,
+        val verifiedPrimaryWindowId: Int?,
+        val freshPrimaryProof: Boolean,
+        val currentSource: WeChatWindowSource,
+        val currentWindowId: Int,
+        val currentPkg: String,
+        val currentActivity: String,
+        val inAppAccountSwitched: Boolean,
+        val hasOcrConsentSuspension: Boolean,
+        val hasContinuityVerification: Boolean,
+        val hasActiveInputting: Boolean,
+        val cloneOrChooserActive: Boolean,
+        val decision: GuardDecision,
+    )
+
+    internal fun snapshotUnreadEvidenceEngineState(nowMs: Long = System.currentTimeMillis()): UnreadEvidenceEngineState =
+        synchronized(lock) {
+            UnreadEvidenceEngineState(
+                boundWechatId = config.boundWechatId.trim(),
+                verifiedPrimaryWechatId = verifiedPrimaryWechatId,
+                verifiedPrimaryWindowId = verifiedPrimaryWindowId,
+                freshPrimaryProof = hasFreshMeTabProofLocked(nowMs, currentWindowId),
+                currentSource = currentSource,
+                currentWindowId = currentWindowId,
+                currentPkg = currentPkg,
+                currentActivity = currentActivity,
+                inAppAccountSwitched = inAppAccountSwitched,
+                hasOcrConsentSuspension = pendingOcrConsentSnapshot != null,
+                hasContinuityVerification = activeContinuityVerification != null,
+                hasActiveInputting = currentImeVisible || currentFocusedEditable,
+                cloneOrChooserActive = currentSource == WeChatWindowSource.CLONE_B ||
+                    currentSource == WeChatWindowSource.DUAL_APP_CHOOSER,
+                decision = suspendedDecisionLocked(nowMs)
+                    ?: continuityActiveBlockDecisionLocked()
+                    ?: evaluateCurrentWindowDecisionLocked(nowMs),
+            )
+        }
+
     private fun defaultLowestRiskWorkflow(): List<String> = listOf(
         "1. 开启 TouchLink 通知使用权，通过系统 StatusBarNotification.user(UserHandle) 严格过滤分身 B (user!=0) 通知，仅允许主微信 A (user==0) 通知进入本地判别",
         "2. 仅在主微信 A 打开经理「个人资料/微信号」页或「我」标签页核验微信号（不读取微信私有文件、不绕过安卓/微信限制），存在同名联系人或切号立即阻断",

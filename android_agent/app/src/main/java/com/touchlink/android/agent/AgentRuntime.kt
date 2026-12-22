@@ -98,6 +98,20 @@ object AgentRuntime {
     private val _personalJwtExpired = MutableStateFlow(false)
     val personalJwtExpired: StateFlow<Boolean> = _personalJwtExpired.asStateFlow()
 
+    internal data class UnreadListEvidenceUiState(
+        val visible: Boolean = false,
+        val checking: Boolean = false,
+        val outcome: com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome =
+            com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome.NONE,
+        val reason: com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason =
+            com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.NONE,
+        val actionLabel: String =
+            com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.TEXT_ACTION_CHECK_UNREAD_HINT,
+        val disclosureText: String =
+            com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.TEXT_LOCAL_ONLY_DISCLOSURE,
+        val resultText: String = "",
+    )
+
     private val unreadReconcileLock = Any()
     private var unreadSubscriptionId: String = ""
     private var unreadDeviceId: String = ""
@@ -108,6 +122,8 @@ object AgentRuntime {
     private var unreadLoginEpoch: Long = 0L
     private val _unreadReconcileDiag = MutableStateFlow(UnreadReconcileDiagState())
     internal val unreadReconcileDiag: StateFlow<UnreadReconcileDiagState> = _unreadReconcileDiag.asStateFlow()
+    private val _unreadListEvidenceUi = MutableStateFlow(UnreadListEvidenceUiState())
+    internal val unreadListEvidenceUi: StateFlow<UnreadListEvidenceUiState> = _unreadListEvidenceUi.asStateFlow()
 
     @Volatile
     private var sensitiveValuesSnapshot: Set<String> = emptySet()
@@ -222,6 +238,23 @@ object AgentRuntime {
         }
     }
 
+    private fun clearUnreadReconcileDiagAndEvidenceLocked() {
+        _unreadReconcileDiag.value = UnreadReconcileDiagState()
+        _unreadListEvidenceUi.value = UnreadListEvidenceUiState()
+    }
+
+    internal fun updateUnreadListEvidenceUiState(state: UnreadListEvidenceUiState) {
+        synchronized(unreadReconcileLock) {
+            _unreadListEvidenceUi.value = state
+        }
+    }
+
+    internal fun clearUnreadListEvidenceUiState() {
+        synchronized(unreadReconcileLock) {
+            _unreadListEvidenceUi.value = UnreadListEvidenceUiState()
+        }
+    }
+
     private fun currentBindingEpochLocked(): UnreadReconcileBindingEpoch = UnreadReconcileBindingEpoch(
         subscriptionId = unreadSubscriptionId,
         deviceId = unreadDeviceId,
@@ -248,7 +281,7 @@ object AgentRuntime {
             unreadBindingVersion = v
             unreadPrimaryWechatId = w
             unreadBindingIdentityEpoch++
-            _unreadReconcileDiag.value = UnreadReconcileDiagState()
+            clearUnreadReconcileDiagAndEvidenceLocked()
         }
     }
 
@@ -266,20 +299,20 @@ object AgentRuntime {
     internal fun bumpWsSessionEpoch() {
         synchronized(unreadReconcileLock) {
             unreadWsSessionEpoch++
-            _unreadReconcileDiag.value = UnreadReconcileDiagState()
+            clearUnreadReconcileDiagAndEvidenceLocked()
         }
     }
 
     internal fun bumpLoginEpoch() {
         synchronized(unreadReconcileLock) {
             unreadLoginEpoch++
-            _unreadReconcileDiag.value = UnreadReconcileDiagState()
+            clearUnreadReconcileDiagAndEvidenceLocked()
         }
     }
 
     internal fun resetUnreadReconcileDiag() {
         synchronized(unreadReconcileLock) {
-            _unreadReconcileDiag.value = UnreadReconcileDiagState()
+            clearUnreadReconcileDiagAndEvidenceLocked()
         }
     }
 
@@ -287,7 +320,7 @@ object AgentRuntime {
         synchronized(unreadReconcileLock) {
             val cur = _unreadReconcileDiag.value
             if (!connected || cur.kind == UnreadReconcileDiagKind.A11Y_DISABLED) {
-                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                clearUnreadReconcileDiagAndEvidenceLocked()
             }
         }
     }
@@ -339,7 +372,7 @@ object AgentRuntime {
                 isoBlocked || !WeChatInAppAccountDetector.isWeChatPackage(pkg) || winSource != "primary_verified" ->
                     UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED
                 nodeCount > 0 -> {
-                    _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                    clearUnreadReconcileDiagAndEvidenceLocked()
                     return true
                 }
                 else -> {
@@ -384,7 +417,7 @@ object AgentRuntime {
                 nowMs < cur.recordedAtMs ||
                 cur.bindingEpoch != currentBindingEpochLocked()
             ) {
-                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                clearUnreadReconcileDiagAndEvidenceLocked()
                 return
             }
             if (isOwnApp) {
@@ -395,10 +428,10 @@ object AgentRuntime {
                 val windowMoved = windowId > 0 && cur.anchorWindowId > 0 && windowId != cur.anchorWindowId
                 val activityMoved = activity.isNotBlank() && cur.anchorActivity.isNotBlank() && activity != cur.anchorActivity
                 if (!isWeChatAllowed || nodeCount > 0 || windowMoved || activityMoved) {
-                    _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                    clearUnreadReconcileDiagAndEvidenceLocked()
                 }
             } else if (cleanPkg.isNotBlank()) {
-                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                clearUnreadReconcileDiagAndEvidenceLocked()
             }
         }
     }
@@ -431,7 +464,7 @@ object AgentRuntime {
                 cur.bindingEpoch != currentBindingEpochLocked() ||
                 cur.kind == UnreadReconcileDiagKind.A11Y_DISABLED
             ) {
-                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                clearUnreadReconcileDiagAndEvidenceLocked()
             }
         }
     }
@@ -451,7 +484,7 @@ object AgentRuntime {
                 cur.bindingEpoch != currentBindingEpochLocked() ||
                 cur.kind == UnreadReconcileDiagKind.A11Y_DISABLED
             ) {
-                _unreadReconcileDiag.value = UnreadReconcileDiagState()
+                clearUnreadReconcileDiagAndEvidenceLocked()
                 return UnreadReconcileDiagState()
             }
             return cur

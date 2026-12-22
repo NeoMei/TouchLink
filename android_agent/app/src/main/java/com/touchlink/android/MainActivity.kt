@@ -454,6 +454,7 @@ private fun MainScreen(
     val wechatManagedProfile by AgentRuntime.wechatManagedProfile.collectAsState()
     val personalJwtExpired by AgentRuntime.personalJwtExpired.collectAsState()
     val rawUnreadReconcileDiag by AgentRuntime.unreadReconcileDiag.collectAsState()
+    val unreadListEvidenceUi by AgentRuntime.unreadListEvidenceUi.collectAsState()
     var unreadExpiryNonce by remember(rawUnreadReconcileDiag) { mutableStateOf(0) }
     LaunchedEffect(
         rawUnreadReconcileDiag.kind,
@@ -917,7 +918,7 @@ private fun MainScreen(
                             color = TouchLinkColors.InkPrimary,
                         )
                         if (unreadReconcileUi != null) {
-                            UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi)
+                            UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi, unreadListEvidenceUi)
                         }
                         Text(
                             text = WeChatUiGuidance.managedConsentHint(),
@@ -1339,7 +1340,7 @@ private fun MainScreen(
                         }
                     }
                     if ((wechatManagedProfile.active || effectiveCsWechatId.isNotBlank()) && unreadReconcileUi != null) {
-                        UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi)
+                        UnreadReconcileDiagnosticNoticeCard(unreadReconcileUi, unreadListEvidenceUi)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedTextField(
@@ -2148,7 +2149,10 @@ private fun SettingsDialog(
 }
 
 @Composable
-private fun UnreadReconcileDiagnosticNoticeCard(summary: WeChatUiGuidance.UnreadReconcileUiSummary) {
+private fun UnreadReconcileDiagnosticNoticeCard(
+    summary: WeChatUiGuidance.UnreadReconcileUiSummary,
+    evidenceUi: AgentRuntime.UnreadListEvidenceUiState = AgentRuntime.UnreadListEvidenceUiState(),
+) {
     val isDisabled = summary.kind == UnreadReconcileDiagKind.A11Y_DISABLED
     val bgColor = if (isDisabled) TouchLinkColors.RoseBg else TouchLinkColors.GoldBg
     val borderColor = if (isDisabled) TouchLinkColors.RoseText.copy(alpha = 0.35f) else TouchLinkColors.GoldBorder
@@ -2171,6 +2175,16 @@ private fun UnreadReconcileDiagnosticNoticeCard(summary: WeChatUiGuidance.Unread
                 fontSize = 11.sp,
                 color = TouchLinkColors.InkPrimary,
             )
+            if (summary.kind == UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT) {
+                val hintLine = evidenceUi.resultText.takeIf { it.isNotBlank() }
+                    ?: "可在主微信会话列表悬浮条点「查看未读提示」核对"
+                Text(
+                    text = "$hintLine（仅在本机识别主微信顶栏和底栏，不上传）",
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = titleColor,
+                )
+            }
         }
     }
 }
