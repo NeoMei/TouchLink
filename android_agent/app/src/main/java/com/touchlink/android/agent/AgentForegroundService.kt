@@ -622,6 +622,16 @@ class AgentForegroundService : Service() {
                 showVerificationReceipt("blocked", resolvedCode)
             }
             "live_baseline", "live_increment" -> {
+                if (com.touchlink.android.BuildConfig.DEBUG) {
+                    val guardDiag = WeChatIsolationController.engine.formatLiveGuardDiagnostic()
+                    if (guardDiag.isNotBlank()) {
+                        AgentRuntime.log("LIVE", guardDiag)
+                    }
+                    val attrDiag = WeChatIsolationController.engine.formatLiveGuardAttributionDiagnostic()
+                    if (attrDiag.isNotBlank()) {
+                        AgentRuntime.log("LIVE", attrDiag)
+                    }
+                }
                 val res = com.touchlink.android.wechat.LiveReceptionStepResult(
                     status = WeChatIsolationController.liveEngine.getStatus(),
                     errorCode = resolvedCode,
@@ -680,9 +690,21 @@ class AgentForegroundService : Service() {
                         }
                         val pre = svc.evaluateOcrWindowPrecondition()
                         if (!pre.ok) {
+                            WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                                reason = pre.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" },
+                                triggerPath = com.touchlink.android.wechat.WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+                                visibleWindows = pre.visibleWindows,
+                                windowId = pre.windowId,
+                            )
                             throw IllegalStateException("${pre.errorCode}: ${pre.reasonZh}")
                         }
                         if (capturedPreWinId > 0 && pre.windowId > 0 && capturedPreWinId != pre.windowId) {
+                            WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                                reason = "WINDOW_CONTEXT_CHANGED",
+                                triggerPath = com.touchlink.android.wechat.WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+                                visibleWindows = pre.visibleWindows,
+                                windowId = pre.windowId,
+                            )
                             throw IllegalStateException("WINDOW_CONTEXT_CHANGED: 截屏前微信窗口已切换，已中止本机识字")
                         }
                         if (pre.windowId > 0) {
@@ -691,15 +713,37 @@ class AgentForegroundService : Service() {
                     },
                     afterCaptureCheck = {
                         val svc = AgentAccessibilityService.instance
-                            ?: throw IllegalStateException("A11Y_DISABLED: 无障碍服务已断开，已中止本机识字")
+                            ?: run {
+                                WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                                    reason = "A11Y_DISABLED",
+                                    triggerPath = com.touchlink.android.wechat.WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+                                )
+                                throw IllegalStateException("A11Y_DISABLED: 无障碍服务已断开，已中止本机识字")
+                            }
                         if (!svc.isDeviceInteractiveAndUnlocked()) {
+                            WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                                reason = "SCREEN_LOCKED",
+                                triggerPath = com.touchlink.android.wechat.WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+                            )
                             throw IllegalStateException("SCREEN_LOCKED: 屏幕已锁定或熄屏，已中止本机识字")
                         }
                         val postCap = svc.evaluateOcrWindowPrecondition()
                         if (!postCap.ok) {
+                            WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                                reason = postCap.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" },
+                                triggerPath = com.touchlink.android.wechat.WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+                                visibleWindows = postCap.visibleWindows,
+                                windowId = postCap.windowId,
+                            )
                             throw IllegalStateException("${postCap.errorCode}: ${postCap.reasonZh}")
                         }
                         if (capturedPreWinId > 0 && postCap.windowId > 0 && capturedPreWinId != postCap.windowId) {
+                            WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                                reason = "WINDOW_CONTEXT_CHANGED",
+                                triggerPath = com.touchlink.android.wechat.WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+                                visibleWindows = postCap.visibleWindows,
+                                windowId = postCap.windowId,
+                            )
                             throw IllegalStateException("WINDOW_CONTEXT_CHANGED: 截屏期间微信窗口已切换，已丢弃画面")
                         }
                     },
@@ -720,11 +764,23 @@ class AgentForegroundService : Service() {
                 }
                 val postCheck = svc.evaluateOcrWindowPrecondition()
                 if (!postCheck.ok) {
+                    WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                        reason = postCheck.errorCode.ifBlank { "WECHAT_SOURCE_UNKNOWN" },
+                        triggerPath = com.touchlink.android.wechat.WeChatGuardEngine.OcrConsentTriggerPath.POST_CAPTURE_CHECK,
+                        visibleWindows = postCheck.visibleWindows,
+                        windowId = postCheck.windowId,
+                    )
                     WeChatIsolationController.cancelOcrConsentSuspension()
                     reportOcrLaunchError(ocrMode, "${postCheck.errorCode}: ${postCheck.reasonZh}")
                     return@launch
                 }
                 if (capturedPreWinId > 0 && postCheck.windowId > 0 && capturedPreWinId != postCheck.windowId) {
+                    WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                        reason = "WINDOW_CONTEXT_CHANGED",
+                        triggerPath = com.touchlink.android.wechat.WeChatGuardEngine.OcrConsentTriggerPath.POST_CAPTURE_CHECK,
+                        visibleWindows = postCheck.visibleWindows,
+                        windowId = postCheck.windowId,
+                    )
                     WeChatIsolationController.cancelOcrConsentSuspension()
                     reportOcrLaunchError(ocrMode, "WINDOW_CONTEXT_CHANGED: 识别期间微信窗口已切换，已中止处理")
                     return@launch
@@ -876,6 +932,10 @@ class AgentForegroundService : Service() {
                 throw ce
             } catch (t: Throwable) {
                 val (errCode, safeMsg) = classifySafeOcrFailure(t)
+                WeChatIsolationController.engine.recordCaptureCheckFailureIfNeeded(
+                    reason = errCode,
+                    triggerPath = com.touchlink.android.wechat.WeChatGuardEngine.OcrConsentTriggerPath.CAPTURE_FAILED,
+                )
                 WeChatIsolationController.cancelOcrConsentSuspension(
                     reasonZh = safeMsg,
                     errorCode = errCode,

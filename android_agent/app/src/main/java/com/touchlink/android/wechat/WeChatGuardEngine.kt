@@ -100,6 +100,22 @@ class WeChatGuardEngine(
         RESTORE,
     }
 
+    enum class OcrConsentTriggerPath {
+        NONE,
+        BEGIN_SUSPENSION,
+        OWN_WINDOW_CONFIRM,
+        FOREGROUND_OR_WINDOW,
+        PASSIVE_PROBE,
+        SUSPENSION_CHECK,
+        VERIFY_STEP,
+        BEFORE_CAPTURE,
+        AFTER_CAPTURE,
+        POST_CAPTURE_CHECK,
+        CAPTURE_FAILED,
+        CANCEL,
+        RESTORE,
+    }
+
     internal data class OcrConsentFailureAttribution(
         val stage: OcrConsentTransitionStage,
         val ownership: OcrConsentWindowOwnership,
@@ -116,15 +132,20 @@ class WeChatGuardEngine(
         val unreadableHasFocusOrActive: Boolean,
         val eventFocusedOrActive: Boolean,
         val hasReadablePrimaryWechat: Boolean,
+        val preFailureStage: OcrConsentTransitionStage = OcrConsentTransitionStage.NONE,
+        val triggerPath: OcrConsentTriggerPath = OcrConsentTriggerPath.NONE,
+        val confirmedBridgeCount: Int = 0,
+        val primaryWechatFocusedOrActive: Boolean = false,
     ) {
         fun toSafeSummary(): String =
-            "stage=${stage.name} ownership=${ownership.name} reason=$reason " +
-                "evt=${eventKind.name} own_reg=$ownBridgeRegistered sys_reg=$confirmedSystemCount " +
+            "stage=${stage.name} pre_stage=${preFailureStage.name} ownership=${ownership.name} " +
+                "reason=$reason evt=${eventKind.name} trigger=${triggerPath.name} " +
+                "own_reg=$ownBridgeRegistered bridge_cnt=$confirmedBridgeCount sys_reg=$confirmedSystemCount " +
                 "vis=$visibleCount unread=$unreadableCount " +
                 "unread_wx=$unreadableMatchesExpectedPrimary unread_own=$unreadableMatchesOwnBridge " +
                 "unread_sys=$unreadableMatchesConfirmedSystem unread_unreg=$unreadableUnregistered " +
                 "unread_focus=$unreadableHasFocusOrActive evt_focus=$eventFocusedOrActive " +
-                "prim_vis=$hasReadablePrimaryWechat"
+                "prim_focus=$primaryWechatFocusedOrActive prim_vis=$hasReadablePrimaryWechat"
     }
 
     enum class LiveGuardRestoreState {
@@ -161,6 +182,11 @@ class WeChatGuardEngine(
         OBSERVED_WINDOW_CHANGED,
         RETURN_WINDOW_CHANGED,
         RESTORE_REJECTED,
+        WINDOW_CONTEXT_CHANGED,
+        NOT_IN_WECHAT,
+        SCREEN_LOCKED,
+        A11Y_DISABLED,
+        CAPTURE_FAILED,
         OTHER,
     }
 
@@ -237,7 +263,50 @@ class WeChatGuardEngine(
         "OBSERVED_WINDOW_CHANGED" -> LiveGuardConsentReason.OBSERVED_WINDOW_CHANGED
         "RETURN_WINDOW_CHANGED" -> LiveGuardConsentReason.RETURN_WINDOW_CHANGED
         "RESTORE_REJECTED" -> LiveGuardConsentReason.RESTORE_REJECTED
+        "WINDOW_CONTEXT_CHANGED" -> LiveGuardConsentReason.WINDOW_CONTEXT_CHANGED
+        "NOT_IN_WECHAT" -> LiveGuardConsentReason.NOT_IN_WECHAT
+        "SCREEN_LOCKED" -> LiveGuardConsentReason.SCREEN_LOCKED
+        "A11Y_DISABLED" -> LiveGuardConsentReason.A11Y_DISABLED
+        "CAPTURE_FAILED", "WECHAT_SOURCE_UNKNOWN" -> LiveGuardConsentReason.CAPTURE_FAILED
         else -> LiveGuardConsentReason.OTHER
+    }
+
+    internal fun formatLiveGuardAttributionDiagnostic(
+        debugEnabled: Boolean = com.touchlink.android.BuildConfig.DEBUG,
+    ): String {
+        if (!com.touchlink.android.BuildConfig.DEBUG || !debugEnabled) return ""
+        return synchronized(lock) {
+            val attr = firstConsentFailureAttribution
+            val firstFail = if (attr != null) mapConsentReasonEnum(attr.reason) else LiveGuardConsentReason.NONE
+            val preStage = attr?.preFailureStage ?: consentTransitionStage
+            val evt = attr?.eventKind ?: OcrConsentEventKind.NONE
+            val trigger = attr?.triggerPath ?: OcrConsentTriggerPath.NONE
+            val confirmedWin = attr?.let { it.ownBridgeRegistered || it.confirmedSystemCount > 0 }
+                ?: (pendingOcrConsentSnapshot?.let {
+                    it.consentActivityWindowId != null ||
+                        it.confirmedBridgeWindowIds.isNotEmpty() ||
+                        it.confirmedProjectionWindowIds.isNotEmpty()
+                } ?: false)
+            val ownReg = attr?.ownBridgeRegistered ?: false
+            val bridgeCnt = attr?.confirmedBridgeCount ?: 0
+            val sysCnt = attr?.confirmedSystemCount ?: 0
+            val visCnt = attr?.visibleCount ?: 0
+            val unreadCnt = attr?.unreadableCount ?: 0
+            val unreadWx = attr?.unreadableMatchesExpectedPrimary ?: false
+            val unreadOwn = attr?.unreadableMatchesOwnBridge ?: false
+            val unreadSys = attr?.unreadableMatchesConfirmedSystem ?: false
+            val unreadUnreg = attr?.unreadableUnregistered ?: false
+            val unreadFocus = attr?.unreadableHasFocusOrActive ?: false
+            val evtFocus = attr?.eventFocusedOrActive ?: false
+            val primFocus = attr?.primaryWechatFocusedOrActive ?: false
+            val primVis = attr?.hasReadablePrimaryWechat ?: false
+            "LIVE_GUARD_ATTR evt=${evt.name} pre_stage=${preStage.name} " +
+                "confirmed_win=$confirmedWin own_reg=$ownReg bridge_cnt=$bridgeCnt sys_cnt=$sysCnt " +
+                "vis=$visCnt unread=$unreadCnt unread_wx=$unreadWx unread_own=$unreadOwn " +
+                "unread_sys=$unreadSys unread_unreg=$unreadUnreg " +
+                "unread_focus=$unreadFocus evt_focus=$evtFocus prim_focus=$primFocus " +
+                "prim_vis=$primVis first_fail=${firstFail.name} trigger=${trigger.name}"
+        }
     }
 
     internal fun formatLiveGuardDiagnostic(
@@ -294,10 +363,12 @@ class WeChatGuardEngine(
         ownership: OcrConsentWindowOwnership,
         reason: String,
         eventKind: OcrConsentEventKind,
+        triggerPath: OcrConsentTriggerPath = OcrConsentTriggerPath.NONE,
         visible: List<VisibleWindowMeta> = emptyList(),
         eventWindowId: Int = -1,
     ) {
         if (firstConsentFailureAttribution != null) return
+        val preStage = consentTransitionStage
         val expectedId = snap?.expectedWindowId ?: -1
         val ownId = snap?.consentActivityWindowId
         val ownBridgeIds = buildSet {
@@ -306,6 +377,9 @@ class WeChatGuardEngine(
         }
         val confirmedIds = snap?.confirmedProjectionWindowIds ?: emptySet()
         val unreadable = visible.filter { !it.rootReadable }
+        val primaryWechatMatches = visible.filter {
+            it.rootReadable && expectedId > 0 && it.windowId == expectedId && isWindowWeChatSignal(it)
+        }
         val attribution = OcrConsentFailureAttribution(
             stage = stage,
             ownership = ownership,
@@ -326,9 +400,11 @@ class WeChatGuardEngine(
             },
             unreadableHasFocusOrActive = unreadable.any { it.isFocused || it.isActive },
             eventFocusedOrActive = visible.any { eventWindowId > 0 && it.windowId == eventWindowId && (it.isFocused || it.isActive) },
-            hasReadablePrimaryWechat = visible.any {
-                it.rootReadable && expectedId > 0 && it.windowId == expectedId && isWindowWeChatSignal(it)
-            },
+            hasReadablePrimaryWechat = primaryWechatMatches.isNotEmpty(),
+            preFailureStage = preStage,
+            triggerPath = triggerPath,
+            confirmedBridgeCount = ownBridgeIds.size,
+            primaryWechatFocusedOrActive = primaryWechatMatches.any { it.isFocused || it.isActive },
         )
         firstConsentFailureAttribution = attribution
         consentFailureCode = attribution.reason
@@ -336,10 +412,49 @@ class WeChatGuardEngine(
         consentWindowOwnership = attribution.ownership
     }
 
+    internal fun recordCaptureCheckFailureIfNeeded(
+        reason: String,
+        triggerPath: OcrConsentTriggerPath,
+        visibleWindows: List<VisibleWindowMeta> = emptyList(),
+        windowId: Int = -1,
+    ) = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot
+        if (firstConsentFailureAttribution != null && snap == null) return@synchronized
+        val inferredOwner = when {
+            visibleWindows.any { isWindowCloneSignal(it) } -> OcrConsentWindowOwnership.CLONE_OR_CHOOSER
+            visibleWindows.any { !it.rootReadable } -> OcrConsentWindowOwnership.UNREGISTERED_UNREADABLE
+            visibleWindows.count { isWindowWeChatSignal(it) } > 1 -> OcrConsentWindowOwnership.MULTIPLE_WECHAT
+            else -> consentWindowOwnership
+        }
+        if (snap != null) {
+            discardConsentLocked(
+                code = reason.ifBlank { "CAPTURE_FAILED" },
+                ownership = inferredOwner,
+                eventKind = OcrConsentEventKind.FOREGROUND_OR_WINDOW,
+                triggerPath = triggerPath,
+                visible = visibleWindows,
+                eventWindowId = windowId,
+            )
+        } else {
+            consentRestoreState = LiveGuardRestoreState.FAILED
+            recordFirstFailureAttributionLocked(
+                snap = null,
+                stage = OcrConsentTransitionStage.FAILED,
+                ownership = inferredOwner,
+                reason = reason.ifBlank { "CAPTURE_FAILED" },
+                eventKind = OcrConsentEventKind.FOREGROUND_OR_WINDOW,
+                triggerPath = triggerPath,
+                visible = visibleWindows,
+                eventWindowId = windowId,
+            )
+        }
+    }
+
     private fun discardConsentLocked(
         code: String,
         ownership: OcrConsentWindowOwnership = consentWindowOwnership,
         eventKind: OcrConsentEventKind = OcrConsentEventKind.NONE,
+        triggerPath: OcrConsentTriggerPath = OcrConsentTriggerPath.NONE,
         visible: List<VisibleWindowMeta> = emptyList(),
         eventWindowId: Int = -1,
     ) {
@@ -352,6 +467,7 @@ class WeChatGuardEngine(
             ownership = ownership,
             reason = code,
             eventKind = eventKind,
+            triggerPath = triggerPath,
             visible = visible,
             eventWindowId = eventWindowId,
         )
@@ -480,6 +596,9 @@ class WeChatGuardEngine(
         firstConsentFailureAttribution = null
         consentFailureCode = ""
         consentTransitionStage = OcrConsentTransitionStage.NONE
+        consentRestoreState = LiveGuardRestoreState.NONE
+        consentStartedHasPrimary = false
+        consentStartedHasContact = false
         consentWindowOwnership = OcrConsentWindowOwnership.NONE
         invalidateContinuityVerificationLocked()
         clearPrimaryVerificationLocked()
@@ -545,12 +664,14 @@ class WeChatGuardEngine(
         ) {
             pendingOcrConsentSnapshot = null
             consentRestoreState = LiveGuardRestoreState.FAILED
+            consentTransitionStage = OcrConsentTransitionStage.SUSPENDED_PENDING
             recordFirstFailureAttributionLocked(
                 snap = null,
                 stage = OcrConsentTransitionStage.FAILED,
                 ownership = OcrConsentWindowOwnership.CLONE_OR_CHOOSER,
                 reason = "CLONE_OR_CHOOSER",
                 eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
+                triggerPath = OcrConsentTriggerPath.BEGIN_SUSPENSION,
                 eventWindowId = expectedWindowId,
             )
             return@synchronized
@@ -605,6 +726,7 @@ class WeChatGuardEngine(
         if (expireTransientDeferralIfNeededLocked(
                 nowMs = nowMs,
                 eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
+                triggerPath = OcrConsentTriggerPath.OWN_WINDOW_CONFIRM,
                 eventWindowId = windowId,
             ) != null
         ) {
@@ -615,6 +737,7 @@ class WeChatGuardEngine(
             discardConsentLocked(
                 code = "EXPIRED",
                 eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
+                triggerPath = OcrConsentTriggerPath.OWN_WINDOW_CONFIRM,
                 eventWindowId = windowId,
             )
             return@synchronized false
@@ -627,6 +750,7 @@ class WeChatGuardEngine(
                 code = "CLONE_OR_CHOOSER",
                 ownership = OcrConsentWindowOwnership.CLONE_OR_CHOOSER,
                 eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
+                triggerPath = OcrConsentTriggerPath.OWN_WINDOW_CONFIRM,
                 eventWindowId = windowId,
             )
             return@synchronized false
@@ -643,6 +767,7 @@ class WeChatGuardEngine(
                 code = "STALE_FLOW",
                 ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
                 eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
+                triggerPath = OcrConsentTriggerPath.OWN_WINDOW_CONFIRM,
                 eventWindowId = windowId,
             )
             return@synchronized false
@@ -652,6 +777,7 @@ class WeChatGuardEngine(
                 code = "STALE_SESSION",
                 ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
                 eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
+                triggerPath = OcrConsentTriggerPath.OWN_WINDOW_CONFIRM,
                 eventWindowId = windowId,
             )
             return@synchronized false
@@ -665,6 +791,7 @@ class WeChatGuardEngine(
                 code = "CONFIG_CHANGED",
                 ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
                 eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
+                triggerPath = OcrConsentTriggerPath.OWN_WINDOW_CONFIRM,
                 eventWindowId = windowId,
             )
             return@synchronized false
@@ -684,6 +811,7 @@ class WeChatGuardEngine(
                     code = "OWN_WINDOW_CONFLICT",
                     ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
                     eventKind = OcrConsentEventKind.OWN_WINDOW_CONFIRM,
+                    triggerPath = OcrConsentTriggerPath.OWN_WINDOW_CONFIRM,
                     eventWindowId = windowId,
                 )
                 return@synchronized false
@@ -705,6 +833,7 @@ class WeChatGuardEngine(
             discardConsentLocked(
                 code = reasonCode.ifBlank { "OCR_CONSENT_CANCELLED" },
                 eventKind = OcrConsentEventKind.CANCEL,
+                triggerPath = OcrConsentTriggerPath.CANCEL,
             )
         }
     }
@@ -729,6 +858,7 @@ class WeChatGuardEngine(
     private fun expireTransientDeferralIfNeededLocked(
         nowMs: Long,
         eventKind: OcrConsentEventKind,
+        triggerPath: OcrConsentTriggerPath = OcrConsentTriggerPath.NONE,
         visible: List<VisibleWindowMeta> = emptyList(),
         eventWindowId: Int = -1,
     ): GuardDecision? {
@@ -738,6 +868,7 @@ class WeChatGuardEngine(
             code = transientDeferralFailureReasonLocked(snap),
             ownership = OcrConsentWindowOwnership.UNREGISTERED_UNREADABLE,
             eventKind = eventKind,
+            triggerPath = triggerPath,
             visible = visible,
             eventWindowId = eventWindowId,
         )
@@ -755,7 +886,7 @@ class WeChatGuardEngine(
     }
 
     fun hasActiveOcrConsentSuspension(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
-        if (expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.SUSPENSION_EXPIRY) != null) {
+        if (expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.SUSPENSION_EXPIRY, OcrConsentTriggerPath.SUSPENSION_CHECK) != null) {
             return@synchronized false
         }
         val snap = pendingOcrConsentSnapshot ?: return@synchronized false
@@ -763,6 +894,7 @@ class WeChatGuardEngine(
             discardConsentLocked(
                 code = "EXPIRED",
                 eventKind = OcrConsentEventKind.SUSPENSION_EXPIRY,
+                triggerPath = OcrConsentTriggerPath.SUSPENSION_CHECK,
             )
             return@synchronized false
         }
@@ -795,7 +927,7 @@ class WeChatGuardEngine(
         expectedVerificationEpoch: Long = -1L,
         nowMs: Long = System.currentTimeMillis(),
     ): Boolean = synchronized(lock) {
-        if (expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.SUSPENSION_EXPIRY) != null) {
+        if (expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.SUSPENSION_EXPIRY, OcrConsentTriggerPath.SUSPENSION_CHECK) != null) {
             return@synchronized false
         }
         val snap = pendingOcrConsentSnapshot ?: return@synchronized false
@@ -803,6 +935,7 @@ class WeChatGuardEngine(
             discardConsentLocked(
                 code = "EXPIRED",
                 eventKind = OcrConsentEventKind.SUSPENSION_EXPIRY,
+                triggerPath = OcrConsentTriggerPath.SUSPENSION_CHECK,
             )
             return@synchronized false
         }
@@ -838,6 +971,7 @@ class WeChatGuardEngine(
                 ownership = ownership,
                 reason = reason,
                 eventKind = OcrConsentEventKind.RESTORE,
+                triggerPath = OcrConsentTriggerPath.RESTORE,
                 visible = visibleWindows,
                 eventWindowId = windowId,
             )
@@ -1167,9 +1301,10 @@ class WeChatGuardEngine(
     private fun isClosingConfirmedConsentWindowLocked(
         w: VisibleWindowMeta,
         snap: OcrConsentSnapshot,
+        allowActiveWhenPrimaryFocused: Boolean = false,
     ): Boolean {
         if (w.windowId <= 0 || w.windowId == snap.expectedWindowId) return false
-        if (w.isActive || w.isFocused) return false
+        if (w.isFocused || (!allowActiveWhenPrimaryFocused && w.isActive)) return false
         if (isWindowCloneSignal(w)) return false
         if (WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(w.windowTitle)) return false
         if (WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = w.windowTitle)) return false
@@ -1191,9 +1326,10 @@ class WeChatGuardEngine(
         osWindowUserMatchPrimary: Boolean?,
         nowMs: Long,
         passive: Boolean = false,
+        triggerPath: OcrConsentTriggerPath = OcrConsentTriggerPath.NONE,
     ): GuardDecision? {
         val eventKind = if (passive) OcrConsentEventKind.PASSIVE_OBSERVATION else OcrConsentEventKind.FOREGROUND_OR_WINDOW
-        expireTransientDeferralIfNeededLocked(nowMs, eventKind, visible, windowId)?.let { return it }
+        expireTransientDeferralIfNeededLocked(nowMs, eventKind, triggerPath, visible, windowId)?.let { return it }
         val snap = pendingOcrConsentSnapshot ?: return null
         if (visible.size < 2) return null
         if (nowMs !in snap.createdAtMs..snap.expiresAtMs) return null
@@ -1221,7 +1357,11 @@ class WeChatGuardEngine(
             w.windowId > 0 &&
                 !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(w.windowTitle) &&
                 when {
-                    isClosingConfirmedConsentWindowLocked(w, snap) -> true
+                    isClosingConfirmedConsentWindowLocked(
+                        w = w,
+                        snap = snap,
+                        allowActiveWhenPrimaryFocused = primaryWx.isFocused,
+                    ) -> true
                     w.pkg == WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE && w.rootReadable ->
                         w.windowId == snap.consentActivityWindowId || w.windowId in snap.confirmedBridgeWindowIds
                     w.pkg == "com.android.systemui" && w.rootReadable &&
@@ -1257,13 +1397,14 @@ class WeChatGuardEngine(
         nowMs: Long,
         passive: Boolean = false,
         projectionControlsPresent: Boolean = false,
+        triggerPath: OcrConsentTriggerPath = OcrConsentTriggerPath.NONE,
     ): GuardDecision? {
         val snap = pendingOcrConsentSnapshot ?: return null
         if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) return null
         val eventKind = if (passive) OcrConsentEventKind.PASSIVE_OBSERVATION else OcrConsentEventKind.FOREGROUND_OR_WINDOW
-        expireTransientDeferralIfNeededLocked(nowMs, eventKind, visible, windowId)?.let { return it }
+        expireTransientDeferralIfNeededLocked(nowMs, eventKind, triggerPath, visible, windowId)?.let { return it }
         if (nowMs !in snap.createdAtMs..snap.expiresAtMs) {
-            discardConsentLocked("EXPIRED", eventKind = eventKind, visible = visible, eventWindowId = windowId)
+            discardConsentLocked("EXPIRED", eventKind = eventKind, triggerPath = triggerPath, visible = visible, eventWindowId = windowId)
             return null
         }
         val soleConfirmedPassiveSysId = if (passive && pkg == "com.android.systemui" && windowId <= 0) {
@@ -1304,6 +1445,7 @@ class WeChatGuardEngine(
                 },
                 ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
                 eventKind = eventKind,
+                triggerPath = triggerPath,
                 visible = visible,
                 eventWindowId = effectiveEventId,
             )
@@ -1426,6 +1568,7 @@ class WeChatGuardEngine(
                 },
                 ownership = ownership,
                 eventKind = eventKind,
+                triggerPath = triggerPath,
                 visible = visible,
                 eventWindowId = effectiveEventId,
             )
@@ -1498,6 +1641,7 @@ class WeChatGuardEngine(
         singleWeChatWin: VisibleWindowMeta?,
         nowMs: Long,
         visible: List<VisibleWindowMeta> = emptyList(),
+        triggerPath: OcrConsentTriggerPath = OcrConsentTriggerPath.NONE,
     ): GuardDecision? {
         if (!WeChatInAppAccountDetector.isWeChatPackage(rawPkg) ||
             !WeChatInAppAccountDetector.isWeChatPackage(cleanPkg) ||
@@ -1512,6 +1656,7 @@ class WeChatGuardEngine(
             code = "WINDOW_ID_CONFLICT",
             ownership = OcrConsentWindowOwnership.CHANGED_PRIMARY_WINDOW,
             eventKind = OcrConsentEventKind.WINDOW_ID_CONFLICT,
+            triggerPath = triggerPath,
             visible = visible,
             eventWindowId = eventWindowId,
         )
@@ -1548,6 +1693,7 @@ class WeChatGuardEngine(
         observeConsentOverlayLocked(
             rawCleanPkg, activity, windowTitle, windowId, visibleWindows, nowMs,
             projectionControlsPresent = projectionControlsPresent,
+            triggerPath = OcrConsentTriggerPath.FOREGROUND_OR_WINDOW,
         )?.let { return it }
         if (WeChatInAppAccountDetector.isWeChatPackage(rawCleanPkg)) {
             observeReturningWeChatWithClosingConsentLocked(
@@ -1557,6 +1703,7 @@ class WeChatGuardEngine(
                 windowTitle = windowTitle,
                 osWindowUserMatchPrimary = visibleWindows.singleOrNull { isWindowWeChatSignal(it) }?.osWindowUserMatchPrimary,
                 nowMs = nowMs,
+                triggerPath = OcrConsentTriggerPath.FOREGROUND_OR_WINDOW,
             )?.let { return it }
         }
         val trustedProjection = WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(
@@ -1571,11 +1718,12 @@ class WeChatGuardEngine(
             fallbackActivity = activity,
             fallbackWindowId = windowId,
             allowTransientSuspensionDeferral = true,
+            triggerPath = OcrConsentTriggerPath.FOREGROUND_OR_WINDOW,
         )?.let { blocked ->
             return blocked
         }
         if (visibleWindows.isEmpty()) {
-            expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.FOREGROUND_OR_WINDOW, visibleWindows, windowId)
+            expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.FOREGROUND_OR_WINDOW, OcrConsentTriggerPath.FOREGROUND_OR_WINDOW, visibleWindows, windowId)
                 ?.let { return it }
         }
 
@@ -1593,6 +1741,7 @@ class WeChatGuardEngine(
                 singleWeChatWin = singleWeChatWin,
                 nowMs = nowMs,
                 visible = visibleWindows,
+                triggerPath = OcrConsentTriggerPath.FOREGROUND_OR_WINDOW,
             )?.let { blocked ->
                 return blocked
             }
@@ -1623,6 +1772,7 @@ class WeChatGuardEngine(
                     code = if (expired) "EXPIRED" else "FOREGROUND_CHANGED",
                     ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
                     eventKind = OcrConsentEventKind.FOREGROUND_OR_WINDOW,
+                    triggerPath = OcrConsentTriggerPath.FOREGROUND_OR_WINDOW,
                     visible = visibleWindows,
                     eventWindowId = effectiveWindowId,
                 )
@@ -1716,6 +1866,7 @@ class WeChatGuardEngine(
                 code = "ACCOUNT_OR_CHOOSER",
                 ownership = OcrConsentWindowOwnership.CLONE_OR_CHOOSER,
                 eventKind = OcrConsentEventKind.PASSIVE_OBSERVATION,
+                triggerPath = OcrConsentTriggerPath.PASSIVE_PROBE,
                 visible = input.visibleWindows,
                 eventWindowId = input.windowId,
             )
@@ -1724,6 +1875,7 @@ class WeChatGuardEngine(
                 input.pkg, input.activity, input.windowTitle, input.windowId, input.visibleWindows, input.nowMs,
                 passive = true,
                 projectionControlsPresent = projectionControlsPresent,
+                triggerPath = OcrConsentTriggerPath.PASSIVE_PROBE,
             )?.let { return it }
             if (WeChatInAppAccountDetector.isWeChatPackage(input.pkg)) {
                 observeReturningWeChatWithClosingConsentLocked(
@@ -1734,6 +1886,7 @@ class WeChatGuardEngine(
                     osWindowUserMatchPrimary = input.osWindowUserMatchPrimary,
                     nowMs = input.nowMs,
                     passive = true,
+                    triggerPath = OcrConsentTriggerPath.PASSIVE_PROBE,
                 )?.let { return it }
             }
         }
@@ -1745,12 +1898,13 @@ class WeChatGuardEngine(
             fallbackActivity = input.activity,
             fallbackWindowId = input.windowId,
             allowTransientSuspensionDeferral = true,
+            triggerPath = OcrConsentTriggerPath.PASSIVE_PROBE,
         )?.let { blocked ->
             lastObservedNodes = emptyList()
             return blocked
         }
         if (input.visibleWindows.isEmpty()) {
-            expireTransientDeferralIfNeededLocked(input.nowMs, OcrConsentEventKind.PASSIVE_OBSERVATION, input.visibleWindows, input.windowId)
+            expireTransientDeferralIfNeededLocked(input.nowMs, OcrConsentEventKind.PASSIVE_OBSERVATION, OcrConsentTriggerPath.PASSIVE_PROBE, input.visibleWindows, input.windowId)
                 ?.let { blocked ->
                     lastObservedNodes = emptyList()
                     return blocked
@@ -1770,6 +1924,7 @@ class WeChatGuardEngine(
             singleWeChatWin = singleWeChatWin,
             nowMs = input.nowMs,
             visible = input.visibleWindows,
+            triggerPath = OcrConsentTriggerPath.PASSIVE_PROBE,
         )?.let { blocked ->
             return blocked
         }
@@ -1815,6 +1970,7 @@ class WeChatGuardEngine(
                 code = "OTHER_APP",
                 ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
                 eventKind = OcrConsentEventKind.PASSIVE_OBSERVATION,
+                triggerPath = OcrConsentTriggerPath.PASSIVE_PROBE,
                 visible = input.visibleWindows,
                 eventWindowId = effectiveWindowId,
             )
@@ -1839,6 +1995,7 @@ class WeChatGuardEngine(
                     consentWindowOwnership
                 },
                 eventKind = OcrConsentEventKind.PASSIVE_OBSERVATION,
+                triggerPath = OcrConsentTriggerPath.PASSIVE_PROBE,
                 visible = input.visibleWindows,
                 eventWindowId = effectiveWindowId,
             )
@@ -3313,6 +3470,8 @@ class WeChatGuardEngine(
             visibleWindows = input.visibleWindows,
             fallbackPkg = input.pkg,
             nowMs = input.nowMs,
+            fallbackWindowId = input.windowId,
+            triggerPath = OcrConsentTriggerPath.VERIFY_STEP,
         )?.let { blocked ->
             lastObservedNodes = emptyList()
             return ContactVerificationResult(
@@ -4312,11 +4471,13 @@ class WeChatGuardEngine(
         fallbackActivity: String = "",
         fallbackWindowId: Int = -1,
         allowTransientSuspensionDeferral: Boolean = false,
+        triggerPath: OcrConsentTriggerPath = OcrConsentTriggerPath.NONE,
     ): GuardDecision? {
         if (visibleWindows.isEmpty()) return null
         expireTransientDeferralIfNeededLocked(
             nowMs = nowMs,
             eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
+            triggerPath = triggerPath,
             visible = visibleWindows,
             eventWindowId = fallbackWindowId,
         )?.let { return it }
@@ -4325,7 +4486,9 @@ class WeChatGuardEngine(
                 code = "CLONE",
                 ownership = OcrConsentWindowOwnership.CLONE_OR_CHOOSER,
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
+                triggerPath = triggerPath,
                 visible = visibleWindows,
+                eventWindowId = fallbackWindowId,
             )
             invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
@@ -4398,7 +4561,9 @@ class WeChatGuardEngine(
                 code = "UNREADABLE_WINDOW",
                 ownership = OcrConsentWindowOwnership.UNREGISTERED_UNREADABLE,
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
+                triggerPath = triggerPath,
                 visible = visibleWindows,
+                eventWindowId = fallbackWindowId,
             )
             // Single unreadable window may be a legitimate WeChat activity transition;
             // multi-window / WeChat+overlay combinations must terminate active continuity immediately.
@@ -4422,7 +4587,9 @@ class WeChatGuardEngine(
                 code = "MULTIPLE_WINDOWS",
                 ownership = OcrConsentWindowOwnership.MULTIPLE_WECHAT,
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
+                triggerPath = triggerPath,
                 visible = visibleWindows,
+                eventWindowId = fallbackWindowId,
             )
             invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
@@ -4442,7 +4609,9 @@ class WeChatGuardEngine(
                 code = "MULTIPLE_WINDOWS",
                 ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
                 eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
+                triggerPath = triggerPath,
                 visible = visibleWindows,
+                eventWindowId = fallbackWindowId,
             )
             invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()

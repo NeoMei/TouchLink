@@ -1634,6 +1634,10 @@ object WeChatIsolationController {
             if (guardDiag.isNotBlank()) {
                 AgentRuntime.log("LIVE", guardDiag)
             }
+            val attrDiag = engine.formatLiveGuardAttributionDiagnostic()
+            if (attrDiag.isNotBlank()) {
+                AgentRuntime.log("LIVE", attrDiag)
+            }
         }
         AgentRuntime.log(
             "LIVE",
@@ -1690,6 +1694,10 @@ object WeChatIsolationController {
             )
             if (guardDiag.isNotBlank()) {
                 AgentRuntime.log("LIVE", guardDiag)
+            }
+            val attrDiag = engine.formatLiveGuardAttributionDiagnostic()
+            if (attrDiag.isNotBlank()) {
+                AgentRuntime.log("LIVE", attrDiag)
             }
         }
         return res

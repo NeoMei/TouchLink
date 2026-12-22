@@ -1582,4 +1582,136 @@ class WeChatConsentProgressTest {
             liveGuardDiag,
         )
     }
+
+    @Test
+    fun `closing confirmed window with lingering active flag is tolerated only when focused primary wechat returns and unregistered or focused unreadable still fails with pre_stage and trigger attribution`() {
+        val guard = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                boundWechatId = "wxid_cs_primary",
+                subscriptionId = "sub_close_attr",
+                bindingVersion = 2,
+            )
+        )
+        assertTrue(guard.verifyPrimaryFromLocalOcr(observedWechatId = "wxid_cs_primary", windowId = 23, nowMs = 10_000L).allowed)
+        val wechatFocused = VisibleWindowMeta(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            isFocused = true,
+            isActive = true,
+            rootReadable = true,
+        )
+        val sysPicker = VisibleWindowMeta(
+            pkg = "com.android.systemui",
+            windowTitle = "共享一个应用",
+            windowId = 27,
+            isFocused = true,
+            isActive = true,
+            rootReadable = true,
+        )
+
+        fun setupPickerStage(tBase: Long) {
+            guard.beginOcrConsentSuspension(expectedWindowId = 23, nowMs = tBase)
+            assertTrue(guard.confirmAndNoteOcrConsentActivityWindow(windowId = 24, nowMs = tBase + 50L))
+            guard.onForegroundOrWindowChanged(
+                pkg = "com.android.systemui",
+                activity = "com.android.systemui.mediaprojection.appselector.MediaProjectionAppSelectorActivity",
+                windowId = 27,
+                nowMs = tBase + 100L,
+                windowTitle = "共享一个应用",
+                visibleWindows = listOf(sysPicker, wechatFocused.copy(isFocused = false)),
+                projectionControlsPresent = true,
+            )
+            assertEquals(WeChatGuardEngine.OcrConsentTransitionStage.SUSPENDED_SYSTEM_PICKER, guard.lastOcrConsentTransitionStage())
+        }
+
+        // 1) Positive: confirmed AppSelector window 27 closing (rootReadable=false, isFocused=false, lingering isActive=true)
+        // alongside focused readable expected primary WeChat 23 -> safely returns and restores!
+        setupPickerStage(20_000L)
+        val closingSysLingeringActive = VisibleWindowMeta(
+            pkg = "",
+            windowTitle = "",
+            windowId = 27,
+            isFocused = false,
+            isActive = true,
+            rootReadable = false,
+        )
+        val decision = guard.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 23,
+                nowMs = 20_300L,
+                visibleWindows = listOf(closingSysLingeringActive, wechatFocused),
+            )
+        )
+        assertFalse(decision.allowed)
+        assertEquals(WeChatGuardEngine.OcrConsentTransitionStage.SUSPENDED_RETURNING, guard.lastOcrConsentTransitionStage())
+        assertEquals(WeChatGuardEngine.OcrConsentWindowOwnership.PRIMARY_WITH_CLOSING_REGISTERED, guard.lastOcrConsentWindowOwnership())
+        assertTrue(guard.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 20_400L, visibleWindows = listOf(wechatFocused)))
+
+        // 2) Negative A: unregistered unreadable window (id=88) even when isActive=false MUST STILL reject & preserve first failure attribution!
+        setupPickerStage(30_000L)
+        guard.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = ".ui.LauncherUI",
+                windowId = 23,
+                nowMs = 30_250L,
+                visibleWindows = listOf(
+                    VisibleWindowMeta(pkg = "", windowId = 88, isFocused = false, isActive = false, rootReadable = false),
+                    wechatFocused,
+                ),
+            )
+        )
+        // Later restore/cancel/capture failures must NOT overwrite the first PASSIVE_PROBE attribution.
+        assertFalse(guard.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 30_500L, visibleWindows = listOf(wechatFocused)))
+        guard.recordCaptureCheckFailureIfNeeded("AFTER_FAIL", WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE, listOf(wechatFocused), 23)
+        val attrA = guard.lastOcrConsentFailureAttribution()!!
+        assertEquals(WeChatGuardEngine.OcrConsentTransitionStage.SUSPENDED_SYSTEM_PICKER, attrA.preFailureStage)
+        assertEquals(WeChatGuardEngine.OcrConsentTriggerPath.PASSIVE_PROBE, attrA.triggerPath)
+        assertEquals(WeChatGuardEngine.OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT, attrA.eventKind)
+        assertEquals(WeChatGuardEngine.OcrConsentWindowOwnership.UNREGISTERED_UNREADABLE, attrA.ownership)
+        assertEquals("UNREADABLE_WINDOW", attrA.reason)
+        assertTrue(attrA.ownBridgeRegistered)
+        assertEquals(1, attrA.confirmedBridgeCount)
+        assertEquals(1, attrA.confirmedSystemCount)
+        assertTrue(attrA.unreadableUnregistered)
+        assertTrue(attrA.hasReadablePrimaryWechat)
+        assertTrue(attrA.primaryWechatFocusedOrActive)
+
+        val liveAttrLog = guard.formatLiveGuardAttributionDiagnostic()
+        assertTrue(liveAttrLog, liveAttrLog.contains("LIVE_GUARD_ATTR "))
+        assertTrue(liveAttrLog, liveAttrLog.contains("pre_stage=SUSPENDED_SYSTEM_PICKER"))
+        assertTrue(liveAttrLog, liveAttrLog.contains("confirmed_win=true"))
+        assertTrue(liveAttrLog, liveAttrLog.contains("own_reg=true"))
+        assertTrue(liveAttrLog, liveAttrLog.contains("prim_vis=true"))
+        assertTrue(liveAttrLog, liveAttrLog.contains("prim_focus=true"))
+        assertTrue(liveAttrLog, liveAttrLog.contains("first_fail=UNREADABLE_WINDOW"))
+        assertTrue(liveAttrLog, liveAttrLog.contains("trigger=PASSIVE_PROBE"))
+        assertEquals("", guard.formatLiveGuardAttributionDiagnostic(debugEnabled = false))
+        for (secret in listOf("23", "24", "27", "88", "wxid", "com.", "sub_close")) {
+            assertFalse("leaked $secret in $liveAttrLog", liveAttrLog.contains(secret))
+        }
+
+        // 3) Negative B: confirmed window 27 holding isFocused=true while unreadable MUST STILL reject!
+        setupPickerStage(40_000L)
+        guard.onForegroundOrWindowChanged(
+            pkg = WECHAT_PACKAGE,
+            activity = ".ui.LauncherUI",
+            windowId = 23,
+            nowMs = 40_250L,
+            visibleWindows = listOf(
+                VisibleWindowMeta(pkg = "", windowId = 27, isFocused = true, isActive = true, rootReadable = false),
+                wechatFocused.copy(isFocused = false, isActive = false),
+            ),
+        )
+        assertFalse(guard.hasActiveOcrConsentSuspension(40_300L))
+        val attrB = guard.lastOcrConsentFailureAttribution()!!
+        assertEquals(WeChatGuardEngine.OcrConsentTriggerPath.FOREGROUND_OR_WINDOW, attrB.triggerPath)
+        assertTrue(attrB.unreadableHasFocusOrActive)
+        assertTrue(attrB.unreadableMatchesConfirmedSystem)
+        assertFalse(attrB.unreadableUnregistered)
+        assertFalse(attrB.primaryWechatFocusedOrActive)
+    }
 }
