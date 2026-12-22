@@ -293,16 +293,25 @@ class RpcDispatcher(
         val maxDim = params.optInt("screenshot_max_dim", 1440).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
         val maskPwd = params.optBoolean("mask_passwords", true)
-        val preCaptureEpoch = if (includeTree &&
-            params.optString("purpose", "").trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE
-        ) {
+        val purpose = params.optString("purpose", "").trim()
+        val preCaptureEpoch = if (includeTree && purpose == OBSERVE_PURPOSE_UNREAD_RECONCILE) {
             AgentRuntime.captureUnreadReconcileBindingEpoch()
         } else {
             null
         }
-        val obs = observer.collectDetailed(includeTree, includeScreenshot, quality, maxNodes, maskPwd, maxDim, somOverlay)
+        val obs = observer.collectDetailedForPurpose(
+            includeTree = includeTree,
+            includeScreenshot = includeScreenshot,
+            screenshotQuality = quality,
+            maxNodes = maxNodes,
+            maskPasswords = maskPwd,
+            screenshotMaxDim = maxDim,
+            somOverlay = somOverlay,
+            purpose = purpose,
+            expectedBindingEpoch = preCaptureEpoch,
+        )
         recordUnreadReconcileIfRequested(params, obs, includeTree, expectedBindingEpoch = preCaptureEpoch)
-        return buildObserveRpcResult(obs, includeTree)
+        return buildObserveRpcResult(obs, includeTree, purpose = purpose)
     }
 
     internal fun recordUnreadReconcileIfRequested(
@@ -326,6 +335,7 @@ class RpcDispatcher(
         obs: CollectedObservation,
         includeTree: Boolean,
         debugEnabled: Boolean = BuildConfig.DEBUG,
+        purpose: String = "",
     ): JSONObject {
         val result = JSONObject().put("ok", true).put("observation", obs.envelope)
         if (BuildConfig.DEBUG && debugEnabled && includeTree) {
@@ -339,6 +349,12 @@ class RpcDispatcher(
             if (!diag.isNullOrBlank()) {
                 AgentRuntime.log("OBS_DIAG", diag)
             }
+        }
+        if (BuildConfig.DEBUG && debugEnabled &&
+            (purpose.trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE || obs.cacheRereadDiag?.purposeReconcile == true) &&
+            obs.cacheRereadDiagnostic.isNotBlank()
+        ) {
+            AgentRuntime.log("OBS_CACHE", obs.cacheRereadDiagnostic)
         }
         return result
     }
