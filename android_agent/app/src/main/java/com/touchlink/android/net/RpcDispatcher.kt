@@ -301,15 +301,17 @@ class RpcDispatcher(
         debugEnabled: Boolean = BuildConfig.DEBUG,
     ): JSONObject {
         val result = JSONObject().put("ok", true).put("observation", obs.envelope)
-        val rpcCount = result.optJSONObject("observation")?.optJSONArray("nodes")?.length() ?: 0
-        val diag = resolveObserveRpcDiagnostic(
-            obs = obs,
-            includeTree = includeTree,
-            rpcNodeCount = rpcCount,
-            debugEnabled = debugEnabled,
-        )
-        if (!diag.isNullOrBlank()) {
-            AgentRuntime.log("OBS_DIAG", diag)
+        if (BuildConfig.DEBUG && debugEnabled && includeTree) {
+            val rpcCount = result.optJSONObject("observation")?.optJSONArray("nodes")?.length() ?: 0
+            val diag = resolveObserveRpcDiagnostic(
+                obs = obs,
+                includeTree = includeTree,
+                rpcNodeCount = rpcCount,
+                debugEnabled = true,
+            )
+            if (!diag.isNullOrBlank()) {
+                AgentRuntime.log("OBS_DIAG", diag)
+            }
         }
         return result
     }
