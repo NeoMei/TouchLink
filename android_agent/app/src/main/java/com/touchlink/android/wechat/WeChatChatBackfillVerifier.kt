@@ -1158,6 +1158,9 @@ object WeChatChatBackfillVerifier {
     internal fun isVerifiedSectionTimeTextForMediaBypass(b: OcrLineBlock): Boolean =
         hasCorroboratedTextConfidence(b) && TIME_BAR_REGEX.matches(b.text.trim())
 
+    internal fun isTimeBarTextForSampling(rawText: String): Boolean =
+        TIME_BAR_REGEX.matches(rawText.trim())
+
     internal fun sha256TextForMediaBoundary(rawText: String): String {
         val clean = rawText.trim().replace(Regex("\\s+"), " ")
         val digest = MessageDigest.getInstance("SHA-256").digest(clean.toByteArray(Charsets.UTF_8))
@@ -6031,10 +6034,10 @@ object WeChatChatBackfillVerifier {
             val txt = blk.text.trim()
             val b = blk.boundsNorm
             val inMessageBand = isBoundsInMessageBand(b)
-            val side = classifySide(b)
+            val side = classifyBoxOrContainerSide(b, blk.hasBubbleContainerProof, blk.bubbleBoundsNorm)
             val prev = clustered.lastOrNull()
             if (inMessageBand && prev != null && (side == ChatBubbleSide.LEFT_INBOUND || side == ChatBubbleSide.RIGHT_SELF)) {
-                val prevSide = classifySide(prev.bounds)
+                val prevSide = classifyBoxOrContainerSide(prev.bounds, prev.hasBubbleContainerProof, prev.bubbleBoundsNorm)
                 if (isBoundsInMessageBand(prev.bounds) &&
                     prevSide == side &&
                     isMergeableChatText(prev, effectiveChromeMaxBubbleY, measuredInputBarTopNorm) &&
@@ -6049,7 +6052,12 @@ object WeChatChatBackfillVerifier {
                     val rightDiff = abs(b[2] - prev.bounds[2])
                     val alignedInsideBubble = leftDiff <= 45 || (side == ChatBubbleSide.RIGHT_SELF && rightDiff <= 45)
                     val sameContainer = hasMatchingBubbleContainer(prev, blk)
-                    if (sameContainer && gapY in -8..maxContainerGap && alignedInsideBubble) {
+                    val cardSpanWidth = prev.bubbleBoundsNorm?.takeIf { it.size == 4 }?.let { it[2] - it[0] } ?: 0
+                    val provenCardMerge = sameContainer &&
+                        cardSpanWidth >= 160 &&
+                        b[1] >= prev.bounds[1] - 4 &&
+                        gapY <= maxOf(maxContainerGap, 48)
+                    if ((sameContainer && gapY in -8..maxContainerGap && alignedInsideBubble) || provenCardMerge) {
                         prev.bounds[0] = minOf(prev.bounds[0], b[0])
                         prev.bounds[1] = minOf(prev.bounds[1], b[1])
                         prev.bounds[2] = maxOf(prev.bounds[2], b[2])
@@ -6097,6 +6105,38 @@ object WeChatChatBackfillVerifier {
             boxes = clustered,
             hasUncertainInboundBoundary = uncertainInboundBoundary,
         )
+    }
+
+    private fun classifyProvenContainerSide(containerBounds: IntArray): ChatBubbleSide {
+        val x1 = containerBounds[0].coerceIn(0, 1000)
+        val x2 = containerBounds[2].coerceIn(0, 1000)
+        val ml = x1
+        val mr = 1000 - x2
+        if (ml <= 235 && mr >= ml + 45 && x2 <= 855) return ChatBubbleSide.LEFT_INBOUND
+        if (mr <= 235 && ml >= mr + 45 && x1 >= 145) return ChatBubbleSide.RIGHT_SELF
+        if (x2 - x1 >= 600) {
+            if (ml <= 190 && mr >= 170 && mr >= ml + 24 && x2 <= 855) return ChatBubbleSide.LEFT_INBOUND
+            if (mr <= 190 && ml >= 170 && ml >= mr + 24 && x1 >= 145) return ChatBubbleSide.RIGHT_SELF
+        }
+        return classifySide(containerBounds)
+    }
+
+    internal fun classifyBoxOrContainerSide(
+        bounds: IntArray,
+        hasBubbleContainerProof: Boolean,
+        bubbleBoundsNorm: IntArray?,
+    ): ChatBubbleSide {
+        val raw = classifySide(bounds)
+        if (raw == ChatBubbleSide.LEFT_INBOUND || raw == ChatBubbleSide.RIGHT_SELF) return raw
+        if (hasBubbleContainerProof && bubbleBoundsNorm != null && bubbleBoundsNorm.size == 4 && bounds.size == 4) {
+            if (bounds[0] >= bubbleBoundsNorm[0] - 8 && bounds[2] <= bubbleBoundsNorm[2] + 8) {
+                val containerSide = classifyProvenContainerSide(bubbleBoundsNorm)
+                if (containerSide == ChatBubbleSide.LEFT_INBOUND || containerSide == ChatBubbleSide.RIGHT_SELF) {
+                    return containerSide
+                }
+            }
+        }
+        return raw
     }
 
     private fun classifySide(bounds: IntArray): ChatBubbleSide {
@@ -6251,8 +6291,8 @@ object WeChatChatBackfillVerifier {
             val txt = box.text.trim()
             if (txt.isEmpty()) continue
 
-            val side = classifySide(box.bounds)
-            if (side == ChatBubbleSide.CENTER_SYSTEM && !isBubbleStructureBox(box) && TIME_BAR_REGEX.matches(txt)) {
+            val rawSide = classifySide(box.bounds)
+            if (rawSide == ChatBubbleSide.CENTER_SYSTEM && !isBubbleStructureBox(box) && TIME_BAR_REGEX.matches(txt)) {
                 if (!box.isHighConfidenceText) {
                     hasUncertainNoticeOrBubble = true
                     if (uncertainNoticeDetail == PrivateChatUncertainDetail.NONE) {
@@ -6288,7 +6328,7 @@ object WeChatChatBackfillVerifier {
                 continue
             }
 
-            if (isCenteredSystemNoticeBox(box, side)) {
+            if (isCenteredSystemNoticeBox(box, rawSide)) {
                 parsedItems.add(
                     ParsedChatItem(
                         text = txt,
@@ -6303,6 +6343,8 @@ object WeChatChatBackfillVerifier {
                 )
                 continue
             }
+
+            val side = classifyBoxOrContainerSide(box.bounds, box.hasBubbleContainerProof, box.bubbleBoundsNorm)
 
             if (side == ChatBubbleSide.RIGHT_SELF) {
                 val normText = txt.replace(Regex("\\s+"), " ").trim()
