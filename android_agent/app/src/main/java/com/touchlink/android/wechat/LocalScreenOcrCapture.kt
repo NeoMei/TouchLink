@@ -2707,6 +2707,7 @@ object LocalScreenOcrCapture {
             val avatarNorm: IntArray,
             val mediaNorm: IntArray,
             val avatarTextureOcrBlock: OcrLineBlock? = null,
+            val avatarSilhouetteProof: AvatarSilhouetteProof? = null,
         )
 
         val validCandidates = ArrayList<ValidCandidate>()
@@ -3133,15 +3134,286 @@ object LocalScreenOcrCapture {
                 continue // >= ~39% of 36 samples
             }
 
-            // Only after pixels prove an independent, complete avatar may a single strictly-inset very short text token
-            // inside it be treated as avatar texture; all other collisions are classified and rejected.
+            // Evaluate proportional rounded-avatar silhouette proof (independent of device resolution):
+            // clean outer ring + 4 continuous edges + 4 rounded corners + sufficient multi-tone interior info.
+            fun evaluateRoundedAvatarSilhouette(ocrPxBounds: IntArray?): AvatarSilhouetteProof? {
+                val minSide = minOf(aW, aH)
+                val maxSide = maxOf(aW, aH)
+                val gapPx = refinedLeft - aRight - 1
+                val topOffsetDiffPx = abs(aTop - refinedTop)
+                if (minSide < 36 ||
+                    abs(aW - aH) > max(4, (maxSide * 10) / 100) ||
+                    mH < (aH * 12) / 10 ||
+                    topOffsetDiffPx > max(4, (aH * 10) / 100) ||
+                    gapPx < max(8, widthPx / 100)
+                ) {
+                    return null
+                }
+
+                val ringPx = max(4, minOf(8, minSide / 16))
+                if (aLeft - ringPx < 2 ||
+                    aTop - ringPx < 2 ||
+                    aRight + ringPx >= refinedLeft - 1 ||
+                    aBottom + ringPx >= heightPx - 2
+                ) {
+                    return null
+                }
+
+                var d1Total = 0
+                var d1NonCanvas = 0
+                for (x in (aLeft - 1)..(aRight + 1)) {
+                    d1Total += 2
+                    if (!isCanvas(pixelReader(x, aTop - 1))) d1NonCanvas++
+                    if (!isCanvas(pixelReader(x, aBottom + 1))) d1NonCanvas++
+                }
+                for (y in aTop..aBottom) {
+                    d1Total += 2
+                    if (!isCanvas(pixelReader(aLeft - 1, y))) d1NonCanvas++
+                    if (!isCanvas(pixelReader(aRight + 1, y))) d1NonCanvas++
+                }
+                if (d1Total == 0 || d1NonCanvas * 10 > d1Total) {
+                    return null
+                }
+
+                var outerRingHits = 0
+                var hasPrevHit = false
+                var prevHitX = 0
+                var prevHitY = 0
+                for (y in (aTop - ringPx)..(aBottom + ringPx)) {
+                    for (x in (aLeft - ringPx)..(aRight + ringPx)) {
+                        if (x in (aLeft - 1)..(aRight + 1) && y in (aTop - 1)..(aBottom + 1)) continue
+                        if (!isCanvas(pixelReader(x, y))) {
+                            outerRingHits++
+                            if (outerRingHits > 1 || (hasPrevHit && abs(x - prevHitX) <= 2 && abs(y - prevHitY) <= 2)) {
+                                return null
+                            }
+                            hasPrevHit = true
+                            prevHitX = x
+                            prevHitY = y
+                        }
+                    }
+                }
+
+                val trimX = (aW * 15) / 100
+                val trimY = (aH * 15) / 100
+                fun checkEdgeContinuityPct(
+                    count: Int,
+                    outerAt: (Int) -> Boolean,
+                    inwardAt: (Int) -> Boolean,
+                ): Int {
+                    if (count <= 0) return -1
+                    var outerHits = 0
+                    var bandHits = 0
+                    var curGap = 0
+                    var maxGap = 0
+                    val maxAllowedGap = max(2, count / 25)
+                    for (i in 0 until count) {
+                        val o = outerAt(i)
+                        val b = o || inwardAt(i)
+                        if (o) outerHits++
+                        if (b) {
+                            bandHits++
+                            curGap = 0
+                        } else {
+                            curGap++
+                            if (curGap > maxGap) maxGap = curGap
+                        }
+                    }
+                    val outerPct = (outerHits * 100) / count
+                    val bandPct = (bandHits * 100) / count
+                    return if (outerPct >= 75 && bandPct >= 90 && maxGap <= maxAllowedGap) outerPct else -1
+                }
+
+                val hCount = (aRight - trimX) - (aLeft + trimX) + 1
+                val vCount = (aBottom - trimY) - (aTop + trimY) + 1
+                val topEdgePct = checkEdgeContinuityPct(
+                    hCount,
+                    { i -> !isCanvas(pixelReader(aLeft + trimX + i, aTop)) },
+                    { i -> !isCanvas(pixelReader(aLeft + trimX + i, aTop + 1)) },
+                )
+                val botEdgePct = checkEdgeContinuityPct(
+                    hCount,
+                    { i -> !isCanvas(pixelReader(aLeft + trimX + i, aBottom)) },
+                    { i -> !isCanvas(pixelReader(aLeft + trimX + i, aBottom - 1)) },
+                )
+                val leftEdgePct = checkEdgeContinuityPct(
+                    vCount,
+                    { i -> !isCanvas(pixelReader(aLeft, aTop + trimY + i)) },
+                    { i -> !isCanvas(pixelReader(aLeft + 1, aTop + trimY + i)) },
+                )
+                val rightEdgePct = checkEdgeContinuityPct(
+                    vCount,
+                    { i -> !isCanvas(pixelReader(aRight, aTop + trimY + i)) },
+                    { i -> !isCanvas(pixelReader(aRight - 1, aTop + trimY + i)) },
+                )
+                if (topEdgePct < 0 || botEdgePct < 0 || leftEdgePct < 0 || rightEdgePct < 0) {
+                    return null
+                }
+                val minEdgeFgPct = minOf(topEdgePct, botEdgePct, leftEdgePct, rightEdgePct)
+
+                val cOuter = max(2, (minSide * 2) / 100)
+                val cMid = max(cOuter + 2, (minSide * 5 + 50) / 100)
+                val cInner = max(cMid + 3, (minSide * 9 + 50) / 100)
+                fun cornerFgCount(cornerIdx: Int, k: Int): Int {
+                    val x0 = if (cornerIdx == 0 || cornerIdx == 2) aLeft else (aRight - k + 1)
+                    val y0 = if (cornerIdx == 0 || cornerIdx == 1) aTop else (aBottom - k + 1)
+                    var fg = 0
+                    for (dy in 0 until k) {
+                        for (dx in 0 until k) {
+                            if (!isCanvas(pixelReader(x0 + dx, y0 + dy))) fg++
+                        }
+                    }
+                    return fg
+                }
+                var maxOuterCornerFgCount = 0
+                var maxMidCornerFgPct = 0
+                var minInnerCornerFgPct = 100
+                var maxInnerCornerFgPct = 0
+                val midArea = cMid * cMid
+                val innerArea = cInner * cInner
+                for (c in 0 until 4) {
+                    val outerFg = cornerFgCount(c, cOuter)
+                    if (outerFg > 0) return null
+                    maxOuterCornerFgCount = maxOf(maxOuterCornerFgCount, outerFg)
+                    val midPct = (cornerFgCount(c, cMid) * 100) / midArea
+                    if (midPct > 25) return null
+                    maxMidCornerFgPct = maxOf(maxMidCornerFgPct, midPct)
+                    val innerPct = (cornerFgCount(c, cInner) * 100) / innerArea
+                    if (innerPct !in 35..85 || innerPct - midPct < 25) return null
+                    minInnerCornerFgPct = minOf(minInnerCornerFgPct, innerPct)
+                    maxInnerCornerFgPct = maxOf(maxInnerCornerFgPct, innerPct)
+                }
+                if (maxInnerCornerFgPct - minInnerCornerFgPct > 25) {
+                    return null
+                }
+
+                val insetPadX = max(4, aW / 12)
+                val insetPadY = max(4, aH / 12)
+                val inL = (aLeft + insetPadX).coerceAtMost(aRight)
+                val inR = (aRight - insetPadX).coerceAtLeast(inL)
+                val inT = (aTop + insetPadY).coerceAtMost(aBottom)
+                val inB = (aBottom - insetPadY).coerceAtLeast(inT)
+                val inW = (inR - inL).coerceAtLeast(1)
+                val inH = (inB - inT).coerceAtLeast(1)
+
+                var intTotal = 0
+                var intFg = 0
+                var outTotal = 0
+                var outFg = 0
+                val clusterCenters = ArrayList<Int>(8)
+                val clusterCounts = ArrayList<Int>(8)
+                var minR = 255
+                var maxR = 0
+                var minG = 255
+                var maxG = 0
+                var minB = 255
+                var maxB = 0
+                var minLuma = 255
+                var maxLuma = 0
+
+                for (iy in 0 until 8) {
+                    val py = inT + (inH * iy) / 7
+                    for (ix in 0 until 8) {
+                        val px = inL + (inW * ix) / 7
+                        val rgb = pixelReader(px, py)
+                        val isFg = !isCanvas(rgb)
+                        intTotal++
+                        if (isFg) intFg++
+                        val insideOcr = ocrPxBounds != null &&
+                            px in (ocrPxBounds[0] - 1)..(ocrPxBounds[2] + 1) &&
+                            py in (ocrPxBounds[1] - 1)..(ocrPxBounds[3] + 1)
+                        if (!insideOcr) {
+                            outTotal++
+                            if (isFg) {
+                                outFg++
+                                val r = (rgb shr 16) and 0xFF
+                                val g = (rgb shr 8) and 0xFF
+                                val b = rgb and 0xFF
+                                minR = minOf(minR, r)
+                                maxR = maxOf(maxR, r)
+                                minG = minOf(minG, g)
+                                maxG = maxOf(maxG, g)
+                                minB = minOf(minB, b)
+                                maxB = maxOf(maxB, b)
+                                val luma = rgbLuma(rgb)
+                                minLuma = minOf(minLuma, luma)
+                                maxLuma = maxOf(maxLuma, luma)
+                                var matchedIdx = -1
+                                for (ci in clusterCenters.indices) {
+                                    if (rgbDist(rgb, clusterCenters[ci]) <= 24) {
+                                        matchedIdx = ci
+                                        break
+                                    }
+                                }
+                                if (matchedIdx >= 0) {
+                                    clusterCounts[matchedIdx] = clusterCounts[matchedIdx] + 1
+                                } else if (clusterCenters.size < 16) {
+                                    clusterCenters.add(rgb)
+                                    clusterCounts.add(1)
+                                }
+                            }
+                        }
+                    }
+                }
+                val interiorNonCanvasPct = if (intTotal > 0) (intFg * 100) / intTotal else 0
+                val outsideOcrNonCanvasPct = if (outTotal > 0) (outFg * 100) / outTotal else 0
+                val significantClusters = clusterCounts.count { it >= 2 }
+                val colorSpan = if (outFg > 0) (maxR - minR) + (maxG - minG) + (maxB - minB) else 0
+                val lumaSpread = if (outFg > 0) maxLuma - minLuma else 0
+                if (interiorNonCanvasPct < 75 ||
+                    outTotal < 12 ||
+                    outsideOcrNonCanvasPct < 70 ||
+                    significantClusters < 2 ||
+                    (colorSpan < 28 && lumaSpread < 18)
+                ) {
+                    return null
+                }
+
+                return AvatarSilhouetteProof(
+                    avatarWidthPx = aW,
+                    avatarHeightPx = aH,
+                    mediaHeightPx = mH,
+                    topOffsetDiffPx = topOffsetDiffPx,
+                    avatarMediaGapPx = gapPx,
+                    minEdgeFgPct = minEdgeFgPct,
+                    maxOuterCornerFgCount = maxOuterCornerFgCount,
+                    maxMidCornerFgPct = maxMidCornerFgPct,
+                    minInnerCornerFgPct = minInnerCornerFgPct,
+                    maxInnerCornerFgPct = maxInnerCornerFgPct,
+                    outerRingClean = true,
+                    interiorNonCanvasPct = interiorNonCanvasPct,
+                    outsideOcrNonCanvasPct = outsideOcrNonCanvasPct,
+                    interiorColorClusterCount = significantClusters,
+                    interiorColorSpan = colorSpan,
+                    interiorLumaSpread = lumaSpread,
+                )
+            }
+
+            fun mapAvatarOcrRejectReason(kind: WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind): MediaProbeRejectReason = when (kind) {
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.RISK -> MediaProbeRejectReason.AVATAR_OCR_RISK
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.BUBBLE_EVIDENCE -> MediaProbeRejectReason.AVATAR_OCR_OVERLAP
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.OUTER_TOUCH -> MediaProbeRejectReason.AVATAR_OCR_OUTER_TOUCH
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.INNER_NO_SILHOUETTE -> MediaProbeRejectReason.AVATAR_OCR_INNER_NO_SILHOUETTE
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.CROSS_OUT -> MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.LONG_TEXT -> MediaProbeRejectReason.AVATAR_OCR_LONG_TEXT
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.EDGE_OVERSIZE -> MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.LARGE_BOX -> MediaProbeRejectReason.AVATAR_OCR_LARGE_BOX
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.SILHOUETTE_LARGE_BOX -> MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LARGE_BOX
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.INTERNAL -> MediaProbeRejectReason.AVATAR_OCR_INTERNAL
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE -> MediaProbeRejectReason.NONE
+            }
+
+            // Only after pixels prove an independent, complete avatar may a single very short text token inside it
+            // (strictly inset, or touching inner edge/rounding on a proven rounded-avatar silhouette) be treated as avatar texture;
+            // all other collisions are classified and rejected.
             val avatarCollidingBlocks = overlappingMessageOcrBlocks(avatarNorm, padNorm = 4)
             var avatarTextureOcrBlock: OcrLineBlock? = null
+            var candidateSilhouetteProof: AvatarSilhouetteProof? = null
             if (avatarCollidingBlocks.isNotEmpty()) {
-                val classifications = avatarCollidingBlocks.map { blk ->
-                    blk to WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(blk, avatarNorm)
+                val quickClassifications = avatarCollidingBlocks.map { blk ->
+                    blk to WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(blk, avatarNorm, allowSilhouetteEdgeTouch = false)
                 }
-                if (classifications.any { it.second == WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.RISK }) {
+                if (quickClassifications.any { it.second == WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.RISK }) {
                     recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_RISK)
                     continue
                 }
@@ -3149,43 +3421,69 @@ object LocalScreenOcrCapture {
                     recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_MULTIPLE)
                     continue
                 }
-                val (blk, sharedReject) = classifications[0]
-                if (sharedReject != WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE) {
-                    val reason = when (sharedReject) {
-                        WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.RISK -> MediaProbeRejectReason.AVATAR_OCR_RISK
-                        WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.BUBBLE_EVIDENCE -> MediaProbeRejectReason.AVATAR_OCR_OVERLAP
-                        WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.EDGE_TOUCH -> MediaProbeRejectReason.AVATAR_OCR_EDGE_TOUCH
-                        WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.CROSS_OUT -> MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT
-                        WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.INTERNAL -> MediaProbeRejectReason.AVATAR_OCR_INTERNAL
-                        WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE -> MediaProbeRejectReason.NONE
-                    }
-                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, reason)
+                val blk = avatarCollidingBlocks[0]
+                val ob = blk.boundsNorm
+                if (ob.size != 4 || ob[2] <= ob[0] || ob[3] <= ob[1]) {
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_INTERNAL)
                     continue
                 }
-                val ob = blk.boundsNorm
                 val obPxL = fromNormX(ob[0])
                 val obPxT = fromNormY(ob[1])
                 val obPxR = fromNormX(ob[2])
                 val obPxB = fromNormY(ob[3])
-                val minPxInsetX = max(2, aW / 30)
-                val minPxInsetY = max(2, aH / 30)
-                if (obPxL < aLeft + minPxInsetX ||
-                    obPxR > (aRight + 1) - minPxInsetX ||
-                    obPxT < aTop + minPxInsetY ||
-                    obPxB > (aBottom + 1) - minPxInsetY
-                ) {
-                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_EDGE_TOUCH)
+                candidateSilhouetteProof = evaluateRoundedAvatarSilhouette(intArrayOf(obPxL, obPxT, obPxR, obPxB))
+                val allowSilhouette = candidateSilhouetteProof != null
+                val sharedReject = WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(
+                    blk = blk,
+                    avatarNorm = avatarNorm,
+                    allowSilhouetteEdgeTouch = allowSilhouette,
+                )
+                if (sharedReject != WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE) {
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, mapAvatarOcrRejectReason(sharedReject))
                     continue
                 }
+
                 val obPxW = (obPxR - obPxL).coerceAtLeast(1)
                 val obPxH = (obPxB - obPxT).coerceAtLeast(1)
-                if (obPxW * 100 > aW * 65 ||
+                val isPxOversize = obPxW * 100 > aW * 65 ||
                     obPxH * 100 > aH * 50 ||
                     (obPxW * obPxH) * 100 > (aW * aH) * 28
-                ) {
-                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_INTERNAL)
-                    continue
+                if (!allowSilhouette) {
+                    val minPxInsetX = max(2, aW / 30)
+                    val minPxInsetY = max(2, aH / 30)
+                    val pxTouchesEdge = obPxL < aLeft + minPxInsetX ||
+                        obPxR > (aRight + 1) - minPxInsetX ||
+                        obPxT < aTop + minPxInsetY ||
+                        obPxB > (aBottom + 1) - minPxInsetY
+                    if (isPxOversize) {
+                        recordCandidateReject(
+                            14,
+                            MediaProbeStage.AVATAR_OCR_OVERLAP,
+                            if (pxTouchesEdge) MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE else MediaProbeRejectReason.AVATAR_OCR_LARGE_BOX,
+                        )
+                        continue
+                    }
+                    if (pxTouchesEdge) {
+                        recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_INNER_NO_SILHOUETTE)
+                        continue
+                    }
+                } else {
+                    val roundTolPxX = max(2, (widthPx + 999) / 1000 + 1)
+                    val roundTolPxY = max(2, (heightPx + 999) / 1000 + 1)
+                    if (obPxL < aLeft - roundTolPxX ||
+                        obPxR > (aRight + 1) + roundTolPxX ||
+                        obPxT < aTop - roundTolPxY ||
+                        obPxB > (aBottom + 1) + roundTolPxY
+                    ) {
+                        recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
+                        continue
+                    }
+                    if (isPxOversize) {
+                        recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LARGE_BOX)
+                        continue
+                    }
                 }
+
                 var outsideOcrTotal = 0
                 var outsideOcrNonCanvas = 0
                 for (iy in 0 until 6) {
@@ -3197,11 +3495,15 @@ object LocalScreenOcrCapture {
                         if (!isCanvas(pixelReader(px, py))) outsideOcrNonCanvas++
                     }
                 }
-                if (outsideOcrTotal == 0 || outsideOcrNonCanvas < max(10, (outsideOcrTotal * 35) / 100)) {
+                val minOutsidePct = if (allowSilhouette) 65 else 35
+                val minOutsideHits = if (allowSilhouette) 12 else 10
+                if (outsideOcrTotal == 0 || outsideOcrNonCanvas < max(minOutsideHits, (outsideOcrTotal * minOutsidePct) / 100)) {
                     recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
                     continue
                 }
                 avatarTextureOcrBlock = blk
+            } else {
+                candidateSilhouetteProof = evaluateRoundedAvatarSilhouette(null)
             }
 
             validCandidates.add(
@@ -3211,6 +3513,7 @@ object LocalScreenOcrCapture {
                     avatarNorm = avatarNorm,
                     mediaNorm = mediaNorm,
                     avatarTextureOcrBlock = avatarTextureOcrBlock,
+                    avatarSilhouetteProof = candidateSilhouetteProof,
                 )
             )
         }
@@ -4180,6 +4483,7 @@ object LocalScreenOcrCapture {
             ignoredAvatarTextureOcrTextHash = ignoredAvatarOcrBlk?.let {
                 WeChatChatBackfillVerifier.sha256TextForMediaBoundary(it.text)
             } ?: "",
+            avatarSilhouetteProof = unique.avatarSilhouetteProof,
         ) to finalProbe
     }
 }

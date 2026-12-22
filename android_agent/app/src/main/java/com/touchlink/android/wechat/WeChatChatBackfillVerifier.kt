@@ -50,7 +50,13 @@ enum class MediaProbeRejectReason {
     AVATAR_SHAPE_OR_ALIGN,
     AVATAR_OCR_OVERLAP,
     AVATAR_OCR_EDGE_TOUCH,
+    AVATAR_OCR_OUTER_TOUCH,
+    AVATAR_OCR_INNER_NO_SILHOUETTE,
     AVATAR_OCR_CROSS_OUT,
+    AVATAR_OCR_LONG_TEXT,
+    AVATAR_OCR_EDGE_OVERSIZE,
+    AVATAR_OCR_LARGE_BOX,
+    AVATAR_OCR_SILHOUETTE_LARGE_BOX,
     AVATAR_OCR_INTERNAL,
     AVATAR_OCR_RISK,
     AVATAR_OCR_MULTIPLE,
@@ -134,6 +140,25 @@ data class TrailingHistoryRowObservation(
     val strokeDensityPct: Int,
 )
 
+data class AvatarSilhouetteProof(
+    val avatarWidthPx: Int,
+    val avatarHeightPx: Int,
+    val mediaHeightPx: Int,
+    val topOffsetDiffPx: Int,
+    val avatarMediaGapPx: Int,
+    val minEdgeFgPct: Int,
+    val maxOuterCornerFgCount: Int,
+    val maxMidCornerFgPct: Int,
+    val minInnerCornerFgPct: Int,
+    val maxInnerCornerFgPct: Int,
+    val outerRingClean: Boolean,
+    val interiorNonCanvasPct: Int,
+    val outsideOcrNonCanvasPct: Int,
+    val interiorColorClusterCount: Int,
+    val interiorColorSpan: Int,
+    val interiorLumaSpread: Int,
+)
+
 data class HistoryMediaBoundaryObservation(
     val status: HistoryMediaBoundaryStatus,
     val candidateCount: Int,
@@ -155,7 +180,59 @@ data class HistoryMediaBoundaryObservation(
     internal val baselineProbe: HistoryMediaBaselineProbe? = null,
     internal val ignoredAvatarTextureOcrBoundsNorm: IntArray? = null,
     internal val ignoredAvatarTextureOcrTextHash: String = "",
-)
+    internal val avatarSilhouetteProof: AvatarSilhouetteProof? = null,
+) {
+    internal fun hasValidRoundedAvatarSilhouetteProof(): Boolean {
+        if (status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
+            candidateCount != 1 ||
+            !hasInputBarStructure ||
+            !hasNeutralBottomWhitespace ||
+            hasUnexplainedContentBelowMedia ||
+            frameWidthPx < 200 ||
+            frameHeightPx < 300 ||
+            avatarBoundsNorm.size != 4 ||
+            mediaBoundsNorm.size != 4 ||
+            avatarInnerSamples.size < 36 ||
+            mediaInnerSamples.size < 64
+        ) {
+            return false
+        }
+        if (avatarBoundsNorm[0] !in 8..95 ||
+            avatarBoundsNorm[2] > 210 ||
+            mediaBoundsNorm[0] !in 105..265 ||
+            mediaBoundsNorm[2] > 780 ||
+            avatarBoundsNorm[2] >= mediaBoundsNorm[0]
+        ) {
+            return false
+        }
+        if (avatarInnerSamples.take(36).distinct().size < 2) {
+            return false
+        }
+        val proof = avatarSilhouetteProof ?: return false
+        val minSide = minOf(proof.avatarWidthPx, proof.avatarHeightPx)
+        val maxSide = maxOf(proof.avatarWidthPx, proof.avatarHeightPx)
+        if (minSide < 36 ||
+            abs(proof.avatarWidthPx - proof.avatarHeightPx) > maxOf(4, (maxSide * 10) / 100) ||
+            proof.mediaHeightPx < (proof.avatarHeightPx * 12) / 10 ||
+            proof.topOffsetDiffPx > maxOf(4, (proof.avatarHeightPx * 10) / 100) ||
+            proof.avatarMediaGapPx < maxOf(8, frameWidthPx / 100)
+        ) {
+            return false
+        }
+        return proof.outerRingClean &&
+            proof.minEdgeFgPct >= 75 &&
+            proof.maxOuterCornerFgCount == 0 &&
+            proof.maxMidCornerFgPct <= 25 &&
+            proof.minInnerCornerFgPct in 35..85 &&
+            proof.maxInnerCornerFgPct in 35..85 &&
+            (proof.minInnerCornerFgPct - proof.maxMidCornerFgPct) >= 25 &&
+            (proof.maxInnerCornerFgPct - proof.minInnerCornerFgPct) <= 25 &&
+            proof.interiorNonCanvasPct >= 75 &&
+            proof.outsideOcrNonCanvasPct >= 70 &&
+            proof.interiorColorClusterCount >= 2 &&
+            (proof.interiorColorSpan >= 28 || proof.interiorLumaSpread >= 18)
+    }
+}
 
 data class OcrLineBlock(
     val text: String,
@@ -736,8 +813,13 @@ object WeChatChatBackfillVerifier {
         NONE,
         RISK,
         BUBBLE_EVIDENCE,
-        EDGE_TOUCH,
+        OUTER_TOUCH,
+        INNER_NO_SILHOUETTE,
         CROSS_OUT,
+        LONG_TEXT,
+        EDGE_OVERSIZE,
+        LARGE_BOX,
+        SILHOUETTE_LARGE_BOX,
         INTERNAL,
     }
 
@@ -820,6 +902,7 @@ object WeChatChatBackfillVerifier {
     internal fun classifyAvatarTextureOcrCandidate(
         blk: OcrLineBlock,
         avatarNorm: IntArray,
+        allowSilhouetteEdgeTouch: Boolean = false,
     ): AvatarTextureOcrRejectKind {
         if (hasAvatarTextureRiskSignal(blk.text) ||
             (blk.secondaryText.isNotEmpty() && hasAvatarTextureRiskSignal(blk.secondaryText))
@@ -838,38 +921,46 @@ object WeChatChatBackfillVerifier {
         val avR = avatarNorm[2]
         val avB = avatarNorm[3]
         if (ob[2] <= avL || ob[0] >= avR || ob[3] <= avT || ob[1] >= avB) {
-            return AvatarTextureOcrRejectKind.EDGE_TOUCH
+            return AvatarTextureOcrRejectKind.OUTER_TOUCH
         }
-        if (ob[0] < avL || ob[2] > avR || ob[1] < avT || ob[3] > avB) {
+        val roundTolNorm = if (allowSilhouetteEdgeTouch) 1 else 0
+        if (ob[0] < avL - roundTolNorm || ob[2] > avR + roundTolNorm ||
+            ob[1] < avT - roundTolNorm || ob[3] > avB + roundTolNorm
+        ) {
             return AvatarTextureOcrRejectKind.CROSS_OUT
         }
         if (hasBubbleContainerEvidence(blk)) {
             return AvatarTextureOcrRejectKind.BUBBLE_EVIDENCE
         }
-        val avW = (avR - avL).coerceAtLeast(1)
-        val avH = (avB - avT).coerceAtLeast(1)
-        val minInsetX = maxOf(3, avW / 25)
-        val minInsetY = maxOf(2, avH / 25)
-        if (ob[0] < avL + minInsetX || ob[2] > avR - minInsetX ||
-            ob[1] < avT + minInsetY || ob[3] > avB - minInsetY
-        ) {
-            return AvatarTextureOcrRejectKind.EDGE_TOUCH
-        }
         if (!isValidAvatarTextureTokenText(blk.text, requiredNonEmpty = true)) {
-            return AvatarTextureOcrRejectKind.INTERNAL
+            return AvatarTextureOcrRejectKind.LONG_TEXT
         }
         if (blk.secondaryText.isNotEmpty() &&
             !isValidAvatarTextureTokenText(blk.secondaryText, requiredNonEmpty = false)
         ) {
-            return AvatarTextureOcrRejectKind.INTERNAL
+            return AvatarTextureOcrRejectKind.LONG_TEXT
         }
+        val avW = (avR - avL).coerceAtLeast(1)
+        val avH = (avB - avT).coerceAtLeast(1)
+        val minInsetX = maxOf(3, avW / 25)
+        val minInsetY = maxOf(2, avH / 25)
+        val touchesInnerOrRoundingEdge =
+            ob[0] < avL + minInsetX || ob[2] > avR - minInsetX ||
+                ob[1] < avT + minInsetY || ob[3] > avB - minInsetY
         val obW = ob[2] - ob[0]
         val obH = ob[3] - ob[1]
-        if (obW * 100 > avW * 62 ||
+        val isOversize = obW * 100 > avW * 62 ||
             obH * 100 > avH * 45 ||
             (obW * obH) * 100 > (avW * avH) * 25
-        ) {
-            return AvatarTextureOcrRejectKind.INTERNAL
+        if (isOversize) {
+            return when {
+                allowSilhouetteEdgeTouch -> AvatarTextureOcrRejectKind.SILHOUETTE_LARGE_BOX
+                touchesInnerOrRoundingEdge -> AvatarTextureOcrRejectKind.EDGE_OVERSIZE
+                else -> AvatarTextureOcrRejectKind.LARGE_BOX
+            }
+        }
+        if (touchesInnerOrRoundingEdge && !allowSilhouetteEdgeTouch) {
+            return AvatarTextureOcrRejectKind.INNER_NO_SILHOUETTE
         }
         return AvatarTextureOcrRejectKind.NONE
     }
