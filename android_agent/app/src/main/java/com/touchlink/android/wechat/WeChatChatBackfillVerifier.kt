@@ -191,7 +191,9 @@ data class AvatarSilhouetteProof(
             (fullGridFlatCount + fullGridSmoothLinearCount) <= 64 &&
             fullGridNonLinearTextureCount >= 36 &&
             fullGridTextureClusterCount >= 10 &&
-            (dominantDispersedProof == null || dominantDispersedProof.hasSmoothMacroTexture())
+            (dominantDispersedProof == null ||
+                (!dominantDispersedProof.hasOverlayTextBannerOrFlatCard &&
+                    dominantDispersedProof.hasSmoothMacroTexture()))
 
     internal fun hasOversizeNaturalTextureProofFields(): Boolean =
         hasBaseOversizeNaturalTextureFields() &&
@@ -1026,7 +1028,9 @@ object WeChatChatBackfillVerifier {
             if (ob[0] < avL || ob[2] > avR || ob[1] < avT || ob[3] > avB) {
                 return AvatarTextureOcrRejectKind.CROSS_OUT
             }
-            if (allowOversizeNaturalTexture) {
+            // Oversize natural-texture bypass is strictly limited to boxes covering nearly the full avatar on both axes.
+            val isNearFullAvatar = obW * 100 >= avW * 80 && obH * 100 >= avH * 80
+            if (allowOversizeNaturalTexture && isNearFullAvatar) {
                 return AvatarTextureOcrRejectKind.NONE
             }
             return when {
@@ -1035,7 +1039,7 @@ object WeChatChatBackfillVerifier {
                 else -> AvatarTextureOcrRejectKind.LARGE_BOX
             }
         }
-        if (touchesInnerOrRoundingEdge && !allowSilhouetteEdgeTouch && !allowOversizeNaturalTexture) {
+        if (touchesInnerOrRoundingEdge && !allowSilhouetteEdgeTouch) {
             return AvatarTextureOcrRejectKind.INNER_NO_SILHOUETTE
         }
         return AvatarTextureOcrRejectKind.NONE

@@ -32,6 +32,20 @@ data class AvatarDominantDispersedTextureProof(
     val maxLargeShiftPeriodicMatchPct: Int = 100,
     val outerCornerDetailBlocks: Int = 0,
     val outermostRimNonDomCount: Int = 0,
+    val maxNonDomOscPeriodicMatchPct: Int = 100,
+    val maxNonDomHarmonicPeriodicMatchPct: Int = 100,
+    val nonDomPeriodicDirCount: Int = 6,
+    val hasOverlayTextBannerOrFlatCard: Boolean = true,
+    val tailFgCount: Int = 0,
+    val tailClusterCount: Int = 0,
+    val tailSignificantClusterCount: Int = 0,
+    val tailOpponentColorSpan: Int = 0,
+    val tailActiveQuadrants: Int = 0,
+    val tailOuterRingCount: Int = 0,
+    val tailCoherentPct: Int = 0,
+    val tailSmoothCount: Int = 0,
+    val tailSmoothClusterCount: Int = 0,
+    val tailSmoothActiveQuadrants: Int = 0,
 ) {
     fun hasSmoothMacroTexture(): Boolean =
         fgCoherentPct >= 55 &&
@@ -39,21 +53,40 @@ data class AvatarDominantDispersedTextureProof(
             smoothSignificantClusterCount >= 3 &&
             smoothNonLinearTextureCount >= 5
 
-    fun isValid(fullProof: AvatarSilhouetteProof): Boolean =
-        fullProof.hasBaseOversizeNaturalTextureFields() &&
+    fun isValid(fullProof: AvatarSilhouetteProof): Boolean {
+        val hasBalancedNonDom = nonDomTopOnePct <= 58 &&
+            nonDomTopTwoPct <= 80 &&
+            nonDomTextureTopOnePct <= 48 &&
+            nonDomTextureTopTwoPct <= 72
+        val hasSecondaryPlusDispersedTail = nonDomTopOnePct <= 76 &&
+            nonDomTopTwoPct <= 90 &&
+            nonDomTextureTopOnePct <= 78 &&
+            nonDomTextureTopTwoPct <= 92 &&
+            tailFgCount >= 12 &&
+            tailClusterCount >= 4 &&
+            tailSignificantClusterCount >= 2 &&
+            tailOpponentColorSpan >= 30 &&
+            tailActiveQuadrants >= 3 &&
+            tailOuterRingCount >= 5 &&
+            tailCoherentPct >= 55 &&
+            tailSmoothCount >= 4 &&
+            tailSmoothClusterCount >= 3 &&
+            tailSmoothActiveQuadrants >= 2
+        val nonDomPeriodicOk = maxNonDomOscPeriodicMatchPct <= 50 &&
+            maxNonDomHarmonicPeriodicMatchPct <= 55 &&
+            nonDomPeriodicDirCount < 3
+        return fullProof.hasBaseOversizeNaturalTextureFields() &&
+            !hasOverlayTextBannerOrFlatCard &&
             hasSmoothMacroTexture() &&
             dominantClusterPct <= 80 &&
             fullProof.fullGridTopTwoClustersPct <= 90 &&
             nonDomFgCount >= 24 &&
             nonDomClusterCount >= 6 &&
             nonDomSignificantClusterCount >= 4 &&
-            nonDomTopOnePct <= 58 &&
-            nonDomTopTwoPct <= 80 &&
+            (hasBalancedNonDom || hasSecondaryPlusDispersedTail) &&
             nonDomOpponentColorSpan >= 36 &&
             nonDomTextureCount >= 10 &&
             nonDomTextureClusterCount >= 6 &&
-            nonDomTextureTopOnePct <= 48 &&
-            nonDomTextureTopTwoPct <= 72 &&
             outerRingNonDomCount >= 14 &&
             outerRingNonDomClusterCount >= 3 &&
             outerActiveQuadrants >= 3 &&
@@ -70,7 +103,8 @@ data class AvatarDominantDispersedTextureProof(
             smoothActiveQuadrants >= 3 &&
             smoothNonLinearTextureCount >= 5 &&
             maxLargeShiftPeriodicMatchPct <= 78 &&
-            maxNonDomPeriodicMatchPct <= 58
+            nonDomPeriodicOk
+    }
 }
 
 internal data class AvatarFullGridTextureAnalysis(
@@ -97,12 +131,191 @@ internal object AvatarNaturalTextureAnalyzer {
     private val SUBGRID_6X6_INDICES = intArrayOf(1, 3, 5, 6, 8, 10)
     private val PERIODIC_GRID_INDICES = intArrayOf(1, 2, 4, 5, 7, 8, 10)
     private val PERIODIC_SHIFT_PAIRS = arrayOf(
-        4 to 0, 5 to 0, 6 to 0, 7 to 0, 8 to 0, 9 to 0, 10 to 0, 12 to 0, 14 to 0, 15 to 0, 16 to 0,
-        0 to 4, 0 to 5, 0 to 6, 0 to 7, 0 to 8, 0 to 9, 0 to 10, 0 to 12, 0 to 14, 0 to 15, 0 to 16,
+        4 to 0, 5 to 0, 6 to 0, 7 to 0, 8 to 0, 9 to 0, 10 to 0, 11 to 0, 12 to 0, 13 to 0, 14 to 0, 15 to 0, 16 to 0,
+        0 to 4, 0 to 5, 0 to 6, 0 to 7, 0 to 8, 0 to 9, 0 to 10, 0 to 11, 0 to 12, 0 to 13, 0 to 14, 0 to 15, 0 to 16,
         5 to 5, 6 to 6, 7 to 7, 8 to 8, 9 to 9, 10 to 10, 12 to 12,
         5 to -5, 6 to -6, 7 to -7, 8 to -8, 9 to -9, 10 to -10, 12 to -12,
         6 to 3, 6 to -3, 8 to 4, 8 to -4, 3 to 6, -3 to 6, 4 to 8, 4 to -8, -4 to 8,
     )
+
+    private fun periodicDirBucket(sx: Int, sy: Int): Int = when {
+        sy == 0 -> 0
+        sx == 0 -> 1
+        sx > 0 && sy > 0 && abs(sx - sy) <= 1 -> 2
+        sx > 0 && sy < 0 && abs(sx + sy) <= 1 -> 3
+        sx * sy > 0 -> 4
+        else -> 5
+    }
+
+    private fun detectOverlayTextBannerOrFlatCard(
+        aLeft: Int,
+        aTop: Int,
+        aRight: Int,
+        aBottom: Int,
+        inL: Int,
+        inT: Int,
+        inR: Int,
+        inB: Int,
+        domRgb: Int,
+        hasDom: Boolean,
+        isCanvas: (Int) -> Boolean,
+        pixelReader: (Int, Int) -> Int,
+    ): Boolean {
+        val inW = (inR - inL).coerceAtLeast(1)
+        val inH = (inB - inT).coerceAtLeast(1)
+        val rows = 24
+        val stepX = maxOf(1, inW / 48)
+        val maxCols = (inW / stepX) + 2
+        val rowRgbGrid = Array(rows) { IntArray(maxCols) }
+        val rowFlatGrid = Array(rows) { BooleanArray(maxCols) }
+        val rowColCounts = IntArray(rows)
+        val rowFgTotals = IntArray(rows)
+        val rowFlatTotals = IntArray(rows)
+        val globalFlatBucket = RgbClusterBucket(16, distThreshold = 10)
+
+        for (ry in 0 until rows) {
+            val py = inT + (inH * ry) / (rows - 1)
+            var n = 0
+            var fgTotal = 0
+            var flatTotal = 0
+            var px = inL
+            while (px <= inR && n < maxCols) {
+                val c = pixelReader(px, py)
+                rowRgbGrid[ry][n] = c
+                if (!isCanvas(c)) {
+                    fgTotal++
+                    val cNext = pixelReader((px + 1).coerceAtMost(aRight), py)
+                    val isFlat = !isCanvas(cNext) && rgbDist(c, cNext) <= 6
+                    rowFlatGrid[ry][n] = isFlat
+                    if (isFlat) {
+                        flatTotal++
+                        globalFlatBucket.add(c)
+                    }
+                }
+                n++
+                px += stepX
+            }
+            rowColCounts[ry] = n
+            rowFgTotals[ry] = fgTotal
+            rowFlatTotals[ry] = flatTotal
+        }
+
+        if (globalFlatBucket.centers.isEmpty()) return false
+        val candidateBgCenters = globalFlatBucket.counts.indices
+            .sortedByDescending { globalFlatBucket.counts[it] }
+            .take(4)
+            .map { globalFlatBucket.centers[it] }
+
+        for (bandBg in candidateBgCenters) {
+            val rowValid = BooleanArray(rows)
+            val rowFlatBgCount = IntArray(rows)
+            val rowBgMatchCount = IntArray(rows)
+            val rowCrossings = IntArray(rows)
+            val rowNarrowStrokes = IntArray(rows)
+            val rowInkBucket = Array(rows) { RgbClusterBucket(6, distThreshold = 28) }
+
+            for (ry in 0 until rows) {
+                val n = rowColCounts[ry]
+                if (n < 12) continue
+                val rgbs = rowRgbGrid[ry]
+                val flats = rowFlatGrid[ry]
+                var flatBg = 0
+                var bgMatch = 0
+                var contrast = 0
+                var crossings = 0
+                var narrowRuns = 0
+                var lastState = 0
+                var curContrastRun = 0
+                val maxNarrowRun = maxOf(3, n / 8)
+
+                for (i in 0 until n) {
+                    val c = rgbs[i]
+                    val dist = rgbDist(c, bandBg)
+                    if (flats[i] && dist <= 10) flatBg++
+                    if (dist <= 10) {
+                        bgMatch++
+                        if (lastState == 2) {
+                            crossings++
+                            if (curContrastRun in 1..maxNarrowRun) narrowRuns++
+                        }
+                        curContrastRun = 0
+                        lastState = 1
+                    } else if (dist >= 45) {
+                        contrast++
+                        rowInkBucket[ry].add(c)
+                        if (lastState == 1) crossings++
+                        curContrastRun++
+                        lastState = 2
+                    } else {
+                        if (lastState == 2 && curContrastRun in 1..maxNarrowRun) narrowRuns++
+                        curContrastRun = 0
+                        lastState = 0
+                    }
+                }
+                if (lastState == 2 && curContrastRun in 1..maxNarrowRun) narrowRuns++
+
+                rowFlatBgCount[ry] = flatBg
+                rowBgMatchCount[ry] = bgMatch
+                rowCrossings[ry] = crossings
+                rowNarrowStrokes[ry] = narrowRuns
+                rowValid[ry] = bgMatch * 100 >= n * 25 &&
+                    (bgMatch + contrast) * 100 >= n * 80 &&
+                    (flatBg * 100 >= n * 20 || rowFlatTotals[ry] * 100 >= n * 45)
+            }
+
+            var ry0 = 0
+            while (ry0 < rows) {
+                if (!rowValid[ry0]) {
+                    ry0++
+                    continue
+                }
+                var ry1 = ry0
+                while (ry1 + 1 < rows && rowValid[ry1 + 1]) {
+                    ry1++
+                }
+                val bandRows = ry1 - ry0 + 1
+                if (bandRows >= 4) {
+                    var strokeRows = 0
+                    var solidFlatRows = 0
+                    val bandInkBucket = RgbClusterBucket(12, distThreshold = 32)
+                    var bandInkTotal = 0
+                    for (r in ry0..ry1) {
+                        if (rowCrossings[r] >= 6 && rowNarrowStrokes[r] >= 3) {
+                            strokeRows++
+                        }
+                        for (ci in rowInkBucket[r].centers.indices) {
+                            val cnt = rowInkBucket[r].counts[ci]
+                            bandInkTotal += cnt
+                            repeat(cnt) { bandInkBucket.add(rowInkBucket[r].centers[ci]) }
+                        }
+                        val rowN = rowColCounts[r]
+                        if (rowFlatBgCount[r] * 100 >= rowN * 65 &&
+                            rowBgMatchCount[r] * 100 >= rowN * 75
+                        ) {
+                            solidFlatRows++
+                        }
+                    }
+                    val (inkTopOnePct, inkTopTwoPct) = bandInkBucket.topTwoPcts(bandInkTotal)
+                    if (strokeRows >= 3 &&
+                        (inkTopOnePct >= 55 || (bandInkBucket.centers.size <= 3 && inkTopTwoPct >= 80))
+                    ) {
+                        return true
+                    }
+                    if (bandRows >= 6 && solidFlatRows == bandRows && ry0 >= 2 && ry1 <= rows - 3) {
+                        val prevN = rowColCounts[ry0 - 1]
+                        val nextN = rowColCounts[ry1 + 1]
+                        val prevDrop = prevN > 0 && rowBgMatchCount[ry0 - 1] * 100 <= prevN * 35
+                        val nextDrop = nextN > 0 && rowBgMatchCount[ry1 + 1] * 100 <= nextN * 35
+                        if ((prevDrop && nextDrop) || (!hasDom || rgbDist(bandBg, domRgb) > 20)) {
+                            return true
+                        }
+                    }
+                }
+                ry0 = ry1 + 1
+            }
+        }
+        return false
+    }
 
     private class RgbClusterBucket(capacity: Int, private val distThreshold: Int = 20) {
         val centers = ArrayList<Int>(capacity)
@@ -249,6 +462,7 @@ internal object AvatarNaturalTextureAnalyzer {
         val outerNonDomBucket = RgbClusterBucket(16)
         val outerQuadNonDom = IntArray(4)
         val blockNonDom = IntArray(16)
+        val fgCoherentFlags = BooleanArray(144)
         var nonDomFgCount = 0
         var outerRingNonDomCount = 0
         var outermostRimNonDomCount = 0
@@ -275,7 +489,10 @@ internal object AvatarNaturalTextureAnalyzer {
                 if (!isCanvas(nR) && rgbDist(nR, rgb) <= 28) coherent28Neighbors++
                 if (!isCanvas(nT) && rgbDist(nT, rgb) <= 28) coherent28Neighbors++
                 if (!isCanvas(nB) && rgbDist(nB, rgb) <= 28) coherent28Neighbors++
-                if (coherent28Neighbors >= 2) fgCoherentCount++
+                if (coherent28Neighbors >= 2) {
+                    fgCoherentCount++
+                    fgCoherentFlags[idx] = true
+                }
 
                 if (rgbDist(rgb, domRgb) <= 20) continue
 
@@ -302,6 +519,36 @@ internal object AvatarNaturalTextureAnalyzer {
                 }
 
                 if (coherent28Neighbors >= 2) nonDomCoherentCount++
+            }
+        }
+
+        // Residual tail details (excluding both primary dominant and secondary dominant clusters)
+        val secDomIdx = nonDomBucket.counts.indices.maxByOrNull { nonDomBucket.counts[it] } ?: -1
+        val secDomRgb = if (secDomIdx >= 0) nonDomBucket.centers[secDomIdx] else 0
+        val hasSecDom = hasDom && secDomIdx >= 0
+        val tailBucket = RgbClusterBucket(20)
+        val tailOppSpan = OpponentSpanTracker()
+        val tailQuads = IntArray(4)
+        var tailFgCount = 0
+        var tailOuterRingCount = 0
+        var tailCoherentCount = 0
+        if (hasSecDom) {
+            for (iy in 0 until 12) {
+                for (ix in 0 until 12) {
+                    val idx = iy * 12 + ix
+                    if (!fullGridIsFg[idx]) continue
+                    val rgb = fullGridRgb[idx]
+                    if (rgbDist(rgb, domRgb) <= 20 || rgbDist(rgb, secDomRgb) <= 20) continue
+                    tailFgCount++
+                    tailBucket.add(rgb)
+                    tailOppSpan.add(rgb)
+                    val qi = (if (iy < 6) 0 else 2) + (if (ix < 6) 0 else 1)
+                    tailQuads[qi]++
+                    if (ix <= 2 || ix >= 9 || iy <= 2 || iy >= 9) {
+                        tailOuterRingCount++
+                    }
+                    if (fgCoherentFlags[idx]) tailCoherentCount++
+                }
             }
         }
 
@@ -379,6 +626,9 @@ internal object AvatarNaturalTextureAnalyzer {
         val smoothQuadBuckets = Array(4) { RgbClusterBucket(8) }
         val smoothQuadNonDom = IntArray(4)
         var smoothNonDomCount = 0
+        val tailSmoothBucket = RgbClusterBucket(16)
+        val tailSmoothQuads = IntArray(4)
+        var tailSmoothCount = 0
 
         for (sy in 0 until 6) {
             val iy = SUBGRID_6X6_INDICES[sy]
@@ -412,6 +662,11 @@ internal object AvatarNaturalTextureAnalyzer {
                         smoothNonDomCount++
                         smoothQuadNonDom[qi]++
                         smoothNonDomBucket.add(sRgb)
+                        if (hasSecDom && rgbDist(sRgb, secDomRgb) > 20) {
+                            tailSmoothCount++
+                            tailSmoothBucket.add(sRgb)
+                            tailSmoothQuads[qi]++
+                        }
                     }
                 }
             }
@@ -437,22 +692,33 @@ internal object AvatarNaturalTextureAnalyzer {
             }
         }
 
-        // Anti-periodicity over full and non-dominant points (H/V + diagonal + slanted)
+        // Anti-periodicity over full and non-dominant points (H/V + diagonal + slanted),
+        // distinguishing true oscillatory/harmonic/multi-directional tiling from smooth local patches.
         var maxPeriodicMatchPct = 0
         var maxLargeShiftPeriodicMatchPct = 0
         var maxNonDomPeriodicMatchPct = 0
+        var maxNonDomOscPeriodicMatchPct = 0
+        var maxNonDomHarmonicPeriodicMatchPct = 0
+        var nonDomPeriodicDirMask = 0
         var sawNonDomPeriodicSample = false
         for ((sx, sy) in PERIODIC_SHIFT_PAIRS) {
             var tot = 0
             var hit = 0
             var nonDomTot = 0
             var nonDomHit = 0
+            var nonDomOscHit = 0
+            var nonDomHarmonicTot = 0
+            var nonDomHarmonicHit = 0
+            val matchedNonDomBucket = RgbClusterBucket(8)
             val isLargeShift = abs(sx) + abs(sy) >= 10
+            val dirBucket = periodicDirBucket(sx, sy)
             for (iy in PERIODIC_GRID_INDICES) {
                 for (ix in PERIODIC_GRID_INDICES) {
                     val idx = iy * 12 + ix
-                    val nx = fullGridPx[idx] + sx
-                    val ny = fullGridPy[idx] + sy
+                    val px = fullGridPx[idx]
+                    val py = fullGridPy[idx]
+                    val nx = px + sx
+                    val ny = py + sy
                     if (nx !in inL..inR || ny !in inT..inB) continue
                     val srcRgb = fullGridRgb[idx]
                     val dstRgb = pixelReader(nx, ny)
@@ -460,7 +726,22 @@ internal object AvatarNaturalTextureAnalyzer {
                     if (rgbDist(srcRgb, dstRgb) <= 10) hit++
                     if (isLargeShift && hasDom && fullGridIsFg[idx] && rgbDist(srcRgb, domRgb) > 20) {
                         nonDomTot++
-                        if (rgbDist(srcRgb, dstRgb) <= 14) nonDomHit++
+                        val matched = rgbDist(srcRgb, dstRgb) <= 14
+                        val hx = px + 2 * sx
+                        val hy = py + 2 * sy
+                        val hasHarmonic = hx in inL..inR && hy in inT..inB
+                        if (hasHarmonic) nonDomHarmonicTot++
+                        if (matched) {
+                            nonDomHit++
+                            matchedNonDomBucket.add(srcRgb)
+                            val midRgb = pixelReader(px + sx / 2, py + sy / 2)
+                            if (rgbDist(srcRgb, midRgb) > 16) {
+                                nonDomOscHit++
+                            }
+                            if (hasHarmonic && rgbDist(srcRgb, pixelReader(hx, hy)) <= 16) {
+                                nonDomHarmonicHit++
+                            }
+                        }
                     }
                 }
             }
@@ -473,9 +754,36 @@ internal object AvatarNaturalTextureAnalyzer {
             }
             if (isLargeShift && nonDomTot >= 8) {
                 sawNonDomPeriodicSample = true
-                maxNonDomPeriodicMatchPct = maxOf(maxNonDomPeriodicMatchPct, (nonDomHit * 100) / nonDomTot)
+                val nonDomMatchPct = (nonDomHit * 100) / nonDomTot
+                val nonDomOscPct = (nonDomOscHit * 100) / nonDomTot
+                val nonDomHarmonicPct = if (nonDomHarmonicTot >= 6) (nonDomHarmonicHit * 100) / nonDomHarmonicTot else 0
+                maxNonDomPeriodicMatchPct = maxOf(maxNonDomPeriodicMatchPct, nonDomMatchPct)
+                maxNonDomOscPeriodicMatchPct = maxOf(maxNonDomOscPeriodicMatchPct, nonDomOscPct)
+                maxNonDomHarmonicPeriodicMatchPct = maxOf(maxNonDomHarmonicPeriodicMatchPct, nonDomHarmonicPct)
+                if (nonDomMatchPct >= 58 &&
+                    (nonDomOscHit >= maxOf(2, nonDomHit / 4) ||
+                        (nonDomHarmonicTot >= 6 && nonDomHarmonicPct >= 50) ||
+                        matchedNonDomBucket.centers.size >= 2)
+                ) {
+                    nonDomPeriodicDirMask = nonDomPeriodicDirMask or (1 shl dirBucket)
+                }
             }
         }
+        val nonDomPeriodicDirCount = Integer.bitCount(nonDomPeriodicDirMask)
+        val hasOverlayTextBannerOrFlatCard = detectOverlayTextBannerOrFlatCard(
+            aLeft = aLeft,
+            aTop = aTop,
+            aRight = aRight,
+            aBottom = aBottom,
+            inL = inL,
+            inT = inT,
+            inR = inR,
+            inB = inB,
+            domRgb = domRgb,
+            hasDom = hasDom,
+            isCanvas = isCanvas,
+            pixelReader = pixelReader,
+        )
 
         val fullNonCanvasPct = (fullFgTotal * 100) / 144
         val minQuadNonCanvasPct = ((quadFg.minOrNull() ?: 0) * 100) / 36
@@ -527,6 +835,9 @@ internal object AvatarNaturalTextureAnalyzer {
         val nonDomSpanY = if (maxNonDomIy >= minNonDomIy) maxNonDomIy - minNonDomIy else 0
         val nonDomCoherentPct = if (nonDomFgCount > 0) (nonDomCoherentCount * 100) / nonDomFgCount else 0
         val fgCoherentPct = if (fullFgTotal > 0) (fgCoherentCount * 100) / fullFgTotal else 0
+        val tailActiveQuadrants = tailQuads.count { it >= 2 }
+        val tailCoherentPct = if (tailFgCount > 0) (tailCoherentCount * 100) / tailFgCount else 0
+        val tailSmoothActiveQuadrants = tailSmoothQuads.count { it >= 1 }
 
         return AvatarFullGridTextureAnalysis(
             fullGridSampleCount = 144,
@@ -575,6 +886,20 @@ internal object AvatarNaturalTextureAnalyzer {
                 maxLargeShiftPeriodicMatchPct = maxLargeShiftPeriodicMatchPct,
                 outerCornerDetailBlocks = outerCornerDetailBlocks,
                 outermostRimNonDomCount = outermostRimNonDomCount,
+                maxNonDomOscPeriodicMatchPct = if (sawNonDomPeriodicSample) maxNonDomOscPeriodicMatchPct else 100,
+                maxNonDomHarmonicPeriodicMatchPct = if (sawNonDomPeriodicSample) maxNonDomHarmonicPeriodicMatchPct else 100,
+                nonDomPeriodicDirCount = if (sawNonDomPeriodicSample) nonDomPeriodicDirCount else 6,
+                hasOverlayTextBannerOrFlatCard = hasOverlayTextBannerOrFlatCard,
+                tailFgCount = tailFgCount,
+                tailClusterCount = tailBucket.centers.size,
+                tailSignificantClusterCount = tailBucket.significantCount(),
+                tailOpponentColorSpan = tailOppSpan.span(),
+                tailActiveQuadrants = tailActiveQuadrants,
+                tailOuterRingCount = tailOuterRingCount,
+                tailCoherentPct = tailCoherentPct,
+                tailSmoothCount = tailSmoothCount,
+                tailSmoothClusterCount = tailSmoothBucket.centers.size,
+                tailSmoothActiveQuadrants = tailSmoothActiveQuadrants,
             ),
         )
     }
@@ -651,8 +976,35 @@ internal object AvatarNaturalTextureAnalyzer {
         if (nonDomCount < 8 || nonDomBucket.centers.size < 4 || nonDomOppSpan.span() < 32) {
             return false
         }
-        val nonDomTop1 = nonDomBucket.counts.maxOrNull() ?: nonDomCount
-        if (nonDomTop1 * 100 > nonDomCount * 60) {
+        val secDomIdx = nonDomBucket.counts.indices.maxByOrNull { nonDomBucket.counts[it] } ?: return false
+        val secDomRgb = nonDomBucket.centers[secDomIdx]
+        val nonDomTop1 = nonDomBucket.counts[secDomIdx]
+        val distributionOk = if (nonDomTop1 * 100 <= nonDomCount * 60) {
+            true
+        } else if (nonDomTop1 * 100 <= nonDomCount * 78) {
+            val tailBucket = RgbClusterBucket(12)
+            val tailOppSpan = OpponentSpanTracker()
+            val tailQuads = BooleanArray(4)
+            var tailCount = 0
+            for (iy in 0 until 6) {
+                for (ix in 0 until 6) {
+                    val rgb = avatarInnerSamples[iy * 6 + ix]
+                    if (rgbDist(rgb, domRgb) <= 20 || rgbDist(rgb, secDomRgb) <= 20) continue
+                    tailCount++
+                    tailBucket.add(rgb)
+                    tailOppSpan.add(rgb)
+                    val qi = (if (iy < 3) 0 else 2) + (if (ix < 3) 0 else 1)
+                    tailQuads[qi] = true
+                }
+            }
+            tailCount >= 4 &&
+                tailBucket.centers.size >= 3 &&
+                tailOppSpan.span() >= 24 &&
+                tailQuads.count { it } >= 2
+        } else {
+            false
+        }
+        if (!distributionOk) {
             return false
         }
         val outerRingQuadsHit = outerRingQuads.count { it }

@@ -3664,7 +3664,8 @@ object LocalScreenOcrCapture {
                 if (sharedReject != WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE) {
                     val mappedReason = if ((sharedReject == WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.EDGE_OVERSIZE ||
                             sharedReject == WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.LARGE_BOX) &&
-                        silEval != null && silEval.geometryOk && !peeledDetachedSatellite && silEval.outsideOcrTotal < 12
+                        silEval != null && silEval.geometryOk && !peeledDetachedSatellite &&
+                        !allowOversizeNatural && silEval.outsideOcrTotal < 12
                     ) {
                         MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LOW_TEXTURE
                     } else {
@@ -3679,7 +3680,9 @@ object LocalScreenOcrCapture {
                 val isPxOversize = obPxW * 100 > coreW * 65 ||
                     obPxH * 100 > coreH * 50 ||
                     (obPxW * obPxH) * 100 > (coreW * coreH) * 28
-                if (isPxOversize || (!allowSilhouette && allowOversizeNatural)) {
+                val isPxNearFullAvatar = obPxW * 100 >= coreW * 80 &&
+                    obPxH * 100 >= coreH * 80
+                if (isPxOversize) {
                     val quantTolPxX = max(1, widthPx / 1000)
                     val quantTolPxY = max(1, heightPx / 1000)
                     if (ob[0] < coreNorm[0] || ob[2] > coreNorm[2] ||
@@ -3692,7 +3695,7 @@ object LocalScreenOcrCapture {
                         recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
                         continue
                     }
-                    if (!allowOversizeNatural) {
+                    if (!allowOversizeNatural || !isPxNearFullAvatar) {
                         val minPxInsetX = max(2, coreW / 30)
                         val minPxInsetY = max(2, coreH / 30)
                         val pxTouchesEdge = obPxL < coreL + minPxInsetX ||
@@ -3701,7 +3704,8 @@ object LocalScreenOcrCapture {
                             obPxB > (coreB + 1) - minPxInsetY
                         val reason = when {
                             allowSilhouette -> MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LARGE_BOX
-                            silEval != null && silEval.geometryOk && !peeledDetachedSatellite && silEval.outsideOcrTotal < 12 ->
+                            silEval != null && silEval.geometryOk && !peeledDetachedSatellite &&
+                                !allowOversizeNatural && silEval.outsideOcrTotal < 12 ->
                                 MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LOW_TEXTURE
                             pxTouchesEdge -> MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE
                             else -> MediaProbeRejectReason.AVATAR_OCR_LARGE_BOX

@@ -9267,6 +9267,52 @@ class WeChatLiveReceptionTest {
             }
         }
 
+        // Positive 3: Dominant backdrop + large smooth secondary-dominant object (causes single short-shift match
+        // & high non-dom top1/top2) + dispersed rich multi-region details across 4 quadrants.
+        fun dominantSecondarySmoothDispersedRgb(dx: Int, dy: Int, size: Int): Int {
+            val sx = (dx * 109.0) / size.coerceAtLeast(1)
+            val sy = (dy * 109.0) / size.coerceAtLeast(1)
+            val hash = ((dx * 73 + dy * 139) xor (dx * 19 - dy * 47))
+            val nr = ((hash and 3) - 1)
+            val ng = (((hash shr 2) and 3) - 1)
+            val nb = (((hash shr 4) and 3) - 1)
+
+            // Large smooth secondary-dominant object (coat/torso/hair region ~34x34px -> single short shift matches inside!)
+            if (sx in 32.0..66.0 && sy in 56.0..92.0) {
+                return mkRgb(44 + nr, 56 + ng, 82 + nb)
+            }
+            if (sx in 66.0..76.0 && sy in 64.0..86.0) {
+                return mkRgb(46 + nr, 58 + ng, 84 + nb)
+            }
+            // Central head/face features (tertiary + skin + eyes)
+            val dFace = kotlin.math.hypot((sx - 50.0) * 1.1, (sy - 40.0) * 1.0)
+            if (dFace < 14.0) {
+                if (sy < 33.0) return mkRgb(44 + nr, 56 + ng, 82 + nb)
+                if (kotlin.math.hypot(sx - 45.0, sy - 39.0) < 2.8 || kotlin.math.hypot(sx - 55.0, sy - 39.0) < 2.8) {
+                    return mkRgb(22 + nr, 22 + ng, 28 + nb)
+                }
+                return mkRgb((226 - dFace + nr).toInt(), (174 - dFace + ng).toInt(), (142 - dFace * 0.6 + nb).toInt())
+            }
+            // Dispersed rich multi-tone outer details across Q0, Q1, Q2, Q3
+            val dQ0 = kotlin.math.hypot(sx - 18.0, sy - 18.0)
+            if (dQ0 < 10.0) {
+                return if (sx < 18.0) mkRgb(58 + nr, 142 + ng, 76 + nb) else mkRgb(228 + nr, 118 + ng, 74 + nb)
+            }
+            val dQ1 = kotlin.math.hypot(sx - 90.0, sy - 20.0)
+            if (dQ1 < 10.0) {
+                return if (sy < 20.0) mkRgb(234 + nr, 184 + ng, 64 + nb) else mkRgb(142 + nr, 88 + ng, 174 + nb)
+            }
+            val dQ2 = kotlin.math.hypot(sx - 17.0, sy - 86.0)
+            if (dQ2 < 10.0) {
+                return if (sy < 86.0) mkRgb(48 + nr, 154 + ng, 148 + nb) else mkRgb(208 + nr, 82 + ng, 108 + nb)
+            }
+            val dQ3 = kotlin.math.hypot(sx - 89.0, sy - 86.0)
+            if (dQ3 < 10.0) {
+                return if (sx < 89.0) mkRgb(192 + nr, 112 + ng, 52 + nb) else mkRgb(82 + nr, 138 + ng, 196 + nb)
+            }
+            return dominantBackdropRgb(sx, sy, hash, 212, 224, 236)
+        }
+
         // Negative: Central-only detail patch (dominant backdrop everywhere outside central circle)
         fun centralDetailOnlyRgb(dx: Int, dy: Int, size: Int, radiusPct: Double): Int {
             val sx = (dx * 109.0) / size.coerceAtLeast(1)
@@ -9339,6 +9385,43 @@ class WeChatLiveReceptionTest {
                     inRoundedSquare(px, py, avL, avT, avR, avB, cornerR) -> when (avatarFillMode) {
                         "dominant_dispersed_portrait" -> dominantDispersedPortraitRgb(dx, dy, avSize)
                         "dominant_dispersed_warm_scene" -> dominantDispersedWarmSceneRgb(dx, dy, avSize)
+                        "dominant_secondary_smooth_dispersed" -> dominantSecondarySmoothDispersedRgb(dx, dy, avSize)
+                        "caption_banner_mid" -> {
+                            if (sy in 29.0..75.0) {
+                                val gx = dx - 12
+                                val gy = dy - 33
+                                val inTextRect = dx in 12..97 && dy in 33..70
+                                val isStroke = inTextRect && (gx % 24 < 16) && (gy in 4..33) && ((gx % 6 < 3) || (gy % 10 < 3))
+                                if (isStroke) 0xFF222222.toInt() else 0xFFFFFFFF.toInt()
+                            } else {
+                                dominantDispersedPortraitRgb(dx, dy, avSize)
+                            }
+                        }
+                        "caption_banner_dark" -> {
+                            if (sy in 30.0..74.0) {
+                                val gx = dx - 12
+                                val gy = dy - 34
+                                val inTextRect = dx in 12..97 && dy in 34..70
+                                val isStroke = inTextRect && (gx % 24 < 16) && (gy in 4..32) && ((gx % 6 < 3) || (gy % 10 < 3))
+                                if (isStroke) 0xFFF8FAFC.toInt() else 0xFF1E293B.toInt()
+                            } else {
+                                dominantDispersedPortraitRgb(dx, dy, avSize)
+                            }
+                        }
+                        "flat_text_card" -> {
+                            if (sx in 6.0..102.0 && sy in 32.0..76.0) {
+                                val gx = dx - 14
+                                val gy = dy - 35
+                                val inTextRect = dx in 14..95 && dy in 35..73
+                                val isStroke = inTextRect && (gx % 24 < 16) && (gy in 4..34) && ((gx % 6 < 3) || (gy % 10 < 3))
+                                if (isStroke) 0xFF1F2937.toInt() else 0xFFFFFFFF.toInt()
+                            } else {
+                                dominantDispersedPortraitRgb(dx, dy, avSize)
+                            }
+                        }
+                        "blank_flat_mid_banner" -> {
+                            if (sy in 30.0..74.0) 0xFFFFFFFF.toInt() else dominantDispersedPortraitRgb(dx, dy, avSize)
+                        }
                         "central_detail_only" -> centralDetailOnlyRgb(dx, dy, avSize, radiusPct = 24.0)
                         "central_detail_large_62pct" -> centralDetailOnlyRgb(dx, dy, avSize, radiusPct = 31.0)
                         "dominant_plus_salt_pepper_noise" -> {
@@ -9435,15 +9518,16 @@ class WeChatLiveReceptionTest {
         )
         val fullAvatarBoxHigh = OcrLineBlock("微", intArrayOf(29, 630, 130, 675), confidence = 0.94f)
         val nearAvatarBoxLow = OcrLineBlock("晴", intArrayOf(30, 631, 128, 674), confidence = 0.48f)
-        val nearMidAvatarBox = OcrLineBlock("云", intArrayOf(30, 632, 94, 664), confidence = 0.91f)
+        val near84AvatarBox = OcrLineBlock("云", intArrayOf(35, 632, 120, 670), confidence = 0.91f)
 
         // 1. Positive E2E: dominant-backdrop + spatially-dispersed rich details MUST fail the 4 Branch-A thresholds
         // yet pass the independent strict Branch-B proof + secondary sample check + dual-frame polling + scroll delivery.
         for ((label, mode, avBlk) in listOf(
             Triple("portrait_full", "dominant_dispersed_portrait", fullAvatarBoxHigh),
             Triple("portrait_near", "dominant_dispersed_portrait", nearAvatarBoxLow),
-            Triple("portrait_near_mid", "dominant_dispersed_portrait", nearMidAvatarBox),
+            Triple("portrait_near_84", "dominant_dispersed_portrait", near84AvatarBox),
             Triple("warm_scene_full", "dominant_dispersed_warm_scene", fullAvatarBoxHigh),
+            Triple("secondary_smooth_dispersed_full", "dominant_secondary_smooth_dispersed", fullAvatarBoxHigh),
         )) {
             val sampled = recognizeSyntheticChatFrame(
                 blocks = baseBlocks + avBlk,
@@ -9599,6 +9683,10 @@ class WeChatLiveReceptionTest {
             "dominant_multicolor_glyphs",
             "half_solid_half_dispersed",
             "grad_plus_dispersed_text",
+            "caption_banner_mid",
+            "caption_banner_dark",
+            "flat_text_card",
+            "blank_flat_mid_banner",
         )) {
             assertDomReject(
                 "dom_neg_$badMode",
@@ -9607,6 +9695,45 @@ class WeChatLiveReceptionTest {
                 MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LOW_TEXTURE,
             )
         }
+
+        // Shape/coverage gate: narrow/wide/flat/thin/partial boxes MUST still reject even on proven rich natural-texture avatars,
+        // and oversize natural-texture proof MUST NEVER relax small-box inner-edge rules.
+        for ((label, box) in listOf(
+            "narrow_wide" to intArrayOf(30, 646, 116, 664),
+            "narrow_tall" to intArrayOf(30, 636, 67, 668),
+            "narrow_strip" to intArrayOf(30, 650, 128, 656),
+            "narrow_pole" to intArrayOf(30, 631, 48, 674),
+            "narrow_flat" to intArrayOf(30, 634, 122, 649),
+            "narrow_thin" to intArrayOf(31, 631, 64, 673),
+            "partial_63x71" to intArrayOf(30, 632, 94, 664),
+        )) {
+            assertDomReject(
+                "shape_reject_$label",
+                listOf(OcrLineBlock("云", box, confidence = 0.91f)),
+                buildScenePixels(avatarFillMode = "dominant_dispersed_portrait"),
+                MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LARGE_BOX,
+            )
+            assertEquals(
+                "shared_reject_$label",
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.SILHOUETTE_LARGE_BOX,
+                WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(
+                    blk = OcrLineBlock("云", box, confidence = 0.91f),
+                    avatarNorm = intArrayOf(29, 630, 130, 675),
+                    allowSilhouetteEdgeTouch = true,
+                    allowOversizeNaturalTexture = true,
+                ),
+            )
+        }
+        assertEquals(
+            "small_box_edge_not_relaxed_by_oversize_proof",
+            WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.INNER_NO_SILHOUETTE,
+            WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(
+                blk = OcrLineBlock("云", intArrayOf(29, 645, 67, 660), confidence = 0.91f),
+                avatarNorm = intArrayOf(29, 630, 130, 675),
+                allowSilhouetteEdgeTouch = false,
+                allowOversizeNaturalTexture = true,
+            ),
+        )
 
         // Strict containment 1-norm cross-out + strong isolation checks on dominant_dispersed_portrait
         assertDomReject("dom_cross_left_1norm", listOf(OcrLineBlock("微", intArrayOf(28, 630, 130, 675), confidence = 0.94f)), buildScenePixels(), MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
@@ -9642,7 +9769,15 @@ class WeChatLiveReceptionTest {
             val twoToneSamples = IntArray(48) { idx ->
                 if (idx < 36 && (idx % 3 == 0)) 0xFF1E293B.toInt() else 0xFFD0DEE8.toInt()
             }
-            for (forgedSamples in listOf(centralSamples, twoToneSamples)) {
+            val threeToneSamples = IntArray(48) { idx ->
+                when {
+                    idx >= 36 -> 0xFFD0DEE8.toInt()
+                    idx % 7 == 0 -> 0xFFE63946.toInt()
+                    idx % 3 == 0 -> 0xFF1E293B.toInt()
+                    else -> 0xFFD0DEE8.toInt()
+                }
+            }
+            for (forgedSamples in listOf(centralSamples, twoToneSamples, threeToneSamples)) {
                 val forgedObs = validObs.copy(avatarInnerSamples = forgedSamples)
                 val forgedBlocks = baseBlocks.mapIndexed { i, b ->
                     if (i == 0) b.copy(historyMediaBoundaryObservation = forgedObs) else b
@@ -9665,6 +9800,7 @@ class WeChatLiveReceptionTest {
             buildScenePixels(avatarFillMode = "dominant_diagonal_periodic"),
             buildScenePixels(avatarFillMode = "dominant_multicolor_glyphs"),
             buildScenePixels(avatarFillMode = "half_solid_half_dispersed"),
+            buildScenePixels(avatarFillMode = "caption_banner_mid"),
             buildScenePixels(roundedAvatar = false),
         )) {
             val goodBase = recognizeSyntheticChatFrame(
