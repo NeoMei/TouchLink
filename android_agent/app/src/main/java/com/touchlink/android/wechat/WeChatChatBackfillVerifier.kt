@@ -3363,6 +3363,9 @@ object WeChatChatBackfillVerifier {
                 for (i in 0 until sideColors.size) {
                     for (j in i + 1 until sideColors.size) {
                         if (rgbDistance(sideColors[i], sideColors[j]) <= 36) {
+                            if (isEmbeddedMeRowMediaThumbnailFromPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)) {
+                                return RightSideMeCardPixelCheck.UNIFORM_CARD
+                            }
                             return RightSideMeCardPixelCheck.SUSPECTED_BUBBLE
                         }
                     }
@@ -3372,6 +3375,9 @@ object WeChatChatBackfillVerifier {
                 for (i in 0 until sideColors.size) {
                     for (j in i + 1 until sideColors.size) {
                         if (rgbDistance(sideColors[i], sideColors[j]) <= 72) {
+                            if (isEmbeddedMeRowMediaThumbnailFromPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)) {
+                                return RightSideMeCardPixelCheck.UNIFORM_CARD
+                            }
                             return RightSideMeCardPixelCheck.SUSPECTED_BUBBLE
                         }
                     }
@@ -3380,6 +3386,143 @@ object WeChatChatBackfillVerifier {
         }
 
         return RightSideMeCardPixelCheck.UNIFORM_CARD
+    }
+
+    internal fun isEmbeddedMeRowMediaThumbnailFromPixels(
+        boundsNorm: IntArray,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        precomputedRowBgRgb: Int? = null,
+    ): Boolean {
+        if (boundsNorm.size != 4 || widthPx < 200 || heightPx < 300) return false
+        val x1 = boundsNorm[0]
+        val y1 = boundsNorm[1]
+        val x2 = boundsNorm[2]
+        val y2 = boundsNorm[3]
+        if (x1 !in 670..920 || x2 !in (x1 + 8)..935 || y1 !in 235..855 || y2 !in (y1 + 6)..868) return false
+        if ((x2 - x1) > 150 || (y2 - y1) > 72) return false
+
+        val cy = ((y1 + y2) / 2).coerceIn(0, 999)
+        fun readNorm(nx: Int, ny: Int): Int {
+            val px = ((nx.coerceIn(0, 999) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            val py = ((ny.coerceIn(0, 999) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+            return pixelReader(px, py)
+        }
+
+        val rowBgRgb = precomputedRowBgRgb ?: run {
+            val leftSamples = listOf(readNorm(16, cy), readNorm(32, cy), readNorm(48, cy))
+            leftSamples.firstOrNull { cand -> leftSamples.count { rgbDistance(it, cand) <= 20 } >= 2 }
+        } ?: return false
+        if (listOf(16, 32, 48).count { rgbDistance(readNorm(it, cy), rowBgRgb) <= 20 } < 2) return false
+        if (listOf(972, 982, 990).count { rgbDistance(readNorm(it, cy), rowBgRgb) <= 20 } < 2) return false
+
+        var iconHits = 0
+        for (nx in 58..104 step 4) {
+            for (ny in (cy - 10).coerceAtLeast(0)..(cy + 10).coerceAtMost(999) step 4) {
+                if (rgbDistance(readNorm(nx, ny), rowBgRgb) > 25) {
+                    iconHits++
+                    if (iconHits >= 2) break
+                }
+            }
+            if (iconHits >= 2) break
+        }
+        if (iconHits < 2) return false
+
+        var titleHits = 0
+        for (nx in 128..275 step 4) {
+            for (ny in (cy - 8).coerceAtLeast(0)..(cy + 8).coerceAtMost(999) step 4) {
+                if (rgbDistance(readNorm(nx, ny), rowBgRgb) > 36) {
+                    titleHits++
+                    if (titleHits >= 2) break
+                }
+            }
+            if (titleHits >= 2) break
+        }
+        if (titleHits < 2) return false
+
+        var lx = x1
+        var rx = x2
+        var ty = y1
+        var by = y2
+        val yScanLo = (y1 - 12).coerceAtLeast(0)
+        val yScanHi = (y2 + 12).coerceAtMost(999)
+        while (lx > 655 && (yScanLo..yScanHi step 2).any { ny -> rgbDistance(readNorm(lx - 1, ny), rowBgRgb) > 20 }) {
+            lx--
+        }
+        while (rx < 932 && (yScanLo..yScanHi step 2).any { ny -> rgbDistance(readNorm(rx + 1, ny), rowBgRgb) > 20 }) {
+            rx++
+        }
+        if (lx <= 655 || rx >= 932) return false
+
+        val yTopLimit = (y1 - 58).coerceAtLeast(215)
+        val yBotLimit = (y2 + 58).coerceAtMost(872)
+        while (ty > yTopLimit && (lx..rx step 3).any { nx -> rgbDistance(readNorm(nx, ty - 1), rowBgRgb) > 20 }) {
+            ty--
+        }
+        while (by < yBotLimit && (lx..rx step 3).any { nx -> rgbDistance(readNorm(nx, by + 1), rowBgRgb) > 20 }) {
+            by++
+        }
+        if (ty <= yTopLimit || by >= yBotLimit) return false
+
+        val gapBeforeChevronStart = (rx + 2).coerceAtMost(924)
+        if (!(gapBeforeChevronStart..933).any { nx -> rgbDistance(readNorm(nx, cy), rowBgRgb) <= 18 }) return false
+        if (!(924..963 step 2).any { nx -> rgbDistance(readNorm(nx, cy), rowBgRgb) > 20 }) return false
+
+        val aboveY = (ty - 4).coerceAtLeast(0)
+        val belowY = (by + 4).coerceAtMost(999)
+        var aboveMatches = 0
+        var belowMatches = 0
+        for (k in 0..6) {
+            val nx = lx + ((rx - lx) * k) / 6
+            if (rgbDistance(readNorm(nx, aboveY), rowBgRgb) <= 20) aboveMatches++
+            if (rgbDistance(readNorm(nx, belowY), rowBgRgb) <= 20) belowMatches++
+        }
+        if (aboveMatches < 5 || belowMatches < 5) return false
+
+        val lxPx = ((lx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        val rxPx = ((rx * widthPx) / 1000).coerceIn(lxPx + 1, widthPx - 1)
+        val tyPx = ((ty * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        val byPx = ((by * heightPx) / 1000).coerceIn(tyPx + 1, heightPx - 1)
+        val cwPx = rxPx - lxPx + 1
+        val chPx = byPx - tyPx + 1
+        val maxSidePx = maxOf(144, (widthPx * 135) / 1000)
+        if (cwPx !in 36..maxSidePx || chPx !in 36..maxSidePx) return false
+        val aspect = cwPx.toFloat() / chPx.toFloat()
+        if (aspect !in 0.70f..1.40f) return false
+
+        val inset = minOf(3, minOf(cwPx, chPx) / 6).coerceAtLeast(2)
+        val xLo = lxPx + inset
+        val xHi = rxPx - inset
+        val yLo = tyPx + inset
+        val yHi = byPx - inset
+        if (xHi <= xLo + 4 || yHi <= yLo + 4) return false
+        val stepX = maxOf(1, (xHi - xLo) / 16)
+        val stepY = maxOf(1, (yHi - yLo) / 16)
+        val rim = ArrayList<Int>(72)
+        var px = xLo
+        while (px <= xHi) {
+            rim.add(pixelReader(px, yLo))
+            rim.add(pixelReader(px, yHi))
+            px += stepX
+        }
+        var py = yLo + stepY
+        while (py < yHi) {
+            rim.add(pixelReader(xLo, py))
+            rim.add(pixelReader(xHi, py))
+            py += stepY
+        }
+        if (rim.size < 12) return false
+        var maxAgree = 0
+        for (ref in rim) {
+            val agree = rim.count { rgbDistance(it, ref) <= 24 }
+            if (agree > maxAgree) maxAgree = agree
+        }
+        if (maxAgree * 100 >= rim.size * 76) return false
+        val nonBgRim = rim.filter { rgbDistance(it, rowBgRgb) > 24 }
+        if (nonBgRim.size < 6) return false
+        val firstRim = nonBgRim[0]
+        return nonBgRim.any { rgbDistance(firstRim, it) > 28 }
     }
 
     private fun isRightSideMeCardTextOnPixels(
