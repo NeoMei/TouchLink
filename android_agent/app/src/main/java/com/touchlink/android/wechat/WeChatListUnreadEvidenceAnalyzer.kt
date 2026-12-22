@@ -23,11 +23,17 @@ internal object WeChatListUnreadEvidenceAnalyzer {
     const val TEXT_RESULT_HAS_UNREAD = "主微信仍有未读，请在微信中核对。自动接待保持暂停"
     const val TEXT_RESULT_UNVERIFIED = "无法核实，请在主微信中核对。自动接待保持暂停"
 
-    private const val TOP_BAND_FRACTION = 0.14f
-    private const val BOTTOM_BAND_FRACTION = 0.13f
+    private const val REF_WIDTH_PX = 1080L
+    private const val REF_HEIGHT_PX = 2376L
+    private const val REF_TOP_LIMIT_PX = 258L
+    private const val REF_BOTTOM_START_PX = 2120L
+    private const val MIN_SUPPORTED_WIDTH_PX = 360
+    private const val MIN_SUPPORTED_HEIGHT_PX = 720
+    private const val MIN_PORTRAIT_ASPECT_RATIO = 1.95f
+    private const val MAX_PORTRAIT_ASPECT_RATIO = 2.35f
 
     private const val TOP_HEADER_MIN_CY_NORM = 32
-    private const val TOP_HEADER_MAX_CY_NORM = 155
+    private const val TOP_HEADER_MAX_CY_NORM = 110
     private const val TOP_HEADER_MIN_X1_NORM = 15
     private const val TOP_HEADER_MAX_X1_NORM = 650
 
@@ -73,6 +79,7 @@ internal object WeChatListUnreadEvidenceAnalyzer {
         IDENTITY_OR_BINDING_CHANGED,
         WINDOW_OR_FOCUS_CHANGED,
         WINDOW_OCCLUDED,
+        UNSUPPORTED_LAYOUT_OR_ORIENTATION,
         CLONE_OR_CHOOSER,
         DEVICE_LOCKED,
         SESSION_OR_LOGIN_CHANGED,
@@ -164,12 +171,14 @@ internal object WeChatListUnreadEvidenceAnalyzer {
     )
 
     internal fun computeBandSlices(widthPx: Int, heightPx: Int): ListBandSlices? {
-        if (widthPx < 64 || heightPx < 120) return null
-        val topBottom = (heightPx * TOP_BAND_FRACTION).roundToInt()
-            .coerceIn(min(heightPx / 4, max(40, (heightPx * 0.08f).roundToInt())), heightPx / 4)
-        val bottomTop = (heightPx * (1f - BOTTOM_BAND_FRACTION)).roundToInt()
-            .coerceIn((heightPx * 3) / 4, max(topBottom + 1, heightPx - max(40, (heightPx * 0.08f).roundToInt())))
-        if (topBottom <= 0 || bottomTop <= topBottom || bottomTop >= heightPx) return null
+        if (widthPx <= 0 || heightPx <= 0 || widthPx >= heightPx) return null
+        if (widthPx < MIN_SUPPORTED_WIDTH_PX || heightPx < MIN_SUPPORTED_HEIGHT_PX) return null
+        val aspectRatio = heightPx.toFloat() / widthPx.toFloat()
+        if (aspectRatio < MIN_PORTRAIT_ASPECT_RATIO || aspectRatio > MAX_PORTRAIT_ASPECT_RATIO) return null
+        val topBottom = ((heightPx.toLong() * REF_TOP_LIMIT_PX) / REF_HEIGHT_PX).toInt()
+        val bottomHeight = ((heightPx.toLong() * (REF_HEIGHT_PX - REF_BOTTOM_START_PX)) / REF_HEIGHT_PX).toInt()
+        val bottomTop = heightPx - bottomHeight
+        if (topBottom <= 0 || bottomHeight <= 0 || bottomTop <= topBottom || bottomTop >= heightPx) return null
         return ListBandSlices(
             topBandTopPx = 0,
             topBandBottomPx = topBottom,
@@ -367,25 +376,27 @@ internal object WeChatListUnreadEvidenceAnalyzer {
         val slices = computeBandSlices(widthPx, heightPx)
             ?: return UnreadListEvidenceAnalysisResult(
                 outcome = UnreadListEvidenceOutcome.UNVERIFIED,
-                reason = UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE,
+                reason = UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION,
                 debugRecord = UnreadListEvidenceDebugRecord(
                     outcome = UnreadListEvidenceOutcome.UNVERIFIED,
-                    reason = UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE,
+                    reason = UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION,
                     usedWindowScreenshot = usedWindowScreenshot,
                 ),
             )
-        val maxTopNorm = ((slices.topBandBottomPx * 1000) / heightPx).coerceIn(80, 260)
-        val minBottomNorm = ((slices.bottomBandTopPx * 1000) / heightPx).coerceIn(740, 930)
+        val maxTopNorm = ((slices.topBandBottomPx * 1000) / heightPx).coerceIn(80, 120)
+        val minBottomNorm = (((slices.bottomBandTopPx * 1000) + heightPx - 1) / heightPx).coerceIn(880, 930)
 
-        // Strictly reject any OCR block leaked outside top/bottom strips (never analyze chat list body).
+        // Strictly reject any OCR block extending outside [0, topBandBottomPx) or [bottomBandTopPx, heightPx).
         val cleanTopBlocks = topOcrBlocks.filter { b ->
             b.boundsNorm.size == 4 &&
-                b.boundsNorm[3] <= maxTopNorm + 15 &&
+                b.boundsNorm[1] >= 0 &&
+                b.boundsNorm[3] <= maxTopNorm &&
                 hasReliableBlockConfidence(b)
         }
         val cleanBottomBlocks = bottomOcrBlocks.filter { b ->
             b.boundsNorm.size == 4 &&
-                b.boundsNorm[1] >= minBottomNorm - 15 &&
+                b.boundsNorm[1] >= minBottomNorm &&
+                b.boundsNorm[3] <= 1000 &&
                 hasReliableBlockConfidence(b)
         }
 
@@ -673,9 +684,9 @@ internal object WeChatListUnreadEvidenceAnalyzer {
         }
         val redBboxNorm = intArrayOf(
             ((redMinX * 1000) / widthPx).coerceIn(0, 1000),
-            ((redMinY * 1000) / heightPx).coerceIn(0, 1000),
+            (((redMinY * 1000) + heightPx - 1) / heightPx).coerceIn(minBottomNorm, 1000),
             (((redMaxX + 1) * 1000) / widthPx).coerceIn(0, 1000),
-            (((redMaxY + 1) * 1000) / heightPx).coerceIn(0, 1000),
+            (((redMaxY + 1) * 1000) / heightPx).coerceIn(minBottomNorm, 1000),
         )
 
         if (whiteInteriorCount < 2) {
@@ -709,7 +720,11 @@ internal object WeChatListUnreadEvidenceAnalyzer {
                 }
             }
             for (b in badgeExtraOcrBlocks) {
-                if (b.boundsNorm.size == 4 && hasReliableBlockConfidence(b)) {
+                if (b.boundsNorm.size == 4 &&
+                    b.boundsNorm[1] >= minBottomNorm &&
+                    b.boundsNorm[3] <= 1000 &&
+                    hasReliableBlockConfidence(b)
+                ) {
                     add(b)
                 }
             }

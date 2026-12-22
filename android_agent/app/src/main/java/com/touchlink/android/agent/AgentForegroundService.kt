@@ -958,9 +958,13 @@ class AgentForegroundService : Service() {
                         reason = errReason ?: WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE,
                         rejectedPreShot = errReason == WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.WINDOW_OR_FOCUS_CHANGED ||
                             errReason == WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_OS_VERSION ||
+                            errReason == WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION ||
                             errReason == WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.CAPABILITY_DENIED,
                     )
                 } else {
+                    val cropsLease = WeChatListUnreadEvidenceCoordinator.BitmapResourceLease {
+                        crops.recycle()
+                    }
                     WeChatListUnreadEvidenceCoordinator.WindowCaptureOutcome.Success(
                         WeChatListUnreadEvidenceCoordinator.CapturedWindowBands(
                             widthPx = crops.fullWidthPx,
@@ -969,6 +973,7 @@ class AgentForegroundService : Service() {
                             topOcrBlocksProvider = {
                                 recognizeBitmapStripToFullWindowNorm(
                                     stripBitmap = crops.topCropBitmap,
+                                    bitmapLease = cropsLease,
                                     stripTopOffsetPx = 0,
                                     fullWidthPx = crops.fullWidthPx,
                                     fullHeightPx = crops.fullHeightPx,
@@ -977,6 +982,7 @@ class AgentForegroundService : Service() {
                             bottomOcrBlocksProvider = {
                                 recognizeBitmapStripToFullWindowNorm(
                                     stripBitmap = crops.bottomCropBitmap,
+                                    bitmapLease = cropsLease,
                                     stripTopOffsetPx = crops.bottomBandTopPx,
                                     fullWidthPx = crops.fullWidthPx,
                                     fullHeightPx = crops.fullHeightPx,
@@ -985,13 +991,14 @@ class AgentForegroundService : Service() {
                             badgeCropOcrBlocksProvider = { roiNorm ->
                                 recognizeBottomBadgeRoiCrop(
                                     bottomCrop = crops.bottomCropBitmap,
+                                    cropsLease = cropsLease,
                                     bottomBandTopPx = crops.bottomBandTopPx,
                                     fullWidthPx = crops.fullWidthPx,
                                     fullHeightPx = crops.fullHeightPx,
                                     roiNorm = roiNorm,
                                 )
                             },
-                            release = { crops.recycle() },
+                            release = { cropsLease.release() },
                         )
                     )
                 }
@@ -1032,15 +1039,29 @@ class AgentForegroundService : Service() {
                     diag.anchorWindowId > 0 &&
                     AgentRuntime.wechatPrimaryVerified.value &&
                     !AgentRuntime.personalJwtExpired.value
-                AgentRuntime.updateUnreadListEvidenceUiState(
-                    AgentRuntime.UnreadListEvidenceUiState(
-                        visible = eligible,
-                        checking = coordState.checking,
-                        outcome = coordState.outcome,
-                        reason = coordState.reason,
-                        resultText = coordState.statusText,
+                val cleared = !coordState.checking &&
+                    coordState.outcome == WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome.NONE
+                if (!eligible || cleared) {
+                    AgentRuntime.updateUnreadListEvidenceUiState(
+                        AgentRuntime.UnreadListEvidenceUiState(
+                            visible = eligible,
+                            checking = false,
+                            outcome = WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome.NONE,
+                            reason = coordState.reason,
+                            resultText = "",
+                        )
                     )
-                )
+                } else {
+                    AgentRuntime.updateUnreadListEvidenceUiState(
+                        AgentRuntime.UnreadListEvidenceUiState(
+                            visible = true,
+                            checking = coordState.checking,
+                            outcome = coordState.outcome,
+                            reason = coordState.reason,
+                            resultText = coordState.statusText,
+                        )
+                    )
+                }
             },
             onDebugRecord = { rec ->
                 if (com.touchlink.android.BuildConfig.DEBUG) {
@@ -2217,6 +2238,7 @@ class AgentForegroundService : Service() {
 
     private suspend fun recognizeBitmapStripToFullWindowNorm(
         stripBitmap: Bitmap,
+        bitmapLease: WeChatListUnreadEvidenceCoordinator.BitmapResourceLease,
         stripTopOffsetPx: Int,
         fullWidthPx: Int,
         fullHeightPx: Int,
@@ -2224,79 +2246,124 @@ class AgentForegroundService : Service() {
         scaleToOriginalW: Int = fullWidthPx,
         scaleYOffsetPx: Int = stripTopOffsetPx,
         scaleToOriginalH: Int = stripBitmap.height,
-    ): List<OcrLineBlock> = suspendCancellableCoroutine { cont ->
+    ): List<OcrLineBlock> {
         if (stripBitmap.isRecycled || fullWidthPx <= 0 || fullHeightPx <= 0) {
-            if (cont.isActive) cont.resume(emptyList())
-            return@suspendCancellableCoroutine
+            return emptyList()
         }
-        val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
-        try {
-            val image = InputImage.fromBitmap(stripBitmap, 0)
-            recognizer.process(image)
-                .addOnCompleteListener { task ->
-                    runCatching { recognizer.close() }
-                    if (!cont.isActive) return@addOnCompleteListener
-                    if (!task.isSuccessful || task.isCanceled) {
-                        cont.resume(emptyList())
-                        return@addOnCompleteListener
-                    }
-                    val srcW = stripBitmap.width.coerceAtLeast(1)
-                    val srcH = stripBitmap.height.coerceAtLeast(1)
-                    val out = ArrayList<OcrLineBlock>()
-                    for (block in task.result.textBlocks) {
-                        for (line in block.lines) {
-                            val box = line.boundingBox ?: continue
-                            val mappedLeft = scaleXOffsetPx + ((box.left * scaleToOriginalW) / srcW)
-                            val mappedTop = scaleYOffsetPx + ((box.top * scaleToOriginalH) / srcH)
-                            val mappedRight = scaleXOffsetPx + ((box.right * scaleToOriginalW) / srcW)
-                            val mappedBottom = scaleYOffsetPx + ((box.bottom * scaleToOriginalH) / srcH)
-                            LocalScreenOcrCapture.toNormalizedLineBlock(
-                                rawText = line.text,
-                                left = mappedLeft,
-                                top = mappedTop,
-                                right = mappedRight,
-                                bottom = mappedBottom,
-                                widthPx = fullWidthPx,
-                                heightPx = fullHeightPx,
-                                rawConfidence = line.confidence,
-                            )?.let { out.add(it) }
-                        }
-                    }
-                    cont.resume(out)
+        return runCatching {
+            WeChatListUnreadEvidenceCoordinator.recognizeWithBitmapLease<List<OcrLineBlock>>(
+                lease = bitmapLease,
+            ) { isSubscribed, onTerminal ->
+                if (stripBitmap.isRecycled) {
+                    onTerminal(Result.success(emptyList())) {}
+                    return@recognizeWithBitmapLease
                 }
-        } catch (_: Throwable) {
-            runCatching { recognizer.close() }
-            if (cont.isActive) cont.resume(emptyList())
-        }
+                val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+                try {
+                    val image = InputImage.fromBitmap(stripBitmap, 0)
+                    recognizer.process(image)
+                        .addOnCompleteListener { task ->
+                            if (!task.isSuccessful || task.isCanceled || !isSubscribed()) {
+                                onTerminal(Result.success(emptyList())) {
+                                    recognizer.close()
+                                }
+                                return@addOnCompleteListener
+                            }
+                            val parsed = runCatching {
+                                val srcW = stripBitmap.width.coerceAtLeast(1)
+                                val srcH = stripBitmap.height.coerceAtLeast(1)
+                                val out = ArrayList<OcrLineBlock>()
+                                for (block in task.result.textBlocks) {
+                                    for (line in block.lines) {
+                                        val box = line.boundingBox ?: continue
+                                        val mappedLeft = scaleXOffsetPx + ((box.left * scaleToOriginalW) / srcW)
+                                        val mappedTop = scaleYOffsetPx + ((box.top * scaleToOriginalH) / srcH)
+                                        val mappedRight = scaleXOffsetPx + ((box.right * scaleToOriginalW) / srcW)
+                                        val mappedBottom = scaleYOffsetPx + ((box.bottom * scaleToOriginalH) / srcH)
+                                        LocalScreenOcrCapture.toNormalizedLineBlock(
+                                            rawText = line.text,
+                                            left = mappedLeft,
+                                            top = mappedTop,
+                                            right = mappedRight,
+                                            bottom = mappedBottom,
+                                            widthPx = fullWidthPx,
+                                            heightPx = fullHeightPx,
+                                            rawConfidence = line.confidence,
+                                        )?.let { out.add(it) }
+                                    }
+                                }
+                                out
+                            }
+                            onTerminal(parsed) {
+                                recognizer.close()
+                            }
+                        }
+                } catch (t: Throwable) {
+                    runCatching { recognizer.close() }
+                    onTerminal(Result.success(emptyList())) {}
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     private suspend fun recognizeBottomBadgeRoiCrop(
         bottomCrop: Bitmap,
+        cropsLease: WeChatListUnreadEvidenceCoordinator.BitmapResourceLease,
         bottomBandTopPx: Int,
         fullWidthPx: Int,
         fullHeightPx: Int,
         roiNorm: IntArray,
     ): List<OcrLineBlock> {
-        if (bottomCrop.isRecycled || roiNorm.size != 4 || fullWidthPx <= 0 || fullHeightPx <= 0) {
+        if (roiNorm.size != 4 || fullWidthPx <= 0 || fullHeightPx <= 0) {
             return emptyList()
         }
-        val padX = (fullWidthPx * 10) / 1000
-        val padY = (fullHeightPx * 8) / 1000
-        val x1 = (((roiNorm[0] * fullWidthPx) / 1000) - padX).coerceIn(0, bottomCrop.width - 1)
-        val x2 = (((roiNorm[2] * fullWidthPx) / 1000) + padX).coerceIn(x1 + 1, bottomCrop.width)
-        val y1Global = (((roiNorm[1] * fullHeightPx) / 1000) - padY).coerceIn(bottomBandTopPx, fullHeightPx - 1)
-        val y2Global = (((roiNorm[3] * fullHeightPx) / 1000) + padY).coerceIn(y1Global + 1, fullHeightPx)
-        val localY1 = (y1Global - bottomBandTopPx).coerceIn(0, bottomCrop.height - 1)
-        val localY2 = (y2Global - bottomBandTopPx).coerceIn(localY1 + 1, bottomCrop.height)
-        val roiW = (x2 - x1).coerceAtLeast(1)
-        val roiH = (localY2 - localY1).coerceAtLeast(1)
+        if (!cropsLease.tryRetain()) {
+            return emptyList()
+        }
+        var cropsReleased = false
+        fun releaseCropsOnce() {
+            if (!cropsReleased) {
+                cropsReleased = true
+                cropsLease.release()
+            }
+        }
         var rawPatch: Bitmap? = null
         var upscaled: Bitmap? = null
+        var patchLease: WeChatListUnreadEvidenceCoordinator.BitmapResourceLease? = null
         return try {
-            rawPatch = Bitmap.createBitmap(bottomCrop, x1, localY1, roiW, roiH)
-            upscaled = Bitmap.createScaledBitmap(rawPatch, (roiW * 3).coerceAtMost(360), (roiH * 3).coerceAtMost(240), true)
+            if (bottomCrop.isRecycled) {
+                return emptyList()
+            }
+            val padX = (fullWidthPx * 10) / 1000
+            val padY = (fullHeightPx * 8) / 1000
+            val x1 = (((roiNorm[0] * fullWidthPx) / 1000) - padX).coerceIn(0, bottomCrop.width - 1)
+            val x2 = (((roiNorm[2] * fullWidthPx) / 1000) + padX).coerceIn(x1 + 1, bottomCrop.width)
+            val y1Global = (((roiNorm[1] * fullHeightPx) / 1000) - padY).coerceIn(bottomBandTopPx, fullHeightPx - 1)
+            val y2Global = (((roiNorm[3] * fullHeightPx) / 1000) + padY).coerceIn(y1Global + 1, fullHeightPx)
+            val localY1 = (y1Global - bottomBandTopPx).coerceIn(0, bottomCrop.height - 1)
+            val localY2 = (y2Global - bottomBandTopPx).coerceIn(localY1 + 1, bottomCrop.height)
+            val roiW = (x2 - x1).coerceAtLeast(1)
+            val roiH = (localY2 - localY1).coerceAtLeast(1)
+            val patch = Bitmap.createBitmap(bottomCrop, x1, localY1, roiW, roiH)
+            rawPatch = patch
+            val scaled = Bitmap.createScaledBitmap(patch, (roiW * 3).coerceAtMost(360), (roiH * 3).coerceAtMost(240), true)
+            upscaled = scaled
+            if (scaled !== patch && !patch.isRecycled) {
+                runCatching { patch.recycle() }
+                rawPatch = null
+            }
+            // Release bottomCrop ref now that patch/scaled holds its own buffer, and keep scaled alive until MLKit finishes.
+            releaseCropsOnce()
+            val lease = WeChatListUnreadEvidenceCoordinator.BitmapResourceLease {
+                if (!scaled.isRecycled) runCatching { scaled.recycle() }
+                if (scaled !== patch && !patch.isRecycled) runCatching { patch.recycle() }
+            }
+            patchLease = lease
+            upscaled = null
+            rawPatch = null
             recognizeBitmapStripToFullWindowNorm(
-                stripBitmap = upscaled,
+                stripBitmap = scaled,
+                bitmapLease = lease,
                 stripTopOffsetPx = bottomBandTopPx,
                 fullWidthPx = fullWidthPx,
                 fullHeightPx = fullHeightPx,
@@ -2308,8 +2375,10 @@ class AgentForegroundService : Service() {
         } catch (_: Throwable) {
             emptyList()
         } finally {
+            patchLease?.release()
             runCatching { if (upscaled != null && upscaled !== rawPatch && !upscaled!!.isRecycled) upscaled!!.recycle() }
             runCatching { if (rawPatch != null && !rawPatch!!.isRecycled) rawPatch!!.recycle() }
+            releaseCropsOnce()
         }
     }
 

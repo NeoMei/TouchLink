@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
@@ -661,5 +662,402 @@ class WeChatListUnreadEvidenceTest {
         // Clean singleton state
         AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
         AgentRuntime.resetUnreadReconcileDiag()
+    }
+
+    @Test
+    fun testBitmapResourceLeaseDefersRecycleUntilAllInFlightRecognizersFinishExactlyOnce() {
+        runBlocking {
+            // 1. Cancel mid-flight while recognition driver is still reading pixels -> recycle happens ONLY when driver finishes, strictly once!
+            run {
+                val recycleCount = AtomicInteger(0)
+                val closeCount = AtomicInteger(0)
+                val driverStarted = CompletableDeferred<Unit>()
+                var finishDriver: (() -> Unit)? = null
+                val lease = WeChatListUnreadEvidenceCoordinator.BitmapResourceLease {
+                    recycleCount.incrementAndGet()
+                }
+                val job = launch(Dispatchers.Default) {
+                    try {
+                        WeChatListUnreadEvidenceCoordinator.recognizeWithBitmapLease<List<OcrLineBlock>>(lease) { _, onTerminal ->
+                            finishDriver = {
+                                onTerminal(Result.success(emptyList())) {
+                                    closeCount.incrementAndGet()
+                                }
+                            }
+                            driverStarted.complete(Unit)
+                        }
+                    } finally {
+                        // Even when coordinator/caller releases its owner ref in finally immediately on cancel,
+                        // bitmap must stay alive while in-flight driver has not completed yet!
+                        lease.release()
+                    }
+                }
+                driverStarted.await()
+                job.cancel()
+                job.join()
+                assertEquals("bitmap must NOT recycle while driver is still reading", 0, recycleCount.get())
+                assertEquals(0, closeCount.get())
+
+                // Driver finishes asynchronously later -> close & recycle execute strictly once
+                finishDriver!!.invoke()
+                // Duplicate callback -> ignored, never double-recycles or double-closes
+                finishDriver!!.invoke()
+                assertEquals(1, closeCount.get())
+                assertEquals(1, recycleCount.get())
+            }
+
+            // 2. Concurrent readers (top + bottom strips) + cancel mid-flight -> waits until BOTH drivers finish -> exactly once!
+            run {
+                val recycleCount = AtomicInteger(0)
+                val lease = WeChatListUnreadEvidenceCoordinator.BitmapResourceLease {
+                    recycleCount.incrementAndGet()
+                }
+                val started1 = CompletableDeferred<Unit>()
+                val started2 = CompletableDeferred<Unit>()
+                var finish1: (() -> Unit)? = null
+                var finish2: (() -> Unit)? = null
+                val parent = launch(Dispatchers.Default) {
+                    try {
+                        val j1 = launch {
+                            WeChatListUnreadEvidenceCoordinator.recognizeWithBitmapLease<Int>(lease) { _, onTerminal ->
+                                finish1 = { onTerminal(Result.success(1)) {} }
+                                started1.complete(Unit)
+                            }
+                        }
+                        val j2 = launch {
+                            WeChatListUnreadEvidenceCoordinator.recognizeWithBitmapLease<Int>(lease) { _, onTerminal ->
+                                finish2 = { onTerminal(Result.success(2)) {} }
+                                started2.complete(Unit)
+                            }
+                        }
+                        j1.join()
+                        j2.join()
+                    } finally {
+                        lease.release()
+                    }
+                }
+                started1.await()
+                started2.await()
+                parent.cancel()
+                parent.join()
+                assertEquals(0, recycleCount.get())
+                finish1!!.invoke()
+                assertEquals("still held by reader 2", 0, recycleCount.get())
+                finish2!!.invoke()
+                finish1!!.invoke()
+                finish2!!.invoke()
+                assertEquals("recycled strictly once after all readers complete", 1, recycleCount.get())
+            }
+
+            // 3. Synchronous exception in startRecognition & async failure & pre-cancelled coroutine -> exactly once!
+            run {
+                val syncRecycle = AtomicInteger(0)
+                val syncLease = WeChatListUnreadEvidenceCoordinator.BitmapResourceLease { syncRecycle.incrementAndGet() }
+                try {
+                    try {
+                        WeChatListUnreadEvidenceCoordinator.recognizeWithBitmapLease<Int>(syncLease) { _, _ ->
+                            error("sync MLKit init failure")
+                        }
+                    } finally {
+                        syncLease.release()
+                    }
+                } catch (_: IllegalStateException) {
+                    // expected
+                }
+                assertEquals(1, syncRecycle.get())
+
+                val asyncRecycle = AtomicInteger(0)
+                val asyncClose = AtomicInteger(0)
+                val asyncLease = WeChatListUnreadEvidenceCoordinator.BitmapResourceLease { asyncRecycle.incrementAndGet() }
+                try {
+                    try {
+                        WeChatListUnreadEvidenceCoordinator.recognizeWithBitmapLease<Int>(asyncLease) { _, onTerminal ->
+                            onTerminal(Result.failure(RuntimeException("mlkit process failed"))) {
+                                asyncClose.incrementAndGet()
+                            }
+                            // Duplicate callback on failure -> ignored
+                            onTerminal(Result.failure(RuntimeException("dup"))) {
+                                asyncClose.incrementAndGet()
+                            }
+                        }
+                    } finally {
+                        asyncLease.release()
+                    }
+                } catch (_: RuntimeException) {
+                    // expected
+                }
+                assertEquals(1, asyncClose.get())
+                assertEquals(1, asyncRecycle.get())
+
+                val preRecycle = AtomicInteger(0)
+                val preStarted = AtomicInteger(0)
+                val preLease = WeChatListUnreadEvidenceCoordinator.BitmapResourceLease { preRecycle.incrementAndGet() }
+                val preJob = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    try {
+                        WeChatListUnreadEvidenceCoordinator.recognizeWithBitmapLease<Int>(preLease) { _, _ ->
+                            preStarted.incrementAndGet()
+                        }
+                    } finally {
+                        preLease.release()
+                    }
+                }
+                preJob.cancel()
+                preJob.join()
+                preLease.release() // caller fallback if never entered finally
+                assertEquals(0, preStarted.get())
+                assertEquals(1, preRecycle.get())
+            }
+        }
+    }
+
+    @Test
+    fun testCoordinatorOrderedUiPublishNeverShowsStaleResultAfterClearOnExitBindingOrServiceStop() {
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val base = 300_000L
+                val env = baseEnv(nowMs = base)
+                val token = UserTapToken()
+
+                // 1. Stale binding/invalidation DURING readEnvironmentSnapshot MUST prevent CHECKING or result from publishing!
+                run {
+                    val published = java.util.Collections.synchronizedList(mutableListOf<WeChatListUnreadEvidenceCoordinator.UnreadListEvidenceCoordinatorState>())
+                    val envReadEntered = CompletableDeferred<Unit>()
+                    val allowEnvReadReturn = CompletableDeferred<Unit>()
+                    var firstRead = true
+                    val coord = WeChatListUnreadEvidenceCoordinator(
+                        scope = scope,
+                        clockMs = { base },
+                        isAndroid14OrAbove = { true },
+                        hasWindowScreenshotCapability = { true },
+                        readEnvironmentSnapshot = {
+                            if (firstRead) {
+                                firstRead = false
+                                envReadEntered.complete(Unit)
+                                runBlocking { allowEnvReadReturn.await() }
+                            }
+                            env
+                        },
+                        captureWindowTopBottom = { _, _ ->
+                            WindowCaptureOutcome.Failure(UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE)
+                        },
+                        recognizeBandsAndAnalyze = { error("must not run after invalidation during snapshot") },
+                        onUiStateUpdated = { published.add(it) },
+                    )
+                    val triggerThread = Thread {
+                        coord.triggerFromUserClick(token)
+                    }.apply { start() }
+                    envReadEntered.await()
+                    // Invalidate while trigger is mid-snapshot
+                    coord.onBindingOrRoundInvalidated()
+                    allowEnvReadReturn.complete(Unit)
+                    triggerThread.join(2_000L)
+                    delay(40L)
+                    assertEquals(UnreadListEvidenceOutcome.NONE, coord.snapshotState().outcome)
+                    assertFalse("stale CHECKING must never be published after invalidation", published.any { it.checking })
+                    assertEquals(UnreadListEvidenceOutcome.NONE, published.last().outcome)
+                }
+
+                // 2. Exiting overlay / binding change / stopping service while CHECKING / analyzing NEVER blocks on capture and NEVER publishes stale result after cleared!
+                val invalidations = listOf("overlay_exit", "binding_change", "service_stop")
+                for ((idx, kind) in invalidations.withIndex()) {
+                    val published = java.util.Collections.synchronizedList(mutableListOf<WeChatListUnreadEvidenceCoordinator.UnreadListEvidenceCoordinatorState>())
+                    val analyzeEntered = CompletableDeferred<Unit>()
+                    val releaseAnalyze = CompletableDeferred<Unit>()
+                    var coordRef: WeChatListUnreadEvidenceCoordinator? = null
+                    val coord = WeChatListUnreadEvidenceCoordinator(
+                        scope = scope,
+                        clockMs = { base + idx * 5_000L },
+                        isAndroid14OrAbove = { true },
+                        hasWindowScreenshotCapability = { true },
+                        readEnvironmentSnapshot = { env.copy(diagState = env.diagState.copy(recordedAtMs = base - 10_000L, expiresAtMs = base + 100_000L)) },
+                        captureWindowTopBottom = { _, _ ->
+                            WindowCaptureOutcome.Success(
+                                CapturedWindowBands(
+                                    widthPx = widthPx,
+                                    heightPx = heightPx,
+                                    bottomPixelReader = buildSyntheticBottomPixelReader(),
+                                    topOcrBlocksProvider = { emptyList() },
+                                    bottomOcrBlocksProvider = { emptyList() },
+                                    release = {},
+                                )
+                            )
+                        },
+                        recognizeBandsAndAnalyze = { bands ->
+                            analyzeEntered.complete(Unit)
+                            releaseAnalyze.await()
+                            WeChatListUnreadEvidenceAnalyzer.analyze(
+                                widthPx = bands.widthPx,
+                                heightPx = bands.heightPx,
+                                topOcrBlocks = listOf(OcrLineBlock("微信(3)", intArrayOf(42, 65, 220, 108), confidence = 0.95f)),
+                                bottomOcrBlocks = defaultBottomTabBlocks() + listOf(OcrLineBlock("3", intArrayOf(165, 895, 210, 922), confidence = 0.95f)),
+                                bottomPixelReader = bands.bottomPixelReader,
+                            )
+                        },
+                        onUiStateUpdated = { published.add(it) },
+                    )
+                    coordRef = coord
+                    assertTrue(coord.triggerFromUserClick(token))
+                    analyzeEntered.await()
+                    assertTrue(published.last().checking)
+
+                    // Trigger invalidation on caller thread WHILE worker is stuck inside recognizeBandsAndAnalyze -> must return promptly without deadlock!
+                    when (kind) {
+                        "overlay_exit" -> coordRef.onOverlayExited()
+                        "binding_change" -> coordRef.onBindingOrRoundInvalidated()
+                        else -> coordRef.onServiceDestroyed()
+                    }
+                    // Allow worker to attempt final publish after clear
+                    releaseAnalyze.complete(Unit)
+                    delay(50L)
+
+                    val snap = coord.snapshotState()
+                    assertEquals("$kind cleared snapshot outcome", UnreadListEvidenceOutcome.NONE, snap.outcome)
+                    assertEquals("$kind cleared snapshot text", "", snap.statusText)
+                    assertFalse(snap.checking)
+                    assertEquals("$kind last UI state MUST stay cleared", UnreadListEvidenceOutcome.NONE, published.last().outcome)
+                    assertEquals("$kind last UI text MUST stay empty", "", published.last().statusText)
+                    assertFalse(published.last().checking)
+                }
+
+                // 3. Stress concurrent finish vs onOverlayExited right around final UI emit -> cleared always stays final!
+                repeat(25) { iter ->
+                    val published = java.util.Collections.synchronizedList(mutableListOf<WeChatListUnreadEvidenceCoordinator.UnreadListEvidenceCoordinatorState>())
+                    val gate = CompletableDeferred<Unit>()
+                    val coord = WeChatListUnreadEvidenceCoordinator(
+                        scope = scope,
+                        clockMs = { base + 50_000L + iter * 5_000L },
+                        isAndroid14OrAbove = { true },
+                        hasWindowScreenshotCapability = { true },
+                        readEnvironmentSnapshot = {
+                            env.copy(diagState = env.diagState.copy(recordedAtMs = base, expiresAtMs = base + 500_000L))
+                        },
+                        captureWindowTopBottom = { _, _ ->
+                            WindowCaptureOutcome.Success(
+                                CapturedWindowBands(
+                                    widthPx = widthPx,
+                                    heightPx = heightPx,
+                                    bottomPixelReader = buildSyntheticBottomPixelReader(),
+                                    topOcrBlocksProvider = { emptyList() },
+                                    bottomOcrBlocksProvider = { emptyList() },
+                                    release = {},
+                                )
+                            )
+                        },
+                        recognizeBandsAndAnalyze = { bands ->
+                            gate.await()
+                            WeChatListUnreadEvidenceAnalyzer.analyze(
+                                widthPx = bands.widthPx,
+                                heightPx = bands.heightPx,
+                                topOcrBlocks = listOf(OcrLineBlock("微信(3)", intArrayOf(42, 65, 220, 108), confidence = 0.95f)),
+                                bottomOcrBlocks = defaultBottomTabBlocks() + listOf(OcrLineBlock("3", intArrayOf(165, 895, 210, 922), confidence = 0.95f)),
+                                bottomPixelReader = bands.bottomPixelReader,
+                            )
+                        },
+                        onUiStateUpdated = { published.add(it) },
+                    )
+                    assertTrue(coord.triggerFromUserClick(token))
+                    gate.complete(Unit)
+                    coord.onOverlayExited()
+                    delay(15L)
+                    assertEquals(UnreadListEvidenceOutcome.NONE, coord.snapshotState().outcome)
+                    assertEquals(UnreadListEvidenceOutcome.NONE, published.last().outcome)
+                    assertEquals("", published.last().statusText)
+                    assertFalse(published.last().checking)
+                }
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun testBandSlicesStrictOnePlusBoundsAndLandscapeOrUnsupportedLayoutRejection() {
+        // 1. OnePlus 1080x2376: top strictly y < 258, bottom strictly y >= 2120!
+        val opSlices = WeChatListUnreadEvidenceAnalyzer.computeBandSlices(1080, 2376)!!
+        assertEquals(0, opSlices.topBandTopPx)
+        assertTrue("top must be strictly y < 258, got ${opSlices.topBandBottomPx}", opSlices.topBandBottomPx <= 258)
+        assertTrue("bottom must be strictly y >= 2120, got ${opSlices.bottomBandTopPx}", opSlices.bottomBandTopPx >= 2120)
+        assertEquals(2376, opSlices.bottomBandBottomPx)
+
+        // Blocks inside old 333 / 2067 leak zone MUST be ignored and never parsed as header or bottom tabs/badges!
+        // On 1080x2376, y=260..320 => norm ~109..135; y=2070..2115 => norm ~871..890
+        val leakRes = WeChatListUnreadEvidenceAnalyzer.analyze(
+            widthPx = 1080,
+            heightPx = 2376,
+            topOcrBlocks = listOf(
+                // Inside leaked row y=262..310 (~110..130 norm): looks like "微信(9)" chat message from preview -> MUST reject!
+                OcrLineBlock("微信(9)", intArrayOf(42, 110, 220, 130), confidence = 0.99f),
+            ),
+            bottomOcrBlocks = defaultBottomTabBlocks() + listOf(
+                // Badge/text in leaked y=2070..2110 (~871..888 norm) -> MUST NOT be picked up!
+                OcrLineBlock("9", intArrayOf(165, 872, 210, 888), confidence = 0.99f),
+            ),
+            bottomPixelReader = { px, py ->
+                val nx = (px * 1000) / 1080
+                val ny = (py * 1000) / 2376
+                when {
+                    nx in 165..210 && ny in 895..922 -> if (nx in 182..192 && ny in 903..915) argb(255, 255, 255, 255) else argb(255, 250, 81, 81)
+                    nx in 100..170 && ny in 900..940 -> argb(255, 7, 193, 96)
+                    else -> argb(255, 247, 247, 247)
+                }
+            },
+        )
+        assertEquals(UnreadListEvidenceOutcome.UNVERIFIED, leakRes.outcome)
+        assertEquals(UnreadListEvidenceReason.NO_TOP_UNREAD_HEADER, leakRes.reason)
+
+        // Valid blocks strictly inside OnePlus y<258 and y>=2120 succeed!
+        val validOpRes = WeChatListUnreadEvidenceAnalyzer.analyze(
+            widthPx = 1080,
+            heightPx = 2376,
+            topOcrBlocks = listOf(OcrLineBlock("微信(5)", intArrayOf(42, 65, 220, 106), confidence = 0.96f)),
+            bottomOcrBlocks = defaultBottomTabBlocks() + listOf(OcrLineBlock("5", intArrayOf(165, 895, 210, 922), confidence = 0.96f)),
+            bottomPixelReader = { px, py ->
+                val nx = (px * 1000) / 1080
+                val ny = (py * 1000) / 2376
+                when {
+                    nx in 165..210 && ny in 895..922 -> if (nx in 182..192 && ny in 903..915) argb(255, 255, 255, 255) else argb(255, 250, 81, 81)
+                    nx in 100..170 && ny in 900..940 -> argb(255, 7, 193, 96)
+                    else -> argb(255, 247, 247, 247)
+                }
+            },
+        )
+        assertEquals(UnreadListEvidenceOutcome.HAS_UNREAD_EVIDENCE, validOpRes.outcome)
+
+        // Badge count mismatch sitting at bottom border (norm 872..888, above bottomBandTopPx 2120) MUST NOT corrupt badge OCR,
+        // while a block genuinely inside bottomBandTopPx..heightPx still validates normally, and pixelReader never gets called with py < 2120!
+        WeChatListUnreadEvidenceAnalyzer.analyze(
+            widthPx = 1080,
+            heightPx = 2376,
+            topOcrBlocks = listOf(OcrLineBlock("微信(5)", intArrayOf(42, 65, 220, 106), confidence = 0.96f)),
+            bottomOcrBlocks = defaultBottomTabBlocks() + listOf(OcrLineBlock("5", intArrayOf(165, 895, 210, 922), confidence = 0.96f)),
+            bottomPixelReader = { _, py ->
+                assertTrue("bottomPixelReader MUST NOT be called above 2120, was py=$py", py >= 2120)
+                argb(255, 247, 247, 247)
+            },
+        )
+
+        // 2. Landscape, square, tablet/short portrait, ultra-narrow split-screen, and tiny sizes ALL rejected!
+        val unsupportedDimensions = listOf(
+            2376 to 1080, // landscape
+            2400 to 1080, // landscape
+            1080 to 1080, // square
+            1080 to 1920, // 16:9 (1.778 < 1.95)
+            1600 to 2000, // 4:5 foldable/tablet
+            540 to 2376,  // half-width split screen (4.40 > 2.35)
+            300 to 660,   // below min dimensions
+        )
+        for ((w, h) in unsupportedDimensions) {
+            assertEquals("slices for ${w}x${h} must be null", null, WeChatListUnreadEvidenceAnalyzer.computeBandSlices(w, h))
+            val res = WeChatListUnreadEvidenceAnalyzer.analyze(
+                widthPx = w,
+                heightPx = h,
+                topOcrBlocks = listOf(OcrLineBlock("微信(3)", intArrayOf(42, 65, 220, 106), confidence = 0.96f)),
+                bottomOcrBlocks = defaultBottomTabBlocks() + listOf(OcrLineBlock("3", intArrayOf(165, 895, 210, 922), confidence = 0.96f)),
+                bottomPixelReader = { _, _ -> error("must not sample unsupported ${w}x${h}") },
+            )
+            assertEquals(UnreadListEvidenceOutcome.UNVERIFIED, res.outcome)
+            assertEquals(UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION, res.reason)
+        }
     }
 }

@@ -7,10 +7,16 @@ import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListE
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.coroutineContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Pure single-flight, user-tap-only coordinator for local WeChat list unread-indicator checks.
@@ -40,6 +46,103 @@ internal class WeChatListUnreadEvidenceCoordinator(
 
     class UserTapToken internal constructor()
 
+    internal class BitmapResourceLease(
+        private val onRelease: () -> Unit,
+    ) {
+        private val refs = AtomicInteger(1)
+        private val released = AtomicBoolean(false)
+
+        fun tryRetain(): Boolean {
+            while (true) {
+                val cur = refs.get()
+                if (cur <= 0) return false
+                if (refs.compareAndSet(cur, cur + 1)) return true
+            }
+        }
+
+        fun release() {
+            val rem = refs.decrementAndGet()
+            if (rem <= 0 && released.compareAndSet(false, true)) {
+                runCatching { onRelease() }
+            }
+        }
+    }
+
+    companion object {
+        /**
+         * Retains [lease] across an asynchronous bitmap recognition callback (such as MLKit TextRecognizer.process)
+         * and releases the task's reference strictly after the recognition driver completes (even if cancelled early),
+         * guaranteeing underlying bitmap recycling happens at most once and never while recognition is reading pixels.
+         */
+        internal suspend fun <T> recognizeWithBitmapLease(
+            lease: BitmapResourceLease,
+            startRecognition: (
+                isSubscribed: () -> Boolean,
+                onTerminal: (outcome: Result<T>?, closeRecognizer: () -> Unit) -> Unit,
+            ) -> Unit,
+        ): T {
+            coroutineContext.ensureActive()
+            if (!lease.tryRetain()) {
+                throw IllegalStateException("BitmapResourceLease already released")
+            }
+            val taskReleased = AtomicBoolean(false)
+            fun releaseTaskOnce() {
+                if (taskReleased.compareAndSet(false, true)) {
+                    lease.release()
+                }
+            }
+            return suspendCancellableCoroutine { cont ->
+                val cancelled = AtomicBoolean(false)
+                fun isSubscribed(): Boolean = !cancelled.get() && cont.isActive
+                cont.invokeOnCancellation {
+                    cancelled.set(true)
+                }
+                if (!isSubscribed()) {
+                    releaseTaskOnce()
+                    return@suspendCancellableCoroutine
+                }
+                val terminalHandled = AtomicBoolean(false)
+                val onTerminal: (Result<T>?, () -> Unit) -> Unit = { outcome, closeRecognizer ->
+                    if (terminalHandled.compareAndSet(false, true)) {
+                        try {
+                            runCatching { closeRecognizer() }
+                        } finally {
+                            releaseTaskOnce()
+                        }
+                        if (isSubscribed()) {
+                            when {
+                                outcome == null -> cont.cancel()
+                                outcome.isSuccess -> cont.resume(outcome.getOrThrow())
+                                else -> {
+                                    val err = outcome.exceptionOrNull()!!
+                                    if (err is CancellationException) {
+                                        cont.cancel(err)
+                                    } else {
+                                        cont.resumeWithException(err)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                try {
+                    startRecognition(::isSubscribed, onTerminal)
+                } catch (t: Throwable) {
+                    if (terminalHandled.compareAndSet(false, true)) {
+                        releaseTaskOnce()
+                        if (isSubscribed()) {
+                            if (t is CancellationException) {
+                                cont.cancel(t)
+                            } else {
+                                cont.resumeWithException(t)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     internal data class CapturedWindowBands(
         val widthPx: Int,
         val heightPx: Int,
@@ -67,13 +170,29 @@ internal class WeChatListUnreadEvidenceCoordinator(
     )
 
     private val stateLock = Any()
+    private val uiPublishLock = Any()
     private var generationEpoch: Long = 0L
+    private var stateSeq: Long = 0L
+    private var lastPublishedSeq: Long = 0L
     private var inFlight: Boolean = false
     private var activeJob: Job? = null
     private var overlayVisible: Boolean = true
     private var serviceAlive: Boolean = true
     private var lastTriggerMs: Long = Long.MIN_VALUE
     private var currentState = UnreadListEvidenceCoordinatorState()
+
+    private fun publishStateInOrder() {
+        synchronized(uiPublishLock) {
+            val (latestSeq, latestState) = synchronized(stateLock) {
+                stateSeq to currentState
+            }
+            if (latestSeq <= lastPublishedSeq) {
+                return
+            }
+            lastPublishedSeq = latestSeq
+            onUiStateUpdated(latestState)
+        }
+    }
 
     internal fun onOverlayShown() {
         synchronized(stateLock) {
@@ -99,21 +218,20 @@ internal class WeChatListUnreadEvidenceCoordinator(
         markServiceDead: Boolean = false,
     ) {
         val jobToCancel: Job?
-        val clearedState: UnreadListEvidenceCoordinatorState
         val emitDropDebug: Boolean
         synchronized(stateLock) {
             generationEpoch++
+            stateSeq++
             inFlight = false
             jobToCancel = activeJob
             activeJob = null
             if (markOverlayHidden) overlayVisible = false
             if (markServiceDead) serviceAlive = false
             emitDropDebug = currentState.checking || currentState.outcome != UnreadListEvidenceOutcome.NONE
-            clearedState = UnreadListEvidenceCoordinatorState()
-            currentState = clearedState
+            currentState = UnreadListEvidenceCoordinatorState()
         }
         jobToCancel?.cancel(CancellationException("Unread evidence invalidated: ${reason.name}"))
-        onUiStateUpdated(clearedState)
+        publishStateInOrder()
         if (emitDropDebug) {
             onDebugRecord(
                 UnreadListEvidenceDebugRecord(
@@ -136,7 +254,7 @@ internal class WeChatListUnreadEvidenceCoordinator(
             return false
         }
         val nowMs = clockMs()
-        synchronized(stateLock) {
+        val entryEpoch = synchronized(stateLock) {
             if (!serviceAlive || !overlayVisible) {
                 return false
             }
@@ -149,6 +267,7 @@ internal class WeChatListUnreadEvidenceCoordinator(
                 )
                 return false
             }
+            generationEpoch
         }
         // Snapshot external environment outside stateLock (no IPC/system calls under lock).
         val initialEnv = readEnvironmentSnapshot()
@@ -160,15 +279,16 @@ internal class WeChatListUnreadEvidenceCoordinator(
         val osSupported = isAndroid14OrAbove()
         val capSupported = hasWindowScreenshotCapability()
 
-        var failUiState: UnreadListEvidenceCoordinatorState? = null
+        var failRecord: UnreadListEvidenceDebugRecord? = null
         var duplicateOrInactive = false
+        var invalidatedDuringSnapshot = false
         var myEpoch = -1L
         var anchor: UnreadEvidenceRoundAnchor? = null
-        var checkingUiState: UnreadListEvidenceCoordinatorState? = null
+        var shouldEmitCheckingUi = false
 
         synchronized(stateLock) {
-            if (!serviceAlive || !overlayVisible) {
-                duplicateOrInactive = true
+            if (!serviceAlive || !overlayVisible || generationEpoch != entryEpoch) {
+                invalidatedDuringSnapshot = true
             } else if (inFlight || (lastTriggerMs != Long.MIN_VALUE && (nowMs - lastTriggerMs) in 0 until minTapIntervalMs)) {
                 duplicateOrInactive = true
             } else {
@@ -188,23 +308,27 @@ internal class WeChatListUnreadEvidenceCoordinator(
                         statusText = WeChatListUnreadEvidenceAnalyzer.TEXT_RESULT_UNVERIFIED,
                         lastDebugRecord = rec,
                     )
+                    stateSeq++
                     currentState = s
-                    failUiState = s
+                    failRecord = rec
                 } else {
                     anchor = WeChatListUnreadEvidenceAnalyzer.buildRoundAnchor(initialEnv)
                     lastTriggerMs = nowMs
                     inFlight = true
                     myEpoch = ++generationEpoch
-                    val s = UnreadListEvidenceCoordinatorState(
+                    stateSeq++
+                    currentState = UnreadListEvidenceCoordinatorState(
                         checking = true,
                         outcome = UnreadListEvidenceOutcome.CHECKING,
                         reason = UnreadListEvidenceReason.NONE,
                         statusText = WeChatListUnreadEvidenceAnalyzer.TEXT_CHECKING_UNREAD_HINT,
                     )
-                    currentState = s
-                    checkingUiState = s
+                    shouldEmitCheckingUi = true
                 }
             }
+        }
+        if (invalidatedDuringSnapshot) {
+            return false
         }
         if (duplicateOrInactive) {
             onDebugRecord(
@@ -215,23 +339,31 @@ internal class WeChatListUnreadEvidenceCoordinator(
             )
             return false
         }
-        failUiState?.let { s ->
-            onUiStateUpdated(s)
-            s.lastDebugRecord?.let(onDebugRecord)
+        failRecord?.let { rec ->
+            publishStateInOrder()
+            onDebugRecord(rec)
             return false
         }
-        checkingUiState?.let(onUiStateUpdated)
+        if (shouldEmitCheckingUi) {
+            publishStateInOrder()
+        }
 
         val validAnchor = anchor ?: return false
-        val launchedJob = scope.launch {
+        val launchedJob = scope.launch(start = CoroutineStart.LAZY) {
             executeCheckRound(myEpoch, validAnchor)
         }
-        synchronized(stateLock) {
-            if (generationEpoch == myEpoch && inFlight) {
+        val shouldStart = synchronized(stateLock) {
+            if (generationEpoch == myEpoch && inFlight && serviceAlive && overlayVisible) {
                 activeJob = launchedJob
+                true
             } else {
-                launchedJob.cancel()
+                false
             }
+        }
+        if (shouldStart) {
+            launchedJob.start()
+        } else {
+            launchedJob.cancel()
         }
         return true
     }
@@ -309,7 +441,7 @@ internal class WeChatListUnreadEvidenceCoordinator(
                 env = envFinal,
                 nowMs = clockMs(),
             )
-            var stateToEmit: UnreadListEvidenceCoordinatorState? = null
+            var shouldPublishUi = false
             var recordToEmit: UnreadListEvidenceDebugRecord? = null
             synchronized(stateLock) {
                 if (!serviceAlive || !overlayVisible) {
@@ -317,6 +449,9 @@ internal class WeChatListUnreadEvidenceCoordinator(
                     if (activeJob === coroutineContext[Job]) {
                         activeJob = null
                     }
+                    stateSeq++
+                    currentState = UnreadListEvidenceCoordinatorState()
+                    shouldPublishUi = true
                     recordToEmit = analysis.debugRecord.copy(
                         outcome = UnreadListEvidenceOutcome.NONE,
                         reason = if (!serviceAlive) UnreadListEvidenceReason.SERVICE_DESTROYED else UnreadListEvidenceReason.OVERLAY_EXITED,
@@ -341,8 +476,9 @@ internal class WeChatListUnreadEvidenceCoordinator(
                             statusText = WeChatListUnreadEvidenceAnalyzer.TEXT_RESULT_UNVERIFIED,
                             lastDebugRecord = droppedRecord,
                         )
+                        stateSeq++
                         currentState = failState
-                        stateToEmit = failState
+                        shouldPublishUi = true
                         recordToEmit = droppedRecord
                     } else {
                         val finalText = when (analysis.outcome) {
@@ -357,13 +493,16 @@ internal class WeChatListUnreadEvidenceCoordinator(
                             statusText = finalText,
                             lastDebugRecord = analysis.debugRecord,
                         )
+                        stateSeq++
                         currentState = finalState
-                        stateToEmit = finalState
+                        shouldPublishUi = true
                         recordToEmit = analysis.debugRecord
                     }
                 }
             }
-            stateToEmit?.let(onUiStateUpdated)
+            if (shouldPublishUi) {
+                publishStateInOrder()
+            }
             recordToEmit?.let(onDebugRecord)
         } catch (ce: CancellationException) {
             throw ce
@@ -387,14 +526,15 @@ internal class WeChatListUnreadEvidenceCoordinator(
         reason: UnreadListEvidenceReason,
         usedShot: Boolean,
     ) {
-        var uiToEmit: UnreadListEvidenceCoordinatorState? = null
+        var shouldPublishUi = false
         var recordToEmit: UnreadListEvidenceDebugRecord? = null
         synchronized(stateLock) {
             if (!serviceAlive || !overlayVisible) {
                 inFlight = false
                 activeJob = null
+                stateSeq++
                 currentState = UnreadListEvidenceCoordinatorState()
-                uiToEmit = currentState
+                shouldPublishUi = true
                 recordToEmit = UnreadListEvidenceDebugRecord(
                     outcome = UnreadListEvidenceOutcome.NONE,
                     reason = if (!serviceAlive) UnreadListEvidenceReason.SERVICE_DESTROYED else UnreadListEvidenceReason.OVERLAY_EXITED,
@@ -424,12 +564,15 @@ internal class WeChatListUnreadEvidenceCoordinator(
                     statusText = WeChatListUnreadEvidenceAnalyzer.TEXT_RESULT_UNVERIFIED,
                     lastDebugRecord = failRecord,
                 )
+                stateSeq++
                 currentState = failState
-                uiToEmit = failState
+                shouldPublishUi = true
                 recordToEmit = failRecord
             }
         }
-        uiToEmit?.let(onUiStateUpdated)
+        if (shouldPublishUi) {
+            publishStateInOrder()
+        }
         recordToEmit?.let(onDebugRecord)
     }
 

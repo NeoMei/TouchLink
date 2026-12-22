@@ -3211,11 +3211,33 @@ class AgentAccessibilityService : AccessibilityService() {
         if (expectedWindowId <= 0) {
             return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.WINDOW_OR_FOCUS_CHANGED to null
         }
+        fun isLayoutSupportedPreShot(): Boolean {
+            val (screenW, screenH) = getScreenSize()
+            if (WeChatListUnreadEvidenceAnalyzer.computeBandSlices(screenW, screenH) == null) {
+                return false
+            }
+            val winList = runCatching { windows }.getOrNull().orEmpty()
+            val targetWin = winList.firstOrNull { it.id == expectedWindowId }
+            if (targetWin != null) {
+                val rect = Rect()
+                targetWin.getBoundsInScreen(rect)
+                if (WeChatListUnreadEvidenceAnalyzer.computeBandSlices(rect.width(), rect.height()) == null) {
+                    return false
+                }
+            }
+            return true
+        }
+        if (!isLayoutSupportedPreShot()) {
+            return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION to null
+        }
         val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
         if (elapsed in 0..1080L) {
             delay(1080L - elapsed)
         }
         suspend fun runHiddenShot(): Pair<WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason?, UnreadEvidenceWindowCrops?> {
+            if (!isLayoutSupportedPreShot()) {
+                return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION to null
+            }
             if (!beforeShotCheck()) {
                 return WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.WINDOW_OR_FOCUS_CHANGED to null
             }
@@ -3266,7 +3288,7 @@ class AgentAccessibilityService : AccessibilityService() {
                                 val w = soft.width
                                 val h = soft.height
                                 val slices = WeChatListUnreadEvidenceAnalyzer.computeBandSlices(w, h)
-                                    ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
+                                    ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.UNSUPPORTED_LAYOUT_OR_ORIENTATION to null
                                 val tH = (slices.topBandBottomPx - slices.topBandTopPx).coerceAtLeast(1)
                                 val bH = (slices.bottomBandBottomPx - slices.bottomBandTopPx).coerceAtLeast(1)
                                 val tCrop = Bitmap.createBitmap(soft, 0, slices.topBandTopPx, w, tH)
