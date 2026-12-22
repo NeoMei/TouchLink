@@ -541,6 +541,9 @@ object WeChatChatBackfillVerifier {
         return foldedPrimary == foldedSecondary
     }
 
+    internal fun isHighConfidenceProfileActionBlock(block: OcrLineBlock): Boolean =
+        resolveHighConfidenceLayoutText(block, PROFILE_ACTION_LANDMARKS) != null
+
     internal fun isSecondPassPriorityLandmark(block: OcrLineBlock): Boolean {
         val txt = block.text.trim()
         if (txt in ME_TAB_LANDMARKS || txt in HOME_TAB_SLOTS || txt in PROFILE_ACTION_LANDMARKS) {
@@ -558,6 +561,8 @@ object WeChatChatBackfillVerifier {
     ): String? {
         if (block.recheckedMeMenuLandmark.isNotEmpty()) {
             if (block.hasBubbleContainerProof) return null
+            val b = block.boundsNorm
+            if (b.size != 4 || b[0] !in 80..235 || b[2] > 510 || b[1] !in 205..850) return null
             val rec = block.recheckedMeMenuLandmark
             if (rec in allowedLabels &&
                 rec in ME_TAB_LANDMARKS &&
@@ -1126,14 +1131,17 @@ object WeChatChatBackfillVerifier {
     // the Me page (e.g. "输入消息" at y=817/830) always reject identity verification.
     private fun isChatInputIndicatorForIdentity(b: OcrLineBlock): Boolean {
         if (b.boundsNorm.size != 4 || b.boundsNorm[1] < 520) return false
-        val txt = b.text.trim()
-        if (txt in setOf("按住 说话", "Hold to Talk", "切换到按住说话", "切换到键盘", "更多功能按钮", "输入消息")) {
-            return true
+        val inputExactTokens = setOf("按住 说话", "Hold to Talk", "切换到按住说话", "切换到键盘", "更多功能按钮", "输入消息")
+        val sendExactTokens = setOf("发送", "Send")
+        fun matchesInputToken(text: String): Boolean {
+            if (text in inputExactTokens) return true
+            if (text in sendExactTokens) {
+                return b.boundsNorm[1] >= 850 || b.boundsNorm[0] >= 700
+            }
+            return false
         }
-        if (txt in setOf("发送", "Send")) {
-            return b.boundsNorm[1] >= 850 || b.boundsNorm[0] >= 700
-        }
-        return false
+        if (matchesInputToken(b.text.trim())) return true
+        return hasValidHighConfidence(b.secondaryConfidence) && matchesInputToken(b.secondaryText.trim())
     }
 
     private fun isCredibleBottomInputBarOcrChrome(
@@ -1182,6 +1190,15 @@ object WeChatChatBackfillVerifier {
         MISSING_CANDIDATES,
         INVALID_POSITION,
         LOW_CONFIDENCE,
+        ALREADY_COMPLETE,
+        SKIPPED_BUDGET,
+        ABORTED_TIMEOUT,
+        SKIPPED_PROFILE_CONTEXT,
+        SKIPPED_NON_ME_CONTEXT,
+        SKIPPED_ID_CONFLICT,
+        SKIPPED_ID_LABEL_MISSING,
+        SKIPPED_ID_LOW_CONF,
+        ABORTED_NON_ME_PROBE,
     }
 
     private data class MeMenuLayoutAnalysis(
@@ -1263,44 +1280,18 @@ object WeChatChatBackfillVerifier {
         }
         if (analyzeMeMenuRows(blocks).detail != MeTabLayoutFailureDetail.OK) return false
 
-        val upper = blocks.filter { it.boundsNorm.size != 4 || it.boundsNorm[1] <= 560 }
-        val seenIds = LinkedHashSet<String>()
-        for (b in upper) {
-            meAccount(b.text.trim().removePrefix("|"))?.let { seenIds.add(it) }
-            meAccount(b.secondaryText.trim())?.let { seenIds.add(it) }
-        }
-        val directRows = upper.filter { meAccount(it.text.trim().removePrefix("|")) != null }
-        if (directRows.size > 1) return false
-        val directRow = directRows.singleOrNull()
-        if (directRow != null) {
-            val id = meAccount(directRow.text.trim().removePrefix("|")) ?: return false
-            if (seenIds != setOf(id)) return false
-            if (hasSpuriousIdStroke(directRow)) {
-                return hasValidHighConfidence(directRow.secondaryConfidence) &&
-                    meAccount(directRow.secondaryText) == id
-            }
-            return hasCorroboratedTextConfidence(directRow, allowWechatIdLabelColonFold = true)
-        }
+        val observed = collectObservedMeWechatIds(blocks)
+        if (observed.hasConflict) return false
+        if (observed.corroboratedIds.size == 1) return true
 
-        val labelBlock = upper.firstOrNull {
-            WECHAT_ID_LABEL_ONLY_REGEX.matches(it.text.trim()) && it.boundsNorm.size == 4
-        } ?: return false
-        if (!hasCorroboratedTextConfidence(labelBlock, allowWechatIdLabelColonFold = true)) return false
-        val labelRowY = (labelBlock.boundsNorm[1] + labelBlock.boundsNorm[3]) / 2
-        val adjValues = upper.filter { b ->
-            if (b.boundsNorm.size != 4) return@filter false
-            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-            val txt = b.text.trim()
-            abs(cy - labelRowY) <= 16 &&
-                (b.boundsNorm[0] - labelBlock.boundsNorm[2]) in -8..85 &&
-                !WECHAT_ID_LABEL_ONLY_REGEX.matches(txt) &&
-                WeChatInAppAccountDetector.isValidFullWechatId(txt)
-        }
-        if (adjValues.size != 1) return false
-        val adj = adjValues[0]
-        val adjId = adj.text.trim()
-        if (seenIds.isNotEmpty() && seenIds != setOf(adjId)) return false
-        return hasCorroboratedTextConfidence(adj, allowWechatIdLabelColonFold = false)
+        // Allow preserving a single spurious-stroke ID row when secondary read already corroborated it,
+        // so recheckMeId can perform the final single-row crop check after timeout return.
+        val upper = blocks.filter { it.boundsNorm.size != 4 || it.boundsNorm[1] <= 560 }
+        val strokeRow = upper.singleOrNull { hasSpuriousIdStroke(it) } ?: return false
+        val id = meAccount(strokeRow.text.trim().removePrefix("|")) ?: return false
+        return observed.allLabeledFullIds == setOf(id) &&
+            hasValidHighConfidence(strokeRow.secondaryConfidence) &&
+            meAccount(strokeRow.secondaryText) == id
     }
 
     // A weak or misplaced known menu label must not be treated as a new row.
@@ -1311,7 +1302,8 @@ object WeChatChatBackfillVerifier {
         if (blocks.any { it.hasBubbleContainerProof }) return true
         if (blocks.any { isChatInputIndicatorForIdentity(it) }) return true
         return blocks.any {
-            it.boundsNorm.size == 4 && it.boundsNorm[1] <= 160 && it.boundsNorm[0] >= 750 && it.text.trim() == "聊天信息"
+            it.boundsNorm.size == 4 && it.boundsNorm[1] <= 160 && it.boundsNorm[0] >= 750 &&
+                (it.text.trim() == "聊天信息" || (hasValidHighConfidence(it.secondaryConfidence) && it.secondaryText.trim() == "聊天信息"))
         }
     }
 
@@ -1663,6 +1655,9 @@ object WeChatChatBackfillVerifier {
         expected: String,
     ): MeTabRecheckState {
         if (blocks.isEmpty()) return MeTabRecheckState.ID_NOT_FOUND
+        if (collectObservedMeWechatIds(blocks).hasConflict) {
+            return MeTabRecheckState.ID_DISAGREEMENT
+        }
         val upper = blocks.filter { it.boundsNorm.size != 4 || it.boundsNorm[1] <= 560 }
         val directRow = upper.singleOrNull { meAccount(it.text.trim()) != null }
         if (directRow != null) {
@@ -1915,12 +1910,183 @@ object WeChatChatBackfillVerifier {
             text.startsWith("|") && meAccount(text.drop(1)) != null
     }
 
+    internal data class ObservedMeWechatIds(
+        val allLabeledFullIds: Set<String>,
+        val corroboratedIds: Set<String>,
+        val hasConflict: Boolean,
+        val sawLowConfidenceCandidate: Boolean,
+        val sawPartialOrInvalidCandidate: Boolean,
+    )
+
+    private fun isMeSplitNonIdToken(raw: String): Boolean {
+        val t = raw.trim()
+        if (t.isEmpty()) return true
+        if (t in HOME_TAB_SLOTS_SET) return true
+        return isProfileNonIdText(t)
+    }
+
+    internal fun collectObservedMeWechatIds(blocks: List<OcrLineBlock>): ObservedMeWechatIds {
+        val allIds = LinkedHashSet<String>()
+        val corroboratedIds = LinkedHashSet<String>()
+        var sawLowConf = false
+        var sawPartialOrInvalid = false
+
+        data class SplitLabelAnchor(
+            val block: OcrLineBlock,
+            val confValid: Boolean,
+            val inUpperRegion: Boolean,
+        )
+        val splitLabels = ArrayList<SplitLabelAnchor>()
+
+        for (b in blocks) {
+            val inUpperRegion = b.boundsNorm.size != 4 || b.boundsNorm[1] <= 560
+            val reId = b.recheckedMeId.trim()
+            if (reId.isNotEmpty()) {
+                if (WeChatInAppAccountDetector.isValidFullWechatId(reId)) {
+                    allIds.add(reId)
+                } else {
+                    sawPartialOrInvalid = true
+                }
+            }
+
+            val secTxt = b.secondaryText.trim()
+            if (secTxt.isNotEmpty()) {
+                val secId = meAccount(secTxt)
+                    ?: if (secTxt.startsWith("|")) meAccount(secTxt.drop(1)) else null
+                if (secId != null) {
+                    if (WeChatInAppAccountDetector.isValidFullWechatId(secId)) {
+                        allIds.add(secId)
+                    } else {
+                        sawPartialOrInvalid = true
+                    }
+                }
+            }
+
+            val txt = b.text.trim()
+            if (txt.isEmpty()) continue
+
+            val inlineId = meAccount(txt)
+            if (inlineId != null) {
+                if (!WeChatInAppAccountDetector.isValidFullWechatId(inlineId)) {
+                    sawPartialOrInvalid = true
+                    continue
+                }
+                allIds.add(inlineId)
+                val recheckedValid = inUpperRegion &&
+                    reId.isNotEmpty() &&
+                    reId == inlineId &&
+                    isEligibleForSecondPass(b.confidence)
+                if (recheckedValid || (inUpperRegion && hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true))) {
+                    corroboratedIds.add(inlineId)
+                } else {
+                    sawLowConf = true
+                }
+                continue
+            }
+
+            val strokeId = if (txt.startsWith("|")) meAccount(txt.drop(1)) else null
+            if (strokeId != null) {
+                if (!WeChatInAppAccountDetector.isValidFullWechatId(strokeId)) {
+                    sawPartialOrInvalid = true
+                    continue
+                }
+                allIds.add(strokeId)
+                val strokeRecheckedValid = inUpperRegion &&
+                    hasSpuriousIdStroke(b) &&
+                    reId.isNotEmpty() &&
+                    reId == strokeId &&
+                    (isEligibleForSecondPass(b.confidence) || hasValidHighConfidence(b.confidence))
+                if (strokeRecheckedValid) {
+                    corroboratedIds.add(strokeId)
+                } else {
+                    sawLowConf = true
+                }
+                continue
+            }
+
+            if (WECHAT_ID_LABEL_ONLY_REGEX.matches(txt)) {
+                if (b.boundsNorm.size == 4) {
+                    val confValid = hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)
+                    if (!confValid) {
+                        sawLowConf = true
+                    }
+                    splitLabels.add(
+                        SplitLabelAnchor(
+                            block = b,
+                            confValid = confValid,
+                            inUpperRegion = inUpperRegion,
+                        ),
+                    )
+                } else {
+                    sawPartialOrInvalid = true
+                }
+                continue
+            }
+
+            if (WECHAT_ID_LABEL_PREFIX_REGEX.matches(txt)) {
+                sawPartialOrInvalid = true
+            }
+        }
+
+        for (label in splitLabels) {
+            val labelBounds = label.block.boundsNorm
+            val labelRowY = (labelBounds[1] + labelBounds[3]) / 2
+            for (b in blocks) {
+                if (b === label.block || b.boundsNorm.size != 4) continue
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                if (abs(cy - labelRowY) > 16 || (b.boundsNorm[0] - labelBounds[2]) !in -8..85) continue
+                val adjTxt = b.text.trim()
+                if (adjTxt.isEmpty() ||
+                    WECHAT_ID_LABEL_ONLY_REGEX.matches(adjTxt) ||
+                    WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(adjTxt) != null ||
+                    isMeSplitNonIdToken(adjTxt)
+                ) {
+                    continue
+                }
+                val secAdj = b.secondaryText.trim()
+                if (secAdj.isNotEmpty() &&
+                    !WECHAT_ID_LABEL_ONLY_REGEX.matches(secAdj) &&
+                    !isMeSplitNonIdToken(secAdj) &&
+                    WeChatInAppAccountDetector.isValidFullWechatId(secAdj)
+                ) {
+                    allIds.add(secAdj)
+                }
+                if (WeChatInAppAccountDetector.isValidFullWechatId(adjTxt)) {
+                    allIds.add(adjTxt)
+                    val valueInUpper = b.boundsNorm[1] <= 560
+                    if (label.inUpperRegion &&
+                        valueInUpper &&
+                        label.confValid &&
+                        hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)
+                    ) {
+                        corroboratedIds.add(adjTxt)
+                    } else {
+                        sawLowConf = true
+                    }
+                } else {
+                    sawPartialOrInvalid = true
+                }
+            }
+        }
+
+        val hasConflict = allIds.size > 1 ||
+            (corroboratedIds.size == 1 && allIds.any { it != corroboratedIds.single() })
+        return ObservedMeWechatIds(
+            allLabeledFullIds = allIds,
+            corroboratedIds = corroboratedIds,
+            hasConflict = hasConflict,
+            sawLowConfidenceCandidate = sawLowConf,
+            sawPartialOrInvalidCandidate = sawPartialOrInvalid,
+        )
+    }
+
     // Read a single row from the same consented frame. Never pass an expected
     // account to either recognizer or use this evidence for a contact or chat.
     internal suspend fun recheckMeId(
         blocks: List<OcrLineBlock>,
         readCrop: suspend (IntArray) -> List<OcrLineBlock>,
     ): List<OcrLineBlock> {
+        if (collectObservedMeWechatIds(blocks).hasConflict) return blocks
         // A vertical stroke can be joined to the start of an OCR label. It can
         // select a crop, but cannot itself provide the label for verification.
         val row = blocks.singleOrNull { meAccount(it.text.trim().removePrefix("|")) != null } ?: return blocks
@@ -1974,6 +2140,7 @@ object WeChatChatBackfillVerifier {
     internal data class ProfileStripReadOutcome(
         val result: LocalScreenOcrCapture.SecondaryLineResult? = null,
         val interrupted: Boolean = false,
+        val budgetExhausted: Boolean = false,
     )
 
     internal data class ObservedProfileLabeledIds(
@@ -2270,7 +2437,8 @@ object WeChatChatBackfillVerifier {
         return blocks.any {
             val t = it.text.trim()
             val st = it.secondaryText.trim()
-            t in PROFILE_ACTION_LANDMARKS || st in PROFILE_ACTION_LANDMARKS
+            t in PROFILE_ACTION_LANDMARKS ||
+                (hasValidHighConfidence(it.secondaryConfidence) && st in PROFILE_ACTION_LANDMARKS)
         }
     }
 
@@ -2778,7 +2946,7 @@ object WeChatChatBackfillVerifier {
             ?: ProfileTitleRecheckState.NOT_ATTEMPTED
     }
 
-    private fun attachMenuRegionRecheckState(
+    internal fun attachMenuRegionRecheckState(
         blocks: List<OcrLineBlock>,
         state: MeMenuRegionRecheckState,
         debugBuild: Boolean = com.touchlink.android.BuildConfig.DEBUG,
@@ -2789,47 +2957,146 @@ object WeChatChatBackfillVerifier {
         return out
     }
 
-    private fun isMeNonCandidateContextForMenuRecheck(blocks: List<OcrLineBlock>): Boolean {
-        if (blocks.isEmpty()) return true
-        if (detectOcrContextBlock(blocks) != null) return true
-        if (hasChatContextOcr(blocks)) return true
-        if (isProfileCandidateLayout(blocks)) return true
+    private fun hasHighConfMeTabLandmarks(blocks: List<OcrLineBlock>): Boolean =
+        blocks.any {
+            resolveHighConfidenceLayoutText(it, ME_TAB_EXCLUSIVE_LANDMARKS) != null
+        } || blocks.count {
+            resolveHighConfidenceLayoutText(it, ME_TAB_LANDMARKS) != null
+        } >= 2
+
+    private fun isRightSideMeCardTextOnPixels(
+        boundsNorm: IntArray,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): Boolean {
+        if (boundsNorm.size != 4 || widthPx < 64 || heightPx < 64) return false
+        val minX = ((boundsNorm[0].coerceIn(0, 999) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        val minY = ((boundsNorm[1].coerceIn(0, 999) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        val maxX = (((boundsNorm[2].coerceIn(1, 1000) * widthPx) / 1000) - 1).coerceIn(minX, widthPx - 1)
+        val maxY = (((boundsNorm[3].coerceIn(1, 1000) * heightPx) / 1000) - 1).coerceIn(minY, heightPx - 1)
+        val midY = ((minY + maxY) / 2).coerceIn(0, heightPx - 1)
+        val (rowBgRgb, _) = detectUniformCardBgAtRow(
+            py = midY,
+            widthPx = widthPx,
+            pixelReader = pixelReader,
+            sampleNormXs = intArrayOf(320, 400, 480, 560, 640),
+        ) ?: return false
+        val leftSamples = listOf(16, 32, 48).count { nx ->
+            val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
+        }
+        val rightSamples = listOf(960, 976, 988).count { nx ->
+            val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
+        }
+        if (leftSamples < 2 || rightSamples < 2) return false
+        val rowH = (maxY - minY + 1).coerceAtLeast(1)
+        val midX = ((minX + maxX) / 2).coerceIn(0, widthPx - 1)
+        val aboveY = (minY - maxOf(2, rowH / 5)).coerceIn(0, heightPx - 1)
+        val belowY = (maxY + maxOf(2, rowH / 5)).coerceIn(0, heightPx - 1)
+        val leftPadX = (minX - maxOf(4, rowH / 3)).coerceIn(0, widthPx - 1)
+        if (rgbDistance(pixelReader(midX, aboveY), rowBgRgb) > 20 ||
+            rgbDistance(pixelReader(midX, belowY), rowBgRgb) > 20 ||
+            rgbDistance(pixelReader(leftPadX, midY), rowBgRgb) > 20
+        ) {
+            return false
+        }
+        val cy = ((boundsNorm[1] + boundsNorm[3]) / 2).coerceIn(0, 999)
+        val midNormX = ((boundsNorm[0] + boundsNorm[2]) / 2).coerceIn(0, 999)
+        fun readNorm(nx: Int, ny: Int): Int {
+            val px = ((nx.coerceIn(0, 999) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            val py = ((ny.coerceIn(0, 999) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+            return pixelReader(px, py)
+        }
+        val outerDifferCount = listOf(
+            readNorm((boundsNorm[0] - 8).coerceIn(0, 999), cy),
+            readNorm((boundsNorm[2] + 8).coerceIn(0, 999), cy),
+            readNorm(midNormX, (boundsNorm[1] - 4).coerceIn(0, 999)),
+            readNorm(midNormX, (boundsNorm[3] + 4).coerceIn(0, 999)),
+        ).count { rgbDistance(it, rowBgRgb) > 20 }
+        val innerDifferCount = listOf(
+            readNorm((boundsNorm[0] - 2).coerceIn(0, 999), cy),
+            readNorm((boundsNorm[2] + 2).coerceIn(0, 999), cy),
+            readNorm(midNormX, (boundsNorm[1] - 2).coerceIn(0, 999)),
+            readNorm(midNormX, (boundsNorm[3] + 2).coerceIn(0, 999)),
+        ).count { rgbDistance(it, rowBgRgb) > 20 }
+        return outerDifferCount < 2 && innerDifferCount < 2
+    }
+
+    private fun classifyMeNonCandidateContextSkipReason(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+        pixelReader: ((px: Int, py: Int) -> Int)? = null,
+    ): MeMenuRegionRecheckState? {
+        if (blocks.isEmpty()) return MeMenuRegionRecheckState.NOT_RUN
+        if (detectOcrContextBlock(blocks) != null) return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+        if (hasChatContextOcr(blocks)) return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+        if (isProfileCandidateLayout(blocks)) return MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT
         if (blocks.any {
                 val t = it.text.trim()
                 val st = it.secondaryText.trim()
                 (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: t) in PROFILE_ACTION_LANDMARKS ||
-                    st in PROFILE_ACTION_LANDMARKS ||
-                    t in NON_CHAT_PAGE_MARKERS ||
-                    st in NON_CHAT_PAGE_MARKERS
+                    (hasValidHighConfidence(it.secondaryConfidence) && st in PROFILE_ACTION_LANDMARKS)
             }
         ) {
-            return true
+            return MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT
         }
-        val hasRightSelfMessage = blocks.any { b ->
+        if (blocks.any {
+                val t = it.text.trim()
+                val st = it.secondaryText.trim()
+                t in NON_CHAT_PAGE_MARKERS || st in NON_CHAT_PAGE_MARKERS
+            }
+        ) {
+            return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+        }
+        val rightSelfBlocks = blocks.filter { b ->
             b.boundsNorm.size == 4 &&
                 b.boundsNorm[1] in 240..855 &&
                 (b.boundsNorm[2] - b.boundsNorm[0]) >= 50 &&
                 b.text.trim() !in ME_TAB_LANDMARKS &&
                 classifySide(b.boundsNorm) == ChatBubbleSide.RIGHT_SELF
         }
-        return hasRightSelfMessage
+        if (rightSelfBlocks.isNotEmpty()) {
+            if (!hasHighConfMeTabLandmarks(blocks)) {
+                return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+            }
+            if (rightSelfBlocks.any { it.hasBubbleContainerProof }) {
+                return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+            }
+            if (pixelReader == null || widthPx < 64 || heightPx < 64) {
+                return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+            }
+            val allOnUniformCard = rightSelfBlocks.all {
+                isRightSideMeCardTextOnPixels(it.boundsNorm, widthPx, heightPx, pixelReader)
+            }
+            if (!allOnUniformCard) {
+                return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+            }
+        }
+        return null
     }
 
-    internal fun hasSufficientMeWechatIdLabelForMenuRecheck(blocks: List<OcrLineBlock>): Boolean {
-        if (isMeNonCandidateContextForMenuRecheck(blocks)) return false
+    private fun isMeNonCandidateContextForMenuRecheck(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+        pixelReader: ((px: Int, py: Int) -> Int)? = null,
+    ): Boolean = classifyMeNonCandidateContextSkipReason(blocks, widthPx, heightPx, pixelReader) != null
+
+    private fun classifyMeWechatIdLabelSkipReason(blocks: List<OcrLineBlock>): MeMenuRegionRecheckState? {
+        val observed = collectObservedMeWechatIds(blocks)
+        if (observed.hasConflict) return MeMenuRegionRecheckState.SKIPPED_ID_CONFLICT
+
         val upper = blocks.filter { it.boundsNorm.size == 4 && !it.hasBubbleContainerProof && it.boundsNorm[1] in 0 until 300 }
-        if (upper.isEmpty()) return false
+        if (upper.isEmpty()) return MeMenuRegionRecheckState.SKIPPED_ID_LABEL_MISSING
 
-        val allSeenIds = LinkedHashSet<String>()
-        for (b in blocks) {
-            meAccount(b.text.trim().removePrefix("|"))?.let { allSeenIds.add(it) }
-            meAccount(b.secondaryText.trim())?.let { allSeenIds.add(it) }
-            val reId = b.recheckedMeId.trim()
-            if (reId.isNotEmpty()) allSeenIds.add(reId)
-        }
-        if (allSeenIds.size > 1) return false
+        val allSeenIds = observed.allLabeledFullIds
 
+        val hasHighLandmarks = hasHighConfMeTabLandmarks(blocks)
         var hasCredibleInlineLabel = false
+        var sawLowConfIdCandidate = false
         val splitLabels = ArrayList<OcrLineBlock>()
         for (b in upper) {
             val txt = b.text.trim()
@@ -2840,20 +3107,25 @@ object WeChatChatBackfillVerifier {
                     (hasValidHighConfidence(b.secondaryConfidence) && meAccount(b.secondaryText) == inlineId) ||
                     (b.recheckedMeId.isNotEmpty() && b.recheckedMeId == inlineId) ||
                     (hasSpuriousIdStroke(b) && hasValidHighConfidence(b.confidence)) ||
-                    (b.confidence.isFinite() && b.confidence >= 0.40f)
+                    (b.confidence.isFinite() && (b.confidence >= 0.40f || (hasHighLandmarks && isEligibleForSecondPass(b.confidence))))
                 if (confOk) {
                     hasCredibleInlineLabel = true
+                } else {
+                    sawLowConfIdCandidate = true
                 }
             } else if (WECHAT_ID_LABEL_ONLY_REGEX.matches(txt)) {
                 splitLabels.add(b)
             }
         }
-        if (hasCredibleInlineLabel) return true
+        if (hasCredibleInlineLabel) return null
 
         for (labelBlock in splitLabels) {
             val labelConfOk = hasCorroboratedTextConfidence(labelBlock, allowWechatIdLabelColonFold = true) ||
-                (labelBlock.confidence.isFinite() && labelBlock.confidence >= 0.50f)
-            if (!labelConfOk) continue
+                (labelBlock.confidence.isFinite() && (labelBlock.confidence >= 0.50f || (hasHighLandmarks && isEligibleForSecondPass(labelBlock.confidence))))
+            if (!labelConfOk) {
+                sawLowConfIdCandidate = true
+                continue
+            }
             val labelRowY = (labelBlock.boundsNorm[1] + labelBlock.boundsNorm[3]) / 2
             val adjMatches = upper.filter { b ->
                 if (b === labelBlock) return@filter false
@@ -2870,21 +3142,57 @@ object WeChatChatBackfillVerifier {
                 if (allSeenIds.isEmpty() || allSeenIds == setOf(adjId)) {
                     val adjConfOk = hasCorroboratedTextConfidence(adj, allowWechatIdLabelColonFold = false) ||
                         (hasValidHighConfidence(adj.secondaryConfidence) && adj.secondaryText.trim() == adjId) ||
-                        (adj.confidence.isFinite() && adj.confidence >= 0.40f)
-                    if (adjConfOk) return true
+                        (adj.confidence.isFinite() && (adj.confidence >= 0.40f || (hasHighLandmarks && isEligibleForSecondPass(adj.confidence))))
+                    if (adjConfOk) return null
+                    sawLowConfIdCandidate = true
                 }
             }
         }
-        return false
+        return if (sawLowConfIdCandidate) {
+            MeMenuRegionRecheckState.SKIPPED_ID_LOW_CONF
+        } else {
+            MeMenuRegionRecheckState.SKIPPED_ID_LABEL_MISSING
+        }
     }
 
-    internal fun shouldConsiderMeMenuRegionRecheck(blocks: List<OcrLineBlock>): Boolean {
-        if (!hasSufficientMeWechatIdLabelForMenuRecheck(blocks)) return false
+    internal fun hasSufficientMeWechatIdLabelForMenuRecheck(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+        pixelReader: ((px: Int, py: Int) -> Int)? = null,
+    ): Boolean {
+        if (isMeNonCandidateContextForMenuRecheck(blocks, widthPx, heightPx, pixelReader)) return false
+        return classifyMeWechatIdLabelSkipReason(blocks) == null
+    }
+
+    internal fun classifyMeMenuRecheckSkipReason(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+        pixelReader: ((px: Int, py: Int) -> Int)? = null,
+    ): MeMenuRegionRecheckState? {
+        classifyMeNonCandidateContextSkipReason(blocks, widthPx, heightPx, pixelReader)?.let { return it }
         val detail = analyzeMeMenuRows(blocks).detail
-        return detail == MeTabLayoutFailureDetail.MENU_ROWS_INSUFFICIENT ||
+        if (detail == MeTabLayoutFailureDetail.OK) {
+            return MeMenuRegionRecheckState.ALREADY_COMPLETE
+        }
+        classifyMeWechatIdLabelSkipReason(blocks)?.let { return it }
+        return if (detail == MeTabLayoutFailureDetail.MENU_ROWS_INSUFFICIENT ||
             detail == MeTabLayoutFailureDetail.BOTTOM_TABS_MISSING ||
             detail == MeTabLayoutFailureDetail.MENU_ALIGNMENT_INVALID
+        ) {
+            null
+        } else {
+            MeMenuRegionRecheckState.SKIPPED_ID_LABEL_MISSING
+        }
     }
+
+    internal fun shouldConsiderMeMenuRegionRecheck(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+        pixelReader: ((px: Int, py: Int) -> Int)? = null,
+    ): Boolean = classifyMeMenuRecheckSkipReason(blocks, widthPx, heightPx, pixelReader) == null
 
     private data class MeMenuCandidateStrip(
         val tightNorm: IntArray,
@@ -2901,14 +3209,11 @@ object WeChatChatBackfillVerifier {
         py: Int,
         widthPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
+        sampleNormXs: IntArray = intArrayOf(530, 580, 630, 680, 730),
     ): Pair<Int, Int>? {
-        val sampleXs = intArrayOf(
-            ((widthPx * 560) / 1000).coerceIn(0, widthPx - 1),
-            ((widthPx * 640) / 1000).coerceIn(0, widthPx - 1),
-            ((widthPx * 720) / 1000).coerceIn(0, widthPx - 1),
-            ((widthPx * 800) / 1000).coerceIn(0, widthPx - 1),
-            ((widthPx * 860) / 1000).coerceIn(0, widthPx - 1),
-        )
+        val sampleXs = IntArray(sampleNormXs.size) { idx ->
+            ((widthPx * sampleNormXs[idx]) / 1000).coerceIn(0, widthPx - 1)
+        }
         val samples = IntArray(sampleXs.size) { pixelReader(sampleXs[it], py) }
         for (candidate in samples) {
             if (samples.count { rgbDistance(it, candidate) <= 18 } >= 4) {
@@ -3301,15 +3606,8 @@ object WeChatChatBackfillVerifier {
         if (widthPx < 64 || heightPx < 64 || blocks.isEmpty()) {
             return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
         }
-        if (isMeNonCandidateContextForMenuRecheck(blocks)) {
-            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
-        }
-        val initialAnalysis = analyzeMeMenuRows(blocks)
-        if (initialAnalysis.detail == MeTabLayoutFailureDetail.OK) {
-            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
-        }
-        if (!hasSufficientMeWechatIdLabelForMenuRecheck(blocks)) {
-            return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
+        classifyMeMenuRecheckSkipReason(blocks, widthPx, heightPx, pixelReader)?.let { skipState ->
+            return attachMenuRegionRecheckState(blocks, skipState, debugBuild)
         }
 
         val upperLabels = blocks.filter {
@@ -3398,7 +3696,8 @@ object WeChatChatBackfillVerifier {
         var lowConfCount = 0
         var alignmentRejectedCount = 0
         var duplicateRejectedCount = 0
-        var interruptedByBudgetOrTimeout = false
+        var interruptedByTimeout = false
+        var interruptedByBudget = false
 
         val maxCandidates = 6
         var candidateProcessed = 0
@@ -3416,7 +3715,11 @@ object WeChatChatBackfillVerifier {
             for ((vIdx, variant) in cand.variants.withIndex()) {
                 val outcome = readStrip(variant)
                 if (outcome.interrupted) {
-                    interruptedByBudgetOrTimeout = true
+                    if (outcome.budgetExhausted) {
+                        interruptedByBudget = true
+                    } else {
+                        interruptedByTimeout = true
+                    }
                     break
                 }
                 val res = outcome.result ?: continue
@@ -3427,7 +3730,7 @@ object WeChatChatBackfillVerifier {
                     break
                 }
                 if (txt in PROFILE_ACTION_LANDMARKS || txt in NON_CHAT_PAGE_MARKERS || txt in CHAT_INPUT_OCR_CHROME) {
-                    return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
+                    return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.ABORTED_NON_ME_PROBE, debugBuild)
                 }
                 if (res.confidence.isFinite() && res.confidence > 0.0f) {
                     seenCandidateWords.add(txt)
@@ -3446,7 +3749,7 @@ object WeChatChatBackfillVerifier {
                     if (vIdx == 0) break
                 }
             }
-            if (interruptedByBudgetOrTimeout) break
+            if (interruptedByTimeout || interruptedByBudget) break
             if (conflictHit || seenCandidateWords.count { it in ME_TAB_LANDMARKS } > 1) {
                 lowConfCount++
                 continue
@@ -3486,9 +3789,10 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        if (interruptedByBudgetOrTimeout || acceptedBlocks.isEmpty()) {
+        if (interruptedByTimeout || interruptedByBudget || acceptedBlocks.isEmpty()) {
             val failState = when {
-                interruptedByBudgetOrTimeout -> MeMenuRegionRecheckState.LOW_CONFIDENCE
+                interruptedByTimeout -> MeMenuRegionRecheckState.ABORTED_TIMEOUT
+                interruptedByBudget -> MeMenuRegionRecheckState.SKIPPED_BUDGET
                 duplicateRejectedCount > 0 || invalidPositionSeen || alignmentRejectedCount > 0 -> MeMenuRegionRecheckState.INVALID_POSITION
                 lowConfCount > 0 -> MeMenuRegionRecheckState.LOW_CONFIDENCE
                 probedValidCount == 0 -> MeMenuRegionRecheckState.MISSING_CANDIDATES
@@ -4142,6 +4446,7 @@ object WeChatChatBackfillVerifier {
     }
 
     internal fun meConfidenceCode(blocks: List<OcrLineBlock>): String {
+        if (collectObservedMeWechatIds(blocks).hasConflict) return "ID_DISAGREEMENT"
         val row = blocks.singleOrNull { ME_TAB_WXID_REGEX.matches(it.text.trim()) } ?: return "ID_ROW_UNCLEAR"
         return when {
             hasCorroboratedTextConfidence(row, true) || row.recheckedMeId.isNotEmpty() -> "MENU_UNCLEAR"
@@ -4177,7 +4482,8 @@ object WeChatChatBackfillVerifier {
             return MeTabOcrResult(ok = false, errorCode = code, reasonZh = reason)
         }
         val hasProfileActions = blocks.any {
-            (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: it.text.trim()) in PROFILE_ACTION_LANDMARKS
+            (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: it.text.trim()) in PROFILE_ACTION_LANDMARKS ||
+                (hasValidHighConfidence(it.secondaryConfidence) && it.secondaryText.trim() in PROFILE_ACTION_LANDMARKS)
         }
         if (hasProfileActions) {
             return MeTabOcrResult(
@@ -4191,6 +4497,18 @@ object WeChatChatBackfillVerifier {
                 ok = false,
                 errorCode = "NOT_ME_TAB_SCREEN",
                 reasonZh = "当前位于聊天页而非「我」页，请先打开主微信右下角「我」页核验本人微信号",
+            )
+        }
+        if (blocks.any {
+                val t = it.text.trim()
+                val st = it.secondaryText.trim()
+                t in NON_CHAT_PAGE_MARKERS || (hasValidHighConfidence(it.secondaryConfidence) && st in NON_CHAT_PAGE_MARKERS)
+            }
+        ) {
+            return MeTabOcrResult(
+                ok = false,
+                errorCode = "NOT_ME_TAB_SCREEN",
+                reasonZh = "当前位于非「我」页界面，请先切到主微信右下角「我」页核验本人微信号",
             )
         }
         val hasMeTabLandmarks = blocks.any {
@@ -4216,35 +4534,19 @@ object WeChatChatBackfillVerifier {
             )
         }
 
-        var labelBounds: IntArray? = null
-        var sawLowConfidenceWxid = false
-        for (b in blocks) {
-            if (b.boundsNorm.size == 4 && b.boundsNorm[1] > 560) continue
-            val txt = b.text.trim()
-            val rechecked = b.recheckedMeId.takeIf {
-                it.isNotEmpty() && it == meAccount(txt.removePrefix("|")) &&
-                    (isEligibleForSecondPass(b.confidence) || (hasSpuriousIdStroke(b) && hasValidHighConfidence(b.confidence)))
-            }
-            val observed = rechecked ?: meAccount(txt)
-            if (observed != null) {
-                if (rechecked == null && !hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
-                    sawLowConfidenceWxid = true
-                    continue
-                }
-                if (observed == expected) {
-                    if (!hasMeTabLandmarks) {
-                        return MeTabOcrResult(
-                            ok = false,
-                            errorCode = if (hasLowConfMeTabLandmarks) "OCR_LOW_CONFIDENCE" else "OCR_ME_TAB_NOT_FOUND",
-                            reasonZh = if (hasLowConfMeTabLandmarks) {
-                                "微信「我」页结构栏识字置信度不足，请保持画面清晰后重试"
-                            } else {
-                                "未在屏幕识别到微信「我」页结构栏（服务/设置等），保持未核验状态"
-                            },
-                        )
-                    }
-                    return MeTabOcrResult(ok = true, observedWechatId = observed)
-                }
+        // Order-independent frame-wide ID conflict check MUST run before matching any candidate ID.
+        val observedIds = collectObservedMeWechatIds(blocks)
+        if (observedIds.hasConflict) {
+            return MeTabOcrResult(
+                ok = false,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                reasonZh = "微信「我」页检测到互相冲突的微信号识别结果，请保持画面清晰后重试",
+            )
+        }
+
+        val observed = observedIds.corroboratedIds.singleOrNull()
+        if (observed != null) {
+            if (observed != expected) {
                 return MeTabOcrResult(
                     ok = false,
                     observedWechatId = observed,
@@ -4252,53 +4554,21 @@ object WeChatChatBackfillVerifier {
                     reasonZh = "识别到当前微信账号为「$observed」，与绑定客服微信号「$expected」不符，已阻断",
                 )
             }
-            if (WECHAT_ID_LABEL_ONLY_REGEX.matches(txt) && b.boundsNorm.size == 4) {
-                if (hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = true)) {
-                    labelBounds = b.boundsNorm
-                } else {
-                    sawLowConfidenceWxid = true
-                }
+            if (!hasMeTabLandmarks) {
+                return MeTabOcrResult(
+                    ok = false,
+                    errorCode = if (hasLowConfMeTabLandmarks) "OCR_LOW_CONFIDENCE" else "OCR_ME_TAB_NOT_FOUND",
+                    reasonZh = if (hasLowConfMeTabLandmarks) {
+                        "微信「我」页结构栏识字置信度不足，请保持画面清晰后重试"
+                    } else {
+                        "未在屏幕识别到微信「我」页结构栏（服务/设置等），保持未核验状态"
+                    },
+                )
             }
+            return MeTabOcrResult(ok = true, observedWechatId = observed)
         }
-        if (labelBounds != null) {
-            // A split ID must be directly to the right on the same line. A
-            // nearby nickname or a status on the next line is not an ID.
-            val labelRowY = (labelBounds[1] + labelBounds[3]) / 2
-            for (b in blocks) {
-                if (b.boundsNorm.size != 4 || b.boundsNorm[1] > 560) continue
-                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                if (abs(cy - labelRowY) > 16 || b.boundsNorm[0] - labelBounds[2] !in -8..85) continue
-                val txt = b.text.trim()
-                if (WECHAT_ID_LABEL_ONLY_REGEX.matches(txt)) continue
-                if (WeChatInAppAccountDetector.isValidFullWechatId(txt)) {
-                    if (!hasCorroboratedTextConfidence(b, allowWechatIdLabelColonFold = false)) {
-                        sawLowConfidenceWxid = true
-                        continue
-                    }
-                    if (txt == expected) {
-                        if (!hasMeTabLandmarks) {
-                            return MeTabOcrResult(
-                                ok = false,
-                                errorCode = if (hasLowConfMeTabLandmarks) "OCR_LOW_CONFIDENCE" else "OCR_ME_TAB_NOT_FOUND",
-                                reasonZh = if (hasLowConfMeTabLandmarks) {
-                                    "微信「我」页结构栏识字置信度不足，请保持画面清晰后重试"
-                                } else {
-                                    "未在屏幕识别到微信「我」页结构栏（服务/设置等），保持未核验状态"
-                                },
-                            )
-                        }
-                        return MeTabOcrResult(ok = true, observedWechatId = txt)
-                    }
-                    return MeTabOcrResult(
-                        ok = false,
-                        observedWechatId = txt,
-                        errorCode = "IN_APP_ACCOUNT_SWITCHED",
-                        reasonZh = "识别到当前微信账号为「$txt」，与绑定客服微信号「$expected」不符，已阻断",
-                    )
-                }
-            }
-        }
-        if (sawLowConfidenceWxid) {
+
+        if (observedIds.sawLowConfidenceCandidate) {
             return MeTabOcrResult(
                 ok = false,
                 errorCode = "OCR_LOW_CONFIDENCE",

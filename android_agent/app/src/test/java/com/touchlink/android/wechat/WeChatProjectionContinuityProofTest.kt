@@ -826,4 +826,92 @@ class WeChatProjectionContinuityProofTest {
         assertEquals("CONTACT_PROFILE_TITLE_MISMATCH", rWrongTitle.errorCode)
         assertNull(rWrongTitle.receipt)
     }
+
+    @Test
+    fun `rejects all orderings and forms of conflicting Me-tab WeChat IDs while preserving duplicate same-ID pass`() {
+        val bound = OcrLineBlock("微信号：$boundWechatId", intArrayOf(220, 136, 636, 164), confidence = 0.98f)
+        val otherId = "wxid_qa_other"
+        val other = OcrLineBlock("微信号：$otherId", intArrayOf(220, 191, 645, 220), confidence = 0.98f)
+        val splitLabel = OcrLineBlock("微信号：", intArrayOf(220, 191, 357, 220), confidence = 0.96f)
+        val splitOther = other.copy(text = otherId, boundsNorm = intArrayOf(365, 191, 645, 220))
+        val splitBound = bound.copy(text = boundWechatId, boundsNorm = intArrayOf(365, 191, 645, 220))
+        val menu = listOf(
+            OcrLineBlock("服务", intArrayOf(140, 420, 240, 456)),
+            OcrLineBlock("收藏", intArrayOf(140, 520, 240, 556)),
+            OcrLineBlock("微信", intArrayOf(80, 910, 180, 960)),
+            OcrLineBlock("我", intArrayOf(820, 910, 920, 960)),
+        )
+
+        fun stepMe(idBlocks: List<OcrLineBlock>, withMenu: Boolean = true): ContinuityStepOutcome {
+            val proof = WeChatProjectionContinuityProof(spec())
+            val blocks = if (withMenu) idBlocks + menu else idBlocks
+            val res = proof.step(env(nowMs = 10_200L, reportedWindowId = 101), blocks)
+            assertNull(res.receipt)
+            return res
+        }
+
+        // Passing baseline: single valid ID and same-ID duplicates (inline+inline, inline+split)
+        for (okCase in listOf(
+            listOf(bound),
+            listOf(bound, bound.copy(boundsNorm = other.boundsNorm)),
+            listOf(bound, splitLabel, splitBound),
+        )) {
+            val res = stepMe(okCase)
+            assertTrue(res.errorCode, res.ok)
+            assertEquals(ContinuityProofStage.NEED_PRIVATE_CHAT, res.stage)
+        }
+
+        // Clean wrong ID invalidates immediately
+        val wrongOnly = stepMe(listOf(other))
+        assertFalse(wrongOnly.ok)
+        assertEquals(ContinuityProofStage.INVALIDATED, wrongOnly.stage)
+        assertEquals("IN_APP_ACCOUNT_SWITCHED", wrongOnly.errorCode)
+
+        // All 5 conflict variants + reverse orderings + split+split MUST reject without advancing to NEED_PRIVATE_CHAT
+        val lowCorroboratedBound = bound.copy(confidence = 0.55f, secondaryText = bound.text, secondaryConfidence = 0.96f)
+        val lowOther = other.copy(confidence = 0.58f)
+        val secondaryConflict = bound.copy(secondaryText = other.text, secondaryConfidence = 0.97f)
+        val splitLabel1 = OcrLineBlock("微信号：", intArrayOf(220, 136, 357, 164), confidence = 0.96f)
+        val splitBound1 = bound.copy(text = boundWechatId, boundsNorm = intArrayOf(365, 136, 636, 164))
+
+        val conflictCases = listOf(
+            "first" to listOf(bound, other),
+            "second" to listOf(other, bound),
+            "lowFirst" to listOf(lowCorroboratedBound, other),
+            "lowFirstReverse" to listOf(other, lowCorroboratedBound),
+            "lowOther" to listOf(bound, lowOther),
+            "lowOtherReverse" to listOf(lowOther, bound),
+            "secondary" to listOf(secondaryConflict),
+            "split" to listOf(bound, splitLabel, splitOther),
+            "splitReverse" to listOf(splitLabel, splitOther, bound),
+            "splitBoth" to listOf(splitLabel1, splitBound1, splitLabel, splitOther),
+            "splitLowOther" to listOf(bound, splitLabel, splitOther.copy(confidence = 0.58f)),
+            "splitSecondaryConflict" to listOf(splitLabel1, splitBound1.copy(secondaryText = otherId, secondaryConfidence = 0.97f)),
+        )
+        for ((name, blocks) in conflictCases) {
+            val direct = WeChatChatBackfillVerifier.verifyMeTabFromOcr(blocks + menu, boundWechatId)
+            assertFalse("$name verifyMeTabFromOcr must reject", direct.ok)
+            assertEquals("$name errorCode", "OCR_LOW_CONFIDENCE", direct.errorCode)
+
+            val res = stepMe(blocks)
+            assertFalse("$name step must reject", res.ok)
+            assertEquals("$name stage", ContinuityProofStage.NEED_PRIMARY_ME_TAB, res.stage)
+            assertEquals("$name step errorCode", "OCR_LOW_CONFIDENCE", res.errorCode)
+        }
+
+        // Missing, incomplete, and unlabeled noise must never match on their own
+        for (invalidCase in listOf(
+            emptyList(),
+            listOf(OcrLineBlock("微信号：", intArrayOf(220, 136, 357, 164), confidence = 0.98f)),
+            listOf(OcrLineBlock("微信号：ab", intArrayOf(220, 136, 500, 164), confidence = 0.98f)),
+            listOf(OcrLineBlock("微信号：wxid_***", intArrayOf(220, 136, 500, 164), confidence = 0.98f)),
+            listOf(OcrLineBlock(boundWechatId, intArrayOf(220, 136, 500, 164), confidence = 0.98f)),
+            listOf(OcrLineBlock("我的微信号：$boundWechatId 请核对", intArrayOf(220, 136, 700, 164), confidence = 0.98f)),
+        )) {
+            val res = stepMe(invalidCase)
+            assertFalse("incomplete/noise must reject", res.ok)
+            assertEquals(ContinuityProofStage.NEED_PRIMARY_ME_TAB, res.stage)
+        }
+        assertFalse(stepMe(listOf(bound), withMenu = false).ok)
+    }
 }
