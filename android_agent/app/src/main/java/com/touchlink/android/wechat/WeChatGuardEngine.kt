@@ -45,6 +45,8 @@ class WeChatGuardEngine(
         val projectionDialogId: Int? = null,
         val projectionDialogActivity: String = "",
         val confirmedProjectionWindowIds: Set<Int> = emptySet(),
+        val confirmedAppSelectorWindowIds: Set<Int> = emptySet(),
+        val confirmedAppSelectorActivity: String = "",
         val verificationEpoch: Long = 0L,
         val transientUnreadableStartedAtMs: Long? = null,
         val transientUnreadableWindowId: Int? = null,
@@ -58,6 +60,8 @@ class WeChatGuardEngine(
         val systemConsentConfirmed: Boolean = false,
         val consentOcrMode: String = "",
         val consentResultAtMs: Long? = null,
+        val preResultSelectorDisappearedWait: Boolean = false,
+        val requiresSoleReadablePrimaryOnRestore: Boolean = false,
     )
 
     companion object {
@@ -185,6 +189,7 @@ class WeChatGuardEngine(
         val observedPkgAtStart: String = "",
         val observedWindowIdAtStart: Int = -1,
         val transientUnreadableWindowIdAtStart: Int? = null,
+        val preResultSelectorDisappearedWait: Boolean = false,
     )
 
     internal data class TransientReadableConfirmOutcome(
@@ -1129,11 +1134,17 @@ class WeChatGuardEngine(
         if (transientStart != null && (nowMs - transientStart) > OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS) {
             return@synchronized rejectResult(LiveResultRegisterFailure.TRANSIENT_TIMEOUT)
         }
+        if ((snap.preResultSelectorDisappearedWait || snap.requiresSoleReadablePrimaryOnRestore) &&
+            !hasConfirmedSingleAppSelectorLocked(snap)
+        ) {
+            return@synchronized rejectResult(LiveResultRegisterFailure.MODE_MISMATCH)
+        }
         val confirmedAt = snap.consentResultAtMs ?: nowMs
         pendingOcrConsentSnapshot = snap.copy(
             systemConsentConfirmed = true,
             consentOcrMode = cleanMode,
             consentResultAtMs = confirmedAt,
+            preResultSelectorDisappearedWait = false,
         )
         if (liveTimingState.consentSessionId == snap.consentSessionId) {
             liveTimingState = liveTimingState.copy(
@@ -1195,14 +1206,20 @@ class WeChatGuardEngine(
         val hasBridge = snap.consentActivityWindowId != null || snap.confirmedBridgeWindowIds.isNotEmpty()
         val hasSysPicker = snap.confirmedProjectionWindowIds.isNotEmpty()
         if (!hasBridge || !hasSysPicker) return@synchronized false
-        val tStart = snap.transientUnreadableStartedAtMs ?: return@synchronized false
         if (inAppAccountSwitched ||
             currentSource == WeChatWindowSource.CLONE_B ||
             currentSource == WeChatWindowSource.DUAL_APP_CHOOSER
         ) {
             return@synchronized false
         }
-        if (nowMs < tStart || nowMs < snap.createdAtMs || nowMs > snap.expiresAtMs) return@synchronized false
+        if (nowMs < snap.createdAtMs || nowMs > snap.expiresAtMs) return@synchronized false
+        if (snap.preResultSelectorDisappearedWait) {
+            if (!hasConfirmedSingleAppSelectorLocked(snap)) return@synchronized false
+            val floor = snap.transientMonotonicFloorMs
+            return@synchronized floor == null || nowMs >= floor
+        }
+        val tStart = snap.transientUnreadableStartedAtMs ?: return@synchronized false
+        if (nowMs < tStart) return@synchronized false
         (nowMs - tStart) <= OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS
     }
 
@@ -1233,6 +1250,7 @@ class WeChatGuardEngine(
             transientUnreadableWindowId = null,
             activeTransientOrigin = OcrTransientWindowOrigin.NONE,
             transientMonotonicFloorMs = floor,
+            preResultSelectorDisappearedWait = false,
         )
         consentTransitionStage = stage
         consentWindowOwnership = OcrConsentWindowOwnership.CONFIRMED_SYSTEM_ONLY
@@ -1298,11 +1316,17 @@ class WeChatGuardEngine(
         if (!hasBridge || !hasSysPicker) {
             return@synchronized PreResultWaitRecheckOutcome(ok = false, eligible = false)
         }
+        if (snap.preResultSelectorDisappearedWait && !hasConfirmedSingleAppSelectorLocked(snap)) {
+            return@synchronized PreResultWaitRecheckOutcome(ok = false, eligible = false)
+        }
         val transientStart = snap.transientUnreadableStartedAtMs
-            ?: return@synchronized PreResultWaitRecheckOutcome(ok = true, eligible = false)
+        if (transientStart == null && !snap.preResultSelectorDisappearedWait) {
+            return@synchronized PreResultWaitRecheckOutcome(ok = true, eligible = false)
+        }
 
         if (preSampleContext != null &&
             (preSampleContext.transientStartedAtMs != transientStart ||
+                preSampleContext.preResultSelectorDisappearedWait != snap.preResultSelectorDisappearedWait ||
                 snap.transientDeferralSeq != preSampleContext.transientDeferralSeq)
         ) {
             return@synchronized PreResultWaitRecheckOutcome(
@@ -1409,7 +1433,7 @@ class WeChatGuardEngine(
         }
         if (timingFailure == OcrConsentTimingFailureKind.TIMEOUT) {
             val ttlExpiredWhileTransientOk = nowMs > snap.expiresAtMs &&
-                (nowMs - transientStart) <= OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS
+                (transientStart == null || (nowMs - transientStart) <= OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS)
             val failCode = if (ttlExpiredWhileTransientOk) {
                 "EXPIRED"
             } else {
@@ -1529,11 +1553,137 @@ class WeChatGuardEngine(
         }
 
         if (visibleWindows.isEmpty()) {
-            // Never clear transient timer on empty window list; wait strictly within original 1500ms budget.
+            if (!hasConfirmedSingleAppSelectorLocked(snap)) {
+                val blockedPromptEmpty = WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(
+                    activity = cleanAct,
+                    windowTitle = windowTitle,
+                ) || WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(windowTitle) ||
+                    (preCleanPkg == "com.android.systemui" &&
+                        windowId > 0 &&
+                        windowId !in snap.confirmedProjectionWindowIds &&
+                        windowId != snap.projectionDialogId) ||
+                    (preCleanPkg == "" &&
+                        windowId > 0 &&
+                        windowId !in snap.confirmedProjectionWindowIds &&
+                        windowId != snap.expectedWindowId) ||
+                    preCleanPkg == WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE
+                if (blockedPromptEmpty) {
+                    markPreRecheckOutcome(LivePreResultRecheckOutcome.REJECTED)
+                    discardConsentLocked(
+                        code = if (preCleanPkg == "com.android.systemui") "SYSTEM_OTHER" else "UNEXPECTED_APP",
+                        ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
+                        eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
+                        triggerPath = OcrConsentTriggerPath.SUSPENSION_CHECK,
+                        visible = visibleWindows,
+                        eventWindowId = windowId,
+                        diagSnap = snap,
+                    )
+                    invalidateContinuityVerificationLocked(bumpEpoch = true)
+                    markIsolationBlockedLocked(nowMs)
+                    currentSource = WeChatWindowSource.UNKNOWN
+                    return@synchronized PreResultWaitRecheckOutcome(
+                        ok = false,
+                        errorCode = "WECHAT_SOURCE_UNKNOWN",
+                        reasonZh = "系统提示期间窗口证据异常，已中止等待授权",
+                    )
+                }
+                // Only prompt (no confirmed AppSelector): preserve 1500ms short protection without clearing timer or upgrading wait.
+                markPreRecheckOutcome(LivePreResultRecheckOutcome.STILL_UNREADABLE)
+                pendingOcrConsentSnapshot = snap.copy(
+                    transientUnreadableStartedAtMs = transientStart ?: nowMs,
+                    preResultSelectorDisappearedWait = false,
+                    transientMonotonicFloorMs = snap.transientMonotonicFloorMs?.let { maxOf(it, nowMs) } ?: nowMs,
+                )
+                return@synchronized PreResultWaitRecheckOutcome(
+                    ok = true,
+                    shouldContinue = true,
+                )
+            }
+            val validStage = consentTransitionStage == OcrConsentTransitionStage.SUSPENDED_SYSTEM_PICKER &&
+                hasConfirmedSingleAppSelectorLocked(snap)
+            val validEmptyMeta = when (preCleanPkg) {
+                "com.android.systemui" ->
+                    (windowId <= 0 || windowId in snap.confirmedAppSelectorWindowIds) &&
+                        !WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(
+                            activity = cleanAct,
+                            windowTitle = windowTitle,
+                        ) &&
+                        !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(windowTitle) &&
+                        (cleanAct.isBlank() ||
+                            ScopedMediaProjectionConsentHelper.isSystemAppSelectorComponent(
+                                "com.android.systemui",
+                                cleanAct,
+                            ))
+                "" ->
+                    (windowId <= 0 ||
+                        windowId in snap.confirmedAppSelectorWindowIds ||
+                        windowId == snap.expectedWindowId) &&
+                        !WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(
+                            activity = cleanAct,
+                            windowTitle = windowTitle,
+                        ) &&
+                        !WeChatInAppAccountDetector.hasWeChatOrCloneTitleHint(windowTitle) &&
+                        (cleanAct.isBlank() ||
+                            ScopedMediaProjectionConsentHelper.isSystemAppSelectorComponent(
+                                "com.android.systemui",
+                                cleanAct,
+                            ))
+                else -> false
+            }
+            if (!validStage || !validEmptyMeta) {
+                markPreRecheckOutcome(LivePreResultRecheckOutcome.REJECTED)
+                discardConsentLocked(
+                    code = if (preCleanPkg == "com.android.systemui") "SYSTEM_OTHER" else "UNEXPECTED_APP",
+                    ownership = OcrConsentWindowOwnership.UNEXPECTED_APP,
+                    eventKind = OcrConsentEventKind.VISIBLE_WINDOWS_ASSESSMENT,
+                    triggerPath = OcrConsentTriggerPath.SUSPENSION_CHECK,
+                    visible = visibleWindows,
+                    eventWindowId = windowId,
+                    diagSnap = snap,
+                )
+                invalidateContinuityVerificationLocked(bumpEpoch = true)
+                markIsolationBlockedLocked(nowMs)
+                currentSource = WeChatWindowSource.UNKNOWN
+                return@synchronized PreResultWaitRecheckOutcome(
+                    ok = false,
+                    errorCode = "WECHAT_SOURCE_UNKNOWN",
+                    reasonZh = "系统单应用选择期间窗口证据异常，已中止等待授权",
+                )
+            }
+            if (transientStart != null && sampleStartedAtMs < transientStart) {
+                markPreRecheckOutcome(LivePreResultRecheckOutcome.STILL_UNREADABLE)
+                pendingOcrConsentSnapshot = snap.copy(
+                    transientMonotonicFloorMs = snap.transientMonotonicFloorMs?.let { maxOf(it, nowMs) } ?: nowMs,
+                )
+                return@synchronized PreResultWaitRecheckOutcome(
+                    ok = true,
+                    shouldContinue = true,
+                )
+            }
+            // Confirmed bridge + confirmed system single-app selector in this session, clean vis=0/unread=0:
+            // hold restricted suspension within original expiresAtMs while keeping primary/contact cleared.
             markPreRecheckOutcome(LivePreResultRecheckOutcome.STILL_UNREADABLE)
+            val floor = snap.transientMonotonicFloorMs?.let { maxOf(it, nowMs) } ?: nowMs
             pendingOcrConsentSnapshot = snap.copy(
-                transientMonotonicFloorMs = snap.transientMonotonicFloorMs?.let { maxOf(it, nowMs) } ?: nowMs,
+                transientUnreadableStartedAtMs = null,
+                transientUnreadableWindowId = null,
+                activeTransientOrigin = OcrTransientWindowOrigin.NONE,
+                transientMonotonicFloorMs = floor,
+                preResultSelectorDisappearedWait = true,
+                requiresSoleReadablePrimaryOnRestore = true,
             )
+            consentTransitionStage = OcrConsentTransitionStage.SUSPENDED_SYSTEM_PICKER
+            consentWindowOwnership = OcrConsentWindowOwnership.CONFIRMED_SYSTEM_ONLY
+            clearPrimaryVerificationLocked()
+            lastObservedNodes = emptyList()
+            currentImeVisible = false
+            currentFocusedEditable = false
+            currentSource = WeChatWindowSource.NON_WECHAT
+            if (preCleanPkg == "com.android.systemui") {
+                currentPkg = preCleanPkg
+                if (cleanAct.isNotBlank()) currentActivity = cleanAct
+                if (windowId > 0) currentWindowId = windowId
+            }
             return@synchronized PreResultWaitRecheckOutcome(
                 ok = true,
                 shouldContinue = true,
@@ -1612,6 +1762,8 @@ class WeChatGuardEngine(
                 // without clearing transient deferral, claiming primary readable, or restoring identity.
                 markPreRecheckOutcome(LivePreResultRecheckOutcome.STILL_UNREADABLE)
                 pendingOcrConsentSnapshot = snap.copy(
+                    transientUnreadableStartedAtMs = transientStart ?: nowMs,
+                    preResultSelectorDisappearedWait = false,
                     transientMonotonicFloorMs = snap.transientMonotonicFloorMs?.let { maxOf(it, nowMs) } ?: nowMs,
                 )
                 return@synchronized PreResultWaitRecheckOutcome(
@@ -1649,7 +1801,7 @@ class WeChatGuardEngine(
         val single = visibleWindows.single()
         val cleanPkg = preCleanPkg
 
-        // 1. Fresh proof: exact registered confirmed system projection selector still focused, readable, unique, risk-free.
+        // 1. Fresh proof: exact registered confirmed system projection window still focused, readable, unique, risk-free.
         val matchesSameConfirmedSystemPicker = single.rootReadable &&
             single.pkg.trim() == "com.android.systemui" &&
             (cleanPkg.isBlank() || cleanPkg == "com.android.systemui") &&
@@ -1677,13 +1829,23 @@ class WeChatGuardEngine(
                 ))
 
         if (matchesSameConfirmedSystemPicker) {
-            if (sampleStartedAtMs < transientStart) {
+            if (transientStart != null && sampleStartedAtMs < transientStart) {
                 // Sample must have started during/after this transient interval to count as fresh proof.
                 markPreRecheckOutcome(LivePreResultRecheckOutcome.STILL_UNREADABLE)
                 return@synchronized PreResultWaitRecheckOutcome(ok = true, shouldContinue = true)
             }
-            val effAct = cleanAct.ifBlank { snap.projectionDialogActivity }
-            val nextStage = if (effAct.lowercase().contains("appselector")) {
+            val effAct = cleanAct.ifBlank {
+                if (single.windowId in snap.confirmedAppSelectorWindowIds) {
+                    snap.confirmedAppSelectorActivity
+                } else {
+                    snap.projectionDialogActivity
+                }
+            }
+            val nextStage = if (ScopedMediaProjectionConsentHelper.isSystemAppSelectorComponent(
+                    "com.android.systemui",
+                    effAct,
+                )
+            ) {
                 OcrConsentTransitionStage.SUSPENDED_SYSTEM_PICKER
             } else {
                 OcrConsentTransitionStage.SUSPENDED_SYSTEM_PROMPT
@@ -1715,7 +1877,7 @@ class WeChatGuardEngine(
             requireFocused = true,
             requireExactWeChatPkg = true,
         )
-        if (matchesSolePrimaryWeChat && !single.isDialog && sampleStartedAtMs >= transientStart) {
+        if (matchesSolePrimaryWeChat && !single.isDialog && (transientStart == null || sampleStartedAtMs >= transientStart)) {
             markPreRecheckOutcome(LivePreResultRecheckOutcome.CLEARED_PRIMARY_READABLE)
             pendingOcrConsentSnapshot = clearTransientUnreadableWithPrimaryProofLocked(
                 snap,
@@ -1752,6 +1914,8 @@ class WeChatGuardEngine(
         if (stillExpectedTransientUnreadable) {
             markPreRecheckOutcome(LivePreResultRecheckOutcome.STILL_UNREADABLE)
             pendingOcrConsentSnapshot = snap.copy(
+                transientUnreadableStartedAtMs = transientStart ?: nowMs,
+                preResultSelectorDisappearedWait = false,
                 transientMonotonicFloorMs = snap.transientMonotonicFloorMs?.let { maxOf(it, nowMs) } ?: nowMs,
             )
             return@synchronized PreResultWaitRecheckOutcome(
@@ -2129,6 +2293,7 @@ class WeChatGuardEngine(
             transientUnreadableWindowId = null,
             activeTransientOrigin = OcrTransientWindowOrigin.NONE,
             transientMonotonicFloorMs = floor,
+            preResultSelectorDisappearedWait = false,
         )
     }
 
@@ -2298,6 +2463,7 @@ class WeChatGuardEngine(
             observedPkgAtStart = currentPkg,
             observedWindowIdAtStart = currentWindowId,
             transientUnreadableWindowIdAtStart = snap.transientUnreadableWindowId,
+            preResultSelectorDisappearedWait = snap.preResultSelectorDisappearedWait,
         )
     }
 
@@ -2822,6 +2988,27 @@ class WeChatGuardEngine(
         TransientReadableConfirmOutcome(ok = true, clearedTransientTimer = false)
     }
 
+    private fun hasConfirmedSingleAppSelectorLocked(snap: OcrConsentSnapshot): Boolean {
+        val hasBridge = snap.consentActivityWindowId != null || snap.confirmedBridgeWindowIds.isNotEmpty()
+        return hasBridge &&
+            snap.confirmedAppSelectorWindowIds.isNotEmpty() &&
+            ScopedMediaProjectionConsentHelper.isSystemAppSelectorComponent(
+                "com.android.systemui",
+                snap.confirmedAppSelectorActivity,
+            )
+    }
+
+    internal fun hasPendingOcrConsentSnapshotReadOnly(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot ?: return@synchronized false
+        nowMs in snap.createdAtMs..snap.expiresAtMs
+    }
+
+    internal fun isConfirmedOcrProjectionWindowId(windowId: Int): Boolean = synchronized(lock) {
+        if (windowId <= 0) return@synchronized false
+        val snap = pendingOcrConsentSnapshot ?: return@synchronized false
+        windowId == snap.projectionDialogId || windowId in snap.confirmedProjectionWindowIds
+    }
+
     fun hasActiveOcrConsentSuspension(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
         if (expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.SUSPENSION_EXPIRY, OcrConsentTriggerPath.SUSPENSION_CHECK) != null) {
             return@synchronized false
@@ -3006,12 +3193,76 @@ class WeChatGuardEngine(
             )
             return@synchronized failRestore("EXPIRED", timingFailureKind = OcrConsentTimingFailureKind.TIMEOUT)
         }
-        if (transientStart != null && visibleWindows.isEmpty()) {
+        if ((transientStart != null || snap.requiresSoleReadablePrimaryOnRestore) && visibleWindows.isEmpty()) {
             markIsolationBlockedLocked(nowMs)
             return@synchronized failRestore(
-                transientDeferralFailureReasonLocked(snap),
+                if (transientStart != null) transientDeferralFailureReasonLocked(snap) else "UNREADABLE_WINDOW",
                 OcrConsentWindowOwnership.UNREGISTERED_UNREADABLE,
             )
+        }
+        if (snap.requiresSoleReadablePrimaryOnRestore) {
+            val cleanMode = snap.consentOcrMode.trim()
+            val hasConfirmedLiveResult = snap.systemConsentConfirmed &&
+                (cleanMode == "live_baseline" || cleanMode == "live_increment") &&
+                snap.consentResultAtMs != null &&
+                nowMs >= snap.consentResultAtMs &&
+                snap.consentSessionId > 0L &&
+                liveTimingState.consentSessionId == snap.consentSessionId &&
+                liveTimingState.consentResultCallback == LiveConsentResultCallback.RESULT_OK &&
+                liveTimingState.resultRegisterFailure == LiveResultRegisterFailure.NONE &&
+                hasConfirmedSingleAppSelectorLocked(snap)
+            if (!hasConfirmedLiveResult) {
+                markIsolationBlockedLocked(nowMs)
+                return@synchronized failRestore("CONSENT_NOT_CONFIRMED", consentWindowOwnership)
+            }
+            val single = visibleWindows.singleOrNull()
+            val hasUserProof = osWindowUserMatchPrimary != false &&
+                single?.osWindowUserMatchPrimary != false &&
+                (osWindowUserMatchPrimary == null ||
+                    single?.osWindowUserMatchPrimary == null ||
+                    osWindowUserMatchPrimary == single.osWindowUserMatchPrimary) &&
+                snap.currentSource == WeChatWindowSource.PRIMARY_VERIFIED &&
+                snap.verifiedPrimaryByOcr &&
+                snap.verifiedPrimaryWechatId.isNotBlank() &&
+                snap.verifiedPrimaryWindowId != null &&
+                snap.verifiedPrimaryWindowId == windowId
+            val soleFocusedPrimary = single != null &&
+                !single.isDialog &&
+                hasUserProof &&
+                isSoleReadableExpectedPrimaryWindowLocked(
+                    snap = snap,
+                    pkg = pkg,
+                    windowTitle = windowTitle,
+                    windowId = windowId,
+                    osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+                    visibleWindows = visibleWindows,
+                    requireFocused = true,
+                    requireExactWeChatPkg = true,
+                )
+            if (!soleFocusedPrimary) {
+                markIsolationBlockedLocked(nowMs)
+                val own = when {
+                    visibleWindows.any { isWindowCloneSignal(it) } ||
+                        osWindowUserMatchPrimary == false ||
+                        single?.osWindowUserMatchPrimary == false -> OcrConsentWindowOwnership.CLONE_OR_CHOOSER
+                    visibleWindows.count { isWindowWeChatSignal(it) } > 1 -> OcrConsentWindowOwnership.MULTIPLE_WECHAT
+                    visibleWindows.any { isWindowWeChatSignal(it) && it.windowId != snap.expectedWindowId } ->
+                        OcrConsentWindowOwnership.CHANGED_PRIMARY_WINDOW
+                    else -> OcrConsentWindowOwnership.UNEXPECTED_APP
+                }
+                val failReason = when {
+                    visibleWindows.any { !it.rootReadable || it.pkg.isBlank() } -> "UNREADABLE_WINDOW"
+                    visibleWindows.any { isWindowCloneSignal(it) } ||
+                        osWindowUserMatchPrimary == false ||
+                        single?.osWindowUserMatchPrimary == false -> "CLONE"
+                    visibleWindows.size > 1 -> "MULTIPLE_WINDOWS"
+                    single?.isDialog == true -> "UNEXPECTED_DIALOG"
+                    single?.isFocused == false -> "UNFOCUSED_PRIMARY"
+                    !hasUserProof -> "USER_PROOF_MISSING"
+                    else -> "RETURN_WINDOW_CHANGED"
+                }
+                return@synchronized failRestore(failReason, own)
+            }
         }
         if (visibleWindows.isNotEmpty()) {
             if (visibleWindows.any { isWindowCloneSignal(it) }) {
@@ -3639,20 +3890,39 @@ class WeChatGuardEngine(
         } else {
             snap
         }
+        val isConfirmedAppSelectorEvent = system &&
+            ScopedMediaProjectionConsentHelper.isSystemAppSelectorComponent(pkg, activity)
+        val sameAppSelectorWindowBlankActivity = system &&
+            activity.isBlank() &&
+            effectiveEventId > 0 &&
+            effectiveEventId in baseSnap.confirmedAppSelectorWindowIds
         if (system && effectiveEventId > 0 && effectiveEventId != expected && effectiveEventId != snap.consentActivityWindowId &&
-            matchingSysInVisible && (!passive || passiveProvenProjection)
+            matchingSysInVisible && (!passive || passiveProvenProjection || isConfirmedAppSelectorEvent)
         ) {
+            val nextAppSelectorWindowIds = when {
+                isConfirmedAppSelectorEvent -> baseSnap.confirmedAppSelectorWindowIds + effectiveEventId
+                sameAppSelectorWindowBlankActivity -> baseSnap.confirmedAppSelectorWindowIds
+                else -> emptySet()
+            }
+            val nextAppSelectorActivity = when {
+                isConfirmedAppSelectorEvent -> activity.trim()
+                sameAppSelectorWindowBlankActivity -> baseSnap.confirmedAppSelectorActivity
+                else -> ""
+            }
             pendingOcrConsentSnapshot = baseSnap.copy(
                 projectionDialogId = effectiveEventId,
                 projectionDialogActivity = activity.ifBlank { baseSnap.projectionDialogActivity },
                 confirmedProjectionWindowIds = baseSnap.confirmedProjectionWindowIds + effectiveEventId,
+                confirmedAppSelectorWindowIds = nextAppSelectorWindowIds,
+                confirmedAppSelectorActivity = nextAppSelectorActivity,
             )
         } else if (baseSnap !== snap) {
             pendingOcrConsentSnapshot = baseSnap
         }
         consentTransitionStage = when {
             own -> OcrConsentTransitionStage.SUSPENDED_BRIDGE
-            system && activity.lowercase().contains("appselector") -> OcrConsentTransitionStage.SUSPENDED_SYSTEM_PICKER
+            isConfirmedAppSelectorEvent || sameAppSelectorWindowBlankActivity ->
+                OcrConsentTransitionStage.SUSPENDED_SYSTEM_PICKER
             else -> OcrConsentTransitionStage.SUSPENDED_SYSTEM_PROMPT
         }
         consentWindowOwnership = when {
@@ -6604,6 +6874,7 @@ class WeChatGuardEngine(
                     transientUnreadableOrigin = diagOrigin,
                     transientMonotonicFloorMs = floor,
                     transientDeferralSeq = nextSeq,
+                    preResultSelectorDisappearedWait = false,
                 )
                 clearPrimaryVerificationLocked()
                 currentPkg = WECHAT_PACKAGE
@@ -6881,6 +7152,46 @@ class WeChatGuardEngine(
         }
         return ""
     }
+
+    internal data class UnreadEvidenceEngineState(
+        val boundWechatId: String,
+        val verifiedPrimaryWechatId: String,
+        val verifiedPrimaryWindowId: Int?,
+        val freshPrimaryProof: Boolean,
+        val currentSource: WeChatWindowSource,
+        val currentWindowId: Int,
+        val currentPkg: String,
+        val currentActivity: String,
+        val inAppAccountSwitched: Boolean,
+        val hasOcrConsentSuspension: Boolean,
+        val hasContinuityVerification: Boolean,
+        val hasActiveInputting: Boolean,
+        val cloneOrChooserActive: Boolean,
+        val decision: GuardDecision,
+    )
+
+    internal fun snapshotUnreadEvidenceEngineState(nowMs: Long = System.currentTimeMillis()): UnreadEvidenceEngineState =
+        synchronized(lock) {
+            UnreadEvidenceEngineState(
+                boundWechatId = config.boundWechatId.trim(),
+                verifiedPrimaryWechatId = verifiedPrimaryWechatId,
+                verifiedPrimaryWindowId = verifiedPrimaryWindowId,
+                freshPrimaryProof = hasFreshMeTabProofLocked(nowMs, currentWindowId),
+                currentSource = currentSource,
+                currentWindowId = currentWindowId,
+                currentPkg = currentPkg,
+                currentActivity = currentActivity,
+                inAppAccountSwitched = inAppAccountSwitched,
+                hasOcrConsentSuspension = pendingOcrConsentSnapshot != null,
+                hasContinuityVerification = activeContinuityVerification != null,
+                hasActiveInputting = currentImeVisible || currentFocusedEditable,
+                cloneOrChooserActive = currentSource == WeChatWindowSource.CLONE_B ||
+                    currentSource == WeChatWindowSource.DUAL_APP_CHOOSER,
+                decision = suspendedDecisionLocked(nowMs)
+                    ?: continuityActiveBlockDecisionLocked()
+                    ?: evaluateCurrentWindowDecisionLocked(nowMs),
+            )
+        }
 
     private fun defaultLowestRiskWorkflow(): List<String> = listOf(
         "1. 开启 TouchLink 通知使用权，通过系统 StatusBarNotification.user(UserHandle) 严格过滤分身 B (user!=0) 通知，仅允许主微信 A (user==0) 通知进入本地判别",

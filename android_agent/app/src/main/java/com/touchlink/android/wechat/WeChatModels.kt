@@ -559,6 +559,7 @@ internal data class UnreadReconcileBindingEpoch(
 
 internal data class UnreadReconcileDiagState(
     val kind: UnreadReconcileDiagKind = UnreadReconcileDiagKind.NONE,
+    val roundId: Long = 0L,
     val bindingEpoch: UnreadReconcileBindingEpoch = UnreadReconcileBindingEpoch(),
     val anchorPkg: String = "",
     val anchorWindowId: Int = -1,
