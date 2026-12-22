@@ -6994,4 +6994,307 @@ class WeChatConsentProgressTest {
             assertTrue(g.checkActionAllowed(org.json.JSONObject().put("type", "click"), baseMs + 330L).allowed)
         }
     }
+
+    @Test
+    fun `confirmed system prompt and picker passive blank-pkg transient probe preserves wait without relaxing timeout or guards`() {
+        val winId = 23
+        val wechatFocused = VisibleWindowMeta(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = winId,
+            isFocused = true,
+            isActive = true,
+            osWindowUserMatchPrimary = true,
+            rootReadable = true,
+        )
+        val unreadPrimary = wechatFocused.copy(pkg = "", rootReadable = false)
+        val unreg26 = VisibleWindowMeta(pkg = "", windowId = 26, isFocused = true, isActive = true, rootReadable = false)
+        val sys26Readable = VisibleWindowMeta(
+            pkg = "com.android.systemui",
+            windowId = 26,
+            isFocused = true,
+            isActive = true,
+            rootReadable = true,
+        )
+        val sys27Readable = VisibleWindowMeta(
+            pkg = "com.android.systemui",
+            windowId = 27,
+            isFocused = true,
+            isActive = true,
+            rootReadable = true,
+        )
+        val sys26UnreadBlank = sys26Readable.copy(pkg = "", rootReadable = false)
+        val sys27UnreadBlank = sys27Readable.copy(pkg = "", rootReadable = false)
+
+        fun setupSession(baseMs: Long): Triple<WeChatGuardEngine, Long, Long> {
+            val g = WeChatGuardEngine(
+                WeChatIsolationConfig(
+                    sameDeviceDualMode = true,
+                    boundWechatId = "wxid_cs_primary",
+                    subscriptionId = "sub_sys_blank",
+                    bindingVersion = 2,
+                    managedProfileActive = true,
+                )
+            )
+            g.updateProfileProbe(ProfileProbeSnapshot(cloneProfileDetected = true))
+            assertEquals(
+                "need_primary_me_tab",
+                g.startContactVerificationFlow(
+                    ContactVerificationRole.CUSTOMER,
+                    "林女士",
+                    nowMs = baseMs,
+                    expectedStableContactId = "wxid_cust_lin",
+                ).step
+            )
+            val flowId = g.currentPendingVerificationFlowId()
+            val epoch = g.currentContactVerificationEpoch()
+            val scope = ProjectionScopeSignals(
+                projectionSessionId = "proj_sys_blank_$baseMs",
+                userChoiceConfigUsed = true,
+                callbackRegistered = true,
+                projectionActive = true,
+                capturedContentVisible = true,
+                occludedVisibilityDropObserved = true,
+                systemAppSelectorSucceeded = true,
+                selectorActivityName = ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY,
+                selectorPromptFlowId = flowId,
+                selectorPromptEpoch = epoch,
+                visibilityCallbackCount = 1,
+            )
+            val env = ContinuityEnvironmentSnapshot(
+                nowMs = baseMs + 20L,
+                flowId = flowId,
+                role = ContactVerificationRole.CUSTOMER,
+                epoch = epoch,
+                bindingSnapshot = WeChatBindingSnapshot(
+                    subscriptionId = "sub_sys_blank",
+                    bindingVersion = 2,
+                    managedProfileActive = true,
+                ),
+                scopeSignals = scope,
+                observedPkg = WECHAT_PACKAGE,
+                reportedWindowId = winId,
+                visibleWindows = listOf(wechatFocused),
+            )
+            assertTrue(g.beginContinuityContactVerification("proj_sys_blank_$baseMs", baseMs + 10L, nowMs = baseMs + 20L).ok)
+            val meTab = listOf(
+                OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 215, 760, 265)),
+                OcrLineBlock("服务", intArrayOf(140, 420, 290, 470)),
+                OcrLineBlock("微信", intArrayOf(70, 900, 190, 960)),
+                OcrLineBlock("我", intArrayOf(800, 900, 920, 960)),
+            )
+            val chatAnchor = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 60, 620, 110)),
+                OcrLineBlock("15:10", intArrayOf(440, 170, 560, 205)),
+                OcrLineBlock("首条消息", intArrayOf(150, 240, 640, 300), bubbleId = "b1", bubbleBoundsNorm = intArrayOf(130, 225, 660, 315), hasBubbleContainerProof = true),
+                OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+            )
+            val chatInfo = listOf(
+                OcrLineBlock("聊天信息", intArrayOf(120, 55, 360, 105)),
+                OcrLineBlock("林女士", intArrayOf(100, 180, 240, 225)),
+                OcrLineBlock("查找聊天内容", intArrayOf(100, 360, 420, 410)),
+                OcrLineBlock("消息免打扰", intArrayOf(100, 480, 380, 530)),
+                OcrLineBlock("置顶聊天", intArrayOf(100, 560, 340, 610)),
+            )
+            val profileBlocks = listOf(
+                OcrLineBlock("林女士", intArrayOf(260, 160, 560, 220)),
+                OcrLineBlock("昵称：林女士", intArrayOf(260, 222, 580, 240)),
+                OcrLineBlock("微信号：wxid_cust_lin", intArrayOf(260, 242, 760, 290)),
+                OcrLineBlock("设置备注和标签", intArrayOf(100, 420, 480, 470)),
+                OcrLineBlock("朋友权限", intArrayOf(100, 500, 340, 550)),
+                OcrLineBlock("发消息", intArrayOf(360, 690, 640, 750)),
+            )
+            assertTrue(g.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.LauncherUI"), meTab, nowMs = baseMs + 20L).ok)
+            assertTrue(g.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.LauncherUI", nowMs = baseMs + 30L), chatAnchor, nowMs = baseMs + 30L).ok)
+            assertTrue(g.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 24, visibleWindows = listOf(wechatFocused.copy(windowId = 24)), nowMs = baseMs + 40L), chatInfo, nowMs = baseMs + 40L).ok)
+            assertTrue(g.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", reportedWindowId = 25, visibleWindows = listOf(wechatFocused.copy(windowId = 25)), nowMs = baseMs + 50L), profileBlocks, nowMs = baseMs + 50L).ok)
+            assertTrue(g.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.chatting.SingleChatInfoUI", reportedWindowId = 24, visibleWindows = listOf(wechatFocused.copy(windowId = 24)), nowMs = baseMs + 60L), chatInfo, nowMs = baseMs + 60L).ok)
+            val s6 = g.stepContinuityContactVerification(env.copy(observedActivity = "com.tencent.mm.ui.LauncherUI", nowMs = baseMs + 70L), chatAnchor, nowMs = baseMs + 70L)
+            assertTrue(s6.verified)
+            assertNotNull(g.confirmServerContactVerification(s6.verificationResult!!.session!!.verificationId, "cv_sys_blank_$baseMs", "sub_sys_blank", 2, baseMs + 80L))
+
+            val ep = g.currentContactVerificationEpoch()
+            g.beginOcrConsentSuspension(winId, baseMs + 100L, "live_baseline")
+            val sid = g.currentPendingConsentSessionId()
+            assertTrue(sid > 0L)
+            assertTrue(g.confirmAndNoteOcrConsentActivityWindow(24, "", ep, baseMs + 150L))
+            // Both passive probes before system confirmation
+            val p1 = AgentAccessibilityService.buildPassiveProbeObservationPlan(listOf(unreadPrimary), false, true)
+            assertEquals("OCR_CONSENT_SUSPENDED", g.onWindowObservation(WindowObservationInput(pkg = p1.pkg, windowId = p1.windowId, nowMs = baseMs + 160L, visibleWindows = listOf(unreadPrimary))).errorCode)
+            val p2 = AgentAccessibilityService.buildPassiveProbeObservationPlan(listOf(unreg26), false, true)
+            assertEquals("OCR_CONSENT_SUSPENDED", g.onWindowObservation(WindowObservationInput(pkg = p2.pkg, windowId = p2.windowId, nowMs = baseMs + 170L, visibleWindows = listOf(unreg26))).errorCode)
+            return Triple(g, sid, ep)
+        }
+
+        fun runPlanProbe(g: WeChatGuardEngine, nowMs: Long, wins: List<VisibleWindowMeta>): GuardDecision {
+            val plan = AgentAccessibilityService.buildPassiveProbeObservationPlan(
+                visibleMetas = wins,
+                hasAppWindows = wins.any { it.rootReadable },
+                hasActiveConsentSuspension = g.hasActiveOcrConsentSuspension(nowMs),
+            )
+            if (wins.none { it.rootReadable }) assertTrue(plan.useDirectSuspendedWindowInput)
+            return g.onWindowObservation(
+                WindowObservationInput(
+                    pkg = plan.pkg,
+                    windowTitle = plan.windowTitle,
+                    windowId = plan.windowId,
+                    osWindowUserMatchPrimary = plan.osWindowUserMatchPrimary,
+                    nowMs = nowMs,
+                    visibleWindows = wins,
+                )
+            )
+        }
+
+        fun assertLiveRecovered(g: WeChatGuardEngine, sid: Long, ep: Long, baseMs: Long, restoreAtMs: Long) {
+            assertEquals(sid, g.noteLiveOcrSystemConsentResult("live_baseline", "", ep, 24, restoreAtMs - 125L, sid))
+            assertTrue(g.noteLiveOcrForegroundServiceEntered(sid, "live_baseline", "", ep, restoreAtMs - 100L))
+            assertTrue(g.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", winId, true, restoreAtMs, listOf(wechatFocused)))
+            val contact = g.getActiveVerifiedContact(restoreAtMs + 50L)
+            assertEquals("cv_sys_blank_$baseMs", contact?.serverVerificationId)
+            val chatAnchor = listOf(
+                OcrLineBlock("林女士", intArrayOf(380, 60, 620, 110)),
+                OcrLineBlock("15:10", intArrayOf(440, 170, 560, 205)),
+                OcrLineBlock("首条消息", intArrayOf(150, 240, 640, 300), bubbleId = "b1", bubbleBoundsNorm = intArrayOf(130, 225, 660, 315), hasBubbleContainerProof = true),
+                OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+            )
+            val live = WeChatLiveReceptionEngine()
+            val input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = winId, nowMs = restoreAtMs + 100L, visibleWindows = listOf(wechatFocused), osWindowUserMatchPrimary = true)
+            val decision = g.checkScreenshotAllowed(restoreAtMs + 100L)
+            val res = live.enableFromOcr(chatAnchor, input, decision, contact, true, true, explicitOneTimeUserConsent = true)
+            assertEquals(LiveReceptionStatus.ACTIVE, res.status)
+            assertTrue(res.debugDiagnostic.contains("BASELINE_SET"))
+            assertEquals(0, res.newlyQueuedCount)
+            repeat(2) {
+                val step = live.stepFromOcr(chatAnchor, input.copy(nowMs = restoreAtMs + 300L + it * 500L), decision, contact, true, true, explicitOneTimeUserConsent = true)
+                assertEquals(LiveReceptionStatus.ACTIVE, step.status)
+                assertEquals(0, step.newlyQueuedCount + step.pendingCount)
+            }
+        }
+
+        // 1) knownSystem positive: confirmed 26 -> blank-pkg passive probe on 26 -> selector 27 -> RESULT_OK -> FGS -> restore
+        run {
+            val baseMs = 7_000_000L
+            val (g, sid, ep) = setupSession(baseMs)
+            assertTrue(g.onForegroundOrWindowChanged("com.android.systemui", "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity", 26, baseMs + 200L, visibleWindows = listOf(sys26Readable)).allowed)
+            val dSys = runPlanProbe(g, baseMs + 300L, listOf(sys26UnreadBlank))
+            assertFalse(dSys.allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", dSys.errorCode)
+            assertTrue(g.formatLiveGuardAttributionDiagnostic().contains("trans_origin=CONFIRMED_SYSTEM"))
+            assertTrue(g.hasActiveOcrConsentSuspension(baseMs + 310L))
+            assertFalse(g.checkScreenshotAllowed(baseMs + 310L).allowed)
+            assertFalse(g.checkActionAllowed(org.json.JSONObject().put("type", "click"), baseMs + 310L).allowed)
+            assertNull(g.getActiveVerifiedContact(baseMs + 310L))
+
+            assertTrue(g.onForegroundOrWindowChanged("com.android.systemui", ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY, 27, baseMs + 500L, visibleWindows = listOf(sys27Readable)).allowed)
+            assertLiveRecovered(g, sid, ep, baseMs, baseMs + 10_250L)
+        }
+
+        // 2) knownPicker positive: confirmed 27 -> blank-pkg passive probe on 27 -> recover both within 1500ms and after readable 27 re-observation
+        run {
+            val baseMs = 7_100_000L
+            val (gDirect, sidDirect, epDirect) = setupSession(baseMs)
+            assertTrue(gDirect.onForegroundOrWindowChanged("com.android.systemui", "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity", 26, baseMs + 200L, visibleWindows = listOf(sys26Readable)).allowed)
+            assertTrue(gDirect.onForegroundOrWindowChanged("com.android.systemui", ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY, 27, baseMs + 500L, visibleWindows = listOf(sys27Readable)).allowed)
+            assertTrue(gDirect.onWindowObservation(WindowObservationInput(pkg = "com.android.systemui", windowTitle = "选择要共享的应用", windowId = 27, nowMs = baseMs + 700L, visibleWindows = listOf(sys27Readable.copy(windowTitle = "选择要共享的应用"), wechatFocused))).allowed)
+            val dPick = runPlanProbe(gDirect, baseMs + 800L, listOf(sys27UnreadBlank))
+            assertEquals("OCR_CONSENT_SUSPENDED", dPick.errorCode)
+            assertTrue(gDirect.formatLiveGuardAttributionDiagnostic().contains("trans_origin=CONFIRMED_SYSTEM"))
+            assertFalse(gDirect.checkScreenshotAllowed(baseMs + 810L).allowed)
+            assertFalse(gDirect.checkActionAllowed(org.json.JSONObject().put("type", "click"), baseMs + 810L).allowed)
+            assertNull(gDirect.getActiveVerifiedContact(baseMs + 810L))
+            // Recover directly within 1500ms transient grace
+            assertLiveRecovered(gDirect, sidDirect, epDirect, baseMs, baseMs + 1_300L)
+
+            val baseMs2 = 7_150_000L
+            val (gSlow, sidSlow, epSlow) = setupSession(baseMs2)
+            assertTrue(gSlow.onForegroundOrWindowChanged("com.android.systemui", "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity", 26, baseMs2 + 200L, visibleWindows = listOf(sys26Readable)).allowed)
+            assertTrue(gSlow.onForegroundOrWindowChanged("com.android.systemui", ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY, 27, baseMs2 + 500L, visibleWindows = listOf(sys27Readable)).allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", runPlanProbe(gSlow, baseMs2 + 800L, listOf(sys27UnreadBlank)).errorCode)
+            // Pre-result readable recheck on 27 clears transient timer so later RESULT_OK within 25s succeeds
+            val preCtx = gSlow.captureOcrPreSampleContext()
+            val recheck = gSlow.confirmLivePreResultWaitingWindowIfMatching(
+                pkg = "com.android.systemui",
+                windowId = 27,
+                visibleWindows = listOf(sys27Readable),
+                expectedConsentSessionId = sidSlow,
+                sampleStartedAtMs = baseMs2 + 1_050L,
+                nowMs = baseMs2 + 1_100L,
+                preSampleContext = preCtx,
+            )
+            assertTrue(recheck.ok && recheck.clearedToSystemWait)
+            assertLiveRecovered(gSlow, sidSlow, epSlow, baseMs2, baseMs2 + 10_250L)
+        }
+
+        // 3) No timeout extension: >1500ms transient grace and >25s session TTL must expire
+        run {
+            val baseMs = 7_200_000L
+            val (gTimeout, sidTimeout, epTimeout) = setupSession(baseMs)
+            assertTrue(gTimeout.onForegroundOrWindowChanged("com.android.systemui", "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity", 26, baseMs + 200L, visibleWindows = listOf(sys26Readable)).allowed)
+            assertTrue(gTimeout.onForegroundOrWindowChanged("com.android.systemui", ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY, 27, baseMs + 500L, visibleWindows = listOf(sys27Readable)).allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", runPlanProbe(gTimeout, baseMs + 800L, listOf(sys27UnreadBlank)).errorCode)
+            // Repeated blank probe within 1500ms keeps original transientStartMs (baseMs + 800L)
+            assertEquals("OCR_CONSENT_SUSPENDED", runPlanProbe(gTimeout, baseMs + 1_500L, listOf(sys27UnreadBlank)).errorCode)
+            assertFalse(gTimeout.hasActiveOcrConsentSuspension(baseMs + 2_301L))
+            assertEquals(-1L, gTimeout.noteLiveOcrSystemConsentResult("live_baseline", "", epTimeout, 24, baseMs + 2_350L, sidTimeout))
+            assertFalse(gTimeout.checkScreenshotAllowed(baseMs + 2_350L).allowed)
+            assertFalse(gTimeout.checkActionAllowed(org.json.JSONObject().put("type", "click"), baseMs + 2_350L).allowed)
+
+            val baseTtl = 7_300_000L
+            val (gTtl, _, _) = setupSession(baseTtl)
+            assertTrue(gTtl.onForegroundOrWindowChanged("com.android.systemui", "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity", 26, baseTtl + 200L, visibleWindows = listOf(sys26Readable)).allowed)
+            assertTrue(gTtl.onForegroundOrWindowChanged("com.android.systemui", ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY, 27, baseTtl + 500L, visibleWindows = listOf(sys27Readable)).allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", runPlanProbe(gTtl, baseTtl + 24_700L, listOf(sys27UnreadBlank)).errorCode)
+            // Session expires at baseTtl + 100L + 25_000L = baseTtl + 25_100L (even though 401ms < 1500ms)
+            assertFalse(gTtl.hasActiveOcrConsentSuspension(baseTtl + 25_101L))
+        }
+
+        // 4) Must still require selector, callback, and original primary window
+        run {
+            val baseMs = 7_400_000L
+            val (gNoPick, sidNoPick, epNoPick) = setupSession(baseMs)
+            assertTrue(gNoPick.onForegroundOrWindowChanged("com.android.systemui", "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity", 26, baseMs + 200L, visibleWindows = listOf(sys26Readable)).allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", runPlanProbe(gNoPick, baseMs + 300L, listOf(sys26UnreadBlank)).errorCode)
+            // No selector 27 -> callback rejected
+            assertEquals(-1L, gNoPick.noteLiveOcrSystemConsentResult("live_baseline", "", epNoPick, 24, baseMs + 600L, sidNoPick))
+            assertFalse(gNoPick.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", winId, true, baseMs + 700L, listOf(wechatFocused)))
+
+            val baseMs2 = 7_450_000L
+            val (gWrongRet, sidWrongRet, epWrongRet) = setupSession(baseMs2)
+            assertTrue(gWrongRet.onForegroundOrWindowChanged("com.android.systemui", "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity", 26, baseMs2 + 200L, visibleWindows = listOf(sys26Readable)).allowed)
+            assertTrue(gWrongRet.onForegroundOrWindowChanged("com.android.systemui", ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY, 27, baseMs2 + 500L, visibleWindows = listOf(sys27Readable)).allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", runPlanProbe(gWrongRet, baseMs2 + 800L, listOf(sys27UnreadBlank)).errorCode)
+            assertEquals(sidWrongRet, gWrongRet.noteLiveOcrSystemConsentResult("live_baseline", "", epWrongRet, 24, baseMs2 + 1_000L, sidWrongRet))
+            assertTrue(gWrongRet.noteLiveOcrForegroundServiceEntered(sidWrongRet, "live_baseline", "", epWrongRet, baseMs2 + 1_050L))
+            // Changed WeChat windowId (28 != 23) rejected
+            assertFalse(gWrongRet.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 28, true, baseMs2 + 1_100L, listOf(wechatFocused.copy(windowId = 28))))
+        }
+
+        // 5) Negative invariants: unfocused, dialog, mismatched/unknown ID, multi-window, clone, readable-unknown, conflict, non-passive
+        val negativeCases: List<Pair<String, (WeChatGuardEngine, Long) -> Unit>> = listOf(
+            "unfocused" to { g, t -> runPlanProbe(g, t, listOf(sys27UnreadBlank.copy(isFocused = false, isActive = false))) },
+            "dialog" to { g, t -> runPlanProbe(g, t, listOf(sys27UnreadBlank.copy(isDialog = true))) },
+            "unknownId" to { g, t -> runPlanProbe(g, t, listOf(sys27UnreadBlank.copy(windowId = 39))) },
+            "stalePromptIdInPickerStage" to { g, t -> runPlanProbe(g, t, listOf(sys26UnreadBlank)) },
+            "invalidId" to { g, t -> runPlanProbe(g, t, listOf(sys27UnreadBlank.copy(windowId = -1))) },
+            "multiWindow" to { g, t -> runPlanProbe(g, t, listOf(sys27UnreadBlank, wechatFocused)) },
+            "cloneUser" to { g, t -> runPlanProbe(g, t, listOf(sys27UnreadBlank.copy(osWindowUserMatchPrimary = false))) },
+            "cloneTitle" to { g, t -> runPlanProbe(g, t, listOf(sys27UnreadBlank.copy(windowTitle = "微信分身"))) },
+            "readableBlankPkg" to { g, t -> runPlanProbe(g, t, listOf(sys27UnreadBlank.copy(rootReadable = true))) },
+            "conflictWeChatPkg" to { g, t -> g.onWindowObservation(WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = winId, nowMs = t, visibleWindows = listOf(sys27UnreadBlank))) },
+            "conflictEventId" to { g, t -> g.onWindowObservation(WindowObservationInput(pkg = "", windowId = 99, nowMs = t, visibleWindows = listOf(sys27UnreadBlank))) },
+            "nonPassiveFg" to { g, t -> g.onForegroundOrWindowChanged("", "", 27, t, visibleWindows = listOf(sys27UnreadBlank)) },
+        )
+        negativeCases.forEachIndexed { idx, (label, trigger) ->
+            val baseMs = 7_500_000L + idx * 20_000L
+            val (g, sid, ep) = setupSession(baseMs)
+            assertTrue(g.onForegroundOrWindowChanged("com.android.systemui", "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity", 26, baseMs + 200L, visibleWindows = listOf(sys26Readable)).allowed)
+            assertTrue(g.onForegroundOrWindowChanged("com.android.systemui", ProjectionScopeSignals.SYSTEM_APP_SELECTOR_ACTIVITY, 27, baseMs + 500L, visibleWindows = listOf(sys27Readable)).allowed)
+            trigger(g, baseMs + 800L)
+            assertFalse("$label must invalidate suspension", g.hasActiveOcrConsentSuspension(baseMs + 810L))
+            assertFalse("$label must block screenshot", g.checkScreenshotAllowed(baseMs + 810L).allowed)
+            assertFalse("$label must block action", g.checkActionAllowed(org.json.JSONObject().put("type", "click"), baseMs + 810L).allowed)
+            assertEquals("$label must reject callback", -1L, g.noteLiveOcrSystemConsentResult("live_baseline", "", ep, 24, baseMs + 900L, sid))
+            assertFalse("$label must reject restore", g.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", winId, true, baseMs + 950L, listOf(wechatFocused)))
+        }
+    }
 }
