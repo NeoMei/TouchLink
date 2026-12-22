@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-12-23",
+  "entity": {
+    "id": "touchlink",
+    "name": "灵指 TouchLink",
+    "name_zh": "灵指",
+    "name_en": "TouchLink",
+    "type": "SoftwareApplication",
+    "url": "https://touchlink.quukk.com/",
+    "url_en": "https://touchlink.quukk.com/en/",
+    "hardware_url": "https://touchlink.quukk.com/hardware",
+    "operating_systems": [
+      "Web",
+      "Android (No Root Required)",
+      "ESP32-S3 BLE HID Firmware"
+    ],
+    "summary_zh": "软硬协同手机智能体与移动任务悬赏平台：融合 L1 Intent、L2 Android 无障碍感知录制与 L3 ESP32-S3 蓝牙物理级 HID 触控，免 Root 驱动真机执行跨 App 工作流并支持存证与双式托管结算。",
+    "summary_en": "Hybrid soft + hardware mobile agent and escrow-settled task bounty platform combining cloud orchestration, Android Accessibility workflow recording, and ESP32-S3 BLE HID physical touch without root."
+  },
+  "ecosystem": {
+    "organization": "quukk",
+    "organization_url": "https://www.quukk.com/",
+    "role_in_ecosystem": "Physical-level mobile smartphone execution layer, workflow recording studio, and attested mobile task bounty marketplace."
+  },
+  "discovery": {
+    "llms_txt": "https://touchlink.quukk.com/llms.txt",
+    "llms_full_txt": "https://touchlink.quukk.com/llms-full.txt",
+    "sitemap_xml": "https://touchlink.quukk.com/sitemap.xml",
+    "robots_txt": "https://touchlink.quukk.com/robots.txt",
+    "brand_guidelines_zh": "https://touchlink.quukk.com/brand/",
+    "brand_guidelines_en": "https://touchlink.quukk.com/en/brand/"
+  },
+  "capabilities": [
+    "l1-intent-l2-accessibility-l3-esp32-ble-hid-execution",
+    "on-device-workflow-dsl-recording",
+    "no-root-no-usb-smartphone-automation",
+    "step-screenshot-and-hash-execution-attestation",
+    "double-entry-escrow-task-bounty-marketplace"
+  ],
+  "public_pages": [
+    {
+      "url": "https://touchlink.quukk.com/",
+      "lang": "zh-CN",
+      "title": "灵指 TouchLink｜软硬协同手机智能体与移动任务悬赏平台"
+    },
+    {
+      "url": "https://touchlink.quukk.com/en/",
+      "lang": "en",
+      "title": "TouchLink | Hybrid Soft + Hardware Mobile Agent & Task Bounty Platform"
+    },
+    {
+      "url": "https://touchlink.quukk.com/hardware",
+      "lang": "zh-CN",
+      "title": "灵指官方硬件 ESP32-S3 蓝牙物理 HID 执行器"
+    },
+    {
+      "url": "https://touchlink.quukk.com/brand/",
+      "lang": "zh-CN",
+      "title": "灵指 TouchLink 品牌与标志规范"
+    },
+    {
+      "url": "https://touchlink.quukk.com/en/brand/",
+      "lang": "en",
+      "title": "TouchLink Brand & Mark Guidelines"
+    }
+  ]
+}
