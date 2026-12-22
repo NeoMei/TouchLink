@@ -4276,6 +4276,154 @@ class LocalScreenOcrCaptureTest {
             throw AssertionError("High-confidence NON_CHAT_PAGE_MARKERS must block recheckMeId")
         }
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(recheckedStrong, wxid).ok)
+
+        // 4) Embedded 1:1 multi-tone photo/video cover thumbnail (e.g. Channels/Moments preview with caption text)
+        //    on a full-width Me-tab menu row MUST allow bounded menu recheck and NOT get bubble container proof,
+        //    whereas a 1-char square flat-solid chat bubble, blank canvas without menu pixels, or wide banner MUST reject.
+        fun buildThumbnailRowPixels(
+            withMenuRowPixels: Boolean,
+            flatSolidBubbleFill: Int? = null,
+            thumbLeftNorm: Int = 785,
+            thumbRightNorm: Int = 875,
+            rowBg: Int = 0xFFFFFFFF.toInt(),
+            rowInk: Int = 0xFF1A1A1A.toInt(),
+        ): (Int, Int) -> Int {
+            val w = 1080
+            val h = 2376
+            val menuBands = listOf(
+                (137..222) to (287..306),
+                (137..222) to (362..381),
+                (140..225) to (548..567),
+                (140..225) to (617..636),
+                (140..225) to (692..711),
+            )
+            return { px, py ->
+                val nx = (px * 1000) / w
+                val ny = (py * 1000) / h
+                var color = rowBg
+                if (withMenuRowPixels) {
+                    for ((rx, ry) in menuBands) {
+                        if (nx in rx && ny in ry) color = rowInk
+                        if (nx in 58..96 && ny in (ry.first - 2)..(ry.last + 2)) color = 0xFFFA9D3B.toInt()
+                    }
+                    if (nx in 934..952 && menuBands.any { (_, ry) -> ny in ry }) {
+                        color = 0xFF909090.toInt()
+                    }
+                }
+                if (nx in thumbLeftNorm..thumbRightNorm && ny in 538..578) {
+                    if (flatSolidBubbleFill != null) {
+                        color = if (nx in (thumbLeftNorm + 22)..(thumbRightNorm - 22) && ny in 550..566) {
+                            rowInk
+                        } else {
+                            flatSolidBubbleFill
+                        }
+                    } else {
+                        // Multi-tone photographic/poster cover thumbnail: upper photo + lower caption overlay around text
+                        color = when {
+                            ny < 550 && nx < (thumbLeftNorm + thumbRightNorm) / 2 -> 0xFF2E6BC6.toInt()
+                            ny < 550 -> 0xFFE68A2E.toInt()
+                            else -> 0xFF2A2438.toInt()
+                        }
+                    }
+                }
+                color
+            }
+        }
+        suspend fun runMeThumbnailDriver(
+            extraBlocks: List<OcrLineBlock>,
+            pixelFn: (Int, Int) -> Int,
+            forbidMenuProbe: Boolean = false,
+        ): List<OcrLineBlock> {
+            val startBlocks = listOf(
+                row("微信号：$wxid", 252, 156, 667, 0.56f),
+                row("服务", 137, 287, 222, 0.95f),
+                row("收 藏", 137, 362, 222, 0.62f),
+                row("朋友赞过", 560, 549, 695, 0.91f),
+                row("微信", 89, 956, 158),
+                row("通讯录", 329, 956, 412),
+                row("发现", 591, 956, 660),
+                row("我", 855, 956, 895),
+            ) + extraBlocks
+            return LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = pixelFn,
+                recycleBitmap = {},
+                meRowReader = {
+                    listOf(
+                        row("微信号：$wxid", 10, 26, 880, 0.98f)
+                            .copy(secondaryText = "微信号：$wxid", secondaryConfidence = 0.98f),
+                    )
+                },
+                secondPassFactory = {
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun recognizeLine(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray): LocalScreenOcrCapture.SecondaryLineResult? =
+                            if (b[1] in 150..190) LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxid", 0.97f) else null
+
+                        override fun recognizeLineExact(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray): LocalScreenOcrCapture.SecondaryLineResult? {
+                            if (forbidMenuProbe) {
+                                throw AssertionError("Menu probe must not run on non-Me / bubble counterexample")
+                            }
+                            val hit = menuLabelsByTop.entries.minByOrNull { kotlin.math.abs(it.key - b[1]) } ?: return null
+                            if (kotlin.math.abs(hit.key - b[1]) > 10) return null
+                            return LocalScreenOcrCapture.SecondaryLineResult(hit.value, 0.96f)
+                        }
+
+                        override fun close() {}
+                    }
+                },
+                startRecognition = { _, done -> done(Result.success(startBlocks)) {} },
+            )
+        }
+
+        // Positive: light & dark full-width Me-tab rows with embedded multi-tone square cover thumbnail text
+        for ((cardBg, cardInk) in listOf(0xFFFFFFFF.toInt() to 0xFF1A1A1A.toInt(), 0xFF202020.toInt() to 0xFFEDEDED.toInt())) {
+            val thumbOkOut = runMeThumbnailDriver(
+                extraBlocks = listOf(row("封面热词", 792, 554, 868, 0.89f)),
+                pixelFn = buildThumbnailRowPixels(withMenuRowPixels = true, rowBg = cardBg, rowInk = cardInk),
+            )
+            assertDebugMenuStateOrReleaseHidden(thumbOkOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+            assertFalse(thumbOkOut.any { it.hasBubbleContainerProof })
+            val thumbVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(thumbOkOut, wxid)
+            assertTrue("Expected embedded Me-row media thumbnail to pass, got ${thumbVerify.errorCode}", thumbVerify.ok)
+            assertEquals(wxid, thumbVerify.observedWechatId)
+            assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(thumbOkOut, "qa_other_id").ok)
+        }
+
+        // Counterexample A: compact 1:1 square FLAT-SOLID green chat bubble on a Me-tab row MUST still reject!
+        val squareFlatBubbleOut = runMeThumbnailDriver(
+            extraBlocks = listOf(row("好", 798, 554, 862, 0.93f)),
+            pixelFn = buildThumbnailRowPixels(withMenuRowPixels = true, flatSolidBubbleFill = 0xFF95EC69.toInt()),
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(squareFlatBubbleOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            assertEquals(
+                WeChatChatBackfillVerifier.MeNonMeContextSource.RIGHT_SUSPECTED_BUBBLE,
+                WeChatChatBackfillVerifier.resolveMenuNonMeContextSource(squareFlatBubbleOut),
+            )
+        }
+        val flatBubbleVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(squareFlatBubbleOut, wxid)
+        assertFalse(flatBubbleVerify.ok)
+        assertEquals("NOT_ME_TAB_SCREEN", flatBubbleVerify.errorCode)
+
+        // Counterexample B: blank white canvas without Me-tab row icon/title/chevron pixels MUST reject!
+        val blankCanvasThumbOut = runMeThumbnailDriver(
+            extraBlocks = listOf(row("封面热词", 792, 554, 868, 0.89f)),
+            pixelFn = buildThumbnailRowPixels(withMenuRowPixels = false),
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(blankCanvasThumbOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(blankCanvasThumbOut, wxid).ok)
+
+        // Counterexample C: wide non-square multi-tone banner (>144px wide) MUST reject!
+        val wideBannerOut = runMeThumbnailDriver(
+            extraBlocks = listOf(row("宽幅推广横条", 705, 554, 885, 0.91f)),
+            pixelFn = buildThumbnailRowPixels(withMenuRowPixels = true, thumbLeftNorm = 690, thumbRightNorm = 895),
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(wideBannerOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(wideBannerOut, wxid).ok)
     }
 
     @Test

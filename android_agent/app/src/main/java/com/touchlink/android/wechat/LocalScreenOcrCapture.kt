@@ -2662,7 +2662,16 @@ object LocalScreenOcrCapture {
                 val canvas = sampleCanvasRgb(side, cy)
                 val bubble = if (canvas != null) sampleBubbleRgb(b, canvas) else null
                 val fullWidthRow = bubble != null && menuRows.isNotEmpty() &&
-                    WeChatChatBackfillVerifier.canResampleMeRow(blk, menuRows) && hasFullWidthFill(b, side, cy, bubble)
+                    WeChatChatBackfillVerifier.canResampleMeRow(blk, menuRows) &&
+                    (
+                        hasFullWidthFill(b, side, cy, bubble) ||
+                            WeChatChatBackfillVerifier.isEmbeddedMeRowMediaThumbnailFromPixels(
+                                boundsNorm = b,
+                                widthPx = widthPx,
+                                heightPx = heightPx,
+                                pixelReader = pixelReader,
+                            )
+                        )
                 LineColorMeta(origIdx, side, canvas, if (fullWidthRow) null else bubble)
             }
         }
