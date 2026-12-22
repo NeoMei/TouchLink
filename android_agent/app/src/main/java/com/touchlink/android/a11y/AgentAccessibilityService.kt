@@ -992,18 +992,6 @@ class AgentAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastPassiveWeChatProbeMs: Long = 0L
 
-    @Volatile
-    private var programmaticSearchWindowId: Int = -1
-
-    @Volatile
-    private var programmaticSearchExpectedText: String = ""
-
-    @Volatile
-    private var programmaticSearchSetTextUntilMs: Long = 0L
-
-    @Volatile
-    private var programmaticSearchImeExitUntilMs: Long = 0L
-
     private fun isTopSearchEditableNode(node: AccessibilityNodeInfo?): Boolean {
         if (node == null || !node.isEditable) return false
         val (_, screenH) = getScreenSize()
@@ -1014,29 +1002,45 @@ class AgentAccessibilityService : AccessibilityService() {
         return ny1 <= 220
     }
 
+    private fun isTopSearchTriggerSummary(summary: UiNodeSummary): Boolean {
+        if (summary.bounds.size != 4 || summary.bounds[1] > 240) return false
+        val t = summary.text.trim()
+        val d = summary.desc.trim()
+        return t == "搜索" ||
+            d == "搜索" ||
+            t.equals("Search", ignoreCase = true) ||
+            d.equals("Search", ignoreCase = true) ||
+            d.contains("搜索") ||
+            summary.res.contains("search", ignoreCase = true)
+    }
+
     private fun isSelfTriggeredProgrammaticSearchEvent(
         event: AccessibilityEvent,
         now: Long,
         isTextChanged: Boolean,
     ): Boolean {
         if (!WeChatIsolationController.isPrepareFlowActive()) return false
-        val withinSetText = now in 0L..programmaticSearchSetTextUntilMs
-        val withinImeExit = !isTextChanged && now in 0L..programmaticSearchImeExitUntilMs
-        if (!withinSetText && !withinImeExit) return false
-        if (programmaticSearchWindowId > 0 && event.windowId > 0 && event.windowId != programmaticSearchWindowId) {
-            return false
-        }
         val decision = WeChatIsolationController.engine.checkScreenshotAllowed(now)
-        if (decision.source != WeChatWindowSource.PRIMARY_VERIFIED) return false
+        val primaryVerified = decision.source == WeChatWindowSource.PRIMARY_VERIFIED
+        if (!primaryVerified) return false
         val src = event.source ?: return false
         return try {
-            if (!isTopSearchEditableNode(src)) {
+            val isTopSearch = isTopSearchEditableNode(src)
+            if (!isTopSearch) {
                 false
-            } else if (!isTextChanged) {
-                true
             } else {
                 val curText = src.text?.toString()?.trim().orEmpty()
-                curText.isEmpty() || curText == programmaticSearchExpectedText.trim()
+                val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && src.isShowingHintText
+                WeChatIsolationController.programmaticSearchTracker.onSearchEvent(
+                    prepareFlowActive = true,
+                    primaryVerified = true,
+                    isTopSearchEditable = true,
+                    eventWindowId = event.windowId,
+                    isTextChanged = isTextChanged,
+                    currentText = curText,
+                    isShowingHint = isShowingHint,
+                    nowMs = now,
+                )
             }
         } finally {
             @Suppress("DEPRECATION")
@@ -2939,9 +2943,17 @@ class AgentAccessibilityService : AccessibilityService() {
             if (!WeChatInAppAccountDetector.isWeChatPackage(targetPkg)) {
                 false
             } else {
-                if (allowSearchIme) {
-                    programmaticSearchWindowId = target.windowId
-                    programmaticSearchImeExitUntilMs = System.currentTimeMillis() + 700L
+                if (WeChatIsolationController.isPrepareFlowActive()) {
+                    if (allowSearchIme) {
+                        WeChatIsolationController.programmaticSearchTracker.armSearchExitFocus(
+                            windowId = target.windowId,
+                            nowMs = System.currentTimeMillis(),
+                        )
+                    } else if (isTopSearchTriggerSummary(summary)) {
+                        WeChatIsolationController.programmaticSearchTracker.armSearchOpenFocus(
+                            nowMs = System.currentTimeMillis(),
+                        )
+                    }
                 }
                 performClickUpTree(target)
             }
@@ -2997,25 +3009,33 @@ class AgentAccessibilityService : AccessibilityService() {
             target.getBoundsInScreen(rect)
             val ny1 = if (screenH > 0) (rect.top.coerceIn(0, screenH) * 1000) / screenH else 999
             val targetPkg = target.packageName?.toString().orEmpty()
-            if (target.isPassword || !target.isEditable || ny1 > 220 || !WeChatInAppAccountDetector.isWeChatPackage(targetPkg)) {
+            val isShowingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
+            val existingTrimmed = target.text?.toString()?.trim().orEmpty()
+            if (target.isPassword ||
+                !target.isEditable ||
+                ny1 > 220 ||
+                !WeChatInAppAccountDetector.isWeChatPackage(targetPkg) ||
+                (existingTrimmed.isNotEmpty() && !isShowingHint)
+            ) {
                 false
             } else {
-                programmaticSearchWindowId = target.windowId
-                programmaticSearchExpectedText = text
-                programmaticSearchSetTextUntilMs = System.currentTimeMillis() + 700L
-                target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                val existing = target.text?.toString().orEmpty()
-                if (existing.isNotEmpty()) {
-                    val clearArgs = android.os.Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
-                    }
-                    target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+                WeChatIsolationController.programmaticSearchTracker.armSetText(
+                    windowId = target.windowId,
+                    expectedText = text,
+                    nowMs = System.currentTimeMillis(),
+                )
+                if (!target.isFocused) {
+                    target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 }
                 val setArgs = android.os.Bundle().apply {
                     putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
                 }
-                target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+                val setOk = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+                if (!setOk) {
+                    WeChatIsolationController.programmaticSearchTracker.abortSetText()
+                }
+                setOk
             }
         } finally {
             @Suppress("DEPRECATION")

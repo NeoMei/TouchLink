@@ -262,6 +262,7 @@ class WeChatSwitchContinuityTest {
                 }
                 ScreenMode.CHAT_LIST -> {
                     if (summary.desc == "搜索" || summary.res == "search_btn") {
+                        searchQuery = ""
                         screen = ScreenMode.SEARCH
                     }
                 }

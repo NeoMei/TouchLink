@@ -1295,4 +1295,380 @@ class WeChatSafeChatReturnTest {
         assertEquals("click:搜索", hostServicePayList.actions[1])
         assertFalse(hostServicePayList.actions.drop(1).contains("click:微信"))
     }
+
+    @Test
+    fun prefillEarlyClearAndSameTextTypedNeverStealSearchInputOrClickStaleContact() = runBlocking {
+        // 1. prefill (with onWeChatInputActivity on first search screen capture) -> must NOT call setNodeText or click customer
+        val base1 = seedCustomerThenManagerActive()
+        var searchCount1 = 0
+        val hostPrefillEvent = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base1
+            osWindowMatchOverride = true
+            onClickHook = { _, _ ->
+                when (screen) {
+                    Screen.SEARCH -> { activityOverride = ".plugin.fts.ui.FTSMainUI"; windowIdOverride = 103 }
+                    Screen.CHAT_TARGET -> { activityOverride = ".ui.chatting.ChattingUI"; windowIdOverride = 104 }
+                    else -> Unit
+                }
+            }
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.SEARCH) {
+                    searchCount1++
+                    if (searchCount1 == 1) {
+                        searchQuery = "user_draft"
+                        WeChatIsolationController.engine.onWeChatInputActivity(nowMs = nowMs, isEditable = true)
+                    }
+                }
+            }
+        }
+        val resPrefillEvent = WeChatPrivateChatPreparer(WeChatIsolationController, hostPrefillEvent).prepare(targetParams(resumeOnly = true))
+        assertFalse(resPrefillEvent.ok)
+        assertEquals("USER_INPUT_ACTIVE", resPrefillEvent.errorCode)
+        assertFalse(hostPrefillEvent.actions.any { it.startsWith("setText:") })
+        assertFalse(hostPrefillEvent.actions.contains("click:客户林女士"))
+
+        // 2. prefill (non-empty real initial text even without a new input event) -> must NOT overwrite
+        val base2 = seedCustomerThenManagerActive(nowMs = nextBaseMs())
+        var searchCount2 = 0
+        val hostPrefillTextOnly = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base2
+            osWindowMatchOverride = true
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.SEARCH) {
+                    searchCount2++
+                    if (searchCount2 == 1) {
+                        searchQuery = "user_existing_query"
+                    }
+                }
+            }
+        }
+        val resPrefillText = WeChatPrivateChatPreparer(WeChatIsolationController, hostPrefillTextOnly).prepare(targetParams(resumeOnly = true))
+        assertFalse(resPrefillText.ok)
+        assertEquals("USER_INPUT_ACTIVE", resPrefillText.errorCode)
+        assertFalse(hostPrefillTextOnly.actions.any { it.startsWith("setText:") })
+        assertFalse(hostPrefillTextOnly.actions.contains("click:客户林女士"))
+
+        // 3. earlyclear (search box cleared at first result poll while stale contact + chat-history rows still visible) -> must NOT click
+        val base3 = seedCustomerThenManagerActive(nowMs = nextBaseMs())
+        var searchCount3 = 0
+        val hostEarlyClear = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base3
+            osWindowMatchOverride = true
+            onClickHook = { _, _ ->
+                when (screen) {
+                    Screen.SEARCH -> { activityOverride = ".plugin.fts.ui.FTSMainUI"; windowIdOverride = 103 }
+                    Screen.CHAT_TARGET -> { activityOverride = ".ui.chatting.ChattingUI"; windowIdOverride = 104 }
+                    else -> Unit
+                }
+            }
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.SEARCH) {
+                    searchCount3++
+                }
+                if (s == Screen.SEARCH && searchQuery.isNotEmpty()) {
+                    if (searchCount3 >= 3) {
+                        searchQuery = ""
+                        WeChatIsolationController.engine.onWeChatInputActivity(nowMs = nowMs, isEditable = true)
+                    }
+                    searchResultsOverride = listOf(
+                        node(10, text = "客户林女士", bounds = intArrayOf(191, 226, 459, 259), flags = listOf("clickable")),
+                        node(11, text = "微信号：wxid_cust_lin_88", bounds = intArrayOf(191, 266, 738, 294)),
+                        node(12, text = "聊天记录", bounds = intArrayOf(42, 333, 201, 354)),
+                        node(13, text = "客户林女士", bounds = intArrayOf(191, 380, 459, 404)),
+                    )
+                }
+            }
+        }
+        val resEarlyClear = WeChatPrivateChatPreparer(WeChatIsolationController, hostEarlyClear).prepare(targetParams(resumeOnly = true))
+        assertFalse(resEarlyClear.ok)
+        assertEquals("USER_INPUT_ACTIVE", resEarlyClear.errorCode)
+        assertFalse(hostEarlyClear.actions.contains("click:客户林女士"))
+
+        // 4. earlyclear with showing_hint restored and no input event -> still must NOT click stale results
+        val base4 = seedCustomerThenManagerActive(nowMs = nextBaseMs())
+        var searchCount4 = 0
+        val hostHintClear = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base4
+            osWindowMatchOverride = true
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.SEARCH) {
+                    searchCount4++
+                }
+                if (s == Screen.SEARCH && searchCount4 >= 3) {
+                    customNodesOverride = listOf(
+                        node(1, desc = "返回", cls = "ImageButton", bounds = intArrayOf(20, 50, 95, 125), flags = listOf("clickable")),
+                        node(2, text = "搜索", cls = "EditText", res = "search_input", bounds = intArrayOf(120, 52, 860, 97), flags = listOf("editable", "showing_hint")),
+                        node(3, text = "联系人", bounds = intArrayOf(40, 144, 250, 164)),
+                        node(10, text = "客户林女士", bounds = intArrayOf(191, 186, 459, 209), flags = listOf("clickable")),
+                        node(11, text = "微信号：wxid_cust_lin_88", bounds = intArrayOf(191, 216, 738, 234)),
+                    )
+                }
+            }
+        }
+        val resHintClear = WeChatPrivateChatPreparer(WeChatIsolationController, hostHintClear).prepare(targetParams(resumeOnly = true))
+        assertFalse(resHintClear.ok)
+        assertEquals("USER_INPUT_ACTIVE", resHintClear.errorCode)
+        assertFalse(hostHintClear.actions.contains("click:客户林女士"))
+
+        // 5. typed (onWeChatInputActivity fires at same nowMs while text happens to match target wxid) -> must abort via input generation
+        val base5 = seedCustomerThenManagerActive(nowMs = nextBaseMs())
+        var searchCount5 = 0
+        val hostTypedSameText = SafeReturnHost(initialScreen = Screen.CHAT_OTHER).apply {
+            nowMs = base5
+            osWindowMatchOverride = true
+            onCaptureWithIndex = { s, _ ->
+                if (s == Screen.SEARCH) {
+                    searchCount5++
+                }
+                if (s == Screen.SEARCH && searchQuery.isNotEmpty()) {
+                    WeChatIsolationController.engine.onWeChatInputActivity(nowMs = nowMs, isEditable = true)
+                    searchResultsOverride = listOf(
+                        node(10, text = "客户林女士", bounds = intArrayOf(191, 226, 459, 259), flags = listOf("clickable")),
+                        node(11, text = "微信号：wxid_cust_lin_88", bounds = intArrayOf(191, 266, 738, 294)),
+                        node(12, text = "聊天记录", bounds = intArrayOf(42, 333, 201, 354)),
+                        node(13, text = "客户林女士", bounds = intArrayOf(191, 380, 459, 404)),
+                    )
+                }
+            }
+        }
+        val resTyped = WeChatPrivateChatPreparer(WeChatIsolationController, hostTypedSameText).prepare(targetParams(resumeOnly = true))
+        assertFalse(resTyped.ok)
+        assertEquals("USER_INPUT_ACTIVE", resTyped.errorCode)
+        assertFalse(hostTypedSameText.actions.contains("click:客户林女士"))
+    }
+
+    @Test
+    fun programmaticSearchTrackerDistinguishesPassiveImeFromHumanClearAndClearsQueryState() {
+        val tracker = WeChatProgrammaticSearchTracker()
+
+        // 1. Passive search-open focus on empty/hint search bar is consumed once; prefilled text is NOT swallowed
+        tracker.armSearchOpenFocus(nowMs = 1_000L)
+        assertTrue(
+            tracker.onSearchEvent(
+                prepareFlowActive = true,
+                primaryVerified = true,
+                isTopSearchEditable = true,
+                eventWindowId = 103,
+                isTextChanged = false,
+                currentText = "搜索",
+                isShowingHint = true,
+                nowMs = 1_050L,
+            )
+        )
+        assertFalse(
+            tracker.onSearchEvent(
+                prepareFlowActive = true,
+                primaryVerified = true,
+                isTopSearchEditable = true,
+                eventWindowId = 103,
+                isTextChanged = false,
+                currentText = "",
+                isShowingHint = false,
+                nowMs = 1_080L,
+            )
+        )
+        tracker.armSearchOpenFocus(nowMs = 2_000L)
+        assertFalse(
+            tracker.onSearchEvent(
+                prepareFlowActive = true,
+                primaryVerified = true,
+                isTopSearchEditable = true,
+                eventWindowId = 103,
+                isTextChanged = false,
+                currentText = "user_draft",
+                isShowingHint = false,
+                nowMs = 2_020L,
+            )
+        )
+
+        // 2. armSetText consumes only the single matching echo and clears query hash immediately;
+        //    empty clear or new input within 700ms is NEVER swallowed
+        tracker.armSetText(windowId = 103, expectedText = "wxid_cust_lin_88", nowMs = 3_000L)
+        assertTrue(tracker.hasRetainedQuery())
+
+        // User clears before echo -> never swallowed
+        assertFalse(
+            tracker.onSearchEvent(
+                prepareFlowActive = true,
+                primaryVerified = true,
+                isTopSearchEditable = true,
+                eventWindowId = 103,
+                isTextChanged = true,
+                currentText = "",
+                isShowingHint = false,
+                nowMs = 3_020L,
+            )
+        )
+        // Single programmatic echo matches once -> consumed and hash cleared
+        assertTrue(
+            tracker.onSearchEvent(
+                prepareFlowActive = true,
+                primaryVerified = true,
+                isTopSearchEditable = true,
+                eventWindowId = 103,
+                isTextChanged = true,
+                currentText = "wxid_cust_lin_88",
+                isShowingHint = false,
+                nowMs = 3_030L,
+            )
+        )
+        assertFalse(tracker.hasRetainedQuery())
+
+        // Within 700ms after echo: user clear, new text, or re-typing same text -> NEVER swallowed
+        assertFalse(
+            tracker.onSearchEvent(
+                prepareFlowActive = true,
+                primaryVerified = true,
+                isTopSearchEditable = true,
+                eventWindowId = 103,
+                isTextChanged = true,
+                currentText = "",
+                isShowingHint = false,
+                nowMs = 3_120L,
+            )
+        )
+        assertFalse(
+            tracker.onSearchEvent(
+                prepareFlowActive = true,
+                primaryVerified = true,
+                isTopSearchEditable = true,
+                eventWindowId = 103,
+                isTextChanged = true,
+                currentText = "wxid_cust_lin_88",
+                isShowingHint = false,
+                nowMs = 3_150L,
+            )
+        )
+
+        // Non-search editable is never swallowed, and controller finish clears any pending tracker state
+        WeChatIsolationController.setPrepareFlowActive(true)
+        WeChatIsolationController.programmaticSearchTracker.armSetText(windowId = 103, expectedText = "wxid_cust_lin_88", nowMs = 4_000L)
+        assertFalse(
+            WeChatIsolationController.programmaticSearchTracker.onSearchEvent(
+                prepareFlowActive = true,
+                primaryVerified = true,
+                isTopSearchEditable = false,
+                eventWindowId = 103,
+                isTextChanged = true,
+                currentText = "wxid_cust_lin_88",
+                isShowingHint = false,
+                nowMs = 4_010L,
+            )
+        )
+        WeChatIsolationController.finishControlledPrepareSwitch(false)
+        assertFalse(WeChatIsolationController.programmaticSearchTracker.hasRetainedQuery())
+    }
+
+    @Test
+    fun crossWindowSearchAndTileGeometryCasesEnforceAllInputAndSectionGuards() = runBlocking {
+        val cases = listOf(
+            "still" to true,
+            "switch" to true,
+            "service" to true,
+            "tile" to true,
+            "english" to true,
+            "popular" to false,
+            "wrong" to false,
+            "gap" to false,
+            "onlyName" to false,
+            "draft" to false,
+            "ime" to false,
+            "changed" to false,
+            "clone" to false,
+            "typed" to false,
+            "rewrite" to false,
+            "prior" to false,
+            "clear" to false,
+            "prefill" to false,
+            "earlyclear" to false,
+        )
+        for ((k, expected) in cases) {
+            val tm = seedCustomerThenManagerActive(nowMs = nextBaseMs())
+            val host = SafeReturnHost().apply {
+                nowMs = tm
+                osWindowMatchOverride = true
+                searchSectionTitle = when (k) {
+                    "popular" -> "最常使用"
+                    "english" -> "Contacts"
+                    else -> "联系人"
+                }
+                if (k == "draft") otherChatInputText = "草稿"
+                if (k == "ime") imeVisible = true
+                if (k == "service") {
+                    chatListNodesOverride = chatListNodes() +
+                        node(40, text = "支付", bounds = intArrayOf(198, 455, 498, 490)) +
+                        node(39, text = "服务", bounds = intArrayOf(198, 360, 498, 398))
+                }
+                if (k == "tile") {
+                    chatInfoNodesOverride = chatInfoNodes("客户林女士") +
+                        node(17, desc = "客户林女士头像", cls = "ImageView", bounds = intArrayOf(80, 174, 259, 242))
+                }
+                onClickHook = { _, _ ->
+                    if (k != "still") {
+                        when (screen) {
+                            Screen.SEARCH -> { activityOverride = ".plugin.fts.ui.FTSMainUI"; windowIdOverride = 103 }
+                            Screen.CHAT_TARGET -> { activityOverride = ".ui.chatting.ChattingUI"; windowIdOverride = 104 }
+                            Screen.CHAT_INFO_TARGET -> { activityOverride = ".chatroom.ui.SingleChatInfoUI"; windowIdOverride = 105 }
+                            Screen.PROFILE_TARGET -> { activityOverride = ".plugin.profile.ui.ContactInfoUI"; windowIdOverride = 106 }
+                            else -> Unit
+                        }
+                    }
+                }
+                var searchCount = 0
+                onCaptureWithIndex = { s, _ ->
+                    if (s == Screen.SEARCH) {
+                        searchCount++
+                        if ((k == "prior" && searchCount == 2) || (k == "prefill" && searchCount == 1)) {
+                            searchQuery = "user_draft"
+                            WeChatIsolationController.engine.onWeChatInputActivity(nowMs = nowMs, isEditable = true)
+                        }
+                    }
+                    if (s == Screen.SEARCH && searchQuery.isNotEmpty()) {
+                        if (k == "changed") windowIdOverride = 200
+                        if (k == "clone") osWindowMatchOverride = false
+                        if (k == "typed") WeChatIsolationController.engine.onWeChatInputActivity(nowMs = nowMs, isEditable = true)
+                        if ((k == "clear" && searchCount >= 4) || (k == "earlyclear" && searchCount >= 3)) {
+                            searchQuery = ""
+                            WeChatIsolationController.engine.onWeChatInputActivity(nowMs = nowMs, isEditable = true)
+                        }
+                        if (k == "rewrite") searchQuery = "bad_rewrite"
+                        customNodesOverride = buildList {
+                            add(node(1, desc = "返回", cls = "ImageButton", bounds = intArrayOf(20, 50, 95, 125), flags = listOf("clickable")))
+                            add(node(2, text = searchQuery, cls = "EditText", res = "search_input", bounds = intArrayOf(120, 52, 860, 97), flags = listOf("editable")))
+                            add(node(3, text = searchSectionTitle.orEmpty(), bounds = intArrayOf(40, 144, 250, 164)))
+                            add(node(10, text = "客户林女士", bounds = intArrayOf(191, 186, 459, 209), flags = listOf("clickable")))
+                            if (k == "gap") add(node(41, text = "其他客户", bounds = intArrayOf(191, 211, 413, 215)))
+                            if (k != "onlyName") {
+                                add(
+                                    node(
+                                        11,
+                                        text = "微信号：" + (if (k == "wrong") "wxid_other999" else "wxid_cust_lin_88"),
+                                        bounds = intArrayOf(191, 216, 738, 234),
+                                    )
+                                )
+                            }
+                            add(node(12, text = "聊天记录", bounds = intArrayOf(42, 273, 201, 294)))
+                            add(node(13, text = "客户林女士", bounds = intArrayOf(191, 320, 459, 344)))
+                        }
+                    } else {
+                        customNodesOverride = null
+                    }
+                }
+            }
+            val res = WeChatPrivateChatPreparer(WeChatIsolationController, host).prepare(targetParams(resumeOnly = true))
+            val touched = host.actions.any { it == "click:客户林女士" }
+            val restored = res.ok &&
+                res.contactVerificationId == "cv_srv_lin_1" &&
+                WeChatIsolationController.liveEngine.snapshotIdentity().stableContactId == "wxid_cust_lin_88" &&
+                WeChatIsolationController.liveEngine.getStatus() == LiveReceptionStatus.ACTIVE
+            assertEquals(0, host.performBackCount)
+            assertFalse(host.actions.any { it.contains("发送") })
+            if (k == "prior" || k == "prefill") {
+                assertFalse(host.actions.any { it.startsWith("setText:") })
+            }
+            assertEquals("touched mismatch for $k", expected, touched)
+            assertEquals("restored mismatch for $k", expected, restored)
+            assertFalse(WeChatIsolationController.programmaticSearchTracker.hasRetainedQuery())
+        }
+    }
 }
