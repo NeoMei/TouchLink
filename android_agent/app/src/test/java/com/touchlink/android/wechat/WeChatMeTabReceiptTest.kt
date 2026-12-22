@@ -561,5 +561,12 @@ class WeChatMeTabReceiptTest {
             if (idx == 1) b.copy(hasBubbleContainerProof = false, secondaryConfidence = 0.65f) else b
         }
         assertTrue(WeChatChatBackfillVerifier.meMenuRows(lowConfRecheck).isEmpty())
+
+        val outOfBoundsRecheck = listOf(
+            OcrLineBlock("微信号：$sensitiveWxid", intArrayOf(250, 161, 539, 181), confidence = 0.92f),
+            OcrLineBlock("", intArrayOf(680, 287, 820, 307), confidence = 0.0f, secondaryText = "服务", secondaryConfidence = 0.95f, recheckedMeMenuLandmark = "服务"),
+        )
+        assertTrue(WeChatChatBackfillVerifier.meMenuRows(outOfBoundsRecheck).isEmpty())
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(outOfBoundsRecheck, sensitiveWxid).ok)
     }
 }

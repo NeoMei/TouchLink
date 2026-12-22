@@ -3397,5 +3397,64 @@ class LocalScreenOcrCaptureTest {
         )
         assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_LOW_CONF, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(lowIdNoLandmarksOut, debugBuild = true))
         assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(lowIdNoLandmarksOut, debugBuild = false))
+
+        // 6) QAFlatMenu.twoIds & order-independent ID conflict rejection must propagate all the way through
+        //    verifyMeTabFromOcr and WeChatProjectionContinuityProof even in release mode (without debug menu_recheck state).
+        val wxidPrimary = "wxid_oneplus_me9"
+        val wxidOther = "qa_other_id"
+        val twoIdsForward = listOf(
+            OcrLineBlock("微信号：$wxidPrimary", intArrayOf(252, 155, 675, 174), confidence = 0.58f),
+            OcrLineBlock("微信号：$wxidOther", intArrayOf(254, 183, 683, 202), confidence = 0.97f),
+            OcrLineBlock("服务", intArrayOf(137, 287, 222, 306), confidence = 0.95f),
+            OcrLineBlock("收 藏", intArrayOf(137, 362, 222, 381), confidence = 0.62f),
+            OcrLineBlock("微信", intArrayOf(89, 956, 158, 975), confidence = 0.96f),
+            OcrLineBlock("通讯录", intArrayOf(329, 956, 412, 975), confidence = 0.96f),
+            OcrLineBlock("发现", intArrayOf(591, 956, 660, 975), confidence = 0.96f),
+            OcrLineBlock("我", intArrayOf(855, 956, 895, 975), confidence = 0.96f),
+        )
+        val twoIdsReversed = listOf(twoIdsForward[1], twoIdsForward[0]) + twoIdsForward.drop(2)
+        for ((label, rawInput) in listOf("forward" to twoIdsForward, "reversed" to twoIdsReversed)) {
+            val outTwo = LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = w,
+                heightPx = h,
+                pixelReader = { _, _ -> bgWhite },
+                recycleBitmap = {},
+                meRowReader = { emptyList() },
+                secondPassFactory = {
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun recognizeLine(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray) =
+                            if (boundsNorm[1] in 150..190) LocalScreenOcrCapture.SecondaryLineResult("微信号：$wxidPrimary", 0.96f) else null
+                        override fun recognizeLineExact(widthPx: Int, heightPx: Int, pixelReader: (Int, Int) -> Int, boundsNorm: IntArray): LocalScreenOcrCapture.SecondaryLineResult {
+                            throw AssertionError("Must not probe menu when two conflicting IDs exist ($label)")
+                        }
+                        override fun close() {}
+                    }
+                },
+                startRecognition = { _, done -> done(Result.success(rawInput)) {} },
+            )
+            assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_CONFLICT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(outTwo, debugBuild = true))
+            val resDebug = WeChatChatBackfillVerifier.verifyMeTabFromOcr(outTwo, wxidPrimary)
+            assertFalse("$label debug must reject", resDebug.ok)
+            assertEquals("OCR_LOW_CONFIDENCE", resDebug.errorCode)
+
+            // Strip debug-only menuRegionRecheckState to simulate release build behavior
+            val releaseBlocks = outTwo.map { it.copy(menuRegionRecheckState = "") }
+            val resRelease = WeChatChatBackfillVerifier.verifyMeTabFromOcr(releaseBlocks, wxidPrimary)
+            assertFalse("$label release must reject without debug state", resRelease.ok)
+            assertEquals("OCR_LOW_CONFIDENCE", resRelease.errorCode)
+        }
+
+        // Inline + split ID conflict must also trigger SKIPPED_ID_CONFLICT and fail verifyMeTabFromOcr
+        val inlinePlusSplitConflict = listOf(
+            OcrLineBlock("微信号：$wxidPrimary", intArrayOf(252, 155, 675, 174), confidence = 0.58f),
+            OcrLineBlock("微信号：", intArrayOf(254, 183, 368, 202), confidence = 0.96f),
+            OcrLineBlock(wxidOther, intArrayOf(374, 183, 683, 202), confidence = 0.97f),
+            OcrLineBlock("服务", intArrayOf(137, 287, 222, 306), confidence = 0.95f),
+            OcrLineBlock("微信", intArrayOf(89, 956, 158, 975), confidence = 0.96f),
+            OcrLineBlock("我", intArrayOf(855, 956, 895, 975), confidence = 0.96f),
+        )
+        val splitConflictSkip = WeChatChatBackfillVerifier.classifyMeMenuRecheckSkipReason(inlinePlusSplitConflict, w, h) { _, _ -> bgWhite }
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_CONFLICT, splitConflictSkip)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(inlinePlusSplitConflict, wxidPrimary).ok)
     }
 }
