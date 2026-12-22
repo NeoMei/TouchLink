@@ -168,6 +168,50 @@ object LocalScreenOcrCapture {
         )
     }
 
+    private fun attachSecondPassDiagState(
+        blocks: List<OcrLineBlock>,
+        state: WeChatChatBackfillVerifier.OcrSecondPassDiagState,
+    ): List<OcrLineBlock> {
+        if (blocks.isEmpty()) return blocks
+        val out = blocks.toMutableList()
+        out[0] = out[0].copy(secondPassDiagState = state.name)
+        return out
+    }
+
+    private fun secondPassLinePriority(
+        block: OcrLineBlock,
+        prioritizeIdentity: Boolean,
+    ): Int {
+        if (!prioritizeIdentity) return 0
+        val txt = block.text.trim()
+        if (block.boundsNorm.size == 4 && block.boundsNorm[1] <= 560 && (
+                txt.contains("微信号") ||
+                    txt.contains("WeChat", ignoreCase = true) ||
+                    WeChatChatBackfillVerifier.hasSpuriousIdStroke(block) ||
+                    WeChatInAppAccountDetector.isValidFullWechatId(txt.removePrefix("|"))
+                )
+        ) {
+            return 0
+        }
+        return if (WeChatChatBackfillVerifier.isSecondPassPriorityLandmark(block)) 1 else 2
+    }
+
+    private fun extractBitmapPixelsOrNull(
+        bitmap: Bitmap,
+        widthPx: Int,
+        heightPx: Int,
+    ): IntArray? {
+        if (widthPx <= 0 || heightPx <= 0 || bitmap.isRecycled) return null
+        if (bitmap.width != widthPx || bitmap.height != heightPx) return null
+        val total = widthPx.toLong() * heightPx.toLong()
+        if (total <= 0L || total > 16_777_216L) return null
+        return runCatching {
+            IntArray(total.toInt()).also { pixels ->
+                bitmap.getPixels(pixels, 0, widthPx, 0, 0, widthPx, heightPx)
+            }
+        }.getOrNull()
+    }
+
     private fun shouldConsiderProfileRecheck(
         blocks: List<OcrLineBlock>,
         widthPx: Int,
@@ -203,20 +247,21 @@ object LocalScreenOcrCapture {
         val shouldCheckProfile = runBubbleAndProfileRecheck &&
             shouldConsiderProfileRecheck(blocks, widthPx, heightPx, pixelReader)
         if (blocks.none { needsSecondPass(it, recheckMeId) } && !shouldCheckProfile) {
+            val base = attachSecondPassDiagState(blocks, WeChatChatBackfillVerifier.OcrSecondPassDiagState.NOT_NEEDED)
             return if (runBubbleAndProfileRecheck) {
-                assignBubbleContainersFromSampler(blocks, widthPx, heightPx, pixelReader)
+                assignBubbleContainersFromSampler(base, widthPx, heightPx, pixelReader)
             } else {
-                blocks
+                base
             }
         }
         coroutineContext.ensureActive()
         if (!secondPassInFlight.compareAndSet(false, true)) {
-            return blocks
+            return attachSecondPassDiagState(blocks, WeChatChatBackfillVerifier.OcrSecondPassDiagState.SKIPPED_IN_FLIGHT)
         }
         val workerRetainedBitmap = if (bitmapLease != null) {
             if (!bitmapLease.tryRetain()) {
                 secondPassInFlight.set(false)
-                return blocks
+                return attachSecondPassDiagState(blocks, WeChatChatBackfillVerifier.OcrSecondPassDiagState.CANCELLED)
             }
             true
         } else {
@@ -224,7 +269,26 @@ object LocalScreenOcrCapture {
         }
 
         val aborted = AtomicBoolean(false)
+        val enteredInference = AtomicBoolean(false)
+        val partialLock = Any()
+        val partialBlocks = blocks.toMutableList()
+        var completedLinesCount = 0
         val activeVerifierRef = AtomicReference<SecondaryLineVerifier?>(null)
+        fun snapshotTimedOutOutput(): List<OcrLineBlock> {
+            val inferred = enteredInference.get()
+            val snap = synchronized(partialLock) {
+                if (inferred && completedLinesCount > 0) partialBlocks.toList() else null
+            }
+            val canPreserve = recheckMeId &&
+                snap != null &&
+                WeChatChatBackfillVerifier.canPreservePartialMeTabOnTimeout(snap)
+            val state = when {
+                canPreserve -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.PARTIAL_TIMEOUT_INFERENCE
+                inferred -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE
+                else -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INIT
+            }
+            return attachSecondPassDiagState(if (canPreserve) snap!! else blocks, state)
+        }
         fun abortActiveWork() {
             val active = synchronized(activeVerifierRef) {
                 aborted.set(true)
@@ -267,7 +331,7 @@ object LocalScreenOcrCapture {
                     secondPassTimer.schedule(
                         {
                             abortActiveWork()
-                            finishCaller(blocks)
+                            finishCaller(snapshotTimedOutOutput())
                         },
                         delayMs,
                         TimeUnit.MILLISECONDS,
@@ -306,7 +370,7 @@ object LocalScreenOcrCapture {
                     bitmapLease?.release()
                 }
                 secondPassInFlight.set(false)
-                finishCaller(blocks)
+                finishCaller(attachSecondPassDiagState(blocks, WeChatChatBackfillVerifier.OcrSecondPassDiagState.CANCELLED))
                 return@suspendCancellableCoroutine
             }
 
@@ -314,6 +378,7 @@ object LocalScreenOcrCapture {
                 secondPassExecutor.execute {
                     var openedVerifier: SecondaryLineVerifier? = null
                     var output: List<OcrLineBlock> = blocks
+                    var diagState = WeChatChatBackfillVerifier.OcrSecondPassDiagState.VERIFIER_UNAVAILABLE
                     try {
                         if (!aborted.get()) {
                             openedVerifier = runCatching { verifierFactory() }.getOrNull()
@@ -341,36 +406,59 @@ object LocalScreenOcrCapture {
                                     canUse
                                 }
                                 if (timerReady) {
+                                    enteredInference.set(true)
                                     val deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effTimeoutMs)
+                                    val prioritizeIdentity = recheckMeId || runBubbleAndProfileRecheck
+                                    val eligibleIndices = blocks.indices
+                                        .filter { needsSecondPass(blocks[it], recheckMeId) }
+                                        .sortedWith(compareBy<Int>(
+                                            { secondPassLinePriority(blocks[it], prioritizeIdentity) },
+                                            { it },
+                                        ))
                                     var remainingLines = PpOcrV4Codec.MAX_SECOND_PASS_LINES
-                                    output = blocks.map { block ->
-                                        if (aborted.get() ||
-                                            System.nanoTime() >= deadlineNs ||
-                                            remainingLines <= 0 ||
-                                            !needsSecondPass(block, recheckMeId)
-                                        ) {
-                                            block
-                                        } else {
-                                            remainingLines--
-                                            val sec = runCatching {
-                                                openedVerifier.recognizeLine(
-                                                    widthPx = widthPx,
-                                                    heightPx = heightPx,
-                                                    pixelReader = pixelReader,
-                                                    boundsNorm = block.boundsNorm,
-                                                )
-                                            }.getOrNull()
-                                            if (sec == null || aborted.get()) {
-                                                block
-                                            } else {
-                                                block.copy(
-                                                    secondaryText = sec.text.trim(),
-                                                    secondaryConfidence = sanitizeOcrConfidence(sec.confidence),
-                                                )
+                                    var skippedForBudget = false
+                                    var hitDeadline = false
+                                    for (idx in eligibleIndices) {
+                                        if (aborted.get() || System.nanoTime() >= deadlineNs) {
+                                            hitDeadline = true
+                                            break
+                                        }
+                                        if (remainingLines <= 0) {
+                                            skippedForBudget = true
+                                            break
+                                        }
+                                        remainingLines--
+                                        val block = blocks[idx]
+                                        val sec = runCatching {
+                                            openedVerifier.recognizeLine(
+                                                widthPx = widthPx,
+                                                heightPx = heightPx,
+                                                pixelReader = pixelReader,
+                                                boundsNorm = block.boundsNorm,
+                                            )
+                                        }.getOrNull()
+                                        if (aborted.get()) {
+                                            hitDeadline = true
+                                            break
+                                        }
+                                        if (sec != null) {
+                                            synchronized(partialLock) {
+                                                if (!aborted.get()) {
+                                                    partialBlocks[idx] = block.copy(
+                                                        secondaryText = sec.text.trim(),
+                                                        secondaryConfidence = sanitizeOcrConfidence(sec.confidence),
+                                                    )
+                                                    completedLinesCount++
+                                                }
                                             }
                                         }
                                     }
-                                    if (runBubbleAndProfileRecheck && !aborted.get()) {
+                                    output = synchronized(partialLock) { partialBlocks.toList() }
+                                    if (runBubbleAndProfileRecheck &&
+                                        !aborted.get() &&
+                                        System.nanoTime() < deadlineNs &&
+                                        shouldConsiderProfileRecheck(output, widthPx, heightPx, pixelReader)
+                                    ) {
                                         val segmentedOutput = assignBubbleContainersFromSampler(
                                             blocks = output,
                                             widthPx = widthPx,
@@ -423,6 +511,14 @@ object LocalScreenOcrCapture {
                                             )
                                         }
                                     }
+                                    diagState = when {
+                                        hitDeadline || aborted.get() -> {
+                                            output = snapshotTimedOutOutput()
+                                            WeChatChatBackfillVerifier.resolveSecondPassDiagState(output)
+                                        }
+                                        skippedForBudget -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.LINE_BUDGET_CAP
+                                        else -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.COMPLETED
+                                    }
                                 }
                             }
                         }
@@ -438,9 +534,13 @@ object LocalScreenOcrCapture {
                         }
                         secondPassInFlight.set(false)
                         if (aborted.get()) {
-                            finishCaller(blocks)
-                        } else {
+                            finishCaller(snapshotTimedOutOutput())
+                        } else if (diagState == WeChatChatBackfillVerifier.OcrSecondPassDiagState.PARTIAL_TIMEOUT_INFERENCE ||
+                            diagState == WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE
+                        ) {
                             finishCaller(output)
+                        } else {
+                            finishCaller(attachSecondPassDiagState(output, diagState))
                         }
                     }
                 }
@@ -449,7 +549,7 @@ object LocalScreenOcrCapture {
                     bitmapLease?.release()
                 }
                 secondPassInFlight.set(false)
-                finishCaller(blocks)
+                finishCaller(attachSecondPassDiagState(blocks, WeChatChatBackfillVerifier.OcrSecondPassDiagState.SKIPPED_IN_FLIGHT))
             }
         }
     }
@@ -942,7 +1042,9 @@ object LocalScreenOcrCapture {
             bounds[0] * source.width / 1000, bounds[1] * source.height / 1000,
             bounds[2] * source.width / 1000, bounds[3] * source.height / 1000,
         )
-        if (rect.height() !in 6..96 || rect.width() !in 20..1200) return emptyList()
+        val maxRowHeightPx = max(120, source.height / 16)
+        val maxRowWidthPx = max(1200, source.width)
+        if (rect.height() !in 6..maxRowHeightPx || rect.width() !in 20..maxRowWidthPx) return emptyList()
         val pad = rect.height() / 3
         rect.inset(-pad, -pad)
         if (!rect.intersect(0, 0, source.width, source.height)) return emptyList()
@@ -970,13 +1072,23 @@ object LocalScreenOcrCapture {
         heightPx: Int,
         appContext: Context,
         recheckMeId: Boolean = false,
-    ): List<OcrLineBlock> = recognizeWithDriver(
-        widthPx = widthPx,
-        heightPx = heightPx,
-        pixelReader = { px, py -> bitmap.getPixel(px, py) },
-        recycleBitmap = {
-            if (!bitmap.isRecycled) bitmap.recycle()
-        },
+    ): List<OcrLineBlock> {
+        val cachedPixels = AtomicReference(extractBitmapPixelsOrNull(bitmap, widthPx, heightPx))
+        return recognizeWithDriver(
+            widthPx = widthPx,
+            heightPx = heightPx,
+            pixelReader = { px, py ->
+                val arr = cachedPixels.get()
+                if (arr != null && px in 0 until widthPx && py in 0 until heightPx) {
+                    arr[py * widthPx + px]
+                } else {
+                    bitmap.getPixel(px, py)
+                }
+            },
+            recycleBitmap = {
+                cachedPixels.set(null)
+                if (!bitmap.isRecycled) bitmap.recycle()
+            },
         secondPassFactory = { openOptionalSecondPassVerifier(appContext) },
         secondPassTimeoutMs = DEFAULT_SECOND_PASS_TIMEOUT_MS,
         secondPassInitTimeoutMs = COLD_SECOND_PASS_INIT_TIMEOUT_MS,
@@ -1045,6 +1157,7 @@ object LocalScreenOcrCapture {
             }
         },
     )
+    }
 
     internal suspend fun recognizeWithDriver(
         widthPx: Int,
@@ -1110,9 +1223,13 @@ object LocalScreenOcrCapture {
                                                 rawBlocksForSecondPass = blocks
                                                 deferReleaseToCoroutine = true
                                             } else {
+                                                val baseBlocks = attachSecondPassDiagState(
+                                                    blocks,
+                                                    WeChatChatBackfillVerifier.OcrSecondPassDiagState.NOT_NEEDED,
+                                                )
                                                 val preBar = if (meRowReader == null && widthPx >= 200 && heightPx >= 300) {
                                                     measureBottomInputBarForChat(
-                                                        blocks = blocks,
+                                                        blocks = baseBlocks,
                                                         widthPx = widthPx,
                                                         heightPx = heightPx,
                                                         pixelReader = pixelReader,
@@ -1122,7 +1239,7 @@ object LocalScreenOcrCapture {
                                                     null
                                                 }
                                                 val bubbleSegmented = assignBubbleContainersFromSamplerWithMeasurement(
-                                                    blocks = blocks,
+                                                    blocks = baseBlocks,
                                                     widthPx = widthPx,
                                                     heightPx = heightPx,
                                                     pixelReader = pixelReader,

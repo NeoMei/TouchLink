@@ -411,4 +411,114 @@ class WeChatMeTabReceiptTest {
             assertFalse(d, d.any { it.isDigit() })
         }
     }
+
+    @Test
+    fun onePlusMeLayoutRecoveryAndClosedSetLayoutTimeoutDiagnosticsPreserveIdentityStrength() {
+        val sensitiveWxid = "wxid_oneplus_secret_77"
+        val onePlusMeBlocks = listOf(
+            OcrLineBlock("微信号：$sensitiveWxid", intArrayOf(250, 161, 539, 181), confidence = 0.58f),
+            OcrLineBlock("服务", intArrayOf(137, 287, 223, 307), confidence = 0.88f),
+            OcrLineBlock("收藏", intArrayOf(137, 362, 223, 382), confidence = 0.52f),
+            OcrLineBlock("表情", intArrayOf(140, 617, 226, 637), confidence = 0.51f),
+            OcrLineBlock("设置", intArrayOf(140, 692, 226, 712), confidence = 0.49f),
+            OcrLineBlock("微信", intArrayOf(90, 956, 160, 976), confidence = 0.55f),
+            OcrLineBlock("通讯录", intArrayOf(315, 956, 435, 976), confidence = 0.55f),
+            OcrLineBlock("发现", intArrayOf(590, 956, 660, 976), confidence = 0.55f),
+            OcrLineBlock("我", intArrayOf(850, 956, 900, 976), confidence = 0.55f),
+        )
+        // Before second pass: only 服务 is high-conf -> landmarks=OK, me_layout=MENU_ROWS_INSUFFICIENT, recheck=ID_INCOMPLETE_LAYOUT
+        val preSecondPassFail = WeChatChatBackfillVerifier.verifyMeTabFromOcr(onePlusMeBlocks, sensitiveWxid)
+        assertFalse(preSecondPassFail.ok)
+        assertEquals("OCR_LOW_CONFIDENCE", preSecondPassFail.errorCode)
+        val preDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(onePlusMeBlocks, preSecondPassFail.errorCode, sensitiveWxid)
+        assertTrue(preDiag, preDiag.contains("landmarks=OK"))
+        assertTrue(preDiag, preDiag.contains("recheck=ID_INCOMPLETE_LAYOUT"))
+        assertTrue(preDiag, preDiag.contains("me_layout=MENU_ROWS_INSUFFICIENT"))
+        assertTrue(preDiag, preDiag.contains("second_pass=NOT_RUN"))
+
+        // Corroborated via second pass + bottom tab secondary corroboration + sampled full-width Me rows -> PASSES!
+        val corroboratedOnePlus = onePlusMeBlocks.map { blk ->
+            when (blk.text) {
+                "微信号：$sensitiveWxid" -> blk.copy(secondaryText = blk.text, secondaryConfidence = 0.96f)
+                "收藏", "表情", "设置", "微信", "通讯录" -> blk.copy(secondaryText = blk.text, secondaryConfidence = 0.94f)
+                "发现" -> blk.copy(text = "发现.", secondaryText = "发现", secondaryConfidence = 0.94f)
+                else -> blk
+            }
+        }
+        val sampledOnePlus = LocalScreenOcrCapture.assignBubbleContainersFromSampler(corroboratedOnePlus, 1080, 2376) { px, py ->
+            when {
+                px in 990..1010 && (py in 680..720 || py in 860..900) -> 0xFF909090.toInt()
+                else -> 0xFFFFFFFF.toInt()
+            }
+        }
+        assertFalse(sampledOnePlus.any { it.hasBubbleContainerProof })
+        assertTrue(WeChatChatBackfillVerifier.meMenuRows(sampledOnePlus).size >= 4)
+        val okRes = WeChatChatBackfillVerifier.verifyMeTabFromOcr(sampledOnePlus, sensitiveWxid)
+        assertTrue(okRes.errorCode, okRes.ok)
+        assertEquals(sensitiveWxid, okRes.observedWechatId)
+
+        // Negative: wrong ID or chat controls mixed in STILL reject even on corroborated OnePlus layout!
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(sampledOnePlus, "other_account_id").ok)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(sampledOnePlus + row("输入消息", 140, 817, 315), sensitiveWxid).ok)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(sampledOnePlus + row("发消息", 350, 735, 500), sensitiveWxid).ok)
+
+        // Negative diagnostics distinguish ID_LABEL_MISSING, MENU_ROWS_INSUFFICIENT, BOTTOM_TABS_MISSING, MENU_ALIGNMENT_INVALID, and second_pass states
+        val missingLabelBlocks = onePlusMeBlocks.mapIndexed { idx, b ->
+            if (idx == 0) b.copy(boundsNorm = intArrayOf(250, 320, 539, 340)) else b
+        }
+        val missingLabelDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(missingLabelBlocks, "OCR_LOW_CONFIDENCE", sensitiveWxid)
+        assertTrue(missingLabelDiag, missingLabelDiag.contains("me_layout=ID_LABEL_MISSING"))
+
+        val bottomTabsMissingBlocks = onePlusMeBlocks.map { blk ->
+            when (blk.text) {
+                "收藏" -> blk.copy(confidence = 0.90f)
+                else -> blk
+            }
+        }
+        val bottomTabsDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(bottomTabsMissingBlocks, "OCR_LOW_CONFIDENCE", sensitiveWxid)
+        assertTrue(bottomTabsDiag, bottomTabsDiag.contains("recheck=ID_INCOMPLETE_LAYOUT"))
+        assertTrue(bottomTabsDiag, bottomTabsDiag.contains("me_layout=BOTTOM_TABS_MISSING"))
+
+        val misalignedMenuBlocks = listOf(
+            OcrLineBlock("微信号：$sensitiveWxid", intArrayOf(250, 161, 539, 181), confidence = 0.58f),
+            OcrLineBlock("服务", intArrayOf(100, 287, 190, 307), confidence = 0.88f),
+            OcrLineBlock("收藏", intArrayOf(190, 362, 280, 382), confidence = 0.88f),
+            OcrLineBlock("表情", intArrayOf(140, 617, 226, 637), confidence = 0.88f),
+            OcrLineBlock("设置", intArrayOf(140, 692, 226, 712), confidence = 0.88f),
+        )
+        val misalignedDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(misalignedMenuBlocks, "OCR_LOW_CONFIDENCE", sensitiveWxid)
+        assertTrue(misalignedDiag, misalignedDiag.contains("me_layout=MENU_ALIGNMENT_INVALID"))
+
+        for (spState in WeChatChatBackfillVerifier.OcrSecondPassDiagState.entries) {
+            val withSp = onePlusMeBlocks.mapIndexed { idx, b ->
+                if (idx == 0) b.copy(secondPassDiagState = spState.name) else b
+            }
+            val spDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(withSp, "OCR_LOW_CONFIDENCE", sensitiveWxid)
+            assertTrue(spDiag, spDiag.contains("second_pass=${spState.name}"))
+            val coordLog = com.touchlink.android.agent.ScopedCustomerVerificationCoordinator.buildScopedDiagLogLine(
+                debugBuild = true,
+                eventName = "scoped_manual_step_diag",
+                attemptStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                resultStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                diagnosticDetail = spDiag,
+            )!!
+            assertTrue(coordLog, coordLog.contains("second_pass=${spState.name}"))
+            assertTrue(coordLog, coordLog.contains("me_layout=MENU_ROWS_INSUFFICIENT"))
+            assertFalse(coordLog, coordLog.contains("guard_detail="))
+            assertFalse(coordLog, coordLog.contains(sensitiveWxid))
+            assertFalse(coordLog, spDiag.any { it.isDigit() })
+        }
+        assertEquals(
+            null,
+            com.touchlink.android.agent.ScopedCustomerVerificationCoordinator.buildScopedDiagLogLine(
+                debugBuild = false,
+                eventName = "scoped_manual_step_diag",
+                attemptStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                resultStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                diagnosticDetail = preDiag,
+            ),
+        )
+    }
 }
