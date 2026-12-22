@@ -583,6 +583,9 @@ object WeChatChatBackfillVerifier {
         return null
     }
 
+    private fun canonicalizeTimeBarForCorroboration(text: String): String =
+        text.trim().replace('：', ':').replace(Regex("\\s+"), "")
+
     internal fun hasCorroboratedTextConfidence(
         block: OcrLineBlock,
         allowWechatIdLabelColonFold: Boolean = false,
@@ -594,6 +597,17 @@ object WeChatChatBackfillVerifier {
         val secondary = block.secondaryText.trim()
         if (primary.isEmpty() || secondary.isEmpty()) return false
         if (primary == secondary) return true
+        val b = block.boundsNorm
+        if (!hasBubbleContainerEvidence(block) &&
+            b.size == 4 &&
+            b[0] >= 250 &&
+            b[2] <= 750 &&
+            TIME_BAR_REGEX.matches(primary) &&
+            TIME_BAR_REGEX.matches(secondary) &&
+            canonicalizeTimeBarForCorroboration(primary) == canonicalizeTimeBarForCorroboration(secondary)
+        ) {
+            return true
+        }
         if (!allowWechatIdLabelColonFold) return false
         val foldedPrimary = foldWechatIdLabelColonForMatch(primary) ?: return false
         val foldedSecondary = foldWechatIdLabelColonForMatch(secondary) ?: return false
@@ -649,9 +663,67 @@ object WeChatChatBackfillVerifier {
             0.0f
         }
 
-    private val TIME_BAR_REGEX = Regex(
-        "^(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}:\\d{2}$|^(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d{4}[-/]\\d{1,2}[-/]\\d{1,2})(?:\\s+(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}:\\d{2})?$",
+    private val TIME_BAR_DATE_ONLY_REGEX = Regex(
+        "^(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日|\\d{4}[-/]\\d{1,2}[-/]\\d{1,2})$",
     )
+    private val TIME_BAR_TIME_ONLY_REGEX = Regex(
+        "^(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2}$",
+    )
+    private val TIME_BAR_REGEX = Regex(
+        "^(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2}$|" +
+            "^(?:昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|\\d{4}年\\d{1,2}月\\d{1,2}日|\\d{1,2}月\\d{1,2}日)(?:\\s*(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2})?$|" +
+            "^\\d{4}[-/]\\d{1,2}[-/]\\d{1,2}(?:\\s+(?:(?:凌晨|早上|上午|中午|下午|晚上)\\s*)?\\d{1,2}[:：]\\d{2})?$",
+    )
+
+    internal fun tryJoinSplitCenteredTimeBar(
+        aBounds: IntArray,
+        aText: String,
+        aHasContainer: Boolean,
+        bBounds: IntArray,
+        bText: String,
+        bHasContainer: Boolean,
+    ): Pair<String, IntArray>? {
+        if (aHasContainer || bHasContainer || aBounds.size != 4 || bBounds.size != 4) return null
+        val aH = (aBounds[3] - aBounds[1]).coerceAtLeast(1)
+        val bH = (bBounds[3] - bBounds[1]).coerceAtLeast(1)
+        val minH = minOf(aH, bH)
+        val aCy = (aBounds[1] + aBounds[3]) / 2
+        val bCy = (bBounds[1] + bBounds[3]) / 2
+        if (abs(aCy - bCy) > 10) return null
+        if (minOf(aBounds[3], bBounds[3]) - maxOf(aBounds[1], bBounds[1]) < minH / 2) return null
+        val aIsLeft = aBounds[0] <= bBounds[0]
+        val leftBounds = if (aIsLeft) aBounds else bBounds
+        val rightBounds = if (aIsLeft) bBounds else aBounds
+        val leftTxt = (if (aIsLeft) aText else bText).trim()
+        val rightTxt = (if (aIsLeft) bText else aText).trim()
+        if (leftTxt.isEmpty() || rightTxt.isEmpty()) return null
+        val gapX = rightBounds[0] - leftBounds[2]
+        if (gapX !in -4..48) return null
+        if (!TIME_BAR_DATE_ONLY_REGEX.matches(leftTxt) || !TIME_BAR_TIME_ONLY_REGEX.matches(rightTxt)) {
+            return null
+        }
+        val union = intArrayOf(
+            minOf(leftBounds[0], rightBounds[0]),
+            minOf(leftBounds[1], rightBounds[1]),
+            maxOf(leftBounds[2], rightBounds[2]),
+            maxOf(leftBounds[3], rightBounds[3]),
+        )
+        if (classifySide(union) != ChatBubbleSide.CENTER_SYSTEM) return null
+        val joined = "$leftTxt $rightTxt"
+        return if (TIME_BAR_REGEX.matches(joined)) joined to union else null
+    }
+
+    internal fun isVerifiedSplitSectionTimeGroupForMediaBypass(a: OcrLineBlock, b: OcrLineBlock): Boolean =
+        hasCorroboratedTextConfidence(a) &&
+            hasCorroboratedTextConfidence(b) &&
+            tryJoinSplitCenteredTimeBar(
+                aBounds = a.boundsNorm,
+                aText = a.text,
+                aHasContainer = hasBubbleContainerEvidence(a),
+                bBounds = b.boundsNorm,
+                bText = b.text,
+                bHasContainer = hasBubbleContainerEvidence(b),
+            ) != null
     private val STATUS_BAR_REGEX = Regex(
         "^(?:\\d{1,3}%|Wi-?Fi|5G|4G|HD)$",
         RegexOption.IGNORE_CASE,
@@ -6036,6 +6108,25 @@ object WeChatChatBackfillVerifier {
             val inMessageBand = isBoundsInMessageBand(b)
             val side = classifyBoxOrContainerSide(b, blk.hasBubbleContainerProof, blk.bubbleBoundsNorm)
             val prev = clustered.lastOrNull()
+            if (inMessageBand && prev != null && isBoundsInMessageBand(prev.bounds)) {
+                val joinedTime = tryJoinSplitCenteredTimeBar(
+                    aBounds = prev.bounds,
+                    aText = prev.text,
+                    aHasContainer = prev.hasBubbleContainerProof || prev.bubbleId.isNotBlank(),
+                    bBounds = b,
+                    bText = txt,
+                    bHasContainer = hasBubbleContainerEvidence(blk),
+                )
+                if (joinedTime != null) {
+                    clustered[clustered.lastIndex] = prev.copy(
+                        text = joinedTime.first,
+                        bounds = joinedTime.second,
+                        confidence = combineConfidence(prev.confidence, blk.confidence),
+                        isHighConfidenceText = prev.isHighConfidenceText && hasCorroboratedTextConfidence(blk),
+                    )
+                    continue
+                }
+            }
             if (inMessageBand && prev != null && (side == ChatBubbleSide.LEFT_INBOUND || side == ChatBubbleSide.RIGHT_SELF)) {
                 val prevSide = classifyBoxOrContainerSide(prev.bounds, prev.hasBubbleContainerProof, prev.bubbleBoundsNorm)
                 if (isBoundsInMessageBand(prev.bounds) &&
