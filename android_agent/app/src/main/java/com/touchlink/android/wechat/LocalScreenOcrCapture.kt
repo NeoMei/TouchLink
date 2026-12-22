@@ -236,13 +236,17 @@ object LocalScreenOcrCapture {
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
     ): List<OcrLineBlock> {
-        val skip = WeChatChatBackfillVerifier.classifyMeMenuRecheckSkipReason(
+        val skip = WeChatChatBackfillVerifier.classifyMeMenuRecheckSkipDecision(
             blocks = blocks,
             widthPx = widthPx,
             heightPx = heightPx,
             pixelReader = pixelReader,
         ) ?: return blocks
-        return WeChatChatBackfillVerifier.attachMenuRegionRecheckState(blocks, skip)
+        return WeChatChatBackfillVerifier.attachMenuRegionRecheckState(
+            blocks = blocks,
+            state = skip.state,
+            nonMeContextSource = skip.nonMeSource,
+        )
     }
 
     private suspend fun corroborateLowConfidenceBlocksWithFactory(
@@ -649,17 +653,21 @@ object LocalScreenOcrCapture {
                                                     )
                                                 }
                                             } else {
-                                                val skipReason = WeChatChatBackfillVerifier.classifyMeMenuRecheckSkipReason(
+                                                val skipDecision = WeChatChatBackfillVerifier.classifyMeMenuRecheckSkipDecision(
                                                     blocks = output,
                                                     widthPx = widthPx,
                                                     heightPx = heightPx,
                                                     pixelReader = pixelReader,
                                                 )
-                                                if (skipReason != null) {
-                                                    if (skipReason == WeChatChatBackfillVerifier.MeMenuRegionRecheckState.ALREADY_COMPLETE) {
+                                                if (skipDecision != null) {
+                                                    if (skipDecision.state == WeChatChatBackfillVerifier.MeMenuRegionRecheckState.ALREADY_COMPLETE) {
                                                         meMenuConfirmed = true
                                                     }
-                                                    output = WeChatChatBackfillVerifier.attachMenuRegionRecheckState(output, skipReason)
+                                                    output = WeChatChatBackfillVerifier.attachMenuRegionRecheckState(
+                                                        blocks = output,
+                                                        state = skipDecision.state,
+                                                        nonMeContextSource = skipDecision.nonMeSource,
+                                                    )
                                                     synchronized(partialLock) {
                                                         completedStepBBlocks = output
                                                     }
@@ -2311,13 +2319,47 @@ object LocalScreenOcrCapture {
 
         // An icon, arrow or badge can occupy the entire three-pixel column
         // used by sampleCanvasRgb, opposite *any* OCR line on the Me page.
-        // Check both margins and the interior against the candidate fill.
+        // Check both margins and the clear interior against the candidate fill
+        // without sampling inside any overlapping OCR text block or right-margin icons.
         // Keep the tolerance strictly below the minimum bubble contrast (24).
-        fun hasFullWidthFill(cy: Int, fill: Int): Boolean {
-            fun matches(x: Int) = rgbDist(readNorm(x, cy), fill) <= 12
-            return listOf(16, 32, 48).count(::matches) >= 2 &&
-                listOf(952, 968, 984).count(::matches) >= 2 &&
-                listOf(375, 465, 555, 640, 745).count(::matches) >= 3
+        fun hasFullWidthFill(b: IntArray, side: Int, cy: Int, fill: Int): Boolean {
+            fun matches(x: Int, y: Int = cy) = rgbDist(readNorm(x, y), fill) <= 12
+            if (listOf(16, 32, 48).count { matches(it) } < 2) return false
+            val overlappingSpans = indexed.mapNotNull { (_, other) ->
+                val ob = other.boundsNorm
+                if (ob.size == 4 && cy in (ob[1] - 2)..(ob[3] + 2)) {
+                    (ob[0] - 8)..(ob[2] + 8)
+                } else {
+                    null
+                }
+            }
+            val clearPool = (125..880 step 15).filter { x ->
+                overlappingSpans.none { span -> x in span }
+            }
+            val interiorXs = if (clearPool.size >= 5) {
+                (0 until 5).map { i -> clearPool[(i * (clearPool.size - 1)) / 4] }
+            } else {
+                clearPool
+            }
+            if (interiorXs.size < 3 || interiorXs.count { matches(it) } < minOf(3, interiorXs.size)) {
+                return false
+            }
+            val farRightMatches = listOf(952, 968, 984).count { matches(it) }
+            if (farRightMatches >= 2) return true
+            if (b[2] >= 940) return false
+            val corrPool = ((b[2] + 12).coerceAtMost(935)..935 step 15).filter { x ->
+                overlappingSpans.none { span -> x in span }
+            }
+            val corrXs = if (corrPool.size >= 5) {
+                (0 until 5).map { i -> corrPool[(i * (corrPool.size - 1)) / 4] }
+            } else {
+                corrPool
+            }
+            val corrMatches = corrXs.count { matches(it) }
+            val outerEdgeMatch = matches(990) || matches(995)
+            val rightIconVerticalMatch = matches(965, (b[1] - 10).coerceAtLeast(0)) &&
+                matches(965, (b[3] + 10).coerceAtMost(999))
+            return corrXs.size >= 3 && corrMatches >= minOf(3, corrXs.size) && (outerEdgeMatch || rightIconVerticalMatch)
         }
 
         val measuredInputBarTopNorm = WeChatChatBackfillVerifier.resolveMeasuredInputBarTopNorm(blocks)
@@ -2362,7 +2404,7 @@ object LocalScreenOcrCapture {
                 val canvas = sampleCanvasRgb(side, cy)
                 val bubble = if (canvas != null) sampleBubbleRgb(b, canvas) else null
                 val fullWidthRow = bubble != null && menuRows.isNotEmpty() &&
-                    WeChatChatBackfillVerifier.canResampleMeRow(blk, menuRows) && hasFullWidthFill(cy, bubble)
+                    WeChatChatBackfillVerifier.canResampleMeRow(blk, menuRows) && hasFullWidthFill(b, side, cy, bubble)
                 LineColorMeta(origIdx, side, canvas, if (fullWidthRow) null else bubble)
             }
         }

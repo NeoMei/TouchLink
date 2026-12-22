@@ -319,6 +319,7 @@ data class OcrLineBlock(
     internal val profileTitleRecheckState: String = "",
     internal val recheckedMeMenuLandmark: String = "",
     internal val menuRegionRecheckState: String = "",
+    internal val menuNonMeContextSource: String = "",
     internal val secondPassDiagState: String = "",
     internal val historyMediaBoundaryObservation: HistoryMediaBoundaryObservation? = null,
     internal val historyMediaBaselineProbe: HistoryMediaBaselineProbe? = null,
@@ -1201,6 +1202,30 @@ object WeChatChatBackfillVerifier {
         ABORTED_NON_ME_PROBE,
     }
 
+    internal enum class MeNonMeContextSource {
+        NONE,
+        CONTEXT_BLOCK,
+        CHAT_CONTEXT,
+        REAL_BUBBLE,
+        PRIMARY_NON_ME_MARKER,
+        SECONDARY_NON_ME_MARKER,
+        LANDMARKS_INSUFFICIENT,
+        RIGHT_CARD_SAMPLING_INSUFFICIENT,
+        RIGHT_SUSPECTED_BUBBLE,
+        NO_PIXELS,
+    }
+
+    internal data class MeMenuSkipDecision(
+        val state: MeMenuRegionRecheckState,
+        val nonMeSource: MeNonMeContextSource = MeNonMeContextSource.NONE,
+    )
+
+    private enum class RightSideMeCardPixelCheck {
+        UNIFORM_CARD,
+        SAMPLING_INSUFFICIENT,
+        SUSPECTED_BUBBLE,
+    }
+
     private data class MeMenuLayoutAnalysis(
         val rows: Set<OcrLineBlock>,
         val detail: MeTabLayoutFailureDetail,
@@ -1220,6 +1245,19 @@ object WeChatChatBackfillVerifier {
         val raw = blocks.firstOrNull { it.menuRegionRecheckState.isNotEmpty() }?.menuRegionRecheckState.orEmpty()
         return MeMenuRegionRecheckState.entries.firstOrNull { it.name == raw }
             ?: MeMenuRegionRecheckState.NOT_RUN
+    }
+
+    internal fun resolveMenuNonMeContextSource(
+        blocks: List<OcrLineBlock>,
+        debugBuild: Boolean = com.touchlink.android.BuildConfig.DEBUG,
+    ): MeNonMeContextSource {
+        if (!debugBuild) return MeNonMeContextSource.NONE
+        if (resolveMenuRegionRecheckState(blocks, debugBuild = true) != MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT) {
+            return MeNonMeContextSource.NONE
+        }
+        val raw = blocks.firstOrNull { it.menuNonMeContextSource.isNotEmpty() }?.menuNonMeContextSource.orEmpty()
+        return MeNonMeContextSource.entries.firstOrNull { it.name == raw }
+            ?: MeNonMeContextSource.NONE
     }
 
     // This only selects frames for a second background sample. Account identity
@@ -1272,8 +1310,8 @@ object WeChatChatBackfillVerifier {
         if (blocks.any {
                 val t = it.text.trim()
                 val st = it.secondaryText.trim()
-                t in PROFILE_ACTION_LANDMARKS || st in PROFILE_ACTION_LANDMARKS ||
-                    t in NON_CHAT_PAGE_MARKERS || st in NON_CHAT_PAGE_MARKERS
+                t in PROFILE_ACTION_LANDMARKS || (hasValidHighConfidence(it.secondaryConfidence) && st in PROFILE_ACTION_LANDMARKS) ||
+                    t in NON_CHAT_PAGE_MARKERS || (hasValidHighConfidence(it.secondaryConfidence) && st in NON_CHAT_PAGE_MARKERS)
             }
         ) {
             return false
@@ -1638,12 +1676,21 @@ object WeChatChatBackfillVerifier {
         val recheckState = resolveMeRecheckDiagnostic(blocks, expectedWechatId.trim())
         val secondPassState = resolveSecondPassDiagState(blocks)
         val menuRecheckState = resolveMenuRegionRecheckState(blocks, debugBuild = debugBuild)
-        val menuRecheckSuffix = if (debugBuild) " menu_recheck=${menuRecheckState.name}" else ""
+        val nonMeSource = resolveMenuNonMeContextSource(blocks, debugBuild = debugBuild)
+        val menuRecheckSuffix = if (debugBuild) {
+            " menu_recheck=${menuRecheckState.name} non_me_source=${nonMeSource.name}"
+        } else {
+            ""
+        }
         "me_cause=${cause.name} bubble_zone=${bubbleZone.name} bubble_class=${bubbleClass.name} " +
             "landmarks=${landmarkState.name} recheck=${recheckState.name} " +
             "me_layout=${menuAnalysis.detail.name} second_pass=${secondPassState.name}$menuRecheckSuffix"
     }.getOrElse {
-        val menuRecheckSuffix = if (debugBuild) " menu_recheck=${MeMenuRegionRecheckState.NOT_RUN.name}" else ""
+        val menuRecheckSuffix = if (debugBuild) {
+            " menu_recheck=${MeMenuRegionRecheckState.NOT_RUN.name} non_me_source=${MeNonMeContextSource.NONE.name}"
+        } else {
+            ""
+        }
         "me_cause=${MeTabFailureCause.DIAGNOSTIC_ERROR.name} bubble_zone=${MeTabBubbleZone.NONE.name} " +
             "bubble_class=${MeTabBubbleCategory.NONE.name} landmarks=${MeTabLandmarkState.MISSING.name} " +
             "recheck=${MeTabRecheckState.ID_NOT_FOUND.name} " +
@@ -2096,7 +2143,14 @@ object WeChatChatBackfillVerifier {
         val layout = if (hasStroke) blocks.map { if (it === row) it.copy(text = row.secondaryText) else it } else blocks
         if (row.boundsNorm.size != 4 || row.boundsNorm[1] !in 0..299 ||
             hasChatContextOcr(blocks) || detectOcrContextBlock(blocks) != null ||
-            blocks.any { it.text.trim() in PROFILE_ACTION_LANDMARKS || it.secondaryText.trim() in PROFILE_ACTION_LANDMARKS } ||
+            blocks.any {
+                val t = it.text.trim()
+                val st = it.secondaryText.trim()
+                t in PROFILE_ACTION_LANDMARKS ||
+                    (hasValidHighConfidence(it.secondaryConfidence) && st in PROFILE_ACTION_LANDMARKS) ||
+                    t in NON_CHAT_PAGE_MARKERS ||
+                    (hasValidHighConfidence(it.secondaryConfidence) && st in NON_CHAT_PAGE_MARKERS)
+            } ||
             meMenuRows(layout).isEmpty()
         ) return blocks
 
@@ -2950,10 +3004,19 @@ object WeChatChatBackfillVerifier {
         blocks: List<OcrLineBlock>,
         state: MeMenuRegionRecheckState,
         debugBuild: Boolean = com.touchlink.android.BuildConfig.DEBUG,
+        nonMeContextSource: MeNonMeContextSource = MeNonMeContextSource.NONE,
     ): List<OcrLineBlock> {
         if (!debugBuild || blocks.isEmpty()) return blocks
         val out = blocks.toMutableList()
-        out[0] = out[0].copy(menuRegionRecheckState = state.name)
+        val sourceName = if (state == MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT) {
+            nonMeContextSource.name
+        } else {
+            ""
+        }
+        out[0] = out[0].copy(
+            menuRegionRecheckState = state.name,
+            menuNonMeContextSource = sourceName,
+        )
         return out
     }
 
@@ -2964,76 +3027,190 @@ object WeChatChatBackfillVerifier {
             resolveHighConfidenceLayoutText(it, ME_TAB_LANDMARKS) != null
         } >= 2
 
-    private fun isRightSideMeCardTextOnPixels(
+    private fun inspectRightSideMeCardOnPixels(
         boundsNorm: IntArray,
         widthPx: Int,
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
-    ): Boolean {
-        if (boundsNorm.size != 4 || widthPx < 64 || heightPx < 64) return false
-        val minX = ((boundsNorm[0].coerceIn(0, 999) * widthPx) / 1000).coerceIn(0, widthPx - 1)
-        val minY = ((boundsNorm[1].coerceIn(0, 999) * heightPx) / 1000).coerceIn(0, heightPx - 1)
-        val maxX = (((boundsNorm[2].coerceIn(1, 1000) * widthPx) / 1000) - 1).coerceIn(minX, widthPx - 1)
-        val maxY = (((boundsNorm[3].coerceIn(1, 1000) * heightPx) / 1000) - 1).coerceIn(minY, heightPx - 1)
+    ): RightSideMeCardPixelCheck {
+        if (boundsNorm.size != 4 || widthPx < 64 || heightPx < 64) {
+            return RightSideMeCardPixelCheck.SAMPLING_INSUFFICIENT
+        }
+        val x1 = boundsNorm[0].coerceIn(0, 999)
+        val y1 = boundsNorm[1].coerceIn(0, 999)
+        val x2 = boundsNorm[2].coerceIn(1, 1000)
+        val y2 = boundsNorm[3].coerceIn(1, 1000)
+        if (x2 <= x1 || y2 <= y1) return RightSideMeCardPixelCheck.SAMPLING_INSUFFICIENT
+
+        val minY = ((y1 * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        val maxY = (((y2 * heightPx) / 1000) - 1).coerceIn(minY, heightPx - 1)
         val midY = ((minY + maxY) / 2).coerceIn(0, heightPx - 1)
-        val (rowBgRgb, _) = detectUniformCardBgAtRow(
-            py = midY,
-            widthPx = widthPx,
-            pixelReader = pixelReader,
-            sampleNormXs = intArrayOf(320, 400, 480, 560, 640),
-        ) ?: return false
-        val leftSamples = listOf(16, 32, 48).count { nx ->
-            val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
-            rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
-        }
-        val rightSamples = listOf(960, 976, 988).count { nx ->
-            val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
-            rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
-        }
-        if (leftSamples < 2 || rightSamples < 2) return false
-        val rowH = (maxY - minY + 1).coerceAtLeast(1)
-        val midX = ((minX + maxX) / 2).coerceIn(0, widthPx - 1)
-        val aboveY = (minY - maxOf(2, rowH / 5)).coerceIn(0, heightPx - 1)
-        val belowY = (maxY + maxOf(2, rowH / 5)).coerceIn(0, heightPx - 1)
-        val leftPadX = (minX - maxOf(4, rowH / 3)).coerceIn(0, widthPx - 1)
-        if (rgbDistance(pixelReader(midX, aboveY), rowBgRgb) > 20 ||
-            rgbDistance(pixelReader(midX, belowY), rowBgRgb) > 20 ||
-            rgbDistance(pixelReader(leftPadX, midY), rowBgRgb) > 20
-        ) {
-            return false
-        }
-        val cy = ((boundsNorm[1] + boundsNorm[3]) / 2).coerceIn(0, 999)
-        val midNormX = ((boundsNorm[0] + boundsNorm[2]) / 2).coerceIn(0, 999)
+
         fun readNorm(nx: Int, ny: Int): Int {
             val px = ((nx.coerceIn(0, 999) * widthPx) / 1000).coerceIn(0, widthPx - 1)
             val py = ((ny.coerceIn(0, 999) * heightPx) / 1000).coerceIn(0, heightPx - 1)
             return pixelReader(px, py)
         }
-        val outerDifferCount = listOf(
-            readNorm((boundsNorm[0] - 8).coerceIn(0, 999), cy),
-            readNorm((boundsNorm[2] + 8).coerceIn(0, 999), cy),
-            readNorm(midNormX, (boundsNorm[1] - 4).coerceIn(0, 999)),
-            readNorm(midNormX, (boundsNorm[3] + 4).coerceIn(0, 999)),
-        ).count { rgbDistance(it, rowBgRgb) > 20 }
-        val innerDifferCount = listOf(
-            readNorm((boundsNorm[0] - 2).coerceIn(0, 999), cy),
-            readNorm((boundsNorm[2] + 2).coerceIn(0, 999), cy),
-            readNorm(midNormX, (boundsNorm[1] - 2).coerceIn(0, 999)),
-            readNorm(midNormX, (boundsNorm[3] + 2).coerceIn(0, 999)),
-        ).count { rgbDistance(it, rowBgRgb) > 20 }
-        return outerDifferCount < 2 && innerDifferCount < 2
+
+        // Sample strictly outside [x1, x2] and left icon gutter (50..105) so wide text never pollutes rowBg.
+        val leftAndGapXs = ArrayList<Int>(8).apply {
+            add(16); add(32); add(48)
+            if (x1 >= 180) {
+                val end = x1 - 16
+                for (i in 0 until 5) {
+                    add(125 + ((end - 125) * i) / 4)
+                }
+            } else if (x1 >= 130) {
+                add(112)
+                add((112 + x1 - 12) / 2)
+                add(x1 - 12)
+            }
+        }.toIntArray()
+        val leftGapSamples = IntArray(leftAndGapXs.size) { idx ->
+            val px = ((leftAndGapXs[idx].coerceIn(0, 999) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            pixelReader(px, midY)
+        }
+        val minAgree = maxOf(4, (leftGapSamples.size * 2) / 3)
+        var detectedBg: Int? = null
+        for (candidate in leftGapSamples) {
+            if (leftGapSamples.count { rgbDistance(it, candidate) <= 20 } >= minAgree) {
+                detectedBg = candidate
+                break
+            }
+        }
+        val rowBgRgb = detectedBg ?: return RightSideMeCardPixelCheck.SAMPLING_INSUFFICIENT
+        val leftMarginMatches = listOf(16, 32, 48).count { nx ->
+            val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
+        }
+        if (leftMarginMatches < 2) return RightSideMeCardPixelCheck.SAMPLING_INSUFFICIENT
+
+        val farRightMatches = listOf(960, 976, 988).count { nx ->
+            val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
+        }
+        if (farRightMatches < 2) {
+            if (x2 >= 940) return RightSideMeCardPixelCheck.SAMPLING_INSUFFICIENT
+            val corrStart = (x2 + 12).coerceAtMost(935)
+            val corrEnd = 935
+            val corrMatches = if (corrEnd > corrStart) {
+                (0 until 5).count { i ->
+                    val nx = corrStart + ((corrEnd - corrStart) * i) / 4
+                    val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+                    rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
+                }
+            } else {
+                0
+            }
+            val outerEdgeMatch = rgbDistance(readNorm(990, (y1 + y2) / 2), rowBgRgb) <= 20 ||
+                rgbDistance(readNorm(995, (y1 + y2) / 2), rowBgRgb) <= 20
+            val rightIconVerticalMatch =
+                rgbDistance(readNorm(965, (y1 - 10).coerceAtLeast(0)), rowBgRgb) <= 20 &&
+                    rgbDistance(readNorm(965, (y2 + 10).coerceAtMost(999)), rowBgRgb) <= 20
+            if (corrMatches < 3 || (!outerEdgeMatch && !rightIconVerticalMatch)) {
+                return RightSideMeCardPixelCheck.SAMPLING_INSUFFICIENT
+            }
+        }
+
+        val cy = ((y1 + y2) / 2).coerceIn(0, 999)
+        val midNormX = ((x1 + x2) / 2).coerceIn(0, 999)
+        val qLeftX = (x1 + (x2 - x1) / 4).coerceIn(x1, x2)
+        val qRightX = (x2 - (x2 - x1) / 4).coerceIn(x1, x2)
+        val topInkY = (y1 + 2).coerceAtMost(cy)
+        val botInkY = (y2 - 2).coerceAtLeast(cy)
+
+        // Probe two rings around the text box (padded 4/6 and tight 2/2) to detect any surrounding container,
+        // while tolerating isolated single-side icons/badges/chevrons or thin horizontal row dividers.
+        fun solidContrastColor(pts: List<Int>): Int? {
+            val diff = pts.filter { rgbDistance(it, rowBgRgb) > 20 }
+            if (diff.size < 2) return null
+            return diff.firstOrNull { c -> diff.count { rgbDistance(it, c) <= 28 } >= 2 }
+        }
+
+        fun isThinHorizontalDivider(edgeY: Int, outsideY: Int, edgeColor: Int): Boolean {
+            if (rgbDistance(readNorm(midNormX, outsideY), rowBgRgb) > 20) return false
+            if (rgbDistance(readNorm(250, outsideY), rowBgRgb) > 20) return false
+            return rgbDistance(readNorm(250, edgeY), edgeColor) <= 28
+        }
+
+        for ((offX, offY) in listOf(6 to 4, 2 to 2)) {
+            val lx = (x1 - offX).coerceIn(0, 999)
+            val rx = (x2 + offX).coerceIn(0, 999)
+            val ty = (y1 - offY).coerceIn(0, 999)
+            val by = (y2 + offY).coerceIn(0, 999)
+
+            val leftColor = solidContrastColor(listOf(readNorm(lx, topInkY), readNorm(lx, cy), readNorm(lx, botInkY)))
+            val rightColor = solidContrastColor(listOf(readNorm(rx, topInkY), readNorm(rx, cy), readNorm(rx, botInkY)))
+            var topColor = solidContrastColor(listOf(readNorm(qLeftX, ty), readNorm(midNormX, ty), readNorm(qRightX, ty)))
+            var botColor = solidContrastColor(listOf(readNorm(qLeftX, by), readNorm(midNormX, by), readNorm(qRightX, by)))
+
+            if (topColor != null && isThinHorizontalDivider(ty, (y1 - 8).coerceAtLeast(0), topColor)) {
+                topColor = null
+            }
+            if (botColor != null && isThinHorizontalDivider(by, (y2 + 8).coerceAtMost(999), botColor)) {
+                botColor = null
+            }
+
+            val sideColors = listOfNotNull(leftColor, rightColor, topColor, botColor)
+            if (sideColors.size >= 2) {
+                for (i in 0 until sideColors.size) {
+                    for (j in i + 1 until sideColors.size) {
+                        if (rgbDistance(sideColors[i], sideColors[j]) <= 36) {
+                            return RightSideMeCardPixelCheck.SUSPECTED_BUBBLE
+                        }
+                    }
+                }
+            }
+            if (sideColors.size >= 3) {
+                for (i in 0 until sideColors.size) {
+                    for (j in i + 1 until sideColors.size) {
+                        if (rgbDistance(sideColors[i], sideColors[j]) <= 72) {
+                            return RightSideMeCardPixelCheck.SUSPECTED_BUBBLE
+                        }
+                    }
+                }
+            }
+        }
+
+        return RightSideMeCardPixelCheck.UNIFORM_CARD
     }
 
-    private fun classifyMeNonCandidateContextSkipReason(
+    private fun isRightSideMeCardTextOnPixels(
+        boundsNorm: IntArray,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): Boolean = inspectRightSideMeCardOnPixels(boundsNorm, widthPx, heightPx, pixelReader) ==
+        RightSideMeCardPixelCheck.UNIFORM_CARD
+
+    private fun classifyMeNonCandidateContextSkipDecision(
         blocks: List<OcrLineBlock>,
         widthPx: Int = 0,
         heightPx: Int = 0,
         pixelReader: ((px: Int, py: Int) -> Int)? = null,
-    ): MeMenuRegionRecheckState? {
-        if (blocks.isEmpty()) return MeMenuRegionRecheckState.NOT_RUN
-        if (detectOcrContextBlock(blocks) != null) return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
-        if (hasChatContextOcr(blocks)) return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
-        if (isProfileCandidateLayout(blocks)) return MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT
+    ): MeMenuSkipDecision? {
+        if (blocks.isEmpty()) return MeMenuSkipDecision(MeMenuRegionRecheckState.NOT_RUN)
+        if (detectOcrContextBlock(blocks) != null) {
+            return MeMenuSkipDecision(
+                MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                MeNonMeContextSource.CONTEXT_BLOCK,
+            )
+        }
+        if (blocks.any { it.hasBubbleContainerProof }) {
+            return MeMenuSkipDecision(
+                MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                MeNonMeContextSource.REAL_BUBBLE,
+            )
+        }
+        if (hasChatContextOcr(blocks)) {
+            return MeMenuSkipDecision(
+                MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                MeNonMeContextSource.CHAT_CONTEXT,
+            )
+        }
+        if (isProfileCandidateLayout(blocks)) {
+            return MeMenuSkipDecision(MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT)
+        }
         if (blocks.any {
                 val t = it.text.trim()
                 val st = it.secondaryText.trim()
@@ -3041,15 +3218,19 @@ object WeChatChatBackfillVerifier {
                     (hasValidHighConfidence(it.secondaryConfidence) && st in PROFILE_ACTION_LANDMARKS)
             }
         ) {
-            return MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT
+            return MeMenuSkipDecision(MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT)
         }
-        if (blocks.any {
-                val t = it.text.trim()
-                val st = it.secondaryText.trim()
-                t in NON_CHAT_PAGE_MARKERS || st in NON_CHAT_PAGE_MARKERS
-            }
-        ) {
-            return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+        if (blocks.any { it.text.trim() in NON_CHAT_PAGE_MARKERS }) {
+            return MeMenuSkipDecision(
+                MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                MeNonMeContextSource.PRIMARY_NON_ME_MARKER,
+            )
+        }
+        if (blocks.any { hasValidHighConfidence(it.secondaryConfidence) && it.secondaryText.trim() in NON_CHAT_PAGE_MARKERS }) {
+            return MeMenuSkipDecision(
+                MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                MeNonMeContextSource.SECONDARY_NON_ME_MARKER,
+            )
         }
         val rightSelfBlocks = blocks.filter { b ->
             b.boundsNorm.size == 4 &&
@@ -3060,23 +3241,52 @@ object WeChatChatBackfillVerifier {
         }
         if (rightSelfBlocks.isNotEmpty()) {
             if (!hasHighConfMeTabLandmarks(blocks)) {
-                return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+                return MeMenuSkipDecision(
+                    MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                    MeNonMeContextSource.LANDMARKS_INSUFFICIENT,
+                )
             }
             if (rightSelfBlocks.any { it.hasBubbleContainerProof }) {
-                return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+                return MeMenuSkipDecision(
+                    MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                    MeNonMeContextSource.REAL_BUBBLE,
+                )
             }
             if (pixelReader == null || widthPx < 64 || heightPx < 64) {
-                return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+                return MeMenuSkipDecision(
+                    MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                    MeNonMeContextSource.NO_PIXELS,
+                )
             }
-            val allOnUniformCard = rightSelfBlocks.all {
-                isRightSideMeCardTextOnPixels(it.boundsNorm, widthPx, heightPx, pixelReader)
+            var sawSamplingInsufficient = false
+            for (b in rightSelfBlocks) {
+                when (inspectRightSideMeCardOnPixels(b.boundsNorm, widthPx, heightPx, pixelReader)) {
+                    RightSideMeCardPixelCheck.SUSPECTED_BUBBLE -> {
+                        return MeMenuSkipDecision(
+                            MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                            MeNonMeContextSource.RIGHT_SUSPECTED_BUBBLE,
+                        )
+                    }
+                    RightSideMeCardPixelCheck.SAMPLING_INSUFFICIENT -> sawSamplingInsufficient = true
+                    RightSideMeCardPixelCheck.UNIFORM_CARD -> Unit
+                }
             }
-            if (!allOnUniformCard) {
-                return MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT
+            if (sawSamplingInsufficient) {
+                return MeMenuSkipDecision(
+                    MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+                    MeNonMeContextSource.RIGHT_CARD_SAMPLING_INSUFFICIENT,
+                )
             }
         }
         return null
     }
+
+    private fun classifyMeNonCandidateContextSkipReason(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+        pixelReader: ((px: Int, py: Int) -> Int)? = null,
+    ): MeMenuRegionRecheckState? = classifyMeNonCandidateContextSkipDecision(blocks, widthPx, heightPx, pixelReader)?.state
 
     private fun isMeNonCandidateContextForMenuRecheck(
         blocks: List<OcrLineBlock>,
@@ -3165,27 +3375,34 @@ object WeChatChatBackfillVerifier {
         return classifyMeWechatIdLabelSkipReason(blocks) == null
     }
 
-    internal fun classifyMeMenuRecheckSkipReason(
+    internal fun classifyMeMenuRecheckSkipDecision(
         blocks: List<OcrLineBlock>,
         widthPx: Int = 0,
         heightPx: Int = 0,
         pixelReader: ((px: Int, py: Int) -> Int)? = null,
-    ): MeMenuRegionRecheckState? {
-        classifyMeNonCandidateContextSkipReason(blocks, widthPx, heightPx, pixelReader)?.let { return it }
+    ): MeMenuSkipDecision? {
+        classifyMeNonCandidateContextSkipDecision(blocks, widthPx, heightPx, pixelReader)?.let { return it }
         val detail = analyzeMeMenuRows(blocks).detail
         if (detail == MeTabLayoutFailureDetail.OK) {
-            return MeMenuRegionRecheckState.ALREADY_COMPLETE
+            return MeMenuSkipDecision(MeMenuRegionRecheckState.ALREADY_COMPLETE)
         }
-        classifyMeWechatIdLabelSkipReason(blocks)?.let { return it }
+        classifyMeWechatIdLabelSkipReason(blocks)?.let { return MeMenuSkipDecision(it) }
         return if (detail == MeTabLayoutFailureDetail.MENU_ROWS_INSUFFICIENT ||
             detail == MeTabLayoutFailureDetail.BOTTOM_TABS_MISSING ||
             detail == MeTabLayoutFailureDetail.MENU_ALIGNMENT_INVALID
         ) {
             null
         } else {
-            MeMenuRegionRecheckState.SKIPPED_ID_LABEL_MISSING
+            MeMenuSkipDecision(MeMenuRegionRecheckState.SKIPPED_ID_LABEL_MISSING)
         }
     }
+
+    internal fun classifyMeMenuRecheckSkipReason(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int = 0,
+        heightPx: Int = 0,
+        pixelReader: ((px: Int, py: Int) -> Int)? = null,
+    ): MeMenuRegionRecheckState? = classifyMeMenuRecheckSkipDecision(blocks, widthPx, heightPx, pixelReader)?.state
 
     internal fun shouldConsiderMeMenuRegionRecheck(
         blocks: List<OcrLineBlock>,
@@ -3209,14 +3426,15 @@ object WeChatChatBackfillVerifier {
         py: Int,
         widthPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
-        sampleNormXs: IntArray = intArrayOf(530, 580, 630, 680, 730),
+        sampleNormXs: IntArray = intArrayOf(16, 32, 48, 250, 310, 976, 988),
     ): Pair<Int, Int>? {
         val sampleXs = IntArray(sampleNormXs.size) { idx ->
             ((widthPx * sampleNormXs[idx]) / 1000).coerceIn(0, widthPx - 1)
         }
         val samples = IntArray(sampleXs.size) { pixelReader(sampleXs[it], py) }
+        val minAgree = maxOf(4, (samples.size * 2) / 3)
         for (candidate in samples) {
-            if (samples.count { rgbDistance(it, candidate) <= 18 } >= 4) {
+            if (samples.count { rgbDistance(it, candidate) <= 18 } >= minAgree) {
                 return candidate to pixelLuma(candidate)
             }
         }
@@ -3232,6 +3450,7 @@ object WeChatChatBackfillVerifier {
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
         rowBgRgb: Int,
+        blocks: List<OcrLineBlock> = emptyList(),
     ): Boolean {
         val midY = ((minY + maxY) / 2).coerceIn(0, heightPx - 1)
         val midX = ((minX + maxX) / 2).coerceIn(0, widthPx - 1)
@@ -3244,13 +3463,71 @@ object WeChatChatBackfillVerifier {
             val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
             rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
         }
-        if (rightSamples < 2) return false
-        val aboveY = (minY - maxOf(2, (maxY - minY + 1) / 5)).coerceIn(0, heightPx - 1)
-        val belowY = (maxY + maxOf(2, (maxY - minY + 1) / 5)).coerceIn(0, heightPx - 1)
-        val rightPadX = (maxX + maxOf(4, (maxY - minY + 1) / 3)).coerceIn(0, widthPx - 1)
-        if (rgbDistance(pixelReader(midX, aboveY), rowBgRgb) > 20 ||
-            rgbDistance(pixelReader(midX, belowY), rowBgRgb) > 20 ||
-            rgbDistance(pixelReader(rightPadX, midY), rowBgRgb) > 20
+        if (rightSamples < 2) {
+            val maxXNorm = pxToNormCeil(maxX + 1, widthPx)
+            if (maxXNorm >= 940) return false
+            val y1Norm = pxToNormFloor(minY, heightPx)
+            val y2Norm = pxToNormCeil(maxY + 1, heightPx)
+            val midNormY = ((y1Norm + y2Norm) / 2).coerceIn(0, 999)
+            val overlappingSpans = blocks.mapNotNull { blk ->
+                val ob = blk.boundsNorm
+                if (ob.size == 4 && midNormY in (ob[1] - 2)..(ob[3] + 2)) {
+                    (ob[0] - 8)..(ob[2] + 8)
+                } else {
+                    null
+                }
+            }
+            val corrPool = ((maxXNorm + 12).coerceAtMost(935)..935 step 15).filter { nx ->
+                overlappingSpans.none { nx in it }
+            }
+            val corrXs = if (corrPool.size >= 5) {
+                (0 until 5).map { i -> corrPool[(i * (corrPool.size - 1)) / 4] }
+            } else {
+                corrPool
+            }
+            val corrMatches = corrXs.count { nx ->
+                val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+                rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
+            }
+            val edgeMatches = listOf(990, 995).any { nx ->
+                val px = ((nx * widthPx) / 1000).coerceIn(0, widthPx - 1)
+                rgbDistance(pixelReader(px, midY), rowBgRgb) <= 20
+            }
+            val iconVerticalMatches = run {
+                val px = ((965 * widthPx) / 1000).coerceIn(0, widthPx - 1)
+                val pyTop = (((y1Norm - 10).coerceAtLeast(0) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+                val pyBot = (((y2Norm + 10).coerceAtMost(999) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+                rgbDistance(pixelReader(px, pyTop), rowBgRgb) <= 20 &&
+                    rgbDistance(pixelReader(px, pyBot), rowBgRgb) <= 20
+            }
+            if (corrXs.size < 3 || corrMatches < minOf(3, corrXs.size) || (!edgeMatches && !iconVerticalMatches)) {
+                return false
+            }
+        }
+        val rowH = maxY - minY + 1
+        val aboveY = (minY - maxOf(2, rowH / 5)).coerceIn(0, heightPx - 1)
+        val belowY = (maxY + maxOf(2, rowH / 5)).coerceIn(0, heightPx - 1)
+        val rightPadX = (maxX + maxOf(4, rowH / 3)).coerceIn(0, widthPx - 1)
+        if (rgbDistance(pixelReader(rightPadX, midY), rowBgRgb) > 20) {
+            return false
+        }
+        fun isHorizontalDividerRow(y: Int, outsideY: Int): Boolean {
+            val cMid = pixelReader(midX, y)
+            if (rgbDistance(cMid, rowBgRgb) <= 20) return true
+            if (rgbDistance(pixelReader(midX, outsideY), rowBgRgb) > 20) return false
+            val spanXs = intArrayOf(
+                ((250 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+                ((500 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+                ((750 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+            )
+            return spanXs.all { sx ->
+                rgbDistance(pixelReader(sx, y), cMid) <= 28 &&
+                    rgbDistance(pixelReader(sx, outsideY), rowBgRgb) <= 20
+            }
+        }
+        val farStep = maxOf(4, rowH / 4)
+        if (!isHorizontalDividerRow(aboveY, (aboveY - farStep).coerceAtLeast(0)) ||
+            !isHorizontalDividerRow(belowY, (belowY + farStep).coerceAtMost(heightPx - 1))
         ) {
             return false
         }
@@ -3317,18 +3594,24 @@ object WeChatChatBackfillVerifier {
 
         val rowCounts = IntArray(zoneH)
         val rowBgs = arrayOfNulls<Pair<Int, Int>>(zoneH)
+        val dividerInkLimit = ((scanRightPx - scanLeftPx + 1) * 75) / 100
+        val leftCheckPx = ((32 * widthPx) / 1000).coerceIn(0, widthPx - 1)
         for (ry in 0 until zoneH) {
             val py = searchTopPx + ry
             val bgPair = detectUniformCardBgAtRow(py, widthPx, pixelReader) ?: continue
-            rowBgs[ry] = bgPair
             val (bgRgb, bgLuma) = bgPair
+            // An inset horizontal divider spans the middle sample probes while the outer left margin stays at card bg.
+            if (rgbDistance(pixelReader(leftCheckPx, py), bgRgb) > 20) continue
+            rowBgs[ry] = bgPair
             var hits = 0
             for (px in scanLeftPx..scanRightPx) {
                 if (isInkPixel(pixelReader(px, py), bgRgb, bgLuma)) {
                     hits++
                 }
             }
-            rowCounts[ry] = hits
+            if (hits <= dividerInkLimit) {
+                rowCounts[ry] = hits
+            }
         }
 
         val rawBands = ArrayList<IntRange>()
@@ -3504,7 +3787,7 @@ object WeChatChatBackfillVerifier {
                 continue
             }
 
-            if (!hasUniformFullWidthCardRow(minX, maxX, minY, maxY, widthPx, heightPx, pixelReader, bgRgb)) {
+            if (!hasUniformFullWidthCardRow(minX, maxX, minY, maxY, widthPx, heightPx, pixelReader, bgRgb, blocks)) {
                 sawInvalidPos = true
                 continue
             }
@@ -3606,8 +3889,13 @@ object WeChatChatBackfillVerifier {
         if (widthPx < 64 || heightPx < 64 || blocks.isEmpty()) {
             return attachMenuRegionRecheckState(blocks, MeMenuRegionRecheckState.NOT_RUN, debugBuild)
         }
-        classifyMeMenuRecheckSkipReason(blocks, widthPx, heightPx, pixelReader)?.let { skipState ->
-            return attachMenuRegionRecheckState(blocks, skipState, debugBuild)
+        classifyMeMenuRecheckSkipDecision(blocks, widthPx, heightPx, pixelReader)?.let { skipDecision ->
+            return attachMenuRegionRecheckState(
+                blocks = blocks,
+                state = skipDecision.state,
+                debugBuild = debugBuild,
+                nonMeContextSource = skipDecision.nonMeSource,
+            )
         }
 
         val upperLabels = blocks.filter {

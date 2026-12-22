@@ -569,4 +569,75 @@ class WeChatMeTabReceiptTest {
         assertTrue(WeChatChatBackfillVerifier.meMenuRows(outOfBoundsRecheck).isEmpty())
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(outOfBoundsRecheck, sensitiveWxid).ok)
     }
+
+    @Test
+    fun meNonMeContextSourceEnumsAreClosedDebugOnlyAndHiddenInRelease() {
+        val sensitiveWxid = "wxid_oneplus_secret_77"
+        val baseBlocks = listOf(
+            OcrLineBlock("微信号：$sensitiveWxid", intArrayOf(250, 161, 539, 181), confidence = 0.58f),
+            OcrLineBlock("服务", intArrayOf(137, 287, 223, 307), confidence = 0.88f),
+            OcrLineBlock("微信", intArrayOf(90, 956, 160, 976), confidence = 0.92f),
+            OcrLineBlock("通讯录", intArrayOf(315, 956, 435, 976), confidence = 0.92f),
+            OcrLineBlock("发现", intArrayOf(590, 956, 660, 976), confidence = 0.92f),
+            OcrLineBlock("我", intArrayOf(850, 956, 900, 976), confidence = 0.92f),
+        )
+        for (nonMeSource in WeChatChatBackfillVerifier.MeNonMeContextSource.entries) {
+            val withNonMeSource = baseBlocks.mapIndexed { idx, b ->
+                if (idx == 0) {
+                    b.copy(
+                        menuRegionRecheckState = WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT.name,
+                        menuNonMeContextSource = nonMeSource.name,
+                    )
+                } else {
+                    b
+                }
+            }
+            assertEquals(nonMeSource, WeChatChatBackfillVerifier.resolveMenuNonMeContextSource(withNonMeSource, debugBuild = true))
+            assertEquals(WeChatChatBackfillVerifier.MeNonMeContextSource.NONE, WeChatChatBackfillVerifier.resolveMenuNonMeContextSource(withNonMeSource, debugBuild = false))
+
+            val srcDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(withNonMeSource, "OCR_LOW_CONFIDENCE", sensitiveWxid, debugBuild = true)
+            assertTrue(srcDiag, srcDiag.contains("menu_recheck=SKIPPED_NON_ME_CONTEXT"))
+            assertTrue(srcDiag, srcDiag.contains("non_me_source=${nonMeSource.name}"))
+            assertFalse(srcDiag, srcDiag.any { it.isDigit() })
+            assertFalse(srcDiag, srcDiag.contains(sensitiveWxid))
+
+            val srcReleaseDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(withNonMeSource, "OCR_LOW_CONFIDENCE", sensitiveWxid, debugBuild = false)
+            assertFalse(srcReleaseDiag, srcReleaseDiag.contains("menu_recheck="))
+            assertFalse(srcReleaseDiag, srcReleaseDiag.contains("non_me_source="))
+
+            val coordSrcLog = com.touchlink.android.agent.ScopedCustomerVerificationCoordinator.buildScopedDiagLogLine(
+                debugBuild = true,
+                eventName = "scoped_manual_step_diag",
+                attemptStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                resultStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                diagnosticDetail = srcDiag,
+            )!!
+            assertTrue(coordSrcLog, coordSrcLog.contains("non_me_source=${nonMeSource.name}"))
+            assertFalse(coordSrcLog, coordSrcLog.contains("guard_detail="))
+        }
+
+        // Default BuildConfig.DEBUG behavior: release builds never expose menu_recheck or non_me_source
+        val attached = WeChatChatBackfillVerifier.attachMenuRegionRecheckState(
+            baseBlocks,
+            WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT,
+            nonMeContextSource = WeChatChatBackfillVerifier.MeNonMeContextSource.RIGHT_SUSPECTED_BUBBLE,
+        )
+        val defaultDiag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(attached, "OCR_LOW_CONFIDENCE", sensitiveWxid)
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            assertTrue(defaultDiag, defaultDiag.contains("menu_recheck=SKIPPED_NON_ME_CONTEXT"))
+            assertTrue(defaultDiag, defaultDiag.contains("non_me_source=RIGHT_SUSPECTED_BUBBLE"))
+        } else {
+            assertEquals(WeChatChatBackfillVerifier.MeNonMeContextSource.NONE, WeChatChatBackfillVerifier.resolveMenuNonMeContextSource(attached))
+            assertFalse(defaultDiag, defaultDiag.contains("menu_recheck="))
+            assertFalse(defaultDiag, defaultDiag.contains("non_me_source="))
+            assertEquals(null, com.touchlink.android.agent.ScopedCustomerVerificationCoordinator.buildScopedDiagLogLine(
+                eventName = "scoped_manual_step_diag",
+                attemptStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                resultStage = ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+                errorCode = "OCR_LOW_CONFIDENCE",
+                diagnosticDetail = defaultDiag,
+            ))
+        }
+    }
 }

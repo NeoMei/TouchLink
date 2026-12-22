@@ -3987,4 +3987,294 @@ class LocalScreenOcrCaptureTest {
         )
         assertFalse(WeChatChatBackfillVerifier.detectContactProfileFromOcr(conflictOut, "qa_primary").found)
     }
+
+    @Test
+    fun meTabNonBubbleControlsAllowMenuRecheckWhileRealBubblesMarkersAndSamplingFailuresStillBlock() = runBlocking {
+        val w = 1080
+        val h = 2376
+        val wxid = "wxid_oneplus_me9"
+        val bgWhite = 0xFFFFFFFF.toInt()
+        val inkDark = 0xFF1A1A1A.toInt()
+        val iconBlue = 0xFF2B7DE9.toInt()
+        val chevronGrey = 0xFF909090.toInt()
+        val chatBubbleGreen = 0xFF95EC69.toInt()
+        val standardMenuBands = listOf(
+            (137..222) to (287..306),
+            (137..222) to (362..381),
+            (140..225) to (617..636),
+            (140..225) to (692..711),
+        )
+        val menuLabelsByTop = mapOf(287 to "服务", 362 to "收藏", 617 to "表情", 692 to "设置")
+
+        fun paintMeMenuPixel(px: Int, py: Int, bg: Int = bgWhite, ink: Int = inkDark): Int {
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            for ((rx, ry) in standardMenuBands) {
+                if (nx in rx && ny in ry) return ink
+                if (nx in 55..98 && ny in (ry.first - 2)..(ry.last + 2)) return iconBlue
+            }
+            if (px in 990..1010 && standardMenuBands.any { (_, ry) -> ny in ry }) return chevronGrey
+            return bg
+        }
+
+        fun labelForBand(b: IntArray): Pair<String, Float>? {
+            val entry = menuLabelsByTop.entries.minByOrNull { kotlin.math.abs(it.key - b[1]) } ?: return null
+            if (kotlin.math.abs(entry.key - b[1]) > 8) return null
+            if (b[0] < 120 || b[2] > 260) return null
+            return entry.value to 0.95f
+        }
+
+        fun row(t: String, x: Int, y: Int, r: Int, conf: Float = 0.96f) =
+            OcrLineBlock(t, intArrayOf(x, y, r, y + 19), confidence = conf)
+
+        fun buildScenarioBlocks(group: String, yy: Int): List<OcrLineBlock> {
+            val raw = mutableListOf(
+                row("微信号：$wxid", 252, 156, 667, 0.56f),
+                row("服务", 137, 287, 222, 0.95f),
+                row("收 藏", 137, 362, 222, 0.62f),
+                row("微信", 89, 956, 158),
+                row("通讯录", 329, 956, 412),
+                row("发现", 591, 956, 660),
+                row("我", 855, 956, 895),
+            )
+            val label = row("状态", if (group == "wide") 395 else 755, yy, 846)
+            when (group) {
+                "markerWeak" -> raw.add(row("其他", 160, 509, 360).copy(secondaryText = "聊天记录", secondaryConfidence = 0.21f))
+                "markerStrong" -> raw.add(row("其他", 160, 509, 360).copy(secondaryText = "聊天记录", secondaryConfidence = 0.98f))
+                "header" -> raw.add(row("聊天信息", 810, 128, 910))
+                "send" -> raw.add(row("发送", 820, 918, 899))
+                "conflict" -> raw.add(row("微信号：qa_other_id", 236, 183, 588))
+                "spurious" -> raw.add(row("微信", 802, 713, 869))
+                "lower" -> raw.add(row("附注", 764, 818, 899))
+                "profile" -> raw.add(row("发消息", 428, 741, 603))
+                "switch" -> {
+                    raw.add(row("切换账号", 410, 530, 598))
+                    raw.add(row("当前使用", 410, 565, 598))
+                }
+            }
+            if (group == "bubble") {
+                raw.add(label.copy(hasBubbleContainerProof = true, bubbleId = "g", bubbleBoundsNorm = intArrayOf(706, yy - 10, 882, yy + 32)))
+            } else {
+                raw.add(label)
+            }
+            return raw
+        }
+
+        fun paintScenario(group: String, yy: Int, withMenuPixels: Boolean, bg: Int = bgWhite, ink: Int = inkDark): (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            when {
+                group == "splitBg" && nx >= 950 -> 0xFFD0D8E0.toInt()
+                group == "wide" && nx in 395..848 && ny in yy..yy + 18 && (nx % 4 == 0 || ny == yy + 9) -> ink
+                group in setOf("adjacent", "conflict", "spurious", "lower", "combo") && nx in 708..748 && ny in yy - 2..yy + 21 -> iconBlue
+                group == "top" && nx in 763..826 && ny in yy - 6..yy - 2 -> ink
+                group == "badge" && (nx - 731) * (nx - 731) + 4 * (ny - yy - 9) * (ny - yy - 9) < 22 * 22 -> 0xFFE53528.toInt()
+                group in setOf("divider", "combo") && ny in yy + 21..yy + 23 && nx >= 123 -> 0xFFCECECE.toInt()
+                group == "side" && ny in yy - 8..yy + 21 && nx in 945..986 -> iconBlue
+                group == "outer" && nx in 748..853 && ny in yy - 3..yy + 20 && nx % 3 == 0 -> ink
+                group == "chip" && nx in 735..884 && ny in yy - 6..yy + 24 -> 0xFFEEEEEE.toInt()
+                group == "red" && nx in 745..856 && ny in yy - 4..yy + 23 -> 0xFFE53528.toInt()
+                group in setOf("arrows", "combo") && nx in 845..886 && ny in yy + 3..yy + 16 -> chevronGrey
+                nx in 755..846 && ny in yy..yy + 18 && (nx % 7 == 0 || ny == yy + 10) -> ink
+                nx in 720..886 && ny in yy - 15..yy + 34 && group in setOf("green", "bubble") -> chatBubbleGreen
+                nx in 720..886 && ny in yy - 15..yy + 34 && group == "grey" -> 0xFFBABABA.toInt()
+                withMenuPixels -> paintMeMenuPixel(px, py, bg = bg, ink = ink)
+                else -> bg
+            }
+        }
+
+        suspend fun runScenario(
+            group: String,
+            yy: Int,
+            withMenuPixels: Boolean,
+            forbidMenuProbe: Boolean = false,
+            blocksOverride: List<OcrLineBlock>? = null,
+            bg: Int = bgWhite,
+            ink: Int = inkDark,
+        ): List<OcrLineBlock> {
+            val closed = CountDownLatch(1)
+            val blocks = blocksOverride ?: buildScenarioBlocks(group, yy)
+            val out = LocalScreenOcrCapture.recognizeWithDriver(
+                widthPx = w,
+                heightPx = h,
+                pixelReader = paintScenario(group, yy, withMenuPixels, bg = bg, ink = ink),
+                recycleBitmap = {},
+                meRowReader = { listOf(row("微信号：$wxid", 10, 26, 880, 0.98f).copy(secondaryText = "微信号：$wxid", secondaryConfidence = 0.98f)) },
+                secondPassFactory = {
+                    object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                        override fun recognizeLine(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray) = null
+                        override fun recognizeLineExact(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray): LocalScreenOcrCapture.SecondaryLineResult? {
+                            if (forbidMenuProbe) {
+                                throw AssertionError("Menu probe must not run for blocked group=$group y=$yy")
+                            }
+                            assertTrue("icon leaked into crop: ${b.contentToString()}", b[0] >= 125)
+                            assertTrue("crop too wide: ${b.contentToString()}", b[2] <= 240)
+                            return labelForBand(b)?.let { LocalScreenOcrCapture.SecondaryLineResult(it.first, it.second) }
+                        }
+                        override fun close() {
+                            closed.countDown()
+                        }
+                    }
+                },
+                startRecognition = { _, done -> done(Result.success(blocks)) {} },
+            )
+            assertTrue(closed.await(2, TimeUnit.SECONDS))
+            return out
+        }
+
+        // 1) Positive non-bubble Me controls across all 5 bands:
+        //    - Flat blank background MUST enter recheck -> MISSING_CANDIDATES (NOT SKIPPED_NON_ME_CONTEXT) and STILL FAIL verifyMeTabFromOcr!
+        //    - Menu-pixel background MUST HIT, never false-bubble, verifyMeTabFromOcr succeeds for own wxid, rejects wrong wxid!
+        val nonBubbleGroups = listOf(
+            "text", "adjacent", "wide", "top", "badge", "divider",
+            "side", "outer", "arrows", "markerWeak", "lower", "spurious", "combo",
+        )
+        for (group in nonBubbleGroups) {
+            for (yy in listOf(287, 362, 462, 617, 692)) {
+                val flatOut = runScenario(group, yy, withMenuPixels = false)
+                val expectedFlatState = if (group == "wide") {
+                    WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION
+                } else {
+                    WeChatChatBackfillVerifier.MeMenuRegionRecheckState.MISSING_CANDIDATES
+                }
+                assertDebugMenuStateOrReleaseHidden(flatOut, expectedFlatState)
+                if (com.touchlink.android.BuildConfig.DEBUG) {
+                    assertEquals(WeChatChatBackfillVerifier.MeNonMeContextSource.NONE, WeChatChatBackfillVerifier.resolveMenuNonMeContextSource(flatOut))
+                }
+                val flatRes = WeChatChatBackfillVerifier.verifyMeTabFromOcr(flatOut, wxid)
+                assertFalse("Flat blank background without menu pixels must reject ($group/$yy)", flatRes.ok)
+                assertEquals("OCR_LOW_CONFIDENCE", flatRes.errorCode)
+
+                val menuOut = runScenario(group, yy, withMenuPixels = true)
+                assertDebugMenuStateOrReleaseHidden(menuOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+                assertFalse("Non-bubble control must not get bubble proof ($group/$yy)", menuOut.any { it.hasBubbleContainerProof })
+                assertEquals("Menu rows must reach 4 ($group/$yy)", 4, WeChatChatBackfillVerifier.meMenuRows(menuOut).size)
+                val okRes = WeChatChatBackfillVerifier.verifyMeTabFromOcr(menuOut, wxid)
+                assertTrue("Expected Me verification OK for $group/$yy, got ${okRes.errorCode}", okRes.ok)
+                assertEquals(wxid, okRes.observedWechatId)
+                assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(menuOut, "qa_unrelated_id").ok)
+            }
+        }
+
+        // Dark mode combo check (adjacent icon + divider + chevron on dark full-width Me card)
+        val darkComboOut = runScenario("combo", 362, withMenuPixels = true, bg = 0xFF202020.toInt(), ink = 0xFFEDEDED.toInt())
+        assertDebugMenuStateOrReleaseHidden(darkComboOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+        assertFalse(darkComboOut.any { it.hasBubbleContainerProof })
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(darkComboOut, wxid).ok)
+
+        // 2) Negative counter-guards and exact Debug-only SKIPPED_NON_ME_CONTEXT source classification:
+        data class NonMeExpectation(
+            val group: String,
+            val expectedSource: WeChatChatBackfillVerifier.MeNonMeContextSource,
+            val expectedErr: String,
+            val blocksOverride: List<OcrLineBlock>? = null,
+            val forbidProbe: Boolean = true,
+            val withMenuPixels: Boolean = true,
+        )
+        val noLandmarkBlocks = listOf(
+            row("微信号：$wxid", 252, 156, 667, 0.56f),
+            row("收 藏", 137, 362, 222, 0.62f),
+            row("状态", 755, 462, 846, 0.96f),
+            row("微信", 89, 956, 158),
+            row("通讯录", 329, 956, 412),
+            row("发现", 591, 956, 660),
+            row("我", 855, 956, 895),
+        )
+        val primaryMarkerBlocks = buildScenarioBlocks("text", 462) + row("聊天记录", 160, 509, 360, 0.96f)
+        val nonMeCases = listOf(
+            NonMeExpectation("green", WeChatChatBackfillVerifier.MeNonMeContextSource.RIGHT_SUSPECTED_BUBBLE, "NOT_ME_TAB_SCREEN"),
+            NonMeExpectation("grey", WeChatChatBackfillVerifier.MeNonMeContextSource.RIGHT_SUSPECTED_BUBBLE, "NOT_ME_TAB_SCREEN"),
+            NonMeExpectation("chip", WeChatChatBackfillVerifier.MeNonMeContextSource.RIGHT_SUSPECTED_BUBBLE, "NOT_ME_TAB_SCREEN"),
+            NonMeExpectation("red", WeChatChatBackfillVerifier.MeNonMeContextSource.RIGHT_SUSPECTED_BUBBLE, "NOT_ME_TAB_SCREEN"),
+            NonMeExpectation("bubble", WeChatChatBackfillVerifier.MeNonMeContextSource.REAL_BUBBLE, "NOT_ME_TAB_SCREEN"),
+            NonMeExpectation("header", WeChatChatBackfillVerifier.MeNonMeContextSource.CHAT_CONTEXT, "NOT_ME_TAB_SCREEN"),
+            NonMeExpectation("send", WeChatChatBackfillVerifier.MeNonMeContextSource.CHAT_CONTEXT, "NOT_ME_TAB_SCREEN"),
+            NonMeExpectation("switch", WeChatChatBackfillVerifier.MeNonMeContextSource.CONTEXT_BLOCK, "IN_APP_ACCOUNT_SWITCH_UI", withMenuPixels = false),
+            NonMeExpectation("markerStrong", WeChatChatBackfillVerifier.MeNonMeContextSource.SECONDARY_NON_ME_MARKER, "NOT_ME_TAB_SCREEN"),
+            NonMeExpectation("primaryMarker", WeChatChatBackfillVerifier.MeNonMeContextSource.PRIMARY_NON_ME_MARKER, "NOT_ME_TAB_SCREEN", primaryMarkerBlocks),
+            NonMeExpectation("noLandmarks", WeChatChatBackfillVerifier.MeNonMeContextSource.LANDMARKS_INSUFFICIENT, "NOT_ME_TAB_SCREEN", noLandmarkBlocks),
+            NonMeExpectation("splitBg", WeChatChatBackfillVerifier.MeNonMeContextSource.RIGHT_CARD_SAMPLING_INSUFFICIENT, "OCR_LOW_CONFIDENCE", withMenuPixels = false),
+        )
+        for (c in nonMeCases) {
+            val out = runScenario(c.group, 462, withMenuPixels = c.withMenuPixels, forbidMenuProbe = c.forbidProbe, blocksOverride = c.blocksOverride)
+            assertDebugMenuStateOrReleaseHidden(out, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertEquals(
+                    "Unexpected non_me_source for ${c.group}",
+                    c.expectedSource,
+                    WeChatChatBackfillVerifier.resolveMenuNonMeContextSource(out),
+                )
+                val diag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(out, c.expectedErr, wxid)
+                assertTrue(diag, diag.contains("non_me_source=${c.expectedSource.name}"))
+            } else {
+                assertEquals(
+                    WeChatChatBackfillVerifier.MeNonMeContextSource.NONE,
+                    WeChatChatBackfillVerifier.resolveMenuNonMeContextSource(out),
+                )
+                val diag = WeChatChatBackfillVerifier.diagnoseMeTabFailure(out, c.expectedErr, wxid)
+                assertFalse(diag, diag.contains("non_me_source="))
+                assertFalse(diag, diag.contains("menu_recheck="))
+            }
+            val verify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(out, wxid)
+            assertFalse("${c.group} must reject", verify.ok)
+            assertEquals("${c.group} errorCode", c.expectedErr, verify.errorCode)
+        }
+
+        // NO_PIXELS source check when pixel dimensions/reader unavailable
+        val noPixelDecision = WeChatChatBackfillVerifier.classifyMeMenuRecheckSkipDecision(
+            blocks = buildScenarioBlocks("text", 462),
+            widthPx = 32,
+            heightPx = 32,
+            pixelReader = null,
+        )!!
+        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT, noPixelDecision.state)
+        assertEquals(WeChatChatBackfillVerifier.MeNonMeContextSource.NO_PIXELS, noPixelDecision.nonMeSource)
+
+        // ID conflict with adjacent icon MUST route to SKIPPED_ID_CONFLICT (not SKIPPED_NON_ME_CONTEXT) and reject!
+        val conflictOut = runScenario("conflict", 462, withMenuPixels = false, forbidMenuProbe = true)
+        assertDebugMenuStateOrReleaseHidden(conflictOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_CONFLICT)
+        val conflictVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(conflictOut, wxid)
+        assertFalse(conflictVerify.ok)
+        assertEquals("OCR_LOW_CONFIDENCE", conflictVerify.errorCode)
+
+        val conflictMenuOut = runScenario("conflict", 462, withMenuPixels = true, forbidMenuProbe = true)
+        assertDebugMenuStateOrReleaseHidden(conflictMenuOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_ID_CONFLICT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(conflictMenuOut, wxid).ok)
+
+        // Profile action MUST remain SKIPPED_PROFILE_CONTEXT and reject!
+        val profileOut = runScenario("profile", 462, withMenuPixels = true, forbidMenuProbe = true)
+        assertDebugMenuStateOrReleaseHidden(profileOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_PROFILE_CONTEXT)
+        val profileVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(profileOut, wxid)
+        assertFalse(profileVerify.ok)
+        assertEquals("NOT_ME_TAB_SCREEN", profileVerify.errorCode)
+
+        // 3) Consistency: weak secondaryText matching PROFILE_ACTION_LANDMARKS or NON_CHAT_PAGE_MARKERS
+        //    must NOT block recheckMeId when layout and crop are valid (while high-conf secondaryText MUST block).
+        val idRow = row("微信号: $wxid", 252, 156, 667, 0.65f).copy(
+            secondaryText = "微信号：$wxid",
+            secondaryConfidence = 0.99f,
+        )
+        val completeMePage = listOf(
+            idRow,
+            row("服务", 137, 287, 222, 0.95f),
+            row("收藏", 137, 362, 222, 0.95f),
+            row("表情", 140, 617, 225, 0.95f),
+            row("设置", 140, 692, 225, 0.95f),
+            row("微信", 89, 956, 158),
+            row("通讯录", 329, 956, 412),
+            row("发现", 591, 956, 660),
+            row("我", 855, 956, 895),
+        )
+        val weakProfileMarkerPage = completeMePage + row("状态", 755, 462, 846, 0.55f)
+            .copy(secondaryText = "发消息", secondaryConfidence = 0.42f)
+        val recheckedWeak = WeChatChatBackfillVerifier.recheckMeId(weakProfileMarkerPage) { listOf(idRow) }
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(recheckedWeak, wxid).ok)
+
+        val strongNonMeMarkerPage = completeMePage + row("状态", 755, 462, 846, 0.55f)
+            .copy(secondaryText = "聊天记录", secondaryConfidence = 0.95f)
+        val recheckedStrong = WeChatChatBackfillVerifier.recheckMeId(strongNonMeMarkerPage) {
+            throw AssertionError("High-confidence NON_CHAT_PAGE_MARKERS must block recheckMeId")
+        }
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(recheckedStrong, wxid).ok)
+    }
 }
