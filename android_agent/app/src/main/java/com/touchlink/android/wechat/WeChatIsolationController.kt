@@ -1793,6 +1793,63 @@ object WeChatIsolationController {
         return res
     }
 
+    fun confirmLiveReturnedToLatestPosition(
+        windowInput: WindowObservationInput,
+        guardDecision: GuardDecision,
+        screenUnlocked: Boolean,
+        ocrBlocks: List<OcrLineBlock>? = null,
+    ): LiveReceptionStepResult {
+        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+        val res = liveEngine.confirmReturnedToLatestPosition(
+            input = windowInput,
+            guardDecision = guardDecision,
+            contactSession = contact,
+            screenUnlocked = screenUnlocked,
+            ocrBlocks = ocrBlocks,
+            nowMs = windowInput.nowMs,
+        )
+        AgentRuntime.setWechatLiveState(res)
+        liveStateListener?.invoke(res)
+        return res
+    }
+
+    fun confirmAndEnableLiveReceptionFromOcr(
+        ocrBlocks: List<OcrLineBlock>,
+        windowInput: WindowObservationInput,
+        guardDecision: GuardDecision,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+        explicitOneTimeUserConsent: Boolean = false,
+    ): LiveReceptionStepResult {
+        if (!explicitOneTimeUserConsent) {
+            return enableLiveReceptionFromOcr(
+                ocrBlocks = ocrBlocks,
+                windowInput = windowInput,
+                guardDecision = guardDecision,
+                wsOnline = wsOnline,
+                screenUnlocked = screenUnlocked,
+                explicitOneTimeUserConsent = false,
+            )
+        }
+        val confirmRes = confirmLiveReturnedToLatestPosition(
+            windowInput = windowInput,
+            guardDecision = guardDecision,
+            screenUnlocked = screenUnlocked,
+            ocrBlocks = ocrBlocks,
+        )
+        if (confirmRes.errorCode.isNotBlank()) {
+            return confirmRes
+        }
+        return enableLiveReceptionFromOcr(
+            ocrBlocks = ocrBlocks,
+            windowInput = windowInput,
+            guardDecision = guardDecision,
+            wsOnline = wsOnline,
+            screenUnlocked = screenUnlocked,
+            explicitOneTimeUserConsent = true,
+        )
+    }
+
     fun enableLiveReceptionFromOcr(
         ocrBlocks: List<OcrLineBlock>,
         windowInput: WindowObservationInput,
@@ -1908,7 +1965,7 @@ object WeChatIsolationController {
             manualStopSeq++
             liveSessionEpoch++
             engine.setLiveReceptionContinuity(false)
-            liveEngine.resetSession(reasonZh, preserveSwitchCheckpoints = false)
+            liveEngine.resetSession(reasonZh, preserveSwitchCheckpoints = false, clearHistoryScrollBlock = false)
             liveEngine.snapshotState().also { AgentRuntime.setWechatLiveState(it) }
         }
         liveStateListener?.invoke(res)
@@ -2131,6 +2188,10 @@ object WeChatIsolationController {
 
     fun onWeChatScroll(scrolledUp: Boolean) {
         liveEngine.onScrollEvent(scrolledUp)
+    }
+
+    fun onWeChatScroll(scrolledUp: Boolean, windowId: Int) {
+        liveEngine.onWeChatScrollEvent(scrolledUp = scrolledUp, windowId = windowId)
     }
 
     fun getActiveManagedProfile(): WeChatManagedProfileState = activeManagedProfile

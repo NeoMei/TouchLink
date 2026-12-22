@@ -383,6 +383,7 @@ object WeChatChatBackfillVerifier {
     private val WECHAT_ID_LABEL_PREFIX_REGEX = Regex("^(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*(.+)$", RegexOption.IGNORE_CASE)
     private val NICKNAME_LINE_REGEX = Regex("^(?:昵称|Nickname)\\s*[:：]\\s*(.+)$", RegexOption.IGNORE_CASE)
     private val NEW_MSG_PILL_REGEX = Regex("^\\d+\\s*条新消息$")
+    private val RETURN_TO_BOTTOM_PILL_REGEX = Regex("^(?:回到底部|回到最新位置|点击回到底部|查看最新消息)$")
     private val NON_TEXT_PLACEHOLDERS = setOf("[图片]", "[语音]", "[视频]", "[文件]", "[动画表情]", "[位置]", "[名片]", "[链接]")
     private val ME_TAB_LANDMARKS = setOf("服务", "支付", "收藏", "朋友圈", "卡包", "表情", "设置", "Services", "Pay", "Favorites", "Moments", "Settings")
     private val ME_TAB_EXCLUSIVE_LANDMARKS = setOf("服务", "支付", "卡包", "表情", "设置", "Services", "Pay", "Settings")
@@ -4726,6 +4727,90 @@ object WeChatChatBackfillVerifier {
         if (box.bounds.size == 4 && box.bounds[0] >= 560 && box.bounds[2] >= 880) return true
         val side = classifySide(box.bounds)
         return side != ChatBubbleSide.LEFT_INBOUND && side != ChatBubbleSide.RIGHT_SELF
+    }
+
+    private fun isReturnToBottomPillBox(box: VisibleTextBox): Boolean {
+        val clean = box.text.trim()
+        if (!RETURN_TO_BOTTOM_PILL_REGEX.matches(clean)) return false
+        if (isBubbleStructureBox(box)) return false
+        if (box.bounds.size != 4) return false
+        if (box.bounds[0] >= 560 && box.bounds[2] >= 880) return true
+        return classifySide(box.bounds) == ChatBubbleSide.CENTER_SYSTEM && box.bounds[1] >= 650
+    }
+
+    internal fun hasNotAtBottomOcrEvidence(blocks: List<OcrLineBlock>): Boolean {
+        if (blocks.isEmpty()) return false
+        val measuredInputBarTopNorm = resolveMeasuredInputBarTopNorm(blocks)
+        val ocrInputTopY = findOcrInputTopNormFromBlocks(blocks, measuredInputBarTopNorm)
+        val maxBubbleY = computeCredibleMaxMessageBottomNorm(measuredInputBarTopNorm, ocrInputTopY)
+        return blocks.any { blk ->
+            if (blk.boundsNorm.size != 4) return@any false
+            if (blk.boundsNorm[1] < 148 || blk.boundsNorm[3] > maxBubbleY) return@any false
+            val box = VisibleTextBox(
+                text = blk.text.trim(),
+                cls = "OcrLine",
+                bounds = blk.boundsNorm,
+                confidence = blk.confidence,
+                bubbleId = blk.bubbleId,
+                bubbleBoundsNorm = blk.bubbleBoundsNorm,
+                hasBubbleContainerProof = blk.hasBubbleContainerProof,
+            )
+            isNewMessagePillBox(box) || isReturnToBottomPillBox(box)
+        }
+    }
+
+    internal fun hasNotAtBottomNodeEvidence(nodes: List<UiNodeSummary>): Boolean {
+        if (nodes.isEmpty()) return false
+        val inputTopY = nodes
+            .filter { n ->
+                n.bounds.size == 4 && n.bounds[1] >= 520 && (
+                    n.flags.contains("editable") ||
+                        isInputChromeAnchorBox(
+                            VisibleTextBox(
+                                text = n.text.trim(),
+                                cls = n.cls,
+                                bounds = n.bounds,
+                                fromEditable = false,
+                                res = n.res,
+                                win = n.win,
+                            )
+                        )
+                    )
+            }
+            .minOfOrNull { it.bounds[1] } ?: 870
+        val maxBubbleY = minOf(870, inputTopY - 8)
+        return nodes.any { n ->
+            if (n.bounds.size != 4 || n.flags.contains("editable")) return@any false
+            val isScrollableChatList = n.flags.contains("scrollable") &&
+                n.bounds[3] > 300 &&
+                (n.bounds[3] - n.bounds[1]) > 200
+            if (isScrollableChatList && n.canScroll.contains("fwd")) {
+                return@any true
+            }
+            if (n.bounds[1] < 148 || n.bounds[3] > maxBubbleY) return@any false
+            val box = VisibleTextBox(
+                text = n.text.trim(),
+                cls = n.cls,
+                bounds = n.bounds,
+                fromEditable = false,
+                res = n.res,
+                win = n.win,
+            )
+            isNewMessagePillBox(box) || isReturnToBottomPillBox(box)
+        }
+    }
+
+    internal fun hasAtBottomScrollableNodeProof(nodes: List<UiNodeSummary>): Boolean {
+        if (nodes.isEmpty() || hasNotAtBottomNodeEvidence(nodes)) return false
+        return nodes.any { n ->
+            n.bounds.size == 4 &&
+                n.flags.contains("scrollable") &&
+                !n.flags.contains("editable") &&
+                n.bounds[3] > 300 &&
+                (n.bounds[3] - n.bounds[1]) > 200 &&
+                n.canScroll.contains("back") &&
+                !n.canScroll.contains("fwd")
+        }
     }
 
     private fun isMergeableChatText(

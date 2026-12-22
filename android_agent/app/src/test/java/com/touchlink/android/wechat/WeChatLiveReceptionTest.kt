@@ -670,6 +670,12 @@ class WeChatLiveReceptionTest {
         assertTrue(upStep.messageZh.contains("补收"))
 
         val reEnter = chatScreen("周女士", initial, nowMs = 1_766_220_003_000L)
+        val unconfirmedReEnable = live.enable(reEnter, guard.onWindowObservation(reEnter), guard.getActiveVerifiedContact(reEnter.nowMs), true, true)
+        assertEquals(LiveReceptionStatus.PAUSED, unconfirmedReEnable.status)
+        assertEquals("HISTORY_BASELINE_SCROLL_REJECTED", unconfirmedReEnable.errorCode)
+        assertTrue(unconfirmedReEnable.awaitingBottomConfirm)
+        val confirmReEnter = live.confirmReturnedToLatestPosition(reEnter, guard.onWindowObservation(reEnter), guard.getActiveVerifiedContact(reEnter.nowMs), true)
+        assertEquals("", confirmReEnter.errorCode)
         assertEquals(
             LiveReceptionStatus.ACTIVE,
             live.enable(reEnter, guard.onWindowObservation(reEnter), guard.getActiveVerifiedContact(reEnter.nowMs), true, true).status
@@ -751,6 +757,10 @@ class WeChatLiveReceptionTest {
         assertTrue(upSameTailStep.messageZh.contains("重新核对"))
         assertTrue(upSameTailStep.messageZh.contains("补收"))
 
+        assertEquals(
+            "",
+            live.confirmReturnedToLatestPosition(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true).errorCode
+        )
         live.enable(enter, guard.onWindowObservation(enter), guard.getActiveVerifiedContact(enter.nowMs), true, true)
         val shiftedMiddleSameTail = listOf(
             node(7, text = "昨天", bounds = intArrayOf(430, 175, 570, 215)),
@@ -2751,6 +2761,10 @@ class WeChatLiveReceptionTest {
             node(6, text = "好的", bounds = intArrayOf(145, 560, 360, 620)),
         )
         val enterHist = chatScreen("李女士", historyWithRepeat, nowMs = 1_766_220_050_000L)
+        assertEquals(
+            "",
+            live.confirmReturnedToLatestPosition(enterHist, guard.onWindowObservation(enterHist), guard.getActiveVerifiedContact(enterHist.nowMs), true).errorCode,
+        )
         assertEquals(
             LiveReceptionStatus.ACTIVE,
             live.enable(enterHist, guard.onWindowObservation(enterHist), guard.getActiveVerifiedContact(enterHist.nowMs), true, true).status,

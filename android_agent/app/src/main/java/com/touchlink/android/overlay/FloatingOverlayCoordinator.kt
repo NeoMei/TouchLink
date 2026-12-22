@@ -7,6 +7,7 @@ data class FloatingOverlayRenderState(
     val running: Boolean,
     val showBackfillActions: Boolean,
     val liveActive: Boolean,
+    val awaitingBottomConfirm: Boolean = false,
 )
 
 class FloatingOverlayCoordinator {
@@ -15,6 +16,7 @@ class FloatingOverlayCoordinator {
         val subtitle: String,
         val showBackfillActions: Boolean,
         val liveActive: Boolean,
+        val awaitingBottomConfirm: Boolean = false,
     )
 
     private val lock = Any()
@@ -50,6 +52,7 @@ class FloatingOverlayCoordinator {
                 running = false,
                 showBackfillActions = rec.showBackfillActions,
                 liveActive = rec.liveActive,
+                awaitingBottomConfirm = rec.awaitingBottomConfirm,
             )
         }
         FloatingOverlayRenderState(
@@ -68,6 +71,7 @@ class FloatingOverlayCoordinator {
         showBackfillActions: Boolean,
         liveActive: Boolean,
         isShow: Boolean = false,
+        awaitingBottomConfirm: Boolean = false,
     ): FloatingOverlayRenderState? = synchronized(lock) {
         val displaySubtitle = formatReceptionSubtitle(subtitle)
         lastReceptionState = ReceptionOverlayState(
@@ -75,6 +79,7 @@ class FloatingOverlayCoordinator {
             subtitle = displaySubtitle,
             showBackfillActions = showBackfillActions,
             liveActive = liveActive,
+            awaitingBottomConfirm = awaitingBottomConfirm,
         )
         if (taskRunning) {
             return@synchronized null
@@ -86,6 +91,7 @@ class FloatingOverlayCoordinator {
             running = false,
             showBackfillActions = showBackfillActions,
             liveActive = liveActive,
+            awaitingBottomConfirm = awaitingBottomConfirm,
         )
     }
 
@@ -371,6 +377,8 @@ class FloatingOverlayCoordinator {
         private val BARE_CODE_HINTS = mapOf(
             "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN" to "气泡不清，调整后重试",
             "OCR_BUBBLE_BOUNDARY_UNCERTAIN" to "气泡边界不清，请重试",
+            "HISTORY_BASELINE_SCROLL_REJECTED" to "曾上翻历史，滑回底部后点「已到底」",
+            "CHAT_NOT_AT_BOTTOM" to "当前未到底部，滑回最新消息后重试",
             "CHAT_CONTACT_MISMATCH" to "非已核联系人私聊",
             "CHAT_CONTACT_CHANGED" to "聊天对象已切换，请重验",
             "LIVE_NOT_ACTIVE" to "请先开启实时接待",

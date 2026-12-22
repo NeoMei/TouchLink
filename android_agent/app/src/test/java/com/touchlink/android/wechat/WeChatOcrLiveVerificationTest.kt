@@ -370,19 +370,48 @@ class WeChatOcrLiveVerificationTest {
         assertTrue(ocrScrolledSameTail.messageZh.contains("重新核对"))
         assertTrue(ocrScrolledSameTail.messageZh.contains("补收"))
 
-        liveEngine.enableFromOcr(
-            ocrBlocks = listOf(
-                OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
-                OcrLineBlock("请问有现货吗？", intArrayOf(150, 230, 560, 290)),
-                OcrLineBlock("好的马上为您登记", intArrayOf(360, 320, 845, 380)),
-            ),
-            input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 30_000L),
+        val reEnableBlocks = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("请问有现货吗？", intArrayOf(150, 230, 560, 290)),
+            OcrLineBlock("好的马上为您登记", intArrayOf(360, 320, 845, 380)),
+        )
+        val reEnableInput = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 88, nowMs = 30_000L)
+        val reEnableRejected = liveEngine.enableFromOcr(
+            ocrBlocks = reEnableBlocks,
+            input = reEnableInput,
             guardDecision = engine.checkScreenshotAllowed(30_000L),
             contactSession = engine.getActiveVerifiedContact(30_000L),
             wsOnline = true,
             screenUnlocked = true,
             nowMs = 30_000L,
             explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, reEnableRejected.status)
+        assertEquals("HISTORY_BASELINE_SCROLL_REJECTED", reEnableRejected.errorCode)
+        assertEquals(0, reEnableRejected.newlyQueuedCount)
+        assertTrue(reEnableRejected.awaitingBottomConfirm)
+
+        val confirmReturn = liveEngine.confirmReturnedToLatestPosition(
+            input = reEnableInput.copy(nowMs = 30_200L),
+            guardDecision = engine.checkScreenshotAllowed(30_200L),
+            contactSession = engine.getActiveVerifiedContact(30_200L),
+            screenUnlocked = true,
+            ocrBlocks = reEnableBlocks,
+            nowMs = 30_200L,
+        )
+        assertEquals("", confirmReturn.errorCode)
+        assertEquals(
+            LiveReceptionStatus.ACTIVE,
+            liveEngine.enableFromOcr(
+                ocrBlocks = reEnableBlocks,
+                input = reEnableInput.copy(nowMs = 30_300L),
+                guardDecision = engine.checkScreenshotAllowed(30_300L),
+                contactSession = engine.getActiveVerifiedContact(30_300L),
+                wsOnline = true,
+                screenUnlocked = true,
+                nowMs = 30_300L,
+                explicitOneTimeUserConsent = true,
+            ).status,
         )
         val ocrAnchorLost = liveEngine.stepFromOcr(
             ocrBlocks = listOf(

@@ -808,6 +808,8 @@ class AgentForegroundService : Service() {
     private val reportedContactVerificationIds = LinkedHashSet<String>()
     private val verificationReportLock = Any()
     private lateinit var scopedVerifyCoordinator: ScopedCustomerVerificationCoordinator
+    @Volatile
+    private var pendingLiveBottomConfirmForOcr: Boolean = false
 
     private fun hasActiveMediaProjection(): Boolean =
         capture.isActive() || (::scopedVerifyCoordinator.isInitialized && scopedVerifyCoordinator.hasActiveCaptureSession())
@@ -1351,6 +1353,9 @@ class AgentForegroundService : Service() {
                 showVerificationReceipt("blocked", resolvedCode)
             }
             "live_baseline", "live_increment" -> {
+                if (ocrMode == "live_baseline") {
+                    pendingLiveBottomConfirmForOcr = false
+                }
                 if (com.touchlink.android.BuildConfig.DEBUG) {
                     val guardDiag = WeChatIsolationController.engine.formatLiveGuardDiagnostic()
                     if (guardDiag.isNotBlank()) {
@@ -1369,6 +1374,7 @@ class AgentForegroundService : Service() {
                     status = WeChatIsolationController.liveEngine.getStatus(),
                     errorCode = resolvedCode,
                     messageZh = formattedMsg,
+                    awaitingBottomConfirm = WeChatIsolationController.liveEngine.isAwaitingLatestBottomConfirm(),
                 )
                 AgentRuntime.setWechatLiveState(res)
                 reportLiveOverlay(res)
@@ -1391,6 +1397,9 @@ class AgentForegroundService : Service() {
         )
         val callbackSessionId = if (expectedConsentSessionId > 0L) expectedConsentSessionId else launchedConsentSessionId
         val isLiveOcrMode = ocrMode == "live_baseline" || ocrMode == "live_increment"
+        if (ocrMode != "live_baseline") {
+            pendingLiveBottomConfirmForOcr = false
+        }
         val supersededByNewerSession = WeChatIsolationController.engine.isOcrConsentSupersededByNewerSession(
             expectedFlowId = expectedFlowId,
             expectedVerificationEpoch = expectedEpoch,
@@ -1658,14 +1667,27 @@ class AgentForegroundService : Service() {
                     val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
                     val unlocked = svc.isDeviceInteractiveAndUnlocked()
                     val res = if (ocrMode == "live_baseline") {
-                        WeChatIsolationController.enableLiveReceptionFromOcr(
-                            ocrBlocks = blocks,
-                            windowInput = windowInput,
-                            guardDecision = guardDecision,
-                            wsOnline = wsOnline,
-                            screenUnlocked = unlocked,
-                            explicitOneTimeUserConsent = true,
-                        )
+                        val confirmReturn = pendingLiveBottomConfirmForOcr
+                        pendingLiveBottomConfirmForOcr = false
+                        if (confirmReturn) {
+                            WeChatIsolationController.confirmAndEnableLiveReceptionFromOcr(
+                                ocrBlocks = blocks,
+                                windowInput = windowInput,
+                                guardDecision = guardDecision,
+                                wsOnline = wsOnline,
+                                screenUnlocked = unlocked,
+                                explicitOneTimeUserConsent = true,
+                            )
+                        } else {
+                            WeChatIsolationController.enableLiveReceptionFromOcr(
+                                ocrBlocks = blocks,
+                                windowInput = windowInput,
+                                guardDecision = guardDecision,
+                                wsOnline = wsOnline,
+                                screenUnlocked = unlocked,
+                                explicitOneTimeUserConsent = true,
+                            )
+                        }
                     } else {
                         WeChatIsolationController.stepLiveReceptionFromOcr(
                             ocrBlocks = blocks,
@@ -2071,12 +2093,25 @@ class AgentForegroundService : Service() {
                 return@launch
             }
             val (windowInput, decision) = svc.captureRawWeChatTreeForUserBackfill()
+            val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
+            val unlocked = svc.isDeviceInteractiveAndUnlocked()
             if (com.touchlink.android.wechat.WeChatInAppAccountDetector.hasReadableUiNodes(windowInput.nodes)) {
+                if (WeChatIsolationController.liveEngine.isAwaitingLatestBottomConfirm()) {
+                    val confirmRes = WeChatIsolationController.confirmLiveReturnedToLatestPosition(
+                        windowInput = windowInput,
+                        guardDecision = decision,
+                        screenUnlocked = unlocked,
+                    )
+                    if (confirmRes.errorCode.isNotBlank()) {
+                        reportLiveOverlay(confirmRes)
+                        return@launch
+                    }
+                }
                 val res = WeChatIsolationController.enableLiveReception(
                     windowInput = windowInput,
                     guardDecision = decision,
-                    wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED,
-                    screenUnlocked = svc.isDeviceInteractiveAndUnlocked(),
+                    wsOnline = wsOnline,
+                    screenUnlocked = unlocked,
                 )
                 if (res.status == LiveReceptionStatus.ACTIVE && res.sessionToken > 0L) {
                     startLiveWatchLoop(res.sessionToken)
@@ -2084,8 +2119,6 @@ class AgentForegroundService : Service() {
                 reportLiveOverlay(res)
                 return@launch
             }
-            val unlocked = svc.isDeviceInteractiveAndUnlocked()
-            val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
             val contact = WeChatIsolationController.engine.getActiveVerifiedContact(windowInput.nowMs)
             val preCheckRes = when {
                 !unlocked -> com.touchlink.android.wechat.LiveReceptionStepResult(
@@ -2117,9 +2150,16 @@ class AgentForegroundService : Service() {
                 reportLiveOverlay(preCheckRes)
                 return@launch
             }
+            val confirmAttempt = WeChatIsolationController.liveEngine.isAwaitingLatestBottomConfirm()
+            pendingLiveBottomConfirmForOcr = confirmAttempt
             val waitMsg = com.touchlink.android.wechat.LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
-                messageZh = "请在弹窗同意单次本机识字，以建立当前私聊基线",
+                messageZh = if (confirmAttempt) {
+                    "请在弹窗同意单次本机识字，以核验已回到本私聊最新位置并建立基线"
+                } else {
+                    "请在弹窗同意单次本机识字，以建立当前私聊基线"
+                },
+                awaitingBottomConfirm = confirmAttempt,
             )
             AgentRuntime.setWechatLiveState(waitMsg)
             reportLiveOverlay(waitMsg)
@@ -2128,6 +2168,7 @@ class AgentForegroundService : Service() {
     }
 
     private fun disableLiveReceptionFromUser() {
+        pendingLiveBottomConfirmForOcr = false
         stopLiveWatchLoop()
         val res = WeChatIsolationController.disableLiveReception("已手动停止接待当前会话")
         if (WeChatIsolationController.isPrepareFlowActive()) {
@@ -2211,6 +2252,9 @@ class AgentForegroundService : Service() {
             subtitle = subtitleInput,
             showBackfillActions = true,
             liveActive = active,
+            awaitingBottomConfirm = res.awaitingBottomConfirm ||
+                res.errorCode == "HISTORY_BASELINE_SCROLL_REJECTED" ||
+                res.errorCode == "CHAT_NOT_AT_BOTTOM",
         ) ?: return
         mainHandler.post {
             applyOverlayRenderState(render)
@@ -2249,6 +2293,7 @@ class AgentForegroundService : Service() {
                 running = render.running,
                 showBackfillActions = render.showBackfillActions,
                 liveActive = render.liveActive,
+                awaitingBottomConfirm = render.awaitingBottomConfirm,
             )
         } else {
             floatingBall.update(
@@ -2257,6 +2302,7 @@ class AgentForegroundService : Service() {
                 running = render.running,
                 showBackfillActions = render.showBackfillActions,
                 liveActive = render.liveActive,
+                awaitingBottomConfirm = render.awaitingBottomConfirm,
             )
         }
     }
