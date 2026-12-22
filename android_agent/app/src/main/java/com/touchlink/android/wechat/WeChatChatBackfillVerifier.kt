@@ -193,6 +193,7 @@ data class AvatarSilhouetteProof(
             fullGridTextureClusterCount >= 10 &&
             (dominantDispersedProof == null ||
                 (!dominantDispersedProof.hasOverlayTextBannerOrFlatCard &&
+                    !dominantDispersedProof.hasAxisAlignedPeriodicPattern &&
                     dominantDispersedProof.hasSmoothMacroTexture()))
 
     internal fun hasOversizeNaturalTextureProofFields(): Boolean =
