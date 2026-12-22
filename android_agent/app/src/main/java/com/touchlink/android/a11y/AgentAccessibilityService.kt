@@ -992,6 +992,58 @@ class AgentAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastPassiveWeChatProbeMs: Long = 0L
 
+    @Volatile
+    private var programmaticSearchWindowId: Int = -1
+
+    @Volatile
+    private var programmaticSearchExpectedText: String = ""
+
+    @Volatile
+    private var programmaticSearchSetTextUntilMs: Long = 0L
+
+    @Volatile
+    private var programmaticSearchImeExitUntilMs: Long = 0L
+
+    private fun isTopSearchEditableNode(node: AccessibilityNodeInfo?): Boolean {
+        if (node == null || !node.isEditable) return false
+        val (_, screenH) = getScreenSize()
+        if (screenH <= 0) return false
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        val ny1 = (r.top.coerceIn(0, screenH) * 1000) / screenH
+        return ny1 <= 220
+    }
+
+    private fun isSelfTriggeredProgrammaticSearchEvent(
+        event: AccessibilityEvent,
+        now: Long,
+        isTextChanged: Boolean,
+    ): Boolean {
+        if (!WeChatIsolationController.isPrepareFlowActive()) return false
+        val withinSetText = now in 0L..programmaticSearchSetTextUntilMs
+        val withinImeExit = !isTextChanged && now in 0L..programmaticSearchImeExitUntilMs
+        if (!withinSetText && !withinImeExit) return false
+        if (programmaticSearchWindowId > 0 && event.windowId > 0 && event.windowId != programmaticSearchWindowId) {
+            return false
+        }
+        val decision = WeChatIsolationController.engine.checkScreenshotAllowed(now)
+        if (decision.source != WeChatWindowSource.PRIMARY_VERIFIED) return false
+        val src = event.source ?: return false
+        return try {
+            if (!isTopSearchEditableNode(src)) {
+                false
+            } else if (!isTextChanged) {
+                true
+            } else {
+                val curText = src.text?.toString()?.trim().orEmpty()
+                curText.isEmpty() || curText == programmaticSearchExpectedText.trim()
+            }
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { src.recycle() }
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -1286,7 +1338,9 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
                 lastEventTimeMs = now
-                if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
+                if (WeChatInAppAccountDetector.isWeChatPackage(pkg) &&
+                    !isSelfTriggeredProgrammaticSearchEvent(event, now, isTextChanged = true)
+                ) {
                     // Never read or log typed text in WeChat (especially clone B); only record timing signal.
                     WeChatIsolationController.engine.onWeChatInputActivity(nowMs = now, isEditable = true)
                 }
@@ -1304,7 +1358,9 @@ class AgentAccessibilityService : AccessibilityService() {
                             runCatching { src.recycle() }
                         }
                     }.getOrDefault(false)
-                    WeChatIsolationController.engine.onWeChatInputActivity(nowMs = now, isEditable = editableFocus)
+                    if (!editableFocus || !isSelfTriggeredProgrammaticSearchEvent(event, now, isTextChanged = false)) {
+                        WeChatIsolationController.engine.onWeChatInputActivity(nowMs = now, isEditable = editableFocus)
+                    }
                 }
                 recordActionEvent(now, "VIEW_FOCUSED")
             }
@@ -2883,6 +2939,10 @@ class AgentAccessibilityService : AccessibilityService() {
             if (!WeChatInAppAccountDetector.isWeChatPackage(targetPkg)) {
                 false
             } else {
+                if (allowSearchIme) {
+                    programmaticSearchWindowId = target.windowId
+                    programmaticSearchImeExitUntilMs = System.currentTimeMillis() + 700L
+                }
                 performClickUpTree(target)
             }
         } finally {
@@ -2940,6 +3000,9 @@ class AgentAccessibilityService : AccessibilityService() {
             if (target.isPassword || !target.isEditable || ny1 > 220 || !WeChatInAppAccountDetector.isWeChatPackage(targetPkg)) {
                 false
             } else {
+                programmaticSearchWindowId = target.windowId
+                programmaticSearchExpectedText = text
+                programmaticSearchSetTextUntilMs = System.currentTimeMillis() + 700L
                 target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                 val existing = target.text?.toString().orEmpty()

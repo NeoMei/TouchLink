@@ -110,6 +110,7 @@ object WeChatIsolationController {
         prepareFlowActive = active
         if (!active) {
             prepareResumeOnly = false
+            engine.revokePrepareWindowTransition()
         }
     }
 
@@ -117,6 +118,7 @@ object WeChatIsolationController {
         synchronized(managedLock) {
             prepareFlowActive = false
             prepareResumeOnly = false
+            engine.revokePrepareWindowTransition()
         }
         if (!succeeded) {
             liveEngine.clearSwitchCheckpoints()

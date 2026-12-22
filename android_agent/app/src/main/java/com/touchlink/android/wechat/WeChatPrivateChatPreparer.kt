@@ -195,6 +195,7 @@ class WeChatPrivateChatPreparer internal constructor(
         private val BACK_LABELS = setOf("返回", "Navigate up", "Back")
         private val MAIN_TABS = setOf("微信", "通讯录", "发现", "我")
         private val OTHER_MAIN_TAB_HEADERS = setOf("通讯录", "发现", "我", "Contacts", "Discover", "Me")
+        private val WECHAT_TAB_HEADER_REGEX = Regex("^(?:微信|WeChat)(?:\\s*[（(]\\s*\\d+\\s*[)）])?$", RegexOption.IGNORE_CASE)
         private val NON_CHAT_TAB_EXCLUSIVE_LANDMARKS = setOf(
             "新的朋友",
             "仅聊天的朋友",
@@ -207,27 +208,11 @@ class WeChatPrivateChatPreparer internal constructor(
             "摇一摇",
             "看一看",
             "搜一搜",
-            "服务",
-            "支付",
             "卡包",
             "表情",
             "设置",
-            "Services",
-            "Pay",
             "Settings",
         )
-        private val SEARCH_FORBIDDEN_SECTION_HEADERS = setOf(
-            "群聊",
-            "聊天记录",
-            "公众号",
-            "小程序",
-            "视频号",
-            "朋友圈",
-            "搜一搜",
-            "文章",
-        )
-        private val SEARCH_ALLOWED_SECTION_HEADERS = setOf("联系人", "最常使用", "Contacts")
-        private val SEARCH_ALL_SECTION_HEADERS = SEARCH_FORBIDDEN_SECTION_HEADERS + SEARCH_ALLOWED_SECTION_HEADERS
         private val CHAT_INFO_NON_CONTACT_LABELS = setOf(
             "返回",
             "Navigate up",
@@ -426,20 +411,50 @@ class WeChatPrivateChatPreparer internal constructor(
         anchoredWindowId: Int = -1,
     ): PreparePrivateChatResult {
         var currentObs: Pair<WindowObservationInput, GuardDecision>? = null
+        var currentWindowId = anchoredWindowId
+        var pendingWindowTransitionFrom = -1
+        var expectedListTransitionFromActivity = ""
         var onList = false
         var lastListSig: String? = null
         val visitedListSigs = HashSet<String>()
 
+        fun authorizeTransitionFrom(input: WindowObservationInput) {
+            val winId = input.windowId.takeIf { it > 0 } ?: currentWindowId
+            if (winId > 0) {
+                pendingWindowTransitionFrom = winId
+                controller.engine.authorizePrepareWindowTransition(winId)
+            }
+        }
+
+        fun revokeTransitionAndAnchor(input: WindowObservationInput) {
+            pendingWindowTransitionFrom = -1
+            controller.engine.revokePrepareWindowTransition()
+            if (input.windowId > 0) {
+                currentWindowId = input.windowId
+            }
+        }
+
         for (step in 0 until MAX_LIST_STEPS) {
+            val listTransitionFrom = pendingWindowTransitionFrom
             val gate = checkGuardAndObserve(
                 req = req,
                 allowSearchInputIme = false,
                 requireNoUserInput = true,
                 startStopSeq = startStopSeq,
-                expectedWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                allowWindowTransitionFrom = listTransitionFrom,
             )
             if (gate is GuardCheck.Fail) return fail(gate.errorCode)
             val (input, decision) = (gate as GuardCheck.Ok).let { it.input to it.decision }
+            if (listTransitionFrom > 0 && input.windowId > 0 && input.windowId != listTransitionFrom) {
+                val crossedOutOfChatWindow = expectedListTransitionFromActivity.contains("ChattingUI", ignoreCase = true) &&
+                    !input.activity.equals(expectedListTransitionFromActivity, ignoreCase = true)
+                if (!crossedOutOfChatWindow) {
+                    return fail("WINDOW_CONTEXT_CHANGED")
+                }
+            }
+            expectedListTransitionFromActivity = ""
+            revokeTransitionAndAnchor(input)
             currentObs = input to decision
             if (isChatListScreen(input.nodes)) {
                 onList = true
@@ -459,24 +474,21 @@ class WeChatPrivateChatPreparer internal constructor(
             val (clicked, clickErr) = verifiedClick(
                 req = req,
                 startStopSeq = startStopSeq,
-                anchoredWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                expectedPreActionSig = stepSig,
                 allowSearchInputIme = false,
                 requireNoUserInput = true,
                 userInputAfterMs = null,
                 clickFailedError = "RETURN_TO_LIST_FAILED",
             ) { freshInput ->
-                if (isChatListScreen(freshInput.nodes)) {
-                    ResolvedClick(errorCode = "__ALREADY_ON_LIST__")
-                } else {
-                    resolveReturnToListTarget(freshInput)
-                }
+                resolveReturnToListTarget(freshInput)
             }
             if (!clicked) {
-                if (clickErr == "__ALREADY_ON_LIST__") {
-                    onList = true
-                    break
-                }
                 return fail(clickErr)
+            }
+            if (input.activity.contains("ChattingUI", ignoreCase = true)) {
+                expectedListTransitionFromActivity = input.activity
+                authorizeTransitionFrom(input)
             }
             lastListSig = stepSig
             visitedListSigs.add(stepSig)
@@ -484,15 +496,26 @@ class WeChatPrivateChatPreparer internal constructor(
         }
 
         if (!onList) {
+            val listTransitionFrom = pendingWindowTransitionFrom
             val gate = checkGuardAndObserve(
                 req = req,
                 allowSearchInputIme = false,
                 requireNoUserInput = true,
                 startStopSeq = startStopSeq,
-                expectedWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                allowWindowTransitionFrom = listTransitionFrom,
             )
             if (gate is GuardCheck.Fail) return fail(gate.errorCode)
             val (input, decision) = (gate as GuardCheck.Ok).let { it.input to it.decision }
+            if (listTransitionFrom > 0 && input.windowId > 0 && input.windowId != listTransitionFrom) {
+                val crossedOutOfChatWindow = expectedListTransitionFromActivity.contains("ChattingUI", ignoreCase = true) &&
+                    !input.activity.equals(expectedListTransitionFromActivity, ignoreCase = true)
+                if (!crossedOutOfChatWindow) {
+                    return fail("WINDOW_CONTEXT_CHANGED")
+                }
+            }
+            expectedListTransitionFromActivity = ""
+            revokeTransitionAndAnchor(input)
             currentObs = input to decision
             if (!isChatListScreen(input.nodes)) {
                 return fail("RETURN_TO_LIST_FAILED")
@@ -501,10 +524,12 @@ class WeChatPrivateChatPreparer internal constructor(
 
         val listInput = currentObs!!.first
         if (!isSearchScreen(listInput.nodes)) {
+            val listSig = navigationProgressSignature(listInput, req.verifiedWechatId)
             val (clickedSearch, searchClickErr) = verifiedClick(
                 req = req,
                 startStopSeq = startStopSeq,
-                anchoredWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                expectedPreActionSig = listSig,
                 allowSearchInputIme = false,
                 requireNoUserInput = true,
                 userInputAfterMs = null,
@@ -519,6 +544,7 @@ class WeChatPrivateChatPreparer internal constructor(
                 }
             }
             if (!clickedSearch) return fail(searchClickErr)
+            authorizeTransitionFrom(listInput)
             host.waitSettled()
         }
 
@@ -527,20 +553,24 @@ class WeChatPrivateChatPreparer internal constructor(
             allowSearchInputIme = true,
             requireNoUserInput = false,
             startStopSeq = startStopSeq,
-            expectedWindowId = anchoredWindowId,
+            expectedWindowId = currentWindowId,
+            allowWindowTransitionFrom = pendingWindowTransitionFrom,
         )
         if (searchOpenGate is GuardCheck.Fail) return fail(searchOpenGate.errorCode)
         val searchInput = (searchOpenGate as GuardCheck.Ok).input
+        revokeTransitionAndAnchor(searchInput)
         if (!isSearchScreen(searchInput.nodes)) {
             return fail("SEARCH_INPUT_NOT_FOUND")
         }
         findSearchEditNode(searchInput.nodes)
             ?: return fail("SEARCH_INPUT_NOT_FOUND")
 
+        val searchScreenSig = navigationProgressSignature(searchInput, req.verifiedWechatId)
         val (setTextOk, setTextErr) = verifiedSetSearchText(
             req = req,
             startStopSeq = startStopSeq,
-            anchoredWindowId = anchoredWindowId,
+            expectedWindowId = currentWindowId,
+            expectedPreActionSig = searchScreenSig,
         )
         if (!setTextOk) return fail(setTextErr)
         host.waitSettled(minMs = 260L, quietMs = 220L, maxMs = 1000L)
@@ -548,16 +578,19 @@ class WeChatPrivateChatPreparer internal constructor(
         var searchExitInputAtMs = controller.engine.lastWeChatInputTimestampMs()
         var clickedMatch = false
         var lastMismatch = false
+        var searchExitFromInput: WindowObservationInput? = null
         for (poll in 0 until MAX_SEARCH_POLLS) {
             val pollGate = checkGuardAndObserve(
                 req = req,
                 allowSearchInputIme = true,
                 requireNoUserInput = false,
                 startStopSeq = startStopSeq,
-                expectedWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                allowWindowTransitionFrom = -1,
             )
             if (pollGate is GuardCheck.Fail) return fail(pollGate.errorCode)
-            val nodes = (pollGate as GuardCheck.Ok).input.nodes
+            val pollInput = (pollGate as GuardCheck.Ok).input
+            val nodes = pollInput.nodes
             if (!isSearchScreen(nodes)) {
                 return fail("WINDOW_CONTEXT_CHANGED")
             }
@@ -586,10 +619,12 @@ class WeChatPrivateChatPreparer internal constructor(
                 return fail(rowCheck.errorCode)
             }
 
+            val rowStepSig = navigationProgressSignature(pollInput, req.verifiedWechatId)
             val (clickedRow, rowClickErr) = verifiedClick(
                 req = req,
                 startStopSeq = startStopSeq,
-                anchoredWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                expectedPreActionSig = rowStepSig,
                 allowSearchInputIme = true,
                 requireNoUserInput = false,
                 userInputAfterMs = null,
@@ -615,7 +650,9 @@ class WeChatPrivateChatPreparer internal constructor(
                 }
             }
             if (!clickedRow) return fail(rowClickErr)
+            searchExitFromInput = pollInput
             searchExitInputAtMs = maxOf(searchExitInputAtMs, controller.engine.lastWeChatInputTimestampMs())
+            authorizeTransitionFrom(pollInput)
             host.waitSettled()
             clickedMatch = true
             break
@@ -625,23 +662,49 @@ class WeChatPrivateChatPreparer internal constructor(
         }
 
         var enteredChatInput: WindowObservationInput? = null
+        val searchFromWindowId = searchExitFromInput?.windowId?.takeIf { it > 0 } ?: currentWindowId
         for (poll in 0 until MAX_ENTER_CHAT_POLLS) {
             val chatGate = checkGuardAndObserve(
                 req = req,
-                allowSearchInputIme = false,
+                allowSearchInputIme = true,
                 requireNoUserInput = false,
                 startStopSeq = startStopSeq,
-                expectedWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                allowWindowTransitionFrom = pendingWindowTransitionFrom,
                 userInputAfterMs = searchExitInputAtMs,
             )
             if (chatGate is GuardCheck.Fail) return fail(chatGate.errorCode)
             val input = (chatGate as GuardCheck.Ok).input
+            if (input.windowId > 0 && input.windowId != searchFromWindowId) {
+                revokeTransitionAndAnchor(input)
+            }
+            if (isSearchScreen(input.nodes)) {
+                val curEdit = findSearchEditNode(input.nodes)
+                val curQ = curEdit?.text?.trim().orEmpty()
+                if (curEdit != null &&
+                    curQ.isNotEmpty() &&
+                    curEdit.flags.none { it.equals("showing_hint", ignoreCase = true) } &&
+                    curQ != req.stableContactId
+                ) {
+                    return fail("USER_INPUT_ACTIVE")
+                }
+                if (poll < MAX_ENTER_CHAT_POLLS - 1) {
+                    host.waitSettled()
+                    continue
+                }
+                return fail("NOT_IN_PRIVATE_CHAT")
+            }
+            val focusedNonSearch = input.hasFocusedEditable || input.nodes.any { isEditableNode(it) && it.flags.contains("focused") }
+            if (input.imeVisible || focusedNonSearch) {
+                return fail("USER_INPUT_ACTIVE")
+            }
             val chatAnchor = WeChatInAppAccountDetector.detectPrivateChatState(input.pkg, input.activity, input.nodes)
             if (chatAnchor.isGroup) return fail("GROUP_CHAT_FORBIDDEN")
             if (chatAnchor.isPrivateChat) {
                 if (!WeChatInAppAccountDetector.titlesMatch(chatAnchor.chatTitle, req.displayName)) {
                     return fail("CHAT_TITLE_MISMATCH")
                 }
+                revokeTransitionAndAnchor(input)
                 enteredChatInput = input
                 break
             }
@@ -674,11 +737,13 @@ class WeChatPrivateChatPreparer internal constructor(
                 allowSearchInputIme = false,
                 requireNoUserInput = false,
                 startStopSeq = startStopSeq,
-                expectedWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                allowWindowTransitionFrom = pendingWindowTransitionFrom,
                 userInputAfterMs = searchExitInputAtMs,
             )
             if (profGate is GuardCheck.Fail) return fail(profGate.errorCode)
             val input = (profGate as GuardCheck.Ok).input
+            revokeTransitionAndAnchor(input)
             val profCheck = WeChatInAppAccountDetector.detectContactProfilePage(
                 pkg = input.pkg,
                 activity = input.activity,
@@ -713,7 +778,8 @@ class WeChatPrivateChatPreparer internal constructor(
             val (clickedProfileEntry, profClickErr) = verifiedClick(
                 req = req,
                 startStopSeq = startStopSeq,
-                anchoredWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                expectedPreActionSig = stepSig,
                 allowSearchInputIme = false,
                 requireNoUserInput = false,
                 userInputAfterMs = searchExitInputAtMs,
@@ -726,27 +792,15 @@ class WeChatPrivateChatPreparer internal constructor(
                     ownWechatId = req.verifiedWechatId,
                 )
                 if (freshProf.found) {
-                    ResolvedClick(errorCode = "__ALREADY_ON_PROFILE__")
+                    ResolvedClick(errorCode = "WINDOW_CONTEXT_CHANGED")
                 } else {
                     resolveProfileNavigationTarget(freshInput, req)
                 }
             }
             if (!clickedProfileEntry) {
-                if (profClickErr == "__ALREADY_ON_PROFILE__") {
-                    val recheck = checkGuardAndObserve(
-                        req = req,
-                        allowSearchInputIme = false,
-                        requireNoUserInput = false,
-                        startStopSeq = startStopSeq,
-                        expectedWindowId = anchoredWindowId,
-                        userInputAfterMs = searchExitInputAtMs,
-                    )
-                    if (recheck is GuardCheck.Fail) return fail(recheck.errorCode)
-                    profileInput = (recheck as GuardCheck.Ok).input
-                    break
-                }
                 return fail(profClickErr)
             }
+            authorizeTransitionFrom(input)
             lastProfileNavSig = stepSig
             visitedProfileSigs.add(stepSig)
             host.waitSettled()
@@ -822,7 +876,8 @@ class WeChatPrivateChatPreparer internal constructor(
                 allowSearchInputIme = false,
                 requireNoUserInput = false,
                 startStopSeq = startStopSeq,
-                expectedWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                allowWindowTransitionFrom = pendingWindowTransitionFrom,
                 userInputAfterMs = searchExitInputAtMs,
             )
             if (retGate is GuardCheck.Fail) {
@@ -830,6 +885,7 @@ class WeChatPrivateChatPreparer internal constructor(
                 return fail(retGate.errorCode)
             }
             val (input, decision) = (retGate as GuardCheck.Ok).let { it.input to it.decision }
+            revokeTransitionAndAnchor(input)
             val retChat = WeChatInAppAccountDetector.detectPrivateChatState(input.pkg, input.activity, input.nodes)
             if (retChat.isGroup) {
                 controller.clearContactVerificationForPrepare()
@@ -859,7 +915,8 @@ class WeChatPrivateChatPreparer internal constructor(
             val (clickedReturn, retClickErr) = verifiedClick(
                 req = req,
                 startStopSeq = startStopSeq,
-                anchoredWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                expectedPreActionSig = stepSig,
                 allowSearchInputIme = false,
                 requireNoUserInput = false,
                 userInputAfterMs = searchExitInputAtMs,
@@ -872,37 +929,15 @@ class WeChatPrivateChatPreparer internal constructor(
                 )
                 when {
                     freshChat.isGroup -> ResolvedClick(errorCode = "GROUP_CHAT_FORBIDDEN")
-                    freshChat.isPrivateChat -> ResolvedClick(
-                        errorCode = if (WeChatInAppAccountDetector.titlesMatch(freshChat.chatTitle, req.displayName)) {
-                            "__ALREADY_IN_TARGET_CHAT__"
-                        } else {
-                            "CHAT_TITLE_MISMATCH"
-                        }
-                    )
+                    freshChat.isPrivateChat -> ResolvedClick(errorCode = "WINDOW_CONTEXT_CHANGED")
                     else -> resolveReturnToPrivateChatTarget(freshInput, req)
                 }
             }
             if (!clickedReturn) {
-                if (retClickErr == "__ALREADY_IN_TARGET_CHAT__") {
-                    val recheck = checkGuardAndObserve(
-                        req = req,
-                        allowSearchInputIme = false,
-                        requireNoUserInput = false,
-                        startStopSeq = startStopSeq,
-                        expectedWindowId = anchoredWindowId,
-                        userInputAfterMs = searchExitInputAtMs,
-                    )
-                    if (recheck is GuardCheck.Fail) {
-                        controller.clearContactVerificationForPrepare()
-                        return fail(recheck.errorCode)
-                    }
-                    val okRecheck = recheck as GuardCheck.Ok
-                    returnedChat = okRecheck.input to okRecheck.decision
-                    break
-                }
                 controller.clearContactVerificationForPrepare()
                 return fail(retClickErr)
             }
+            authorizeTransitionFrom(input)
             lastReturnChatSig = stepSig
             visitedReturnChatSigs.add(stepSig)
             host.waitSettled()
@@ -913,7 +948,8 @@ class WeChatPrivateChatPreparer internal constructor(
                 allowSearchInputIme = false,
                 requireNoUserInput = false,
                 startStopSeq = startStopSeq,
-                expectedWindowId = anchoredWindowId,
+                expectedWindowId = currentWindowId,
+                allowWindowTransitionFrom = pendingWindowTransitionFrom,
                 userInputAfterMs = searchExitInputAtMs,
             )
             if (retGate is GuardCheck.Fail) {
@@ -921,6 +957,7 @@ class WeChatPrivateChatPreparer internal constructor(
                 return fail(retGate.errorCode)
             }
             val (input, decision) = (retGate as GuardCheck.Ok).let { it.input to it.decision }
+            revokeTransitionAndAnchor(input)
             val retChat = WeChatInAppAccountDetector.detectPrivateChatState(input.pkg, input.activity, input.nodes)
             if (!retChat.isPrivateChat || retChat.isGroup) {
                 controller.clearContactVerificationForPrepare()
@@ -986,26 +1023,36 @@ class WeChatPrivateChatPreparer internal constructor(
     private suspend fun verifiedClick(
         req: PreparePrivateChatRequest,
         startStopSeq: Long,
-        anchoredWindowId: Int,
+        expectedWindowId: Int,
+        expectedPreActionSig: String,
         allowSearchInputIme: Boolean,
         requireNoUserInput: Boolean,
         userInputAfterMs: Long?,
         clickFailedError: String,
         resolveTarget: (WindowObservationInput) -> ResolvedClick,
     ): Pair<Boolean, String> {
+        controller.engine.revokePrepareWindowTransition()
         val gate = checkGuardAndObserve(
             req = req,
             allowSearchInputIme = allowSearchInputIme,
             requireNoUserInput = requireNoUserInput,
             startStopSeq = startStopSeq,
-            expectedWindowId = anchoredWindowId,
+            expectedWindowId = expectedWindowId,
+            allowWindowTransitionFrom = -1,
             userInputAfterMs = userInputAfterMs,
         )
         if (gate is GuardCheck.Fail) return false to gate.errorCode
         val freshInput = (gate as GuardCheck.Ok).input
         val resolved = resolveTarget(freshInput)
         val target = resolved.node
-            ?: return false to resolved.errorCode.ifBlank { clickFailedError }
+        if (target == null) {
+            val err = resolved.errorCode.ifBlank { clickFailedError }
+            return false to err
+        }
+        val freshSig = navigationProgressSignature(freshInput, req.verifiedWechatId)
+        if (expectedPreActionSig.isNotBlank() && freshSig != expectedPreActionSig) {
+            return false to "WINDOW_CONTEXT_CHANGED"
+        }
         if (isChatSendButton(target)) {
             return false to clickFailedError
         }
@@ -1016,19 +1063,27 @@ class WeChatPrivateChatPreparer internal constructor(
     private suspend fun verifiedSetSearchText(
         req: PreparePrivateChatRequest,
         startStopSeq: Long,
-        anchoredWindowId: Int,
+        expectedWindowId: Int,
+        expectedPreActionSig: String,
     ): Pair<Boolean, String> {
+        controller.engine.revokePrepareWindowTransition()
         val gate = checkGuardAndObserve(
             req = req,
             allowSearchInputIme = true,
             requireNoUserInput = false,
             startStopSeq = startStopSeq,
-            expectedWindowId = anchoredWindowId,
+            expectedWindowId = expectedWindowId,
+            allowWindowTransitionFrom = -1,
         )
         if (gate is GuardCheck.Fail) return false to gate.errorCode
         val freshInput = (gate as GuardCheck.Ok).input
         if (!isSearchScreen(freshInput.nodes)) {
             return false to "SEARCH_INPUT_NOT_FOUND"
+        }
+        if (expectedPreActionSig.isNotBlank() &&
+            navigationProgressSignature(freshInput, req.verifiedWechatId) != expectedPreActionSig
+        ) {
+            return false to "WINDOW_CONTEXT_CHANGED"
         }
         val freshSearchEdit = findSearchEditNode(freshInput.nodes)
             ?: return false to "SEARCH_INPUT_NOT_FOUND"
@@ -1059,35 +1114,30 @@ class WeChatPrivateChatPreparer internal constructor(
         nodes: List<UiNodeSummary>,
         req: PreparePrivateChatRequest,
     ): ResolvedClick {
-        val sr = WeChatInAppAccountDetector.detectSearchResultForWechatId(nodes, req.stableContactId)
+        val strict = WeChatInAppAccountDetector.resolveStrictContactSearchRow(nodes, req.stableContactId)
         val dup = WeChatInAppAccountDetector.detectDuplicateContacts(nodes, req.displayName)
-        if (sr.ambiguous || dup.ambiguous) {
+        if (strict.ambiguous || dup.ambiguous) {
             return ResolvedClick(errorCode = "AMBIGUOUS_CONTACT_NAME")
         }
-        if (sr.matchedWechatId != req.stableContactId) {
-            return ResolvedClick(errorCode = "__NO_MATCH_YET__")
-        }
-        if (WeChatInAppAccountDetector.isGroupChatTitle(sr.matchedName)) {
+        if (strict.blockedErrorCode == "GROUP_CHAT_FORBIDDEN") {
             return ResolvedClick(errorCode = "GROUP_CHAT_FORBIDDEN")
         }
-        if (sr.matchedName.isBlank() ||
-            !WeChatInAppAccountDetector.titlesMatch(sr.matchedName, req.displayName) ||
+        if (strict.blockedErrorCode.isNotEmpty()) {
+            return ResolvedClick(errorCode = strict.blockedErrorCode)
+        }
+        if (strict.matchedWechatId != req.stableContactId || strict.titleNode == null) {
+            return ResolvedClick(errorCode = "__NO_MATCH_YET__")
+        }
+        if (WeChatInAppAccountDetector.isGroupChatTitle(strict.matchedName)) {
+            return ResolvedClick(errorCode = "GROUP_CHAT_FORBIDDEN")
+        }
+        if (strict.matchedName.isBlank() ||
+            !WeChatInAppAccountDetector.titlesMatch(strict.matchedName, req.displayName) ||
             dup.matchCount > 1
         ) {
             return ResolvedClick(errorCode = "CONTACT_TITLE_MISMATCH")
         }
-        val idNode = findUniqueMatchedWechatIdNode(nodes, req.stableContactId)
-            ?: return ResolvedClick(errorCode = "SEARCH_ROW_NOT_FOUND")
-        val sectionHeader = findNearestSectionHeaderAbove(nodes, idNode.bounds[1])
-        if (sectionHeader == "群聊") {
-            return ResolvedClick(errorCode = "GROUP_CHAT_FORBIDDEN")
-        }
-        if (sectionHeader != null && sectionHeader in SEARCH_FORBIDDEN_SECTION_HEADERS) {
-            return ResolvedClick(errorCode = "SEARCH_ROW_NOT_FOUND")
-        }
-        val rowNode = findMatchedSearchRowNode(nodes, sr.matchedName, req.stableContactId)
-            ?: return ResolvedClick(errorCode = "SEARCH_ROW_NOT_FOUND")
-        return ResolvedClick(node = rowNode)
+        return ResolvedClick(node = strict.titleNode)
     }
 
     private fun resolveProfileNavigationTarget(
@@ -1111,11 +1161,11 @@ class WeChatPrivateChatPreparer internal constructor(
             if (hasGroupChatInfoMarkers(input.nodes)) {
                 return ResolvedClick(errorCode = "GROUP_CHAT_FORBIDDEN")
             }
-            val matches = findChatInfoContactNodes(input.nodes, req.displayName)
-            if (matches.size > 1) {
+            val clusters = clusterChatInfoContactTiles(findChatInfoContactNodes(input.nodes, req.displayName))
+            if (clusters.size > 1) {
                 return ResolvedClick(errorCode = "AMBIGUOUS_CONTACT_NAME")
             }
-            val contactNode = matches.singleOrNull()
+            val contactNode = clusters.singleOrNull()
                 ?: return ResolvedClick(errorCode = "PROFILE_ENTRY_NOT_FOUND")
             return ResolvedClick(node = contactNode)
         }
@@ -1217,6 +1267,7 @@ class WeChatPrivateChatPreparer internal constructor(
         requireActiveLive: Boolean = false,
         startStopSeq: Long = controller.currentManualStopSeq(),
         expectedWindowId: Int = -1,
+        allowWindowTransitionFrom: Int = -1,
         userInputAfterMs: Long? = null,
     ): GuardCheck {
         checkIdentityAndStopFlags(req, startStopSeq)?.let { return GuardCheck.Fail(it) }
@@ -1260,11 +1311,18 @@ class WeChatPrivateChatPreparer internal constructor(
         if (input.visibleWindows.any { !WeChatInAppAccountDetector.isWeChatPackage(it.pkg) }) {
             return GuardCheck.Fail("NOT_IN_WECHAT")
         }
-        if (expectedWindowId > 0 &&
+        val windowChanged = expectedWindowId > 0 &&
             ((input.windowId > 0 && input.windowId != expectedWindowId) ||
                 input.visibleWindows.any { it.windowId > 0 && it.windowId != expectedWindowId })
-        ) {
-            return GuardCheck.Fail("WINDOW_CONTEXT_CHANGED")
+        if (windowChanged) {
+            val allowedTransition = allowWindowTransitionFrom > 0 &&
+                expectedWindowId == allowWindowTransitionFrom &&
+                input.windowId > 0 &&
+                input.visibleWindows.size == 1 &&
+                input.visibleWindows.single().let { w -> w.windowId <= 0 || w.windowId == input.windowId }
+            if (!allowedTransition) {
+                return GuardCheck.Fail("WINDOW_CONTEXT_CHANGED")
+            }
         }
         if (decision.source == WeChatWindowSource.CLONE_B ||
             input.osWindowUserMatchPrimary == false ||
@@ -1382,6 +1440,24 @@ class WeChatPrivateChatPreparer internal constructor(
         }
     }
 
+    private fun hasWeChatTabTopHeader(nodes: List<UiNodeSummary>): Boolean {
+        return nodes.any { n ->
+            if (n.bounds.size != 4 || n.bounds[1] > 170 || isEditableNode(n)) return@any false
+            val t = n.text.trim()
+            val d = n.desc.trim()
+            WECHAT_TAB_HEADER_REGEX.matches(t) || WECHAT_TAB_HEADER_REGEX.matches(d)
+        }
+    }
+
+    private fun hasMeTabWechatIdLine(nodes: List<UiNodeSummary>): Boolean {
+        return nodes.any { n ->
+            n.bounds.size == 4 &&
+                n.bounds[1] in 140..855 &&
+                !isEditableNode(n) &&
+                WECHAT_ID_LINE_REGEX.matchEntire(n.text.trim().ifEmpty { n.desc.trim() }) != null
+        }
+    }
+
     private fun hasNonChatMainTabLandmarks(nodes: List<UiNodeSummary>): Boolean {
         val hits = nodes.count { n ->
             n.bounds.size == 4 &&
@@ -1400,19 +1476,15 @@ class WeChatPrivateChatPreparer internal constructor(
     }
 
     private fun isChatListScreen(nodes: List<UiNodeSummary>): Boolean {
-        return hasBottomTabs(nodes) &&
-            !isSearchScreen(nodes) &&
-            !hasOtherTabTopHeader(nodes) &&
-            !hasNonChatMainTabLandmarks(nodes) &&
-            findSearchTriggerNode(nodes) != null
+        if (!hasBottomTabs(nodes) || isSearchScreen(nodes)) return false
+        if (hasOtherTabTopHeader(nodes) || hasMeTabWechatIdLine(nodes)) return false
+        if (findSearchTriggerNode(nodes) == null) return false
+        if (hasWeChatTabTopHeader(nodes)) return true
+        return !hasNonChatMainTabLandmarks(nodes)
     }
 
-    private fun isSearchScreen(nodes: List<UiNodeSummary>): Boolean {
-        return nodes.any { n ->
-            (isEditableNode(n) && n.bounds.size == 4 && n.bounds[1] <= 220) ||
-                n.text.trim() in setOf("联系人", "最常使用", "聊天记录")
-        }
-    }
+    private fun isSearchScreen(nodes: List<UiNodeSummary>): Boolean =
+        WeChatInAppAccountDetector.isSearchScreenNodes(nodes)
 
     private fun findBottomWeChatTab(nodes: List<UiNodeSummary>): UiNodeSummary? {
         val candidates = nodes.filter { n ->
@@ -1450,67 +1522,8 @@ class WeChatPrivateChatPreparer internal constructor(
         return candidates.firstOrNull { it.flags.contains("clickable") } ?: candidates.firstOrNull()
     }
 
-    private fun findSearchEditNode(nodes: List<UiNodeSummary>): UiNodeSummary? {
-        return nodes.firstOrNull { n ->
-            n.bounds.size == 4 &&
-                n.bounds[1] <= 220 &&
-                isEditableNode(n)
-        }
-    }
-
-    private fun findUniqueMatchedWechatIdNode(
-        nodes: List<UiNodeSummary>,
-        targetWechatId: String,
-    ): UiNodeSummary? {
-        val matches = nodes.filter { n ->
-            if (n.bounds.size != 4 || isEditableNode(n)) return@filter false
-            if (n.bounds[1] <= 140 || n.bounds[3] >= 900) return@filter false
-            val candidate = n.text.trim().ifEmpty { n.desc.trim() }
-            val m = WECHAT_ID_LINE_REGEX.matchEntire(candidate) ?: return@filter false
-            m.groupValues[1].trim() == targetWechatId
-        }
-        return matches.singleOrNull()
-    }
-
-    private fun findNearestSectionHeaderAbove(nodes: List<UiNodeSummary>, rowTopY: Int): String? {
-        return nodes
-            .filter { n ->
-                if (n.bounds.size != 4 || isEditableNode(n)) return@filter false
-                if (n.bounds[1] <= 120 || n.bounds[3] > rowTopY) return@filter false
-                val label = n.text.trim().ifEmpty { n.desc.trim() }
-                label in SEARCH_ALL_SECTION_HEADERS
-            }
-            .maxByOrNull { it.bounds[3] }
-            ?.let { it.text.trim().ifEmpty { it.desc.trim() } }
-    }
-
-    private fun findMatchedSearchRowNode(
-        nodes: List<UiNodeSummary>,
-        matchedName: String,
-        targetWechatId: String,
-    ): UiNodeSummary? {
-        val idNode = findUniqueMatchedWechatIdNode(nodes, targetWechatId) ?: return null
-        val idCy = (idNode.bounds[1] + idNode.bounds[3]) / 2
-        val titleCandidates = nodes.filter { n ->
-            if (n.bounds.size != 4 || isEditableNode(n)) return@filter false
-            if (n.bounds[1] <= 140 || n.bounds[3] >= 900) return@filter false
-            if (n === idNode) return@filter false
-            val cy = (n.bounds[1] + n.bounds[3]) / 2
-            abs(cy - idCy) <= 95 &&
-                (WeChatInAppAccountDetector.titlesMatch(n.text, matchedName) ||
-                    WeChatInAppAccountDetector.titlesMatch(n.desc, matchedName))
-        }
-        if (titleCandidates.isEmpty()) return null
-        val distinctYs = mutableListOf<Int>()
-        for (c in titleCandidates) {
-            val cy = (c.bounds[1] + c.bounds[3]) / 2
-            if (distinctYs.none { abs(it - cy) <= 22 }) {
-                distinctYs.add(cy)
-            }
-        }
-        if (distinctYs.size > 1) return null
-        return titleCandidates.firstOrNull { it.flags.contains("clickable") } ?: titleCandidates.first()
-    }
+    private fun findSearchEditNode(nodes: List<UiNodeSummary>): UiNodeSummary? =
+        WeChatInAppAccountDetector.findSearchEditNode(nodes)
 
     private fun findPeerAvatarNode(nodes: List<UiNodeSummary>, displayName: String): UiNodeSummary? {
         return nodes.firstOrNull { n ->
@@ -1565,6 +1578,51 @@ class WeChatPrivateChatPreparer internal constructor(
                 (WeChatInAppAccountDetector.titlesMatch(label, displayName) ||
                     WeChatInAppAccountDetector.titlesMatch(label.removeSuffix("头像"), displayName))
         }
+    }
+
+    private fun isChatInfoAvatarNode(node: UiNodeSummary): Boolean =
+        node.cls.contains("Image", ignoreCase = true) ||
+            node.desc.trim().endsWith("头像") ||
+            (node.text.isBlank() && node.desc.isNotBlank())
+
+    private fun isSameChatInfoContactTile(a: UiNodeSummary, b: UiNodeSummary): Boolean {
+        if (a.bounds.size != 4 || b.bounds.size != 4) return false
+        val containsOther =
+            (a.bounds[0] <= b.bounds[0] && a.bounds[1] <= b.bounds[1] && a.bounds[2] >= b.bounds[2] && a.bounds[3] >= b.bounds[3]) ||
+                (b.bounds[0] <= a.bounds[0] && b.bounds[1] <= a.bounds[1] && b.bounds[2] >= a.bounds[2] && b.bounds[3] >= a.bounds[3])
+        val avatarPair = isChatInfoAvatarNode(a) != isChatInfoAvatarNode(b)
+        if (!containsOther && !avatarPair) return false
+        val xOverlap = minOf(a.bounds[2], b.bounds[2]) - maxOf(a.bounds[0], b.bounds[0])
+        val cxA = (a.bounds[0] + a.bounds[2]) / 2
+        val cxB = (b.bounds[0] + b.bounds[2]) / 2
+        if (xOverlap <= 0 && abs(cxA - cxB) > 60) return false
+        val vGap = maxOf(a.bounds[1], b.bounds[1]) - minOf(a.bounds[3], b.bounds[3])
+        return vGap <= 80
+    }
+
+    private fun clusterChatInfoContactTiles(matches: List<UiNodeSummary>): List<UiNodeSummary> {
+        if (matches.size <= 1) return matches
+        val visited = BooleanArray(matches.size)
+        val reps = mutableListOf<UiNodeSummary>()
+        for (i in matches.indices) {
+            if (visited[i]) continue
+            val queue = ArrayDeque<Int>()
+            val cluster = mutableListOf<UiNodeSummary>()
+            visited[i] = true
+            queue.addLast(i)
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                cluster.add(matches[cur])
+                for (j in matches.indices) {
+                    if (!visited[j] && isSameChatInfoContactTile(matches[cur], matches[j])) {
+                        visited[j] = true
+                        queue.addLast(j)
+                    }
+                }
+            }
+            reps.add(cluster.firstOrNull { it.flags.contains("clickable") } ?: cluster.first())
+        }
+        return reps
     }
 
     private fun findProfileSendMessageButton(nodes: List<UiNodeSummary>): UiNodeSummary? {
