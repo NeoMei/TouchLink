@@ -5089,22 +5089,24 @@ class WeChatConsentProgressTest {
                 assertTrue(timingDiag, timingDiag.contains("timeout_phase=NONE"))
             }
 
-            // 2. Negative: Missing bridge (own_reg=false), missing system selector (sys_cnt=0),
+            // 2. Negative: Missing bridge (own_reg=false) or missing system selector (sys_cnt=0) cannot sample at all;
             //    permissionOnly (single MediaProjectionPermissionActivity), twoPrompts (two permission prompts),
-            //    and fuzzy Dialog title MUST NOT hold vis=0 past 1500ms; they fall back to short 1500ms protection.
+            //    and fuzzy Dialog title CAN briefly recheck within 1500ms, but empty vis=0 MUST NOT clear timer
+            //    or enter extended wait and MUST expire strictly after 1500ms!
             data class MissingSelectorCase(
                 val label: String,
                 val withBridge: Boolean,
                 val sysWindowCount: Int,
                 val useRealAppSelector: Boolean,
                 val secondPromptActivity: String = "MediaProjectionPermissionActivity",
+                val expectShortRecheckSampling: Boolean,
             )
             val missingSelectorCases = listOf(
-                MissingSelectorCase("no_bridge", withBridge = false, sysWindowCount = 2, useRealAppSelector = true),
-                MissingSelectorCase("no_sys", withBridge = true, sysWindowCount = 0, useRealAppSelector = false),
-                MissingSelectorCase("permissionOnly", withBridge = true, sysWindowCount = 1, useRealAppSelector = false),
-                MissingSelectorCase("twoPrompts", withBridge = true, sysWindowCount = 2, useRealAppSelector = false, secondPromptActivity = "MediaProjectionPermissionActivity"),
-                MissingSelectorCase("dialogTitleOnly", withBridge = true, sysWindowCount = 2, useRealAppSelector = false, secondPromptActivity = "android.app.Dialog"),
+                MissingSelectorCase("no_bridge", withBridge = false, sysWindowCount = 2, useRealAppSelector = true, expectShortRecheckSampling = false),
+                MissingSelectorCase("no_sys", withBridge = true, sysWindowCount = 0, useRealAppSelector = false, expectShortRecheckSampling = false),
+                MissingSelectorCase("permissionOnly", withBridge = true, sysWindowCount = 1, useRealAppSelector = false, expectShortRecheckSampling = true),
+                MissingSelectorCase("twoPrompts", withBridge = true, sysWindowCount = 2, useRealAppSelector = false, secondPromptActivity = "MediaProjectionPermissionActivity", expectShortRecheckSampling = true),
+                MissingSelectorCase("dialogTitleOnly", withBridge = true, sysWindowCount = 2, useRealAppSelector = false, secondPromptActivity = "android.app.Dialog", expectShortRecheckSampling = true),
             )
             missingSelectorCases.forEachIndexed { idx, c ->
                 val baseMs = 1_300_000L + idx * 50_000L
@@ -5124,8 +5126,9 @@ class WeChatConsentProgressTest {
                     clockMs = { baseMs + 700L },
                     expectedConsentSessionId = sid,
                 )
-                assertFalse("${c.label} must not be eligible for extended selector wait", res.eligible)
-                // Direct engine check also must NOT convert missing-selector empty scene into extended wait
+                assertEquals("${c.label} short-recheck eligibility", c.expectShortRecheckSampling, res.eligible)
+                assertFalse("${c.label} must not enter system wait on empty", res.clearedToSystemWait)
+                assertFalse("${c.label} must not enter primary return on empty", res.clearedToPrimaryReturn)
                 val directRes = g.confirmLivePreResultWaitingWindowIfMatching(
                     pkg = "",
                     windowId = -1,
@@ -5134,10 +5137,13 @@ class WeChatConsentProgressTest {
                     sampleStartedAtMs = baseMs + 700L,
                     nowMs = baseMs + 710L,
                 )
-                assertFalse("${c.label} direct pre-result recheck must not activate", directRes.eligible)
+                assertEquals("${c.label} direct pre-result recheck eligibility", c.expectShortRecheckSampling, directRes.eligible)
+                assertFalse("${c.label} direct check must not clear system wait on empty", directRes.clearedToSystemWait)
                 // Short-term 1500ms protection remains alive before 1500ms, then expires strictly after 1500ms (e.g. +8100ms)
                 assertTrue("${c.label} short-term protection holds within 1500ms", g.hasActiveOcrConsentSuspension(baseMs + 900L))
+                assertEquals("${c.label} short-recheck eligibility before 1500ms", c.expectShortRecheckSampling, g.isLivePreResultTransientRecheckEligible(sid, baseMs + 900L))
                 assertFalse("${c.label} must expire after 1500ms", g.hasActiveOcrConsentSuspension(baseMs + 1_901L))
+                assertFalse("${c.label} must not stay eligible after 1500ms", g.isLivePreResultTransientRecheckEligible(sid, baseMs + 1_901L))
                 assertFalse("${c.label} must stay expired at +8100ms", g.hasActiveOcrConsentSuspension(baseMs + 8_500L))
                 assertEquals(-1L, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = baseMs + 8_525L, expectedConsentSessionId = sid))
                 assertFalse(
@@ -5151,6 +5157,147 @@ class WeChatConsentProgressTest {
                         visibleWindows = listOf(wechatFocused),
                     )
                 )
+            }
+
+            // 2b. Prompt-only (permissionOnly / dialogTitleOnly without AppSelector) retains 1500ms short foreground recheck:
+            //     readable primary return, readable confirmed prompt return (without granting vis=0 wait), benign 2-window overlap, and immediate anomaly rejection!
+            run {
+                // Readable sole primary WeChat during permissionOnly recovers transient wait cleanly
+                val basePrim = 1_450_000L
+                val sidPrim = setupVerifiedCustomerAndStartLiveSelector(
+                    baseMs = basePrim,
+                    withBridge = true,
+                    sysWindowCount = 1,
+                    useRealAppSelector = false,
+                )
+                val g = WeChatIsolationController.engine
+                val primRes = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                    controller = WeChatIsolationController,
+                    isUnlocked = { true },
+                    preconditionProvider = {
+                        AgentAccessibilityService.OcrWindowPrecondition(
+                            ok = true,
+                            pkg = WECHAT_PACKAGE,
+                            windowTitle = "微信",
+                            windowId = winId,
+                            visibleWindows = listOf(wechatFocused),
+                            osWindowUserMatchPrimary = true,
+                        )
+                    },
+                    clockMs = { basePrim + 700L },
+                    expectedConsentSessionId = sidPrim,
+                )
+                assertTrue(primRes.ok && primRes.eligible && primRes.clearedToPrimaryReturn)
+                assertFalse(g.isOcrPrimaryVerified())
+                assertTrue(g.hasActiveOcrConsentSuspension(basePrim + 2_500L))
+                assertEquals(sidPrim, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = basePrim + 3_000L, expectedConsentSessionId = sidPrim))
+                assertTrue(WeChatIsolationController.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", winId, osWindowUserMatchPrimary = true, nowMs = basePrim + 3_100L, visibleWindows = listOf(wechatFocused)))
+
+                // Readable confirmed permission prompt clears transient to SUSPENDED_SYSTEM_PROMPT,
+                // yet subsequent vis=0 still expires in 1500ms because no AppSelector was confirmed!
+                val basePrompt = 1_460_000L
+                val sidPrompt = setupVerifiedCustomerAndStartLiveSelector(
+                    baseMs = basePrompt,
+                    withBridge = true,
+                    sysWindowCount = 1,
+                    useRealAppSelector = false,
+                )
+                val promptWin = VisibleWindowMeta(
+                    pkg = "com.android.systemui",
+                    windowTitle = "",
+                    windowId = 26,
+                    isFocused = true,
+                    isActive = true,
+                    rootReadable = true,
+                )
+                val promptRes = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                    controller = WeChatIsolationController,
+                    isUnlocked = { true },
+                    preconditionProvider = {
+                        AgentAccessibilityService.OcrWindowPrecondition(
+                            ok = true,
+                            pkg = "com.android.systemui",
+                            windowId = 26,
+                            visibleWindows = listOf(promptWin),
+                            observedActivity = "MediaProjectionPermissionActivity",
+                        )
+                    },
+                    clockMs = { basePrompt + 700L },
+                    expectedConsentSessionId = sidPrompt,
+                )
+                assertTrue(promptRes.ok && promptRes.eligible && promptRes.clearedToSystemWait)
+                // Subsequent unreadable -> vis=0 still cannot enter extended wait without AppSelector
+                val decAfterPrompt = g.onWindowObservation(
+                    WindowObservationInput(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = winId,
+                        nowMs = basePrompt + 1_000L,
+                        visibleWindows = listOf(unreadablePrimary),
+                    )
+                )
+                assertEquals("OCR_CONSENT_SUSPENDED", decAfterPrompt.errorCode)
+                val emptyAfterPrompt = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                    controller = WeChatIsolationController,
+                    isUnlocked = { true },
+                    preconditionProvider = { AgentAccessibilityService.combinePreResultWindowProbeSamples(emptyList(), "", "", -1, emptyList()) },
+                    clockMs = { basePrompt + 1_300L },
+                    expectedConsentSessionId = sidPrompt,
+                )
+                assertTrue(emptyAfterPrompt.ok && emptyAfterPrompt.shouldContinue)
+                assertFalse(g.hasActiveOcrConsentSuspension(basePrompt + 2_501L))
+
+                // Prompt-only benign 2-window overlap keeps 1500ms wait, while foreign/multi/clone anomalies reject immediately!
+                val wxBg = wechatFocused.copy(isFocused = false, isActive = false)
+                val promptOverlapRes = setupVerifiedCustomerAndStartLiveSelector(
+                    baseMs = 1_470_000L,
+                    withBridge = true,
+                    sysWindowCount = 1,
+                    useRealAppSelector = false,
+                ).let { sidOv ->
+                    AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                        controller = WeChatIsolationController,
+                        isUnlocked = { true },
+                        preconditionProvider = {
+                            AgentAccessibilityService.combinePreResultWindowProbeSamples(
+                                metasBefore = listOf(promptWin, wxBg),
+                                fgPkg = WECHAT_PACKAGE,
+                                fgTitle = "微信",
+                                fgWinId = winId,
+                                metasAfter = listOf(promptWin, wxBg),
+                            )
+                        },
+                        clockMs = { 1_470_700L },
+                        expectedConsentSessionId = sidOv,
+                    )
+                }
+                assertTrue(promptOverlapRes.ok && promptOverlapRes.eligible && promptOverlapRes.shouldContinue)
+                assertFalse(promptOverlapRes.clearedToSystemWait)
+                assertFalse(g.hasActiveOcrConsentSuspension(1_471_901L))
+
+                val sidBadPrompt = setupVerifiedCustomerAndStartLiveSelector(
+                    baseMs = 1_480_000L,
+                    withBridge = true,
+                    sysWindowCount = 1,
+                    useRealAppSelector = false,
+                )
+                val badPromptOut = AgentForegroundService.probeLivePreResultWaitingWindowOnce(
+                    controller = WeChatIsolationController,
+                    isUnlocked = { true },
+                    preconditionProvider = {
+                        AgentAccessibilityService.OcrWindowPrecondition(
+                            ok = false,
+                            pkg = "com.android.settings",
+                            windowId = 90,
+                            visibleWindows = listOf(VisibleWindowMeta(pkg = "com.android.settings", windowId = 90, isFocused = true, rootReadable = true)),
+                        )
+                    },
+                    clockMs = { 1_480_700L },
+                    expectedConsentSessionId = sidBadPrompt,
+                )
+                assertFalse(badPromptOut.ok)
+                assertTrue(badPromptOut.eligible)
+                assertFalse(g.hasActiveOcrConsentSuspension(1_480_750L))
             }
 
             // 3. Negative: Foreign app switch, unknown overlay, blocked SystemUI, clone, screen lock during vis=0 wait -> immediate reject!
