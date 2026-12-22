@@ -1,6 +1,9 @@
 package com.touchlink.android
 
+import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.a11y.ObserveTreeDiagStage
 import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.a11y.UiTreeExtractDiagStats
 import com.touchlink.android.a11y.UiTreeExtractor
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.exec.ExecPolicy
@@ -163,5 +166,100 @@ class TouchLinkUnitTest {
         assertEquals("输入消息", outNodes.getJSONObject(1).getString("text"))
         assertEquals(listOf("editable", "showing_hint"), List(outNodes.getJSONObject(1).getJSONArray("flags").length()) { outNodes.getJSONObject(1).getJSONArray("flags").getString(it) })
         assertEquals("发送", outNodes.getJSONObject(2).getString("text"))
+    }
+
+    @Test
+    fun imeOcclusionPreservesFullScreenAndTallImeSafetyWhileClassifyingAbnormalBounds() {
+        val fullScreenIme = intArrayOf(0, 0, 1000, 1000)
+        val topAnchoredIme = intArrayOf(0, 60, 1000, 990)
+        val realKeyboard = intArrayOf(0, 560, 1000, 1000)
+
+        // Abnormal full-screen / top-anchored IME bounds MUST still keep unfocused covered nodes occluded
+        assertTrue(UiTreeExtractor.isAbnormalImeBounds(true, fullScreenIme))
+        assertTrue(UiTreeExtractor.isAbnormalImeBounds(true, topAnchoredIme))
+        assertFalse(UiTreeExtractor.isAbnormalImeBounds(true, realKeyboard))
+        assertFalse(UiTreeExtractor.isAbnormalImeBounds(false, fullScreenIme))
+
+        assertTrue(UiTreeExtractor.isNodeOccludedByIme(920, isFocused = false, imeVisible = true, imeBounds = fullScreenIme))
+        assertTrue(UiTreeExtractor.isNodeOccludedByIme(450, isFocused = false, imeVisible = true, imeBounds = fullScreenIme))
+        assertTrue(UiTreeExtractor.isNodeOccludedByIme(620, isFocused = false, imeVisible = true, imeBounds = topAnchoredIme))
+        assertFalse(UiTreeExtractor.isNodeOccludedByIme(450, isFocused = true, imeVisible = true, imeBounds = fullScreenIme))
+        assertFalse(UiTreeExtractor.isNodeOccludedByIme(450, isFocused = false, imeVisible = false, imeBounds = fullScreenIme))
+
+        // Real bottom keyboard (e.g. y=560..1000) occludes unfocused bottom nodes while keeping top/mid nodes
+        assertTrue(UiTreeExtractor.isNodeOccludedByIme(620, isFocused = false, imeVisible = true, imeBounds = realKeyboard))
+        assertFalse(UiTreeExtractor.isNodeOccludedByIme(620, isFocused = true, imeVisible = true, imeBounds = realKeyboard))
+        assertFalse(UiTreeExtractor.isNodeOccludedByIme(540, isFocused = false, imeVisible = true, imeBounds = realKeyboard))
+    }
+
+    @Test
+    fun staleEmptyRootRecoveryRequiresExactSameSinglePositiveWeChatWindowAndRefreshedActiveRoot() {
+        fun check(
+            singleWindowPkg: String = WECHAT_PACKAGE,
+            primaryRootPkg: String = WECHAT_PACKAGE,
+            primaryRootChildCount: Int = 0,
+            singleWindowId: Int = 41,
+            primaryRootWindowId: Int = 41,
+            activeRootPkg: String = WECHAT_PACKAGE,
+            activeRootWindowId: Int = 41,
+            activeRootChildCount: Int = 6,
+            activeRootRefreshed: Boolean = true,
+            isFocusedOrActive: Boolean = true,
+            visibleWindowCount: Int = 1,
+            appWindowCount: Int = 1,
+            hasCloneOrUncertainIdentity: Boolean = false,
+            isOccluded: Boolean = false,
+        ): Boolean = AgentAccessibilityService.shouldRecoverStaleEmptyRoot(
+            singleWindowPkg = singleWindowPkg,
+            primaryRootPkg = primaryRootPkg,
+            primaryRootChildCount = primaryRootChildCount,
+            singleWindowId = singleWindowId,
+            primaryRootWindowId = primaryRootWindowId,
+            activeRootPkg = activeRootPkg,
+            activeRootWindowId = activeRootWindowId,
+            activeRootChildCount = activeRootChildCount,
+            activeRootRefreshed = activeRootRefreshed,
+            isFocusedOrActive = isFocusedOrActive,
+            visibleWindowCount = visibleWindowCount,
+            appWindowCount = appWindowCount,
+            hasCloneOrUncertainIdentity = hasCloneOrUncertainIdentity,
+            isOccluded = isOccluded,
+        )
+
+        // Positive: single unobstructed non-clone focused WeChat window, refreshed active root, exact positive IDs
+        assertTrue(check())
+
+        // Non-empty primary root -> no swap needed
+        assertFalse(check(primaryRootChildCount = 3))
+
+        // Invalid / non-positive window IDs must NEVER match or bypass identity checks
+        val invalidIdPairs = listOf(
+            41 to -1,
+            -1 to 41,
+            -1 to -1,
+            0 to 41,
+            41 to 0,
+            0 to 0,
+        )
+        for ((singleId, activeId) in invalidIdPairs) {
+            assertFalse(check(singleWindowId = singleId, primaryRootWindowId = singleId, activeRootWindowId = activeId))
+            assertFalse(check(singleWindowId = singleId, primaryRootWindowId = activeId, activeRootWindowId = activeId))
+        }
+        assertFalse(check(primaryRootWindowId = -1))
+        assertFalse(check(primaryRootWindowId = 0))
+        assertFalse(check(primaryRootWindowId = 42))
+
+        // Mismatched windowId or package, non-WeChat, failed refresh, unfocused, occluded, multi-window, clone, empty active
+        assertFalse(check(singleWindowId = 41, activeRootWindowId = 42))
+        assertFalse(check(activeRootPkg = "com.android.settings"))
+        assertFalse(check(primaryRootPkg = "com.android.settings"))
+        assertFalse(check(singleWindowPkg = "com.android.settings", primaryRootPkg = "com.android.settings", activeRootPkg = "com.android.settings"))
+        assertFalse(check(activeRootRefreshed = false))
+        assertFalse(check(isFocusedOrActive = false))
+        assertFalse(check(visibleWindowCount = 2))
+        assertFalse(check(appWindowCount = 2))
+        assertFalse(check(hasCloneOrUncertainIdentity = true))
+        assertFalse(check(isOccluded = true))
+        assertFalse(check(activeRootChildCount = 0))
     }
 }

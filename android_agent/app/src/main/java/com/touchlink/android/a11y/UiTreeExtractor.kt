@@ -66,6 +66,66 @@ data class UiNodeSummary(
     }
 }
 
+enum class ObserveTreeDiagStage {
+    OK,
+    EMPTY_WINDOWS,
+    NO_APP_ROOT,
+    ZERO_CHILD_ROOT,
+    FILTERED_EMPTY,
+    IME_OCCLUDED_ALL,
+    IME_ABNORMAL_OCCLUDED_ALL,
+    BLOCKED_EXTRACTOR,
+    GUARD_BLOCKED,
+    INCLUDE_TREE_FALSE,
+    BRIDGE_NULL,
+    RPC_EMPTY,
+}
+
+data class UiTreeExtractDiagStats(
+    val rawWindowCount: Int = 0,
+    val appWindowCount: Int = 0,
+    val visibleMetaCount: Int = 0,
+    val readableMetaCount: Int = 0,
+    val rootNonNullCount: Int = 0,
+    val rootRefreshedCount: Int = 0,
+    val rootZeroChildCount: Int = 0,
+    val usedActiveRootFallback: Boolean = false,
+    val visitedNodeCount: Int = 0,
+    val validBoundsCount: Int = 0,
+    val meaningfulCount: Int = 0,
+    val imeEffective: Boolean = false,
+    val imeAbnormalBounds: Boolean = false,
+    val imeOccludedCount: Int = 0,
+    val modalOccludedCount: Int = 0,
+    val dedupedCount: Int = 0,
+    val extractedNodeCount: Int = 0,
+    val extractorBlocked: Boolean = false,
+    val guardAllowed: Boolean = true,
+    val postGuardAllowed: Boolean = true,
+    val guardStrippedNodes: Boolean = false,
+) {
+    fun resolveStage(
+        includeTree: Boolean,
+        bridgeNull: Boolean,
+        envelopeNodeCount: Int,
+        rpcNodeCount: Int,
+    ): ObserveTreeDiagStage = when {
+        !includeTree -> ObserveTreeDiagStage.INCLUDE_TREE_FALSE
+        bridgeNull -> ObserveTreeDiagStage.BRIDGE_NULL
+        guardStrippedNodes || !guardAllowed || !postGuardAllowed -> ObserveTreeDiagStage.GUARD_BLOCKED
+        extractorBlocked -> ObserveTreeDiagStage.BLOCKED_EXTRACTOR
+        envelopeNodeCount > 0 && rpcNodeCount > 0 -> ObserveTreeDiagStage.OK
+        rawWindowCount == 0 && appWindowCount == 0 && extractedNodeCount == 0 -> ObserveTreeDiagStage.EMPTY_WINDOWS
+        (appWindowCount == 0 || rootNonNullCount == 0) && extractedNodeCount == 0 -> ObserveTreeDiagStage.NO_APP_ROOT
+        rootZeroChildCount > 0 && visitedNodeCount <= rootNonNullCount -> ObserveTreeDiagStage.ZERO_CHILD_ROOT
+        extractedNodeCount == 0 && imeEffective && imeOccludedCount > 0 && imeOccludedCount >= meaningfulCount ->
+            if (imeAbnormalBounds) ObserveTreeDiagStage.IME_ABNORMAL_OCCLUDED_ALL else ObserveTreeDiagStage.IME_OCCLUDED_ALL
+        extractedNodeCount == 0 -> ObserveTreeDiagStage.FILTERED_EMPTY
+        envelopeNodeCount == 0 || rpcNodeCount == 0 -> ObserveTreeDiagStage.RPC_EMPTY
+        else -> ObserveTreeDiagStage.OK
+    }
+}
+
 data class UiTreeSnapshot(
     val tsMs: Long,
     val pkg: String,
@@ -82,6 +142,7 @@ data class UiTreeSnapshot(
     val loading: Boolean = false,
     val truncatedNodes: Int = 0,
     val preserveFullText: Boolean = false,
+    internal val debugStats: UiTreeExtractDiagStats? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("ts_ms", tsMs)
@@ -155,6 +216,32 @@ object UiTreeExtractor {
         rawDesc: String,
         preserveFullText: Boolean,
     ): String = if (!preserveFullText && rawDesc.length > 200) rawDesc.take(200) else rawDesc
+
+    /**
+     * Classifies full-screen or top-anchored IME bounds for debug diagnostics only.
+     * Occlusion filtering MUST preserve standard IME bounds checks so actually occluded nodes
+     * never become clickable.
+     */
+    internal fun isAbnormalImeBounds(
+        imeVisible: Boolean,
+        imeBounds: IntArray?,
+    ): Boolean {
+        if (!imeVisible || imeBounds == null || imeBounds.size != 4) return false
+        val left = imeBounds[0]
+        val top = imeBounds[1]
+        val right = imeBounds[2]
+        val bottom = imeBounds[3]
+        if (right <= left || bottom <= top) return true
+        return top < 200 || (bottom - top) > 780
+    }
+
+    internal fun isNodeOccludedByIme(
+        nodeCenterYNorm: Int,
+        isFocused: Boolean,
+        imeVisible: Boolean,
+        imeBounds: IntArray?,
+    ): Boolean = imeVisible && imeBounds != null && imeBounds.size >= 4 &&
+        nodeCenterYNorm >= imeBounds[1] + 10 && !isFocused
 
     fun nextSnapshotId(): String = "snap_${snapshotSeq.getAndIncrement()}"
 
@@ -269,6 +356,11 @@ object UiTreeExtractor {
                 windowCount = 0,
                 snapshotId = snapId,
                 rotation = rotation,
+                debugStats = UiTreeExtractDiagStats(
+                    appWindowCount = 0,
+                    imeEffective = imeVisible && imeBounds != null,
+                    imeAbnormalBounds = isAbnormalImeBounds(imeVisible, imeBounds),
+                ),
             )
         }
 
@@ -292,7 +384,19 @@ object UiTreeExtractor {
             }
         }
         if (hasCloneWindow || (wechatWindowCount > 0 && (windows.size > 1 || hasUnknownPkgWindow))) {
-            return blockedWeChatSnapshot(now, safeW, safeH, windows.size, snapId, rotation)
+            return blockedWeChatSnapshot(
+                tsMs = now,
+                screenW = safeW,
+                screenH = safeH,
+                windowCount = windows.size,
+                snapshotId = snapId,
+                rotation = rotation,
+                debugStats = UiTreeExtractDiagStats(
+                    appWindowCount = windows.size,
+                    rootNonNullCount = windows.size,
+                    extractorBlocked = true,
+                ),
+            )
         }
 
         val primaryPkg = windows.firstNotNullOfOrNull { w ->
@@ -305,6 +409,13 @@ object UiTreeExtractor {
         val rect = Rect()
         var loadingDetected = false
         var sawWeChatNode = false
+        val imeActive = imeVisible && imeBounds != null && imeBounds.size >= 4
+        val imeAbnormal = isAbnormalImeBounds(imeVisible, imeBounds)
+        var visitedNodeCount = 0
+        var validBoundsCount = 0
+        var meaningfulCount = 0
+        var imeOccludedCount = 0
+        var modalOccludedCount = 0
 
         // Track normalized coverage rects of higher-Z modal/dialog windows for occlusion filtering
         val upperModalNormRects = ArrayList<IntArray>()
@@ -317,6 +428,7 @@ object UiTreeExtractor {
             fun visit(node: AccessibilityNodeInfo, depth: Int) {
                 if (candidates.size >= MAX_RAW_CANDIDATES || depth > 42) return
 
+                visitedNodeCount++
                 val nodePkg = node.packageName?.toString().orEmpty()
                 if (nodePkg == OWN_PACKAGE) return
                 if (WeChatInAppAccountDetector.isWeChatPackage(nodePkg)) {
@@ -327,6 +439,7 @@ object UiTreeExtractor {
                 val validBounds = rect.width() > 0 && rect.height() > 0 &&
                     rect.right > 0 && rect.bottom > 0 &&
                     rect.left < safeW && rect.top < safeH
+                if (validBounds) validBoundsCount++
 
                 val rawCls = node.className?.toString().orEmpty()
                 val cls = rawCls.substringAfterLast('.')
@@ -384,14 +497,16 @@ object UiTreeExtractor {
                     )
 
                 if (meaningful) {
+                    meaningfulCount++
                     val nb = rectToNorm(rect, safeW, safeH)
                     val cx = (nb[0] + nb[2]) / 2
                     val cy = (nb[1] + nb[3]) / 2
                     val occludedByModal = entry.zOrder > 0 && upperModalNormRects.any { m ->
                         cx in m[0]..m[2] && cy in m[1]..m[3]
                     }
-                    val occludedByIme = imeVisible && imeBounds != null &&
-                        cy >= imeBounds[1] + 10 && !node.isFocused
+                    val occludedByIme = isNodeOccludedByIme(cy, node.isFocused, imeVisible, imeBounds)
+                    if (occludedByModal) modalOccludedCount++
+                    if (occludedByIme) imeOccludedCount++
 
                     if (!occludedByModal && !occludedByIme) {
                         var score = 0
@@ -450,7 +565,26 @@ object UiTreeExtractor {
         }
 
         if (sawWeChatNode && (windows.size > 1 || !WeChatInAppAccountDetector.isWeChatPackage(primaryPkg))) {
-            return blockedWeChatSnapshot(now, safeW, safeH, windows.size, snapId, rotation)
+            return blockedWeChatSnapshot(
+                tsMs = now,
+                screenW = safeW,
+                screenH = safeH,
+                windowCount = windows.size,
+                snapshotId = snapId,
+                rotation = rotation,
+                debugStats = UiTreeExtractDiagStats(
+                    appWindowCount = windows.size,
+                    rootNonNullCount = windows.size,
+                    visitedNodeCount = visitedNodeCount,
+                    validBoundsCount = validBoundsCount,
+                    meaningfulCount = meaningfulCount,
+                    imeEffective = imeActive,
+                    imeAbnormalBounds = imeAbnormal,
+                    imeOccludedCount = imeOccludedCount,
+                    modalOccludedCount = modalOccludedCount,
+                    extractorBlocked = true,
+                ),
+            )
         }
 
         // Deduplicate near-identical overlapping nodes
@@ -540,6 +674,19 @@ object UiTreeExtractor {
             loading = loadingDetected,
             truncatedNodes = truncatedCount,
             preserveFullText = preserveFullText,
+            debugStats = UiTreeExtractDiagStats(
+                appWindowCount = windows.size,
+                rootNonNullCount = windows.size,
+                visitedNodeCount = visitedNodeCount,
+                validBoundsCount = validBoundsCount,
+                meaningfulCount = meaningfulCount,
+                imeEffective = imeActive,
+                imeAbnormalBounds = imeAbnormal,
+                imeOccludedCount = imeOccludedCount,
+                modalOccludedCount = modalOccludedCount,
+                dedupedCount = deduped.size,
+                extractedNodeCount = nodes.size,
+            ),
         )
     }
 
@@ -550,6 +697,7 @@ object UiTreeExtractor {
         windowCount: Int,
         snapshotId: String,
         rotation: Int,
+        debugStats: UiTreeExtractDiagStats? = null,
     ): UiTreeSnapshot = UiTreeSnapshot(
         tsMs = tsMs,
         pkg = WECHAT_PACKAGE,
@@ -565,6 +713,7 @@ object UiTreeExtractor {
         rotation = rotation,
         loading = false,
         truncatedNodes = 0,
+        debugStats = debugStats,
     )
 
     private fun rectToNorm(rect: Rect, safeW: Int, safeH: Int): IntArray {

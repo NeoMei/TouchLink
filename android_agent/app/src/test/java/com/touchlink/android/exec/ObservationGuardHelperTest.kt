@@ -1,8 +1,14 @@
 package com.touchlink.android.exec
 
+import android.app.Application
+import com.touchlink.android.a11y.ObserveTreeDiagStage
 import com.touchlink.android.a11y.ScreenshotCaptureResult
 import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.a11y.UiTreeExtractDiagStats
 import com.touchlink.android.a11y.UiTreeSnapshot
+import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.capture.ScreenCaptureManager
+import com.touchlink.android.net.RpcDispatcher
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.ContactVerificationRole
 import com.touchlink.android.wechat.GuardDecision
@@ -12,6 +18,10 @@ import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatIsolationConfig
 import com.touchlink.android.wechat.WeChatWindowSource
 import com.touchlink.android.wechat.WindowObservationInput
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -259,14 +269,17 @@ class ObservationGuardHelperTest {
         var clearCapCacheCalls = 0
         var invalidatedBeforeCutoffs = mutableListOf<Long>()
         var nowMs = 50_000L
+        var a11yEnabled = true
+        var returnNullTreeSnapshot = false
 
-        override fun hasA11y(): Boolean = true
+        override fun hasA11y(): Boolean = a11yEnabled
         override fun isDeviceUnlocked(): Boolean = unlocked
         override fun currentPackage(): String = pkg
         override fun currentActivity(): String = activity
         override fun currentActiveWindowId(): Int = windowId
 
         override fun captureUiTree(maxNodes: Int, maskPasswords: Boolean, updateCache: Boolean): UiTreeSnapshot? {
+            if (returnNullTreeSnapshot) return null
             val dec = evaluateLiveGuard()
             return if (!dec.allowed) {
                 UiTreeSnapshot(
@@ -444,5 +457,247 @@ class ObservationGuardHelperTest {
         assertTrue(projWinChanged.screenshotBlocked)
         assertTrue(projWinChanged.envelope.getBoolean("isolation_blocked"))
         assertTrue(bridge.invalidatedBeforeCutoffs.isNotEmpty())
+    }
+
+    @Test
+    fun observeTreeDiagnosticsClassifyAllStagesContainCountsAndEnumsOnlyAndExcludeRelease() {
+        val engine = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundAccountName = "客服A",
+                boundWechatId = "wxid_cs_primary",
+            )
+        )
+        val bridge = FakeObservationBridge(engine)
+        val collector = ObservationCollector(engine, bridge)
+
+        // 1. Positive: primary verified WeChat session returns non-empty nodes & OK stage
+        bridge.pkg = WECHAT_PACKAGE
+        bridge.activity = ".ui.LauncherUI"
+        bridge.windowId = 41
+        bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(2)", windowId = 41, zOrder = 0))
+        bridge.nodes = meNodes("wxid_cs_primary")
+        val okObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false, maxNodes = 120) }
+        assertTrue(okObs.envelope.getJSONArray("nodes").length() > 0)
+        assertEquals("primary_verified", okObs.envelope.getString("wechat_window_source"))
+        assertFalse(okObs.envelope.getBoolean("isolation_blocked"))
+        assertEquals(ObserveTreeDiagStage.OK, okObs.treeDiagStats?.resolveStage(true, false, okObs.envelope.getJSONArray("nodes").length(), okObs.envelope.getJSONArray("nodes").length()))
+        assertTrue(okObs.debugDiagnostic.startsWith("OBS_TREE_DIAG stage=OK "))
+
+        // 2. Empty nodes while source verified via OCR fallback (simulated verifiedPrimaryByOcr -> empty tree):
+        // verify each failure stage classification without leaking secrets or touching guards.
+        val forbiddenTokens = listOf("微信(2)", "wxid_cs_primary", "林女士", "客服A", "41", "com.tencent.mm")
+        val stageCases = listOf(
+            ObserveTreeDiagStage.EMPTY_WINDOWS to UiTreeExtractDiagStats(
+                rawWindowCount = 0, appWindowCount = 0, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.NO_APP_ROOT to UiTreeExtractDiagStats(
+                rawWindowCount = 2, appWindowCount = 0, visibleMetaCount = 1, readableMetaCount = 1, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.ZERO_CHILD_ROOT to UiTreeExtractDiagStats(
+                rawWindowCount = 1, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, rootZeroChildCount = 1, visitedNodeCount = 1, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.IME_OCCLUDED_ALL to UiTreeExtractDiagStats(
+                rawWindowCount = 2, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, visitedNodeCount = 24, validBoundsCount = 18, meaningfulCount = 8,
+                imeEffective = true, imeAbnormalBounds = false, imeOccludedCount = 8, extractedNodeCount = 0, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.IME_ABNORMAL_OCCLUDED_ALL to UiTreeExtractDiagStats(
+                rawWindowCount = 2, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, visitedNodeCount = 24, validBoundsCount = 18, meaningfulCount = 8,
+                imeEffective = true, imeAbnormalBounds = true, imeOccludedCount = 8, extractedNodeCount = 0, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.FILTERED_EMPTY to UiTreeExtractDiagStats(
+                rawWindowCount = 1, appWindowCount = 1, visibleMetaCount = 1, readableMetaCount = 1,
+                rootNonNullCount = 1, visitedNodeCount = 15, validBoundsCount = 0, meaningfulCount = 0,
+                extractedNodeCount = 0, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.BLOCKED_EXTRACTOR to UiTreeExtractDiagStats(
+                rawWindowCount = 2, appWindowCount = 2, extractorBlocked = true, guardAllowed = true, postGuardAllowed = true,
+            ),
+            ObserveTreeDiagStage.GUARD_BLOCKED to UiTreeExtractDiagStats(
+                rawWindowCount = 1, appWindowCount = 1, extractedNodeCount = 5, guardAllowed = false, postGuardAllowed = false, guardStrippedNodes = true,
+            ),
+        )
+        val diagPattern = Regex(
+            "^OBS_TREE_DIAG stage=[A-Z_]+ raw_win=\\d+ app_win=\\d+ meta=\\d+/\\d+ " +
+                "root_ok=\\d+ root_ref=\\d+ zero_child=\\d+ active_fb=(true|false) " +
+                "visit=\\d+ bounds=\\d+ mean=\\d+ ime_eff=(true|false) ime_abn=(true|false) ime_drop=\\d+ " +
+                "modal_drop=\\d+ dedup=\\d+ ext=\\d+ ext_blk=(true|false) " +
+                "guard=(true|false)/(true|false) guard_strip=(true|false) inc_tree=(true|false) env_n=\\d+ rpc_n=\\d+$"
+        )
+        for ((expectedStage, stats) in stageCases) {
+            val line = formatObserveTreeDiagnostic(
+                stats = stats,
+                includeTree = true,
+                bridgeNull = false,
+                guardAllowed = stats.guardAllowed,
+                postGuardAllowed = stats.postGuardAllowed,
+                guardStrippedNodes = stats.guardStrippedNodes,
+                envelopeNodeCount = 0,
+                rpcNodeCount = 0,
+                debugEnabled = true,
+            )
+            assertTrue("$expectedStage bad format: $line", diagPattern.matches(line))
+            assertTrue("$expectedStage wrong stage: $line", line.contains("stage=${expectedStage.name} "))
+            for (secret in forbiddenTokens) {
+                assertFalse("Diagnostic leaked '$secret': $line", line.contains(secret))
+            }
+            // Release exclusion: debugEnabled=false MUST emit empty string
+            assertEquals(
+                "",
+                formatObserveTreeDiagnostic(
+                    stats = stats,
+                    includeTree = true,
+                    bridgeNull = false,
+                    guardAllowed = stats.guardAllowed,
+                    postGuardAllowed = stats.postGuardAllowed,
+                    guardStrippedNodes = stats.guardStrippedNodes,
+                    envelopeNodeCount = 0,
+                    rpcNodeCount = 0,
+                    debugEnabled = false,
+                ),
+            )
+        }
+
+        // 3. OCR-verified primary session + empty nodes reproduces "source allowed, empty nodes" with exact debug classification (never cache substitution)
+        val ocrEngine = WeChatGuardEngine(WeChatIsolationConfig(boundWechatId = "wxid_cs_primary")).also { eng ->
+            eng.verifyPrimaryFromLocalOcr("wxid_cs_primary", windowId = 41, nowMs = bridge.nowMs)
+        }
+        val verifiedCollector = ObservationCollector(ocrEngine, bridge)
+        bridge.pkg = WECHAT_PACKAGE
+        bridge.activity = ".ui.LauncherUI"
+        bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(2)", windowId = 41, zOrder = 0))
+        bridge.nodes = emptyList()
+        bridge.windowId = 41
+        val emptyLive = runBlocking { verifiedCollector.collectDetailed(includeTree = true, includeScreenshot = false, maxNodes = 120) }
+        assertEquals("primary_verified", emptyLive.envelope.getString("wechat_window_source"))
+        assertFalse(emptyLive.envelope.getBoolean("isolation_blocked"))
+        assertEquals(0, emptyLive.envelope.getJSONArray("nodes").length())
+        assertEquals(0, emptyLive.envelope.getInt("node_count"))
+        assertTrue(emptyLive.debugDiagnostic.contains("guard=true/true"))
+        assertTrue(emptyLive.debugDiagnostic.contains("stage="))
+        // Wire envelope MUST NOT contain debug diagnostic fields
+        assertFalse(emptyLive.envelope.has("debugStats"))
+        assertFalse(emptyLive.envelope.has("debug_tree_diag"))
+    }
+
+    @Test
+    fun rpcObserveDiagnosticDistinguishesBridgeNullEmptyWindowsAndBlockedWithoutReleaseLeak() {
+        val engine = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundAccountName = "客服A",
+                boundWechatId = "wxid_cs_primary",
+            )
+        )
+        val bridge = FakeObservationBridge(engine)
+        val collector = ObservationCollector(engine, bridge)
+        val app = Application()
+        val sc = ScreenCaptureManager(app)
+        val router = HybridActionRouter(IntentExecutor(app), A11yExecutor(), Esp32Executor(app))
+        val rpcScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val dispatcher = RpcDispatcher(
+                context = app,
+                scope = rpcScope,
+                router = router,
+                batchRunner = BatchRunner(router, ObservationCollector(app, sc, null)),
+                observer = ObservationCollector(app, sc, null),
+                screenCapture = sc,
+                onTaskUiUpdate = { _, _, _ -> },
+            )
+
+            // 1. Unblocked + bridge returns null snapshot -> collectDetailed populates default non-null treeDiagStats,
+            //    yet RpcDispatcher MUST classify BRIDGE_NULL (NOT EMPTY_WINDOWS)
+            bridge.pkg = "com.android.settings"
+            bridge.activity = ".Settings"
+            bridge.windowId = 10
+            bridge.a11yEnabled = false
+            val bridgeNullObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
+            assertNull(bridgeNullObs.snapshot)
+            assertNotNull(bridgeNullObs.treeDiagStats)
+            assertTrue(bridgeNullObs.bridgeNull)
+            assertTrue(bridgeNullObs.debugDiagnostic.contains("stage=BRIDGE_NULL"))
+
+            AgentRuntime.clearLogs()
+            val bridgeNullRpc = dispatcher.buildObserveRpcResult(bridgeNullObs, includeTree = true, debugEnabled = true)
+            assertTrue(bridgeNullRpc.getBoolean("ok"))
+            val bridgeNullLogs = AgentRuntime.logs.value.filter { it.tag == "OBS_DIAG" }
+            assertEquals(1, bridgeNullLogs.size)
+            assertTrue(bridgeNullLogs[0].message.contains("stage=BRIDGE_NULL"))
+            assertFalse(bridgeNullLogs[0].message.contains("stage=EMPTY_WINDOWS"))
+            assertEquals("OBS_TREE_DIAG stage=BRIDGE_NULL", bridgeNullLogs[0].message.substringBefore(" raw_win="))
+            assertFalse(bridgeNullRpc.getJSONObject("observation").has("debugDiagnostic"))
+            assertFalse(bridgeNullRpc.getJSONObject("observation").has("debugStats"))
+
+            // Also verify captureUiTree == null while a11yEnabled == true (unblocked) -> BRIDGE_NULL
+            bridge.a11yEnabled = true
+            bridge.returnNullTreeSnapshot = true
+            val captureNullObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
+            assertNull(captureNullObs.snapshot)
+            assertNotNull(captureNullObs.treeDiagStats)
+            assertTrue(captureNullObs.bridgeNull)
+            val captureNullDiag = dispatcher.resolveObserveRpcDiagnostic(captureNullObs, includeTree = true, rpcNodeCount = 0, debugEnabled = true)
+            assertNotNull(captureNullDiag)
+            assertTrue(captureNullDiag!!.contains("stage=BRIDGE_NULL"))
+
+            // 2. Unblocked + non-null empty snapshot (0 windows) -> EMPTY_WINDOWS (not BRIDGE_NULL)
+            bridge.returnNullTreeSnapshot = false
+            bridge.visibleWindows = emptyList()
+            bridge.nodes = emptyList()
+            val emptyWinObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
+            assertNotNull(emptyWinObs.snapshot)
+            assertFalse(emptyWinObs.bridgeNull)
+            assertTrue(emptyWinObs.debugDiagnostic.contains("stage=EMPTY_WINDOWS"))
+
+            AgentRuntime.clearLogs()
+            val emptyWinRpc = dispatcher.buildObserveRpcResult(emptyWinObs, includeTree = true, debugEnabled = true)
+            val emptyWinLogs = AgentRuntime.logs.value.filter { it.tag == "OBS_DIAG" }
+            assertEquals(1, emptyWinLogs.size)
+            assertTrue(emptyWinLogs[0].message.contains("stage=EMPTY_WINDOWS"))
+            assertFalse(emptyWinLogs[0].message.contains("stage=BRIDGE_NULL"))
+            assertFalse(emptyWinRpc.getJSONObject("observation").has("debugDiagnostic"))
+
+            // 3. Blocked (clone / unverified WeChat) where capturedForGuard != null but returnBlocked clears snapshot ->
+            //    MUST classify GUARD_BLOCKED (NOT BRIDGE_NULL), preserve isolation & redact any sensitive text
+            bridge.pkg = WECHAT_PACKAGE
+            bridge.activity = ".ui.LauncherUI"
+            bridge.windowId = 99
+            bridge.visibleWindows = listOf(VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowTitle = "微信(分身)", windowId = 99, zOrder = 0))
+            bridge.nodes = chatNodes("机密客户B", "私密正文不能泄露")
+            val blockedObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
+            assertNull(blockedObs.snapshot)
+            assertFalse(blockedObs.bridgeNull)
+            assertTrue(blockedObs.envelope.getBoolean("isolation_blocked"))
+            assertEquals(0, blockedObs.envelope.getInt("node_count"))
+            assertTrue(blockedObs.debugDiagnostic.contains("stage=GUARD_BLOCKED"))
+
+            AgentRuntime.clearLogs()
+            val blockedRpc = dispatcher.buildObserveRpcResult(blockedObs, includeTree = true, debugEnabled = true)
+            val blockedLogs = AgentRuntime.logs.value.filter { it.tag == "OBS_DIAG" }
+            assertEquals(1, blockedLogs.size)
+            assertTrue(blockedLogs[0].message.contains("stage=GUARD_BLOCKED"))
+            assertFalse(blockedLogs[0].message.contains("stage=BRIDGE_NULL"))
+            assertFalse(blockedLogs[0].message.contains("机密客户B"))
+            assertFalse(blockedLogs[0].message.contains("私密正文不能泄露"))
+            val blockedWireObs = blockedRpc.getJSONObject("observation")
+            assertTrue(blockedWireObs.getBoolean("isolation_blocked"))
+            assertEquals(0, blockedWireObs.getJSONArray("nodes").length())
+            assertFalse(blockedWireObs.toString().contains("私密正文不能泄露"))
+            assertFalse(blockedWireObs.has("debugDiagnostic"))
+            assertFalse(blockedWireObs.has("debugStats"))
+
+            // 4. Release mode (debugEnabled = false) MUST NOT emit any OBS_DIAG log or diagnostic payload
+            AgentRuntime.clearLogs()
+            val releaseRpc = dispatcher.buildObserveRpcResult(bridgeNullObs, includeTree = true, debugEnabled = false)
+            assertEquals(0, AgentRuntime.logs.value.count { it.tag == "OBS_DIAG" })
+            assertNull(dispatcher.resolveObserveRpcDiagnostic(bridgeNullObs, includeTree = true, rpcNodeCount = 0, debugEnabled = false))
+            assertFalse(releaseRpc.getJSONObject("observation").toString().contains("OBS_TREE_DIAG"))
+            assertFalse(releaseRpc.getJSONObject("observation").has("debugDiagnostic"))
+        } finally {
+            rpcScope.cancel()
+        }
     }
 }
