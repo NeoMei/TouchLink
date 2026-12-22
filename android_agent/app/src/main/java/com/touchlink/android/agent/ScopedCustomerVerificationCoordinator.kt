@@ -1802,6 +1802,7 @@ internal class ScopedCustomerVerificationCoordinator(
             "recheck" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.MeTabRecheckState.entries.any { it.name == value }
             "me_layout" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.MeTabLayoutFailureDetail.entries.any { it.name == value }
             "second_pass" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.OcrSecondPassDiagState.entries.any { it.name == value }
+            "menu_recheck" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.MeMenuRegionRecheckState.entries.any { it.name == value }
             "chat_detail" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.PrivateChatFailureDetail.entries.any { it.name == value }
             "info_detail" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.ChatInfoFailureDetail.entries.any { it.name == value }
             "profile_detail" -> com.touchlink.android.wechat.WeChatChatBackfillVerifier.ContactProfileFailureDetail.entries.any { it.name == value }
