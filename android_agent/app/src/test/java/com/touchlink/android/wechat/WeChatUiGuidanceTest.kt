@@ -79,5 +79,51 @@ class WeChatUiGuidanceTest {
 
         val statusDisconnected = WeChatUiGuidance.contactStatusSummary(true, true, "已确认", false)
         assertTrue(statusDisconnected.contains("接入 Server 托管"))
+
+        val secretCustomer = "客户张三"
+        assertEquals(
+            null,
+            WeChatUiGuidance.unreadReconcileDiagnosticSummary(
+                a11yConnected = true,
+                diag = UnreadReconcileDiagState(kind = UnreadReconcileDiagKind.NONE),
+            ),
+        )
+        val disabledUi = WeChatUiGuidance.unreadReconcileDiagnosticSummary(
+            a11yConnected = false,
+            diag = UnreadReconcileDiagState(kind = UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT),
+        )!!
+        assertEquals(UnreadReconcileDiagKind.A11Y_DISABLED, disabledUi.kind)
+        assertTrue(disabledUi.title.contains("未启用"))
+        assertFalse(disabledUi.guidance.contains("无需重开"))
+
+        val switchedUi = WeChatUiGuidance.unreadReconcileDiagnosticSummary(
+            a11yConnected = true,
+            diag = UnreadReconcileDiagState(kind = UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED),
+        )!!
+        assertEquals(UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED, switchedUi.kind)
+        assertTrue(switchedUi.title.contains("窗口切换"))
+        assertTrue(switchedUi.guidance.contains("接待/识字"))
+        assertTrue(switchedUi.guidance.contains("自动发送保持暂停"))
+        assertTrue(switchedUi.guidance.contains("无需重开无障碍"))
+
+        val zeroChildUi = WeChatUiGuidance.unreadReconcileDiagnosticSummary(
+            a11yConnected = true,
+            diag = UnreadReconcileDiagState(kind = UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT),
+        )!!
+        assertEquals(UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT, zeroChildUi.kind)
+        assertTrue(zeroChildUi.title.contains("主微信未提供列表内容"))
+        assertTrue(zeroChildUi.guidance.contains("手机未提供可读的会话列表"))
+        assertTrue(zeroChildUi.guidance.contains("无需重开无障碍"))
+        assertTrue(zeroChildUi.guidance.contains("已核验客户私聊"))
+        assertTrue(zeroChildUi.guidance.contains("接待/识字"))
+        assertTrue(zeroChildUi.guidance.contains("自动发送保持暂停"))
+        assertFalse(zeroChildUi.guidance.contains("子节点"))
+        assertFalse(zeroChildUi.guidance.contains("主号已确认"))
+        for (txt in listOf(disabledUi.title, disabledUi.guidance, switchedUi.title, switchedUi.guidance, zeroChildUi.title, zeroChildUi.guidance)) {
+            assertFalse(txt.contains(secretSubId))
+            assertFalse(txt.contains(secretWxid))
+            assertFalse(txt.contains(secretCustomer))
+            assertFalse(txt.contains("ZERO_CHILD_ROOT"))
+        }
     }
 }
