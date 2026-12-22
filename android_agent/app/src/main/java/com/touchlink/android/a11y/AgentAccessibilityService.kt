@@ -183,6 +183,32 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         }
 
+        internal fun shouldRecoverStaleEmptyRoot(
+            singleWindowPkg: String,
+            primaryRootPkg: String,
+            primaryRootChildCount: Int,
+            singleWindowId: Int,
+            primaryRootWindowId: Int,
+            activeRootPkg: String,
+            activeRootWindowId: Int,
+            activeRootChildCount: Int,
+            activeRootRefreshed: Boolean,
+            isFocusedOrActive: Boolean,
+            visibleWindowCount: Int,
+            appWindowCount: Int,
+            hasCloneOrUncertainIdentity: Boolean = false,
+            isOccluded: Boolean = false,
+        ): Boolean {
+            if (!WeChatInAppAccountDetector.isWeChatPackage(singleWindowPkg)) return false
+            if (visibleWindowCount != 1 || appWindowCount != 1) return false
+            if (hasCloneOrUncertainIdentity || isOccluded || !isFocusedOrActive) return false
+            if (primaryRootChildCount > 0 || activeRootChildCount <= 0 || !activeRootRefreshed) return false
+            if (singleWindowId <= 0 || primaryRootWindowId <= 0 || activeRootWindowId <= 0) return false
+            if (singleWindowId != primaryRootWindowId || primaryRootWindowId != activeRootWindowId) return false
+            if (primaryRootPkg != singleWindowPkg || activeRootPkg != singleWindowPkg) return false
+            return true
+        }
+
         internal fun matchesSummaryValues(
             summary: UiNodeSummary,
             cls: String,
@@ -738,11 +764,20 @@ class AgentAccessibilityService : AccessibilityService() {
         val osWindowUserMatchPrimary: Boolean? = null,
     )
 
+    private data class WindowCollectDiag(
+        val rawWindowCount: Int = 0,
+        val rootNonNullCount: Int = 0,
+        val rootRefreshedCount: Int = 0,
+        val rootZeroChildCount: Int = 0,
+        val usedActiveRootFallback: Boolean = false,
+    )
+
     private data class CollectedWindows(
         val appWindows: List<WindowRootEntry>,
         val visibleMetas: List<VisibleWindowMeta>,
         val imeVisible: Boolean,
         val imeBoundsNorm: IntArray?,
+        val diag: WindowCollectDiag = WindowCollectDiag(),
     )
 
     private fun collectInteractiveWindows(screenW: Int, screenH: Int): CollectedWindows =
@@ -777,6 +812,8 @@ class AgentAccessibilityService : AccessibilityService() {
 
         val rawApps = ArrayList<RawWin>()
         val rawMetas = ArrayList<RawWin>()
+        var rootNonNullCount = 0
+        var rootRefreshedCount = 0
         for (w in winList) {
             val rect = Rect()
             w.getBoundsInScreen(rect)
@@ -820,6 +857,15 @@ class AgentAccessibilityService : AccessibilityService() {
                 continue
             }
             val r = w.root
+            if (r != null) {
+                rootNonNullCount++
+                val prePkg = r.packageName?.toString()?.trim().orEmpty()
+                if (retainRoots && WeChatInAppAccountDetector.isWeChatPackage(prePkg)) {
+                    if (runCatching { r.refresh() }.getOrDefault(false)) {
+                        rootRefreshedCount++
+                    }
+                }
+            }
             val rPkg = r?.packageName?.toString()?.trim().orEmpty()
             val hasVisibleBounds = rect.width() > 0 && rect.height() > 0 &&
                 rect.right > 0 && rect.bottom > 0 &&
@@ -922,10 +968,71 @@ class AgentAccessibilityService : AccessibilityService() {
                 )
             }
             if (!retainRoots) {
-                return CollectedWindows(emptyList(), metas, imeVisible, imeBoundsNorm)
+                return CollectedWindows(
+                    emptyList(),
+                    metas,
+                    imeVisible,
+                    imeBoundsNorm,
+                    WindowCollectDiag(
+                        rawWindowCount = winList.size,
+                        rootNonNullCount = rootNonNullCount,
+                        rootRefreshedCount = rootRefreshedCount,
+                    ),
+                )
             }
             rawApps.sortWith(orderComparator)
+            var usedActiveRootFallback = false
+            if (rawApps.size == 1 && metas.size == 1) {
+                val primary = rawApps[0]
+                val primaryRoot = primary.root
+                if (primaryRoot != null &&
+                    WeChatInAppAccountDetector.isWeChatPackage(primary.pkg) &&
+                    primaryRoot.childCount == 0
+                ) {
+                    val primaryRootPkg = primaryRoot.packageName?.toString()?.trim().orEmpty()
+                    val primaryRootWinId = primaryRoot.windowId
+                    val hasCloneOrUncertain = !primary.rootReadable ||
+                        WeChatInAppAccountDetector.hasCloneTitleMarker(primary.title)
+                    val imeAbn = UiTreeExtractor.isAbnormalImeBounds(imeVisible, imeBoundsNorm)
+                    val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+                    if (activeRoot != null) {
+                        val activeRefreshed = runCatching { activeRoot.refresh() }.getOrDefault(false)
+                        if (activeRefreshed) rootRefreshedCount++
+                        val activePkg = activeRoot.packageName?.toString()?.trim().orEmpty()
+                        val accept = shouldRecoverStaleEmptyRoot(
+                            singleWindowPkg = primary.pkg,
+                            primaryRootPkg = primaryRootPkg,
+                            primaryRootChildCount = primaryRoot.childCount,
+                            singleWindowId = primary.winId,
+                            primaryRootWindowId = primaryRootWinId,
+                            activeRootPkg = activePkg,
+                            activeRootWindowId = activeRoot.windowId,
+                            activeRootChildCount = activeRoot.childCount,
+                            activeRootRefreshed = activeRefreshed,
+                            isFocusedOrActive = primary.focused || primary.active,
+                            visibleWindowCount = metas.size,
+                            appWindowCount = rawApps.size,
+                            hasCloneOrUncertainIdentity = hasCloneOrUncertain,
+                            isOccluded = imeAbn,
+                        )
+                        if (accept) {
+                            @Suppress("DEPRECATION")
+                            runCatching { primaryRoot.recycle() }
+                            val fbRect = Rect(primary.bounds)
+                            if (fbRect.isEmpty) activeRoot.getBoundsInScreen(fbRect)
+                            rawApps[0] = primary.copy(root = activeRoot, bounds = fbRect)
+                            usedActiveRootFallback = true
+                        } else {
+                            @Suppress("DEPRECATION")
+                            runCatching { activeRoot.recycle() }
+                        }
+                    }
+                }
+            }
+            var zeroChildCount = 0
             val entries = rawApps.take(4).mapIndexed { idx, rw ->
+                val rootNode = rw.root!!
+                if (rootNode.childCount == 0) zeroChildCount++
                 val area = rw.bounds.width().toLong() * rw.bounds.height().toLong()
                 val label = when {
                     idx == 0 && rawApps.size > 1 && area < (screenArea * 82L) / 100L -> "dialog"
@@ -933,7 +1040,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     else -> "app"
                 }
                 WindowRootEntry(
-                    root = rw.root!!,
+                    root = rootNode,
                     bounds = rw.bounds,
                     label = label,
                     zOrder = idx,
@@ -946,15 +1053,43 @@ class AgentAccessibilityService : AccessibilityService() {
                 @Suppress("DEPRECATION")
                 runCatching { rawApps[i].root?.recycle() }
             }
-            return CollectedWindows(entries, metas, imeVisible, imeBoundsNorm)
+            return CollectedWindows(
+                entries,
+                metas,
+                imeVisible,
+                imeBoundsNorm,
+                WindowCollectDiag(
+                    rawWindowCount = winList.size,
+                    rootNonNullCount = rootNonNullCount,
+                    rootRefreshedCount = rootRefreshedCount,
+                    rootZeroChildCount = zeroChildCount,
+                    usedActiveRootFallback = usedActiveRootFallback,
+                ),
+            )
         }
 
         if (winList.isNotEmpty()) {
-            return CollectedWindows(emptyList(), emptyList(), imeVisible, imeBoundsNorm)
+            return CollectedWindows(
+                emptyList(),
+                emptyList(),
+                imeVisible,
+                imeBoundsNorm,
+                WindowCollectDiag(
+                    rawWindowCount = winList.size,
+                    rootNonNullCount = rootNonNullCount,
+                    rootRefreshedCount = rootRefreshedCount,
+                ),
+            )
         }
 
         val fallback = getActiveAppRoot()
         if (fallback != null) {
+            val preFbPkg = fallback.packageName?.toString()?.trim().orEmpty()
+            if (retainRoots && WeChatInAppAccountDetector.isWeChatPackage(preFbPkg)) {
+                if (runCatching { fallback.refresh() }.getOrDefault(false)) {
+                    rootRefreshedCount++
+                }
+            }
             val rect = Rect()
             fallback.getBoundsInScreen(rect)
             val fbPkg = fallback.packageName?.toString()?.trim().orEmpty()
@@ -971,7 +1106,18 @@ class AgentAccessibilityService : AccessibilityService() {
             if (!retainRoots) {
                 @Suppress("DEPRECATION")
                 runCatching { fallback.recycle() }
-                return CollectedWindows(emptyList(), listOf(fbMeta), imeVisible, imeBoundsNorm)
+                return CollectedWindows(
+                    emptyList(),
+                    listOf(fbMeta),
+                    imeVisible,
+                    imeBoundsNorm,
+                    WindowCollectDiag(
+                        rawWindowCount = winList.size,
+                        rootNonNullCount = rootNonNullCount + 1,
+                        rootRefreshedCount = rootRefreshedCount,
+                        usedActiveRootFallback = true,
+                    ),
+                )
             }
             return CollectedWindows(
                 appWindows = listOf(
@@ -988,9 +1134,26 @@ class AgentAccessibilityService : AccessibilityService() {
                 visibleMetas = listOf(fbMeta),
                 imeVisible = imeVisible,
                 imeBoundsNorm = imeBoundsNorm,
+                diag = WindowCollectDiag(
+                    rawWindowCount = winList.size,
+                    rootNonNullCount = rootNonNullCount + 1,
+                    rootRefreshedCount = rootRefreshedCount,
+                    rootZeroChildCount = if (fallback.childCount == 0) 1 else 0,
+                    usedActiveRootFallback = true,
+                ),
             )
         }
-        return CollectedWindows(emptyList(), emptyList(), imeVisible, imeBoundsNorm)
+        return CollectedWindows(
+            emptyList(),
+            emptyList(),
+            imeVisible,
+            imeBoundsNorm,
+            WindowCollectDiag(
+                rawWindowCount = winList.size,
+                rootNonNullCount = rootNonNullCount,
+                rootRefreshedCount = rootRefreshedCount,
+            ),
+        )
     }
 
     fun getActiveAppRoot(): AccessibilityNodeInfo? {
@@ -1413,6 +1576,20 @@ class AgentAccessibilityService : AccessibilityService() {
                     visibleWindows = collected.visibleMetas,
                 )
             )
+            val readableMetaCount = collected.visibleMetas.count { it.rootReadable }
+            val mergedStats = (snap.debugStats ?: com.touchlink.android.a11y.UiTreeExtractDiagStats()).copy(
+                rawWindowCount = collected.diag.rawWindowCount,
+                appWindowCount = collected.appWindows.size,
+                visibleMetaCount = collected.visibleMetas.size,
+                readableMetaCount = readableMetaCount,
+                rootNonNullCount = collected.diag.rootNonNullCount,
+                rootRefreshedCount = collected.diag.rootRefreshedCount,
+                rootZeroChildCount = collected.diag.rootZeroChildCount,
+                usedActiveRootFallback = collected.diag.usedActiveRootFallback,
+                guardAllowed = guardDecision.allowed,
+                postGuardAllowed = guardDecision.allowed,
+                guardStrippedNodes = !guardDecision.allowed && snap.nodes.isNotEmpty(),
+            )
             if (snap.pkg.isNotBlank()) {
                 _currentPackage.value = snap.pkg
             }
@@ -1427,19 +1604,21 @@ class AgentAccessibilityService : AccessibilityService() {
                     loading = false,
                     treeHash = "blocked_${guardDecision.source.wire}",
                     truncatedNodes = 0,
+                    debugStats = mergedStats,
                 ) to guardDecision
             }
+            val finalSnap = snap.copy(debugStats = mergedStats)
             if (updateCache) {
-                lastSnapshot = snap
+                lastSnapshot = finalSnap
                 synchronized(snapshotCacheLock) {
-                    snapshotCache[snap.snapshotId] = snap
+                    snapshotCache[finalSnap.snapshotId] = finalSnap
                     while (snapshotCache.size > 4) {
                         val oldest = snapshotCache.keys.firstOrNull() ?: break
                         snapshotCache.remove(oldest)
                     }
                 }
             }
-            snap to guardDecision
+            finalSnap to guardDecision
         } finally {
             for (win in collected.appWindows) {
                 @Suppress("DEPRECATION")

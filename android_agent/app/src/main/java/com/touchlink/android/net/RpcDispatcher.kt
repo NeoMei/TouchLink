@@ -2,13 +2,16 @@ package com.touchlink.android.net
 
 import android.content.Context
 import android.os.Build
+import com.touchlink.android.BuildConfig
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.exec.BatchRunner
+import com.touchlink.android.exec.CollectedObservation
 import com.touchlink.android.exec.ExecPolicy
 import com.touchlink.android.exec.HybridActionRouter
 import com.touchlink.android.exec.ObservationCollector
+import com.touchlink.android.exec.formatObserveTreeDiagnostic
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatPrivateChatPreparer
 import kotlinx.coroutines.CancellationException
@@ -288,8 +291,53 @@ class RpcDispatcher(
         val maxDim = params.optInt("screenshot_max_dim", 1440).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
         val maskPwd = params.optBoolean("mask_passwords", true)
-        val obs = observer.collect(includeTree, includeScreenshot, quality, maxNodes, maskPwd, maxDim, somOverlay)
-        return JSONObject().put("ok", true).put("observation", obs)
+        val obs = observer.collectDetailed(includeTree, includeScreenshot, quality, maxNodes, maskPwd, maxDim, somOverlay)
+        return buildObserveRpcResult(obs, includeTree)
+    }
+
+    internal fun buildObserveRpcResult(
+        obs: CollectedObservation,
+        includeTree: Boolean,
+        debugEnabled: Boolean = BuildConfig.DEBUG,
+    ): JSONObject {
+        val result = JSONObject().put("ok", true).put("observation", obs.envelope)
+        if (BuildConfig.DEBUG && debugEnabled && includeTree) {
+            val rpcCount = result.optJSONObject("observation")?.optJSONArray("nodes")?.length() ?: 0
+            val diag = resolveObserveRpcDiagnostic(
+                obs = obs,
+                includeTree = includeTree,
+                rpcNodeCount = rpcCount,
+                debugEnabled = true,
+            )
+            if (!diag.isNullOrBlank()) {
+                AgentRuntime.log("OBS_DIAG", diag)
+            }
+        }
+        return result
+    }
+
+    internal fun resolveObserveRpcDiagnostic(
+        obs: CollectedObservation,
+        includeTree: Boolean,
+        rpcNodeCount: Int,
+        debugEnabled: Boolean = BuildConfig.DEBUG,
+    ): String? {
+        if (!BuildConfig.DEBUG || !debugEnabled || !includeTree || rpcNodeCount != 0) return null
+        val envCount = obs.envelope.optJSONArray("nodes")?.length() ?: 0
+        if (obs.debugDiagnostic.isNotBlank() && envCount == rpcNodeCount) {
+            return obs.debugDiagnostic
+        }
+        return formatObserveTreeDiagnostic(
+            stats = obs.treeDiagStats,
+            includeTree = true,
+            bridgeNull = obs.bridgeNull || (obs.snapshot == null && obs.treeDiagStats == null),
+            guardAllowed = obs.treeDiagStats?.guardAllowed ?: !obs.envelope.optBoolean("isolation_blocked", false),
+            postGuardAllowed = obs.treeDiagStats?.postGuardAllowed ?: !obs.envelope.optBoolean("isolation_blocked", false),
+            guardStrippedNodes = obs.treeDiagStats?.guardStrippedNodes ?: false,
+            envelopeNodeCount = envCount,
+            rpcNodeCount = rpcNodeCount,
+            debugEnabled = true,
+        )
     }
 
     private suspend fun handleExec(params: JSONObject): JSONObject {
