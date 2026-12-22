@@ -6865,4 +6865,270 @@ class WeChatLiveReceptionTest {
             assertEquals(0, solidEng.getPendingCount())
         }
     }
+
+    @Test
+    fun testLiveBaselineMediaProbeEnumsForAllRejectAndDeliveryPaths() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_probe_01",
+            contactTitle = "诊断客户",
+            contactWechatId = "wxid_cust_probe_1",
+            verificationId = "cv_probe_1",
+            subscriptionId = "sub_probe_1",
+            baseTimeMs = 1_766_990_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 991, nowMs = 1_766_990_001_000L)
+        val canvas = 0xFFEDEDED.toInt()
+        val inputRgb = 0xFFF7F7F7.toInt()
+        val black = 0xFF000000.toInt()
+        val avatarFill = 0xFF3A7BD5.toInt()
+        val avatarStripe = 0xFF2B5EA8.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+
+        fun buildBasePixels(
+            sideDarkPx: Int = 0,
+            topDarkPx: Int = 0,
+            botDarkPx: Int = 0,
+            inputTopPx: Int = 2180,
+            mediaTopPx: Int = 1511,
+            mediaBotPx: Int = 2050,
+            extraTopMedia: Boolean = false,
+            dirtyRight: Boolean = false,
+            hideAvatar: Boolean = false,
+            unstableMargins: Boolean = false,
+        ): (Int, Int) -> Int = { px, py ->
+            when {
+                topDarkPx > 0 && py < topDarkPx -> black
+                botDarkPx > 0 && py >= 2376 - botDarkPx -> black
+                sideDarkPx > 0 && (px < sideDarkPx || px >= 1080 - sideDarkPx) -> black
+                unstableMargins && (px < 18 || px >= 1062) -> if ((py / 12) % 2 == 0) 0xFF1F7A8C.toInt() else 0xFFE67E22.toInt()
+                py >= inputTopPx -> inputRgb
+                !hideAvatar && px in 31..139 && py in mediaTopPx until (mediaTopPx + 109) ->
+                    if ((px + py) % 6 < 3) avatarFill else avatarStripe
+                px in 170..469 && py in mediaTopPx..mediaBotPx ->
+                    if ((px - 170) % 24 < 12) mediaFill else mediaStripe
+                extraTopMedia && px in 31..139 && py in 920 until 1029 ->
+                    if ((px + py) % 6 < 3) avatarFill else avatarStripe
+                extraTopMedia && px in 170..469 && py in 920..1440 ->
+                    if ((px - 170) % 24 < 12) mediaFill else mediaStripe
+                dirtyRight && px in 700..900 && py in mediaTopPx..mediaBotPx -> 0xFFE67E22.toInt()
+                else -> canvas
+            }
+        }
+
+        val baseBlocks = listOf(
+            OcrLineBlock("诊断客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧消息模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock("按住 说话", intArrayOf(220, 930, 720, 970)),
+        )
+
+        fun runBaseline(
+            blocks: List<OcrLineBlock>,
+            pixels: (Int, Int) -> Int,
+            skipAttach: Boolean = false,
+            widthPx: Int = 1080,
+            heightPx: Int = 2376,
+        ): LiveReceptionStepResult {
+            val frame = if (skipAttach) {
+                blocks
+            } else {
+                recognizeSyntheticChatFrame(blocks, widthPx = widthPx, heightPx = heightPx, pixelReader = pixels)
+            }
+            val eng = WeChatLiveReceptionEngine()
+            return eng.enableFromOcr(
+                ocrBlocks = frame,
+                input = obs,
+                guardDecision = guardDec,
+                contactSession = custSess,
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+        }
+
+        fun assertSafeProbeFormat(res: LiveReceptionStepResult) {
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(
+                    "Unexpected probe format: ${res.mediaBoundaryProbeDiag}",
+                    Regex(
+                        "^LIVE_MEDIA_PROBE stage=[A-Z0-9_]+ reason=[A-Z0-9_]+ " +
+                            "input_bar=[A-Z0-9_]+ input_top=[A-Z0-9_]+ cands=[A-Z0-9_]+ " +
+                            "aspect=[A-Z0-9_]+ margin=[A-Z0-9_]+ delivery=[A-Z0-9_]+$"
+                    ).matches(res.mediaBoundaryProbeDiag),
+                )
+                assertFalse(res.mediaBoundaryProbeDiag.contains("诊断客户"))
+                assertFalse(res.mediaBoundaryProbeDiag.contains("右侧旧消息模糊"))
+                assertFalse(res.mediaBoundaryProbeDiag.contains("wxid_"))
+            } else {
+                assertEquals("", res.mediaBoundaryProbeDiag)
+            }
+        }
+
+        // 1. Positive baseline MUST NOT emit probe rejection diagnostic; stepFromOcr MUST NOT emit it either
+        run {
+            val okFrame = recognizeSyntheticChatFrame(baseBlocks, pixelReader = buildBasePixels())
+            val eng = WeChatLiveReceptionEngine()
+            val okRes = eng.enableFromOcr(
+                okFrame, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, okRes.status)
+            assertEquals("", okRes.mediaBoundaryProbeDiag)
+
+            val stepRes = eng.stepFromOcr(
+                baseBlocks, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.PAUSED, stepRes.status)
+            assertEquals("", stepRes.mediaBoundaryProbeDiag)
+        }
+
+        // 2. Single-app side pillarbox (24px black borders) -> SIDE_DARK_PILLAR + full-chat blob rejected + PORTRAIT_TALL
+        run {
+            val res = runBaseline(baseBlocks, buildBasePixels(sideDarkPx = 24))
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("stage=MEDIA_STRUCTURE"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("reason=MEDIA_NORM_BOUNDS_OUT"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("aspect=PORTRAIT_TALL"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("margin=SIDE_DARK_PILLAR"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("delivery=ATTACHED_TO_ENGINE"))
+            }
+        }
+
+        // 3. Single-app top dark bar + side pillar -> TOP_AND_SIDE_DARK
+        run {
+            val res = runBaseline(baseBlocks, buildBasePixels(sideDarkPx = 20, topDarkPx = 40))
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag.contains("margin=TOP_AND_SIDE_DARK"))
+            }
+        }
+
+        // 4. Input bar misestimation / high OCR input chrome (< 865) truncates media [636..863] -> TRUNCATED_BAND_OR_INPUT_BAR + LT_865
+        run {
+            val highInputBlocks = listOf(
+                OcrLineBlock("诊断客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧消息模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 852, 720, 880)),
+            )
+            val res = runBaseline(highInputBlocks, buildBasePixels(inputTopPx = 2024))
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag.contains("stage=MEDIA_BOUNDS_OR_CLIP"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("reason=TRUNCATED_BAND_OR_INPUT_BAR"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("input_bar=PIXEL_AND_OCR"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("input_top=LT_865"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("cands=COARSE_1_VALID_0"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("delivery=ATTACHED_TO_ENGINE"))
+            }
+        }
+
+        // 5. In-media high-conf OCR collision -> MEDIA_OCR_OVERLAP
+        run {
+            val mediaOverlapBlocks = baseBlocks + OcrLineBlock("图内误识别字", intArrayOf(210, 720, 380, 755), confidence = 0.95f)
+            val res = runBaseline(mediaOverlapBlocks, buildBasePixels())
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag.contains("stage=MEDIA_OCR_OVERLAP"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("reason=MEDIA_OCR_OVERLAP"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("cands=COARSE_1_VALID_0"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("delivery=ATTACHED_TO_ENGINE"))
+            }
+        }
+
+        // 6. Avatar high-conf OCR collision -> AVATAR_OCR_OVERLAP
+        run {
+            val avatarOverlapBlocks = baseBlocks + OcrLineBlock("头像字", intArrayOf(40, 645, 115, 675), confidence = 0.95f)
+            val res = runBaseline(avatarOverlapBlocks, buildBasePixels())
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag.contains("stage=AVATAR_OCR_OVERLAP"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("reason=AVATAR_OCR_OVERLAP"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("cands=COARSE_1_VALID_0"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("delivery=ATTACHED_TO_ENGINE"))
+            }
+        }
+
+        // 7. Structure rejections: dirty right canvas & missing avatar
+        run {
+            val resRight = runBaseline(baseBlocks, buildBasePixels(dirtyRight = true))
+            assertEquals(LiveReceptionStatus.IDLE, resRight.status)
+            assertSafeProbeFormat(resRight)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(resRight.mediaBoundaryProbeDiag.contains("stage=MEDIA_STRUCTURE"))
+                assertTrue(resRight.mediaBoundaryProbeDiag.contains("reason=MEDIA_RIGHT_NOT_CANVAS"))
+            }
+
+            val resNoAvatar = runBaseline(baseBlocks, buildBasePixels(hideAvatar = true))
+            assertEquals(LiveReceptionStatus.IDLE, resNoAvatar.status)
+            assertSafeProbeFormat(resNoAvatar)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(resNoAvatar.mediaBoundaryProbeDiag.contains("stage=AVATAR_SEARCH"))
+                assertTrue(resNoAvatar.mediaBoundaryProbeDiag.contains("reason=AVATAR_MISSING"))
+            }
+        }
+
+        // 8. Multi-candidate rejection -> MULTI_CANDIDATE + VALID_2_PLUS
+        run {
+            val res = runBaseline(baseBlocks, buildBasePixels(extraTopMedia = true))
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag.contains("stage=MULTI_CANDIDATE"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("reason=MULTI_CANDIDATE"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("cands=VALID_2_PLUS"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("delivery=ATTACHED_TO_ENGINE"))
+            }
+        }
+
+        // 9. Measurement failure -> MEAS_CANVAS_UNSTABLE + OBS_NULL_MEAS_FAILED
+        run {
+            val res = runBaseline(baseBlocks, buildBasePixels(unstableMargins = true))
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag.contains("stage=INPUT_BAR_MEASURE"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("reason=MEAS_CANVAS_UNSTABLE"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("margin=MARGIN_NON_UNIFORM"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("delivery=OBS_NULL_MEAS_FAILED"))
+            }
+        }
+
+        // 10. Dropped/unattached observation -> DROPPED_OR_UNATTACHED + ENGINE_NO_MEDIA_OBS
+        run {
+            val res = runBaseline(baseBlocks, buildBasePixels(), skipAttach = true)
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag.contains("stage=ENGINE_BASELINE"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("reason=ENGINE_NO_MEDIA_OBS"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("delivery=DROPPED_OR_UNATTACHED"))
+            }
+        }
+
+        // 11. Release build guard: debugEnabled = false MUST emit empty string
+        run {
+            val eng = WeChatLiveReceptionEngine()
+            assertEquals(
+                "",
+                eng.formatLiveMediaProbeDiag(
+                    probe = HistoryMediaBaselineProbe(
+                        stage = MediaProbeStage.MEDIA_OCR_OVERLAP,
+                        reason = MediaProbeRejectReason.MEDIA_OCR_OVERLAP,
+                    ),
+                    delivery = MediaProbeEngineDelivery.ATTACHED_TO_ENGINE,
+                    debugEnabled = false,
+                ),
+            )
+        }
+    }
 }

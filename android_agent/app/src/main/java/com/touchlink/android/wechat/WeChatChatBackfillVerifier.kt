@@ -12,6 +12,114 @@ enum class HistoryMediaBoundaryStatus {
     DUPLICATE_OR_AMBIGUOUS,
 }
 
+enum class MediaProbeStage {
+    NONE,
+    INPUT_BAR_MEASURE,
+    COARSE_COMPONENT,
+    MEDIA_BOUNDS_OR_CLIP,
+    MEDIA_STRUCTURE,
+    MEDIA_OCR_OVERLAP,
+    AVATAR_SEARCH,
+    AVATAR_STRUCTURE,
+    AVATAR_OCR_OVERLAP,
+    MULTI_CANDIDATE,
+    TRAILING_OR_BOTTOM,
+    ENGINE_BASELINE,
+}
+
+enum class MediaProbeRejectReason {
+    NONE,
+    MEAS_INVALID_FRAME,
+    MEAS_CANCELLED,
+    MEAS_NOT_CHAT_SCREEN,
+    MEAS_BAND_TOO_SMALL,
+    MEAS_CANVAS_UNSTABLE,
+    NO_COARSE_COMPONENT,
+    COARSE_OUT_OF_LANE,
+    COARSE_TOO_SMALL,
+    CONTOUR_TRIM_FAILED,
+    MEDIA_TOO_SMALL,
+    MEDIA_NORM_BOUNDS_OUT,
+    TRUNCATED_BAND_OR_INPUT_BAR,
+    TRUNCATED_FRAME_EDGE,
+    CLIPPED_ABOVE_OR_BELOW_DIRTY,
+    MEDIA_RIGHT_NOT_CANVAS,
+    MEDIA_INTERIOR_OR_EDGE_WEAK,
+    MEDIA_OCR_OVERLAP,
+    AVATAR_MISSING,
+    AVATAR_SHAPE_OR_ALIGN,
+    AVATAR_OCR_OVERLAP,
+    AVATAR_ISOLATION_OR_FILL,
+    MULTI_CANDIDATE,
+    TRAILING_OR_BOTTOM,
+    ENGINE_LOW_CONF_INBOUND,
+    ENGINE_NO_UNCERTAIN_HISTORY,
+    ENGINE_ABOVE_NOT_ONLY_RIGHT,
+    ENGINE_NO_BLURRED_RIGHT_ABOVE,
+    ENGINE_RISK_SIGNAL,
+    ENGINE_NOT_ELIGIBLE,
+    ENGINE_NO_MEDIA_OBS,
+}
+
+enum class MediaProbeInputBarCategory {
+    UNMEASURED,
+    PIXEL_AND_OCR,
+    PIXEL_ONLY,
+    OCR_ONLY_NO_PIXEL,
+    NONE_FALLBACK,
+}
+
+enum class MediaProbeInputTopBucket {
+    NONE,
+    LT_865,
+    B865_904,
+    B905_965,
+    GT_965,
+}
+
+enum class MediaProbeCandidateBucket {
+    ZERO,
+    COARSE_1_VALID_0,
+    COARSE_2_PLUS_VALID_0,
+    VALID_1,
+    VALID_2_PLUS,
+}
+
+enum class MediaProbeFrameAspectBucket {
+    UNKNOWN,
+    LANDSCAPE_OR_SQ,
+    PORTRAIT_COMPACT,
+    PORTRAIT_STD,
+    PORTRAIT_TALL,
+    PORTRAIT_ULTRA_TALL,
+}
+
+enum class MediaProbeFrameMarginBucket {
+    UNKNOWN,
+    NORMAL_CANVAS,
+    BOTTOM_DARK_ONLY,
+    TOP_DARK_BAR,
+    SIDE_DARK_PILLAR,
+    TOP_AND_SIDE_DARK,
+    MARGIN_NON_UNIFORM,
+}
+
+enum class MediaProbeEngineDelivery {
+    ATTACHED_TO_ENGINE,
+    OBS_NULL_MEAS_FAILED,
+    DROPPED_OR_UNATTACHED,
+}
+
+data class HistoryMediaBaselineProbe(
+    val stage: MediaProbeStage = MediaProbeStage.NONE,
+    val reason: MediaProbeRejectReason = MediaProbeRejectReason.NONE,
+    val inputBarCategory: MediaProbeInputBarCategory = MediaProbeInputBarCategory.UNMEASURED,
+    val inputTopBucket: MediaProbeInputTopBucket = MediaProbeInputTopBucket.NONE,
+    val candidateBucket: MediaProbeCandidateBucket = MediaProbeCandidateBucket.ZERO,
+    val aspectBucket: MediaProbeFrameAspectBucket = MediaProbeFrameAspectBucket.UNKNOWN,
+    val marginBucket: MediaProbeFrameMarginBucket = MediaProbeFrameMarginBucket.UNKNOWN,
+)
+
 data class TrailingHistoryRowObservation(
     val boundsPx: IntArray,
     val boundsNorm: IntArray,
@@ -39,6 +147,7 @@ data class HistoryMediaBoundaryObservation(
     val inputBarTopPx: Int = 0,
     val trailingRow: TrailingHistoryRowObservation? = null,
     val rejectReasonCode: String = "",
+    internal val baselineProbe: HistoryMediaBaselineProbe? = null,
 )
 
 data class OcrLineBlock(
@@ -58,6 +167,7 @@ data class OcrLineBlock(
     internal val menuRegionRecheckState: String = "",
     internal val secondPassDiagState: String = "",
     internal val historyMediaBoundaryObservation: HistoryMediaBoundaryObservation? = null,
+    internal val historyMediaBaselineProbe: HistoryMediaBaselineProbe? = null,
 )
 
 data class ChatBackfillMessage(

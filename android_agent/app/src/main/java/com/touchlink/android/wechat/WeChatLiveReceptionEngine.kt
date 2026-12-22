@@ -1518,10 +1518,134 @@ class WeChatLiveReceptionEngine(
         ""
     }
 
+    internal fun formatLiveMediaProbeDiag(
+        probe: HistoryMediaBaselineProbe,
+        delivery: MediaProbeEngineDelivery,
+        debugEnabled: Boolean = com.touchlink.android.BuildConfig.DEBUG,
+    ): String = if (com.touchlink.android.BuildConfig.DEBUG && debugEnabled) {
+        "LIVE_MEDIA_PROBE stage=${probe.stage.name} reason=${probe.reason.name} " +
+            "input_bar=${probe.inputBarCategory.name} input_top=${probe.inputTopBucket.name} " +
+            "cands=${probe.candidateBucket.name} aspect=${probe.aspectBucket.name} " +
+            "margin=${probe.marginBucket.name} delivery=${delivery.name}"
+    } else {
+        ""
+    }
+
+    private fun mapEngineRejectReason(reason: BaselineMediaDiagReason): MediaProbeRejectReason = when (reason) {
+        BaselineMediaDiagReason.NOT_ELIGIBLE_ROLE_OR_CONSENT -> MediaProbeRejectReason.ENGINE_NOT_ELIGIBLE
+        BaselineMediaDiagReason.LOW_CONF_INBOUND_PRESENT -> MediaProbeRejectReason.ENGINE_LOW_CONF_INBOUND
+        BaselineMediaDiagReason.NO_UNCERTAIN_HISTORY -> MediaProbeRejectReason.ENGINE_NO_UNCERTAIN_HISTORY
+        BaselineMediaDiagReason.NO_MEDIA_OBS -> MediaProbeRejectReason.ENGINE_NO_MEDIA_OBS
+        BaselineMediaDiagReason.DUPLICATE_MEDIA -> MediaProbeRejectReason.MULTI_CANDIDATE
+        BaselineMediaDiagReason.ABOVE_NOT_ONLY_RIGHT_LOW_CONF -> MediaProbeRejectReason.ENGINE_ABOVE_NOT_ONLY_RIGHT
+        BaselineMediaDiagReason.NO_BLURRED_RIGHT_ABOVE -> MediaProbeRejectReason.ENGINE_NO_BLURRED_RIGHT_ABOVE
+        BaselineMediaDiagReason.RISK_SIGNAL_IN_BAND -> MediaProbeRejectReason.ENGINE_RISK_SIGNAL
+        BaselineMediaDiagReason.NO_MEDIA_CANDIDATE -> MediaProbeRejectReason.NO_COARSE_COMPONENT
+        BaselineMediaDiagReason.NO_INPUT_BAR,
+        BaselineMediaDiagReason.TRAILING_NO_TEXT,
+        BaselineMediaDiagReason.TRAILING_LOW_CONF,
+        BaselineMediaDiagReason.TRAILING_RISK_TEXT,
+        BaselineMediaDiagReason.TRAILING_MULTI_OR_AMBIGUOUS,
+        BaselineMediaDiagReason.TRAILING_MORPHOLOGY,
+        BaselineMediaDiagReason.OCR_BELOW_MEDIA,
+        BaselineMediaDiagReason.NO_BOTTOM_WHITESPACE,
+        BaselineMediaDiagReason.UNEXPLAINED_BELOW -> MediaProbeRejectReason.TRAILING_OR_BOTTOM
+    }
+
+    private fun resolveBaselineMediaProbeDiag(
+        ocrBlocks: List<OcrLineBlock>,
+        rejectReason: BaselineMediaDiagReason?,
+    ): String {
+        if (!com.touchlink.android.BuildConfig.DEBUG || rejectReason == null) return ""
+        val mediaObs = ocrBlocks.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
+        val attachedProbe = mediaObs?.baselineProbe ?: ocrBlocks.firstNotNullOfOrNull { it.historyMediaBaselineProbe }
+        val delivery = when {
+            mediaObs != null -> MediaProbeEngineDelivery.ATTACHED_TO_ENGINE
+            attachedProbe != null -> MediaProbeEngineDelivery.OBS_NULL_MEAS_FAILED
+            else -> MediaProbeEngineDelivery.DROPPED_OR_UNATTACHED
+        }
+        val baseProbe = attachedProbe ?: if (mediaObs != null) {
+            val candBucket = when {
+                mediaObs.status == HistoryMediaBoundaryStatus.DUPLICATE_OR_AMBIGUOUS || mediaObs.candidateCount > 1 ->
+                    MediaProbeCandidateBucket.VALID_2_PLUS
+                mediaObs.status == HistoryMediaBoundaryStatus.UNIQUE_COMPLETE && mediaObs.candidateCount == 1 ->
+                    MediaProbeCandidateBucket.VALID_1
+                else -> MediaProbeCandidateBucket.ZERO
+            }
+            val topNorm = if (mediaObs.hasInputBarStructure && mediaObs.inputBarTopPx > 0 && mediaObs.frameHeightPx > 0) {
+                ((mediaObs.inputBarTopPx * 1000) / mediaObs.frameHeightPx).coerceIn(0, 1000)
+            } else {
+                null
+            }
+            val topBucket = when {
+                topNorm == null -> MediaProbeInputTopBucket.NONE
+                topNorm < 865 -> MediaProbeInputTopBucket.LT_865
+                topNorm <= 904 -> MediaProbeInputTopBucket.B865_904
+                topNorm <= 965 -> MediaProbeInputTopBucket.B905_965
+                else -> MediaProbeInputTopBucket.GT_965
+            }
+            HistoryMediaBaselineProbe(
+                inputBarCategory = if (mediaObs.hasInputBarStructure) {
+                    MediaProbeInputBarCategory.PIXEL_ONLY
+                } else {
+                    MediaProbeInputBarCategory.NONE_FALLBACK
+                },
+                inputTopBucket = topBucket,
+                candidateBucket = candBucket,
+                aspectBucket = LocalScreenOcrCapture.classifyFrameAspectBucket(mediaObs.frameWidthPx, mediaObs.frameHeightPx),
+            )
+        } else {
+            HistoryMediaBaselineProbe()
+        }
+        val engineRejectedAfterComplete = rejectReason in setOf(
+            BaselineMediaDiagReason.NOT_ELIGIBLE_ROLE_OR_CONSENT,
+            BaselineMediaDiagReason.LOW_CONF_INBOUND_PRESENT,
+            BaselineMediaDiagReason.NO_UNCERTAIN_HISTORY,
+            BaselineMediaDiagReason.ABOVE_NOT_ONLY_RIGHT_LOW_CONF,
+            BaselineMediaDiagReason.NO_BLURRED_RIGHT_ABOVE,
+            BaselineMediaDiagReason.RISK_SIGNAL_IN_BAND,
+        )
+        val (resolvedStage, resolvedReason) = when {
+            mediaObs == null -> {
+                if (attachedProbe != null && attachedProbe.stage != MediaProbeStage.NONE) {
+                    attachedProbe.stage to attachedProbe.reason
+                } else {
+                    MediaProbeStage.ENGINE_BASELINE to mapEngineRejectReason(rejectReason)
+                }
+            }
+            mediaObs.status == HistoryMediaBoundaryStatus.UNIQUE_COMPLETE &&
+                !mediaObs.hasUnexplainedContentBelowMedia &&
+                mediaObs.hasNeutralBottomWhitespace &&
+                engineRejectedAfterComplete -> {
+                MediaProbeStage.ENGINE_BASELINE to mapEngineRejectReason(rejectReason)
+            }
+            attachedProbe != null && attachedProbe.stage != MediaProbeStage.NONE -> {
+                attachedProbe.stage to attachedProbe.reason
+            }
+            else -> {
+                val fallbackStage = when (mediaObs.status) {
+                    HistoryMediaBoundaryStatus.DUPLICATE_OR_AMBIGUOUS -> MediaProbeStage.MULTI_CANDIDATE
+                    HistoryMediaBoundaryStatus.UNIQUE_COMPLETE -> MediaProbeStage.TRAILING_OR_BOTTOM
+                    HistoryMediaBoundaryStatus.NONE -> MediaProbeStage.COARSE_COMPONENT
+                }
+                fallbackStage to mapEngineRejectReason(rejectReason)
+            }
+        }
+        return formatLiveMediaProbeDiag(
+            probe = baseProbe.copy(stage = resolvedStage, reason = resolvedReason),
+            delivery = delivery,
+            debugEnabled = true,
+        )
+    }
+
     private fun LiveReceptionStepResult.withBaselineMediaRejectDiag(
         reason: BaselineMediaDiagReason?,
+        probeDiag: String = "",
     ): LiveReceptionStepResult = if (reason != null && com.touchlink.android.BuildConfig.DEBUG) {
-        copy(mediaBoundaryRejectDiag = formatBaselineMediaRejectDiag(reason, debugEnabled = true))
+        copy(
+            mediaBoundaryRejectDiag = formatBaselineMediaRejectDiag(reason, debugEnabled = true),
+            mediaBoundaryProbeDiag = probeDiag,
+        )
     } else {
         this
     }
@@ -1675,7 +1799,10 @@ class WeChatLiveReceptionEngine(
                     LiveDiagPhase.BASELINE,
                     LiveDiagOutcome.REJECT,
                     resolveUncertainDiagDetail(parsed, isManager),
-                ).withBaselineMediaRejectDiag(baselineMediaRejectReason)
+                ).withBaselineMediaRejectDiag(
+                    reason = baselineMediaRejectReason,
+                    probeDiag = resolveBaselineMediaProbeDiag(ocrBlocks, baselineMediaRejectReason),
+                )
             }
         }
         if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
