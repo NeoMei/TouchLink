@@ -528,6 +528,54 @@ object WeChatChatBackfillVerifier {
         "以下为新消息",
     )
 
+    private val TRAILING_IMAGE_HINT_MEDIA_NOUNS = listOf(
+        "图片",
+        "原图",
+        "大图",
+        "照片",
+        "相片",
+        "图像",
+        "image",
+        "photo",
+    )
+
+    private val TRAILING_IMAGE_HINT_ACTION_OR_STATE_CUES = listOf(
+        "提示",
+        "查看",
+        "打开",
+        "下载",
+        "加载",
+        "重新",
+        "清理",
+        "过期",
+        "失效",
+        "浏览",
+        "详情",
+        "点击",
+        "长按",
+        "放大",
+        "保存",
+        "说明",
+        "view",
+        "open",
+        "retry",
+        "expired",
+    )
+
+    internal fun isTrailingImageHintTextForMediaBoundary(rawText: String): Boolean {
+        val clean = rawText.trim().replace(Regex("\\s+"), " ")
+        if (clean.length !in 4..28) return false
+        if (isRiskSignalTextForMediaBypass(clean)) return false
+        if (TIME_BAR_REGEX.matches(clean) || SYSTEM_DIVIDER_NEW_MSG_REGEX.matches(clean)) return false
+        if (isStructuredSystemNoticeText(clean)) return false
+        val box = VisibleTextBox(text = clean, cls = "OcrLine", bounds = intArrayOf(350, 800, 650, 825))
+        if (isNavigationChromeBox(box, 955) || isNewMessagePillBox(box) || clean in CHAT_INPUT_OCR_CHROME) return false
+        if (clean.any { it == '？' || it == '?' || it == '！' || it == '!' }) return false
+        val hasNoun = TRAILING_IMAGE_HINT_MEDIA_NOUNS.any { clean.contains(it, ignoreCase = true) }
+        val hasCue = TRAILING_IMAGE_HINT_ACTION_OR_STATE_CUES.any { clean.contains(it, ignoreCase = true) }
+        return hasNoun && hasCue
+    }
+
     internal fun isRiskSignalTextForMediaBypass(rawText: String): Boolean {
         val clean = rawText.trim()
         if (clean.isEmpty()) return false

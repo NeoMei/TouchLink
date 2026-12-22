@@ -3130,11 +3130,30 @@ object LocalScreenOcrCapture {
                     return null
                 }
 
-                // Pixel appearance check: neutral muted gray glyphs with internal canvas gaps (rejects solid white/gray/colored shapes)
+                // Pixel appearance check:
+                // 1) Original strict neutral muted gray (>=85% neutral non-canvas glyphs)
+                // 2) Narrow dual-verified exception: muted gray prefix + single WeChat link blue-gray (#576b95 / AA) suffix
+                fun isWeChatLinkBlueGrayRgb(c: Int): Boolean {
+                    if (isNeutralRgb(c)) return false
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    if (b <= g || g < r - 2) return false
+                    val bMinusG = b - g
+                    val gMinusR = g - r
+                    val bMinusR = b - r
+                    if (bMinusG < 6 || gMinusR < (bMinusG / 4) - 4) return false
+                    if (bMinusR !in 25..88) return false
+                    if (b > 215 || bMinusR * 100 > max(1, b) * 58) return false
+                    return true
+                }
+
                 var totalGrid = 0
                 var canvasGrid = 0
                 var nonCanvasGrid = 0
                 var neutralNonCanvas = 0
+                var linkBlueNonCanvas = 0
+                var otherColoredNonCanvas = 0
                 var lumaSum = 0L
                 for (gy in 0 until 6) {
                     val pyGrid = rowT + ((rH * (10 + gy * 16)) / 100).coerceIn(0, rH - 1)
@@ -3146,18 +3165,112 @@ object LocalScreenOcrCapture {
                             canvasGrid++
                         } else {
                             nonCanvasGrid++
-                            if (isNeutralRgb(c)) neutralNonCanvas++
+                            when {
+                                isNeutralRgb(c) -> neutralNonCanvas++
+                                isWeChatLinkBlueGrayRgb(c) -> linkBlueNonCanvas++
+                                else -> otherColoredNonCanvas++
+                            }
                             lumaSum += rgbLuma(c)
                         }
                     }
                 }
-                if (nonCanvasGrid < 8 ||
-                    neutralNonCanvas * 100 < nonCanvasGrid * 85 ||
-                    canvasGrid * 100 < totalGrid * 18
-                ) {
+                if (nonCanvasGrid < 8 || canvasGrid * 100 < totalGrid * 18) {
                     rejectReasonCode = "TRAILING_MORPHOLOGY"
                     return null
                 }
+
+                var isDualToneLinkRow = false
+                var splitNormX = -1
+                val neutralOk = neutralNonCanvas * 100 >= nonCanvasGrid * 85
+                if (!neutralOk) {
+                    val basicCountsOk = neutralNonCanvas >= 6 &&
+                        linkBlueNonCanvas >= 4 &&
+                        otherColoredNonCanvas == 0 &&
+                        (neutralNonCanvas + linkBlueNonCanvas) * 100 >= nonCanvasGrid * 94
+                    if (!basicCountsOk) {
+                        rejectReasonCode = "TRAILING_MORPHOLOGY"
+                        return null
+                    }
+                    // Verify spatial left-gray-prefix -> single right-blue-gray-link-suffix order across 24 columns
+                    val sweepCols = 24
+                    val colTypes = IntArray(sweepCols) // 0=gap, 1=gray, 2=link
+                    val colLinkHits = IntArray(sweepCols)
+                    val colNonCanvasHits = IntArray(sweepCols)
+                    var sweepOtherColored = 0
+                    for (ci in 0 until sweepCols) {
+                        val cx = rowL + ((rW * (2 + (ci * 96) / (sweepCols - 1))) / 100).coerceIn(0, rW - 1)
+                        var cGray = 0
+                        var cLink = 0
+                        for (ry in 0 until 8) {
+                            val py = rowT + ((rH * (10 + ry * 11)) / 100).coerceIn(0, rH - 1)
+                            val pc = pixelReader(cx, py)
+                            if (isCanvas(pc)) continue
+                            when {
+                                isNeutralRgb(pc) -> cGray++
+                                isWeChatLinkBlueGrayRgb(pc) -> cLink++
+                                else -> sweepOtherColored++
+                            }
+                        }
+                        colLinkHits[ci] = cLink
+                        colNonCanvasHits[ci] = cGray + cLink
+                        colTypes[ci] = when {
+                            cLink > 0 -> 2
+                            cGray > 0 -> 1
+                            else -> 0
+                        }
+                    }
+                    if (sweepOtherColored > 0) {
+                        rejectReasonCode = "TRAILING_MORPHOLOGY"
+                        return null
+                    }
+                    val firstLinkCol = colTypes.indexOfFirst { it == 2 }
+                    if (firstLinkCol !in 3 until (sweepCols - 3)) {
+                        rejectReasonCode = "TRAILING_MORPHOLOGY"
+                        return null
+                    }
+                    var leftGrayCols = 0
+                    for (i in 0 until firstLinkCol) {
+                        if (colTypes[i] == 1) leftGrayCols++
+                    }
+                    if (leftGrayCols < 3) {
+                        rejectReasonCode = "TRAILING_MORPHOLOGY"
+                        return null
+                    }
+                    var rightLinkCols = 0
+                    var rightLinkHitSum = 0
+                    var rightNonCanvasSum = 0
+                    var consecGray = 0
+                    var hasTrailingGrayRun = false
+                    for (i in firstLinkCol until sweepCols) {
+                        rightLinkHitSum += colLinkHits[i]
+                        rightNonCanvasSum += colNonCanvasHits[i]
+                        when (colTypes[i]) {
+                            2 -> {
+                                rightLinkCols++
+                                consecGray = 0
+                            }
+                            1 -> {
+                                consecGray++
+                                if (consecGray >= 2 || colNonCanvasHits[i] >= 3) {
+                                    hasTrailingGrayRun = true
+                                    break
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+                    if (hasTrailingGrayRun ||
+                        rightLinkCols < 3 ||
+                        rightNonCanvasSum <= 0 ||
+                        rightLinkHitSum * 100 < rightNonCanvasSum * 35
+                    ) {
+                        rejectReasonCode = "TRAILING_MORPHOLOGY"
+                        return null
+                    }
+                    isDualToneLinkRow = true
+                    splitNormX = toNormX(rowL + (rW * firstLinkCol) / sweepCols)
+                }
+
                 val meanNonCanvasLuma = (lumaSum / nonCanvasGrid).toInt()
                 val canvasLuma = rgbLuma(canvasRgb)
                 val lumaContrast = abs(meanNonCanvasLuma - canvasLuma)
@@ -3218,6 +3331,21 @@ object LocalScreenOcrCapture {
                 if (!WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(blk)) {
                     rejectReasonCode = "TRAILING_LOW_CONF"
                     return null
+                }
+                if (isDualToneLinkRow) {
+                    if (!WeChatChatBackfillVerifier.isTrailingImageHintTextForMediaBoundary(blk.text)) {
+                        rejectReasonCode = "TRAILING_MORPHOLOGY"
+                        return null
+                    }
+                    if (b[0] > splitNormX - 25 ||
+                        b[2] < splitNormX + 25 ||
+                        abs(blkW - rowWNorm) > 65 ||
+                        abs(b[0] - rowNorm[0]) > 35 ||
+                        abs(b[2] - rowNorm[2]) > 35
+                    ) {
+                        rejectReasonCode = "TRAILING_MULTI_OR_AMBIGUOUS"
+                        return null
+                    }
                 }
 
                 // Sample compact local 8x3 cell-averaged RGB signature (in-memory only) before bitmap recycle
