@@ -863,6 +863,32 @@ object WeChatIsolationController {
         return expired
     }
 
+    internal fun confirmTransientPrimaryWechatReadableIfMatching(
+        pkg: String,
+        windowTitle: String,
+        windowId: Int,
+        osWindowUserMatchPrimary: Boolean? = null,
+        visibleWindows: List<VisibleWindowMeta> = emptyList(),
+        expectedFlowId: String = "",
+        expectedVerificationEpoch: Long = -1L,
+        sampleStartedAtMs: Long = System.currentTimeMillis(),
+        nowMs: Long = System.currentTimeMillis(),
+        triggerPath: WeChatGuardEngine.OcrConsentTriggerPath,
+        requireActiveConsent: Boolean = true,
+    ): WeChatGuardEngine.TransientReadableConfirmOutcome = engine.confirmTransientPrimaryWechatReadableIfMatching(
+        pkg = pkg,
+        windowTitle = windowTitle,
+        windowId = windowId,
+        osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+        visibleWindows = visibleWindows,
+        expectedFlowId = expectedFlowId,
+        expectedVerificationEpoch = expectedVerificationEpoch,
+        sampleStartedAtMs = sampleStartedAtMs,
+        nowMs = nowMs,
+        triggerPath = triggerPath,
+        requireActiveConsent = requireActiveConsent,
+    )
+
     fun restoreOcrConsentIfMatching(
         pkg: String,
         windowTitle: String,

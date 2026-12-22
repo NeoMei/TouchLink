@@ -1714,4 +1714,262 @@ class WeChatConsentProgressTest {
         assertFalse(attrB.unreadableUnregistered)
         assertFalse(attrB.primaryWechatFocusedOrActive)
     }
+
+    @Test
+    fun `precondition readable primary within 1500ms ends transient timer without early identity and rejects timeout or clock rollback`() {
+        val wechatFocused = wechat.copy(isFocused = true, isActive = true)
+        val unreadablePrimary = VisibleWindowMeta(
+            pkg = "",
+            windowId = 23,
+            isFocused = true,
+            isActive = true,
+            rootReadable = false,
+        )
+
+        fun setupTransientExpectedPrimary(
+            baseMs: Long,
+            asPickerStage: Boolean = false,
+        ): WeChatGuardEngine {
+            val g = WeChatGuardEngine(
+                WeChatIsolationConfig(
+                    boundWechatId = "wxid_cs_primary",
+                    subscriptionId = "sub_trans",
+                    bindingVersion = 3,
+                    managedProfileActive = true,
+                )
+            )
+            g.updateProfileProbe(ProfileProbeSnapshot(cloneProfileDetected = true))
+            g.startContactVerificationFlow(ContactVerificationRole.CUSTOMER, "林女士", nowMs = baseMs)
+            val meRes = g.stepContactVerificationFromOcr(
+                listOf(
+                    OcrLineBlock("微信号：wxid_cs_primary", intArrayOf(220, 220, 720, 270)),
+                    OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+                ),
+                returning.copy(nowMs = baseMs + 100L),
+                true,
+            )
+            assertEquals("need_private_chat", meRes.step)
+            g.beginOcrConsentSuspension(23, baseMs + 500L)
+            assertTrue(g.confirmAndNoteOcrConsentActivityWindow(24, nowMs = baseMs + 600L))
+            g.onForegroundOrWindowChanged(picker.pkg, "MediaProjectionPermissionActivity", 26, baseMs + 700L)
+            if (asPickerStage) {
+                g.onForegroundOrWindowChanged(picker.pkg, picker.activity, 27, baseMs + 800L)
+            }
+            val deferDec = g.onWindowObservation(
+                returning.copy(nowMs = baseMs + 1_000L, visibleWindows = listOf(unreadablePrimary))
+            )
+            assertFalse(deferDec.allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", deferDec.errorCode)
+            return g
+        }
+
+        // 1) Positive A: expected primary transiently unreadable at +1_000ms (with pre_stage=SUSPENDED_SYSTEM_PROMPT),
+        // BEFORE_CAPTURE precondition recovers within 500ms (+350ms), stays suspended until OCR completes >1500ms later.
+        val posA = setupTransientExpectedPrimary(baseMs = 10_000L, asPickerStage = false)
+        val confirmA = posA.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 11_340L,
+            nowMs = 11_350L,
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+        )
+        assertTrue(confirmA.ok)
+        assertTrue(confirmA.clearedTransientTimer)
+        // Must stay suspended — never verify identity or allow capture/send before final restore!
+        assertTrue(posA.hasActiveOcrConsentSuspension(11_350L))
+        assertFalse(posA.isOcrPrimaryVerified())
+        assertFalse(posA.checkScreenshotAllowed(11_350L).allowed)
+        assertFalse(posA.checkActionAllowed(org.json.JSONObject().put("type", "click"), 11_350L).allowed)
+        assertFalse(posA.checkActionAllowed(org.json.JSONObject().put("type", "send_message"), 11_350L).allowed)
+        val duringOcrAttr = posA.formatLiveGuardAttributionDiagnostic()
+        assertTrue(duringOcrAttr, duringOcrAttr.contains("trans_origin=EXPECTED_PRIMARY"))
+        assertTrue(duringOcrAttr, duringOcrAttr.contains("first_read_bucket=WITHIN_500MS"))
+        assertTrue(duringOcrAttr, duringOcrAttr.contains("first_read_trigger=BEFORE_CAPTURE"))
+        // No new accessibility event arrives; OCR finishes > 1500ms after 11_000L while suspension check fires mid-OCR.
+        assertTrue(posA.hasActiveOcrConsentSuspension(12_800L))
+        val postCheckA = posA.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 13_190L,
+            nowMs = 13_200L,
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.POST_CAPTURE_CHECK,
+        )
+        assertTrue(postCheckA.ok)
+        assertTrue(posA.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 13_210L, visibleWindows = listOf(wechatFocused)))
+        assertTrue(posA.isOcrPrimaryVerified())
+        assertEquals("LIVE_GUARD start_primary=true start_contact=false restored=OK stage=RESTORED owner=PRIMARY_SOLE_READABLE fail=NONE post_primary=true post_contact=false cause=CONTACT_MISSING",
+            posA.formatLiveGuardDiagnostic(nowMs = 13_210L, windowId = 23))
+
+        // 2) Positive B: empty visibleWindows fallback at BEFORE_CAPTURE does NOT end timer; AFTER_CAPTURE within 1500ms does.
+        val posB = setupTransientExpectedPrimary(baseMs = 20_000L, asPickerStage = true)
+        val emptyBefore = posB.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = emptyList(),
+            sampleStartedAtMs = 21_290L,
+            nowMs = 21_300L,
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+        )
+        assertTrue(emptyBefore.ok)
+        assertFalse(emptyBefore.clearedTransientTimer)
+        // Must NOT succeed restore directly on emptyList even after BEFORE_CAPTURE ran
+        val afterCap = posB.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 21_890L,
+            nowMs = 21_900L, // +900ms from 21_000L -> WITHIN_1500MS
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.AFTER_CAPTURE,
+        )
+        assertTrue(afterCap.ok)
+        assertTrue(afterCap.clearedTransientTimer)
+        val midOcrAttrB = posB.formatLiveGuardAttributionDiagnostic()
+        assertTrue(midOcrAttrB, midOcrAttrB.contains("first_read_bucket=WITHIN_1500MS"))
+        assertTrue(midOcrAttrB, midOcrAttrB.contains("first_read_trigger=AFTER_CAPTURE"))
+        assertTrue(posB.hasActiveOcrConsentSuspension(23_200L))
+        assertTrue(posB.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 23_300L, visibleWindows = listOf(wechatFocused)))
+
+        // 3) Negative A: timeout BEFORE any readable evidence arrives -> SUSPENSION_CHECK fails with TIMEOUT & NONE bucket.
+        val timeoutBefore = setupTransientExpectedPrimary(baseMs = 30_000L)
+        assertFalse(timeoutBefore.hasActiveOcrConsentSuspension(32_600L))
+        val timeoutAttr = timeoutBefore.formatLiveGuardAttributionDiagnostic()
+        assertTrue(timeoutAttr, timeoutAttr.contains("timing=TIMEOUT"))
+        assertTrue(timeoutAttr, timeoutAttr.contains("trans_origin=EXPECTED_PRIMARY"))
+        assertTrue(timeoutAttr, timeoutAttr.contains("first_read_bucket=NONE"))
+        assertTrue(timeoutAttr, timeoutAttr.contains("first_read_trigger=NONE"))
+        assertTrue(timeoutAttr, timeoutAttr.contains("first_fail=UNREADABLE_WINDOW"))
+        assertTrue(timeoutAttr, timeoutAttr.contains("trigger=SUSPENSION_CHECK"))
+        assertEquals("", timeoutBefore.formatLiveGuardAttributionDiagnostic(debugEnabled = false))
+        for (secret in listOf("23", "24", "26", "27", "wxid", "sub_trans")) {
+            assertFalse("leaked $secret in $timeoutAttr", timeoutAttr.contains(secret))
+        }
+
+        // 4) Negative B: readable BEFORE_CAPTURE arrives AFTER 1500ms -> TIMEOUT + AFTER_1500MS.
+        val latePre = setupTransientExpectedPrimary(baseMs = 40_000L)
+        val latePreRes = latePre.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 42_590L,
+            nowMs = 42_600L, // +1_600ms > 1500ms
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+        )
+        assertFalse(latePreRes.ok)
+        assertEquals("OCR_CONSENT_TIMEOUT", latePreRes.errorCode)
+        val latePreAttr = latePre.formatLiveGuardAttributionDiagnostic()
+        assertTrue(latePreAttr, latePreAttr.contains("timing=TIMEOUT"))
+        assertTrue(latePreAttr, latePreAttr.contains("trans_origin=EXPECTED_PRIMARY"))
+        assertTrue(latePreAttr, latePreAttr.contains("first_read_bucket=AFTER_1500MS"))
+        assertTrue(latePreAttr, latePreAttr.contains("first_read_trigger=BEFORE_CAPTURE"))
+
+        // 5) Negative C: clock rollback (before sampleStartedAtMs, before transientStart, and after recovery floor) -> CLOCK_ROLLBACK.
+        val rbSample = setupTransientExpectedPrimary(baseMs = 50_000L)
+        val rbSampleRes = rbSample.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 51_400L,
+            nowMs = 51_390L, // completed < started
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+        )
+        assertFalse(rbSampleRes.ok)
+        assertEquals("CLOCK_ROLLBACK", rbSampleRes.errorCode)
+        assertTrue(rbSample.formatLiveGuardAttributionDiagnostic().contains("timing=CLOCK_ROLLBACK"))
+
+        val rbBeforeStart = setupTransientExpectedPrimary(baseMs = 60_000L)
+        val rbBeforeRes = rbBeforeStart.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 60_900L,
+            nowMs = 60_950L, // < transientStart (61_000L)
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+        )
+        assertFalse(rbBeforeRes.ok)
+        assertEquals("CLOCK_ROLLBACK", rbBeforeRes.errorCode)
+        val rbBeforeAttr = rbBeforeStart.formatLiveGuardAttributionDiagnostic()
+        assertTrue(rbBeforeAttr, rbBeforeAttr.contains("timing=CLOCK_ROLLBACK"))
+        assertTrue(rbBeforeAttr, rbBeforeAttr.contains("first_read_bucket=BEFORE_START"))
+
+        val rbAfterRecovery = setupTransientExpectedPrimary(baseMs = 70_000L)
+        assertTrue(
+            rbAfterRecovery.confirmTransientPrimaryWechatReadableIfMatching(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信",
+                windowId = 23,
+                visibleWindows = listOf(wechatFocused),
+                sampleStartedAtMs = 71_290L,
+                nowMs = 71_300L,
+                triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+            ).ok
+        )
+        // Wall clock rolls back between pre-capture recovery and restore
+        assertFalse(rbAfterRecovery.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 71_250L, visibleWindows = listOf(wechatFocused)))
+        val rbAfterAttr = rbAfterRecovery.formatLiveGuardAttributionDiagnostic()
+        assertTrue(rbAfterAttr, rbAfterAttr.contains("timing=CLOCK_ROLLBACK"))
+        assertTrue(rbAfterAttr, rbAfterAttr.contains("first_fail=CLOCK_ROLLBACK"))
+
+        // 6) Negative D: original consent TTL exceeded even within 1500ms of transient start -> NEVER extended!
+        val ttlGuard = beforePrompt(noteActivity = true) // created=11_000, expires=36_000
+        ttlGuard.onForegroundOrWindowChanged(WECHAT_PACKAGE, ".ui.LauncherUI", 23, 35_800L, visibleWindows = listOf(unreadablePrimary))
+        val ttlRes = ttlGuard.confirmTransientPrimaryWechatReadableIfMatching(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 23,
+            visibleWindows = listOf(wechatFocused),
+            sampleStartedAtMs = 36_040L,
+            nowMs = 36_050L, // only +250ms from 35_800, but > expiresAtMs 36_000!
+            triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+        )
+        assertFalse(ttlRes.ok)
+        assertEquals("OCR_CONSENT_TIMEOUT", ttlRes.errorCode)
+        assertTrue(ttlGuard.formatLiveGuardAttributionDiagnostic().contains("timing=TIMEOUT"))
+
+        // 7) Negative E: wrong ID, clone, multi-window unknown overlay, system window, config change, and wrong flow/epoch all reject.
+        val wrongFlowGuard = setupTransientExpectedPrimary(baseMs = 80_000L)
+        assertFalse(
+            wrongFlowGuard.confirmTransientPrimaryWechatReadableIfMatching(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信",
+                windowId = 23,
+                visibleWindows = listOf(wechatFocused),
+                expectedVerificationEpoch = 999L,
+                sampleStartedAtMs = 81_200L,
+                nowMs = 81_210L,
+                triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+            ).ok
+        )
+
+        for (badCall in listOf(
+            Pair(44, listOf(wechatFocused.copy(windowId = 44))),
+            Pair(23, listOf(wechatFocused.copy(osWindowUserMatchPrimary = false))),
+            Pair(23, listOf(wechatFocused.copy(windowTitle = "微信分身"))),
+            Pair(23, listOf(wechatFocused, VisibleWindowMeta(pkg = "", windowId = 88, rootReadable = false))),
+            Pair(27, listOf(VisibleWindowMeta(pkg = "com.android.systemui", windowId = 27, rootReadable = true))),
+        )) {
+            val badG = setupTransientExpectedPrimary(baseMs = 90_000L)
+            val badPkg = if (badCall.second.singleOrNull()?.pkg == "com.android.systemui") "com.android.systemui" else WECHAT_PACKAGE
+            val res = badG.confirmTransientPrimaryWechatReadableIfMatching(
+                pkg = badPkg,
+                windowTitle = "微信",
+                windowId = badCall.first,
+                visibleWindows = badCall.second,
+                sampleStartedAtMs = 91_200L,
+                nowMs = 91_210L,
+                triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.BEFORE_CAPTURE,
+            )
+            assertFalse("expected reject for $badCall", res.ok)
+            assertFalse(badG.hasActiveOcrConsentSuspension(91_220L))
+            assertFalse(badG.isOcrPrimaryVerified())
+        }
+    }
 }
