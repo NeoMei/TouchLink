@@ -78,13 +78,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
 import kotlin.coroutines.resume
@@ -822,8 +820,8 @@ class AgentForegroundService : Service() {
     private lateinit var scopedVerifyCoordinator: ScopedCustomerVerificationCoordinator
     private lateinit var unreadEvidenceCoordinator: WeChatListUnreadEvidenceCoordinator
     private lateinit var unreadExpiryScheduler: WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler
+    private lateinit var unreadReconcileRuntimeSync: UnreadReconcileRuntimeSync
     private val unreadEvidenceTapToken = WeChatListUnreadEvidenceCoordinator.UserTapToken()
-    private val unreadHintUiPublishSeq = AtomicLong(0L)
 
     private fun hasActiveMediaProjection(): Boolean =
         capture.isActive() || (::scopedVerifyCoordinator.isInitialized && scopedVerifyCoordinator.hasActiveCaptureSession())
@@ -1199,38 +1197,8 @@ class AgentForegroundService : Service() {
                 }
             },
             onUiStateUpdated = { coordState ->
-                val diag = AgentRuntime.unreadReconcileDiag.value
-                val eligible = AgentAccessibilityService.connected.value &&
-                    diag.kind == UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT &&
-                    diag.anchorWindowId > 0 &&
-                    AgentRuntime.wechatPrimaryVerified.value &&
-                    !AgentRuntime.personalJwtExpired.value
-                val cleared = !coordState.checking &&
-                    coordState.outcome == WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome.NONE
-                if (!eligible || cleared) {
-                    AgentRuntime.updateUnreadListEvidenceUiStateForRound(
-                        expectedRoundId = coordState.diagRoundId,
-                        expectedRecordedAtMs = coordState.diagRecordedAtMs,
-                        state = AgentRuntime.UnreadListEvidenceUiState(
-                            visible = eligible,
-                            checking = false,
-                            outcome = WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome.NONE,
-                            reason = coordState.reason,
-                            resultText = "",
-                        ),
-                    )
-                } else {
-                    AgentRuntime.updateUnreadListEvidenceUiStateForRound(
-                        expectedRoundId = coordState.diagRoundId,
-                        expectedRecordedAtMs = coordState.diagRecordedAtMs,
-                        state = AgentRuntime.UnreadListEvidenceUiState(
-                            visible = true,
-                            checking = coordState.checking,
-                            outcome = coordState.outcome,
-                            reason = coordState.reason,
-                            resultText = coordState.statusText,
-                        ),
-                    )
+                if (::unreadReconcileRuntimeSync.isInitialized) {
+                    unreadReconcileRuntimeSync.onCoordinatorUiStateUpdated(coordState)
                 }
             },
             onDebugRecord = { rec ->
@@ -1244,67 +1212,29 @@ class AgentForegroundService : Service() {
             pruneIfExpired = { expectedDiag, nowMs ->
                 AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(expectedDiag, nowMs)
             },
-            onExpiredCleared = {
-                if (::unreadEvidenceCoordinator.isInitialized) {
-                    unreadEvidenceCoordinator.onBindingOrRoundInvalidated()
+            onExpiredCleared = {},
+            onExpiredDiagCleared = { expiredDiag ->
+                if (::unreadReconcileRuntimeSync.isInitialized) {
+                    unreadReconcileRuntimeSync.onExpiredDiagCleared(expiredDiag)
                 }
+            },
+        )
+        unreadReconcileRuntimeSync = UnreadReconcileRuntimeSync(
+            scope = scope,
+            a11yConnectedFlow = AgentAccessibilityService.connected,
+            coordinator = unreadEvidenceCoordinator,
+            scheduler = unreadExpiryScheduler,
+            publishFloatingHint = { visible, checking, disclosure, resultText, stateSeq ->
                 floatingBall.updateUnreadHint(
-                    visible = false,
-                    checking = false,
-                    disclosure = WeChatListUnreadEvidenceAnalyzer.TEXT_LOCAL_ONLY_DISCLOSURE,
-                    resultText = "",
-                    stateSeq = unreadHintUiPublishSeq.incrementAndGet(),
+                    visible = visible,
+                    checking = checking,
+                    disclosure = disclosure,
+                    resultText = resultText,
+                    stateSeq = stateSeq,
                 )
             },
         )
-        AgentRuntime.setUnreadReconcileRoundListener { diag ->
-            unreadExpiryScheduler.onDiagObserved(diag)
-            unreadEvidenceCoordinator.syncObservedDiagRound(diag)
-        }
-        val initialDiag = AgentRuntime.unreadReconcileDiag.value
-        unreadExpiryScheduler.onDiagObserved(initialDiag)
-        unreadEvidenceCoordinator.syncObservedDiagRound(initialDiag)
-        scope.launch {
-            data class UnreadHintRenderState(
-                val eligible: Boolean,
-                val checking: Boolean,
-                val resultText: String,
-                val seq: Long,
-            )
-            combine(
-                AgentRuntime.unreadReconcileDiag,
-                AgentRuntime.wechatPrimaryVerified,
-                AgentRuntime.personalJwtExpired,
-                AgentRuntime.unreadListEvidenceUi,
-                AgentAccessibilityService.connected,
-            ) { diag, primaryVerified, jwtExpired, evidenceUi, a11yConn ->
-                unreadExpiryScheduler.onDiagObserved(diag)
-                unreadEvidenceCoordinator.syncObservedDiagRound(diag)
-                val eligible = a11yConn &&
-                    diag.kind == UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT &&
-                    diag.anchorWindowId > 0 &&
-                    primaryVerified &&
-                    !jwtExpired
-                val sameRoundUi = evidenceUi.diagRoundId == diag.roundId
-                UnreadHintRenderState(
-                    eligible = eligible,
-                    checking = eligible && sameRoundUi && evidenceUi.checking,
-                    resultText = if (eligible && sameRoundUi) evidenceUi.resultText else "",
-                    seq = unreadHintUiPublishSeq.incrementAndGet(),
-                )
-            }.collect { snap ->
-                if (!snap.eligible) {
-                    unreadEvidenceCoordinator.onBindingOrRoundInvalidated()
-                }
-                floatingBall.updateUnreadHint(
-                    visible = snap.eligible,
-                    checking = snap.checking,
-                    disclosure = WeChatListUnreadEvidenceAnalyzer.TEXT_LOCAL_ONLY_DISCLOSURE,
-                    resultText = snap.resultText,
-                    stateSeq = snap.seq,
-                )
-            }
-        }
+        unreadReconcileRuntimeSync.start()
 
         registerReceiver(
             screenLockReceiver,
@@ -3181,9 +3111,13 @@ class AgentForegroundService : Service() {
             activeInstance = null
         }
         runCatching { unregisterReceiver(screenLockReceiver) }
-        AgentRuntime.setUnreadReconcileRoundListener(null)
-        if (::unreadExpiryScheduler.isInitialized) {
-            unreadExpiryScheduler.shutdown()
+        if (::unreadReconcileRuntimeSync.isInitialized) {
+            unreadReconcileRuntimeSync.stop()
+        } else {
+            AgentRuntime.setUnreadReconcileRoundListener(null)
+            if (::unreadExpiryScheduler.isInitialized) {
+                unreadExpiryScheduler.shutdown()
+            }
         }
         if (::unreadEvidenceCoordinator.isInitialized) {
             unreadEvidenceCoordinator.onServiceDestroyed()

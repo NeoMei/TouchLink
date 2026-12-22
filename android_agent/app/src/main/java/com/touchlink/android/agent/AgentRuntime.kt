@@ -255,8 +255,8 @@ object AgentRuntime {
 
     private fun clearUnreadReconcileDiagAndEvidenceLocked() {
         unreadDiagRoundSeq++
-        _unreadReconcileDiag.value = UnreadReconcileDiagState()
-        _unreadListEvidenceUi.value = UnreadListEvidenceUiState()
+        _unreadReconcileDiag.value = UnreadReconcileDiagState(roundId = unreadDiagRoundSeq)
+        _unreadListEvidenceUi.value = UnreadListEvidenceUiState(diagRoundId = unreadDiagRoundSeq)
     }
 
     internal fun updateUnreadListEvidenceUiState(state: UnreadListEvidenceUiState) {
@@ -272,6 +272,13 @@ object AgentRuntime {
     ): Boolean {
         synchronized(unreadReconcileLock) {
             val curDiag = _unreadReconcileDiag.value
+            if (curDiag.kind != UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT ||
+                (expectedRoundId > 0L && curDiag.roundId != expectedRoundId) ||
+                (expectedRecordedAtMs > 0L && curDiag.recordedAtMs != expectedRecordedAtMs) ||
+                (expectedRoundId <= 0L && curDiag.roundId > 0L)
+            ) {
+                return false
+            }
             val isCleared = !state.checking &&
                 state.outcome == com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceOutcome.NONE
             if (isCleared) {
@@ -285,13 +292,6 @@ object AgentRuntime {
                     diagRoundId = curDiag.roundId,
                 )
                 return true
-            }
-            if (curDiag.kind != UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT ||
-                (expectedRoundId > 0L && curDiag.roundId != expectedRoundId) ||
-                (expectedRecordedAtMs > 0L && curDiag.recordedAtMs != expectedRecordedAtMs) ||
-                (expectedRoundId <= 0L && curDiag.roundId > 0L)
-            ) {
-                return false
             }
             _unreadListEvidenceUi.value = state.copy(diagRoundId = curDiag.roundId)
             return true
@@ -562,7 +562,7 @@ object AgentRuntime {
             if (cur.kind == UnreadReconcileDiagKind.NONE) return cur
             if (isUnreadReconcileDiagExpiredOrStaleLocked(cur, nowMs)) {
                 clearUnreadReconcileDiagAndEvidenceLocked()
-                return UnreadReconcileDiagState()
+                return _unreadReconcileDiag.value
             }
             return cur
         }

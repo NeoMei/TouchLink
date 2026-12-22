@@ -1,6 +1,7 @@
 package com.touchlink.android.wechat
 
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.agent.UnreadReconcileRuntimeSync
 import com.touchlink.android.exec.CollectedObservation
 import com.touchlink.android.a11y.UiTreeExtractDiagStats
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer.UnreadEvidenceEnvironmentSnapshot
@@ -16,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -1676,6 +1678,400 @@ class WeChatListUnreadEvidenceTest {
             } finally {
                 AgentRuntime.setUnreadReconcileRoundListener(null)
                 AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
+                AgentRuntime.resetUnreadReconcileDiag()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun testRoundCutoverIsolatesPostPruneStaleNoneInvalidNonEmptyAndLateUiClearAndPreservesRealClear() {
+        runBlocking {
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+            try {
+                AgentRuntime.resetUnreadReconcileDiag()
+                AgentRuntime.setPersonalJwtExpired(false)
+                AgentRuntime.setWechatVerification(true, "WxId_Cutover_Exact")
+                AgentRuntime.setWechatManagedProfile(
+                    WeChatManagedProfileState(
+                        active = true,
+                        subscriptionId = "sub_cutover",
+                        deviceId = "dev_cutover",
+                        bindingVersion = 9,
+                        wechatId = "WxId_Cutover_Exact",
+                    )
+                )
+                val zeroObs = CollectedObservation(
+                    envelope = JSONObject()
+                        .put("pkg", WECHAT_PACKAGE)
+                        .put("activity", "com.tencent.mm.ui.LauncherUI")
+                        .put("wechat_window_source", "primary_verified")
+                        .put("isolation_blocked", false)
+                        .put("nodes", JSONArray()),
+                    snapshot = null,
+                    screenshotB64 = null,
+                    screenshotBlocked = false,
+                    somApplied = false,
+                    windowId = 61,
+                    treeDiagStats = UiTreeExtractDiagStats(
+                        rootNonNullCount = 1,
+                        rootZeroChildCount = 1,
+                        extractedNodeCount = 0,
+                    ),
+                )
+                val nonEmptyObs = CollectedObservation(
+                    envelope = JSONObject()
+                        .put("pkg", WECHAT_PACKAGE)
+                        .put("activity", "com.tencent.mm.ui.LauncherUI")
+                        .put("wechat_window_source", "primary_verified")
+                        .put("isolation_blocked", false)
+                        .put("nodes", JSONArray().put(JSONObject().put("text", "会话1"))),
+                    snapshot = null,
+                    screenshotB64 = null,
+                    screenshotBlocked = false,
+                    somApplied = false,
+                    windowId = 61,
+                    treeDiagStats = UiTreeExtractDiagStats(
+                        rootNonNullCount = 1,
+                        rootZeroChildCount = 0,
+                        extractedNodeCount = 1,
+                    ),
+                )
+
+                fun recordZeroChildAt(tMs: Long): UnreadReconcileDiagState {
+                    val epoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
+                    assertTrue(
+                        AgentRuntime.recordUnreadReconcileObservation(
+                            purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                            includeTree = true,
+                            hasA11y = true,
+                            obs = zeroObs,
+                            nowMs = tMs,
+                            expectedBindingEpoch = epoch,
+                        )
+                    )
+                    return AgentRuntime.unreadReconcileDiag.value
+                }
+
+                fun makeHasUnreadResult() = WeChatListUnreadEvidenceAnalyzer.analyze(
+                    widthPx = 1080,
+                    heightPx = 2376,
+                    topOcrBlocks = listOf(OcrLineBlock("微信(4)", intArrayOf(42, 65, 220, 106), confidence = 0.96f)),
+                    bottomOcrBlocks = defaultBottomTabBlocks() + listOf(
+                        OcrLineBlock("4", intArrayOf(165, 895, 210, 922), confidence = 0.96f)
+                    ),
+                    bottomPixelReader = { px, py ->
+                        val nx = (px * 1000) / 1080
+                        val ny = (py * 1000) / 2376
+                        when {
+                            nx in 165..210 && ny in 895..922 ->
+                                if (nx in 182..192 && ny in 903..915) argb(255, 255, 255, 255) else argb(255, 250, 81, 81)
+                            nx in 100..170 && ny in 900..940 -> argb(255, 7, 193, 96)
+                            else -> argb(255, 247, 247, 247)
+                        }
+                    },
+                )
+
+                fun makeEnv(diag: UnreadReconcileDiagState, nowMs: Long) = baseEnv(
+                    epoch = AgentRuntime.captureUnreadReconcileBindingEpoch(),
+                    nowMs = nowMs,
+                ).copy(
+                    diagState = diag,
+                    expectedBoundWechatId = "WxId_Cutover_Exact",
+                    verifiedPrimaryWechatId = "WxId_Cutover_Exact",
+                    guardObservedWechatId = "WxId_Cutover_Exact",
+                    visibleWindows = listOf(
+                        VisibleWindowMeta(
+                            pkg = WECHAT_PACKAGE,
+                            windowTitle = "微信",
+                            windowId = 61,
+                            isFocused = true,
+                            isActive = true,
+                            osWindowUserMatchPrimary = true,
+                            rootReadable = true,
+                        )
+                    ),
+                )
+
+                data class FloatingHintRecord(
+                    val visible: Boolean,
+                    val checking: Boolean,
+                    val resultText: String,
+                    val stateSeq: Long,
+                )
+
+                // 1. Both immediate-prune and coroutine-prune races: new round inserted AFTER pruneIfExpired(old) == true
+                //    MUST keep its coordinator state, UI state, floating hint, and active expiry timer.
+                for (useCoroutinePrune in listOf(false, true)) {
+                    AgentRuntime.resetUnreadReconcileDiag()
+                    var fakeNow = if (useCoroutinePrune) 900_000L else 700_000L
+                    val a11yFlow = MutableStateFlow(true)
+                    val gates = mutableListOf<CompletableDeferred<Unit>>()
+                    val floatingHistory = mutableListOf<FloatingHintRecord>()
+                    lateinit var runtimeSync: UnreadReconcileRuntimeSync
+
+                    val coord = WeChatListUnreadEvidenceCoordinator(
+                        scope = scope,
+                        clockMs = { fakeNow },
+                        minTapIntervalMs = 0L,
+                        isAndroid14OrAbove = { true },
+                        hasWindowScreenshotCapability = { true },
+                        readEnvironmentSnapshot = {
+                            makeEnv(AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, fakeNow), fakeNow)
+                        },
+                        captureWindowTopBottom = { _, _ ->
+                            WindowCaptureOutcome.Success(
+                                CapturedWindowBands(
+                                    widthPx = 1080,
+                                    heightPx = 2376,
+                                    bottomPixelReader = buildSyntheticBottomPixelReader(),
+                                    topOcrBlocksProvider = { emptyList() },
+                                    bottomOcrBlocksProvider = { emptyList() },
+                                    release = {},
+                                )
+                            )
+                        },
+                        recognizeBandsAndAnalyze = { _ -> makeHasUnreadResult() },
+                        onUiStateUpdated = { coordState ->
+                            runtimeSync.onCoordinatorUiStateUpdated(coordState)
+                        },
+                    )
+                    var insertNewAfterPrune = true
+                    lateinit var second: UnreadReconcileDiagState
+                    val scheduler = WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler(
+                        scope = scope,
+                        clockMs = { fakeNow },
+                        delayFn = {
+                            val gate = CompletableDeferred<Unit>()
+                            gates.add(gate)
+                            gate.await()
+                        },
+                        pruneIfExpired = { expectedDiag, nowMs ->
+                            val pruned = AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(expectedDiag, nowMs)
+                            if (pruned && insertNewAfterPrune) {
+                                insertNewAfterPrune = false
+                                second = recordZeroChildAt(fakeNow)
+                                assertTrue(coord.triggerFromUserClick(UserTapToken()))
+                            }
+                            pruned
+                        },
+                        onExpiredCleared = {},
+                        onExpiredDiagCleared = { expiredDiag ->
+                            runtimeSync.onExpiredDiagCleared(expiredDiag)
+                        },
+                    )
+                    runtimeSync = UnreadReconcileRuntimeSync(
+                        scope = scope,
+                        a11yConnectedFlow = a11yFlow,
+                        coordinator = coord,
+                        scheduler = scheduler,
+                        publishFloatingHint = { visible, checking, _, resultText, seq ->
+                            floatingHistory.add(FloatingHintRecord(visible, checking, resultText, seq))
+                        },
+                    )
+                    runtimeSync.start()
+
+                    val oldEmpty = AgentRuntime.unreadReconcileDiag.value
+                    val first = recordZeroChildAt(fakeNow)
+                    assertEquals(1, gates.size)
+
+                    fakeNow = first.expiresAtMs
+                    if (useCoroutinePrune) {
+                        gates.first().complete(Unit)
+                    } else {
+                        scheduler.onDiagObserved(first)
+                    }
+                    assertFalse(insertNewAfterPrune)
+                    assertTrue(second.roundId > first.roundId)
+                    assertEquals(second, AgentRuntime.unreadReconcileDiag.value)
+                    assertEquals(UnreadListEvidenceOutcome.HAS_UNREAD_EVIDENCE, coord.snapshotState().outcome)
+                    assertEquals(second.roundId, coord.snapshotState().diagRoundId)
+                    assertEquals(UnreadListEvidenceOutcome.HAS_UNREAD_EVIDENCE, AgentRuntime.unreadListEvidenceUi.value.outcome)
+                    assertTrue(floatingHistory.last().visible)
+                    assertEquals(WeChatListUnreadEvidenceAnalyzer.TEXT_RESULT_HAS_UNREAD, floatingHistory.last().resultText)
+                    assertEquals(2, gates.size)
+
+                    // 2. Stale NONE (roundId=0 and older non-zero NONE), stale invalid non-empty rounds
+                    //    (WINDOW_OR_ACCOUNT_SWITCHED, A11Y_DISABLED, anchorWindowId<=0), and stale UI clear
+                    //    MUST NOT cancel round 2's timer, clear coordinator/UI, or hide floating hint.
+                    assertFalse(
+                        AgentRuntime.updateUnreadListEvidenceUiStateForRound(
+                            expectedRoundId = first.roundId,
+                            expectedRecordedAtMs = first.recordedAtMs,
+                            state = AgentRuntime.UnreadListEvidenceUiState(),
+                        )
+                    )
+                    assertFalse(
+                        AgentRuntime.updateUnreadListEvidenceUiStateForRound(
+                            expectedRoundId = 0L,
+                            expectedRecordedAtMs = 0L,
+                            state = AgentRuntime.UnreadListEvidenceUiState(),
+                        )
+                    )
+                    val staleCandidates = listOf(
+                        oldEmpty,
+                        UnreadReconcileDiagState(kind = UnreadReconcileDiagKind.NONE, roundId = first.roundId),
+                        UnreadReconcileDiagState(
+                            kind = UnreadReconcileDiagKind.WINDOW_OR_ACCOUNT_SWITCHED,
+                            roundId = first.roundId,
+                            recordedAtMs = first.recordedAtMs,
+                            expiresAtMs = first.expiresAtMs,
+                        ),
+                        UnreadReconcileDiagState(
+                            kind = UnreadReconcileDiagKind.A11Y_DISABLED,
+                            roundId = 0L,
+                            recordedAtMs = first.recordedAtMs,
+                            expiresAtMs = first.expiresAtMs,
+                        ),
+                        first.copy(anchorWindowId = -1),
+                        first,
+                    )
+                    for (stale in staleCandidates) {
+                        scheduler.onDiagObserved(stale)
+                        coord.syncObservedDiagRound(stale)
+                    }
+                    coord.onBindingOrRoundInvalidatedForRound(first.roundId)
+                    runtimeSync.onExpiredDiagCleared(first)
+
+                    assertEquals(second, AgentRuntime.unreadReconcileDiag.value)
+                    assertEquals(UnreadListEvidenceOutcome.HAS_UNREAD_EVIDENCE, AgentRuntime.unreadListEvidenceUi.value.outcome)
+                    assertEquals(second.roundId, coord.snapshotState().diagRoundId)
+                    assertEquals(UnreadListEvidenceOutcome.HAS_UNREAD_EVIDENCE, coord.snapshotState().outcome)
+                    assertTrue(floatingHistory.last().visible)
+                    assertEquals(WeChatListUnreadEvidenceAnalyzer.TEXT_RESULT_HAS_UNREAD, floatingHistory.last().resultText)
+
+                    // 3. Round 2's own expiry still clears everything cleanly and produces monotonic NONE roundId!
+                    fakeNow = second.expiresAtMs
+                    gates.last().complete(Unit)
+                    val clearedDiag = AgentRuntime.unreadReconcileDiag.value
+                    assertEquals(UnreadReconcileDiagKind.NONE, clearedDiag.kind)
+                    assertTrue("cleared NONE must advance monotonic roundId", clearedDiag.roundId > second.roundId)
+                    assertEquals(UnreadListEvidenceOutcome.NONE, AgentRuntime.unreadListEvidenceUi.value.outcome)
+                    assertEquals(UnreadListEvidenceOutcome.NONE, coord.snapshotState().outcome)
+                    assertFalse(floatingHistory.last().visible)
+                    assertEquals("", floatingHistory.last().resultText)
+
+                    runtimeSync.stop()
+                }
+
+                // 4. Verify legitimate current-round invalidations (listener nodeCount>0, combine live window leave, a11y off)
+                //    still cancel timer, clear coordinator, clear UI, and hide floating hint immediately.
+                run {
+                    var fakeNow = 1_200_000L
+                    val a11yFlow = MutableStateFlow(true)
+                    val gates = mutableListOf<CompletableDeferred<Unit>>()
+                    val floatingHistory = mutableListOf<FloatingHintRecord>()
+                    lateinit var runtimeSync: UnreadReconcileRuntimeSync
+                    val coord = WeChatListUnreadEvidenceCoordinator(
+                        scope = scope,
+                        clockMs = { fakeNow },
+                        minTapIntervalMs = 0L,
+                        isAndroid14OrAbove = { true },
+                        hasWindowScreenshotCapability = { true },
+                        readEnvironmentSnapshot = {
+                            makeEnv(AgentRuntime.resolveEffectiveUnreadReconcileDiag(true, fakeNow), fakeNow)
+                        },
+                        captureWindowTopBottom = { _, _ ->
+                            WindowCaptureOutcome.Success(
+                                CapturedWindowBands(
+                                    widthPx = 1080,
+                                    heightPx = 2376,
+                                    bottomPixelReader = buildSyntheticBottomPixelReader(),
+                                    topOcrBlocksProvider = { emptyList() },
+                                    bottomOcrBlocksProvider = { emptyList() },
+                                    release = {},
+                                )
+                            )
+                        },
+                        recognizeBandsAndAnalyze = { _ -> makeHasUnreadResult() },
+                        onUiStateUpdated = { coordState -> runtimeSync.onCoordinatorUiStateUpdated(coordState) },
+                    )
+                    val scheduler = WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler(
+                        scope = scope,
+                        clockMs = { fakeNow },
+                        delayFn = {
+                            val gate = CompletableDeferred<Unit>()
+                            gates.add(gate)
+                            gate.await()
+                        },
+                        pruneIfExpired = { expectedDiag, nowMs ->
+                            AgentRuntime.pruneExpiredUnreadReconcileDiagIfMatching(expectedDiag, nowMs)
+                        },
+                        onExpiredCleared = {},
+                        onExpiredDiagCleared = { expiredDiag -> runtimeSync.onExpiredDiagCleared(expiredDiag) },
+                    )
+                    runtimeSync = UnreadReconcileRuntimeSync(
+                        scope = scope,
+                        a11yConnectedFlow = a11yFlow,
+                        coordinator = coord,
+                        scheduler = scheduler,
+                        publishFloatingHint = { visible, checking, _, resultText, seq ->
+                            floatingHistory.add(FloatingHintRecord(visible, checking, resultText, seq))
+                        },
+                    )
+                    runtimeSync.start()
+
+                    // 4a) Listener path: nodeCount > 0 clears active round
+                    val r1 = recordZeroChildAt(fakeNow)
+                    assertTrue(coord.triggerFromUserClick(UserTapToken()))
+                    assertEquals(UnreadListEvidenceOutcome.HAS_UNREAD_EVIDENCE, AgentRuntime.unreadListEvidenceUi.value.outcome)
+                    assertTrue(
+                        AgentRuntime.recordUnreadReconcileObservation(
+                            purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                            includeTree = true,
+                            hasA11y = true,
+                            obs = nonEmptyObs,
+                            nowMs = fakeNow,
+                        )
+                    )
+                    assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+                    assertTrue(AgentRuntime.unreadReconcileDiag.value.roundId > r1.roundId)
+                    assertEquals(UnreadListEvidenceOutcome.NONE, coord.snapshotState().outcome)
+                    assertFalse(floatingHistory.last().visible)
+
+                    // 4b) Combine path: leaving WeChat via onLiveWindowOrContentObserved clears active round
+                    val r2 = recordZeroChildAt(fakeNow)
+                    assertTrue(coord.triggerFromUserClick(UserTapToken()))
+                    assertEquals(UnreadListEvidenceOutcome.HAS_UNREAD_EVIDENCE, AgentRuntime.unreadListEvidenceUi.value.outcome)
+                    AgentRuntime.onLiveWindowOrContentObserved(
+                        pkg = "com.android.settings",
+                        activity = ".Settings",
+                        windowId = 99,
+                        nodeCount = 5,
+                        isWeChatAllowed = false,
+                        isOwnApp = false,
+                        nowMs = fakeNow,
+                    )
+                    assertEquals(UnreadReconcileDiagKind.NONE, AgentRuntime.unreadReconcileDiag.value.kind)
+                    assertTrue(AgentRuntime.unreadReconcileDiag.value.roundId > r2.roundId)
+                    assertEquals(UnreadListEvidenceOutcome.NONE, coord.snapshotState().outcome)
+                    assertFalse(floatingHistory.last().visible)
+
+                    // 4c) Current-round UI clear returns true and resets UI state cleanly
+                    val r3 = recordZeroChildAt(fakeNow)
+                    assertTrue(coord.triggerFromUserClick(UserTapToken()))
+                    assertEquals(UnreadListEvidenceOutcome.HAS_UNREAD_EVIDENCE, AgentRuntime.unreadListEvidenceUi.value.outcome)
+                    assertTrue(
+                        AgentRuntime.updateUnreadListEvidenceUiStateForRound(
+                            expectedRoundId = r3.roundId,
+                            expectedRecordedAtMs = r3.recordedAtMs,
+                            state = AgentRuntime.UnreadListEvidenceUiState(visible = true),
+                        )
+                    )
+                    assertEquals(UnreadListEvidenceOutcome.NONE, AgentRuntime.unreadListEvidenceUi.value.outcome)
+                    assertTrue(AgentRuntime.unreadListEvidenceUi.value.visible)
+
+                    // 4d) A11y disconnect clears active round via combine
+                    a11yFlow.value = false
+                    assertEquals(UnreadListEvidenceOutcome.NONE, coord.snapshotState().outcome)
+                    assertFalse(floatingHistory.last().visible)
+
+                    runtimeSync.stop()
+                }
+            } finally {
+                AgentRuntime.setUnreadReconcileRoundListener(null)
+                AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
+                AgentRuntime.setWechatVerification(false, "")
                 AgentRuntime.resetUnreadReconcileDiag()
                 scope.cancel()
             }

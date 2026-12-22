@@ -54,57 +54,76 @@ internal class WeChatListUnreadEvidenceCoordinator(
         private val delayFn: suspend (Long) -> Unit = { delay(it) },
         private val pruneIfExpired: (expectedDiag: UnreadReconcileDiagState, nowMs: Long) -> Boolean,
         private val onExpiredCleared: () -> Unit,
+        private val onExpiredDiagCleared: ((UnreadReconcileDiagState) -> Unit)? = null,
     ) {
         private val lock = Any()
         private var activeJob: Job? = null
         private var activeToken: Long = 0L
         private var activeDiag: UnreadReconcileDiagState? = null
         private var highestSeenRoundId: Long = 0L
+        private var expiredUpToRoundId: Long = 0L
         private var stopped: Boolean = false
 
         fun onDiagObserved(diag: UnreadReconcileDiagState) {
-            if (diag.kind == UnreadReconcileDiagKind.NONE || diag.expiresAtMs <= 0L) {
-                cancelCurrentTimer()
-                return
-            }
-            val nowMs = clockMs()
+            val isEmptyOrUnbounded = diag.kind == UnreadReconcileDiagKind.NONE || diag.expiresAtMs <= 0L
+            val nowMs = if (isEmptyOrUnbounded) 0L else clockMs()
             val prevToCancel: Job?
-            val token: Long
-            val nextJob: Job
+            var immediatePruneToken = -1L
+            var newToken = -1L
+            var newJob: Job? = null
             synchronized(lock) {
                 if (stopped) return
-                if (diag.roundId > 0L && diag.roundId < highestSeenRoundId) {
+                if (diag.roundId < highestSeenRoundId) {
+                    return
+                }
+                if (diag.roundId > 0L && diag.roundId <= expiredUpToRoundId) {
                     return
                 }
                 if (diag.roundId > highestSeenRoundId) {
                     highestSeenRoundId = diag.roundId
                 }
-                if (nowMs >= diag.expiresAtMs || nowMs < diag.recordedAtMs) {
+                if (isEmptyOrUnbounded) {
                     activeToken++
                     prevToCancel = activeJob
                     activeJob = null
                     activeDiag = null
-                    prevToCancel?.cancel()
-                    // Prune outside lock below
-                    token = -1L
-                    nextJob = Job()
+                } else if (nowMs >= diag.expiresAtMs || nowMs < diag.recordedAtMs) {
+                    immediatePruneToken = ++activeToken
+                    prevToCancel = activeJob
+                    activeJob = null
+                    activeDiag = null
                 } else {
                     if (activeDiag == diag && activeJob?.isActive == true) {
                         return
                     }
                     prevToCancel = activeJob
-                    token = ++activeToken
+                    val token = ++activeToken
+                    newToken = token
                     activeDiag = diag
-                    nextJob = scope.launch(start = CoroutineStart.LAZY) {
+                    val launched = scope.launch(start = CoroutineStart.LAZY) {
                         try {
                             while (isActive) {
                                 val curNow = clockMs()
                                 if (curNow >= diag.expiresAtMs || curNow < diag.recordedAtMs) {
-                                    val isCurrent = synchronized(lock) {
-                                        !stopped && activeToken == token && activeDiag == diag
+                                    val isCurrentBeforePrune = synchronized(lock) {
+                                        !stopped &&
+                                            activeToken == token &&
+                                            activeDiag == diag &&
+                                            diag.roundId >= highestSeenRoundId
                                     }
-                                    if (isCurrent && pruneIfExpired(diag, curNow)) {
-                                        onExpiredCleared()
+                                    if (isCurrentBeforePrune && pruneIfExpired(diag, curNow)) {
+                                        val isCurrentAfterPrune = synchronized(lock) {
+                                            if (diag.roundId > expiredUpToRoundId) {
+                                                expiredUpToRoundId = diag.roundId
+                                            }
+                                            !stopped &&
+                                                activeToken == token &&
+                                                diag.roundId >= highestSeenRoundId
+                                        }
+                                        if (isCurrentAfterPrune) {
+                                            onExpiredCleared()
+                                            onExpiredDiagCleared?.invoke(diag)
+                                        }
                                     }
                                     break
                                 }
@@ -120,33 +139,35 @@ internal class WeChatListUnreadEvidenceCoordinator(
                             }
                         }
                     }
-                    activeJob = nextJob
+                    activeJob = launched
+                    newJob = launched
                 }
             }
-            if (token == -1L) {
+            prevToCancel?.cancel()
+            if (immediatePruneToken > 0L) {
                 if (pruneIfExpired(diag, nowMs)) {
-                    onExpiredCleared()
+                    val isCurrentAfterPrune = synchronized(lock) {
+                        if (diag.roundId > expiredUpToRoundId) {
+                            expiredUpToRoundId = diag.roundId
+                        }
+                        !stopped &&
+                            activeToken == immediatePruneToken &&
+                            diag.roundId >= highestSeenRoundId
+                    }
+                    if (isCurrentAfterPrune) {
+                        onExpiredCleared()
+                        onExpiredDiagCleared?.invoke(diag)
+                    }
                 }
                 return
             }
-            prevToCancel?.cancel()
-            val canStart = synchronized(lock) { !stopped && activeToken == token && activeJob === nextJob }
+            val jobToStart = newJob ?: return
+            val canStart = synchronized(lock) { !stopped && activeToken == newToken && activeJob === jobToStart }
             if (canStart) {
-                nextJob.start()
+                jobToStart.start()
             } else {
-                nextJob.cancel()
+                jobToStart.cancel()
             }
-        }
-
-        private fun cancelCurrentTimer() {
-            val toCancel: Job?
-            synchronized(lock) {
-                activeToken++
-                toCancel = activeJob
-                activeJob = null
-                activeDiag = null
-            }
-            toCancel?.cancel()
         }
 
         fun shutdown() {
@@ -325,6 +346,8 @@ internal class WeChatListUnreadEvidenceCoordinator(
     private var serviceAlive: Boolean = true
     private var lastTriggerMs: Long = Long.MIN_VALUE
     private var boundDiagKey: DiagRoundKey? = null
+    private var highestSeenRoundId: Long = 0L
+    private var expiredUpToRoundId: Long = 0L
     private var currentState = UnreadListEvidenceCoordinatorState()
 
     private fun publishStateInOrder() {
@@ -358,38 +381,108 @@ internal class WeChatListUnreadEvidenceCoordinator(
         invalidateAndClear(UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED, nextBoundKey = null)
     }
 
+    internal fun onBindingOrRoundInvalidatedForRound(expectedRoundId: Long) {
+        invalidateAndClear(
+            UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED,
+            nextBoundKey = null,
+            maxInvalidatableRoundId = expectedRoundId,
+        )
+    }
+
+    internal fun onRoundExpired(expiredDiag: UnreadReconcileDiagState) {
+        invalidateAndClear(
+            UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED,
+            nextBoundKey = null,
+            maxInvalidatableRoundId = expiredDiag.roundId,
+            markExpiredRoundId = expiredDiag.roundId,
+        )
+    }
+
     internal fun syncObservedDiagRound(diag: UnreadReconcileDiagState) {
-        if (diag.kind != UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT || diag.anchorWindowId <= 0) {
-            val needClear = synchronized(stateLock) {
-                boundDiagKey != null || inFlight || currentState.checking || currentState.outcome != UnreadListEvidenceOutcome.NONE
+        val validZeroChild = diag.kind == UnreadReconcileDiagKind.WECHAT_ZERO_CHILD_ROOT && diag.anchorWindowId > 0
+        val newKey = if (validZeroChild) DiagRoundKey.from(diag) else null
+        var jobToCancel: Job? = null
+        var emitDropDebug = false
+        var shouldPublish = false
+        synchronized(stateLock) {
+            if (diag.roundId < highestSeenRoundId) {
+                return
             }
-            if (needClear) {
-                invalidateAndClear(UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED, nextBoundKey = null)
+            if (diag.roundId > 0L && diag.roundId <= expiredUpToRoundId) {
+                return
             }
-            return
-        }
-        val newKey = DiagRoundKey.from(diag)
-        val needInvalidate = synchronized(stateLock) {
+            if (diag.roundId > highestSeenRoundId) {
+                highestSeenRoundId = diag.roundId
+            }
             val curBound = boundDiagKey
-            if (curBound != null && newKey.roundId > 0L && curBound.roundId > newKey.roundId) {
-                return
+            if (!validZeroChild) {
+                val needClear = curBound != null || inFlight || currentState.checking || currentState.outcome != UnreadListEvidenceOutcome.NONE
+                if (!needClear) {
+                    return
+                }
+                val res = applyInvalidationLocked(
+                    nextBoundKey = null,
+                    applyNextBoundKey = true,
+                )
+                jobToCancel = res.first
+                emitDropDebug = res.second
+                shouldPublish = true
+            } else {
+                val key = newKey!!
+                if (curBound == key) {
+                    return
+                }
+                if (curBound == null && !inFlight && !currentState.checking && currentState.outcome == UnreadListEvidenceOutcome.NONE) {
+                    boundDiagKey = key
+                    return
+                }
+                val res = applyInvalidationLocked(
+                    nextBoundKey = key,
+                    applyNextBoundKey = true,
+                )
+                jobToCancel = res.first
+                emitDropDebug = res.second
+                shouldPublish = true
             }
-            if (curBound == newKey) {
-                return
-            }
-            if (curBound == null && !inFlight && !currentState.checking && currentState.outcome == UnreadListEvidenceOutcome.NONE) {
-                boundDiagKey = newKey
-                return
-            }
-            true
         }
-        if (needInvalidate) {
-            invalidateAndClear(
-                UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED,
-                nextBoundKey = newKey,
-                applyNextBoundKey = true,
-            )
+        if (shouldPublish) {
+            jobToCancel?.cancel(CancellationException("Unread evidence invalidated: ${UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED.name}"))
+            publishStateInOrder()
+            if (emitDropDebug) {
+                onDebugRecord(
+                    UnreadListEvidenceDebugRecord(
+                        outcome = UnreadListEvidenceOutcome.NONE,
+                        reason = UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED,
+                        droppedByStateChange = true,
+                    )
+                )
+            }
         }
+    }
+
+    private fun applyInvalidationLocked(
+        markOverlayHidden: Boolean = false,
+        markServiceDead: Boolean = false,
+        nextBoundKey: DiagRoundKey? = null,
+        applyNextBoundKey: Boolean = true,
+    ): Pair<Job?, Boolean> {
+        generationEpoch++
+        stateSeq++
+        inFlight = false
+        val jobToCancel = activeJob
+        activeJob = null
+        if (markOverlayHidden) overlayVisible = false
+        if (markServiceDead) serviceAlive = false
+        if (applyNextBoundKey) {
+            boundDiagKey = nextBoundKey
+        }
+        val emitDropDebug = currentState.checking || currentState.outcome != UnreadListEvidenceOutcome.NONE
+        currentState = UnreadListEvidenceCoordinatorState(
+            diagRoundId = nextBoundKey?.roundId ?: 0L,
+            diagRecordedAtMs = nextBoundKey?.recordedAtMs ?: 0L,
+            diagExpiresAtMs = nextBoundKey?.expiresAtMs ?: 0L,
+        )
+        return jobToCancel to emitDropDebug
     }
 
     private fun invalidateAndClear(
@@ -398,11 +491,28 @@ internal class WeChatListUnreadEvidenceCoordinator(
         markServiceDead: Boolean = false,
         nextBoundKey: DiagRoundKey? = null,
         applyNextBoundKey: Boolean = true,
+        maxInvalidatableRoundId: Long? = null,
+        markExpiredRoundId: Long? = null,
     ) {
         val jobToCancel: Job?
         val emitDropDebug: Boolean
         synchronized(stateLock) {
             val curBound = boundDiagKey
+            if (maxInvalidatableRoundId != null) {
+                if (highestSeenRoundId > maxInvalidatableRoundId ||
+                    (curBound != null && curBound.roundId > maxInvalidatableRoundId)
+                ) {
+                    return
+                }
+            }
+            if (markExpiredRoundId != null && markExpiredRoundId > 0L) {
+                if (markExpiredRoundId > expiredUpToRoundId) {
+                    expiredUpToRoundId = markExpiredRoundId
+                }
+                if (markExpiredRoundId > highestSeenRoundId) {
+                    highestSeenRoundId = markExpiredRoundId
+                }
+            }
             if (applyNextBoundKey &&
                 nextBoundKey != null &&
                 curBound != null &&
@@ -411,22 +521,14 @@ internal class WeChatListUnreadEvidenceCoordinator(
             ) {
                 return
             }
-            generationEpoch++
-            stateSeq++
-            inFlight = false
-            jobToCancel = activeJob
-            activeJob = null
-            if (markOverlayHidden) overlayVisible = false
-            if (markServiceDead) serviceAlive = false
-            if (applyNextBoundKey) {
-                boundDiagKey = nextBoundKey
-            }
-            emitDropDebug = currentState.checking || currentState.outcome != UnreadListEvidenceOutcome.NONE
-            currentState = UnreadListEvidenceCoordinatorState(
-                diagRoundId = nextBoundKey?.roundId ?: 0L,
-                diagRecordedAtMs = nextBoundKey?.recordedAtMs ?: 0L,
-                diagExpiresAtMs = nextBoundKey?.expiresAtMs ?: 0L,
+            val res = applyInvalidationLocked(
+                markOverlayHidden = markOverlayHidden,
+                markServiceDead = markServiceDead,
+                nextBoundKey = nextBoundKey,
+                applyNextBoundKey = applyNextBoundKey,
             )
+            jobToCancel = res.first
+            emitDropDebug = res.second
         }
         jobToCancel?.cancel(CancellationException("Unread evidence invalidated: ${reason.name}"))
         publishStateInOrder()
@@ -452,20 +554,26 @@ internal class WeChatListUnreadEvidenceCoordinator(
             return false
         }
         val nowMs = clockMs()
+        var duplicateOutcome: UnreadListEvidenceOutcome? = null
         val entryEpoch = synchronized(stateLock) {
             if (!serviceAlive || !overlayVisible) {
                 return false
             }
             if (inFlight || (lastTriggerMs != Long.MIN_VALUE && (nowMs - lastTriggerMs) in 0 until minTapIntervalMs)) {
-                onDebugRecord(
-                    UnreadListEvidenceDebugRecord(
-                        outcome = currentState.outcome,
-                        reason = UnreadListEvidenceReason.DUPLICATE_TAP_IGNORED,
-                    )
-                )
-                return false
+                duplicateOutcome = currentState.outcome
+                -1L
+            } else {
+                generationEpoch
             }
-            generationEpoch
+        }
+        duplicateOutcome?.let { out ->
+            onDebugRecord(
+                UnreadListEvidenceDebugRecord(
+                    outcome = out,
+                    reason = UnreadListEvidenceReason.DUPLICATE_TAP_IGNORED,
+                )
+            )
+            return false
         }
         // Snapshot external environment outside stateLock (no IPC/system calls under lock).
         val initialEnv = readEnvironmentSnapshot()
@@ -486,9 +594,9 @@ internal class WeChatListUnreadEvidenceCoordinator(
 
         synchronized(stateLock) {
             val snapDiagKey = DiagRoundKey.from(initialEnv.diagState)
-            val staleSnapRound = boundDiagKey != null &&
-                snapDiagKey.roundId > 0L &&
-                boundDiagKey!!.roundId > snapDiagKey.roundId
+            val staleSnapRound = (boundDiagKey != null && snapDiagKey.roundId > 0L && boundDiagKey!!.roundId > snapDiagKey.roundId) ||
+                snapDiagKey.roundId < highestSeenRoundId ||
+                (snapDiagKey.roundId > 0L && snapDiagKey.roundId <= expiredUpToRoundId)
             if (!serviceAlive || !overlayVisible || generationEpoch != entryEpoch || staleSnapRound) {
                 invalidatedDuringSnapshot = true
             } else if (inFlight || (lastTriggerMs != Long.MIN_VALUE && (nowMs - lastTriggerMs) in 0 until minTapIntervalMs)) {
@@ -518,6 +626,9 @@ internal class WeChatListUnreadEvidenceCoordinator(
                     failRecord = rec
                 } else {
                     boundDiagKey = snapDiagKey
+                    if (snapDiagKey.roundId > highestSeenRoundId) {
+                        highestSeenRoundId = snapDiagKey.roundId
+                    }
                     anchor = WeChatListUnreadEvidenceAnalyzer.buildRoundAnchor(initialEnv)
                     lastTriggerMs = nowMs
                     inFlight = true
@@ -706,21 +817,28 @@ internal class WeChatListUnreadEvidenceCoordinator(
                     }
                     if (supersededByDiag != null) {
                         val nextKey = DiagRoundKey.from(supersededByDiag)
-                        boundDiagKey = nextKey
-                        val droppedRecord = UnreadListEvidenceDebugRecord(
-                            outcome = UnreadListEvidenceOutcome.NONE,
-                            reason = UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED,
-                            usedWindowScreenshot = true,
-                            droppedByStateChange = true,
-                        )
-                        stateSeq++
-                        currentState = UnreadListEvidenceCoordinatorState(
-                            diagRoundId = nextKey.roundId,
-                            diagRecordedAtMs = nextKey.recordedAtMs,
-                            diagExpiresAtMs = nextKey.expiresAtMs,
-                        )
-                        shouldPublishUi = true
-                        recordToEmit = droppedRecord
+                        val validSuperseded = nextKey.roundId >= highestSeenRoundId &&
+                            !(nextKey.roundId > 0L && nextKey.roundId <= expiredUpToRoundId)
+                        if (validSuperseded) {
+                            boundDiagKey = nextKey
+                            if (nextKey.roundId > highestSeenRoundId) {
+                                highestSeenRoundId = nextKey.roundId
+                            }
+                            val droppedRecord = UnreadListEvidenceDebugRecord(
+                                outcome = UnreadListEvidenceOutcome.NONE,
+                                reason = UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED,
+                                usedWindowScreenshot = true,
+                                droppedByStateChange = true,
+                            )
+                            stateSeq++
+                            currentState = UnreadListEvidenceCoordinatorState(
+                                diagRoundId = nextKey.roundId,
+                                diagRecordedAtMs = nextKey.recordedAtMs,
+                                diagExpiresAtMs = nextKey.expiresAtMs,
+                            )
+                            shouldPublishUi = true
+                            recordToEmit = droppedRecord
+                        }
                     } else if (preDisplayErr != null) {
                         val droppedRecord = UnreadListEvidenceDebugRecord(
                             outcome = UnreadListEvidenceOutcome.UNVERIFIED,
@@ -812,20 +930,27 @@ internal class WeChatListUnreadEvidenceCoordinator(
                 activeJob = null
                 if (supersededByDiag != null) {
                     val nextKey = DiagRoundKey.from(supersededByDiag)
-                    boundDiagKey = nextKey
-                    stateSeq++
-                    currentState = UnreadListEvidenceCoordinatorState(
-                        diagRoundId = nextKey.roundId,
-                        diagRecordedAtMs = nextKey.recordedAtMs,
-                        diagExpiresAtMs = nextKey.expiresAtMs,
-                    )
-                    shouldPublishUi = true
-                    recordToEmit = UnreadListEvidenceDebugRecord(
-                        outcome = UnreadListEvidenceOutcome.NONE,
-                        reason = UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED,
-                        usedWindowScreenshot = usedShot,
-                        droppedByStateChange = true,
-                    )
+                    val validSuperseded = nextKey.roundId >= highestSeenRoundId &&
+                        !(nextKey.roundId > 0L && nextKey.roundId <= expiredUpToRoundId)
+                    if (validSuperseded) {
+                        boundDiagKey = nextKey
+                        if (nextKey.roundId > highestSeenRoundId) {
+                            highestSeenRoundId = nextKey.roundId
+                        }
+                        stateSeq++
+                        currentState = UnreadListEvidenceCoordinatorState(
+                            diagRoundId = nextKey.roundId,
+                            diagRecordedAtMs = nextKey.recordedAtMs,
+                            diagExpiresAtMs = nextKey.expiresAtMs,
+                        )
+                        shouldPublishUi = true
+                        recordToEmit = UnreadListEvidenceDebugRecord(
+                            outcome = UnreadListEvidenceOutcome.NONE,
+                            reason = UnreadListEvidenceReason.IDENTITY_OR_BINDING_CHANGED,
+                            usedWindowScreenshot = usedShot,
+                            droppedByStateChange = true,
+                        )
+                    }
                 } else {
                     val failRecord = UnreadListEvidenceDebugRecord(
                         outcome = UnreadListEvidenceOutcome.UNVERIFIED,
