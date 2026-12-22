@@ -4907,4 +4907,1495 @@ class WeChatLiveReceptionTest {
             assertEquals(1, e.getPendingCount())
         }
     }
+
+    @Test
+    fun testTrailingCenteredGrayRowBoundaryRealAspectRatioAndAllGuards() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_trailing_01",
+            contactTitle = "尾行客户",
+            contactWechatId = "wxid_cust_trailing_1",
+            verificationId = "cv_trailing_1",
+            subscriptionId = "sub_trailing_1",
+            baseTimeMs = 1_766_800_000_000L,
+        )
+        val (mgrGuard, mgrSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.MANAGER,
+            primaryWechatId = "wxid_cs_trailing_01",
+            contactTitle = "尾行经理",
+            contactWechatId = "wxid_mgr_trailing_1",
+            verificationId = "cv_trailing_mgr_1",
+            subscriptionId = "sub_trailing_1",
+            baseTimeMs = 1_766_800_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 801, nowMs = 1_766_800_001_000L)
+
+        val canvas = 0xFFEDEDED.toInt()
+        val dividerGray = 0xFFD9D9D9.toInt()
+        val whiteBox = 0xFFFFFFFF.toInt()
+        val iconDark = 0xFF333333.toInt()
+        val textGray = 0xFF888888.toInt()
+        val textGrayAlt = 0xFF909090.toInt()
+        val avatarFill = 0xFF3A7BD5.toInt()
+        val avatarStripe = 0xFF2B5EA8.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+        val rightCard = SyntheticRect(520, 760, 400, 260, 0xFFFFFFFF.toInt(), 0xFFD9E2EC.toInt())
+        val rightAv = SyntheticRect(939, 760, 109, 109, 0xFF8C52FF.toInt())
+
+        fun isInCircle(px: Int, py: Int, cx: Int, cy: Int, r: Int): Boolean {
+            val dx = px - cx
+            val dy = py - cy
+            return dx * dx + dy * dy <= r * r
+        }
+
+        fun glyphStrokePixel(px: Int, py: Int, rx: Int, ry: Int, rw: Int, rh: Int): Boolean {
+            if (px !in rx until (rx + rw) || py !in ry until (ry + rh)) return false
+            val gx = px - rx
+            val gy = py - ry
+            val charCell = gx % 24
+            if (charCell >= 16) return false // character spacing gap
+            val rowInGlyph = gy in 4 until (rh - 4)
+            return rowInGlyph && ((charCell % 6 < 3) || (gy % 10 < 3))
+        }
+
+        fun buildRealLayoutPixels(
+            widthPx: Int = 1080,
+            heightPx: Int = 2376,
+            shiftUpPx: Int = 0,
+            includeTrailingGlyphs: Boolean = true,
+            solidTrailingBlock: Boolean = false,
+            trailingRgb: Int = textGray,
+            trailingShiftY: Int = 0,
+            extraStickers: List<SyntheticRect> = emptyList(),
+            newBubble: SyntheticRect? = null,
+            newAvatar: SyntheticRect? = null,
+        ): (Int, Int) -> Int {
+            val avRect = SyntheticRect(
+                x = (32 * widthPx) / 1080,
+                y = ((1512 * heightPx) / 2376) - shiftUpPx,
+                w = (109 * widthPx) / 1080,
+                h = (109 * widthPx) / 1080,
+                fillRgb = avatarFill,
+                stripeRgb = avatarStripe,
+            )
+            val mdRect = SyntheticRect(
+                x = (171 * widthPx) / 1080,
+                y = ((1512 * heightPx) / 2376) - shiftUpPx,
+                w = (300 * widthPx) / 1080,
+                h = (540 * heightPx) / 2376,
+                fillRgb = mediaFill,
+                stripeRgb = mediaStripe,
+            )
+            val trX = (384 * widthPx) / 1080
+            val trW = (310 * widthPx) / 1080
+            val trY = ((2096 * heightPx) / 2376) - shiftUpPx + trailingShiftY
+            val trH = maxOf(18, (37 * heightPx) / 2376)
+
+            val divY = (2174 * heightPx) / 2376
+            val barTop = (2198 * heightPx) / 2376
+            val barBot = (2304 * heightPx) / 2376
+            val barMidY = (barTop + barBot) / 2
+            val iconR = (38 * widthPx) / 1080
+            val boxLeft = (156 * widthPx) / 1080
+            val boxRight = (820 * widthPx) / 1080
+            val leftIconCx = (82 * widthPx) / 1080
+            val rightIcon1Cx = (882 * widthPx) / 1080
+            val rightIcon2Cx = (990 * widthPx) / 1080
+
+            return { px, py ->
+                when {
+                    py in divY until (divY + 2) -> dividerGray
+                    py in barTop..barBot && px in boxLeft..boxRight -> whiteBox
+                    isInCircle(px, py, leftIconCx, barMidY, iconR) -> iconDark
+                    isInCircle(px, py, rightIcon1Cx, barMidY, iconR) -> iconDark
+                    isInCircle(px, py, rightIcon2Cx, barMidY, iconR) -> iconDark
+                    rightCard.contains(px, py - shiftUpPx) -> rightCard.colorAt(px, py - shiftUpPx)
+                    rightAv.contains(px, py - shiftUpPx) -> rightAv.colorAt(px, py - shiftUpPx)
+                    avRect.contains(px, py) -> avRect.colorAt(px, py)
+                    mdRect.contains(px, py) -> mdRect.colorAt(px, py)
+                    newAvatar != null && newAvatar.contains(px, py) -> newAvatar.colorAt(px, py)
+                    newBubble != null && newBubble.contains(px, py) -> newBubble.colorAt(px, py)
+                    extraStickers.any { it.contains(px, py) } ->
+                        extraStickers.first { it.contains(px, py) }.colorAt(px, py)
+                    solidTrailingBlock && px in trX until (trX + trW) && py in trY until (trY + trH) -> trailingRgb
+                    includeTrailingGlyphs && glyphStrokePixel(px, py, trX, trY, trW, trH) -> trailingRgb
+                    else -> canvas
+                }
+            }
+        }
+
+        val trailingText = "关于图片的历史说明"
+        val baseOcrBlocksNoChrome = listOf(
+            OcrLineBlock("尾行客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock(trailingText, intArrayOf(356, 882, 642, 898), confidence = 0.88f),
+        )
+
+        // 1. Repro 1080x2376 with no OCR input chrome: detects real input bar (2174 divider + 2198..2304 box/icons),
+        // resolves media + trailing gray single row into BASELINE with 0 enqueued, 0 on stationary STEP,
+        // and +1 ONLY on scrolled STEP with a complete high-confidence left customer bubble below the trailing row.
+        val basePixels = buildRealLayoutPixels()
+        val rawBaseObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+            blocks = baseOcrBlocksNoChrome,
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = basePixels,
+        )
+        assertNotNull(rawBaseObs)
+        assertEquals(HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, rawBaseObs!!.status)
+        assertTrue(rawBaseObs.hasInputBarStructure)
+        assertTrue(rawBaseObs.inputBarTopPx in 2170..2178)
+        assertFalse(rawBaseObs.hasUnexplainedContentBelowMedia)
+        assertTrue(rawBaseObs.hasNeutralBottomWhitespace)
+        assertNotNull(rawBaseObs.trailingRow)
+
+        val sampledBase = recognizeSyntheticChatFrame(baseOcrBlocksNoChrome, pixelReader = basePixels)
+        val live = WeChatLiveReceptionEngine()
+        val baseRes = live.enableFromOcr(
+            ocrBlocks = sampledBase,
+            input = obs,
+            guardDecision = guardDec,
+            contactSession = custSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, baseRes.status)
+        assertEquals(0, baseRes.newlyQueuedCount)
+        assertEquals(0, live.getPendingCount())
+
+        // Repeat same frame -> 0 newly queued
+        val repeatRes = live.stepFromOcr(
+            ocrBlocks = sampledBase,
+            input = obs.copy(nowMs = obs.nowMs + 1_000L),
+            guardDecision = guardDec,
+            contactSession = custSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs + 1_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, repeatRes.status)
+        assertEquals(0, repeatRes.newlyQueuedCount)
+        assertEquals(0, live.getPendingCount())
+
+        // Scrolled up STEP with complete high-confidence left bubble strictly below trailing row -> +1 queued once
+        val stepShift = 220
+        val newMsgY = 1970
+        val stepOcrBlocks = listOf(
+            OcrLineBlock("尾行客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 260, 845, 305), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 470, 560, 505), confidence = 0.96f),
+            OcrLineBlock(trailingText, intArrayOf(356, 789, 642, 805), confidence = 0.88f),
+            OcrLineBlock("请问这件有L码吗", intArrayOf(175, 835, 540, 868), confidence = 0.96f),
+        )
+        val stepPixels = buildRealLayoutPixels(
+            shiftUpPx = stepShift,
+            newBubble = SyntheticRect(171, newMsgY, 460, 100, whiteBox),
+            newAvatar = SyntheticRect(32, newMsgY, 109, 109, avatarFill, avatarStripe),
+        )
+        val sampledStep = recognizeSyntheticChatFrame(stepOcrBlocks, pixelReader = stepPixels)
+        val stepRes = live.stepFromOcr(
+            ocrBlocks = sampledStep,
+            input = obs.copy(nowMs = obs.nowMs + 2_000L),
+            guardDecision = guardDec,
+            contactSession = custSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs + 2_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, stepRes.status)
+        assertEquals(1, stepRes.newlyQueuedCount)
+        assertEquals(1, live.getPendingCount())
+        assertEquals("请问这件有L码吗", live.peekNextPending()?.contentText)
+
+        // Repeat same STEP frame -> deduplicated, 0 newly queued
+        val stepRepeat = live.stepFromOcr(
+            ocrBlocks = sampledStep,
+            input = obs.copy(nowMs = obs.nowMs + 3_000L),
+            guardDecision = guardDec,
+            contactSession = custSess,
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = obs.nowMs + 3_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, stepRepeat.status)
+        assertEquals(0, stepRepeat.newlyQueuedCount)
+        assertEquals(1, live.getPendingCount())
+
+        // 2. Different aspect-ratio / resolution (720x1600) works cleanly too without hardcoded coordinates
+        run {
+            val res720Pixels = buildRealLayoutPixels(widthPx = 720, heightPx = 1600)
+            val obs720 = recognizeSyntheticChatFrame(baseOcrBlocksNoChrome, widthPx = 720, heightPx = 1600, pixelReader = res720Pixels)
+            val eng720 = WeChatLiveReceptionEngine()
+            val res720 = eng720.enableFromOcr(
+                obs720, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, res720.status)
+            assertEquals(0, res720.newlyQueuedCount)
+        }
+
+        // 3. All required baseline rejection paths + fixed DEBUG diagnostic codes (empty in release)
+        val noTextBlocks = listOf(
+            OcrLineBlock("尾行客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+        )
+        val lowConfTrailingBlocks = listOf(
+            OcrLineBlock("尾行客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock(trailingText, intArrayOf(356, 882, 642, 898), confidence = 0.42f),
+        )
+        val riskTrailingBlocks = listOf(
+            OcrLineBlock("尾行客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock("验证码请勿泄露", intArrayOf(356, 882, 642, 898), confidence = 0.90f),
+        )
+        val baseRejectCases = listOf(
+            Triple("no_ocr_text", noTextBlocks, basePixels) to "LIVE_MEDIA_DIAG reason=TRAILING_NO_TEXT",
+            Triple("low_conf_ocr", lowConfTrailingBlocks, basePixels) to "LIVE_MEDIA_DIAG reason=TRAILING_LOW_CONF",
+            Triple("risk_keyword", riskTrailingBlocks, basePixels) to "LIVE_MEDIA_DIAG reason=TRAILING_RISK_TEXT",
+            Triple(
+                "solid_gray_box",
+                baseOcrBlocksNoChrome,
+                buildRealLayoutPixels(includeTrailingGlyphs = false, solidTrailingBlock = true),
+            ) to "LIVE_MEDIA_DIAG reason=TRAILING_MORPHOLOGY",
+            Triple(
+                "orange_sticker_at_row",
+                baseOcrBlocksNoChrome,
+                buildRealLayoutPixels(includeTrailingGlyphs = true, trailingRgb = 0xFFE67E22.toInt()),
+            ) to "LIVE_MEDIA_DIAG reason=TRAILING_MORPHOLOGY",
+            Triple(
+                "extra_narrow_sticker_beside",
+                baseOcrBlocksNoChrome,
+                buildRealLayoutPixels(extraStickers = listOf(SyntheticRect(40, 2096, 36, 60, 0xFFE67E22.toInt()))),
+            ) to "LIVE_MEDIA_DIAG reason=TRAILING_MORPHOLOGY",
+            Triple(
+                "extra_narrow_sticker_below_row",
+                baseOcrBlocksNoChrome,
+                buildRealLayoutPixels(extraStickers = listOf(SyntheticRect(510, 2142, 36, 28, 0xFFE67E22.toInt()))),
+            ) to "LIVE_MEDIA_DIAG reason=UNEXPLAINED_BELOW",
+        )
+        for ((caseSpec, expectedMediaDiag) in baseRejectCases) {
+            val (label, blks, pxReader) = caseSpec
+            val sampled = recognizeSyntheticChatFrame(blks, pixelReader = pxReader)
+            val e = WeChatLiveReceptionEngine()
+            val res = e.enableFromOcr(
+                sampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.IDLE, res.status)
+            assertEquals(label, 0, res.newlyQueuedCount)
+            assertEquals(label, 0, e.getPendingCount())
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertEquals(label, expectedMediaDiag, res.mediaBoundaryRejectDiag)
+                assertTrue(Regex("^LIVE_MEDIA_DIAG reason=[A-Z0-9_]+$").matches(res.mediaBoundaryRejectDiag))
+                assertFalse(res.mediaBoundaryRejectDiag.contains(trailingText))
+                assertFalse(res.mediaBoundaryRejectDiag.contains("尾行客户"))
+            }
+            assertEquals(
+                "",
+                e.formatBaselineMediaRejectDiag(
+                    WeChatLiveReceptionEngine.BaselineMediaDiagReason.TRAILING_NO_TEXT,
+                    debugEnabled = false,
+                ),
+            )
+        }
+
+        // Manager role MUST still reject
+        val mgrEng = WeChatLiveReceptionEngine()
+        val mgrRes = mgrEng.enableFromOcr(
+            sampledBase, obs, mgrGuard, mgrSess,
+            wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.IDLE, mgrRes.status)
+        assertEquals(0, mgrEng.getPendingCount())
+
+        // 4. STEP negative checks: trailing row disappeared, text changed, moved down, or non-left bubble below -> PAUSED, 0 queued
+        val stepRejectScenarios = listOf(
+            "trailing_missing" to Pair(
+                noTextBlocks,
+                buildRealLayoutPixels(includeTrailingGlyphs = false),
+            ),
+            "trailing_text_changed" to Pair(
+                listOf(
+                    OcrLineBlock("尾行客户", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                    OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                    OcrLineBlock("被篡改的尾行说明", intArrayOf(356, 882, 642, 898), confidence = 0.88f),
+                ),
+                basePixels,
+            ),
+            "trailing_moved_down" to Pair(
+                listOf(
+                    OcrLineBlock("尾行客户", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                    OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                    OcrLineBlock(trailingText, intArrayOf(356, 892, 642, 908), confidence = 0.88f),
+                ),
+                buildRealLayoutPixels(trailingShiftY = 24),
+            ),
+            "right_bubble_below_trailing" to Pair(
+                listOf(
+                    OcrLineBlock("尾行客户", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 260, 845, 305), confidence = 0.42f),
+                    OcrLineBlock("15:10", intArrayOf(440, 470, 560, 505), confidence = 0.96f),
+                    OcrLineBlock(trailingText, intArrayOf(356, 789, 642, 805), confidence = 0.88f),
+                    OcrLineBlock("客服自己回复右气泡", intArrayOf(540, 835, 900, 868), confidence = 0.96f),
+                ),
+                buildRealLayoutPixels(
+                    shiftUpPx = stepShift,
+                    newBubble = SyntheticRect(500, newMsgY, 420, 100, 0xFF95EC69.toInt()),
+                    newAvatar = SyntheticRect(939, newMsgY, 109, 109, avatarFill, avatarStripe),
+                ),
+            ),
+            "incomplete_left_bubble_no_avatar" to Pair(
+                stepOcrBlocks,
+                buildRealLayoutPixels(
+                    shiftUpPx = stepShift,
+                    newBubble = SyntheticRect(171, newMsgY, 460, 100, whiteBox),
+                    newAvatar = null,
+                ),
+            ),
+        )
+        for ((label, framePair) in stepRejectScenarios) {
+            val e = WeChatLiveReceptionEngine()
+            assertEquals(
+                label,
+                LiveReceptionStatus.ACTIVE,
+                e.enableFromOcr(
+                    sampledBase, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val badSampled = recognizeSyntheticChatFrame(framePair.first, pixelReader = framePair.second)
+            val badRes = e.stepFromOcr(
+                badSampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.PAUSED, badRes.status)
+            assertEquals(label, "LIVE_ANCHOR_LOST", badRes.errorCode)
+            assertEquals(label, 0, badRes.newlyQueuedCount)
+            assertEquals(label, 0, e.getPendingCount())
+        }
+    }
+
+    @Test
+    fun testMeasuredBottomBoundaryUnifiesSamplingClusteringAndUncertaintyForCustomerAndManager() {
+        val canvas = 0xFFEEEEEE.toInt()
+        val bubbleWhite = 0xFFFFFFFF.toInt()
+        val dividerGray = 0xFFDADADA.toInt()
+        val toolbarGray = 0xFFF7F7F7.toInt()
+        val iconDark = 0xFF333333.toInt()
+        val widthPx = 1080
+        val heightPx = 2376
+
+        fun isInCircle(px: Int, py: Int, cx: Int, cy: Int, r: Int): Boolean {
+            val dx = px - cx
+            val dy = py - cy
+            return dx * dx + dy * dy <= r * r
+        }
+
+        fun buildToolbarPixels(bubbles: List<SyntheticRect>): (Int, Int) -> Int = { px, py ->
+            when {
+                py in 2174..2175 -> dividerGray
+                py in 2176..2196 -> toolbarGray
+                py == 2197 -> if (px in 133..837) canvas else toolbarGray
+                py in 2198..2303 && px in 133..837 -> bubbleWhite
+                py == 2304 -> if (px in 133..837) canvas else toolbarGray
+                py in 2198..2309 -> when {
+                    isInCircle(px, py, 82, 2251, 36) -> iconDark
+                    isInCircle(px, py, 882, 2251, 36) -> iconDark
+                    isInCircle(px, py, 990, 2251, 36) -> iconDark
+                    else -> toolbarGray
+                }
+                py >= 2310 -> 0xFF000000.toInt()
+                bubbles.any { it.contains(px, py) } -> bubbleWhite
+                else -> canvas
+            }
+        }
+
+        // Convert normalized [x1,y1,x2,y2] to padded bubble rect in px
+        fun leftBubbleRect(y1Norm: Int, y2Norm: Int, x2Norm: Int = 520): SyntheticRect {
+            val topPx = ((y1Norm - 6) * heightPx) / 1000
+            val botPx = ((y2Norm + 6) * heightPx) / 1000
+            val leftPx = (138 * widthPx) / 1000
+            val rightPx = ((x2Norm + 12) * widthPx) / 1000
+            return SyntheticRect(leftPx, topPx, rightPx - leftPx + 1, botPx - topPx + 1, bubbleWhite)
+        }
+
+        // 1. Two left lines inside one bubble below 865 (150,870,502,882) & (150,888,440,900) with 915‰ input bar
+        run {
+            val singleBubble = leftBubbleRect(870, 900, 502)
+            val pixels = buildToolbarPixels(listOf(singleBubble))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("第一行消息内容", intArrayOf(150, 870, 502, 882), confidence = 0.96f),
+                OcrLineBlock("第二行续接内容", intArrayOf(150, 888, 440, 900), confidence = 0.96f),
+                OcrLineBlock("按住 说话", intArrayOf(220, 922, 720, 958)),
+                OcrLineBlock("微信", intArrayOf(60, 976, 150, 994)),
+            )
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            assertEquals("ocr_b_1", sampled[1].bubbleId)
+            assertEquals("ocr_b_1", sampled[2].bubbleId)
+            assertTrue(sampled[1].hasBubbleContainerProof)
+            assertTrue(sampled[2].hasBubbleContainerProof)
+            assertEquals("", sampled[3].bubbleId)
+            assertFalse(sampled[3].hasBubbleContainerProof)
+            assertEquals("", sampled[4].bubbleId)
+            assertFalse(sampled[4].hasBubbleContainerProof)
+
+            for (managerMode in listOf(false, true)) {
+                val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                    blocks = sampled,
+                    requiredTargetName = "边界客户",
+                    conservativeManagerMode = managerMode,
+                )
+                assertTrue("manager=$managerMode err=${parsed.errorCode}", parsed.ok)
+                assertFalse("manager=$managerMode", parsed.hasUncertainInboundBoundary)
+                assertEquals("manager=$managerMode", 1, parsed.items.size)
+                assertEquals("第一行消息内容 第二行续接内容", parsed.items[0].text)
+            }
+        }
+
+        // 2. Two left lines straddling 865 (850..862 and 868..880) inside one bubble -> merged in both modes
+        run {
+            val straddleBubble = leftBubbleRect(850, 880, 502)
+            val pixels = buildToolbarPixels(listOf(straddleBubble))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("跨线第一句", intArrayOf(150, 850, 502, 862), confidence = 0.96f),
+                OcrLineBlock("跨线第二句", intArrayOf(150, 868, 440, 880), confidence = 0.96f),
+                OcrLineBlock("发送", intArrayOf(820, 922, 950, 958)),
+            )
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            assertTrue(sampled[1].hasBubbleContainerProof)
+            assertEquals(sampled[1].bubbleId, sampled[2].bubbleId)
+            for (managerMode in listOf(false, true)) {
+                val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                    blocks = sampled,
+                    requiredTargetName = "边界客户",
+                    conservativeManagerMode = managerMode,
+                )
+                assertTrue(parsed.ok)
+                assertFalse(parsed.hasUncertainInboundBoundary)
+                assertEquals(1, parsed.items.size)
+                assertEquals("跨线第一句 跨线第二句", parsed.items[0].text)
+            }
+        }
+
+        // 3. Two separate left bubbles below 865 -> two distinct items, no merge, no uncertainInboundBoundary
+        run {
+            val b1 = leftBubbleRect(866, 878, 502)
+            val b2 = leftBubbleRect(892, 904, 440)
+            val pixels = buildToolbarPixels(listOf(b1, b2))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("独立泡一", intArrayOf(150, 866, 502, 878), confidence = 0.96f),
+                OcrLineBlock("独立泡二", intArrayOf(150, 892, 440, 904), confidence = 0.96f),
+                OcrLineBlock("切换", intArrayOf(40, 924, 110, 955)),
+            )
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            assertTrue(sampled[1].hasBubbleContainerProof)
+            assertTrue(sampled[2].hasBubbleContainerProof)
+            assertNotEquals(sampled[1].bubbleId, sampled[2].bubbleId)
+            assertEquals("", sampled[3].bubbleId)
+            for (managerMode in listOf(false, true)) {
+                val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                    blocks = sampled,
+                    requiredTargetName = "边界客户",
+                    conservativeManagerMode = managerMode,
+                )
+                assertTrue(parsed.ok)
+                assertFalse(parsed.hasUncertainInboundBoundary)
+                assertEquals(2, parsed.items.size)
+                assertEquals("独立泡一", parsed.items[0].text)
+                assertEquals("独立泡二", parsed.items[1].text)
+            }
+        }
+
+        // 4. Two adjacent left lines below 865 WITHOUT container proof (with 915‰ obs) -> unmerged AND uncertainInboundBoundary in both customer & manager
+        run {
+            val measuredObs = HistoryMediaBoundaryObservation(
+                status = HistoryMediaBoundaryStatus.NONE,
+                candidateCount = 0,
+                frameWidthPx = widthPx,
+                frameHeightPx = heightPx,
+                avatarBoundsPx = IntArray(0),
+                mediaBoundsPx = IntArray(0),
+                avatarBoundsNorm = IntArray(0),
+                mediaBoundsNorm = IntArray(0),
+                hasNeutralBottomWhitespace = false,
+                bottomWhitespacePx = 0,
+                avatarInnerSamples = IntArray(0),
+                mediaInnerSamples = IntArray(0),
+                hasInputBarStructure = true,
+                inputBarTopPx = 2174,
+            )
+            val unprovedBlocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110), historyMediaBoundaryObservation = measuredObs),
+                OcrLineBlock("无证明首行", intArrayOf(150, 870, 502, 882), confidence = 0.96f),
+                OcrLineBlock("无证明次行", intArrayOf(150, 888, 440, 900), confidence = 0.96f),
+                OcrLineBlock("底部导航按钮", intArrayOf(150, 920, 440, 945), confidence = 0.96f),
+            )
+            for (managerMode in listOf(false, true)) {
+                val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                    blocks = unprovedBlocks,
+                    requiredTargetName = "边界客户",
+                    conservativeManagerMode = managerMode,
+                )
+                assertTrue(parsed.ok)
+                assertTrue("manager=$managerMode must flag uncertainInboundBoundary", parsed.hasUncertainInboundBoundary)
+                assertEquals(2, parsed.items.size) // nav element at 920..945 excluded
+                assertEquals("无证明首行", parsed.items[0].text)
+                assertEquals("无证明次行", parsed.items[1].text)
+            }
+            // Also verify LiveReceptionEngine rejects manager conservative mode when unproved lines sit below 865
+            val (mgrGuard, mgrSess) = prepareVerifiedOcrSession(
+                role = ContactVerificationRole.MANAGER,
+                primaryWechatId = "wxid_cs_band_01",
+                contactTitle = "边界客户",
+                contactWechatId = "wxid_mgr_band_1",
+                verificationId = "cv_band_mgr_1",
+                subscriptionId = "sub_band_1",
+                baseTimeMs = 1_766_900_000_000L,
+            )
+            val mgrEngine = WeChatLiveReceptionEngine()
+            val rej = mgrEngine.enableFromOcr(
+                ocrBlocks = unprovedBlocks,
+                input = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 901, nowMs = 1_766_900_001_000L),
+                guardDecision = mgrGuard,
+                contactSession = mgrSess,
+                wsOnline = true,
+                screenUnlocked = true,
+                explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.IDLE, rej.status)
+            assertEquals("OCR_BUBBLE_BOUNDARY_UNCERTAIN", rej.errorCode)
+            assertEquals(0, mgrEngine.getPendingCount())
+        }
+
+        // 5. Unmeasured fallback preserves original 145..865/870 behavior
+        run {
+            val unmeasuredBlocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("越过未测量线", intArrayOf(150, 870, 502, 882), confidence = 0.96f),
+                OcrLineBlock("紧邻下线", intArrayOf(150, 888, 440, 900), confidence = 0.96f),
+            )
+            val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                blocks = unmeasuredBlocks,
+                requiredTargetName = "边界客户",
+                conservativeManagerMode = true,
+            )
+            assertTrue(parsed.ok)
+            assertFalse(parsed.hasUncertainInboundBoundary)
+            assertTrue(parsed.items.isEmpty())
+        }
+
+        // 6. Right-side chat bubble "发送" / "Send" at x>=700, y=600 MUST NOT override 915 input bar or drop y=800..825 customer message
+        val (custGuard, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_band_01",
+            contactTitle = "边界客户",
+            contactWechatId = "wxid_cust_band_1",
+            verificationId = "cv_band_cust_1",
+            subscriptionId = "sub_band_1",
+            baseTimeMs = 1_766_900_000_000L,
+        )
+        for (selfText in listOf("发送", "Send")) {
+            val sendBubblePx = SyntheticRect(
+                x = (700 * widthPx) / 1000,
+                y = (594 * heightPx) / 1000,
+                w = (152 * widthPx) / 1000,
+                h = (44 * heightPx) / 1000,
+                fillRgb = 0xFF95EC69.toInt(),
+            )
+            val custBubblePx = leftBubbleRect(800, 825, 520)
+            val pixels = buildToolbarPixels(listOf(sendBubblePx, custBubblePx))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock(selfText, intArrayOf(710, 600, 840, 632), confidence = 0.96f),
+                OcrLineBlock("请问今天能发货吗", intArrayOf(150, 800, 520, 825), confidence = 0.96f),
+                OcrLineBlock("发送", intArrayOf(820, 922, 950, 958)),
+            )
+            assertFalse(WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(blocks[1]))
+            assertTrue(WeChatChatBackfillVerifier.isChatInputChromeBlockForSampling(blocks[3]))
+            assertEquals(922, WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(blocks))
+            assertEquals(909, WeChatChatBackfillVerifier.computeCredibleMaxMessageBottomNorm(915, 855))
+
+            val barMeas = LocalScreenOcrCapture.measureBottomInputBarForChat(blocks, widthPx, heightPx, pixels)
+            assertNotNull(barMeas)
+            assertTrue(barMeas!!.hasInputBarStructure)
+            assertEquals(2174, barMeas.credibleInputTopPx)
+            assertEquals((2174 * 1000) / 2376, barMeas.credibleInputTopNorm)
+
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            assertTrue("$selfText bubble must keep proof", sampled[1].hasBubbleContainerProof)
+            assertTrue("customer bubble 800..825 must keep proof", sampled[2].hasBubbleContainerProof)
+            assertFalse("bottom Send chrome must stay unbubbled", sampled[3].hasBubbleContainerProof)
+
+            val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                blocks = sampled,
+                requiredTargetName = "边界客户",
+            )
+            assertTrue(parsed.ok)
+            assertEquals(2, parsed.items.size)
+            assertEquals(WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF, parsed.items[0].side)
+            assertEquals(selfText, parsed.items[0].text)
+            assertEquals(WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND, parsed.items[1].side)
+            assertEquals("请问今天能发货吗", parsed.items[1].text)
+
+            val backfillRes = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = sampled,
+                targetCustomerName = "边界客户",
+                guardDecision = custGuard,
+                expectedWechatId = "wxid_cs_band_01",
+                verifiedContact = custSess,
+            )
+            assertTrue(backfillRes.errorCode, backfillRes.ok)
+            assertEquals(1, backfillRes.inboundMessages.size)
+            assertEquals("请问今天能发货吗", backfillRes.inboundMessages[0].text)
+
+            // Unverified OCR-only "发送"/"Send" at x>=700, y=600 WITHOUT pixel toolbar MUST NOT synthesize an input bar
+            val noToolbarPixels: (Int, Int) -> Int = { px, py ->
+                if (sendBubblePx.contains(px, py) || custBubblePx.contains(px, py)) {
+                    if (sendBubblePx.contains(px, py)) 0xFF95EC69.toInt() else bubbleWhite
+                } else {
+                    canvas
+                }
+            }
+            val noBarBlocks = blocks.dropLast(1)
+            assertNull(WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(noBarBlocks))
+            val noBarMeas = LocalScreenOcrCapture.measureBottomInputBarForChat(noBarBlocks, widthPx, heightPx, noToolbarPixels)
+            assertNotNull(noBarMeas)
+            assertFalse(noBarMeas!!.hasInputBarStructure)
+            assertNull(noBarMeas.detectedPixelInputBarTopPx)
+            assertNull(noBarMeas.ocrInputChromeTopNorm)
+            assertNull(noBarMeas.credibleInputTopNorm)
+        }
+
+        // 7. Backfill extractVerifiedInbound MUST propagate measuredInputBarTopNorm to final parseVisiblePrivateChat:
+        //    850..862 + 868..880 merged message above 915 bar is preserved, while unmeasured lacks proof and stays conservative.
+        run {
+            val straddleBubble = leftBubbleRect(850, 880, 502)
+            val pixels = buildToolbarPixels(listOf(straddleBubble))
+            val blocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("跨线第一句", intArrayOf(150, 850, 502, 862), confidence = 0.96f),
+                OcrLineBlock("跨线第二句", intArrayOf(150, 868, 440, 880), confidence = 0.96f),
+                OcrLineBlock("发送", intArrayOf(820, 922, 950, 958)),
+            )
+            val sampled = recognizeSyntheticChatFrame(blocks, widthPx, heightPx, pixels)
+            val custBackfill = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = sampled,
+                targetCustomerName = "边界客户",
+                guardDecision = custGuard,
+                expectedWechatId = "wxid_cs_band_01",
+                conservativeManagerMode = false,
+                verifiedContact = custSess,
+            )
+            assertTrue(custBackfill.errorCode, custBackfill.ok)
+            assertEquals(1, custBackfill.inboundMessages.size)
+            assertEquals("跨线第一句 跨线第二句", custBackfill.inboundMessages[0].text)
+
+            val (mgrGuard, mgrSess) = prepareVerifiedOcrSession(
+                role = ContactVerificationRole.MANAGER,
+                primaryWechatId = "wxid_cs_band_01",
+                contactTitle = "边界客户",
+                contactWechatId = "wxid_mgr_band_1",
+                verificationId = "cv_band_mgr_2",
+                subscriptionId = "sub_band_1",
+                baseTimeMs = 1_766_900_000_000L,
+            )
+            val mgrBackfill = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = sampled,
+                targetCustomerName = "边界客户",
+                guardDecision = mgrGuard,
+                expectedWechatId = "wxid_cs_band_01",
+                conservativeManagerMode = true,
+                verifiedContact = mgrSess,
+            )
+            assertTrue(mgrBackfill.errorCode, mgrBackfill.ok)
+            assertEquals(1, mgrBackfill.inboundMessages.size)
+            assertEquals("跨线第一句 跨线第二句", mgrBackfill.inboundMessages[0].text)
+
+            // Without measured 915 bar proof, 850..880 fallback stays conservative (not merged above 870)
+            val unmeasuredBlocks = listOf(
+                OcrLineBlock("边界客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("跨线第一句", intArrayOf(150, 850, 502, 862), confidence = 0.96f),
+                OcrLineBlock("跨线第二句", intArrayOf(150, 868, 440, 880), confidence = 0.96f),
+            )
+            val custConservative = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                ocrBlocks = unmeasuredBlocks,
+                targetCustomerName = "边界客户",
+                guardDecision = custGuard,
+                expectedWechatId = "wxid_cs_band_01",
+                conservativeManagerMode = false,
+                verifiedContact = custSess,
+            )
+            assertTrue(custConservative.ok)
+            assertEquals(1, custConservative.inboundMessages.size)
+            assertEquals("跨线第一句", custConservative.inboundMessages[0].text)
+        }
+    }
+
+    private enum class BottomToolbarMode {
+        MULTI_SEGMENT_HAIRLINES,
+        MULTI_SEGMENT_WITH_BLACK_NAV,
+        DIVIDER_AND_BOX_WITH_BLACK_NAV,
+        BLACK_NAV_ONLY_NO_INPUT_BAR,
+        BLACK_NAV_GESTURE_ONLY_NO_INPUT_BAR,
+    }
+
+    @Test
+    fun testMultiSegmentHairlineToolbarAndBlackSystemNavBarCoexistence() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_ms_01",
+            contactTitle = "多段客户",
+            contactWechatId = "wxid_cust_ms_1",
+            verificationId = "cv_ms_1",
+            subscriptionId = "sub_ms_1",
+            baseTimeMs = 1_766_950_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 951, nowMs = 1_766_950_001_000L)
+
+        val canvas = 0xFFEEEEEE.toInt()
+        val toolbarGray = 0xFFF7F7F7.toInt()
+        val dividerGray = 0xFFCFCFCF.toInt()
+        val whiteBox = 0xFFFFFFFF.toInt()
+        val iconDark = 0xFF333333.toInt()
+        val avatarFill = 0xFF3A7BD5.toInt()
+        val avatarStripe = 0xFF2B5EA8.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+        val textGray = 0xFF888888.toInt()
+        val blackNav = 0xFF000000.toInt()
+
+        fun isInCircle(px: Int, py: Int, cx: Int, cy: Int, r: Int): Boolean {
+            val dx = px - cx
+            val dy = py - cy
+            return dx * dx + dy * dy <= r * r
+        }
+
+        fun glyphStrokePixel(px: Int, py: Int, bx: Int, by: Int, bw: Int, bh: Int): Boolean {
+            if (px !in bx until (bx + bw) || py !in by until (by + bh)) return false
+            val lx = px - bx
+            val ly = py - by
+            val cellW = maxOf(10, bw / 9)
+            val colInCell = lx % cellW
+            if (colInCell >= cellW - 4) return false
+            val rowMod = ly % 6
+            return rowMod < 3 || colInCell in 2..4
+        }
+
+        fun buildFramePixels(
+            mode: BottomToolbarMode,
+            widthPx: Int = 1080,
+            heightPx: Int = 2376,
+            shiftUpPx: Int = 0,
+            extraStickers: List<SyntheticRect> = emptyList(),
+            newBubble: SyntheticRect? = null,
+            newAvatar: SyntheticRect? = null,
+        ): (Int, Int) -> Int {
+            fun sy(y: Int) = (y * heightPx) / 2376
+            fun sx(x: Int) = (x * widthPx) / 1080
+
+            val avRect = SyntheticRect(sx(32), sy(1512) - shiftUpPx, sx(109), sx(109), avatarFill, avatarStripe)
+            val mdRect = SyntheticRect(sx(171), sy(1512) - shiftUpPx, sx(300), sy(540), mediaFill, mediaStripe)
+            val rightCard = SyntheticRect(sx(520), sy(760) - shiftUpPx, sx(400), sy(260), whiteBox, 0xFFD9E2EC.toInt())
+            val rightAv = SyntheticRect(sx(939), sy(760) - shiftUpPx, sx(109), sx(109), 0xFF8C52FF.toInt())
+
+            val trX = sx(384)
+            val trW = sx(310)
+            val trY = sy(2096) - shiftUpPx
+            val trH = maxOf(18, sy(37))
+
+            val divTop = sy(2174)
+            val divBot = maxOf(divTop + 1, sy(2176) - 1)
+            val topPadBot = sy(2197) - 1
+            val hairline1 = sy(2197)
+            val boxTop = sy(2198)
+            val boxBot = sy(2303)
+            val hairline2 = sy(2304)
+            val botPadTop = sy(2305)
+            val navTop = sy(2310)
+            val boxLeft = sx(133)
+            val boxRight = sx(837)
+            val barMidY = (boxTop + boxBot) / 2
+            val iconR = maxOf(12, sx(36))
+
+            return { px, py ->
+                val inBottomToolbar = when (mode) {
+                    BottomToolbarMode.MULTI_SEGMENT_HAIRLINES -> when {
+                        py in divTop..divBot -> dividerGray
+                        py in (divBot + 1)..topPadBot -> toolbarGray
+                        py == hairline1 -> if (px in boxLeft..boxRight) canvas else toolbarGray
+                        py in boxTop..boxBot -> when {
+                            px in boxLeft..boxRight -> whiteBox
+                            isInCircle(px, py, sx(66), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(902), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(1010), barMidY, iconR) -> iconDark
+                            else -> toolbarGray
+                        }
+                        py == hairline2 -> if (px in boxLeft..boxRight) canvas else toolbarGray
+                        py >= botPadTop -> toolbarGray
+                        else -> null
+                    }
+                    BottomToolbarMode.MULTI_SEGMENT_WITH_BLACK_NAV -> when {
+                        py >= navTop -> blackNav
+                        py in divTop..divBot -> dividerGray
+                        py in (divBot + 1)..topPadBot -> toolbarGray
+                        py == hairline1 -> if (px in boxLeft..boxRight) canvas else toolbarGray
+                        py in boxTop..boxBot -> when {
+                            px in boxLeft..boxRight -> whiteBox
+                            isInCircle(px, py, sx(66), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(902), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(1010), barMidY, iconR) -> iconDark
+                            else -> toolbarGray
+                        }
+                        py == hairline2 -> if (px in boxLeft..boxRight) canvas else toolbarGray
+                        py in botPadTop until navTop -> toolbarGray
+                        else -> null
+                    }
+                    BottomToolbarMode.DIVIDER_AND_BOX_WITH_BLACK_NAV -> when {
+                        py >= navTop -> blackNav
+                        py in divTop..divBot -> dividerGray
+                        py in boxTop..boxBot -> when {
+                            px in boxLeft..boxRight -> whiteBox
+                            isInCircle(px, py, sx(66), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(902), barMidY, iconR) -> iconDark
+                            isInCircle(px, py, sx(1010), barMidY, iconR) -> iconDark
+                            else -> null
+                        }
+                        else -> null
+                    }
+                    BottomToolbarMode.BLACK_NAV_ONLY_NO_INPUT_BAR -> if (py >= navTop) blackNav else null
+                    BottomToolbarMode.BLACK_NAV_GESTURE_ONLY_NO_INPUT_BAR -> when {
+                        py in (navTop + (heightPx - navTop) / 2 - 4)..(navTop + (heightPx - navTop) / 2 + 4) &&
+                            px in sx(360)..sx(720) -> whiteBox
+                        py >= navTop -> blackNav
+                        else -> null
+                    }
+                }
+                inBottomToolbar ?: when {
+                    rightCard.contains(px, py) -> rightCard.colorAt(px, py)
+                    rightAv.contains(px, py) -> rightAv.colorAt(px, py)
+                    avRect.contains(px, py) -> avRect.colorAt(px, py)
+                    mdRect.contains(px, py) -> mdRect.colorAt(px, py)
+                    newAvatar != null && newAvatar.contains(px, py) -> newAvatar.colorAt(px, py)
+                    newBubble != null && newBubble.contains(px, py) -> newBubble.colorAt(px, py)
+                    extraStickers.any { it.contains(px, py) } ->
+                        extraStickers.first { it.contains(px, py) }.colorAt(px, py)
+                    glyphStrokePixel(px, py, trX, trY, trW, trH) -> textGray
+                    else -> canvas
+                }
+            }
+        }
+
+        val trailingText = "关于多段工具栏的说明"
+        val baseOcrBlocks = listOf(
+            OcrLineBlock("多段客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock(trailingText, intArrayOf(356, 882, 642, 898), confidence = 0.88f),
+        )
+
+        // 1. Both 1px-hairline multi-segment toolbar AND both black-nav coexistences MUST detect 2174 (not 2305, not 2310)
+        for (mode in listOf(
+            BottomToolbarMode.MULTI_SEGMENT_HAIRLINES,
+            BottomToolbarMode.MULTI_SEGMENT_WITH_BLACK_NAV,
+            BottomToolbarMode.DIVIDER_AND_BOX_WITH_BLACK_NAV,
+        )) {
+            val rawObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = baseOcrBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = buildFramePixels(mode),
+            )
+            assertNotNull(mode.name, rawObs)
+            assertTrue(mode.name, rawObs!!.hasInputBarStructure)
+            assertTrue("${mode.name} inputBarTopPx=${rawObs.inputBarTopPx}", rawObs.inputBarTopPx in 2173..2175)
+            assertFalse(mode.name, rawObs.hasUnexplainedContentBelowMedia)
+            assertTrue(mode.name, rawObs.hasNeutralBottomWhitespace)
+            assertEquals(mode.name, HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, rawObs.status)
+            assertNotNull(mode.name, rawObs.trailingRow)
+
+            // Full BASELINE -> stationary STEP -> appended left message STEP
+            val sampledBase = recognizeSyntheticChatFrame(baseOcrBlocks, pixelReader = buildFramePixels(mode))
+            val engine = WeChatLiveReceptionEngine()
+            val baseRes = engine.enableFromOcr(
+                sampledBase, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(mode.name, LiveReceptionStatus.ACTIVE, baseRes.status)
+            assertEquals(mode.name, 0, baseRes.newlyQueuedCount)
+
+            val repeatRes = engine.stepFromOcr(
+                sampledBase, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(mode.name, LiveReceptionStatus.ACTIVE, repeatRes.status)
+            assertEquals(mode.name, 0, repeatRes.newlyQueuedCount)
+
+            val stepShift = 220
+            val newMsgY = 1995
+            val stepOcrBlocks = listOf(
+                OcrLineBlock("多段客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 260, 845, 305), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 470, 560, 505), confidence = 0.96f),
+                OcrLineBlock(trailingText, intArrayOf(356, 789, 642, 805), confidence = 0.88f),
+                OcrLineBlock("客户新增确认收到", intArrayOf(175, 846, 545, 875), confidence = 0.95f),
+            )
+            val stepPixels = buildFramePixels(
+                mode = mode,
+                shiftUpPx = stepShift,
+                newBubble = SyntheticRect(171, newMsgY, 460, 100, whiteBox),
+                newAvatar = SyntheticRect(32, newMsgY, 109, 109, avatarFill, avatarStripe),
+            )
+            val sampledStep = recognizeSyntheticChatFrame(stepOcrBlocks, pixelReader = stepPixels)
+            val appendRes = engine.stepFromOcr(
+                sampledStep, obs.copy(nowMs = obs.nowMs + 2_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(mode.name, LiveReceptionStatus.ACTIVE, appendRes.status)
+            assertEquals(mode.name, 1, appendRes.newlyQueuedCount)
+            assertEquals(mode.name, 1, engine.getPendingCount())
+            assertEquals("客户新增确认收到", engine.peekNextPending()?.contentText)
+        }
+
+        // 2. Scaled aspect ratio (720x1600) preserves proportional hairline multi-segment detection
+        run {
+            val scaledObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = baseOcrBlocks,
+                widthPx = 720,
+                heightPx = 1600,
+                pixelReader = buildFramePixels(
+                    mode = BottomToolbarMode.MULTI_SEGMENT_WITH_BLACK_NAV,
+                    widthPx = 720,
+                    heightPx = 1600,
+                ),
+            )
+            assertNotNull(scaledObs)
+            assertTrue(scaledObs!!.hasInputBarStructure)
+            val expectedTop = (2174 * 1600) / 2376
+            assertTrue("scaled inputBarTopPx=${scaledObs.inputBarTopPx} expected~$expectedTop", scaledObs.inputBarTopPx in (expectedTop - 2)..(expectedTop + 2))
+            assertFalse(scaledObs.hasUnexplainedContentBelowMedia)
+        }
+
+        // 3. No input bar + standalone black system nav bar (plain or gesture bar) MUST NOT recognize nav bar as input bar
+        for (noBarMode in listOf(
+            BottomToolbarMode.BLACK_NAV_ONLY_NO_INPUT_BAR,
+            BottomToolbarMode.BLACK_NAV_GESTURE_ONLY_NO_INPUT_BAR,
+        )) {
+            val noBarObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = baseOcrBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = buildFramePixels(noBarMode),
+            )
+            assertNotNull(noBarMode.name, noBarObs)
+            assertFalse("${noBarMode.name} must not mistake system nav bar as input bar", noBarObs!!.hasInputBarStructure)
+            assertEquals(noBarMode.name, 0, noBarObs.inputBarTopPx)
+
+            val sampledNoBar = recognizeSyntheticChatFrame(baseOcrBlocks, pixelReader = buildFramePixels(noBarMode))
+            val noBarEng = WeChatLiveReceptionEngine()
+            val noBarRes = noBarEng.enableFromOcr(
+                sampledNoBar, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(noBarMode.name, LiveReceptionStatus.IDLE, noBarRes.status)
+            assertEquals(noBarMode.name, 0, noBarEng.getPendingCount())
+        }
+
+        // 4. Negative control: separated wide card above 2174 across a 4px clean canvas gap MUST NOT merge into input bar
+        run {
+            val separatedCard = SyntheticRect(133, 2138, 704, 32, whiteBox)
+            val gapPixels = buildFramePixels(
+                mode = BottomToolbarMode.MULTI_SEGMENT_HAIRLINES,
+                extraStickers = listOf(separatedCard),
+            )
+            val gapObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = baseOcrBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = gapPixels,
+            )
+            assertNotNull(gapObs)
+            assertTrue(gapObs!!.hasInputBarStructure)
+            assertTrue("separated card must not pull inputBarTopPx up to 2138: ${gapObs.inputBarTopPx}", gapObs.inputBarTopPx in 2173..2175)
+            assertTrue(gapObs.hasUnexplainedContentBelowMedia)
+        }
+    }
+
+    @Test
+    fun testTrailingImageHintWithGrayPrefixAndLinkBlueSuffixDualVerificationAndNegativeGuards() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_link_01",
+            contactTitle = "图片提示客户",
+            contactWechatId = "wxid_cust_link_1",
+            verificationId = "cv_link_1",
+            subscriptionId = "sub_link_1",
+            baseTimeMs = 1_767_000_000_000L,
+        )
+        val (mgrGuard, mgrSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.MANAGER,
+            primaryWechatId = "wxid_cs_link_01",
+            contactTitle = "图片提示客户",
+            contactWechatId = "wxid_mgr_link_1",
+            verificationId = "cv_link_mgr_1",
+            subscriptionId = "sub_link_1",
+            baseTimeMs = 1_767_000_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 981, nowMs = 1_767_000_001_000L)
+
+        val canvas = 0xFFEEEEEE.toInt()
+        val toolbarGray = 0xFFF7F7F7.toInt()
+        val dividerGray = 0xFFCFCFCF.toInt()
+        val whiteBox = 0xFFFFFFFF.toInt()
+        val iconDark = 0xFF333333.toInt()
+        val avatarFill = 0xFF3A7BD5.toInt()
+        val avatarStripe = 0xFF2B5EA8.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+        val neutralGray = 0xFF888888.toInt()
+        val wechatLinkBlue = 0xFF576B95.toInt()
+        val wechatLinkAa = 0xFF9EB0CE.toInt()
+        val vividBlue = 0xFF007AFF.toInt()
+        val vividGreen = 0xFF07C160.toInt()
+
+        fun isInCircle(px: Int, py: Int, cx: Int, cy: Int, r: Int): Boolean {
+            val dx = px - cx
+            val dy = py - cy
+            return dx * dx + dy * dy <= r * r
+        }
+
+        // 8-char horizontal glyph pattern: returns (isGlyphPixel, charIndex 0..7, isEdgeAaPixel)
+        fun glyphStrokeInfo(px: Int, py: Int, bx: Int, by: Int, bw: Int, bh: Int): Triple<Boolean, Int, Boolean> {
+            if (px !in bx until (bx + bw) || py !in by until (by + bh)) return Triple(false, -1, false)
+            val lx = px - bx
+            val ly = py - by
+            val cellW = bw / 8
+            val charIdx = (lx / cellW).coerceIn(0, 7)
+            val colInCell = lx % cellW
+            if (colInCell >= cellW - 5) return Triple(false, charIdx, false)
+            val rowMod = ly % 6
+            val core = rowMod in 0..1 || colInCell in 2..4
+            val edgeAa = rowMod == 2 || colInCell == 5
+            return Triple(core || edgeAa, charIdx, edgeAa && !core)
+        }
+
+        fun buildLinkTrailingPixels(
+            widthPx: Int = 1080,
+            heightPx: Int = 2376,
+            shiftUpPx: Int = 0,
+            solidRow: Boolean = false,
+            trailingBubbleBg: Boolean = false,
+            extraStickers: List<SyntheticRect> = emptyList(),
+            newBubble: SyntheticRect? = null,
+            newAvatar: SyntheticRect? = null,
+            charColorResolver: (charIdx: Int, isAa: Boolean) -> Int = { charIdx, isAa ->
+                if (charIdx < 3) neutralGray else if (isAa) wechatLinkAa else wechatLinkBlue
+            },
+        ): (Int, Int) -> Int {
+            fun sy(y: Int) = (y * heightPx) / 2376
+            fun sx(x: Int) = (x * widthPx) / 1080
+
+            val avRect = SyntheticRect(sx(32), sy(1512) - shiftUpPx, sx(109), sx(109), avatarFill, avatarStripe)
+            val mdRect = SyntheticRect(sx(171), sy(1512) - shiftUpPx, sx(300), sy(540), mediaFill, mediaStripe)
+            val rightCard = SyntheticRect(sx(520), sy(760) - shiftUpPx, sx(400), sy(260), whiteBox, 0xFFD9E2EC.toInt())
+            val rightAv = SyntheticRect(sx(939), sy(760) - shiftUpPx, sx(109), sx(109), 0xFF8C52FF.toInt())
+
+            val trX = sx(385)
+            val trW = sx(309) // [385..693]
+            val trY = sy(2096) - shiftUpPx
+            val trH = maxOf(18, sy(37))
+
+            val divTop = sy(2174)
+            val divBot = maxOf(divTop + 1, sy(2176) - 1)
+            val boxTop = sy(2198)
+            val boxBot = sy(2303)
+            val boxLeft = sx(133)
+            val boxRight = sx(837)
+            val barMidY = (boxTop + boxBot) / 2
+            val iconR = maxOf(12, sx(36))
+
+            return { px, py ->
+                val hitInfo = glyphStrokeInfo(px, py, trX, trY, trW, trH)
+                when {
+                    py in divTop..divBot -> dividerGray
+                    py in (divBot + 1)..(boxTop - 2) -> toolbarGray
+                    py == boxTop - 1 || py == boxBot + 1 -> if (px in boxLeft..boxRight) canvas else toolbarGray
+                    py in boxTop..boxBot -> when {
+                        px in boxLeft..boxRight -> whiteBox
+                        isInCircle(px, py, sx(66), barMidY, iconR) -> iconDark
+                        isInCircle(px, py, sx(902), barMidY, iconR) -> iconDark
+                        isInCircle(px, py, sx(1010), barMidY, iconR) -> iconDark
+                        else -> toolbarGray
+                    }
+                    py > boxBot + 1 -> toolbarGray
+                    rightCard.contains(px, py) -> rightCard.colorAt(px, py)
+                    rightAv.contains(px, py) -> rightAv.colorAt(px, py)
+                    avRect.contains(px, py) -> avRect.colorAt(px, py)
+                    mdRect.contains(px, py) -> mdRect.colorAt(px, py)
+                    newAvatar != null && newAvatar.contains(px, py) -> newAvatar.colorAt(px, py)
+                    newBubble != null && newBubble.contains(px, py) -> newBubble.colorAt(px, py)
+                    extraStickers.any { it.contains(px, py) } ->
+                        extraStickers.first { it.contains(px, py) }.colorAt(px, py)
+                    solidRow && px in trX until (trX + trW) && py in trY until (trY + trH) -> {
+                        val charIdx = (((px - trX) * 8) / trW).coerceIn(0, 7)
+                        charColorResolver(charIdx, false)
+                    }
+                    hitInfo.first -> charColorResolver(hitInfo.second, hitInfo.third)
+                    trailingBubbleBg && px in (trX - 18)..(trX + trW + 18) && py in (trY - 12)..(trY + trH + 12) -> whiteBox
+                    else -> canvas
+                }
+            }
+        }
+
+        val hintText = "查看图片操作提示" // 8 chars: 3 neutral gray + 5 WeChat link blue-gray (#576b95)
+        val baseBlocks = listOf(
+            OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock(hintText, intArrayOf(356, 882, 642, 898), confidence = 0.92f),
+        )
+
+        // 1. Positive (1080x2376): gray prefix + #576b95 blue-gray suffix + image-hint OCR -> accepted into BASELINE (0 queued),
+        // repeat STEP (0 queued), shifted STEP with 1 left bubble below -> +1 queued once (trailing hint NOT enqueued!)
+        run {
+            val basePixels = buildLinkTrailingPixels()
+            val rawObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = baseBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = basePixels,
+            )
+            assertNotNull(rawObs)
+            assertEquals(HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, rawObs!!.status)
+            assertFalse(rawObs.rejectReasonCode, rawObs.hasUnexplainedContentBelowMedia)
+            assertTrue(rawObs.hasNeutralBottomWhitespace)
+            assertNotNull(rawObs.trailingRow)
+
+            val sampledBase = recognizeSyntheticChatFrame(baseBlocks, pixelReader = basePixels)
+            val eng = WeChatLiveReceptionEngine()
+            val baseRes = eng.enableFromOcr(
+                sampledBase, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, baseRes.status)
+            assertEquals(0, baseRes.newlyQueuedCount)
+            assertEquals(0, eng.getPendingCount())
+
+            val repeatRes = eng.stepFromOcr(
+                sampledBase, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, repeatRes.status)
+            assertEquals(0, repeatRes.newlyQueuedCount)
+            assertEquals(0, eng.getPendingCount())
+
+            val stepShift = 220
+            val newMsgY = 1970
+            val stepBlocks = listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 260, 845, 305), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 470, 560, 505), confidence = 0.96f),
+                OcrLineBlock(hintText, intArrayOf(356, 789, 642, 805), confidence = 0.92f),
+                OcrLineBlock("好的已查看这张图", intArrayOf(175, 835, 540, 868), confidence = 0.96f),
+            )
+            val stepPixels = buildLinkTrailingPixels(
+                shiftUpPx = stepShift,
+                newBubble = SyntheticRect(171, newMsgY, 460, 100, whiteBox),
+                newAvatar = SyntheticRect(32, newMsgY, 109, 109, avatarFill, avatarStripe),
+            )
+            val sampledStep = recognizeSyntheticChatFrame(stepBlocks, pixelReader = stepPixels)
+            val stepRes = eng.stepFromOcr(
+                sampledStep, obs.copy(nowMs = obs.nowMs + 2_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, stepRes.status)
+            assertEquals(1, stepRes.newlyQueuedCount)
+            assertEquals(1, eng.getPendingCount())
+            assertEquals("好的已查看这张图", eng.peekNextPending()?.contentText)
+            assertFalse(eng.peekNextPending()?.contentText == hintText)
+
+            // Manager role isolation: MUST still reject even when image hint is valid
+            val mgrEng = WeChatLiveReceptionEngine()
+            val mgrRes = mgrEng.enableFromOcr(
+                sampledBase, obs, mgrGuard, mgrSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.IDLE, mgrRes.status)
+            assertEquals(0, mgrEng.getPendingCount())
+        }
+
+        // 2. Positive scaled resolution (720x1600) & alternative WeChat expired-image hint wording
+        run {
+            val scaledBlocks = listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("当前图片已过期 查看", intArrayOf(356, 882, 642, 898), confidence = 0.91f),
+            )
+            val scaledPixels = buildLinkTrailingPixels(widthPx = 720, heightPx = 1600)
+            val scaledObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = scaledBlocks,
+                widthPx = 720,
+                heightPx = 1600,
+                pixelReader = scaledPixels,
+            )
+            assertNotNull(scaledObs)
+            assertEquals(HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, scaledObs!!.status)
+            assertFalse(scaledObs.hasUnexplainedContentBelowMedia)
+            assertNotNull(scaledObs.trailingRow)
+        }
+
+        // 3. Negative pixel & morphology cases: all-blue, reversed, alternating gray/blue/gray, vivid blue, vivid green,
+        // solid block, bubble behind row, and narrow sticker
+        val negativePixelCases = listOf(
+            "all_blue_link" to buildLinkTrailingPixels { _, isAa -> if (isAa) wechatLinkAa else wechatLinkBlue },
+            "reversed_blue_then_gray" to buildLinkTrailingPixels { charIdx, isAa ->
+                if (charIdx < 5) (if (isAa) wechatLinkAa else wechatLinkBlue) else neutralGray
+            },
+            "alternating_gray_blue_gray" to buildLinkTrailingPixels { charIdx, isAa ->
+                if (charIdx in 2..4) (if (isAa) wechatLinkAa else wechatLinkBlue) else neutralGray
+            },
+            "vivid_blue_suffix" to buildLinkTrailingPixels { charIdx, _ ->
+                if (charIdx < 3) neutralGray else vividBlue
+            },
+            "vivid_green_suffix" to buildLinkTrailingPixels { charIdx, _ ->
+                if (charIdx < 3) neutralGray else vividGreen
+            },
+            "solid_badge" to buildLinkTrailingPixels(solidRow = true),
+            "trailing_has_bubble_bg" to buildLinkTrailingPixels(trailingBubbleBg = true),
+            "extra_sticker_beside" to buildLinkTrailingPixels(
+                extraStickers = listOf(SyntheticRect(72, 2096, 54, 54, vividGreen)),
+            ),
+        )
+        for ((label, badPixels) in negativePixelCases) {
+            val badSampled = recognizeSyntheticChatFrame(baseBlocks, pixelReader = badPixels)
+            val badObs = badSampled.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
+            assertNotNull(label, badObs)
+            assertTrue(label, badObs!!.hasUnexplainedContentBelowMedia)
+            assertNull(label, badObs.trailingRow)
+
+            val e = WeChatLiveReceptionEngine()
+            val res = e.enableFromOcr(
+                badSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.IDLE, res.status)
+            assertEquals(label, 0, res.newlyQueuedCount)
+            assertEquals(label, 0, e.getPendingCount())
+        }
+
+        // 4. Negative OCR cases on valid dual-tone pixels: non-image text, risk text, low confidence, multi-line split, truncated (缺字)
+        val validPixels = buildLinkTrailingPixels()
+        val negativeOcrCases = listOf(
+            "non_image_mixed_text" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("普通混色提示文本", intArrayOf(356, 882, 642, 898), confidence = 0.92f),
+            ),
+            "risk_word_in_image_hint" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("查看图片验证码", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
+            "low_conf_image_hint" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock(hintText, intArrayOf(356, 882, 642, 898), confidence = 0.45f),
+            ),
+            "multiline_split_image_hint" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("查看图片", intArrayOf(356, 882, 470, 898), confidence = 0.92f),
+                OcrLineBlock("操作提示", intArrayOf(475, 882, 642, 898), confidence = 0.92f),
+            ),
+            "truncated_missing_chars_suffix_only" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("图片操作提示", intArrayOf(465, 882, 642, 898), confidence = 0.92f),
+            ),
+            "bare_word_image_only" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("图片", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
+            "bare_word_add_only" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("添加", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
+            "loose_add_sentence" to listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("把图片发我再添加", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+            ),
+        )
+        for ((label, badOcrBlocks) in negativeOcrCases) {
+            val badSampled = recognizeSyntheticChatFrame(badOcrBlocks, pixelReader = validPixels)
+            val badObs = badSampled.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
+            assertNotNull(label, badObs)
+            assertTrue(label, badObs!!.hasUnexplainedContentBelowMedia)
+            assertNull(label, badObs.trailingRow)
+
+            val e = WeChatLiveReceptionEngine()
+            val res = e.enableFromOcr(
+                badSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.IDLE, res.status)
+            assertEquals(label, 0, res.newlyQueuedCount)
+            assertEquals(label, 0, e.getPendingCount())
+        }
+
+        // 5. Strict 8-char WeChat image add hints across 3 resolutions + exact solid #576b95 suffix block rejection
+        val acceptedAddHints = listOf("将图片添加到相册", "把图片添加至收藏", "将图片添加为表情", "将图片 添加到相册")
+        for (okText in acceptedAddHints) {
+            assertTrue(okText, WeChatChatBackfillVerifier.isTrailingImageHintTextForMediaBoundary(okText))
+        }
+        val rejectedAddHints = listOf(
+            "图片",
+            "添加",
+            "图片添加",
+            "添加图片",
+            "添加到相册",
+            "把图片发我再添加",
+            "我的图片可以添加至",
+            "请把图片添加到相册",
+            "将图片添加到订单",
+            "把图片添加至群聊",
+            "将图片添加为密码",
+            "把图片添加给朋友",
+            "把图片添加到相?",
+        )
+        for (badText in rejectedAddHints) {
+            assertFalse(badText, WeChatChatBackfillVerifier.isTrailingImageHintTextForMediaBoundary(badText))
+        }
+
+        val addHintResolutions = listOf(
+            Triple(720, 1600, "将图片添加到相册"),
+            Triple(1080, 2376, "将图片添加到相册"),
+            Triple(1440, 3200, "把图片添加至收藏"),
+        )
+        for ((wPx, hPx, addHintText) in addHintResolutions) {
+            val resBlocks = listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock(addHintText, intArrayOf(355, 882, 642, 898), confidence = 0.94f),
+            )
+            val resPixels = buildLinkTrailingPixels(widthPx = wPx, heightPx = hPx)
+            val resObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = resBlocks,
+                widthPx = wPx,
+                heightPx = hPx,
+                pixelReader = resPixels,
+            )
+            assertNotNull("${wPx}x${hPx}", resObs)
+            assertEquals("${wPx}x${hPx}", HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, resObs!!.status)
+            assertFalse("${wPx}x${hPx} ${resObs.rejectReasonCode}", resObs.hasUnexplainedContentBelowMedia)
+            assertNotNull("${wPx}x${hPx}", resObs.trailingRow)
+
+            val sampled = recognizeSyntheticChatFrame(resBlocks, pixelReader = resPixels, widthPx = wPx, heightPx = hPx)
+            val e = WeChatLiveReceptionEngine()
+            val enRes = e.enableFromOcr(
+                sampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals("${wPx}x${hPx}", LiveReceptionStatus.ACTIVE, enRes.status)
+            assertEquals("${wPx}x${hPx}", 0, enRes.newlyQueuedCount)
+            assertEquals("${wPx}x${hPx}", 0, e.getPendingCount())
+
+            val repRes = e.stepFromOcr(
+                sampled, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals("${wPx}x${hPx}", LiveReceptionStatus.ACTIVE, repRes.status)
+            assertEquals("${wPx}x${hPx}", 0, repRes.newlyQueuedCount)
+        }
+
+        // Exact 1080x2376 glyph geometry x384..693 y2096..2132 (gray prefix 384..503, #576b95 suffix from x504):
+        // Normal glyphs PASS, while overlaying solid #576b95 rect x510..690 y2099..2131 MUST BE REJECTED!
+        run {
+            val baseGlyphPixels = buildLinkTrailingPixels(widthPx = 1080, heightPx = 2376)
+            fun buildMeasuredGlyphPixels(withSolidSuffixBlock: Boolean): (Int, Int) -> Int {
+                return { px, py ->
+                    when {
+                        py in 2096..2132 && px in 384..693 -> {
+                            val inSolid = withSolidSuffixBlock && px in 510..690 && py in 2099..2131
+                            if (inSolid) {
+                                wechatLinkBlue
+                            } else {
+                                val hit = glyphStrokeInfo(px, py, 384, 2096, 310, 37)
+                                if (hit.first) {
+                                    if (px < 504) neutralGray else if (hit.third) wechatLinkAa else wechatLinkBlue
+                                } else {
+                                    canvas
+                                }
+                            }
+                        }
+                        else -> baseGlyphPixels(px, py)
+                    }
+                }
+            }
+            val measuredBlocks = listOf(
+                OcrLineBlock("图片提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock("将图片添加到相册", intArrayOf(355, 882, 642, 898), confidence = 0.95f),
+            )
+            val normalObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = measuredBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = buildMeasuredGlyphPixels(withSolidSuffixBlock = false),
+            )
+            assertNotNull(normalObs)
+            assertEquals(HistoryMediaBoundaryStatus.UNIQUE_COMPLETE, normalObs!!.status)
+            assertFalse(normalObs.hasUnexplainedContentBelowMedia)
+            assertNotNull(normalObs.trailingRow)
+
+            val solidSuffixPixels = buildMeasuredGlyphPixels(withSolidSuffixBlock = true)
+            val solidSuffixObs = LocalScreenOcrCapture.detectHistoryMediaBoundaryObservation(
+                blocks = measuredBlocks,
+                widthPx = 1080,
+                heightPx = 2376,
+                pixelReader = solidSuffixPixels,
+            )
+            assertNotNull(solidSuffixObs)
+            assertTrue(solidSuffixObs!!.hasUnexplainedContentBelowMedia)
+            assertNull(solidSuffixObs.trailingRow)
+            assertEquals("TRAILING_MORPHOLOGY", solidSuffixObs.rejectReasonCode)
+
+            val solidSampled = recognizeSyntheticChatFrame(measuredBlocks, pixelReader = solidSuffixPixels)
+            val solidEng = WeChatLiveReceptionEngine()
+            val solidRes = solidEng.enableFromOcr(
+                solidSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.IDLE, solidRes.status)
+            assertEquals(0, solidRes.newlyQueuedCount)
+            assertEquals(0, solidEng.getPendingCount())
+        }
+    }
 }
