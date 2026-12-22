@@ -4285,7 +4285,9 @@ class LocalScreenOcrCaptureTest {
             flatSolidBubbleFill: Int? = null,
             whiteFramedPoster: Boolean = false,
             whiteCaptionStrip: Boolean = false,
+            longMenuStrokeAt250: Boolean = false,
             whiteFramedFlatFill: Int? = null,
+            whiteFramedFlatCaptionRangeY: IntRange = 557..563,
             thumbLeftNorm: Int = 785,
             thumbRightNorm: Int = 875,
             rowBg: Int = 0xFFFFFFFF.toInt(),
@@ -4312,6 +4314,9 @@ class LocalScreenOcrCaptureTest {
                     if (nx in 934..952 && menuBands.any { (_, ry) -> ny in (ry.first + 5)..(ry.last - 5) }) {
                         color = 0xFF909090.toInt()
                     }
+                    if (longMenuStrokeAt250 && nx in 240..260 && ny == 551) {
+                        color = 0xFF5A5A5A.toInt()
+                    }
                     if (whiteCaptionStrip && nx in 560..768 && ny in 551..564) {
                         color = 0xFF888888.toInt()
                     }
@@ -4322,7 +4327,7 @@ class LocalScreenOcrCaptureTest {
                         color = when {
                             onThinBorder -> 0xFFD6D6D6.toInt()
                             nx in (thumbLeftNorm + 6)..(thumbRightNorm - 6) && ny in 542..576 -> {
-                                if (nx in (thumbLeftNorm + 24)..(thumbRightNorm - 24) && ny in 557..563) rowInk else whiteFramedFlatFill
+                                if (nx in (thumbLeftNorm + 24)..(thumbRightNorm - 24) && ny in whiteFramedFlatCaptionRangeY) rowInk else whiteFramedFlatFill
                             }
                             else -> rowBg
                         }
@@ -4447,6 +4452,14 @@ class LocalScreenOcrCaptureTest {
         assertTrue("Expected white-caption-strip thumbnail to pass, got ${whiteStripVerify.errorCode}", whiteStripVerify.ok)
         assertEquals(wxid, whiteStripVerify.observedWechatId)
 
+        // Positive 4: dark/grayscale poster beside a longer menu label stroke at x=240..260, y=551 (not a continuous divider)
+        val longLabelPosterOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("视频热词", intArrayOf(796, 564, 864, 573), confidence = 0.89f)),
+            pixelFn = buildThumbnailRowPixels(withMenuRowPixels = true, whiteFramedPoster = true, longMenuStrokeAt250 = true),
+        )
+        assertDebugMenuStateOrReleaseHidden(longLabelPosterOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(longLabelPosterOut, wxid).ok)
+
         // Counterexample A: compact 1:1 square FLAT-SOLID green chat bubble on a Me-tab row MUST still reject!
         val squareFlatBubbleOut = runMeThumbnailDriver(
             extraBlocks = listOf(row("好", 798, 554, 862, 0.93f)),
@@ -4482,14 +4495,20 @@ class LocalScreenOcrCaptureTest {
         assertDebugMenuStateOrReleaseHidden(wideBannerOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(wideBannerOut, wxid).ok)
 
-        // Counterexample D: thin-bordered white-framed flat-solid green fill MUST still reject!
-        val whiteFramedFlatOut = runMeThumbnailDriver(
-            extraBlocks = listOf(OcrLineBlock("好", intArrayOf(802, 555, 858, 565), confidence = 0.92f)),
-            pixelFn = buildThumbnailRowPixels(withMenuRowPixels = true, whiteFramedFlatFill = 0xFF95EC69.toInt()),
-            forbidMenuProbe = true,
-        )
-        assertDebugMenuStateOrReleaseHidden(whiteFramedFlatOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
-        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(whiteFramedFlatOut, wxid).ok)
+        // Counterexample D: thin-bordered white-framed flat-solid green fill MUST still reject (both compact and large caption)!
+        for ((capBounds, capRangeY) in listOf(intArrayOf(802, 555, 858, 565) to (557..563), intArrayOf(802, 549, 858, 571) to (550..570))) {
+            val whiteFramedFlatOut = runMeThumbnailDriver(
+                extraBlocks = listOf(OcrLineBlock("好", capBounds, confidence = 0.92f)),
+                pixelFn = buildThumbnailRowPixels(
+                    withMenuRowPixels = true,
+                    whiteFramedFlatFill = 0xFF95EC69.toInt(),
+                    whiteFramedFlatCaptionRangeY = capRangeY,
+                ),
+                forbidMenuProbe = true,
+            )
+            assertDebugMenuStateOrReleaseHidden(whiteFramedFlatOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+            assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(whiteFramedFlatOut, wxid).ok)
+        }
     }
 
     @Test

@@ -3437,17 +3437,29 @@ object WeChatChatBackfillVerifier {
         val padYPx = maxOf(16, (12 * heightPx) / 1000)
         val maxHorizGapPx = maxOf(4, (4 * widthPx) / 1000)
         val maxVertGapPx = maxOf(20, (14 * heightPx) / 1000)
-        val leftTitleRefPx = ((250 * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        val dividerCheckPxs = intArrayOf(
+            ((180 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+            ((290 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+            ((400 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+            ((510 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+            ((965 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+        )
         val divOutsideStepPx = maxOf(3, (4 * heightPx) / 1000)
 
         fun isThinHorizontalDividerRow(py: Int, probePx: Int): Boolean {
             val cProbe = readClampedPx(probePx, py)
             if (rgbDistance(cProbe, rowBgRgb) <= 20) return false
-            val cLeft = readClampedPx(leftTitleRefPx, py)
-            if (rgbDistance(cLeft, cProbe) > 24) return false
-            val upBg = rgbDistance(readClampedPx(leftTitleRefPx, py - divOutsideStepPx), rowBgRgb) <= 20
-            val dnBg = rgbDistance(readClampedPx(leftTitleRefPx, py + divOutsideStepPx), rowBgRgb) <= 20
-            return upBg && dnBg
+            var spanMatches = 0
+            for (refPx in dividerCheckPxs) {
+                val cRef = readClampedPx(refPx, py)
+                if (rgbDistance(cRef, cProbe) <= 24 &&
+                    rgbDistance(readClampedPx(refPx, py - divOutsideStepPx), rowBgRgb) <= 20 &&
+                    rgbDistance(readClampedPx(refPx, py + divOutsideStepPx), rowBgRgb) <= 20
+                ) {
+                    spanMatches++
+                }
+            }
+            return spanMatches >= 4
         }
 
         fun columnHasThumbContent(px: Int, yLo: Int, yHi: Int): Boolean {
@@ -3643,12 +3655,26 @@ object WeChatChatBackfillVerifier {
         val gyLo = tyPx + insetGrid
         val gyHi = byPx - insetGrid
         if (gxHi <= gxLo + 4 || gyHi <= gyLo + 4) return false
+        val captionPadPx = 2
+        val capLx = initLxPx - captionPadPx
+        val capRx = initRxPx + captionPadPx
+        val capTy = initTyPx - captionPadPx
+        val capBy = initByPx + captionPadPx
         val samples = ArrayList<Int>(136)
+        val nonCaptionNonBg = ArrayList<Int>(112)
+        fun recordSample(sx: Int, sy: Int) {
+            val c = readClampedPx(sx, sy)
+            samples.add(c)
+            val inCaptionBox = sx in capLx..capRx && sy in capTy..capBy
+            if (!inCaptionBox && rgbDistance(c, rowBgRgb) > 24) {
+                nonCaptionNonBg.add(c)
+            }
+        }
         for (gy in 0..8) {
             val sy = gyLo + ((gyHi - gyLo) * gy) / 8
             for (gx in 0..8) {
                 val sx = gxLo + ((gxHi - gxLo) * gx) / 8
-                samples.add(readClampedPx(sx, sy))
+                recordSample(sx, sy)
             }
         }
         val insetMid = maxOf(insetGrid + 2, minOf(cwPx, chPx) / 6)
@@ -3661,14 +3687,14 @@ object WeChatChatBackfillVerifier {
             val mStepY = maxOf(1, (myHi - myLo) / 12)
             var mpx = mxLo
             while (mpx <= mxHi) {
-                samples.add(readClampedPx(mpx, myLo))
-                samples.add(readClampedPx(mpx, myHi))
+                recordSample(mpx, myLo)
+                recordSample(mpx, myHi)
                 mpx += mStepX
             }
             var mpy = myLo + mStepY
             while (mpy < myHi) {
-                samples.add(readClampedPx(mxLo, mpy))
-                samples.add(readClampedPx(mxHi, mpy))
+                recordSample(mxLo, mpy)
+                recordSample(mxHi, mpy)
                 mpy += mStepY
             }
         }
@@ -3680,15 +3706,20 @@ object WeChatChatBackfillVerifier {
             if (agree > maxNonBgAgree) maxNonBgAgree = agree
         }
         if (maxNonBgAgree * 100 >= nonBg.size * 92) return false
-        val clusters = ArrayList<Int>(8)
-        for (cand in nonBg) {
-            if (clusters.all { cl -> rgbDistance(cand, cl) > 24 }) {
-                if (nonBg.count { c -> rgbDistance(c, cand) <= 18 } >= 2) {
-                    clusters.add(cand)
+        fun countDistinctToneClusters(pool: List<Int>): Int {
+            val found = ArrayList<Int>(8)
+            for (cand in pool) {
+                if (found.all { cl -> rgbDistance(cand, cl) > 24 }) {
+                    if (pool.count { c -> rgbDistance(c, cand) <= 18 } >= 2) {
+                        found.add(cand)
+                    }
                 }
             }
+            return found.size
         }
-        return clusters.size >= 3 || (clusters.size >= 2 && maxNonBgAgree * 100 < nonBg.size * 78)
+        if (countDistinctToneClusters(nonBg) < 3) return false
+        if (nonCaptionNonBg.size < 6) return false
+        return countDistinctToneClusters(nonCaptionNonBg) >= 2
     }
 
     private fun isRightSideMeCardTextOnPixels(
