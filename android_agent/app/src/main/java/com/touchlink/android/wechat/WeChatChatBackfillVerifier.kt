@@ -590,7 +590,7 @@ object WeChatChatBackfillVerifier {
     internal fun isChatInputChromeBlockForSampling(
         b: OcrLineBlock,
         measuredInputBarTopNorm: Int? = resolveMeasuredInputBarTopNorm(listOf(b)),
-    ): Boolean = isChatInputOcrChromeBlock(b, measuredInputBarTopNorm)
+    ): Boolean = isCredibleBottomInputBarOcrChrome(b, measuredInputBarTopNorm)
 
     internal fun resolveMeasuredInputBarTopNorm(blocks: List<OcrLineBlock>): Int? =
         blocks.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
@@ -601,7 +601,7 @@ object WeChatChatBackfillVerifier {
         blocks: List<OcrLineBlock>,
         measuredInputBarTopNorm: Int? = resolveMeasuredInputBarTopNorm(blocks),
     ): Int? = blocks
-        .filter { isChatInputOcrChromeBlock(it, measuredInputBarTopNorm) }
+        .filter { isCredibleBottomInputBarOcrChrome(it, measuredInputBarTopNorm) }
         .minOfOrNull { it.boundsNorm[1] }
 
     internal fun computeCredibleMaxMessageBottomNorm(
@@ -662,7 +662,22 @@ object WeChatChatBackfillVerifier {
         return true
     }
 
-    private fun isChatInputOcrChromeBlock(
+    // Strict chat-input control detector reserved for Me-tab / non-chat identity screen rejection.
+    // Must stay separated from private chat bottom-bar boundary anchors so chat controls mixed onto
+    // the Me page (e.g. "输入消息" at y=817/830) always reject identity verification.
+    private fun isChatInputIndicatorForIdentity(b: OcrLineBlock): Boolean {
+        if (b.boundsNorm.size != 4 || b.boundsNorm[1] < 520) return false
+        val txt = b.text.trim()
+        if (txt in setOf("按住 说话", "Hold to Talk", "切换到按住说话", "切换到键盘", "更多功能按钮", "输入消息")) {
+            return true
+        }
+        if (txt in setOf("发送", "Send")) {
+            return b.boundsNorm[1] >= 850 || b.boundsNorm[0] >= 700
+        }
+        return false
+    }
+
+    private fun isCredibleBottomInputBarOcrChrome(
         b: OcrLineBlock,
         measuredInputBarTopNorm: Int? = null,
     ): Boolean {
@@ -720,12 +735,9 @@ object WeChatChatBackfillVerifier {
     internal fun canResampleMeRow(line: OcrLineBlock, menuRows: Set<OcrLineBlock>): Boolean =
         line in menuRows || line.text.trim() !in ME_TAB_LANDMARKS
 
-    private fun hasChatContextOcr(
-        blocks: List<OcrLineBlock>,
-        measuredInputBarTopNorm: Int? = resolveMeasuredInputBarTopNorm(blocks),
-    ): Boolean {
+    private fun hasChatContextOcr(blocks: List<OcrLineBlock>): Boolean {
         if (blocks.any { it.hasBubbleContainerProof }) return true
-        if (blocks.any { isChatInputOcrChromeBlock(it, measuredInputBarTopNorm) }) return true
+        if (blocks.any { isChatInputIndicatorForIdentity(it) }) return true
         return blocks.any {
             it.boundsNorm.size == 4 && it.boundsNorm[1] <= 160 && it.boundsNorm[0] >= 750 && it.text.trim() == "聊天信息"
         }
@@ -948,7 +960,7 @@ object WeChatChatBackfillVerifier {
         blocks.any {
             (resolveHighConfidenceLayoutText(it, PROFILE_ACTION_LANDMARKS) ?: it.text.trim()) in PROFILE_ACTION_LANDMARKS
         } -> "PROFILE_ACTION"
-        blocks.any { isChatInputOcrChromeBlock(it, resolveMeasuredInputBarTopNorm(blocks)) } -> "CHAT_INPUT"
+        blocks.any { isChatInputIndicatorForIdentity(it) } -> "CHAT_INPUT"
         blocks.any { it.hasBubbleContainerProof && it.text.trim() in ME_TAB_LANDMARKS } -> "MENU_BUBBLE"
         blocks.any { it.hasBubbleContainerProof } -> when {
             meMenuRows(blocks).isNotEmpty() -> "BUBBLE_ON_ME_LAYOUT"
@@ -1151,7 +1163,7 @@ object WeChatChatBackfillVerifier {
         val cleanErr = errorCode.trim()
         val measuredInputBarTopNorm = resolveMeasuredInputBarTopNorm(blocks)
         // input_chrome must reflect actual input bar chrome blocks, never bubble proof alone.
-        val hasInputChrome = blocks.any { isChatInputOcrChromeBlock(it, measuredInputBarTopNorm) }
+        val hasInputChrome = blocks.any { isCredibleBottomInputBarOcrChrome(it, measuredInputBarTopNorm) }
         val hasBubbles = blocks.any { it.hasBubbleContainerProof }
         val clustered = if (blocks.isNotEmpty()) {
             clusterOcrLineBoxes(
