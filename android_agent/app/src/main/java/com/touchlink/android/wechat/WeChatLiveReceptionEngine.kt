@@ -2323,9 +2323,22 @@ class WeChatLiveReceptionEngine(
                     sessionToken = activeSessionToken,
                 ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.ANCHOR_LOST)
             }
-            val boundaryReject = validateItemsAroundMatchedMediaBoundary(
+            val (effectiveBlocks, effectiveParsed) = resolveEffectiveOcrStateForMediaBoundary(
                 ocrBlocks = ocrBlocks,
                 parsed = parsed,
+                mediaObs = mediaObs,
+                conservativeManagerMode = false,
+            )
+            if (!effectiveParsed.ok || effectiveParsed.isGroupDetected) {
+                return pauseAndResetOnInvalidLocked(
+                    effectiveParsed.errorReasonZh.ifBlank { "当前画面不是已核验私聊，实时接待已暂停，请重新核验" },
+                    effectiveParsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" },
+                    invalidateSession = true,
+                ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, LiveDiagDetail.PARSE_REJECTED)
+            }
+            val boundaryReject = validateItemsAroundMatchedMediaBoundary(
+                ocrBlocks = effectiveBlocks,
+                parsed = effectiveParsed,
                 mediaObs = mediaObs,
             )
             if (boundaryReject != null) {
@@ -2363,7 +2376,7 @@ class WeChatLiveReceptionEngine(
                 statusMessageZh = "连接已恢复，正在采集可见新消息"
             }
             val boundaryBottomNorm = mediaObs.trailingRow?.boundsNorm?.getOrNull(3) ?: mediaObs.mediaBoundsNorm[3]
-            val itemsBelowMedia = parsed.items.filter { it.bounds[1] >= boundaryBottomNorm - 6 }
+            val itemsBelowMedia = effectiveParsed.items.filter { it.bounds[1] >= boundaryBottomNorm - 6 }
             if (mediaObs.hasUnexplainedContentBelowMedia ||
                 (itemsBelowMedia.isEmpty() && !mediaObs.hasNeutralBottomWhitespace)
             ) {
@@ -2405,7 +2418,7 @@ class WeChatLiveReceptionEngine(
             }
             val matchedNewItems = (postResolution as AnchorResolution.Matched).items
             val stepRes = processParsedLiveItemsLocked(
-                parsed = parsed,
+                parsed = effectiveParsed,
                 sess = sess,
                 nowMs = nowMs,
                 sourceProof = SOURCE_PROOF_OCR_LIVE_CHAT,
@@ -3292,16 +3305,73 @@ class WeChatLiveReceptionEngine(
             }
         }
 
+    private fun isValidatedAvatarTextureOcrMatch(
+        blk: OcrLineBlock,
+        mediaObs: HistoryMediaBoundaryObservation,
+    ): Boolean {
+        val targetBounds = mediaObs.ignoredAvatarTextureOcrBoundsNorm ?: return false
+        val targetHash = mediaObs.ignoredAvatarTextureOcrTextHash
+        if (targetBounds.size != 4 || targetHash.isBlank()) return false
+        if (mediaObs.avatarBoundsNorm.size != 4) return false
+        val ob = blk.boundsNorm
+        if (ob.size != 4 || !ob.contentEquals(targetBounds)) return false
+        if (WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(blk, mediaObs.avatarBoundsNorm) !=
+            WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE
+        ) {
+            return false
+        }
+        return WeChatChatBackfillVerifier.sha256TextForMediaBoundary(blk.text) == targetHash
+    }
+
+    private fun resolveEffectiveOcrStateForMediaBoundary(
+        ocrBlocks: List<OcrLineBlock>,
+        parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
+        mediaObs: HistoryMediaBoundaryObservation,
+        conservativeManagerMode: Boolean,
+    ): Pair<List<OcrLineBlock>, WeChatChatBackfillVerifier.ParsedPrivateChatScreen> {
+        if (mediaObs.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
+            mediaObs.candidateCount != 1 ||
+            mediaObs.hasUnexplainedContentBelowMedia ||
+            !mediaObs.hasNeutralBottomWhitespace ||
+            mediaObs.avatarBoundsNorm.size != 4 ||
+            mediaObs.mediaBoundsNorm.size != 4 ||
+            mediaObs.ignoredAvatarTextureOcrBoundsNorm == null ||
+            mediaObs.ignoredAvatarTextureOcrTextHash.isBlank()
+        ) {
+            return ocrBlocks to parsed
+        }
+        val matchIndices = ocrBlocks.indices.filter { idx ->
+            isValidatedAvatarTextureOcrMatch(ocrBlocks[idx], mediaObs)
+        }
+        if (matchIndices.size != 1) {
+            return ocrBlocks to parsed
+        }
+        val dropIdx = matchIndices[0]
+        val filtered = ArrayList<OcrLineBlock>(ocrBlocks.size - 1)
+        for (i in ocrBlocks.indices) {
+            if (i != dropIdx) filtered.add(ocrBlocks[i])
+        }
+        if (filtered.isEmpty()) {
+            return ocrBlocks to parsed
+        }
+        if (dropIdx == 0) {
+            val dropped = ocrBlocks[0]
+            filtered[0] = filtered[0].copy(
+                historyMediaBoundaryObservation = dropped.historyMediaBoundaryObservation,
+                historyMediaBaselineProbe = dropped.historyMediaBaselineProbe,
+            )
+        }
+        val effectiveParsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = filtered,
+            conservativeManagerMode = conservativeManagerMode,
+        )
+        return filtered to effectiveParsed
+    }
+
     private fun tryResolveHistoryMediaBaselineBoundary(
         ocrBlocks: List<OcrLineBlock>,
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
     ): BaselineMediaResolveOutcome {
-        if (parsed.hasLowConfidenceInbound) {
-            return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.LOW_CONF_INBOUND_PRESENT)
-        }
-        if (!parsed.hasUncertainNoticeOrBubble) {
-            return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.NO_UNCERTAIN_HISTORY)
-        }
         val mediaObs = ocrBlocks.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
             ?: return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.NO_MEDIA_OBS)
         if (mediaObs.status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
@@ -3316,12 +3386,28 @@ class WeChatLiveReceptionEngine(
             return BaselineMediaResolveOutcome.Rejected(mapMediaObsRejectReason(mediaObs))
         }
 
+        val (effectiveBlocks, effectiveParsed) = resolveEffectiveOcrStateForMediaBoundary(
+            ocrBlocks = ocrBlocks,
+            parsed = parsed,
+            mediaObs = mediaObs,
+            conservativeManagerMode = false,
+        )
+        if (!effectiveParsed.ok || effectiveParsed.isGroupDetected) {
+            return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.ABOVE_NOT_ONLY_RIGHT_LOW_CONF)
+        }
+        if (effectiveParsed.hasLowConfidenceInbound) {
+            return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.LOW_CONF_INBOUND_PRESENT)
+        }
+        if (!effectiveParsed.hasUncertainNoticeOrBubble) {
+            return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.NO_UNCERTAIN_HISTORY)
+        }
+
         val boundaryTopNorm = minOf(mediaObs.avatarBoundsNorm[1], mediaObs.mediaBoundsNorm[1])
         val mediaBottomNorm = mediaObs.mediaBoundsNorm[3]
         val trObs = mediaObs.trailingRow
         var matchedTrailingCount = 0
         var hasBlurredRightAboveBoundary = false
-        for (item in parsed.items) {
+        for (item in effectiveParsed.items) {
             if (!hasValidBounds(item.bounds)) {
                 return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.ABOVE_NOT_ONLY_RIGHT_LOW_CONF)
             }
@@ -3356,7 +3442,7 @@ class WeChatLiveReceptionEngine(
         } else {
             null
         }
-        if (hasLowConfRiskSignalInMessageBand(ocrBlocks, measuredMaxBubbleY) { blk ->
+        if (hasLowConfRiskSignalInMessageBand(effectiveBlocks, measuredMaxBubbleY) { blk ->
                 val isTrBlock = trObs != null &&
                     blk.boundsNorm.size == 4 &&
                     blk.boundsNorm[1] >= mediaBottomNorm - 4 &&

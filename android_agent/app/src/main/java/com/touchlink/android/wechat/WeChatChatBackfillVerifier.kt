@@ -49,6 +49,11 @@ enum class MediaProbeRejectReason {
     AVATAR_MISSING,
     AVATAR_SHAPE_OR_ALIGN,
     AVATAR_OCR_OVERLAP,
+    AVATAR_OCR_EDGE_TOUCH,
+    AVATAR_OCR_CROSS_OUT,
+    AVATAR_OCR_INTERNAL,
+    AVATAR_OCR_RISK,
+    AVATAR_OCR_MULTIPLE,
     AVATAR_ISOLATION_OR_FILL,
     MULTI_CANDIDATE,
     TRAILING_OR_BOTTOM,
@@ -148,6 +153,8 @@ data class HistoryMediaBoundaryObservation(
     val trailingRow: TrailingHistoryRowObservation? = null,
     val rejectReasonCode: String = "",
     internal val baselineProbe: HistoryMediaBaselineProbe? = null,
+    internal val ignoredAvatarTextureOcrBoundsNorm: IntArray? = null,
+    internal val ignoredAvatarTextureOcrTextHash: String = "",
 )
 
 data class OcrLineBlock(
@@ -723,6 +730,148 @@ object WeChatChatBackfillVerifier {
         val clean = rawText.trim()
         if (clean.isEmpty()) return false
         return MEDIA_BYPASS_RISK_KEYWORDS.any { clean.contains(it, ignoreCase = true) }
+    }
+
+    internal enum class AvatarTextureOcrRejectKind {
+        NONE,
+        RISK,
+        BUBBLE_EVIDENCE,
+        EDGE_TOUCH,
+        CROSS_OUT,
+        INTERNAL,
+    }
+
+    private const val MAX_AVATAR_TEXTURE_TOKEN_CODE_POINTS = 3
+
+    internal fun hasBubbleContainerEvidence(blk: OcrLineBlock): Boolean =
+        blk.hasBubbleContainerProof ||
+            blk.bubbleId.isNotBlank() ||
+            (blk.bubbleBoundsNorm != null && blk.bubbleBoundsNorm.isNotEmpty())
+
+    private fun stripInvisibleAndWhitespaceForAvatarTextureCheck(rawText: String): String {
+        val sb = StringBuilder(rawText.length)
+        var i = 0
+        while (i < rawText.length) {
+            val cp = Character.codePointAt(rawText, i)
+            val charCount = Character.charCount(cp)
+            val type = Character.getType(cp)
+            val isSpaceOrInvisible = Character.isWhitespace(cp) ||
+                Character.isSpaceChar(cp) ||
+                type == Character.FORMAT.toInt() ||
+                type == Character.CONTROL.toInt() ||
+                type == Character.SPACE_SEPARATOR.toInt() ||
+                type == Character.LINE_SEPARATOR.toInt() ||
+                type == Character.PARAGRAPH_SEPARATOR.toInt()
+            if (!isSpaceOrInvisible) {
+                sb.appendCodePoint(cp)
+            }
+            i += charCount
+        }
+        return sb.toString()
+    }
+
+    private fun hasAvatarTextureRiskSignal(rawText: String): Boolean {
+        if (rawText.isBlank()) return false
+        if (isRiskSignalTextForMediaBypass(rawText)) return true
+        val collapsed = stripInvisibleAndWhitespaceForAvatarTextureCheck(rawText)
+        return collapsed.isNotEmpty() && isRiskSignalTextForMediaBypass(collapsed)
+    }
+
+    private fun isValidAvatarTextureTokenText(
+        rawText: String,
+        requiredNonEmpty: Boolean,
+    ): Boolean {
+        val clean = rawText.trim()
+        if (clean.isEmpty()) return !requiredNonEmpty
+        var codePoints = 0
+        var i = 0
+        while (i < clean.length) {
+            val cp = Character.codePointAt(clean, i)
+            val charCount = Character.charCount(cp)
+            val type = Character.getType(cp)
+            if (Character.isWhitespace(cp) ||
+                Character.isSpaceChar(cp) ||
+                type == Character.FORMAT.toInt() ||
+                type == Character.CONTROL.toInt() ||
+                type == Character.SPACE_SEPARATOR.toInt() ||
+                type == Character.LINE_SEPARATOR.toInt() ||
+                type == Character.PARAGRAPH_SEPARATOR.toInt() ||
+                type == Character.PRIVATE_USE.toInt() ||
+                type == Character.SURROGATE.toInt() ||
+                type == Character.UNASSIGNED.toInt()
+            ) {
+                return false
+            }
+            if (cp == '?'.code || cp == '？'.code || cp == '!'.code || cp == '！'.code ||
+                cp == '。'.code || cp == '，'.code || cp == ','.code ||
+                cp == '；'.code || cp == ';'.code || cp == '：'.code || cp == ':'.code
+            ) {
+                return false
+            }
+            codePoints++
+            if (codePoints > MAX_AVATAR_TEXTURE_TOKEN_CODE_POINTS) {
+                return false
+            }
+            i += charCount
+        }
+        return true
+    }
+
+    internal fun classifyAvatarTextureOcrCandidate(
+        blk: OcrLineBlock,
+        avatarNorm: IntArray,
+    ): AvatarTextureOcrRejectKind {
+        if (hasAvatarTextureRiskSignal(blk.text) ||
+            (blk.secondaryText.isNotEmpty() && hasAvatarTextureRiskSignal(blk.secondaryText))
+        ) {
+            return AvatarTextureOcrRejectKind.RISK
+        }
+        if (avatarNorm.size != 4 || avatarNorm[2] <= avatarNorm[0] || avatarNorm[3] <= avatarNorm[1]) {
+            return AvatarTextureOcrRejectKind.INTERNAL
+        }
+        val ob = blk.boundsNorm
+        if (ob.size != 4 || ob[2] <= ob[0] || ob[3] <= ob[1]) {
+            return AvatarTextureOcrRejectKind.INTERNAL
+        }
+        val avL = avatarNorm[0]
+        val avT = avatarNorm[1]
+        val avR = avatarNorm[2]
+        val avB = avatarNorm[3]
+        if (ob[2] <= avL || ob[0] >= avR || ob[3] <= avT || ob[1] >= avB) {
+            return AvatarTextureOcrRejectKind.EDGE_TOUCH
+        }
+        if (ob[0] < avL || ob[2] > avR || ob[1] < avT || ob[3] > avB) {
+            return AvatarTextureOcrRejectKind.CROSS_OUT
+        }
+        if (hasBubbleContainerEvidence(blk)) {
+            return AvatarTextureOcrRejectKind.BUBBLE_EVIDENCE
+        }
+        val avW = (avR - avL).coerceAtLeast(1)
+        val avH = (avB - avT).coerceAtLeast(1)
+        val minInsetX = maxOf(3, avW / 25)
+        val minInsetY = maxOf(2, avH / 25)
+        if (ob[0] < avL + minInsetX || ob[2] > avR - minInsetX ||
+            ob[1] < avT + minInsetY || ob[3] > avB - minInsetY
+        ) {
+            return AvatarTextureOcrRejectKind.EDGE_TOUCH
+        }
+        if (!isValidAvatarTextureTokenText(blk.text, requiredNonEmpty = true)) {
+            return AvatarTextureOcrRejectKind.INTERNAL
+        }
+        if (blk.secondaryText.isNotEmpty() &&
+            !isValidAvatarTextureTokenText(blk.secondaryText, requiredNonEmpty = false)
+        ) {
+            return AvatarTextureOcrRejectKind.INTERNAL
+        }
+        val obW = ob[2] - ob[0]
+        val obH = ob[3] - ob[1]
+        if (obW * 100 > avW * 62 ||
+            obH * 100 > avH * 45 ||
+            (obW * obH) * 100 > (avW * avH) * 25
+        ) {
+            return AvatarTextureOcrRejectKind.INTERNAL
+        }
+        return AvatarTextureOcrRejectKind.NONE
     }
 
     internal fun isChatInputChromeBlockForSampling(
