@@ -19,11 +19,19 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.exec.TouchPoint
+import com.touchlink.android.exec.UiTreeCaptureOutcome
+import com.touchlink.android.exec.UnreadCacheRereadDiag
+import com.touchlink.android.exec.UnreadCacheRereadOutcome
+import com.touchlink.android.exec.UnreadCacheRereadSkipReason
 import com.touchlink.android.model.WsConnState
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
 import com.touchlink.android.wechat.ScopedMediaProjectionConsentHelper
+import com.touchlink.android.wechat.UnreadReconcileBindingEpoch
 import com.touchlink.android.wechat.VisibleWindowMeta
+import com.touchlink.android.wechat.WECHAT_PACKAGE
+import com.touchlink.android.wechat.WeChatBindingSnapshot
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
@@ -242,7 +250,343 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             return true
         }
+
+        internal fun isAllowedUnreadListActivity(activity: String): Boolean {
+            val clean = activity.trim()
+            if (WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(clean, emptyList())) return false
+            if (clean.isEmpty()) return true
+            return clean.substringAfterLast('.') == "LauncherUI"
+        }
+
+        internal fun <T> evaluateUnreadReconcilePreRereadEligibility(
+            purpose: String,
+            includeTree: Boolean,
+            includeScreenshot: Boolean,
+            expectedBindingEpoch: UnreadReconcileBindingEpoch?,
+            pass1: UnreadReconcileWindowSnapshot<T>,
+            apiLevel: Int = Build.VERSION.SDK_INT,
+        ): UnreadCacheRereadSkipReason {
+            if (purpose.trim() != OBSERVE_PURPOSE_UNREAD_RECONCILE) {
+                return UnreadCacheRereadSkipReason.NOT_UNREAD_RECONCILE
+            }
+            if (!includeTree) return UnreadCacheRereadSkipReason.INCLUDE_TREE_FALSE
+            if (includeScreenshot) return UnreadCacheRereadSkipReason.SCREENSHOT_NOT_ALLOWED
+            if (!pass1.screenUnlocked) return UnreadCacheRereadSkipReason.SCREEN_LOCKED
+            if (pass1.consentOrContinuityActive) return UnreadCacheRereadSkipReason.CONSENT_OR_CONTINUITY_ACTIVE
+            if (expectedBindingEpoch != null && expectedBindingEpoch != pass1.bindingEpoch) {
+                return UnreadCacheRereadSkipReason.BINDING_EPOCH_MISMATCH
+            }
+            if (pass1.visibleWindowCount != 1 || pass1.appWindowCount != 1 || pass1.rootNonNullCount != 1) {
+                return UnreadCacheRereadSkipReason.NO_SINGLE_WINDOW
+            }
+            if (pass1.rootZeroChildCount != 1 || pass1.rootToken == null || pass1.snapshot.nodes.isNotEmpty()) {
+                return UnreadCacheRereadSkipReason.NOT_ZERO_CHILD
+            }
+            if (pass1.windowId <= 0 || pass1.entryWindowId != pass1.windowId || pass1.rootWindowId != pass1.windowId) {
+                return UnreadCacheRereadSkipReason.INVALID_WINDOW_ID
+            }
+            if (pass1.pkg != WECHAT_PACKAGE || pass1.entryPkg != WECHAT_PACKAGE || pass1.rootPkg != WECHAT_PACKAGE) {
+                return UnreadCacheRereadSkipReason.NOT_PRIMARY_PACKAGE
+            }
+            if (!pass1.isFocused || !pass1.isActive) {
+                return UnreadCacheRereadSkipReason.NOT_FOCUSED_OR_ACTIVE
+            }
+            if (!pass1.rootReadable) return UnreadCacheRereadSkipReason.ROOT_UNREADABLE
+            if (pass1.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(pass1.windowTitle) ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(pass1.entryTitle)
+            ) {
+                return UnreadCacheRereadSkipReason.CLONE_OR_UNVERIFIED_IDENTITY
+            }
+            if (pass1.usedActiveRootFallback || pass1.abnormalImeBounds) {
+                return UnreadCacheRereadSkipReason.OCCLUDED_OR_FALLBACK
+            }
+            if (!isAllowedUnreadListActivity(pass1.activity)) {
+                return UnreadCacheRereadSkipReason.WRONG_SCREEN_ACTIVITY
+            }
+            if (!pass1.guardDecision.allowed ||
+                pass1.guardDecision.source != WeChatWindowSource.PRIMARY_VERIFIED ||
+                !pass1.guardDecision.inAppAccountVerified ||
+                pass1.guardDecision.observedWechatId.isBlank()
+            ) {
+                return UnreadCacheRereadSkipReason.GUARD_NOT_PRIMARY_VERIFIED
+            }
+            if (apiLevel < Build.VERSION_CODES.TIRAMISU) {
+                return UnreadCacheRereadSkipReason.API_BELOW_33
+            }
+            return UnreadCacheRereadSkipReason.NONE
+        }
+
+        internal fun <T> evaluateUnreadReconcilePostRereadAdoption(
+            pass1: UnreadReconcileWindowSnapshot<T>,
+            pass2: UnreadReconcileWindowSnapshot<T>,
+        ): UnreadCacheRereadOutcome {
+            if (pass2.consentOrContinuityActive ||
+                !pass2.screenUnlocked ||
+                !pass2.guardDecision.allowed ||
+                pass2.guardDecision.source != WeChatWindowSource.PRIMARY_VERIFIED ||
+                !pass2.guardDecision.inAppAccountVerified ||
+                pass2.guardDecision.observedWechatId.isBlank() ||
+                pass2.guardDecision.observedWechatId != pass1.guardDecision.observedWechatId
+            ) {
+                return UnreadCacheRereadOutcome.REJECTED_IDENTITY_OR_GUARD
+            }
+            if (pass2.bindingEpoch != pass1.bindingEpoch || pass2.bindingSnapshot != pass1.bindingSnapshot) {
+                return UnreadCacheRereadOutcome.REJECTED_EPOCH_CHANGED
+            }
+            if (pass2.visibleWindowCount != 1 ||
+                pass2.appWindowCount != 1 ||
+                pass2.usedActiveRootFallback ||
+                pass2.abnormalImeBounds ||
+                pass2.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(pass2.windowTitle) ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(pass2.entryTitle)
+            ) {
+                return UnreadCacheRereadOutcome.REJECTED_OCCLUDED_OR_CLONE
+            }
+            if (pass2.windowId <= 0 ||
+                pass2.windowId != pass1.windowId ||
+                pass2.entryWindowId != pass1.windowId ||
+                pass2.rootWindowId != pass1.windowId ||
+                pass2.pkg != WECHAT_PACKAGE ||
+                pass2.entryPkg != WECHAT_PACKAGE ||
+                pass2.rootPkg != WECHAT_PACKAGE ||
+                !isAllowedUnreadListActivity(pass2.activity)
+            ) {
+                return UnreadCacheRereadOutcome.REJECTED_WINDOW_CHANGED
+            }
+            if (!pass2.isFocused || !pass2.isActive) {
+                return UnreadCacheRereadOutcome.REJECTED_NOT_FOCUSED
+            }
+            if (!pass2.rootReadable ||
+                pass2.rootNonNullCount != 1 ||
+                pass2.rootZeroChildCount > 0 ||
+                pass2.snapshot.nodes.isEmpty()
+            ) {
+                return UnreadCacheRereadOutcome.REJECTED_STILL_EMPTY
+            }
+            return UnreadCacheRereadOutcome.ADOPTED
+        }
+
+        internal fun <T> executeUnreadReconcileSubtreeRereadFlow(
+            purpose: String,
+            includeTree: Boolean,
+            includeScreenshot: Boolean,
+            expectedBindingEpoch: UnreadReconcileBindingEpoch?,
+            pass1: UnreadReconcileWindowSnapshot<T>,
+            apiLevel: Int = Build.VERSION.SDK_INT,
+            secondNormalRefreshAndRecheck: (T) -> UnreadReconcileWindowSnapshot<T>? = { null },
+            clearSubtreeOnce: (T) -> Boolean,
+            recyclePass1: () -> Unit = {},
+            recollectOnce: () -> UnreadReconcileWindowSnapshot<T>?,
+            recyclePass2: () -> Unit = {},
+        ): UnreadReconcileRereadFlowResult<T> {
+            val isReconcile = purpose.trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE
+            val skipReason = evaluateUnreadReconcilePreRereadEligibility(
+                purpose = purpose,
+                includeTree = includeTree,
+                includeScreenshot = includeScreenshot,
+                expectedBindingEpoch = expectedBindingEpoch,
+                pass1 = pass1,
+                apiLevel = apiLevel,
+            )
+            // If pre-check only failed on API < 33 OR already passed, allow 2nd normal refresh first when pass1 only refreshed once.
+            val canTrySecondNormalRefresh = (skipReason == UnreadCacheRereadSkipReason.NONE ||
+                skipReason == UnreadCacheRereadSkipReason.API_BELOW_33) &&
+                pass1.rootRefreshedCount < 2 &&
+                pass1.rootToken != null
+            var basePass = pass1
+            if (canTrySecondNormalRefresh) {
+                val afterSecondRefresh = secondNormalRefreshAndRecheck(pass1.rootToken!!)
+                if (afterSecondRefresh != null) {
+                    val secondOutcome = evaluateUnreadReconcilePostRereadAdoption(pass1, afterSecondRefresh)
+                    if (secondOutcome == UnreadCacheRereadOutcome.ADOPTED) {
+                        return UnreadReconcileRereadFlowResult(
+                            selectedPass = afterSecondRefresh,
+                            adopted = true,
+                            diag = UnreadCacheRereadDiag(
+                                purposeReconcile = isReconcile,
+                                attempted = false,
+                                skipReason = UnreadCacheRereadSkipReason.NONE,
+                                outcome = UnreadCacheRereadOutcome.SECOND_REFRESH_RECOVERED,
+                                preRefreshCount = afterSecondRefresh.rootRefreshedCount,
+                                preZeroChildCount = pass1.rootZeroChildCount,
+                                adopted = true,
+                                adoptedNodeCount = afterSecondRefresh.snapshot.nodes.size,
+                            ),
+                        )
+                    }
+                    if (!afterSecondRefresh.guardDecision.allowed) {
+                        return UnreadReconcileRereadFlowResult(
+                            selectedPass = afterSecondRefresh,
+                            adopted = false,
+                            diag = UnreadCacheRereadDiag(
+                                purposeReconcile = isReconcile,
+                                attempted = false,
+                                skipReason = UnreadCacheRereadSkipReason.GUARD_NOT_PRIMARY_VERIFIED,
+                                outcome = UnreadCacheRereadOutcome.REJECTED_IDENTITY_OR_GUARD,
+                                preRefreshCount = afterSecondRefresh.rootRefreshedCount,
+                                preZeroChildCount = afterSecondRefresh.rootZeroChildCount,
+                            ),
+                        )
+                    }
+                    basePass = afterSecondRefresh
+                }
+            }
+
+            if (skipReason != UnreadCacheRereadSkipReason.NONE) {
+                return UnreadReconcileRereadFlowResult(
+                    selectedPass = basePass,
+                    adopted = false,
+                    diag = UnreadCacheRereadDiag(
+                        purposeReconcile = isReconcile,
+                        attempted = false,
+                        skipReason = skipReason,
+                        outcome = UnreadCacheRereadOutcome.NOT_ATTEMPTED,
+                        preRefreshCount = basePass.rootRefreshedCount,
+                        preZeroChildCount = basePass.rootZeroChildCount,
+                    ),
+                )
+            }
+
+            val targetRoot = basePass.rootToken
+                ?: return UnreadReconcileRereadFlowResult(
+                    selectedPass = basePass,
+                    adopted = false,
+                    diag = UnreadCacheRereadDiag(
+                        purposeReconcile = isReconcile,
+                        skipReason = UnreadCacheRereadSkipReason.NO_SINGLE_WINDOW,
+                        preRefreshCount = basePass.rootRefreshedCount,
+                        preZeroChildCount = basePass.rootZeroChildCount,
+                    ),
+                )
+
+            val cleared = runCatching { clearSubtreeOnce(targetRoot) }.getOrDefault(false)
+            if (!cleared) {
+                return UnreadReconcileRereadFlowResult(
+                    selectedPass = basePass,
+                    adopted = false,
+                    diag = UnreadCacheRereadDiag(
+                        purposeReconcile = isReconcile,
+                        attempted = true,
+                        skipReason = UnreadCacheRereadSkipReason.CLEAR_SUBTREE_REJECTED,
+                        outcome = UnreadCacheRereadOutcome.REJECTED_CLEAR_FAILED,
+                        clearSubtreeCalls = 1,
+                        clearSubtreeSucceeded = false,
+                        rereadCalls = 0,
+                        preRefreshCount = basePass.rootRefreshedCount,
+                        preZeroChildCount = basePass.rootZeroChildCount,
+                    ),
+                )
+            }
+
+            recyclePass1()
+            val pass2 = recollectOnce()
+            if (pass2 == null) {
+                return UnreadReconcileRereadFlowResult(
+                    selectedPass = basePass,
+                    adopted = false,
+                    diag = UnreadCacheRereadDiag(
+                        purposeReconcile = isReconcile,
+                        attempted = true,
+                        skipReason = UnreadCacheRereadSkipReason.NONE,
+                        outcome = UnreadCacheRereadOutcome.REJECTED_STILL_EMPTY,
+                        clearSubtreeCalls = 1,
+                        clearSubtreeSucceeded = true,
+                        rereadCalls = 1,
+                        preRefreshCount = basePass.rootRefreshedCount,
+                        preZeroChildCount = basePass.rootZeroChildCount,
+                    ),
+                )
+            }
+
+            val outcome = evaluateUnreadReconcilePostRereadAdoption(basePass, pass2)
+            if (outcome == UnreadCacheRereadOutcome.ADOPTED) {
+                return UnreadReconcileRereadFlowResult(
+                    selectedPass = pass2,
+                    adopted = true,
+                    diag = UnreadCacheRereadDiag(
+                        purposeReconcile = isReconcile,
+                        attempted = true,
+                        skipReason = UnreadCacheRereadSkipReason.NONE,
+                        outcome = UnreadCacheRereadOutcome.ADOPTED,
+                        clearSubtreeCalls = 1,
+                        clearSubtreeSucceeded = true,
+                        rereadCalls = 1,
+                        preRefreshCount = basePass.rootRefreshedCount,
+                        rereadRefreshCount = pass2.rootRefreshedCount,
+                        preZeroChildCount = basePass.rootZeroChildCount,
+                        rereadZeroChildCount = pass2.rootZeroChildCount,
+                        adopted = true,
+                        adoptedNodeCount = pass2.snapshot.nodes.size,
+                    ),
+                )
+            }
+
+            // If guard itself blocked on pass2 (e.g. clone/other app appeared), MUST honor pass2 blocked decision!
+            val fallbackPass = if (!pass2.guardDecision.allowed) {
+                pass2
+            } else {
+                recyclePass2()
+                basePass
+            }
+            return UnreadReconcileRereadFlowResult(
+                selectedPass = fallbackPass,
+                adopted = false,
+                diag = UnreadCacheRereadDiag(
+                    purposeReconcile = isReconcile,
+                    attempted = true,
+                    skipReason = UnreadCacheRereadSkipReason.NONE,
+                    outcome = outcome,
+                    clearSubtreeCalls = 1,
+                    clearSubtreeSucceeded = true,
+                    rereadCalls = 1,
+                    preRefreshCount = basePass.rootRefreshedCount,
+                    rereadRefreshCount = pass2.rootRefreshedCount,
+                    preZeroChildCount = basePass.rootZeroChildCount,
+                    rereadZeroChildCount = pass2.rootZeroChildCount,
+                    adopted = false,
+                    adoptedNodeCount = 0,
+                ),
+            )
+        }
     }
+
+    internal data class UnreadReconcileWindowSnapshot<T>(
+        val rootToken: T?,
+        val snapshot: UiTreeSnapshot,
+        val guardDecision: GuardDecision,
+        val pkg: String,
+        val entryPkg: String,
+        val rootPkg: String,
+        val windowId: Int,
+        val entryWindowId: Int,
+        val rootWindowId: Int,
+        val activity: String,
+        val isFocused: Boolean,
+        val isActive: Boolean,
+        val rootReadable: Boolean,
+        val osWindowUserMatchPrimary: Boolean?,
+        val windowTitle: String,
+        val entryTitle: String,
+        val visibleWindowCount: Int,
+        val appWindowCount: Int,
+        val rootNonNullCount: Int,
+        val rootRefreshedCount: Int,
+        val rootZeroChildCount: Int,
+        val usedActiveRootFallback: Boolean,
+        val abnormalImeBounds: Boolean,
+        val bindingEpoch: UnreadReconcileBindingEpoch,
+        val bindingSnapshot: WeChatBindingSnapshot,
+        val screenUnlocked: Boolean,
+        val consentOrContinuityActive: Boolean,
+    )
+
+    internal data class UnreadReconcileRereadFlowResult<T>(
+        val selectedPass: UnreadReconcileWindowSnapshot<T>,
+        val adopted: Boolean,
+        val diag: UnreadCacheRereadDiag,
+    )
 
     @Volatile
     private var lastSnapshot: UiTreeSnapshot? = null
@@ -1543,6 +1887,211 @@ class AgentAccessibilityService : AccessibilityService() {
         maskPasswords: Boolean = true,
         updateCache: Boolean = true,
     ): UiTreeSnapshot = captureUiTreeWithDecision(maxNodes, maskPasswords, updateCache).first
+
+    internal fun captureUiTreeForObserve(
+        maxNodes: Int = 140,
+        maskPasswords: Boolean = true,
+        updateCache: Boolean = true,
+        observePurpose: String = "",
+        includeScreenshot: Boolean = false,
+        expectedBindingEpoch: UnreadReconcileBindingEpoch? = null,
+    ): UiTreeCaptureOutcome {
+        val cleanPurpose = observePurpose.trim()
+        if (cleanPurpose != OBSERVE_PURPOSE_UNREAD_RECONCILE || !updateCache || includeScreenshot) {
+            val snap = captureUiTreeWithDecision(maxNodes, maskPasswords, updateCache).first
+            return UiTreeCaptureOutcome(
+                snapshot = snap,
+                cacheRereadDiag = UnreadCacheRereadDiag.forSkipped(
+                    purposeReconcile = cleanPurpose == OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                    includeTree = updateCache,
+                    includeScreenshot = includeScreenshot,
+                ),
+            )
+        }
+        val (w, h) = getScreenSize()
+        val rot = getDisplayRotationDegrees()
+        fun capturePass(
+            extraRefreshCount: Int = 0,
+            reuseCollected: CollectedWindows? = null,
+        ): Pair<CollectedWindows, UnreadReconcileWindowSnapshot<AccessibilityNodeInfo>> {
+            val collected = reuseCollected ?: collectInteractiveWindows(w, h)
+            val snap = UiTreeExtractor.extractMultiWindow(
+                windows = collected.appWindows,
+                screenW = w,
+                screenH = h,
+                fallbackPkg = _currentPackage.value,
+                activity = _currentActivity.value,
+                maxNodes = maxNodes,
+                maskPasswords = maskPasswords,
+                imeVisible = collected.imeVisible,
+                imeBounds = collected.imeBoundsNorm,
+                rotation = rot,
+            )
+            val (winTitle, winId) = getActiveWeChatWindowMeta()
+            val hasEditableFocus = hasFocusedEditableInput()
+            val currentEpoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
+            val bindingSnap = WeChatIsolationController.engine.currentBindingSnapshot()
+            val unlocked = isDeviceInteractiveAndUnlocked()
+            val consentOrCont = WeChatIsolationController.engine.hasActiveOcrConsentSuspension() ||
+                WeChatIsolationController.engine.hasActiveContinuityVerification()
+            val guardDecision = WeChatIsolationController.engine.onWindowObservation(
+                WeChatIsolationController.toWindowInput(
+                    snapshot = snap,
+                    fallbackPkg = _currentPackage.value,
+                    fallbackActivity = _currentActivity.value,
+                    windowTitle = winTitle,
+                    windowId = winId,
+                    hasFocusedEditable = hasEditableFocus,
+                    visibleWindows = collected.visibleMetas,
+                )
+            )
+            val readableMetaCount = collected.visibleMetas.count { it.rootReadable }
+            val totalRefreshCount = collected.diag.rootRefreshedCount + extraRefreshCount
+            val mergedStats = (snap.debugStats ?: UiTreeExtractDiagStats()).copy(
+                rawWindowCount = collected.diag.rawWindowCount,
+                appWindowCount = collected.appWindows.size,
+                visibleMetaCount = collected.visibleMetas.size,
+                readableMetaCount = readableMetaCount,
+                rootNonNullCount = collected.diag.rootNonNullCount,
+                rootRefreshedCount = totalRefreshCount,
+                rootZeroChildCount = collected.diag.rootZeroChildCount,
+                usedActiveRootFallback = collected.diag.usedActiveRootFallback,
+                guardAllowed = guardDecision.allowed,
+                postGuardAllowed = guardDecision.allowed,
+                guardStrippedNodes = !guardDecision.allowed && snap.nodes.isNotEmpty(),
+            )
+            val singleMeta = collected.visibleMetas.singleOrNull()
+            val singleEntry = collected.appWindows.singleOrNull()
+            val rootNode = singleEntry?.root
+            val effectiveSnapshot = if (!guardDecision.allowed) {
+                snap.copy(
+                    activity = "",
+                    nodes = emptyList(),
+                    imeVisible = false,
+                    imeBounds = null,
+                    loading = false,
+                    treeHash = "blocked_${guardDecision.source.wire}",
+                    truncatedNodes = 0,
+                    debugStats = mergedStats,
+                )
+            } else {
+                snap.copy(debugStats = mergedStats)
+            }
+            val obsActivity = if (singleEntry != null && singleEntry.windowId > 0) {
+                getObservedWeChatActivityForWindow(singleEntry.windowId).ifBlank { _currentActivity.value }
+            } else {
+                _currentActivity.value
+            }
+            val passSnap = UnreadReconcileWindowSnapshot(
+                rootToken = rootNode,
+                snapshot = effectiveSnapshot,
+                guardDecision = guardDecision,
+                pkg = singleMeta?.pkg ?: snap.pkg,
+                entryPkg = singleEntry?.pkg.orEmpty(),
+                rootPkg = runCatching { rootNode?.packageName?.toString()?.trim().orEmpty() }.getOrDefault(""),
+                windowId = singleMeta?.windowId ?: winId,
+                entryWindowId = singleEntry?.windowId ?: -1,
+                rootWindowId = runCatching { rootNode?.windowId ?: -1 }.getOrDefault(-1),
+                activity = obsActivity,
+                isFocused = singleMeta?.isFocused ?: false,
+                isActive = singleMeta?.isActive ?: false,
+                rootReadable = singleMeta?.rootReadable ?: false,
+                osWindowUserMatchPrimary = singleMeta?.osWindowUserMatchPrimary,
+                windowTitle = singleMeta?.windowTitle.orEmpty(),
+                entryTitle = singleEntry?.windowTitle.orEmpty(),
+                visibleWindowCount = collected.visibleMetas.size,
+                appWindowCount = collected.appWindows.size,
+                rootNonNullCount = collected.diag.rootNonNullCount,
+                rootRefreshedCount = totalRefreshCount,
+                rootZeroChildCount = collected.diag.rootZeroChildCount,
+                usedActiveRootFallback = collected.diag.usedActiveRootFallback,
+                abnormalImeBounds = UiTreeExtractor.isAbnormalImeBounds(collected.imeVisible, collected.imeBoundsNorm),
+                bindingEpoch = currentEpoch,
+                bindingSnapshot = bindingSnap,
+                screenUnlocked = unlocked,
+                consentOrContinuityActive = consentOrCont,
+            )
+            return collected to passSnap
+        }
+
+        var pass1Collected: CollectedWindows? = null
+        var pass2Collected: CollectedWindows? = null
+        var pass1Recycled = false
+        var pass2Recycled = false
+        fun recycleWindows(c: CollectedWindows?) {
+            if (c == null) return
+            for (win in c.appWindows) {
+                @Suppress("DEPRECATION")
+                runCatching { win.root.recycle() }
+            }
+        }
+
+        return try {
+            val (c1, p1) = capturePass()
+            pass1Collected = c1
+            val flowRes = executeUnreadReconcileSubtreeRereadFlow(
+                purpose = cleanPurpose,
+                includeTree = updateCache,
+                includeScreenshot = includeScreenshot,
+                expectedBindingEpoch = expectedBindingEpoch,
+                pass1 = p1,
+                secondNormalRefreshAndRecheck = { rootNode ->
+                    val refreshed = runCatching { rootNode.refresh() }.getOrDefault(false)
+                    val refreshedDiag = c1.diag.copy(
+                        rootRefreshedCount = c1.diag.rootRefreshedCount + (if (refreshed) 1 else 0),
+                        rootZeroChildCount = if (rootNode.childCount == 0) 1 else 0,
+                    )
+                    capturePass(
+                        reuseCollected = c1.copy(diag = refreshedDiag),
+                    ).second
+                },
+                clearSubtreeOnce = { rootNode ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        clearCachedSubtree(rootNode)
+                    } else {
+                        false
+                    }
+                },
+                recyclePass1 = {
+                    recycleWindows(pass1Collected)
+                    pass1Recycled = true
+                },
+                recollectOnce = {
+                    val (c2, p2) = capturePass()
+                    pass2Collected = c2
+                    p2
+                },
+                recyclePass2 = {
+                    recycleWindows(pass2Collected)
+                    pass2Recycled = true
+                },
+            )
+            val chosen = flowRes.selectedPass
+            if (chosen.snapshot.pkg.isNotBlank()) {
+                _currentPackage.value = chosen.snapshot.pkg
+            }
+            if (!chosen.guardDecision.allowed) {
+                _currentActivity.value = ""
+                clearObservationCaches()
+            } else {
+                lastSnapshot = chosen.snapshot
+                synchronized(snapshotCacheLock) {
+                    snapshotCache[chosen.snapshot.snapshotId] = chosen.snapshot
+                    while (snapshotCache.size > 4) {
+                        val oldest = snapshotCache.keys.firstOrNull() ?: break
+                        snapshotCache.remove(oldest)
+                    }
+                }
+            }
+            UiTreeCaptureOutcome(
+                snapshot = chosen.snapshot,
+                cacheRereadDiag = flowRes.diag,
+            )
+        } finally {
+            if (!pass1Recycled) recycleWindows(pass1Collected)
+            if (!pass2Recycled) recycleWindows(pass2Collected)
+        }
+    }
 
     private fun captureUiTreeWithDecision(
         maxNodes: Int = 140,

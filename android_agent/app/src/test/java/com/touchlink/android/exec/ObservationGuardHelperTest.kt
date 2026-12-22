@@ -15,11 +15,13 @@ import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.ContactVerificationRole
 import com.touchlink.android.wechat.GuardDecision
 import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
+import com.touchlink.android.wechat.ProfileProbeSnapshot
 import com.touchlink.android.wechat.ScopedMediaProjectionConsentHelper
 import com.touchlink.android.wechat.UNREAD_RECONCILE_DIAG_TTL_MS
 import com.touchlink.android.wechat.UnreadReconcileDiagKind
 import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
+import com.touchlink.android.wechat.WeChatBindingSnapshot
 import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatIsolationConfig
 import com.touchlink.android.wechat.WeChatIsolationController
@@ -1647,6 +1649,563 @@ class ObservationGuardHelperTest {
             WeChatIsolationController.onAccessibilityAuthorizationLost()
             AgentRuntime.onAccessibilityConnectedChanged(true)
             AgentRuntime.setWechatManagedProfile(WeChatManagedProfileState())
+            AgentRuntime.resetUnreadReconcileDiag()
+        }
+    }
+
+    @Test
+    fun unreadReconcileSubtreeCacheRereadStrictlyEnforcesPrePostDoubleCheckAndDiagnostics() {
+        val epoch1 = AgentRuntime.captureUnreadReconcileBindingEpoch()
+        val binding1 = WeChatBindingSnapshot(
+            subscriptionId = "sub_cache_1",
+            bindingVersion = 2,
+            managedProfileActive = true,
+        )
+        val primaryAllowed = GuardDecision(
+            allowed = true,
+            source = WeChatWindowSource.PRIMARY_VERIFIED,
+            observedWechatId = "wxid_cs_primary",
+            inAppAccountVerified = true,
+        )
+        val emptyStats = UiTreeExtractDiagStats(
+            rawWindowCount = 1,
+            appWindowCount = 1,
+            visibleMetaCount = 1,
+            readableMetaCount = 1,
+            rootNonNullCount = 1,
+            rootRefreshedCount = 2,
+            rootZeroChildCount = 1,
+            visitedNodeCount = 1,
+            extractedNodeCount = 0,
+            guardAllowed = true,
+            postGuardAllowed = true,
+        )
+        val emptySnap = UiTreeSnapshot(
+            tsMs = 1_000L,
+            pkg = WECHAT_PACKAGE,
+            activity = "com.tencent.mm.ui.LauncherUI",
+            screenW = 1080,
+            screenH = 2400,
+            treeHash = "empty_h",
+            nodes = emptyList(),
+            windowCount = 1,
+            snapshotId = "snap_empty",
+            debugStats = emptyStats,
+        )
+        val populatedNodes = listOf(node(1, text = "林女士", bounds = intArrayOf(40, 220, 980, 340)))
+        val populatedStats = emptyStats.copy(
+            rootRefreshedCount = 1,
+            rootZeroChildCount = 0,
+            visitedNodeCount = 12,
+            validBoundsCount = 8,
+            meaningfulCount = 2,
+            extractedNodeCount = 1,
+        )
+        val populatedSnap = emptySnap.copy(
+            tsMs = 1_020L,
+            treeHash = "pop_h",
+            nodes = populatedNodes,
+            snapshotId = "snap_pop",
+            debugStats = populatedStats,
+        )
+
+        fun makePass(
+            rootToken: String? = "root_w41",
+            snapshot: UiTreeSnapshot = emptySnap,
+            guardDecision: GuardDecision = primaryAllowed,
+            pkg: String = WECHAT_PACKAGE,
+            entryPkg: String = WECHAT_PACKAGE,
+            rootPkg: String = WECHAT_PACKAGE,
+            windowId: Int = 41,
+            entryWindowId: Int = 41,
+            rootWindowId: Int = 41,
+            activity: String = "com.tencent.mm.ui.LauncherUI",
+            isFocused: Boolean = true,
+            isActive: Boolean = true,
+            rootReadable: Boolean = true,
+            osWindowUserMatchPrimary: Boolean? = true,
+            windowTitle: String = "微信",
+            entryTitle: String = "微信",
+            visibleWindowCount: Int = 1,
+            appWindowCount: Int = 1,
+            rootNonNullCount: Int = 1,
+            rootRefreshedCount: Int = 2,
+            rootZeroChildCount: Int = 1,
+            usedActiveRootFallback: Boolean = false,
+            abnormalImeBounds: Boolean = false,
+            bindingEpoch: com.touchlink.android.wechat.UnreadReconcileBindingEpoch = epoch1,
+            bindingSnapshot: WeChatBindingSnapshot = binding1,
+            screenUnlocked: Boolean = true,
+            consentOrContinuityActive: Boolean = false,
+        ) = AgentAccessibilityService.UnreadReconcileWindowSnapshot(
+            rootToken = rootToken,
+            snapshot = snapshot,
+            guardDecision = guardDecision,
+            pkg = pkg,
+            entryPkg = entryPkg,
+            rootPkg = rootPkg,
+            windowId = windowId,
+            entryWindowId = entryWindowId,
+            rootWindowId = rootWindowId,
+            activity = activity,
+            isFocused = isFocused,
+            isActive = isActive,
+            rootReadable = rootReadable,
+            osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+            windowTitle = windowTitle,
+            entryTitle = entryTitle,
+            visibleWindowCount = visibleWindowCount,
+            appWindowCount = appWindowCount,
+            rootNonNullCount = rootNonNullCount,
+            rootRefreshedCount = rootRefreshedCount,
+            rootZeroChildCount = rootZeroChildCount,
+            usedActiveRootFallback = usedActiveRootFallback,
+            abnormalImeBounds = abnormalImeBounds,
+            bindingEpoch = bindingEpoch,
+            bindingSnapshot = bindingSnapshot,
+            screenUnlocked = screenUnlocked,
+            consentOrContinuityActive = consentOrContinuityActive,
+        )
+
+        // 1) Positive: OnePlus ZERO_CHILD_ROOT -> clearCachedSubtree ONCE on stale root -> reread passes ALL double-checks -> ADOPTED
+        val events = mutableListOf<String>()
+        var clearedTarget: String? = null
+        val pass1 = makePass()
+        val pass2 = makePass(
+            rootToken = "root_w41_reread",
+            snapshot = populatedSnap,
+            rootRefreshedCount = 1,
+            rootZeroChildCount = 0,
+        )
+        val posRes = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+            purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+            includeTree = true,
+            includeScreenshot = false,
+            expectedBindingEpoch = epoch1,
+            pass1 = pass1,
+            apiLevel = 33,
+            clearSubtreeOnce = { token ->
+                clearedTarget = token
+                events += "clear"
+                true
+            },
+            recyclePass1 = { events += "recycle1" },
+            recollectOnce = {
+                events += "recollect"
+                pass2
+            },
+            recyclePass2 = { events += "recycle2" },
+        )
+        assertTrue(posRes.adopted)
+        assertEquals(populatedSnap, posRes.selectedPass.snapshot)
+        assertEquals("root_w41", clearedTarget)
+        assertEquals(listOf("clear", "recycle1", "recollect"), events)
+        assertEquals(UnreadCacheRereadOutcome.ADOPTED, posRes.diag.outcome)
+        assertEquals(UnreadCacheRereadSkipReason.NONE, posRes.diag.skipReason)
+        assertEquals(1, posRes.diag.clearSubtreeCalls)
+        assertTrue(posRes.diag.clearSubtreeSucceeded)
+        assertEquals(1, posRes.diag.rereadCalls)
+        assertEquals(1, posRes.diag.adoptedNodeCount)
+        val cacheDiag = formatUnreadCacheRereadDiagnostic(posRes.diag, debugEnabled = true)
+        assertTrue(cacheDiag, cacheDiag.startsWith("OBS_CACHE "))
+        assertTrue(cacheDiag, cacheDiag.contains("outcome=ADOPTED"))
+        assertTrue(cacheDiag, cacheDiag.contains("clear_calls=1 clear_ok=true reread_calls=1"))
+        assertTrue(cacheDiag, cacheDiag.contains("adopted=true ext=1"))
+        assertEquals("", formatUnreadCacheRereadDiagnostic(posRes.diag, debugEnabled = false))
+        for (secret in listOf("41", "wxid_cs_primary", "林女士", "com.tencent.mm", "微信", "sub_cache_1")) {
+            assertFalse("leaked $secret in $cacheDiag", cacheDiag.contains(secret))
+        }
+
+        // 2) Positive: if only 1 normal refresh had occurred, 2nd normal refresh recovers WITHOUT calling clearCachedSubtree
+        var clearCallsSecondRef = 0
+        val secondRefRes = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+            purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+            includeTree = true,
+            includeScreenshot = false,
+            expectedBindingEpoch = epoch1,
+            pass1 = makePass(rootRefreshedCount = 1),
+            apiLevel = 31, // even below API 33, normal 2nd refresh still works
+            secondNormalRefreshAndRecheck = {
+                makePass(snapshot = populatedSnap, rootRefreshedCount = 2, rootZeroChildCount = 0)
+            },
+            clearSubtreeOnce = {
+                clearCallsSecondRef++
+                true
+            },
+            recollectOnce = { error("must not recollect") },
+        )
+        assertTrue(secondRefRes.adopted)
+        assertEquals(0, clearCallsSecondRef)
+        assertEquals(UnreadCacheRereadOutcome.SECOND_REFRESH_RECOVERED, secondRefRes.diag.outcome)
+
+        // 3) Negative pre-checks: ALL skip cases MUST NOT call clearCachedSubtree or recollect
+        val preRejectCases = listOf(
+            UnreadCacheRereadSkipReason.NOT_UNREAD_RECONCILE to Triple("", true, false),
+            UnreadCacheRereadSkipReason.INCLUDE_TREE_FALSE to Triple(OBSERVE_PURPOSE_UNREAD_RECONCILE, false, false),
+            UnreadCacheRereadSkipReason.SCREENSHOT_NOT_ALLOWED to Triple(OBSERVE_PURPOSE_UNREAD_RECONCILE, true, true),
+        )
+        for ((expectedReason, tuple) in preRejectCases) {
+            var clears = 0
+            val r = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+                purpose = tuple.first,
+                includeTree = tuple.second,
+                includeScreenshot = tuple.third,
+                expectedBindingEpoch = epoch1,
+                pass1 = pass1,
+                apiLevel = 35,
+                clearSubtreeOnce = { clears++; true },
+                recollectOnce = { error("must not recollect") },
+            )
+            assertFalse(r.adopted)
+            assertEquals(0, clears)
+            assertEquals(expectedReason, r.diag.skipReason)
+            assertEquals(UnreadCacheRereadOutcome.NOT_ATTEMPTED, r.diag.outcome)
+        }
+
+        val badPasses = listOf(
+            UnreadCacheRereadSkipReason.SCREEN_LOCKED to makePass(screenUnlocked = false),
+            UnreadCacheRereadSkipReason.CONSENT_OR_CONTINUITY_ACTIVE to makePass(consentOrContinuityActive = true),
+            UnreadCacheRereadSkipReason.NO_SINGLE_WINDOW to makePass(visibleWindowCount = 2),
+            UnreadCacheRereadSkipReason.NOT_ZERO_CHILD to makePass(snapshot = populatedSnap, rootZeroChildCount = 0),
+            UnreadCacheRereadSkipReason.INVALID_WINDOW_ID to makePass(windowId = -1),
+            UnreadCacheRereadSkipReason.INVALID_WINDOW_ID to makePass(entryWindowId = 99),
+            UnreadCacheRereadSkipReason.NOT_PRIMARY_PACKAGE to makePass(pkg = "com.android.settings"),
+            UnreadCacheRereadSkipReason.NOT_FOCUSED_OR_ACTIVE to makePass(isFocused = false),
+            UnreadCacheRereadSkipReason.ROOT_UNREADABLE to makePass(rootReadable = false),
+            UnreadCacheRereadSkipReason.CLONE_OR_UNVERIFIED_IDENTITY to makePass(osWindowUserMatchPrimary = false),
+            UnreadCacheRereadSkipReason.CLONE_OR_UNVERIFIED_IDENTITY to makePass(windowTitle = "微信(分身)"),
+            UnreadCacheRereadSkipReason.OCCLUDED_OR_FALLBACK to makePass(usedActiveRootFallback = true),
+            UnreadCacheRereadSkipReason.OCCLUDED_OR_FALLBACK to makePass(abnormalImeBounds = true),
+            UnreadCacheRereadSkipReason.WRONG_SCREEN_ACTIVITY to makePass(activity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI"),
+            UnreadCacheRereadSkipReason.GUARD_NOT_PRIMARY_VERIFIED to makePass(
+                guardDecision = GuardDecision(allowed = false, errorCode = "CLONE_WINDOW_FORBIDDEN", source = WeChatWindowSource.CLONE_B)
+            ),
+        )
+        for ((expectedReason, badPass) in badPasses) {
+            var clears = 0
+            val r = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+                purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                includeTree = true,
+                includeScreenshot = false,
+                expectedBindingEpoch = epoch1,
+                pass1 = badPass,
+                apiLevel = 35,
+                clearSubtreeOnce = { clears++; true },
+                recollectOnce = { error("must not recollect") },
+            )
+            assertFalse("expected no adopt for $expectedReason", r.adopted)
+            assertEquals(0, clears)
+            assertEquals(expectedReason, r.diag.skipReason)
+        }
+
+        // API < 33 & binding epoch mismatch & clearCachedSubtree returning false
+        run {
+            var clears = 0
+            val rApi = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+                purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                includeTree = true,
+                includeScreenshot = false,
+                expectedBindingEpoch = epoch1,
+                pass1 = pass1,
+                apiLevel = 32,
+                clearSubtreeOnce = { clears++; true },
+                recollectOnce = { error("must not recollect") },
+            )
+            assertFalse(rApi.adopted)
+            assertEquals(0, clears)
+            assertEquals(UnreadCacheRereadSkipReason.API_BELOW_33, rApi.diag.skipReason)
+
+            val rEpoch = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+                purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                includeTree = true,
+                includeScreenshot = false,
+                expectedBindingEpoch = epoch1.copy(wsSessionEpoch = epoch1.wsSessionEpoch + 1),
+                pass1 = pass1,
+                apiLevel = 35,
+                clearSubtreeOnce = { clears++; true },
+                recollectOnce = { error("must not recollect") },
+            )
+            assertFalse(rEpoch.adopted)
+            assertEquals(0, clears)
+            assertEquals(UnreadCacheRereadSkipReason.BINDING_EPOCH_MISMATCH, rEpoch.diag.skipReason)
+
+            var rereads = 0
+            val rClearFalse = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+                purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                includeTree = true,
+                includeScreenshot = false,
+                expectedBindingEpoch = epoch1,
+                pass1 = pass1,
+                apiLevel = 35,
+                clearSubtreeOnce = { false },
+                recollectOnce = { rereads++; pass2 },
+            )
+            assertFalse(rClearFalse.adopted)
+            assertEquals(0, rereads)
+            assertEquals(UnreadCacheRereadSkipReason.CLEAR_SUBTREE_REJECTED, rClearFalse.diag.skipReason)
+            assertEquals(UnreadCacheRereadOutcome.REJECTED_CLEAR_FAILED, rClearFalse.diag.outcome)
+        }
+
+        // 4) Negative post-checks: if window switched, epoch/binding changed, focus lost, occluded/clone, still empty, or guard blocked -> REJECT!
+        val postRejectCases = listOf(
+            UnreadCacheRereadOutcome.REJECTED_STILL_EMPTY to makePass(snapshot = emptySnap, rootZeroChildCount = 1),
+            UnreadCacheRereadOutcome.REJECTED_WINDOW_CHANGED to makePass(snapshot = populatedSnap, windowId = 42, entryWindowId = 42, rootWindowId = 42, rootZeroChildCount = 0),
+            UnreadCacheRereadOutcome.REJECTED_WINDOW_CHANGED to makePass(snapshot = populatedSnap, activity = "com.tencent.mm.plugin.profile.ui.ContactInfoUI", rootZeroChildCount = 0),
+            UnreadCacheRereadOutcome.REJECTED_NOT_FOCUSED to makePass(snapshot = populatedSnap, isFocused = false, rootZeroChildCount = 0),
+            UnreadCacheRereadOutcome.REJECTED_EPOCH_CHANGED to makePass(snapshot = populatedSnap, bindingEpoch = epoch1.copy(wsSessionEpoch = epoch1.wsSessionEpoch + 1), rootZeroChildCount = 0),
+            UnreadCacheRereadOutcome.REJECTED_EPOCH_CHANGED to makePass(snapshot = populatedSnap, bindingSnapshot = binding1.copy(bindingVersion = 9), rootZeroChildCount = 0),
+            UnreadCacheRereadOutcome.REJECTED_OCCLUDED_OR_CLONE to makePass(snapshot = populatedSnap, visibleWindowCount = 2, rootZeroChildCount = 0),
+            UnreadCacheRereadOutcome.REJECTED_OCCLUDED_OR_CLONE to makePass(snapshot = populatedSnap, osWindowUserMatchPrimary = false, rootZeroChildCount = 0),
+        )
+        for ((expectedOutcome, badPass2) in postRejectCases) {
+            var recycled2 = false
+            val r = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+                purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                includeTree = true,
+                includeScreenshot = false,
+                expectedBindingEpoch = epoch1,
+                pass1 = pass1,
+                apiLevel = 35,
+                clearSubtreeOnce = { true },
+                recollectOnce = { badPass2 },
+                recyclePass2 = { recycled2 = true },
+            )
+            assertFalse("must reject $expectedOutcome", r.adopted)
+            assertEquals(expectedOutcome, r.diag.outcome)
+            assertTrue(recycled2)
+            assertTrue(r.selectedPass.snapshot.nodes.isEmpty())
+        }
+
+        // If pass2 triggers isolation block (e.g. switched to clone during reread), MUST return blocked pass2 decision!
+        val blockedPass2 = makePass(
+            snapshot = emptySnap.copy(pkg = WECHAT_PACKAGE, treeHash = "blocked_clone_b"),
+            guardDecision = GuardDecision(allowed = false, errorCode = "CLONE_WINDOW_FORBIDDEN", source = WeChatWindowSource.CLONE_B),
+            osWindowUserMatchPrimary = false,
+            rootZeroChildCount = 0,
+        )
+        val blockedRes = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+            purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+            includeTree = true,
+            includeScreenshot = false,
+            expectedBindingEpoch = epoch1,
+            pass1 = pass1,
+            apiLevel = 35,
+            clearSubtreeOnce = { true },
+            recollectOnce = { blockedPass2 },
+        )
+        assertFalse(blockedRes.adopted)
+        assertEquals(UnreadCacheRereadOutcome.REJECTED_IDENTITY_OR_GUARD, blockedRes.diag.outcome)
+        assertFalse(blockedRes.selectedPass.guardDecision.allowed)
+        assertEquals("CLONE_WINDOW_FORBIDDEN", blockedRes.selectedPass.guardDecision.errorCode)
+    }
+
+    @Test
+    fun rpcDispatcherPlumbsPurposeAndScreenshotFlagWithoutChangingNonReconcileBehavior() {
+        val engine = WeChatGuardEngine(
+            WeChatIsolationConfig(
+                sameDeviceDualMode = true,
+                boundWechatId = "wxid_cs_primary",
+                subscriptionId = "sub_rpc_cache",
+                bindingVersion = 1,
+                managedProfileActive = true,
+            )
+        )
+        engine.updateProfileProbe(ProfileProbeSnapshot(cloneProfileDetected = true))
+        val winMeta = VisibleWindowMeta(pkg = WECHAT_PACKAGE, windowId = 51, rootReadable = true, isFocused = true, isActive = true)
+        val chatNodesList = listOf(node(1, text = "林女士", bounds = intArrayOf(40, 220, 980, 340)))
+        val nowMs = System.currentTimeMillis()
+        engine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                activity = "com.tencent.mm.ui.LauncherUI",
+                windowTitle = "微信",
+                windowId = 51,
+                nodeCount = 4,
+                nodes = meNodes("wxid_cs_primary"),
+                nowMs = nowMs,
+                visibleWindows = listOf(winMeta),
+            )
+        )
+        assertTrue(engine.verifyPrimaryFromLocalOcr("wxid_cs_primary", windowId = 51, nowMs = nowMs).allowed)
+
+        val seenPurposes = mutableListOf<String>()
+        val seenScreenshotFlags = mutableListOf<Boolean>()
+        val bridge = object : ObservationBridge {
+            override fun hasA11y(): Boolean = true
+            override fun isDeviceUnlocked(): Boolean = true
+            override fun currentPackage(): String = WECHAT_PACKAGE
+            override fun currentActivity(): String = "com.tencent.mm.ui.LauncherUI"
+            override fun currentActiveWindowId(): Int = 51
+            override fun captureUiTree(maxNodes: Int, maskPasswords: Boolean, updateCache: Boolean): UiTreeSnapshot? = null
+            override fun captureUiTreeForObserve(
+                maxNodes: Int,
+                maskPasswords: Boolean,
+                updateCache: Boolean,
+                purpose: String,
+                includeScreenshot: Boolean,
+                expectedBindingEpoch: com.touchlink.android.wechat.UnreadReconcileBindingEpoch?,
+            ): UiTreeCaptureOutcome {
+                seenPurposes += purpose
+                seenScreenshotFlags += includeScreenshot
+                val stats = UiTreeExtractDiagStats(
+                    rawWindowCount = 1,
+                    appWindowCount = 1,
+                    visibleMetaCount = 1,
+                    readableMetaCount = 1,
+                    rootNonNullCount = 1,
+                    rootRefreshedCount = 2,
+                    rootZeroChildCount = 0,
+                    visitedNodeCount = 10,
+                    validBoundsCount = 4,
+                    meaningfulCount = 2,
+                    extractedNodeCount = 1,
+                    guardAllowed = true,
+                    postGuardAllowed = true,
+                )
+                val obsDecision = engine.onWindowObservation(
+                    WindowObservationInput(
+                        pkg = WECHAT_PACKAGE,
+                        activity = "com.tencent.mm.ui.LauncherUI",
+                        windowTitle = "微信",
+                        windowId = 51,
+                        nodeCount = chatNodesList.size,
+                        nodes = chatNodesList,
+                        nowMs = System.currentTimeMillis(),
+                        visibleWindows = listOf(winMeta),
+                    )
+                )
+                val snap = UiTreeSnapshot(
+                    tsMs = System.currentTimeMillis(),
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.LauncherUI",
+                    screenW = 1080,
+                    screenH = 2400,
+                    treeHash = "h_ok",
+                    nodes = if (obsDecision.allowed) chatNodesList else emptyList(),
+                    windowCount = 1,
+                    snapshotId = "s_ok",
+                    debugStats = stats.copy(
+                        guardAllowed = obsDecision.allowed,
+                        postGuardAllowed = obsDecision.allowed,
+                    ),
+                )
+                val diag = if (purpose == OBSERVE_PURPOSE_UNREAD_RECONCILE && updateCache && !includeScreenshot) {
+                    UnreadCacheRereadDiag(
+                        purposeReconcile = true,
+                        attempted = true,
+                        outcome = UnreadCacheRereadOutcome.ADOPTED,
+                        clearSubtreeCalls = 1,
+                        clearSubtreeSucceeded = true,
+                        rereadCalls = 1,
+                        preRefreshCount = 2,
+                        rereadRefreshCount = 1,
+                        preZeroChildCount = 1,
+                        rereadZeroChildCount = 0,
+                        adopted = true,
+                        adoptedNodeCount = 1,
+                    )
+                } else {
+                    UnreadCacheRereadDiag.forSkipped(
+                        purposeReconcile = purpose == OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                        includeTree = updateCache,
+                        includeScreenshot = includeScreenshot,
+                    )
+                }
+                return UiTreeCaptureOutcome(snapshot = snap, cacheRereadDiag = diag)
+            }
+            override fun evaluateLiveGuard(): GuardDecision = engine.checkScreenshotAllowed(System.currentTimeMillis())
+            override fun getRecentToasts(windowMs: Long): List<String> = emptyList()
+            override fun eventsSince(sinceMs: Long): List<String> = emptyList()
+            override fun clearObservationCaches() {}
+            override fun getDisplaySize(): Pair<Int, Int> = 1080 to 2400
+            override fun supportsA11yScreenshot(): Boolean = false
+            override suspend fun takeA11yScreenshot(quality: Int, maxDim: Int, somNodes: List<UiNodeSummary>?, overlayGate: CaptureOverlayGate?) =
+                ScreenshotCaptureResult(null, "none", false)
+            override fun isScreenCaptureActive(): Boolean = false
+            override fun invalidateScreenCaptureAtOrBefore(cutoffMs: Long) {}
+            override fun clearScreenCaptureCache() {}
+            override suspend fun captureMediaProjection(somNodes: List<UiNodeSummary>?, quality: Int, minFrameTimeMs: Long) =
+                ScreenshotCaptureResult(null, "none", false)
+        }
+        val collector = ObservationCollector(engine, bridge)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val app = Application()
+        val router = HybridActionRouter(IntentExecutor(app), A11yExecutor(), Esp32Executor(app))
+        val dispatcher = RpcDispatcher(
+            context = app,
+            scope = scope,
+            router = router,
+            batchRunner = BatchRunner(router, collector),
+            observer = collector,
+            screenCapture = ScreenCaptureManager(app),
+            onTaskUiUpdate = { _, _, _ -> },
+        )
+        try {
+            // Non-reconcile request emits ZERO OBS_CACHE logs
+            AgentRuntime.clearLogs()
+            val nonRecRes = runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("include_tree", true)
+                        .put("include_screenshot", false)
+                )
+            }
+            assertTrue(nonRecRes.getBoolean("ok"))
+            assertEquals(listOf(""), seenPurposes)
+            assertEquals(0, AgentRuntime.logs.value.count { it.tag == "OBS_CACHE" })
+
+            // unread_reconcile with screenshot=true skips reread cleanly
+            AgentRuntime.clearLogs()
+            runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                        .put("include_tree", true)
+                        .put("include_screenshot", true)
+                )
+            }
+            val scrLogs = AgentRuntime.logs.value.filter { it.tag == "OBS_CACHE" }
+            assertEquals(1, scrLogs.size)
+            assertTrue(scrLogs[0].message.contains("skip=SCREENSHOT_NOT_ALLOWED"))
+            assertTrue(scrLogs[0].message.contains("attempted=false"))
+
+            // unread_reconcile non-screenshot runs reread path and emits sanitized OBS_CACHE without wire leakage
+            AgentRuntime.clearLogs()
+            val recRes = runBlocking {
+                dispatcher.handleObserve(
+                    org.json.JSONObject()
+                        .put("purpose", OBSERVE_PURPOSE_UNREAD_RECONCILE)
+                        .put("include_tree", true)
+                        .put("include_screenshot", false)
+                )
+            }
+            val obsJson = recRes.getJSONObject("observation")
+            assertEquals(1, obsJson.getJSONArray("nodes").length())
+            assertFalse(obsJson.has("cacheRereadDiag"))
+            assertFalse(obsJson.has("cacheRereadDiagnostic"))
+            val cacheLogs = AgentRuntime.logs.value.filter { it.tag == "OBS_CACHE" }
+            assertEquals(1, cacheLogs.size)
+            assertTrue(cacheLogs[0].message.contains("outcome=ADOPTED"))
+
+            // Release mode (debugEnabled = false) emits ZERO OBS_CACHE / OBS_DIAG logs
+            AgentRuntime.clearLogs()
+            val relCollect = runBlocking {
+                collector.collectDetailedForPurpose(
+                    includeTree = true,
+                    includeScreenshot = false,
+                    purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                )
+            }
+            dispatcher.buildObserveRpcResult(
+                obs = relCollect,
+                includeTree = true,
+                debugEnabled = false,
+                purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+            )
+            assertEquals(0, AgentRuntime.logs.value.count { it.tag == "OBS_CACHE" || it.tag == "OBS_DIAG" })
+        } finally {
+            scope.cancel()
+            AgentRuntime.clearLogs()
             AgentRuntime.resetUnreadReconcileDiag()
         }
     }

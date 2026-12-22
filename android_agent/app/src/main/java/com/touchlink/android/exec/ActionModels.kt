@@ -17,6 +17,8 @@ import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
+import com.touchlink.android.wechat.UnreadReconcileBindingEpoch
 import com.touchlink.android.wechat.VerifiedContactSession
 import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
@@ -102,6 +104,97 @@ data class ExecResult(
     }
 }
 
+enum class UnreadCacheRereadSkipReason {
+    NONE,
+    NOT_UNREAD_RECONCILE,
+    INCLUDE_TREE_FALSE,
+    SCREENSHOT_NOT_ALLOWED,
+    SCREEN_LOCKED,
+    A11Y_UNAVAILABLE,
+    CONSENT_OR_CONTINUITY_ACTIVE,
+    BINDING_EPOCH_MISMATCH,
+    NOT_ZERO_CHILD,
+    NO_SINGLE_WINDOW,
+    INVALID_WINDOW_ID,
+    NOT_PRIMARY_PACKAGE,
+    NOT_FOCUSED_OR_ACTIVE,
+    ROOT_UNREADABLE,
+    CLONE_OR_UNVERIFIED_IDENTITY,
+    OCCLUDED_OR_FALLBACK,
+    WRONG_SCREEN_ACTIVITY,
+    GUARD_NOT_PRIMARY_VERIFIED,
+    API_BELOW_33,
+    CLEAR_SUBTREE_REJECTED,
+}
+
+enum class UnreadCacheRereadOutcome {
+    NOT_ATTEMPTED,
+    SECOND_REFRESH_RECOVERED,
+    ADOPTED,
+    REJECTED_STILL_EMPTY,
+    REJECTED_WINDOW_CHANGED,
+    REJECTED_EPOCH_CHANGED,
+    REJECTED_IDENTITY_OR_GUARD,
+    REJECTED_NOT_FOCUSED,
+    REJECTED_OCCLUDED_OR_CLONE,
+    REJECTED_CLEAR_FAILED,
+}
+
+data class UnreadCacheRereadDiag(
+    val purposeReconcile: Boolean = false,
+    val attempted: Boolean = false,
+    val skipReason: UnreadCacheRereadSkipReason = UnreadCacheRereadSkipReason.NONE,
+    val outcome: UnreadCacheRereadOutcome = UnreadCacheRereadOutcome.NOT_ATTEMPTED,
+    val clearSubtreeCalls: Int = 0,
+    val clearSubtreeSucceeded: Boolean = false,
+    val rereadCalls: Int = 0,
+    val preRefreshCount: Int = 0,
+    val rereadRefreshCount: Int = 0,
+    val preZeroChildCount: Int = 0,
+    val rereadZeroChildCount: Int = 0,
+    val adopted: Boolean = false,
+    val adoptedNodeCount: Int = 0,
+) {
+    companion object {
+        fun forSkipped(
+            purposeReconcile: Boolean,
+            includeTree: Boolean,
+            includeScreenshot: Boolean,
+            fallbackReason: UnreadCacheRereadSkipReason? = null,
+        ): UnreadCacheRereadDiag {
+            val reason = when {
+                !purposeReconcile -> UnreadCacheRereadSkipReason.NOT_UNREAD_RECONCILE
+                !includeTree -> UnreadCacheRereadSkipReason.INCLUDE_TREE_FALSE
+                includeScreenshot -> UnreadCacheRereadSkipReason.SCREENSHOT_NOT_ALLOWED
+                fallbackReason != null -> fallbackReason
+                else -> UnreadCacheRereadSkipReason.NONE
+            }
+            return UnreadCacheRereadDiag(
+                purposeReconcile = purposeReconcile,
+                skipReason = reason,
+            )
+        }
+    }
+}
+
+internal fun formatUnreadCacheRereadDiagnostic(
+    diag: UnreadCacheRereadDiag?,
+    debugEnabled: Boolean = BuildConfig.DEBUG,
+): String {
+    if (!BuildConfig.DEBUG || !debugEnabled || diag == null) return ""
+    return "OBS_CACHE purpose_reconcile=${diag.purposeReconcile} attempted=${diag.attempted} " +
+        "skip=${diag.skipReason.name} outcome=${diag.outcome.name} " +
+        "clear_calls=${diag.clearSubtreeCalls} clear_ok=${diag.clearSubtreeSucceeded} " +
+        "reread_calls=${diag.rereadCalls} pre_ref=${diag.preRefreshCount} " +
+        "reread_ref=${diag.rereadRefreshCount} pre_zero=${diag.preZeroChildCount} " +
+        "reread_zero=${diag.rereadZeroChildCount} adopted=${diag.adopted} ext=${diag.adoptedNodeCount}"
+}
+
+internal data class UiTreeCaptureOutcome(
+    val snapshot: UiTreeSnapshot?,
+    val cacheRereadDiag: UnreadCacheRereadDiag? = null,
+)
+
 data class CollectedObservation(
     val snapshot: UiTreeSnapshot?,
     val envelope: JSONObject,
@@ -113,6 +206,8 @@ data class CollectedObservation(
     internal val bridgeNull: Boolean = false,
     internal val hasA11y: Boolean = false,
     internal val windowId: Int = -1,
+    internal val cacheRereadDiag: UnreadCacheRereadDiag? = null,
+    internal val cacheRereadDiagnostic: String = "",
 )
 
 internal fun formatObserveTreeDiagnostic(
@@ -487,6 +582,31 @@ internal interface ObservationBridge {
     fun currentActivity(): String
     fun currentActiveWindowId(): Int
     fun captureUiTree(maxNodes: Int, maskPasswords: Boolean, updateCache: Boolean): UiTreeSnapshot?
+    fun captureUiTreeForObserve(
+        maxNodes: Int,
+        maskPasswords: Boolean,
+        updateCache: Boolean,
+        purpose: String = "",
+        includeScreenshot: Boolean = false,
+        expectedBindingEpoch: UnreadReconcileBindingEpoch? = null,
+    ): UiTreeCaptureOutcome {
+        val snap = captureUiTree(
+            maxNodes = maxNodes,
+            maskPasswords = maskPasswords,
+            updateCache = updateCache,
+        )
+        val diag = UnreadCacheRereadDiag.forSkipped(
+            purposeReconcile = purpose.trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE,
+            includeTree = updateCache,
+            includeScreenshot = includeScreenshot,
+            fallbackReason = if (purpose.trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE && updateCache && !includeScreenshot) {
+                if (snap == null) UnreadCacheRereadSkipReason.A11Y_UNAVAILABLE else UnreadCacheRereadSkipReason.NOT_ZERO_CHILD
+            } else {
+                null
+            },
+        )
+        return UiTreeCaptureOutcome(snapshot = snap, cacheRereadDiag = diag)
+    }
     fun evaluateLiveGuard(): GuardDecision
     fun getRecentToasts(windowMs: Long): List<String>
     fun eventsSince(sinceMs: Long): List<String>
@@ -543,6 +663,34 @@ private class DefaultObservationBridge(
             maskPasswords = maskPasswords,
             updateCache = updateCache,
         )
+
+    override fun captureUiTreeForObserve(
+        maxNodes: Int,
+        maskPasswords: Boolean,
+        updateCache: Boolean,
+        purpose: String,
+        includeScreenshot: Boolean,
+        expectedBindingEpoch: UnreadReconcileBindingEpoch?,
+    ): UiTreeCaptureOutcome {
+        val a11y = AgentAccessibilityService.instance
+            ?: return UiTreeCaptureOutcome(
+                snapshot = null,
+                cacheRereadDiag = UnreadCacheRereadDiag.forSkipped(
+                    purposeReconcile = purpose.trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE,
+                    includeTree = updateCache,
+                    includeScreenshot = includeScreenshot,
+                    fallbackReason = UnreadCacheRereadSkipReason.A11Y_UNAVAILABLE,
+                ),
+            )
+        return a11y.captureUiTreeForObserve(
+            maxNodes = maxNodes,
+            maskPasswords = maskPasswords,
+            updateCache = updateCache,
+            observePurpose = purpose,
+            includeScreenshot = includeScreenshot,
+            expectedBindingEpoch = expectedBindingEpoch,
+        )
+    }
 
     override fun evaluateLiveGuard(): GuardDecision =
         AgentAccessibilityService.instance?.evaluateLiveGuardForCapture()
@@ -663,10 +811,33 @@ class ObservationCollector internal constructor(
         maskPasswords: Boolean = true,
         screenshotMaxDim: Int = 1440,
         somOverlay: Boolean = false,
+    ): CollectedObservation = collectDetailedForPurpose(
+        includeTree = includeTree,
+        includeScreenshot = includeScreenshot,
+        screenshotQuality = screenshotQuality,
+        maxNodes = maxNodes,
+        maskPasswords = maskPasswords,
+        screenshotMaxDim = screenshotMaxDim,
+        somOverlay = somOverlay,
+    )
+
+    internal suspend fun collectDetailedForPurpose(
+        includeTree: Boolean = true,
+        includeScreenshot: Boolean = false,
+        screenshotQuality: Int = 84,
+        maxNodes: Int = 140,
+        maskPasswords: Boolean = true,
+        screenshotMaxDim: Int = 1440,
+        somOverlay: Boolean = false,
+        purpose: String = "",
+        expectedBindingEpoch: UnreadReconcileBindingEpoch? = null,
     ): CollectedObservation {
         val hasA11y = bridge.hasA11y()
         val screenUnlocked = bridge.isDeviceUnlocked()
+        val cleanPurpose = purpose.trim()
+        val isUnreadReconcile = cleanPurpose == OBSERVE_PURPOSE_UNREAD_RECONCILE
         var capturedForGuard: UiTreeSnapshot? = null
+        var capturedCacheDiag: UnreadCacheRereadDiag? = null
         val invalidateLockOrMissing: () -> Unit = {
             if (engine === WeChatIsolationController.engine) {
                 WeChatIsolationController.onScreenLockedOrOff()
@@ -682,17 +853,37 @@ class ObservationCollector internal constructor(
             onScreenLockedOrInvalidated = invalidateLockOrMissing,
             evaluateLiveTree = if (hasA11y) {
                 {
-                    capturedForGuard = bridge.captureUiTree(
+                    val outcome = bridge.captureUiTreeForObserve(
                         maxNodes = maxNodes,
                         maskPasswords = maskPasswords,
                         updateCache = includeTree,
+                        purpose = cleanPurpose,
+                        includeScreenshot = includeScreenshot,
+                        expectedBindingEpoch = expectedBindingEpoch,
                     )
+                    capturedForGuard = outcome.snapshot
+                    capturedCacheDiag = outcome.cacheRereadDiag
                     engine.checkScreenshotAllowed()
                 }
             } else {
                 null
             },
         )
+        val effectiveCacheDiag = capturedCacheDiag ?: UnreadCacheRereadDiag.forSkipped(
+            purposeReconcile = isUnreadReconcile,
+            includeTree = includeTree,
+            includeScreenshot = includeScreenshot,
+            fallbackReason = when {
+                !screenUnlocked -> UnreadCacheRereadSkipReason.SCREEN_LOCKED
+                !hasA11y -> UnreadCacheRereadSkipReason.A11Y_UNAVAILABLE
+                else -> null
+            },
+        )
+        val cacheDiagLine = if (isUnreadReconcile) {
+            formatUnreadCacheRereadDiagnostic(effectiveCacheDiag)
+        } else {
+            ""
+        }
         val snap: UiTreeSnapshot? = if (includeTree) capturedForGuard else null
 
         fun buildBaseEnvelope(pkgValue: String, actValue: String, imeVis: Boolean): JSONObject {
@@ -755,6 +946,8 @@ class ObservationCollector internal constructor(
                 bridgeNull = bridgeNullValue,
                 hasA11y = hasA11y,
                 windowId = activeWinId,
+                cacheRereadDiag = effectiveCacheDiag,
+                cacheRereadDiagnostic = cacheDiagLine,
             )
         }
 
@@ -947,6 +1140,8 @@ class ObservationCollector internal constructor(
             bridgeNull = bridgeNullValue,
             hasA11y = hasA11y,
             windowId = activeWinId,
+            cacheRereadDiag = effectiveCacheDiag,
+            cacheRereadDiagnostic = cacheDiagLine,
         )
     }
 
