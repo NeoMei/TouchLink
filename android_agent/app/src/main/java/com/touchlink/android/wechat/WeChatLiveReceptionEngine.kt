@@ -1561,7 +1561,7 @@ class WeChatLiveReceptionEngine(
         val attachedProbe = mediaObs?.baselineProbe ?: ocrBlocks.firstNotNullOfOrNull { it.historyMediaBaselineProbe }
         val delivery = when {
             mediaObs != null -> MediaProbeEngineDelivery.ATTACHED_TO_ENGINE
-            attachedProbe != null -> MediaProbeEngineDelivery.OBS_NULL_MEAS_FAILED
+            attachedProbe?.stage == MediaProbeStage.INPUT_BAR_MEASURE -> MediaProbeEngineDelivery.OBS_NULL_MEAS_FAILED
             else -> MediaProbeEngineDelivery.DROPPED_OR_UNATTACHED
         }
         val baseProbe = attachedProbe ?: if (mediaObs != null) {

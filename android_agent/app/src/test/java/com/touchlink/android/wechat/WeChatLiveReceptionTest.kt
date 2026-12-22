@@ -7111,7 +7111,44 @@ class WeChatLiveReceptionTest {
             if (com.touchlink.android.BuildConfig.DEBUG) {
                 assertTrue(res.mediaBoundaryProbeDiag.contains("stage=ENGINE_BASELINE"))
                 assertTrue(res.mediaBoundaryProbeDiag.contains("reason=ENGINE_NO_MEDIA_OBS"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("cands=ZERO"))
+                assertTrue(res.mediaBoundaryProbeDiag.contains("input_bar=UNMEASURED"))
                 assertTrue(res.mediaBoundaryProbeDiag.contains("delivery=DROPPED_OR_UNATTACHED"))
+            }
+        }
+
+        // 10b. Observation dropped in transit after valid sampling (stage=NONE, VALID_1) -> DROPPED_OR_UNATTACHED
+        run {
+            val sampled = recognizeSyntheticChatFrame(baseBlocks, pixelReader = buildBasePixels())
+            assertNotNull(sampled.firstNotNullOfOrNull { it.historyMediaBoundaryObservation })
+            val droppedBlocks = sampled.map { it.copy(historyMediaBoundaryObservation = null) }
+            val res = runBaseline(droppedBlocks, buildBasePixels(), skipAttach = true)
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("stage=ENGINE_BASELINE"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("reason=ENGINE_NO_MEDIA_OBS"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("cands=VALID_1"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("delivery=DROPPED_OR_UNATTACHED"))
+                assertFalse(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("OBS_NULL_MEAS_FAILED"))
+            }
+        }
+
+        // 10c. Observation dropped in transit after candidate-rejected sampling (stage=MEDIA_OCR_OVERLAP) -> DROPPED_OR_UNATTACHED
+        run {
+            val mediaOverlapBlocks = baseBlocks + OcrLineBlock("图内误识别字", intArrayOf(210, 720, 380, 755), confidence = 0.95f)
+            val sampled = recognizeSyntheticChatFrame(mediaOverlapBlocks, pixelReader = buildBasePixels())
+            assertNotNull(sampled.firstNotNullOfOrNull { it.historyMediaBoundaryObservation })
+            val droppedBlocks = sampled.map { it.copy(historyMediaBoundaryObservation = null) }
+            val res = runBaseline(droppedBlocks, buildBasePixels(), skipAttach = true)
+            assertEquals(LiveReceptionStatus.IDLE, res.status)
+            assertSafeProbeFormat(res)
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("stage=MEDIA_OCR_OVERLAP"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("reason=MEDIA_OCR_OVERLAP"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("cands=COARSE_1_VALID_0"))
+                assertTrue(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("delivery=DROPPED_OR_UNATTACHED"))
+                assertFalse(res.mediaBoundaryProbeDiag, res.mediaBoundaryProbeDiag.contains("OBS_NULL_MEAS_FAILED"))
             }
         }
 
