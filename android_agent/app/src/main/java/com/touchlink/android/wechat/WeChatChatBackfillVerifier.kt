@@ -57,6 +57,7 @@ enum class MediaProbeRejectReason {
     AVATAR_OCR_EDGE_OVERSIZE,
     AVATAR_OCR_LARGE_BOX,
     AVATAR_OCR_SILHOUETTE_LARGE_BOX,
+    AVATAR_OCR_SILHOUETTE_LOW_TEXTURE,
     AVATAR_OCR_INTERNAL,
     AVATAR_OCR_RISK,
     AVATAR_OCR_MULTIPLE,
@@ -160,7 +161,53 @@ data class AvatarSilhouetteProof(
     val interiorDistinctClusterCount: Int = interiorColorClusterCount,
     val interiorNonDominantFgCount: Int = 0,
     val interiorOutsideOcrFgCount: Int = 0,
-)
+    val fullGridSampleCount: Int = 0,
+    val fullGridNonCanvasPct: Int = 0,
+    val fullGridMinQuadrantNonCanvasPct: Int = 0,
+    val fullGridActiveMultiToneQuadrants: Int = 0,
+    val fullGridClusterCount: Int = 0,
+    val fullGridSignificantClusterCount: Int = 0,
+    val fullGridDominantClusterPct: Int = 100,
+    val fullGridTopTwoClustersPct: Int = 100,
+    val fullGridOpponentColorSpan: Int = 0,
+    val fullGridFlatCount: Int = 100,
+    val fullGridSmoothLinearCount: Int = 0,
+    val fullGridNonLinearTextureCount: Int = 0,
+    val fullGridTextureClusterCount: Int = 0,
+    val fullGridTextureTopOnePct: Int = 100,
+    val fullGridTextureTopTwoPct: Int = 100,
+    val fullGridMaxPeriodicMatchPct: Int = 100,
+    val dominantDispersedProof: AvatarDominantDispersedTextureProof? = null,
+) {
+    internal fun hasBaseOversizeNaturalTextureFields(): Boolean =
+        fullGridSampleCount >= 144 &&
+            fullGridNonCanvasPct >= 75 &&
+            fullGridMinQuadrantNonCanvasPct >= 50 &&
+            fullGridActiveMultiToneQuadrants >= 3 &&
+            fullGridClusterCount >= 8 &&
+            fullGridSignificantClusterCount >= 5 &&
+            fullGridOpponentColorSpan >= 48 &&
+            fullGridFlatCount <= 20 &&
+            (fullGridFlatCount + fullGridSmoothLinearCount) <= 64 &&
+            fullGridNonLinearTextureCount >= 36 &&
+            fullGridTextureClusterCount >= 10 &&
+            (dominantDispersedProof == null ||
+                (!dominantDispersedProof.hasOverlayTextBannerOrFlatCard &&
+                    !dominantDispersedProof.hasAxisAlignedPeriodicPattern &&
+                    dominantDispersedProof.hasSmoothMacroTexture()))
+
+    internal fun hasOversizeNaturalTextureProofFields(): Boolean =
+        hasBaseOversizeNaturalTextureFields() &&
+            fullGridDominantClusterPct <= 42 &&
+            fullGridTopTwoClustersPct <= 65 &&
+            fullGridTextureTopOnePct <= 32 &&
+            fullGridTextureTopTwoPct <= 50 &&
+            fullGridMaxPeriodicMatchPct <= 68
+
+    internal fun hasAnyOversizeNaturalTextureProofFields(): Boolean =
+        hasOversizeNaturalTextureProofFields() ||
+            (dominantDispersedProof?.isValid(this) == true)
+}
 
 data class HistoryMediaBoundaryObservation(
     val status: HistoryMediaBoundaryStatus,
@@ -185,7 +232,7 @@ data class HistoryMediaBoundaryObservation(
     internal val ignoredAvatarTextureOcrTextHash: String = "",
     internal val avatarSilhouetteProof: AvatarSilhouetteProof? = null,
 ) {
-    internal fun hasValidRoundedAvatarSilhouetteProof(): Boolean {
+    private fun hasValidBaseRoundedSilhouetteGeometry(proof: AvatarSilhouetteProof): Boolean {
         if (status != HistoryMediaBoundaryStatus.UNIQUE_COMPLETE ||
             candidateCount != 1 ||
             !hasInputBarStructure ||
@@ -208,10 +255,6 @@ data class HistoryMediaBoundaryObservation(
         ) {
             return false
         }
-        if (avatarInnerSamples.take(36).distinct().size < 2) {
-            return false
-        }
-        val proof = avatarSilhouetteProof ?: return false
         val minSide = minOf(proof.avatarWidthPx, proof.avatarHeightPx)
         val maxSide = maxOf(proof.avatarWidthPx, proof.avatarHeightPx)
         if (minSide < 36 ||
@@ -222,10 +265,6 @@ data class HistoryMediaBoundaryObservation(
         ) {
             return false
         }
-        val hasMultiToneInterior = proof.interiorColorClusterCount >= 2 ||
-            (proof.interiorDistinctClusterCount >= 6 &&
-                proof.interiorOutsideOcrFgCount > 0 &&
-                proof.interiorNonDominantFgCount >= maxOf(6, proof.interiorOutsideOcrFgCount / 4))
         return proof.outerRingClean &&
             proof.minEdgeFgPct >= 75 &&
             proof.maxOuterCornerFgCount == 0 &&
@@ -233,12 +272,36 @@ data class HistoryMediaBoundaryObservation(
             proof.minInnerCornerFgPct in 35..85 &&
             proof.maxInnerCornerFgPct in 35..85 &&
             (proof.minInnerCornerFgPct - proof.maxMidCornerFgPct) >= 25 &&
-            (proof.maxInnerCornerFgPct - proof.minInnerCornerFgPct) <= 25 &&
-            proof.interiorNonCanvasPct >= 75 &&
+            (proof.maxInnerCornerFgPct - proof.minInnerCornerFgPct) <= 25
+    }
+
+    internal fun hasValidOutsideOcrRoundedAvatarSilhouetteProof(): Boolean {
+        val proof = avatarSilhouetteProof ?: return false
+        if (!hasValidBaseRoundedSilhouetteGeometry(proof)) return false
+        if (avatarInnerSamples.take(36).distinct().size < 2) return false
+        val hasMultiToneInterior = proof.interiorColorClusterCount >= 2 ||
+            (proof.interiorDistinctClusterCount >= 6 &&
+                proof.interiorOutsideOcrFgCount > 0 &&
+                proof.interiorNonDominantFgCount >= maxOf(6, proof.interiorOutsideOcrFgCount / 4))
+        return proof.interiorNonCanvasPct >= 75 &&
             proof.outsideOcrNonCanvasPct >= 70 &&
             hasMultiToneInterior &&
             (proof.interiorColorSpan >= 28 || proof.interiorLumaSpread >= 18)
     }
+
+    internal fun hasValidOversizeNaturalAvatarSilhouetteProof(): Boolean {
+        val proof = avatarSilhouetteProof ?: return false
+        if (!hasValidBaseRoundedSilhouetteGeometry(proof)) return false
+        val balancedOk = proof.hasOversizeNaturalTextureProofFields() &&
+            AvatarNaturalTextureAnalyzer.hasValidBalancedSamples(avatarInnerSamples)
+        if (balancedOk) return true
+        val dispersedProof = proof.dominantDispersedProof ?: return false
+        return dispersedProof.isValid(proof) &&
+            AvatarNaturalTextureAnalyzer.hasValidDominantDispersedSamples(avatarInnerSamples)
+    }
+
+    internal fun hasValidRoundedAvatarSilhouetteProof(): Boolean =
+        hasValidOutsideOcrRoundedAvatarSilhouetteProof() || hasValidOversizeNaturalAvatarSilhouetteProof()
 }
 
 data class OcrLineBlock(
@@ -827,6 +890,7 @@ object WeChatChatBackfillVerifier {
         EDGE_OVERSIZE,
         LARGE_BOX,
         SILHOUETTE_LARGE_BOX,
+        SILHOUETTE_LOW_TEXTURE,
         INTERNAL,
     }
 
@@ -910,6 +974,7 @@ object WeChatChatBackfillVerifier {
         blk: OcrLineBlock,
         avatarNorm: IntArray,
         allowSilhouetteEdgeTouch: Boolean = false,
+        allowOversizeNaturalTexture: Boolean = false,
     ): AvatarTextureOcrRejectKind {
         if (hasAvatarTextureRiskSignal(blk.text) ||
             (blk.secondaryText.isNotEmpty() && hasAvatarTextureRiskSignal(blk.secondaryText))
@@ -960,6 +1025,15 @@ object WeChatChatBackfillVerifier {
             obH * 100 > avH * 45 ||
             (obW * obH) * 100 > (avW * avH) * 25
         if (isOversize) {
+            // Oversize avatar OCR boxes MUST stay strictly within avatar norm bounds (no 1-norm rounding protrusion).
+            if (ob[0] < avL || ob[2] > avR || ob[1] < avT || ob[3] > avB) {
+                return AvatarTextureOcrRejectKind.CROSS_OUT
+            }
+            // Oversize natural-texture bypass is strictly limited to boxes covering nearly the full avatar on both axes.
+            val isNearFullAvatar = obW * 100 >= avW * 80 && obH * 100 >= avH * 80
+            if (allowOversizeNaturalTexture && isNearFullAvatar) {
+                return AvatarTextureOcrRejectKind.NONE
+            }
             return when {
                 allowSilhouetteEdgeTouch -> AvatarTextureOcrRejectKind.SILHOUETTE_LARGE_BOX
                 touchesInnerOrRoundingEdge -> AvatarTextureOcrRejectKind.EDGE_OVERSIZE

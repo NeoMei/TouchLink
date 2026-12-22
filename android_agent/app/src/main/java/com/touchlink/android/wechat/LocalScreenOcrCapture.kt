@@ -3134,9 +3134,24 @@ object LocalScreenOcrCapture {
                 continue // >= ~39% of 36 samples
             }
 
+            data class AvatarSilhouetteEvaluation(
+                val geometryOk: Boolean,
+                val outsideOcrTotal: Int,
+                val outsideOcrOk: Boolean,
+                val fullBoxNaturalOk: Boolean,
+                val proof: AvatarSilhouetteProof?,
+            )
+
             // Evaluate proportional rounded-avatar silhouette proof (independent of device resolution):
-            // clean outer ring + 4 continuous edges + 4 rounded corners + sufficient multi-tone interior info.
-            fun evaluateRoundedAvatarSilhouette(ocrPxBounds: IntArray?): AvatarSilhouetteProof? {
+            // clean outer ring + 4 continuous edges + 4 rounded corners + sufficient multi-tone / natural interior info.
+            fun evaluateRoundedAvatarSilhouette(ocrPxBounds: IntArray?): AvatarSilhouetteEvaluation {
+                val failEval = AvatarSilhouetteEvaluation(
+                    geometryOk = false,
+                    outsideOcrTotal = 0,
+                    outsideOcrOk = false,
+                    fullBoxNaturalOk = false,
+                    proof = null,
+                )
                 val minSide = minOf(aW, aH)
                 val maxSide = maxOf(aW, aH)
                 val gapPx = refinedLeft - aRight - 1
@@ -3147,7 +3162,7 @@ object LocalScreenOcrCapture {
                     topOffsetDiffPx > max(4, (aH * 10) / 100) ||
                     gapPx < max(8, widthPx / 100)
                 ) {
-                    return null
+                    return failEval
                 }
 
                 val ringPx = max(4, minOf(8, minSide / 16))
@@ -3156,7 +3171,7 @@ object LocalScreenOcrCapture {
                     aRight + ringPx >= refinedLeft - 1 ||
                     aBottom + ringPx >= heightPx - 2
                 ) {
-                    return null
+                    return failEval
                 }
 
                 var d1Total = 0
@@ -3172,7 +3187,7 @@ object LocalScreenOcrCapture {
                     if (!isCanvas(pixelReader(aRight + 1, y))) d1NonCanvas++
                 }
                 if (d1Total == 0 || d1NonCanvas * 10 > d1Total) {
-                    return null
+                    return failEval
                 }
 
                 var outerRingHits = 0
@@ -3185,7 +3200,7 @@ object LocalScreenOcrCapture {
                         if (!isCanvas(pixelReader(x, y))) {
                             outerRingHits++
                             if (outerRingHits > 1 || (hasPrevHit && abs(x - prevHitX) <= 2 && abs(y - prevHitY) <= 2)) {
-                                return null
+                                return failEval
                             }
                             hasPrevHit = true
                             prevHitX = x
@@ -3247,7 +3262,7 @@ object LocalScreenOcrCapture {
                     { i -> !isCanvas(pixelReader(aRight - 1, aTop + trimY + i)) },
                 )
                 if (topEdgePct < 0 || botEdgePct < 0 || leftEdgePct < 0 || rightEdgePct < 0) {
-                    return null
+                    return failEval
                 }
                 val minEdgeFgPct = minOf(topEdgePct, botEdgePct, leftEdgePct, rightEdgePct)
 
@@ -3273,18 +3288,18 @@ object LocalScreenOcrCapture {
                 val innerArea = cInner * cInner
                 for (c in 0 until 4) {
                     val outerFg = cornerFgCount(c, cOuter)
-                    if (outerFg > 0) return null
+                    if (outerFg > 0) return failEval
                     maxOuterCornerFgCount = maxOf(maxOuterCornerFgCount, outerFg)
                     val midPct = (cornerFgCount(c, cMid) * 100) / midArea
-                    if (midPct > 25) return null
+                    if (midPct > 25) return failEval
                     maxMidCornerFgPct = maxOf(maxMidCornerFgPct, midPct)
                     val innerPct = (cornerFgCount(c, cInner) * 100) / innerArea
-                    if (innerPct !in 35..85 || innerPct - midPct < 25) return null
+                    if (innerPct !in 35..85 || innerPct - midPct < 25) return failEval
                     minInnerCornerFgPct = minOf(minInnerCornerFgPct, innerPct)
                     maxInnerCornerFgPct = maxOf(maxInnerCornerFgPct, innerPct)
                 }
                 if (maxInnerCornerFgPct - minInnerCornerFgPct > 25) {
-                    return null
+                    return failEval
                 }
 
                 val insetPadX = max(4, aW / 12)
@@ -3365,16 +3380,26 @@ object LocalScreenOcrCapture {
                     (distinctClusters >= 6 && outFg > 0 && nonDominantFg >= maxOf(6, outFg / 4))
                 val colorSpan = if (outFg > 0) (maxR - minR) + (maxG - minG) + (maxB - minB) else 0
                 val lumaSpread = if (outFg > 0) maxLuma - minLuma else 0
-                if (interiorNonCanvasPct < 75 ||
-                    outTotal < 12 ||
-                    outsideOcrNonCanvasPct < 70 ||
-                    !hasMultiToneInterior ||
-                    (colorSpan < 28 && lumaSpread < 18)
-                ) {
-                    return null
-                }
+                val outsideOcrOk = interiorNonCanvasPct >= 75 &&
+                    outTotal >= 12 &&
+                    outsideOcrNonCanvasPct >= 70 &&
+                    hasMultiToneInterior &&
+                    (colorSpan >= 28 || lumaSpread >= 18)
 
-                return AvatarSilhouetteProof(
+                val fullAnalysis = AvatarNaturalTextureAnalyzer.analyzeFullGrid(
+                    aLeft = aLeft,
+                    aTop = aTop,
+                    aRight = aRight,
+                    aBottom = aBottom,
+                    inL = inL,
+                    inT = inT,
+                    inR = inR,
+                    inB = inB,
+                    isCanvas = ::isCanvas,
+                    pixelReader = pixelReader,
+                )
+
+                val proof = AvatarSilhouetteProof(
                     avatarWidthPx = aW,
                     avatarHeightPx = aH,
                     mediaHeightPx = mH,
@@ -3394,6 +3419,31 @@ object LocalScreenOcrCapture {
                     interiorDistinctClusterCount = distinctClusters,
                     interiorNonDominantFgCount = nonDominantFg,
                     interiorOutsideOcrFgCount = outFg,
+                    fullGridSampleCount = fullAnalysis.fullGridSampleCount,
+                    fullGridNonCanvasPct = fullAnalysis.fullGridNonCanvasPct,
+                    fullGridMinQuadrantNonCanvasPct = fullAnalysis.fullGridMinQuadrantNonCanvasPct,
+                    fullGridActiveMultiToneQuadrants = fullAnalysis.fullGridActiveMultiToneQuadrants,
+                    fullGridClusterCount = fullAnalysis.fullGridClusterCount,
+                    fullGridSignificantClusterCount = fullAnalysis.fullGridSignificantClusterCount,
+                    fullGridDominantClusterPct = fullAnalysis.fullGridDominantClusterPct,
+                    fullGridTopTwoClustersPct = fullAnalysis.fullGridTopTwoClustersPct,
+                    fullGridOpponentColorSpan = fullAnalysis.fullGridOpponentColorSpan,
+                    fullGridFlatCount = fullAnalysis.fullGridFlatCount,
+                    fullGridSmoothLinearCount = fullAnalysis.fullGridSmoothLinearCount,
+                    fullGridNonLinearTextureCount = fullAnalysis.fullGridNonLinearTextureCount,
+                    fullGridTextureClusterCount = fullAnalysis.fullGridTextureClusterCount,
+                    fullGridTextureTopOnePct = fullAnalysis.fullGridTextureTopOnePct,
+                    fullGridTextureTopTwoPct = fullAnalysis.fullGridTextureTopTwoPct,
+                    fullGridMaxPeriodicMatchPct = fullAnalysis.fullGridMaxPeriodicMatchPct,
+                    dominantDispersedProof = fullAnalysis.dominantDispersedProof,
+                )
+                val fullBoxNaturalOk = proof.hasAnyOversizeNaturalTextureProofFields()
+                return AvatarSilhouetteEvaluation(
+                    geometryOk = true,
+                    outsideOcrTotal = outTotal,
+                    outsideOcrOk = outsideOcrOk,
+                    fullBoxNaturalOk = fullBoxNaturalOk,
+                    proof = proof,
                 )
             }
 
@@ -3407,6 +3457,7 @@ object LocalScreenOcrCapture {
                 WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.EDGE_OVERSIZE -> MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE
                 WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.LARGE_BOX -> MediaProbeRejectReason.AVATAR_OCR_LARGE_BOX
                 WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.SILHOUETTE_LARGE_BOX -> MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LARGE_BOX
+                WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.SILHOUETTE_LOW_TEXTURE -> MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LOW_TEXTURE
                 WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.INTERNAL -> MediaProbeRejectReason.AVATAR_OCR_INTERNAL
                 WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE -> MediaProbeRejectReason.NONE
             }
@@ -3596,19 +3647,31 @@ object LocalScreenOcrCapture {
                 val obPxT = fromNormY(ob[1])
                 val obPxR = fromNormX(ob[2])
                 val obPxB = fromNormY(ob[3])
-                candidateSilhouetteProof = if (peeledDetachedSatellite) {
+                val silEval = if (peeledDetachedSatellite) {
                     null
                 } else {
                     evaluateRoundedAvatarSilhouette(intArrayOf(obPxL, obPxT, obPxR, obPxB))
                 }
-                val allowSilhouette = candidateSilhouetteProof != null
+                val allowSilhouette = silEval != null && silEval.geometryOk && silEval.outsideOcrOk
+                val allowOversizeNatural = silEval != null && silEval.geometryOk && silEval.fullBoxNaturalOk
+                candidateSilhouetteProof = if (allowSilhouette || allowOversizeNatural) silEval?.proof else null
                 val sharedReject = WeChatChatBackfillVerifier.classifyAvatarTextureOcrCandidate(
                     blk = blk,
                     avatarNorm = coreNorm,
                     allowSilhouetteEdgeTouch = allowSilhouette,
+                    allowOversizeNaturalTexture = allowOversizeNatural,
                 )
                 if (sharedReject != WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.NONE) {
-                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, mapAvatarOcrRejectReason(sharedReject))
+                    val mappedReason = if ((sharedReject == WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.EDGE_OVERSIZE ||
+                            sharedReject == WeChatChatBackfillVerifier.AvatarTextureOcrRejectKind.LARGE_BOX) &&
+                        silEval != null && silEval.geometryOk && !peeledDetachedSatellite &&
+                        !allowOversizeNatural && silEval.outsideOcrTotal < 12
+                    ) {
+                        MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LOW_TEXTURE
+                    } else {
+                        mapAvatarOcrRejectReason(sharedReject)
+                    }
+                    recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, mappedReason)
                     continue
                 }
 
@@ -3617,21 +3680,46 @@ object LocalScreenOcrCapture {
                 val isPxOversize = obPxW * 100 > coreW * 65 ||
                     obPxH * 100 > coreH * 50 ||
                     (obPxW * obPxH) * 100 > (coreW * coreH) * 28
-                if (!allowSilhouette) {
+                val isPxNearFullAvatar = obPxW * 100 >= coreW * 80 &&
+                    obPxH * 100 >= coreH * 80
+                if (isPxOversize) {
+                    val quantTolPxX = max(1, widthPx / 1000)
+                    val quantTolPxY = max(1, heightPx / 1000)
+                    if (ob[0] < coreNorm[0] || ob[2] > coreNorm[2] ||
+                        ob[1] < coreNorm[1] || ob[3] > coreNorm[3] ||
+                        obPxL < coreL - quantTolPxX ||
+                        obPxR > (coreR + 1) + quantTolPxX ||
+                        obPxT < coreT - quantTolPxY ||
+                        obPxB > (coreB + 1) + quantTolPxY
+                    ) {
+                        recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
+                        continue
+                    }
+                    if (!allowOversizeNatural || !isPxNearFullAvatar) {
+                        val minPxInsetX = max(2, coreW / 30)
+                        val minPxInsetY = max(2, coreH / 30)
+                        val pxTouchesEdge = obPxL < coreL + minPxInsetX ||
+                            obPxR > (coreR + 1) - minPxInsetX ||
+                            obPxT < coreT + minPxInsetY ||
+                            obPxB > (coreB + 1) - minPxInsetY
+                        val reason = when {
+                            allowSilhouette -> MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LARGE_BOX
+                            silEval != null && silEval.geometryOk && !peeledDetachedSatellite &&
+                                !allowOversizeNatural && silEval.outsideOcrTotal < 12 ->
+                                MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LOW_TEXTURE
+                            pxTouchesEdge -> MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE
+                            else -> MediaProbeRejectReason.AVATAR_OCR_LARGE_BOX
+                        }
+                        recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, reason)
+                        continue
+                    }
+                } else if (!allowSilhouette) {
                     val minPxInsetX = max(2, coreW / 30)
                     val minPxInsetY = max(2, coreH / 30)
                     val pxTouchesEdge = obPxL < coreL + minPxInsetX ||
                         obPxR > (coreR + 1) - minPxInsetX ||
                         obPxT < coreT + minPxInsetY ||
                         obPxB > (coreB + 1) - minPxInsetY
-                    if (isPxOversize) {
-                        recordCandidateReject(
-                            14,
-                            MediaProbeStage.AVATAR_OCR_OVERLAP,
-                            if (pxTouchesEdge) MediaProbeRejectReason.AVATAR_OCR_EDGE_OVERSIZE else MediaProbeRejectReason.AVATAR_OCR_LARGE_BOX,
-                        )
-                        continue
-                    }
                     if (pxTouchesEdge) {
                         recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_INNER_NO_SILHOUETTE)
                         continue
@@ -3645,10 +3733,6 @@ object LocalScreenOcrCapture {
                         obPxB > (coreB + 1) + roundTolPxY
                     ) {
                         recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_CROSS_OUT)
-                        continue
-                    }
-                    if (isPxOversize) {
-                        recordCandidateReject(14, MediaProbeStage.AVATAR_OCR_OVERLAP, MediaProbeRejectReason.AVATAR_OCR_SILHOUETTE_LARGE_BOX)
                         continue
                     }
                 }
@@ -3717,15 +3801,25 @@ object LocalScreenOcrCapture {
                         if (!isCanvas(pixelReader(px, py))) outsideOcrNonCanvas++
                     }
                 }
-                val minOutsidePct = if (allowSilhouette) 65 else 35
+                val minOutsidePct = if (allowSilhouette || allowOversizeNatural) 65 else 35
                 val minOutsideHits = if (allowSilhouette) 12 else 10
-                if (outsideOcrTotal == 0 || outsideOcrNonCanvas < max(minOutsideHits, (outsideOcrTotal * minOutsidePct) / 100)) {
+                val outsideFillFail = if (allowOversizeNatural) {
+                    outsideOcrTotal > 0 && outsideOcrNonCanvas * 100 < outsideOcrTotal * 65
+                } else {
+                    outsideOcrTotal == 0 || outsideOcrNonCanvas < max(minOutsideHits, (outsideOcrTotal * minOutsidePct) / 100)
+                }
+                if (outsideFillFail) {
                     recordCandidateReject(13, MediaProbeStage.AVATAR_STRUCTURE, MediaProbeRejectReason.AVATAR_ISOLATION_OR_FILL)
                     continue
                 }
                 avatarTextureOcrBlock = blk
             } else {
-                candidateSilhouetteProof = evaluateRoundedAvatarSilhouette(null)
+                val silEval = evaluateRoundedAvatarSilhouette(null)
+                candidateSilhouetteProof = if (silEval.geometryOk && (silEval.outsideOcrOk || silEval.fullBoxNaturalOk)) {
+                    silEval.proof
+                } else {
+                    null
+                }
             }
 
             validCandidates.add(
