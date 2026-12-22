@@ -1587,6 +1587,7 @@ class AgentForegroundService : Service() {
                     pkg = fgPkg,
                     windowTitle = winTitle,
                     windowId = winId,
+                    osWindowUserMatchPrimary = postCheck.osWindowUserMatchPrimary,
                     nowMs = evalNowMs,
                     visibleWindows = postCheck.visibleWindows,
                 )

@@ -132,6 +132,18 @@ class AgentAccessibilityService : AccessibilityService() {
                 (isFocused && WeChatInAppAccountDetector.isTrustedSystemProjectionConsentWindow(pkg = pkg, windowTitle = windowTitle))
         }
 
+        internal fun shouldIncludeUnconfirmedNonAppOcclusionForConsentInspection(
+            hasPendingConsentSnapshot: Boolean,
+            pkg: String,
+            isFocused: Boolean,
+            isActive: Boolean,
+        ): Boolean {
+            if (!hasPendingConsentSnapshot) return false
+            if (!isFocused && !isActive) return false
+            if (pkg.trim() == OWN_PACKAGE && !isFocused) return false
+            return true
+        }
+
         internal fun combinePreResultWindowProbeSamples(
             metasBefore: List<VisibleWindowMeta>,
             fgPkg: String,
@@ -1474,6 +1486,7 @@ class AgentAccessibilityService : AccessibilityService() {
         val rawMetas = ArrayList<RawWin>()
         var rootNonNullCount = 0
         var rootRefreshedCount = 0
+        val hasPendingConsent = WeChatIsolationController.engine.hasPendingOcrConsentSnapshotReadOnly()
         for (w in winList) {
             val rect = Rect()
             w.getBoundsInScreen(rect)
@@ -1514,7 +1527,7 @@ class AgentAccessibilityService : AccessibilityService() {
                         )
                     )
                 } else if (shouldIncludeNonAppSystemUiWindowForConsentInspection(
-                        hasPendingConsentSnapshot = WeChatIsolationController.engine.hasPendingOcrConsentSnapshotReadOnly(),
+                        hasPendingConsentSnapshot = hasPendingConsent,
                         pkg = rPkg,
                         windowId = winId,
                         windowTitle = title,
@@ -1533,6 +1546,26 @@ class AgentAccessibilityService : AccessibilityService() {
                             title = title,
                             winId = winId,
                             rootReadable = true,
+                        )
+                    )
+                } else if (shouldIncludeUnconfirmedNonAppOcclusionForConsentInspection(
+                        hasPendingConsentSnapshot = hasPendingConsent,
+                        pkg = rPkg,
+                        isFocused = w.isFocused,
+                        isActive = w.isActive,
+                    )
+                ) {
+                    rawMetas.add(
+                        RawWin(
+                            root = null,
+                            bounds = rect,
+                            layer = w.layer,
+                            focused = w.isFocused,
+                            active = w.isActive,
+                            pkg = rPkg,
+                            title = title,
+                            winId = winId,
+                            rootReadable = false,
                         )
                     )
                 }
