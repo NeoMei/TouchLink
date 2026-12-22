@@ -309,4 +309,76 @@ internal object WeChatUiGuidance {
             )
         }
     }
+
+    fun prepareRecoveryHint(errorCode: String): String = when (errorCode.trim()) {
+        "USER_INPUT_ACTIVE" -> "检测到键盘展开、输入框草稿或用户正在操作，已停止自动切换；请先处理草稿并收起键盘后重试"
+        "DIALOG_ACTIVE" -> "检测到微信弹窗未关闭，已停止自动切换；请先手动关闭弹窗后重试"
+        "CONSENT_DIALOG_ACTIVE", "CONTINUITY_VERIFICATION_ACTIVE" ->
+            "当前正在等待单应用授权或连续核验，已停止自动切换；请先完成或取消当前授权后再重试"
+        "CLONE_WINDOW_FORBIDDEN", "DUAL_APP_CHOOSER_ACTIVE" ->
+            "检测到分身微信或双开选择弹窗，已停止操作；请手动切回受管主微信单聊后重试"
+        "WECHAT_SOURCE_UNKNOWN" ->
+            "当前微信窗口来源不明确（存在多窗或不可读窗口），已停止操作；请单独保留主微信窗口后重试"
+        "A11Y_NODES_EMPTY" ->
+            "当前主微信页面无障碍节点不可读，已停止操作（未私自截屏或绕过授权）；请返回可读主微信页面或人工点「核验」"
+        "A11Y_DISABLED" ->
+            "无障碍服务未开启，已停止操作；请先开启无障碍服务并在主微信重新核验"
+        "SCREEN_LOCKED" ->
+            "屏幕已锁定或熄屏，已停止操作；请解锁屏幕后切回主微信重新核验"
+        "DEVICE_PAUSED" ->
+            "设备当前处于暂停状态，已停止自动切换；请先恢复设备接待后再试"
+        "LIVE_RECEPTION_STOPPED" ->
+            "实时接待已手动停止，已中止自动切换；如需恢复请回到主微信重新开启接待"
+        "LIVE_RECEPTION_NOT_ACTIVE" ->
+            "当前未处于实时接待中，已停止自动切换；请先在已核验主微信私聊开启接待"
+        "CONTROLLED_CHAT_REQUIRED" ->
+            "当前未停留在已核验的受控私聊或凭证已过期，已停止自动切换；请重新核验联系人后开启接待"
+        "NOT_IN_WECHAT" ->
+            "当前前台不是主微信窗口，已停止操作；请手动切回主微信后重试"
+        "NOT_IN_PRIVATE_CHAT" ->
+            "当前不在主微信单人私聊窗口，已停止自动切换；请先打开已核验单聊后重试"
+        "GROUP_CHAT_FORBIDDEN" ->
+            "检测到群聊页面，已停止操作；自动回切仅支持单人私聊，请手动切回目标客户单聊"
+        "WECHAT_PRIMARY_UNVERIFIED", "IN_APP_ACCOUNT_SWITCHED", "IN_APP_ACCOUNT_SWITCH_UI" ->
+            "主微信账号未核验或已切换，已停止操作；请切回绑定的主微信「我」页重新核验"
+        "WINDOW_CONTEXT_CHANGED" ->
+            "检测到微信窗口或页面上下文发生变化，已停止操作；请停留在主微信稳定页面后重试"
+        "PENDING_LIVE_UPLOAD" ->
+            "当前有待确认的实时消息正在上传，已暂停自动切换；请等待上传完成后重试"
+        "RETURN_TO_LIST_FAILED" ->
+            "未能从当前页面安全返回主微信会话列表（已停止防误退），请手动回到目标客户单聊并确认无草稿后重试"
+        "RETURN_TO_PRIVATE_CHAT_FAILED" ->
+            "未能安全返回目标客户单聊页面（已停止盲目返回），请手动点击「发消息」回到目标私聊后重试"
+        "AMBIGUOUS_CONTACT_NAME" ->
+            "列表或搜索结果存在重名联系人，无法唯一确认，已停止点击；请手动打开目标客户资料页核验微信号"
+        "CONTACT_NOT_FOUND", "SEARCH_ROW_NOT_FOUND", "SEARCH_ENTRY_NOT_FOUND",
+        "SEARCH_ENTRY_CLICK_FAILED", "SEARCH_INPUT_NOT_FOUND", "SEARCH_INPUT_FAILED",
+        "SEARCH_ROW_CLICK_FAILED" ->
+            "未能在主微信搜索并唯一定位目标客户，已停止操作；请手动搜索目标微信号并进入私聊后核验"
+        "CONTACT_TITLE_MISMATCH", "CHAT_TITLE_MISMATCH",
+        "CONTACT_PROFILE_TITLE_MISMATCH", "CONTACT_WECHAT_ID_MISMATCH" ->
+            "目标客户微信号或会话标题与任务要求不一致，已停止操作；请核对当前打开的客户对象"
+        "CONTACT_WECHAT_ID_LABEL_MISSING", "CONTACT_WECHAT_ID_INCOMPLETE",
+        "CONTACT_WECHAT_ID_UNOBSERVABLE", "CONTACT_DISPLAY_NAME_MISSING" ->
+            "联系人资料页未显示完整可核验微信号，已停止操作；请确认对方微信号完整可见后重试"
+        "CONTACT_IS_SELF_ACCOUNT" ->
+            "目标微信号不能为客服自身账号，已停止操作；请核对目标客户信息"
+        "PROFILE_ENTRY_NOT_FOUND", "PROFILE_ENTRY_CLICK_FAILED", "PROFILE_NAVIGATION_FAILED",
+        "PRIVATE_CHAT_ANCHOR_FAILED", "CONTACT_PROFILE_VERIFY_FAILED", "VERIFICATION_START_BLOCKED" ->
+            "未能安全进入或完成联系人资料页微信号核验，已停止操作；请手动打开目标客户资料页完成核验"
+        "SERVER_VERIFY_REJECTED", "STALE_CONTACT_VERIFICATION_ID", "SUBSCRIPTION_MISMATCH",
+        "BINDING_VERSION_MISMATCH", "VERIFIED_WECHAT_ID_MISMATCH", "BINDING_IDENTITY_MISMATCH",
+        "MANAGED_PROFILE_REQUIRED", "CONTACT_SESSION_INVALIDATED" ->
+            "服务端确认或实例绑定核验未通过，已停止操作；请检查绑定状态与网络后重新核验"
+        "WS_OFFLINE" ->
+            "服务端连接已断开，已停止操作；请恢复网络连接后重试"
+        "FOLLOW_CHECKPOINT_MISSING", "FOLLOW_CHECKPOINT_EXPIRED", "FOLLOW_TARGET_MISMATCH" ->
+            "连续跟进检查点缺失或已失效，已停止自动回切；请手动回到目标客户单聊重新核验"
+        "LIVE_RECEPTION_ENABLE_FAILED" ->
+            "未能恢复目标私聊实时接待，已停止操作；请确认停留在目标客户单聊底部后重试"
+        "BUSY", "PREPARE_TIMEOUT" ->
+            "当前已有私聊切换任务进行中或操作超时，请等待当前操作结束后重试"
+        else ->
+            "未能安全回到指定客户私聊，已停在当前安全状态；请手动回到目标客户单聊并确认无编辑后重试"
+    }
 }

@@ -94,6 +94,63 @@ object WeChatInAppAccountDetector {
         "WeChat",
     )
     private val TIME_HINT_REGEX = Regex("^(?:\\d{1,2}:\\d{2}|昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天])$")
+    internal val SEARCH_ALLOWED_SECTION_HEADERS = setOf("联系人", "Contacts")
+    internal val SEARCH_GROUP_SECTION_HEADERS = setOf("群聊", "Group Chats", "Groups")
+    internal val SEARCH_FORBIDDEN_SECTION_HEADERS = setOf(
+        "群聊",
+        "Group Chats",
+        "Groups",
+        "聊天记录",
+        "Chat History",
+        "公众号",
+        "Official Accounts",
+        "小程序",
+        "Mini Programs",
+        "视频号",
+        "Channels",
+        "朋友圈",
+        "Moments",
+        "搜一搜",
+        "Search",
+        "文章",
+        "Articles",
+        "文件",
+        "Files",
+        "收藏",
+        "Favorites",
+        "最常使用",
+        "Top Hits",
+        "更多搜索结果",
+        "More Results",
+        "其他结果",
+        "Other Results",
+        "更多联系人",
+        "更多聊天记录",
+        "功能",
+        "服务",
+        "音乐",
+        "表情",
+        "新闻",
+        "问答",
+        "看一看",
+        "微信豆",
+        "视频",
+        "直播",
+        "购物",
+        "游戏",
+    )
+    private val SEARCH_HEADER_PATTERN = Regex("^(?:更多|其他|相关).*|.*(?:搜索)?结果$")
+    private val SEARCH_CHAT_SPOOF_MARKER_REGEX = Regex("(?:相关聊天记录|聊天记录|包含\\s*[:：])")
+
+    internal data class StrictSearchRowMatch(
+        val titleNode: UiNodeSummary? = null,
+        val idNode: UiNodeSummary? = null,
+        val matchedName: String = "",
+        val matchedWechatId: String = "",
+        val ambiguous: Boolean = false,
+        val mismatchWechatId: String = "",
+        val blockedErrorCode: String = "",
+    )
 
     const val TOUCHLINK_APP_PACKAGE = "com.touchlink.android"
     const val ONE_SHOT_OCR_CONSENT_ACTIVITY = "com.touchlink.android.wechat.OneShotOcrConsentActivity"
@@ -202,11 +259,27 @@ object WeChatInAppAccountDetector {
     fun hasReadableUiNodes(nodes: List<UiNodeSummary>): Boolean =
         nodes.any { it.text.isNotBlank() || it.desc.isNotBlank() || it.hint.isNotBlank() }
 
-    fun isSearchScreenNodes(nodes: List<UiNodeSummary>): Boolean =
-        nodes.any { n ->
-            (n.flags.contains("editable") && n.bounds.size == 4 && n.bounds[1] <= 220) ||
-                n.text.trim() in setOf("联系人", "最常使用", "聊天记录")
+    internal fun isEditableUiNode(node: UiNodeSummary): Boolean =
+        node.flags.contains("editable") ||
+            node.cls.substringAfterLast('.').equals("EditText", ignoreCase = true)
+
+    internal fun findSearchEditNode(nodes: List<UiNodeSummary>): UiNodeSummary? =
+        nodes.firstOrNull { n ->
+            n.bounds.size == 4 &&
+                n.bounds[1] <= 220 &&
+                isEditableUiNode(n)
         }
+
+    fun isSearchScreenNodes(nodes: List<UiNodeSummary>): Boolean {
+        val hasBottomTabs = nodes.count { n ->
+            n.bounds.size == 4 &&
+                n.bounds[1] >= 860 &&
+                !isEditableUiNode(n) &&
+                (n.text.trim() in setOf("微信", "通讯录", "发现", "我") ||
+                    n.desc.trim() in setOf("微信", "通讯录", "发现", "我"))
+        } >= 2
+        return !hasBottomTabs && findSearchEditNode(nodes) != null
+    }
 
     fun hasNonHintEditableDraft(node: UiNodeSummary): Boolean {
         val isEditable = node.flags.contains("editable") ||
@@ -560,13 +633,62 @@ object WeChatInAppAccountDetector {
             return DuplicateContactResult(ambiguous = false, matchCount = 0, targetName = target)
         }
 
+        val nonContactContentHeaders = setOf(
+            "聊天记录",
+            "Chat History",
+            "公众号",
+            "Official Accounts",
+            "小程序",
+            "Mini Programs",
+            "视频号",
+            "Channels",
+            "朋友圈",
+            "Moments",
+            "搜一搜",
+            "文章",
+            "Articles",
+            "文件",
+            "Files",
+            "收藏",
+            "Favorites",
+            "更多搜索结果",
+            "More Results",
+            "其他结果",
+            "Other Results",
+            "更多聊天记录",
+        )
+        val isSearchScreen = isSearchScreenNodes(nodes)
+        val sectionHeaders = if (isSearchScreen) {
+            nodes.filter { h ->
+                h.bounds.size == 4 &&
+                    !isEditableUiNode(h) &&
+                    h.bounds[1] in 120..899 &&
+                    nodeDisplayLabel(h).let { lbl ->
+                        lbl in SEARCH_ALLOWED_SECTION_HEADERS ||
+                            lbl in SEARCH_FORBIDDEN_SECTION_HEADERS ||
+                            SEARCH_HEADER_PATTERN.matches(lbl)
+                    }
+            }
+        } else {
+            emptyList()
+        }
+
         val rowCentersY = mutableListOf<Int>()
         for (n in nodes) {
             if (n.flags.contains("editable")) continue
-            if (n.bounds[1] <= 140 || n.bounds[3] >= 930) continue
+            if (n.bounds.size != 4 || n.bounds[1] <= 140 || n.bounds[3] >= 930) continue
             val t = n.text.trim()
             val d = n.desc.trim()
             if (t == target || d == target) {
+                if (isSearchScreen && sectionHeaders.isNotEmpty()) {
+                    val nearestHeader = sectionHeaders
+                        .filter { it.bounds[3] <= n.bounds[1] + 6 }
+                        .maxByOrNull { it.bounds[3] }
+                    val headerLabel = nearestHeader?.let { nodeDisplayLabel(it) }.orEmpty()
+                    if (headerLabel in nonContactContentHeaders || SEARCH_HEADER_PATTERN.matches(headerLabel)) {
+                        continue
+                    }
+                }
                 val cy = (n.bounds[1] + n.bounds[3]) / 2
                 if (rowCentersY.none { abs(it - cy) <= 22 }) {
                     rowCentersY.add(cy)
@@ -888,65 +1010,235 @@ object WeChatInAppAccountDetector {
         )
     }
 
-    fun detectSearchResultForWechatId(
-        nodes: List<UiNodeSummary>,
-        expectedWechatId: String,
-    ): SearchContactMatchResult {
-        val targetId = expectedWechatId.trim()
-        if (targetId.isEmpty() || nodes.isEmpty()) {
-            return SearchContactMatchResult()
-        }
-        val isSearchScreen = nodes.any { n ->
-            (n.flags.contains("editable") && n.bounds.size == 4 && n.bounds[1] <= 180) ||
-                n.text.trim() in setOf("联系人", "最常使用", "聊天记录", "通讯录")
-        }
-        if (!isSearchScreen) {
-            return SearchContactMatchResult()
+    private fun nodeDisplayLabel(node: UiNodeSummary): String =
+        node.text.trim().ifEmpty { node.desc.trim() }
+
+    private fun isSearchTitleCandidateCompatible(
+        titleNode: UiNodeSummary,
+        idNode: UiNodeSummary,
+    ): Boolean {
+        if (titleNode === idNode || titleNode.bounds.size != 4 || idNode.bounds.size != 4) return false
+        if (isEditableUiNode(titleNode)) return false
+        if (titleNode.cls.contains("Image", ignoreCase = true) && titleNode.text.isBlank()) return false
+        val rawTitle = nodeDisplayLabel(titleNode)
+        if (rawTitle.isEmpty()) return false
+        if (titleNode.text.isBlank() && rawTitle.endsWith("头像")) return false
+        if (WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(rawTitle) != null) return false
+        if (rawTitle in SEARCH_ALLOWED_SECTION_HEADERS ||
+            rawTitle in SEARCH_FORBIDDEN_SECTION_HEADERS ||
+            SEARCH_HEADER_PATTERN.matches(rawTitle) ||
+            TIME_HINT_REGEX.matches(rawTitle) ||
+            SEARCH_CHAT_SPOOF_MARKER_REGEX.containsMatchIn(rawTitle)
+        ) {
+            return false
         }
 
-        val matchedCentersY = mutableListOf<Int>()
+        val tCy = (titleNode.bounds[1] + titleNode.bounds[3]) / 2
+        val idCy = (idNode.bounds[1] + idNode.bounds[3]) / 2
+        val stackedSameRow = titleNode.bounds[1] <= idNode.bounds[1] &&
+            tCy < idCy &&
+            (idNode.bounds[1] - titleNode.bounds[3]) in -12..55 &&
+            (idCy - tCy) in 10..95 &&
+            minOf(titleNode.bounds[2], idNode.bounds[2]) > maxOf(titleNode.bounds[0], idNode.bounds[0]) &&
+            abs(titleNode.bounds[0] - idNode.bounds[0]) <= 120
+        val inlineSameRow = abs(tCy - idCy) <= 18 &&
+            titleNode.bounds[2] <= idNode.bounds[0] + 24 &&
+            (idNode.bounds[0] - titleNode.bounds[2]) in -24..120
+        return stackedSameRow || inlineSameRow
+    }
+
+    private fun hasInterveningOrChatSpoofNodeInRow(
+        nodes: List<UiNodeSummary>,
+        titleNode: UiNodeSummary,
+        idNode: UiNodeSummary,
+    ): Boolean {
+        val rowTop = minOf(titleNode.bounds[1], idNode.bounds[1])
+        val rowBottom = maxOf(titleNode.bounds[3], idNode.bounds[3])
+        for (n in nodes) {
+            if (n === titleNode || n === idNode || n.bounds.size != 4 || isEditableUiNode(n)) continue
+            val label = nodeDisplayLabel(n)
+            if (label.isEmpty()) continue
+            if (n.cls.contains("Image", ignoreCase = true) && n.text.isBlank()) continue
+            val cy = (n.bounds[1] + n.bounds[3]) / 2
+            if (cy in (rowTop - 6)..(rowBottom + 6)) {
+                if (label in SEARCH_ALLOWED_SECTION_HEADERS ||
+                    label in SEARCH_FORBIDDEN_SECTION_HEADERS ||
+                    SEARCH_HEADER_PATTERN.matches(label) ||
+                    WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(label) != null ||
+                    SEARCH_CHAT_SPOOF_MARKER_REGEX.containsMatchIn(label) ||
+                    TIME_HINT_REGEX.matches(label)
+                ) {
+                    return true
+                }
+                if (cy in (titleNode.bounds[3] - 4)..(idNode.bounds[1] + 4)) {
+                    return true
+                }
+            }
+            if (n.bounds[1] in idNode.bounds[3]..(idNode.bounds[3] + 55) &&
+                label !in SEARCH_FORBIDDEN_SECTION_HEADERS &&
+                label !in SEARCH_ALLOWED_SECTION_HEADERS &&
+                !SEARCH_HEADER_PATTERN.matches(label) &&
+                minOf(n.bounds[2], idNode.bounds[2]) > maxOf(n.bounds[0], idNode.bounds[0]) &&
+                abs(n.bounds[0] - idNode.bounds[0]) <= 120 &&
+                SEARCH_CHAT_SPOOF_MARKER_REGEX.containsMatchIn(label)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun validateExplicitContactsSection(
+        nodes: List<UiNodeSummary>,
+        searchFloorY: Int,
+        titleNode: UiNodeSummary,
+        idNode: UiNodeSummary,
+    ): String {
+        val rowTopY = minOf(titleNode.bounds[1], idNode.bounds[1])
+        val headerCandidates = nodes.filter { n ->
+            if (n.bounds.size != 4 || isEditableUiNode(n)) return@filter false
+            if (n.bounds[1] < searchFloorY - 5 || n.bounds[3] > rowTopY + 6) return@filter false
+            nodeDisplayLabel(n) in SEARCH_ALLOWED_SECTION_HEADERS
+        }
+        val nearestGroupHeader = nodes
+            .filter { n ->
+                n.bounds.size == 4 &&
+                    !isEditableUiNode(n) &&
+                    n.bounds[1] >= searchFloorY - 5 &&
+                    n.bounds[3] <= rowTopY + 6 &&
+                    nodeDisplayLabel(n) in SEARCH_GROUP_SECTION_HEADERS
+            }
+            .maxByOrNull { it.bounds[3] }
+        val allowedHeader = headerCandidates.maxByOrNull { it.bounds[3] }
+        if (allowedHeader == null) {
+            return if (nearestGroupHeader != null) "GROUP_CHAT_FORBIDDEN" else "SEARCH_ROW_NOT_FOUND"
+        }
+        if (nearestGroupHeader != null && nearestGroupHeader.bounds[3] > allowedHeader.bounds[3]) {
+            return "GROUP_CHAT_FORBIDDEN"
+        }
+
+        val betweenNodes = nodes.filter { n ->
+            n !== allowedHeader &&
+                n !== titleNode &&
+                n !== idNode &&
+                n.bounds.size == 4 &&
+                !isEditableUiNode(n) &&
+                n.bounds[1] >= allowedHeader.bounds[3] - 6 &&
+                n.bounds[3] <= rowTopY + 6
+        }
+        for (n in betweenNodes) {
+            val label = nodeDisplayLabel(n)
+            if (label.isEmpty()) continue
+            if (n.cls.contains("Image", ignoreCase = true) && n.text.isBlank()) continue
+            if (label in SEARCH_GROUP_SECTION_HEADERS) return "GROUP_CHAT_FORBIDDEN"
+            if (label in SEARCH_FORBIDDEN_SECTION_HEADERS || SEARCH_HEADER_PATTERN.matches(label)) {
+                return "SEARCH_ROW_NOT_FOUND"
+            }
+            if (WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(label) != null) continue
+            val pairedWechatIdBelow = nodes.any { other ->
+                other !== n &&
+                    other.bounds.size == 4 &&
+                    !isEditableUiNode(other) &&
+                    other.bounds[3] <= rowTopY + 6 &&
+                    WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(nodeDisplayLabel(other)) != null &&
+                    isSearchTitleCandidateCompatible(n, other)
+            }
+            if (pairedWechatIdBelow) continue
+            val looksLikeContactRowItem = n.flags.contains("clickable") &&
+                n.bounds[0] > allowedHeader.bounds[0] + 40 &&
+                n.bounds[0] >= titleNode.bounds[0] - 30
+            if (!looksLikeContactRowItem) {
+                return "SEARCH_ROW_NOT_FOUND"
+            }
+        }
+        return ""
+    }
+
+    internal fun resolveStrictContactSearchRow(
+        nodes: List<UiNodeSummary>,
+        expectedWechatId: String,
+    ): StrictSearchRowMatch {
+        val targetId = expectedWechatId.trim()
+        if (targetId.isEmpty() || nodes.isEmpty() || !isSearchScreenNodes(nodes)) {
+            return StrictSearchRowMatch()
+        }
+        val searchEdit = findSearchEditNode(nodes)
+        val searchFloorY = maxOf(120, searchEdit?.bounds?.getOrNull(3) ?: 140)
+        val matchedIdNodes = mutableListOf<UiNodeSummary>()
         var mismatchId = ""
         for (n in nodes) {
-            if (n.bounds.size != 4 || n.flags.contains("editable")) continue
-            if (n.bounds[1] <= 140 || n.bounds[3] >= 900) continue
-            val candidate = n.text.trim().ifEmpty { n.desc.trim() }
+            if (n.bounds.size != 4 || isEditableUiNode(n)) continue
+            if (n.bounds[1] < searchFloorY || n.bounds[3] >= 900) continue
+            val candidate = nodeDisplayLabel(n)
             if (candidate.isEmpty()) continue
             val m = WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(candidate) ?: continue
             val foundId = m.groupValues[1].trim()
             if (foundId == targetId) {
                 val cy = (n.bounds[1] + n.bounds[3]) / 2
-                if (matchedCentersY.none { abs(it - cy) <= 30 }) {
-                    matchedCentersY.add(cy)
+                if (matchedIdNodes.none { abs((it.bounds[1] + it.bounds[3]) / 2 - cy) <= 22 }) {
+                    matchedIdNodes.add(n)
                 }
             } else if (isValidFullWechatId(foundId)) {
                 mismatchId = foundId
             }
         }
 
-        if (matchedCentersY.size > 1) {
+        if (matchedIdNodes.size > 1) {
+            return StrictSearchRowMatch(ambiguous = true, blockedErrorCode = "AMBIGUOUS_CONTACT_NAME")
+        }
+        val idNode = matchedIdNodes.singleOrNull()
+            ?: return StrictSearchRowMatch(mismatchWechatId = mismatchId)
+
+        val titleCandidates = nodes.filter { n ->
+            n.bounds.size == 4 &&
+                n.bounds[1] >= searchFloorY &&
+                n.bounds[3] < 900 &&
+                isSearchTitleCandidateCompatible(n, idNode)
+        }
+        if (titleCandidates.isEmpty()) {
+            return StrictSearchRowMatch(blockedErrorCode = "SEARCH_ROW_NOT_FOUND")
+        }
+        val distinctTitleYs = mutableListOf<Int>()
+        for (c in titleCandidates) {
+            val cy = (c.bounds[1] + c.bounds[3]) / 2
+            if (distinctTitleYs.none { abs(it - cy) <= 22 }) {
+                distinctTitleYs.add(cy)
+            }
+        }
+        if (distinctTitleYs.size > 1) {
+            return StrictSearchRowMatch(ambiguous = true, blockedErrorCode = "AMBIGUOUS_CONTACT_NAME")
+        }
+        val titleNode = titleCandidates.firstOrNull { it.flags.contains("clickable") } ?: titleCandidates.first()
+        if (hasInterveningOrChatSpoofNodeInRow(nodes, titleNode, idNode)) {
+            return StrictSearchRowMatch(blockedErrorCode = "SEARCH_ROW_NOT_FOUND")
+        }
+        val sectionErr = validateExplicitContactsSection(nodes, searchFloorY, titleNode, idNode)
+        if (sectionErr.isNotEmpty()) {
+            return StrictSearchRowMatch(blockedErrorCode = sectionErr)
+        }
+        return StrictSearchRowMatch(
+            titleNode = titleNode,
+            idNode = idNode,
+            matchedName = nodeDisplayLabel(titleNode),
+            matchedWechatId = targetId,
+        )
+    }
+
+    fun detectSearchResultForWechatId(
+        nodes: List<UiNodeSummary>,
+        expectedWechatId: String,
+    ): SearchContactMatchResult {
+        val strict = resolveStrictContactSearchRow(nodes, expectedWechatId)
+        if (strict.ambiguous) {
             return SearchContactMatchResult(ambiguous = true)
         }
-        if (matchedCentersY.size == 1) {
-            val cy = matchedCentersY.first()
-            val rowTitle = nodes
-                .filter { n ->
-                    n.bounds.size == 4 &&
-                        !n.flags.contains("editable") &&
-                        n.bounds[1] > 140 && n.bounds[3] < 900 &&
-                        abs((n.bounds[1] + n.bounds[3]) / 2 - cy) <= 95 &&
-                        WECHAT_ID_LABEL_PREFIX_REGEX.matchEntire(n.text.trim()) == null &&
-                        n.text.trim() !in setOf("联系人", "最常使用", "聊天记录", "通讯录")
-                }
-                .minByOrNull { it.bounds[1] }
-                ?.text
-                ?.trim()
-                .orEmpty()
+        if (strict.titleNode != null && strict.idNode != null && strict.matchedWechatId.isNotEmpty()) {
             return SearchContactMatchResult(
-                matchedName = rowTitle,
-                matchedWechatId = targetId,
+                matchedName = strict.matchedName,
+                matchedWechatId = strict.matchedWechatId,
                 ambiguous = false,
             )
         }
-        return SearchContactMatchResult(mismatchWechatId = mismatchId)
+        return SearchContactMatchResult(mismatchWechatId = strict.mismatchWechatId)
     }
 }
