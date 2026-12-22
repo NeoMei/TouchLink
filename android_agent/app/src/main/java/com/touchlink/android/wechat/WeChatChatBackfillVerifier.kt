@@ -139,7 +139,25 @@ data class TrailingHistoryRowObservation(
     val samples: IntArray,
     val meanLumaDiffFromCanvas: Int,
     val strokeDensityPct: Int,
-)
+    val canonicalTextHash: String = "",
+) {
+    constructor(
+        boundsPx: IntArray,
+        boundsNorm: IntArray,
+        textHash: String,
+        samples: IntArray,
+        meanLumaDiffFromCanvas: Int,
+        strokeDensityPct: Int,
+    ) : this(
+        boundsPx = boundsPx,
+        boundsNorm = boundsNorm,
+        textHash = textHash,
+        samples = samples,
+        meanLumaDiffFromCanvas = meanLumaDiffFromCanvas,
+        strokeDensityPct = strokeDensityPct,
+        canonicalTextHash = "",
+    )
+}
 
 data class AvatarSilhouetteProof(
     val avatarWidthPx: Int,
@@ -1144,6 +1162,80 @@ object WeChatChatBackfillVerifier {
         val clean = rawText.trim().replace(Regex("\\s+"), " ")
         val digest = MessageDigest.getInstance("SHA-256").digest(clean.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    internal fun sha256CompactTextForMediaBoundary(rawText: String): String =
+        sha256TextForMediaBoundary(stripInvisibleAndWhitespaceForAvatarTextureCheck(rawText))
+
+    private fun orderedCommonSubsequenceLength(a: String, b: String): Int {
+        if (a.isEmpty() || b.isEmpty()) return 0
+        val dp = IntArray(b.length + 1)
+        for (i in a.indices) {
+            var prevDiag = 0
+            val ca = a[i]
+            for (j in b.indices) {
+                val temp = dp[j + 1]
+                dp[j + 1] = if (ca == b[j]) {
+                    prevDiag + 1
+                } else {
+                    maxOf(dp[j + 1], dp[j])
+                }
+                prevDiag = temp
+            }
+        }
+        return dp[b.length]
+    }
+
+    private fun hasDisallowedTrailingHintPrimaryPunctuation(rawText: String): Boolean =
+        rawText.any { ch ->
+            ch == '?' || ch == '？' || ch == '!' || ch == '！' ||
+                ch == ':' || ch == '：' || ch == '[' || ch == ']' ||
+                ch == '【' || ch == '】' || ch == '"' || ch == '“' || ch == '”'
+        }
+
+    internal fun resolveCorroboratedTrailingImageHintText(
+        blk: OcrLineBlock,
+        exactRowProbe: LocalScreenOcrCapture.SecondaryLineResult? = null,
+    ): String? {
+        if (isRiskSignalTextForMediaBypass(blk.text)) return null
+        if (blk.secondaryText.isNotEmpty() && isRiskSignalTextForMediaBypass(blk.secondaryText)) return null
+        if (exactRowProbe != null && exactRowProbe.text.isNotEmpty() && isRiskSignalTextForMediaBypass(exactRowProbe.text)) {
+            return null
+        }
+        if (hasCorroboratedTextConfidence(blk)) {
+            return blk.text.trim()
+        }
+        if (!isEligibleForSecondPass(blk.confidence)) {
+            return null
+        }
+        val pCompact = stripInvisibleAndWhitespaceForAvatarTextureCheck(blk.text)
+        val candidates = ArrayList<Pair<String, Float>>(2)
+        if (hasValidHighConfidence(blk.secondaryConfidence) && blk.secondaryText.isNotBlank()) {
+            candidates.add(blk.secondaryText.trim() to blk.secondaryConfidence)
+        }
+        if (exactRowProbe != null && hasValidHighConfidence(exactRowProbe.confidence) && exactRowProbe.text.isNotBlank()) {
+            candidates.add(exactRowProbe.text.trim() to exactRowProbe.confidence)
+        }
+        for ((secText, secConf) in candidates) {
+            if ('\n' in secText || '\r' in secText) continue
+            if (isRiskSignalTextForMediaBypass(secText)) return null
+            val sCompact = stripInvisibleAndWhitespaceForAvatarTextureCheck(secText)
+            if (sCompact.isEmpty()) continue
+            if (pCompact.isNotEmpty() && pCompact == sCompact) {
+                return secText
+            }
+            if (secConf >= 0.85f &&
+                isTrailingImageHintTextForMediaBoundary(secText) &&
+                pCompact.length in 2..28 &&
+                !hasDisallowedTrailingHintPrimaryPunctuation(blk.text)
+            ) {
+                val minOverlap = maxOf(3, (sCompact.length + 1) / 2)
+                if (orderedCommonSubsequenceLength(pCompact, sCompact) >= minOverlap) {
+                    return secText
+                }
+            }
+        }
+        return null
     }
 
     internal fun looksLikeChatScreenForMediaSampling(blocks: List<OcrLineBlock>): Boolean {

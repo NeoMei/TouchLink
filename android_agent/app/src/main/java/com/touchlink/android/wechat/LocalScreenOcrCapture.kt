@@ -61,7 +61,7 @@ object LocalScreenOcrCapture {
 
     internal const val PIXEL_FORMAT_RGBA_8888 = 1
     internal const val MAX_FRAME_PIXELS = 67_108_864L
-    internal const val DEFAULT_SECOND_PASS_TIMEOUT_MS = 1500L
+    internal const val DEFAULT_SECOND_PASS_TIMEOUT_MS = 2400L
     internal const val COLD_SECOND_PASS_INIT_TIMEOUT_MS = 3000L
     private const val LOG_TAG = "TouchLinkOcr"
 
@@ -182,7 +182,11 @@ object LocalScreenOcrCapture {
         block: OcrLineBlock,
         prioritizeIdentity: Boolean,
     ): Int {
-        if (!prioritizeIdentity) return 0
+        if (!prioritizeIdentity) {
+            val b = block.boundsNorm
+            if (b.size != 4) return 2
+            return if (b[1] <= 160 || b[1] >= 650) 0 else 1
+        }
         val txt = block.text.trim()
         if (block.boundsNorm.size == 4 && block.boundsNorm[1] <= 560 && (
                 txt.contains("微信号") ||
@@ -1625,6 +1629,27 @@ object LocalScreenOcrCapture {
                     pixelReader = pixelReader,
                     precomputedInputBar = preBar,
                 )
+                val trailingExactUsed = AtomicBoolean(false)
+                val trailingExactReader: ((IntArray) -> SecondaryLineResult?)? = if (secondPassFactory == null) {
+                    null
+                } else {
+                    { probeBounds ->
+                        if (!callerCtx.isActive || !trailingExactUsed.compareAndSet(false, true)) {
+                            null
+                        } else {
+                            runBoundedSingleExactProbe(
+                                boundsNorm = probeBounds,
+                                widthPx = widthPx,
+                                heightPx = heightPx,
+                                pixelReader = pixelReader,
+                                verifierFactory = { secondPassFactory.invoke() },
+                                bitmapLease = bitmapLease,
+                                timeoutMs = 800L,
+                                isCancelled = { !callerCtx.isActive },
+                            )
+                        }
+                    }
+                }
                 attachHistoryMediaBoundaryObservation(
                     blocks = bubbleSegmented,
                     widthPx = widthPx,
@@ -1632,6 +1657,7 @@ object LocalScreenOcrCapture {
                     pixelReader = pixelReader,
                     isCancelled = { !callerCtx.isActive },
                     precomputedInputBar = preBar,
+                    trailingRowExactReader = trailingExactReader,
                 )
             }
             if (meRowReader == null) segmented else WeChatChatBackfillVerifier.recheckMeId(segmented, meRowReader)
@@ -2503,6 +2529,117 @@ object LocalScreenOcrCapture {
         )
     }
 
+    private fun runBoundedSingleExactProbe(
+        boundsNorm: IntArray,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        verifierFactory: () -> SecondaryLineVerifier?,
+        bitmapLease: RefCountedResource?,
+        timeoutMs: Long = 800L,
+        isCancelled: () -> Boolean = { false },
+    ): SecondaryLineResult? {
+        if (isCancelled() || boundsNorm.size != 4 || widthPx <= 0 || heightPx <= 0) return null
+        if (!secondPassInFlight.compareAndSet(false, true)) return null
+        val retained = if (bitmapLease != null) {
+            if (!bitmapLease.tryRetain()) {
+                secondPassInFlight.set(false)
+                return null
+            }
+            true
+        } else {
+            false
+        }
+        val aborted = AtomicBoolean(false)
+        val activeRef = AtomicReference<SecondaryLineVerifier?>(null)
+        val doneLatch = java.util.concurrent.CountDownLatch(1)
+        val resultRef = AtomicReference<SecondaryLineResult?>(null)
+        fun abortProbe() {
+            val active = synchronized(activeRef) {
+                aborted.set(true)
+                activeRef.get()
+            }
+            active?.let { runCatching { it.cancel() } }
+        }
+        val timerHandle = runCatching {
+            secondPassTimer.schedule(
+                {
+                    abortProbe()
+                    doneLatch.countDown()
+                },
+                timeoutMs.coerceAtLeast(1L),
+                TimeUnit.MILLISECONDS,
+            )
+        }.getOrNull()
+        if (timerHandle == null) {
+            if (retained) bitmapLease?.release()
+            secondPassInFlight.set(false)
+            return null
+        }
+        try {
+            secondPassExecutor.execute {
+                var opened: SecondaryLineVerifier? = null
+                try {
+                    if (!aborted.get() && !isCancelled()) {
+                        opened = runCatching { verifierFactory() }.getOrNull()
+                        if (opened != null) {
+                            val canRun = synchronized(activeRef) {
+                                if (aborted.get() || isCancelled()) {
+                                    false
+                                } else {
+                                    activeRef.set(opened)
+                                    true
+                                }
+                            }
+                            if (canRun) {
+                                val sec = runCatching {
+                                    opened.recognizeLineExact(widthPx, heightPx, pixelReader, boundsNorm)
+                                }.getOrNull()
+                                if (!aborted.get() && !isCancelled() && sec != null) {
+                                    resultRef.set(
+                                        SecondaryLineResult(
+                                            text = sec.text.trim(),
+                                            confidence = sanitizeOcrConfidence(sec.confidence),
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    synchronized(activeRef) { activeRef.set(null) }
+                    runCatching { opened?.close() }
+                    if (retained) bitmapLease?.release()
+                    secondPassInFlight.set(false)
+                    timerHandle.cancel(false)
+                    doneLatch.countDown()
+                }
+            }
+        } catch (_: Throwable) {
+            timerHandle.cancel(false)
+            if (retained) bitmapLease?.release()
+            secondPassInFlight.set(false)
+            return null
+        }
+        val waitDeadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L) + 50L)
+        while (doneLatch.count > 0L) {
+            if (isCancelled() || System.nanoTime() >= waitDeadlineNs) {
+                abortProbe()
+                timerHandle.cancel(false)
+                return null
+            }
+            try {
+                if (doneLatch.await(25L, TimeUnit.MILLISECONDS)) break
+            } catch (_: InterruptedException) {
+                abortProbe()
+                timerHandle.cancel(false)
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return if (aborted.get() || isCancelled()) null else resultRef.get()
+    }
+
     internal fun attachHistoryMediaBoundaryObservation(
         blocks: List<OcrLineBlock>,
         widthPx: Int,
@@ -2510,6 +2647,7 @@ object LocalScreenOcrCapture {
         pixelReader: (px: Int, py: Int) -> Int,
         isCancelled: () -> Boolean = { false },
         precomputedInputBar: BottomInputBarMeasurement? = null,
+        trailingRowExactReader: ((IntArray) -> SecondaryLineResult?)? = null,
     ): List<OcrLineBlock> {
         if (blocks.isEmpty()) return blocks
         val (obs, probe) = detectHistoryMediaBoundaryObservationWithProbe(
@@ -2519,6 +2657,7 @@ object LocalScreenOcrCapture {
             pixelReader = pixelReader,
             isCancelled = isCancelled,
             precomputedInputBar = precomputedInputBar,
+            trailingRowExactReader = trailingRowExactReader,
         )
         val out = blocks.toMutableList()
         out[0] = out[0].copy(
@@ -2542,6 +2681,7 @@ object LocalScreenOcrCapture {
         pixelReader = pixelReader,
         isCancelled = isCancelled,
         precomputedInputBar = precomputedInputBar,
+        trailingRowExactReader = null,
     ).first
 
     internal fun detectHistoryMediaBoundaryObservationWithProbe(
@@ -2551,6 +2691,7 @@ object LocalScreenOcrCapture {
         pixelReader: (px: Int, py: Int) -> Int,
         isCancelled: () -> Boolean = { false },
         precomputedInputBar: BottomInputBarMeasurement? = null,
+        trailingRowExactReader: ((IntArray) -> SecondaryLineResult?)? = null,
     ): Pair<HistoryMediaBoundaryObservation?, HistoryMediaBaselineProbe> {
         val aspectBucket = classifyFrameAspectBucket(widthPx, heightPx)
         if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) {
@@ -4868,16 +5009,53 @@ object LocalScreenOcrCapture {
                     rejectReasonCode = "TRAILING_MULTI_OR_AMBIGUOUS"
                     return null
                 }
-                if (WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.text)) {
+                if (WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.text) ||
+                    (blk.secondaryText.isNotEmpty() && WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.secondaryText))
+                ) {
                     rejectReasonCode = "TRAILING_RISK_TEXT"
                     return null
                 }
-                if (!WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(blk)) {
+                var corroboratedTrailingText = WeChatChatBackfillVerifier.resolveCorroboratedTrailingImageHintText(
+                    blk = blk,
+                    exactRowProbe = null,
+                )
+                if (corroboratedTrailingText == null &&
+                    trailingRowExactReader != null &&
+                    !isCancelled() &&
+                    WeChatChatBackfillVerifier.isEligibleForSecondPass(blk.confidence)
+                ) {
+                    val padX = max(4, rH / 3)
+                    val padY = max(2, rH / 4)
+                    val pL = (rowL - padX).coerceIn(0, widthPx - 1)
+                    val pT = (rowT - padY).coerceAtLeast(mBottom + 1).coerceIn(0, heightPx - 1)
+                    val pR = (rowR + 1 + padX).coerceIn(pL + 1, widthPx)
+                    val pB = (rowB + 1 + padY).coerceAtMost(inputBarTopPx - 1).coerceIn(pT + 1, heightPx)
+                    val probeNorm = intArrayOf(toNormX(pL), toNormY(pT), toNormX(pR), toNormY(pB))
+                    val probeRes = if (probeNorm[2] > probeNorm[0] && probeNorm[3] > probeNorm[1]) {
+                        trailingRowExactReader(probeNorm)
+                    } else {
+                        null
+                    }
+                    if (probeRes != null &&
+                        probeRes.text.isNotEmpty() &&
+                        WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(probeRes.text)
+                    ) {
+                        rejectReasonCode = "TRAILING_RISK_TEXT"
+                        return null
+                    }
+                    corroboratedTrailingText = WeChatChatBackfillVerifier.resolveCorroboratedTrailingImageHintText(
+                        blk = blk,
+                        exactRowProbe = probeRes,
+                    )
+                }
+                if (corroboratedTrailingText == null) {
                     rejectReasonCode = "TRAILING_LOW_CONF"
                     return null
                 }
                 if (isDualToneLinkRow) {
-                    if (!WeChatChatBackfillVerifier.isTrailingImageHintTextForMediaBoundary(blk.text)) {
+                    if (!WeChatChatBackfillVerifier.isTrailingImageHintTextForMediaBoundary(blk.text) &&
+                        !WeChatChatBackfillVerifier.isTrailingImageHintTextForMediaBoundary(corroboratedTrailingText)
+                    ) {
                         rejectReasonCode = "TRAILING_MORPHOLOGY"
                         return null
                     }
@@ -4924,6 +5102,7 @@ object LocalScreenOcrCapture {
                     samples = cellSamples,
                     meanLumaDiffFromCanvas = lumaContrast,
                     strokeDensityPct = (nonCanvasGrid * 100) / totalGrid,
+                    canonicalTextHash = WeChatChatBackfillVerifier.sha256CompactTextForMediaBoundary(corroboratedTrailingText),
                 )
                 return obsTrailing to blk
             }

@@ -10062,4 +10062,291 @@ class WeChatLiveReceptionTest {
             )
         }
     }
+
+    @Test
+    fun testDualToneTrailingImageHintSecondaryCorroborationAndCrossFrameContinuity() = kotlinx.coroutines.runBlocking {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_dualtone_01",
+            contactTitle = "双色提示客户",
+            contactWechatId = "wxid_cust_dualtone_1",
+            verificationId = "cv_dualtone_1",
+            subscriptionId = "sub_dualtone_1",
+            baseTimeMs = 1_766_900_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 905, nowMs = 1_766_900_001_000L)
+
+        val canvas = 0xFFEDEDED.toInt()
+        val dividerGray = 0xFFD9D9D9.toInt()
+        val whiteBox = 0xFFFFFFFF.toInt()
+        val iconDark = 0xFF333333.toInt()
+        val textGray = 0xFF888888.toInt()
+        val linkBlue = 0xFF576B95.toInt()
+        val avatarFill = 0xFF3A7BD5.toInt()
+        val avatarStripe = 0xFF2B5EA8.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+        val rightCard = SyntheticRect(520, 760, 400, 260, 0xFFFFFFFF.toInt(), 0xFFD9E2EC.toInt())
+        val rightAv = SyntheticRect(939, 760, 109, 109, 0xFF8C52FF.toInt())
+
+        fun isInCircle(px: Int, py: Int, cx: Int, cy: Int, r: Int): Boolean {
+            val dx = px - cx
+            val dy = py - cy
+            return dx * dx + dy * dy <= r * r
+        }
+
+        fun glyphStrokePixel(px: Int, py: Int, rx: Int, ry: Int, rw: Int, rh: Int): Boolean {
+            if (px !in rx until (rx + rw) || py !in ry until (ry + rh)) return false
+            val gx = px - rx
+            val gy = py - ry
+            val charCell = gx % 24
+            if (charCell >= 16) return false
+            val rowInGlyph = gy in 4 until (rh - 4)
+            return rowInGlyph && ((charCell % 6 < 3) || (gy % 10 < 3))
+        }
+
+        fun buildDualToneLayoutPixels(
+            shiftUpPx: Int = 0,
+            newBubble: SyntheticRect? = null,
+            newAvatar: SyntheticRect? = null,
+        ): (Int, Int) -> Int {
+            val widthPx = 1080
+            val heightPx = 2376
+            val avRect = SyntheticRect(32, 1512 - shiftUpPx, 109, 109, avatarFill, avatarStripe)
+            val mdRect = SyntheticRect(171, 1512 - shiftUpPx, 300, 540, mediaFill, mediaStripe)
+            val trX = 385
+            val trW = 308
+            val trSplitX = trX + 122
+            val trY = 2096 - shiftUpPx
+            val trH = 37
+            val divY = 2174
+            val barTop = 2198
+            val barBot = 2304
+            val barMidY = (barTop + barBot) / 2
+            return { px, py ->
+                when {
+                    py in divY until (divY + 2) -> dividerGray
+                    py in barTop..barBot && px in 156..820 -> whiteBox
+                    isInCircle(px, py, 82, barMidY, 38) -> iconDark
+                    isInCircle(px, py, 882, barMidY, 38) -> iconDark
+                    isInCircle(px, py, 990, barMidY, 38) -> iconDark
+                    rightCard.contains(px, py - shiftUpPx) -> rightCard.colorAt(px, py - shiftUpPx)
+                    rightAv.contains(px, py - shiftUpPx) -> rightAv.colorAt(px, py - shiftUpPx)
+                    avRect.contains(px, py) -> avRect.colorAt(px, py)
+                    mdRect.contains(px, py) -> mdRect.colorAt(px, py)
+                    newAvatar != null && newAvatar.contains(px, py) -> newAvatar.colorAt(px, py)
+                    newBubble != null && newBubble.contains(px, py) -> newBubble.colorAt(px, py)
+                    glyphStrokePixel(px, py, trX, trY, trW, trH) -> if (px < trSplitX) textGray else linkBlue
+                    else -> canvas
+                }
+            }
+        }
+
+        val dualPixels = buildDualToneLayoutPixels()
+
+        // 1) Whitespace-folded dual-tone corroboration ("把图片 添加到笔记" 0.52f + "把图片添加到笔记" 0.99f)
+        //    + cross-frame whitespace fluctuation ("把图片添加到笔记" 0.95f) + new inbound message below
+        val spaceSplitBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock(
+                text = "把图片 添加到笔记",
+                boundsNorm = intArrayOf(356, 882, 642, 898),
+                confidence = 0.52f,
+                secondaryText = "把图片添加到笔记",
+                secondaryConfidence = 0.99f,
+            ),
+        )
+        val sampledSpace = recognizeSyntheticChatFrame(spaceSplitBlocks, pixelReader = dualPixels)
+        val engSpace = WeChatLiveReceptionEngine()
+        val resSpace = engSpace.enableFromOcr(
+            sampledSpace, obs, guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, resSpace.status)
+        assertEquals(0, resSpace.newlyQueuedCount)
+
+        // Cross-frame STEP where ML Kit no longer inserts the space -> stays ACTIVE, 0 queued
+        val noSpaceStepBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+        )
+        val sampledNoSpaceStep = recognizeSyntheticChatFrame(noSpaceStepBlocks, pixelReader = dualPixels)
+        val stepSame = engSpace.stepFromOcr(
+            sampledNoSpaceStep, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_000L, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, stepSame.status)
+        assertEquals(0, stepSame.newlyQueuedCount)
+
+        // Scrolled STEP with new inbound left bubble below trailing hint -> +1 queued
+        val scrolledPixels = buildDualToneLayoutPixels(
+            shiftUpPx = 220,
+            newBubble = SyntheticRect(171, 1970, 460, 100, whiteBox),
+            newAvatar = SyntheticRect(32, 1970, 109, 109, avatarFill, avatarStripe),
+        )
+        val scrolledBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 260, 845, 305), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 470, 560, 505), confidence = 0.96f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 789, 642, 805), confidence = 0.94f),
+            OcrLineBlock("麻烦确认下发货时间", intArrayOf(175, 835, 540, 868), confidence = 0.97f),
+        )
+        val stepNew = engSpace.stepFromOcr(
+            recognizeSyntheticChatFrame(scrolledBlocks, pixelReader = scrolledPixels),
+            obs.copy(nowMs = obs.nowMs + 2_000L), guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 2_000L, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, stepNew.status)
+        assertEquals(1, stepNew.newlyQueuedCount)
+        assertEquals("麻烦确认下发货时间", engSpace.peekNextPending()?.contentText)
+
+        // 2) 1-char faint gray primary misread ("吧图片 添加到笔记" 0.48f) corroborated by strict trailing hint ("把图片添加到笔记" 0.98f)
+        //    AND clean high-confidence upper right bubble (matchedTrailingCount == 1 without blurred upper right)
+        for (upperConf in listOf(0.42f, 0.95f)) {
+            val oneCharDiffBlocks = listOf(
+                OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片内容", intArrayOf(500, 350, 845, 395), confidence = upperConf),
+                OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+                OcrLineBlock(
+                    text = "吧图片 添加到笔记",
+                    boundsNorm = intArrayOf(356, 882, 642, 898),
+                    confidence = 0.48f,
+                    secondaryText = "把图片添加到笔记",
+                    secondaryConfidence = 0.98f,
+                ),
+            )
+            val e = WeChatLiveReceptionEngine()
+            val r = e.enableFromOcr(
+                recognizeSyntheticChatFrame(oneCharDiffBlocks, pixelReader = dualPixels),
+                obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals("upperConf=$upperConf", LiveReceptionStatus.ACTIVE, r.status)
+            assertEquals(0, r.newlyQueuedCount)
+        }
+
+        // 3) Bounded 1-shot pixel-row exact probe recovers clipped low-conf trailing hint in recognizeWithDriver
+        var exactProbeCalls = 0
+        val driverBlocks = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = dualPixels,
+            recycleBitmap = {},
+            meRowReader = null,
+            secondPassFactory = {
+                object : LocalScreenOcrCapture.SecondaryLineVerifier {
+                    override fun recognizeLine(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray) =
+                        if (b[1] >= 800) LocalScreenOcrCapture.SecondaryLineResult("图片添加到笔记", 0.61f) else null
+                    override fun recognizeLineExact(wPx: Int, hPx: Int, pr: (Int, Int) -> Int, b: IntArray): LocalScreenOcrCapture.SecondaryLineResult {
+                        exactProbeCalls++
+                        return LocalScreenOcrCapture.SecondaryLineResult("把图片添加到笔记", 0.98f)
+                    }
+                    override fun close() {}
+                }
+            },
+            startRecognition = { _, done ->
+                done(
+                    Result.success(
+                        listOf(
+                            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110), confidence = 0.96f),
+                            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                            OcrLineBlock("图片 添加到笔记", intArrayOf(372, 882, 642, 898), confidence = 0.51f),
+                        ),
+                    ),
+                ) {}
+            },
+        )
+        assertEquals(1, exactProbeCalls)
+        val engExact = WeChatLiveReceptionEngine()
+        assertEquals(
+            LiveReceptionStatus.ACTIVE,
+            engExact.enableFromOcr(
+                driverBlocks, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            ).status,
+        )
+
+        // 4) Negative controls: uncorroborated low-conf, risk secondary, non-hint secondary chat text, unrelated hint, and changed step text MUST reject
+        val negativeCases = listOf(
+            "uncorroborated_low_conf" to Pair(
+                OcrLineBlock("把图片 添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.48f),
+                "LIVE_MEDIA_DIAG reason=TRAILING_LOW_CONF",
+            ),
+            "risk_in_secondary" to Pair(
+                OcrLineBlock(
+                    text = "把图片 添加到笔记",
+                    boundsNorm = intArrayOf(356, 882, 642, 898),
+                    confidence = 0.48f,
+                    secondaryText = "对方撤回了一条消息",
+                    secondaryConfidence = 0.99f,
+                ),
+                "LIVE_MEDIA_DIAG reason=TRAILING_RISK_TEXT",
+            ),
+            "non_hint_chat_secondary" to Pair(
+                OcrLineBlock(
+                    text = "把图片 添加到笔记",
+                    boundsNorm = intArrayOf(356, 882, 642, 898),
+                    confidence = 0.48f,
+                    secondaryText = "你好请问多少钱",
+                    secondaryConfidence = 0.99f,
+                ),
+                "LIVE_MEDIA_DIAG reason=TRAILING_LOW_CONF",
+            ),
+            "unrelated_hint_low_overlap" to Pair(
+                OcrLineBlock(
+                    text = "今天天气真不错",
+                    boundsNorm = intArrayOf(356, 882, 642, 898),
+                    confidence = 0.48f,
+                    secondaryText = "点击图片查看原图",
+                    secondaryConfidence = 0.99f,
+                ),
+                "LIVE_MEDIA_DIAG reason=TRAILING_LOW_CONF",
+            ),
+        )
+        for ((label, spec) in negativeCases) {
+            val (trBlk, expectedDiag) = spec
+            val blks = listOf(
+                OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+                trBlk,
+            )
+            val eNeg = WeChatLiveReceptionEngine()
+            val rNeg = eNeg.enableFromOcr(
+                recognizeSyntheticChatFrame(blks, pixelReader = dualPixels),
+                obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(label, LiveReceptionStatus.IDLE, rNeg.status)
+            assertEquals(label, 0, eNeg.getPendingCount())
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertEquals(label, expectedDiag, rNeg.mediaBoundaryRejectDiag)
+            }
+        }
+
+        // Cross-frame trailing text change to a DIFFERENT valid hint MUST still pause with LIVE_ANCHOR_LOST and 0 queued
+        val engChange = WeChatLiveReceptionEngine()
+        assertEquals(
+            LiveReceptionStatus.ACTIVE,
+            engChange.enableFromOcr(
+                sampledSpace, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            ).status,
+        )
+        val changedStepBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 350, 845, 395), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 560, 560, 595), confidence = 0.96f),
+            OcrLineBlock("把图片添加到收藏", intArrayOf(356, 882, 642, 898), confidence = 0.96f),
+        )
+        val stepChanged = engChange.stepFromOcr(
+            recognizeSyntheticChatFrame(changedStepBlocks, pixelReader = dualPixels),
+            obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_000L, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, stepChanged.status)
+        assertEquals("LIVE_ANCHOR_LOST", stepChanged.errorCode)
+        assertEquals(0, stepChanged.newlyQueuedCount)
+    }
 }
