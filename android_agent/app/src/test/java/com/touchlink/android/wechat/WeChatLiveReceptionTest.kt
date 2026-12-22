@@ -10368,6 +10368,9 @@ class WeChatLiveReceptionTest {
         )
         val engRich = WeChatLiveReceptionEngine()
         val sampledRich = recognizeSyntheticChatFrame(richCardBlocks, pixelReader = buildRichRightCardPixels())
+        assertTrue(sampledRich[1].bubbleId.isNotBlank())
+        assertEquals(sampledRich[1].bubbleId, sampledRich[2].bubbleId)
+        assertEquals(sampledRich[2].bubbleId, sampledRich[3].bubbleId)
         val resRich = engRich.enableFromOcr(
             sampledRich,
             obs, guardDec, custSess, wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
@@ -10429,5 +10432,137 @@ class WeChatLiveReceptionTest {
         )
         assertEquals(LiveReceptionStatus.IDLE, resLeftCard.status)
         assertEquals("OCR_LOW_CONFIDENCE", resLeftCard.errorCode)
+
+        // Multi-line high-confidence incoming LEFT_INBOUND card [171..771] (normX ~158..714) with differently
+        // indented lines (x=270..560, x=350..640, and footer x=185..330) MUST group into ONE container & ONE message!
+        val multiLineLeftCard = SyntheticRect(171, 420, 600, 320, 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt())
+        val multiLineLeftAv = SyntheticRect(32, 420, 109, 109, avatarFill, avatarStripe)
+        val multiLineLeftPixels: (Int, Int) -> Int = { px, py ->
+            when {
+                multiLineLeftCard.contains(px, py) -> 0xFFFFFFFF.toInt()
+                multiLineLeftAv.contains(px, py) -> multiLineLeftAv.colorAt(px, py)
+                else -> dualPixels(px, py)
+            }
+        }
+        val multiLineLeftBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("客户卡片缩进标题", intArrayOf(270, 192, 560, 220), confidence = 0.97f),
+            OcrLineBlock("更深缩进规格详情", intArrayOf(350, 236, 640, 264), confidence = 0.96f),
+            OcrLineBlock("卡片来源页脚", intArrayOf(185, 280, 330, 304), confidence = 0.95f),
+        )
+        val sampledMultiLeft = LocalScreenOcrCapture.assignBubbleContainersFromSampler(
+            blocks = multiLineLeftBlocks,
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = multiLineLeftPixels,
+        )
+        assertTrue(sampledMultiLeft[1].hasBubbleContainerProof)
+        assertTrue(sampledMultiLeft[1].bubbleId.isNotBlank())
+        assertEquals(sampledMultiLeft[1].bubbleId, sampledMultiLeft[2].bubbleId)
+        assertEquals(sampledMultiLeft[2].bubbleId, sampledMultiLeft[3].bubbleId)
+        val parsedMultiLeft = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = sampledMultiLeft,
+            requiredTargetName = "双色提示客户",
+        )
+        assertTrue(parsedMultiLeft.errorCode, parsedMultiLeft.ok)
+        val inboundMultiLeft = parsedMultiLeft.items.filter {
+            it.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        }
+        assertEquals(1, inboundMultiLeft.size)
+        assertEquals("客户卡片缩进标题 更深缩进规格详情 卡片来源页脚", inboundMultiLeft[0].text)
+
+        // Also verify through live reception step: incoming multi-line left card queues 1 message, NOT 2 fragments!
+        val stepMultiCardPixels = buildDualToneLayoutPixels(
+            shiftUpPx = 220,
+            newBubble = SyntheticRect(171, 1945, 600, 195, whiteBox),
+            newAvatar = SyntheticRect(32, 1945, 109, 109, avatarFill, avatarStripe),
+        )
+        val engStepMulti = WeChatLiveReceptionEngine()
+        assertEquals(
+            LiveReceptionStatus.ACTIVE,
+            engStepMulti.enableFromOcr(
+                sampledSpace, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            ).status,
+        )
+        val stepMultiBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 260, 845, 305), confidence = 0.42f),
+            OcrLineBlock("15:10", intArrayOf(440, 470, 560, 505), confidence = 0.96f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 789, 642, 805), confidence = 0.95f),
+            OcrLineBlock("客户卡片第一行", intArrayOf(270, 826, 560, 850), confidence = 0.97f),
+            OcrLineBlock("客户卡片第二行", intArrayOf(350, 868, 640, 892), confidence = 0.96f),
+        )
+        val stepMultiRes = engStepMulti.stepFromOcr(
+            recognizeSyntheticChatFrame(stepMultiBlocks, pixelReader = stepMultiCardPixels),
+            obs.copy(nowMs = obs.nowMs + 1_500L), guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_500L, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, stepMultiRes.status)
+        assertEquals(1, stepMultiRes.newlyQueuedCount)
+        assertEquals("客户卡片第一行 客户卡片第二行", engStepMulti.peekNextPending()?.contentText)
+
+        // Multi-line incoming card with one low-confidence inner line MUST reject as low-conf, never emitting fragment 1!
+        val mixedConfBlocks = listOf(
+            OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("客户卡片缩进标题", intArrayOf(270, 192, 560, 220), confidence = 0.97f),
+            OcrLineBlock("模糊副标题", intArrayOf(350, 236, 640, 264), confidence = 0.44f),
+            OcrLineBlock("把图片添加到笔记", intArrayOf(356, 882, 642, 898), confidence = 0.95f),
+        )
+        val mixedConfMultiLeft = recognizeSyntheticChatFrame(mixedConfBlocks, pixelReader = multiLineLeftPixels)
+        val parsedMixedConfLeft = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = mixedConfMultiLeft,
+            requiredTargetName = "双色提示客户",
+        )
+        assertTrue(parsedMixedConfLeft.hasLowConfidenceInbound)
+        val mixedInboundItems = parsedMixedConfLeft.items.filter {
+            it.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        }
+        assertEquals(1, mixedInboundItems.size)
+        assertFalse(mixedInboundItems[0].hasCorroboratedConfidence)
+        val engMixedConf = WeChatLiveReceptionEngine()
+        val resMixedConf = engMixedConf.enableFromOcr(
+            mixedConfMultiLeft, obs, guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.IDLE, resMixedConf.status)
+        assertEquals("OCR_LOW_CONFIDENCE", resMixedConf.errorCode)
+        assertEquals(0, engMixedConf.getPendingCount())
+
+        // Two separate stacked high-confidence LEFT_INBOUND cards separated by #EDEDED canvas MUST remain 2 messages!
+        val stackedLeftCard1 = SyntheticRect(171, 420, 600, 130, 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt())
+        val stackedLeftAv1 = SyntheticRect(32, 420, 109, 109, avatarFill, avatarStripe)
+        val stackedLeftCard2 = SyntheticRect(171, 580, 600, 130, 0xFFFFFFFF.toInt(), 0xFFFFFFFF.toInt())
+        val stackedLeftAv2 = SyntheticRect(32, 580, 109, 109, avatarFill, avatarStripe)
+        val twoCardsPixels: (Int, Int) -> Int = { px, py ->
+            when {
+                stackedLeftCard1.contains(px, py) || stackedLeftCard2.contains(px, py) -> 0xFFFFFFFF.toInt()
+                stackedLeftAv1.contains(px, py) -> stackedLeftAv1.colorAt(px, py)
+                stackedLeftAv2.contains(px, py) -> stackedLeftAv2.colorAt(px, py)
+                else -> 0xFFEDEDED.toInt()
+            }
+        }
+        val twoCardsSampled = LocalScreenOcrCapture.assignBubbleContainersFromSampler(
+            blocks = listOf(
+                OcrLineBlock("双色提示客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("第一张卡片短行", intArrayOf(270, 198, 560, 224), confidence = 0.97f),
+                OcrLineBlock("第二张卡片缩进行", intArrayOf(350, 258, 640, 284), confidence = 0.96f),
+            ),
+            widthPx = 1080,
+            heightPx = 2376,
+            pixelReader = twoCardsPixels,
+        )
+        assertNotEquals(twoCardsSampled[1].bubbleId, twoCardsSampled[2].bubbleId)
+        val parsedTwoCards = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = twoCardsSampled,
+            requiredTargetName = "双色提示客户",
+        )
+        assertTrue(parsedTwoCards.errorCode, parsedTwoCards.ok)
+        assertEquals(
+            listOf("第一张卡片短行", "第二张卡片缩进行"),
+            parsedTwoCards.items
+                .filter { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND }
+                .map { it.text },
+        )
     }
 }

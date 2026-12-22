@@ -2331,6 +2331,84 @@ object LocalScreenOcrCapture {
             }
             return true
         }
+        fun isCardFillPx(px: Int, bubbleRgb: Int, canvasRgb: Int): Boolean {
+            val dCv = rgbDist(px, canvasRgb)
+            val dFill = rgbDist(px, bubbleRgb)
+            return dCv >= 16 && dFill <= 26 && dFill + 4 < dCv
+        }
+        fun hasContinuousCardSpanGap(
+            prev: IntArray,
+            curr: IntArray,
+            spanLeft: Int,
+            spanRight: Int,
+            bubbleRgb: Int,
+            canvasRgb: Int,
+        ): Boolean {
+            if (spanRight - spanLeft < 160) return false
+            val innerL = (spanLeft + 14).coerceIn(0, 999)
+            val innerR = (spanRight - 14).coerceIn(0, 999)
+            if (innerR <= innerL + 20) return false
+            fun rowFitsCardSpan(box: IntArray): Boolean {
+                val cy = ((box[1] + box[3]) / 2).coerceIn(0, 999)
+                val ys = listOf(box[1].coerceIn(0, 999), cy, box[3].coerceIn(0, 999))
+                val leftOk = ys.count { rgbDist(readNorm(innerL, it), canvasRgb) >= 16 } >= 2
+                val rightOk = ys.count { rgbDist(readNorm(innerR, it), canvasRgb) >= 16 } >= 2
+                return leftOk && rightOk
+            }
+            if (!rowFitsCardSpan(prev) || !rowFitsCardSpan(curr)) return false
+
+            val rimL = (spanLeft + 10).coerceIn(0, 999)
+            val rimR = (spanRight - 10).coerceIn(0, 999)
+            val xs = (0 until 5).map { k -> (innerL + ((innerR - innerL) * k) / 4).coerceIn(0, 999) }
+
+            if (curr[1] <= prev[3] + 1) {
+                if (curr[1] < prev[1] - 4) return false
+                val overlapTop = maxOf(prev[1], curr[1])
+                val overlapBot = minOf(prev[3], curr[3])
+                val midY = (if (overlapBot >= overlapTop) (overlapTop + overlapBot) / 2 else (prev[3] + curr[1]) / 2)
+                    .coerceIn(0, 999)
+                val sepLeft = minOf(prev[2], curr[2]) + 6
+                val sepRight = maxOf(prev[0], curr[0]) - 6
+                if (sepRight >= sepLeft + 8) {
+                    val hXs = (0 until 5).map { k -> (sepLeft + ((sepRight - sepLeft) * k) / 4).coerceIn(0, 999) }.distinct()
+                    if (hXs.any { rgbDist(readNorm(it, midY), canvasRgb) < 16 }) return false
+                    return hXs.count { isCardFillPx(readNorm(it, midY), bubbleRgb, canvasRgb) } >= (hXs.size + 1) / 2
+                }
+                val canvasHits = xs.count { rgbDist(readNorm(it, midY), canvasRgb) < 16 }
+                if (canvasHits >= 2) return false
+                val fillHits = xs.count { isCardFillPx(readNorm(it, midY), bubbleRgb, canvasRgb) } +
+                    (if (isCardFillPx(readNorm(rimL, midY), bubbleRgb, canvasRgb)) 1 else 0) +
+                    (if (isCardFillPx(readNorm(rimR, midY), bubbleRgb, canvasRgb)) 1 else 0)
+                return fillHits >= 2
+            }
+
+            val startY = (prev[3] + 1).coerceIn(0, 999)
+            val endY = (curr[1] - 1).coerceIn(startY, 999)
+            var dividerRows = 0
+            val allowSingleDivider = endY - startY >= 6
+            var y = startY
+            while (y <= endY) {
+                val rimLCv = rgbDist(readNorm(rimL, y), canvasRgb) < 16
+                val rimRCv = rgbDist(readNorm(rimR, y), canvasRgb) < 16
+                if (rimLCv && rimRCv) return false
+                val canvasHits = xs.count { rgbDist(readNorm(it, y), canvasRgb) < 16 }
+                if (canvasHits >= 2) return false
+                val rimLFill = isCardFillPx(readNorm(rimL, y), bubbleRgb, canvasRgb)
+                val rimRFill = isCardFillPx(readNorm(rimR, y), bubbleRgb, canvasRgb)
+                val fillHits = xs.count { isCardFillPx(readNorm(it, y), bubbleRgb, canvasRgb) } +
+                    (if (rimLFill) 1 else 0) + (if (rimRFill) 1 else 0)
+                if (fillHits < 3) {
+                    if (allowSingleDivider && dividerRows == 0 && canvasHits == 0 && (rimLFill || rimRFill)) {
+                        dividerRows++
+                    } else {
+                        return false
+                    }
+                }
+                if (y == endY) break
+                y = (y + 2).coerceAtMost(endY)
+            }
+            return true
+        }
 
         val indexed = blocks.mapIndexed { idx, blk -> idx to blk }
             .filter { (_, blk) -> (blk.text.trim().isNotEmpty() || blk.recheckedMeMenuLandmark.isNotEmpty()) && blk.boundsNorm.size == 4 }
@@ -2587,6 +2665,7 @@ object LocalScreenOcrCapture {
 
         val groupAssignments = IntArray(indexed.size) { -1 }
         val groupBounds = HashMap<Int, IntArray>()
+        val groupCardSpan = HashMap<Int, IntArray>()
         var nextGroupId = 1
 
         for (i in indexed.indices) {
@@ -2596,34 +2675,97 @@ object LocalScreenOcrCapture {
                 continue
             }
             var joinedGroup = -1
-            if (i > 0) {
-                val prevMeta = metas[i - 1]
-                val prevBlk = indexed[i - 1].second
-                if (prevMeta.side == meta.side &&
-                    prevMeta.canvasRgb != null &&
+            for (j in i - 1 downTo 0) {
+                val prevBlk = indexed[j].second
+                if (blk.boundsNorm[1] - prevBlk.boundsNorm[1] > 130) break
+                val gapY = blk.boundsNorm[1] - prevBlk.boundsNorm[3]
+                if (gapY > 48) continue
+                val prevGid = groupAssignments[j]
+                if (prevGid <= 0) continue
+                val prevMeta = metas[j]
+                if (prevMeta.side != meta.side) break
+                if (prevMeta.canvasRgb != null &&
                     prevMeta.bubbleRgb != null &&
-                    groupAssignments[i - 1] > 0 &&
                     rgbDist(prevMeta.bubbleRgb, meta.bubbleRgb) <= 24
                 ) {
-                    val gapY = blk.boundsNorm[1] - prevBlk.boundsNorm[3]
                     val leftDiff = abs(blk.boundsNorm[0] - prevBlk.boundsNorm[0])
                     val rightDiff = abs(blk.boundsNorm[2] - prevBlk.boundsNorm[2])
                     val aligned = leftDiff <= 45 || (meta.side == 2 && rightDiff <= 45)
-                    if (gapY in -8..30 && aligned &&
+                    if (j == i - 1 && gapY in -8..30 && aligned &&
                         hasContinuousInteriorGap(prevBlk.boundsNorm, blk.boundsNorm, meta.side, meta.bubbleRgb, meta.canvasRgb)
                     ) {
-                        joinedGroup = groupAssignments[i - 1]
+                        joinedGroup = prevGid
+                        break
+                    }
+                    val prevSpan = groupCardSpan[prevGid]
+                        ?: if (prevMeta.cardLeftNorm != null && prevMeta.cardRightNorm != null) {
+                            intArrayOf(prevMeta.cardLeftNorm, prevMeta.cardRightNorm)
+                        } else {
+                            null
+                        }
+                    val curSpan = if (meta.cardLeftNorm != null && meta.cardRightNorm != null) {
+                        intArrayOf(meta.cardLeftNorm, meta.cardRightNorm)
+                    } else {
+                        null
+                    }
+                    if (prevSpan != null || curSpan != null) {
+                        val anchorMatches = if (prevSpan != null && curSpan != null) {
+                            if (meta.side == 1) {
+                                abs(prevSpan[0] - curSpan[0]) <= 28
+                            } else {
+                                abs(prevSpan[1] - curSpan[1]) <= 28
+                            }
+                        } else {
+                            true
+                        }
+                        val spanLeft = when {
+                            prevSpan != null && curSpan != null -> minOf(prevSpan[0], curSpan[0])
+                            prevSpan != null -> prevSpan[0]
+                            else -> curSpan!![0]
+                        }
+                        val spanRight = when {
+                            prevSpan != null && curSpan != null -> maxOf(prevSpan[1], curSpan[1])
+                            prevSpan != null -> prevSpan[1]
+                            else -> curSpan!![1]
+                        }
+                        val bothInsideSpan = prevBlk.boundsNorm[0] >= spanLeft - 8 &&
+                            prevBlk.boundsNorm[2] <= spanRight + 8 &&
+                            blk.boundsNorm[0] >= spanLeft - 8 &&
+                            blk.boundsNorm[2] <= spanRight + 8
+                        if (anchorMatches && bothInsideSpan &&
+                            hasContinuousCardSpanGap(
+                                prev = prevBlk.boundsNorm,
+                                curr = blk.boundsNorm,
+                                spanLeft = spanLeft,
+                                spanRight = spanRight,
+                                bubbleRgb = meta.bubbleRgb,
+                                canvasRgb = meta.canvasRgb,
+                            )
+                        ) {
+                            joinedGroup = prevGid
+                            break
+                        }
                     }
                 }
             }
             val gid = if (joinedGroup > 0) joinedGroup else nextGroupId++
             groupAssignments[i] = gid
+            if (meta.cardLeftNorm != null && meta.cardRightNorm != null) {
+                val existingSpan = groupCardSpan[gid]
+                if (existingSpan == null) {
+                    groupCardSpan[gid] = intArrayOf(meta.cardLeftNorm, meta.cardRightNorm)
+                } else {
+                    existingSpan[0] = minOf(existingSpan[0], meta.cardLeftNorm)
+                    existingSpan[1] = maxOf(existingSpan[1], meta.cardRightNorm)
+                }
+            }
+            val appliedSpan = groupCardSpan[gid]
             val curLeft = (blk.boundsNorm[0] - 12).coerceIn(0, 1000)
             val curRight = (blk.boundsNorm[2] + 12).coerceIn(0, 1000)
             val curBox = intArrayOf(
-                if (meta.cardLeftNorm != null) minOf(curLeft, meta.cardLeftNorm) else curLeft,
+                if (appliedSpan != null) minOf(curLeft, appliedSpan[0]) else curLeft,
                 (blk.boundsNorm[1] - 10).coerceIn(0, 1000),
-                if (meta.cardRightNorm != null) maxOf(curRight, meta.cardRightNorm) else curRight,
+                if (appliedSpan != null) maxOf(curRight, appliedSpan[1]) else curRight,
                 (blk.boundsNorm[3] + 10).coerceIn(0, 1000),
             )
             val existing = groupBounds[gid]
@@ -4487,6 +4629,9 @@ object LocalScreenOcrCapture {
             var tBottom = Int.MIN_VALUE
             var normLeft = Int.MAX_VALUE
             var normRight = Int.MIN_VALUE
+            var containerNormLeft = Int.MAX_VALUE
+            var containerNormRight = Int.MIN_VALUE
+            var allHaveContainerBounds = group.isNotEmpty()
             var allTimeBar = true
             for (blk in group) {
                 val b = blk.boundsNorm
@@ -4496,6 +4641,14 @@ object LocalScreenOcrCapture {
                 tTop = minOf(tTop, fromNormY(b[1]))
                 tRight = maxOf(tRight, fromNormX(b[2]))
                 tBottom = maxOf(tBottom, fromNormY(b[3]))
+                val cb = blk.bubbleBoundsNorm
+                if (blk.hasBubbleContainerProof && cb != null && cb.size == 4) {
+                    containerNormLeft = minOf(containerNormLeft, cb[0])
+                    containerNormRight = maxOf(containerNormRight, cb[2])
+                    allTimeBar = false
+                } else {
+                    allHaveContainerBounds = false
+                }
                 val ml = b[0].coerceIn(0, 1000)
                 val mr = 1000 - b[2].coerceIn(0, 1000)
                 val cx = (b[0] + b[2]) / 2
@@ -4520,8 +4673,20 @@ object LocalScreenOcrCapture {
 
             val ml = normLeft.coerceIn(0, 1000)
             val mr = 1000 - normRight.coerceIn(0, 1000)
-            val isLeftBubble = ml <= 245 && mr >= ml + 45 && normRight <= 855
-            val isRightBubble = mr <= 245 && ml >= mr + 45 && normLeft >= 145
+            val hasProvenContainerSpan = allHaveContainerBounds && containerNormLeft <= containerNormRight
+            val provenContainerSide = if (hasProvenContainerSpan) {
+                WeChatChatBackfillVerifier.classifyBoxOrContainerSide(
+                    bounds = intArrayOf(normLeft, 500, normRight, 520),
+                    hasBubbleContainerProof = true,
+                    bubbleBoundsNorm = intArrayOf(containerNormLeft, 490, containerNormRight, 530),
+                )
+            } else {
+                WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS
+            }
+            val isLeftBubble = (ml <= 245 && mr >= ml + 45 && normRight <= 855) ||
+                provenContainerSide == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+            val isRightBubble = (mr <= 245 && ml >= mr + 45 && normLeft >= 145) ||
+                provenContainerSide == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
             if (!isLeftBubble && !isRightBubble) continue
 
             // Determine bubble background color adjacent to text if drawn
@@ -4546,23 +4711,33 @@ object LocalScreenOcrCapture {
             val maxPadX = if (bubbleRgb != null) max(28, widthPx / 16) else max(12, widthPx / 60)
             val maxPadY = if (bubbleRgb != null) max(28, heightPx / 30) else max(10, heightPx / 100)
 
-            var bubLeft = tLeft
-            for (rx in tLeft downTo max(0, tLeft - maxPadX)) {
-                var hits = 0
-                for (i in 0 until 5) {
-                    val py = tTop + ((tBottom - tTop) * i) / 4
-                    if (isPartOfBubble(rx, py)) hits++
-                }
-                if (hits >= 2) bubLeft = rx else if (rx < tLeft - 2) break
+            val seedLeft = if (bubbleRgb != null && hasProvenContainerSpan) {
+                minOf(tLeft, fromNormX(containerNormLeft).coerceIn(0, widthPx - 1))
+            } else {
+                tLeft
             }
-            var bubRight = tRight
-            for (rx in tRight..minOf(widthPx - 1, tRight + maxPadX)) {
+            val seedRight = if (bubbleRgb != null && hasProvenContainerSpan) {
+                maxOf(tRight, fromNormX(containerNormRight).coerceIn(0, widthPx - 1))
+            } else {
+                tRight
+            }
+            var bubLeft = seedLeft
+            for (rx in seedLeft downTo max(0, seedLeft - maxPadX)) {
                 var hits = 0
                 for (i in 0 until 5) {
                     val py = tTop + ((tBottom - tTop) * i) / 4
                     if (isPartOfBubble(rx, py)) hits++
                 }
-                if (hits >= 2) bubRight = rx else if (rx > tRight + 2) break
+                if (hits >= 2) bubLeft = rx else if (rx < seedLeft - 2) break
+            }
+            var bubRight = seedRight
+            for (rx in seedRight..minOf(widthPx - 1, seedRight + maxPadX)) {
+                var hits = 0
+                for (i in 0 until 5) {
+                    val py = tTop + ((tBottom - tTop) * i) / 4
+                    if (isPartOfBubble(rx, py)) hits++
+                }
+                if (hits >= 2) bubRight = rx else if (rx > seedRight + 2) break
             }
             var bubTop = tTop
             for (ry in tTop downTo max(mBottom + 2, tTop - maxPadY)) {

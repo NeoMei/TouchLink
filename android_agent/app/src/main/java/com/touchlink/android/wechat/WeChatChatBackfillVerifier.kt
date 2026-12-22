@@ -6052,7 +6052,12 @@ object WeChatChatBackfillVerifier {
                     val rightDiff = abs(b[2] - prev.bounds[2])
                     val alignedInsideBubble = leftDiff <= 45 || (side == ChatBubbleSide.RIGHT_SELF && rightDiff <= 45)
                     val sameContainer = hasMatchingBubbleContainer(prev, blk)
-                    if (sameContainer && gapY in -8..maxContainerGap && alignedInsideBubble) {
+                    val cardSpanWidth = prev.bubbleBoundsNorm?.takeIf { it.size == 4 }?.let { it[2] - it[0] } ?: 0
+                    val provenCardMerge = sameContainer &&
+                        cardSpanWidth >= 160 &&
+                        b[1] >= prev.bounds[1] - 4 &&
+                        gapY <= maxOf(maxContainerGap, 48)
+                    if ((sameContainer && gapY in -8..maxContainerGap && alignedInsideBubble) || provenCardMerge) {
                         prev.bounds[0] = minOf(prev.bounds[0], b[0])
                         prev.bounds[1] = minOf(prev.bounds[1], b[1])
                         prev.bounds[2] = maxOf(prev.bounds[2], b[2])
@@ -6116,7 +6121,7 @@ object WeChatChatBackfillVerifier {
         return classifySide(containerBounds)
     }
 
-    private fun classifyBoxOrContainerSide(
+    internal fun classifyBoxOrContainerSide(
         bounds: IntArray,
         hasBubbleContainerProof: Boolean,
         bubbleBoundsNorm: IntArray?,
