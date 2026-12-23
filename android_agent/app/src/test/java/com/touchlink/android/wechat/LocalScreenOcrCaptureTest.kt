@@ -4509,6 +4509,67 @@ class LocalScreenOcrCaptureTest {
             assertDebugMenuStateOrReleaseHidden(whiteFramedFlatOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
             assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(whiteFramedFlatOut, wxid).ok)
         }
+
+        // Positive 5: Two-line stacked right-side summary (x2 >= 720, RIGHT_SELF) sandwiched between a left friend
+        // avatar icon (nx=522..552) and a right square video cover thumbnail (nx=780..872) + unread red dot,
+        // with tight ML Kit glyph-clipping boxes on both summary lines.
+        val baseThumbRowPixels = buildThumbnailRowPixels(withMenuRowPixels = true)
+        val twoLineSummaryPixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            when {
+                // Small friend avatar to the left of the 2-line summary
+                nx in 522..552 && ny in 542..569 -> if ((nx + ny) % 2 == 0) 0xFF6B6B6B.toInt() else 0xFF4F78A8.toInt()
+                // Red unread notification dot near top-right of thumbnail
+                nx in 868..882 && ny in 534..543 -> 0xFFFA5151.toInt()
+                // Sparse gray summary text strokes on line 1 (ny=543..554) and line 2 (ny=558..569) extending past tight OCR boxes
+                nx in 556..776 && ny in 543..554 && (px % 4 == 0 || (py % 5 == 0 && px % 3 != 0)) -> 0xFF7A7A7A.toInt()
+                nx in 556..776 && ny in 558..569 && (px % 4 == 1 || (py % 5 == 2 && px % 3 != 1)) -> 0xFF7A7A7A.toInt()
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        val twoLineSummaryOut = runMeThumbnailDriver(
+            extraBlocks = listOf(
+                OcrLineBlock("好友动态第一行", intArrayOf(558, 545, 774, 553), confidence = 0.88f),
+                OcrLineBlock("好友赞过视频", intArrayOf(558, 559, 774, 568), confidence = 0.87f),
+                OcrLineBlock("封面热词", intArrayOf(792, 554, 868, 571), confidence = 0.89f),
+            ),
+            pixelFn = twoLineSummaryPixels,
+        )
+        assertDebugMenuStateOrReleaseHidden(twoLineSummaryOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+        assertFalse(twoLineSummaryOut.any { it.hasBubbleContainerProof })
+        val twoLineVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(twoLineSummaryOut, wxid)
+        assertTrue("Expected 2-line right summary beside avatar & thumbnail to pass, got ${twoLineVerify.errorCode}", twoLineVerify.ok)
+        assertEquals(wxid, twoLineVerify.observedWechatId)
+
+        // Counterexample E: 1px thin hollow/outlined pill border drawn on white rowBgRgb around right-side text MUST reject!
+        val hollowPillPixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            val boxLx = (552 * w) / 1000
+            val boxRx = (778 * w) / 1000
+            val boxTy = (543 * h) / 1000
+            val boxBy = (570 * h) / 1000
+            when {
+                (py == boxTy || py == boxBy) && px in boxLx..boxRx -> 0xFF9E9E9E.toInt()
+                (px == boxLx || px == boxRx) && py in boxTy..boxBy -> 0xFF9E9E9E.toInt()
+                nx in 564..766 && ny in 549..564 && px % 5 == 0 -> 0xFF4A4A4A.toInt()
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        val hollowPillOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("边框胶囊标签", intArrayOf(560, 547, 770, 566), confidence = 0.91f)),
+            pixelFn = hollowPillPixels,
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(hollowPillOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            assertEquals(
+                WeChatChatBackfillVerifier.MeNonMeContextSource.RIGHT_SUSPECTED_BUBBLE,
+                WeChatChatBackfillVerifier.resolveMenuNonMeContextSource(hollowPillOut),
+            )
+        }
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(hollowPillOut, wxid).ok)
     }
 
     @Test
