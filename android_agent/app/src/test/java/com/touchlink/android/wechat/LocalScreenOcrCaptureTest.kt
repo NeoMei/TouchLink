@@ -4570,6 +4570,203 @@ class LocalScreenOcrCaptureTest {
             )
         }
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(hollowPillOut, wxid).ok)
+
+        // Positive 6: 16:9 letterboxed landscape video cover (ny=546..570 -> ~100x57px, aspect ~1.75) inside the
+        // square Channels thumbnail slot with a tight 4-norm-unit micro-caption (y2 - y1 = 4 < 6), top-right red dot,
+        // left friend avatar matching cover dark tone (rgbDist <= 12, testing LocalScreenOcrCapture bubble sampler!),
+        // dense 2-line Chinese text strokes with realistic inter-character kerning gaps, and merged composite variant.
+        val landscape16x9Pixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            val inKerningGap = (px / 22) % 3 == 2 && (px % 22) in 0..3
+            when {
+                nx in 522..552 && ny in 542..569 -> 0xFF282636.toInt()
+                nx in 874..888 && ny in 540..548 -> 0xFFFA5151.toInt()
+                nx in 556..772 && ny in 543..553 && !inKerningGap && ((ny in setOf(545, 550) && px % 6 != 0) || px % 4 == 0) -> 0xFF7A7A7A.toInt()
+                nx in 556..772 && ny in 558..568 && !inKerningGap && ((ny in setOf(560, 565) && px % 6 != 2) || px % 4 == 1) -> 0xFF7A7A7A.toInt()
+                nx in 780..872 && (ny in 538..545 || ny in 571..578) -> 0xFFFFFFFF.toInt()
+                nx in 780..872 && ny in 546..570 -> when {
+                    ny < 558 && nx < 826 -> 0xFF2E6BC6.toInt()
+                    ny < 558 -> 0xFFE68A2E.toInt()
+                    else -> 0xFF2A2438.toInt()
+                }
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        for (extra in listOf(
+            listOf(
+                OcrLineBlock("动态首行密排文字", intArrayOf(558, 544, 770, 552), confidence = 0.88f),
+                OcrLineBlock("动态次行密排文字", intArrayOf(558, 559, 770, 567), confidence = 0.87f),
+                OcrLineBlock("微字封面", intArrayOf(794, 561, 862, 565), confidence = 0.89f),
+            ),
+            listOf(
+                OcrLineBlock("合并摘要与微字封面", intArrayOf(558, 559, 862, 566), confidence = 0.86f),
+            ),
+        )) {
+            val landscapeOkOut = runMeThumbnailDriver(extraBlocks = extra, pixelFn = landscape16x9Pixels)
+            assertDebugMenuStateOrReleaseHidden(landscapeOkOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+            assertFalse(landscapeOkOut.any { it.hasBubbleContainerProof })
+            assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(landscapeOkOut, wxid).ok)
+        }
+
+        // Positive 7: Standalone right-side text with 1-2px clipped left/right vertical glyph stems (e.g. "[直播中]")
+        // situated between real 1px full-width WeChat hairline menu dividers within 30px of tyPx/byPx MUST pass!
+        val divTopPy = (534 * h) / 1000
+        val divBotPy = (578 * h) / 1000
+        val clippedGlyphsWithHairlineDividersPixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            val clipLx = (700 * w) / 1000
+            val clipRx = (852 * w) / 1000
+            val clipTy = (548 * h) / 1000
+            val clipBy = (564 * h) / 1000
+            val inKerning = (px / 22) % 3 == 2 && (px % 22) in 0..3
+            when {
+                (py == divTopPy || py == divBotPy) && nx in 140..999 -> 0xFFE5E5E5.toInt()
+                py in clipTy..clipBy && (px in (clipLx - 2)..(clipLx - 1) || px in (clipRx + 1)..(clipRx + 2)) -> 0xFF7A7A7A.toInt()
+                px in clipLx..clipRx && py in clipTy..clipBy && !inKerning && px % 4 == 0 -> 0xFF7A7A7A.toInt()
+                else -> buildThumbnailRowPixels(withMenuRowPixels = true, thumbLeftNorm = 999, thumbRightNorm = 998)(px, py)
+            }
+        }
+        val clippedGlyphsOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("[直播动态]", intArrayOf(700, 548, 852, 564), confidence = 0.89f)),
+            pixelFn = clippedGlyphsWithHairlineDividersPixels,
+        )
+        assertDebugMenuStateOrReleaseHidden(clippedGlyphsOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+        assertFalse(clippedGlyphsOut.any { it.hasBubbleContainerProof })
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(clippedGlyphsOut, wxid).ok)
+
+        // Positive 8: 1px #E5E5E5-framed white-background friend avatar beside 2-line summary, plus short 2-3 char
+        // summary [695..770] or left-aligned micro-caption [786..806] merged into composite Me-row block MUST pass!
+        val whiteAvatarFramedPixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            val avLx = (522 * w) / 1000
+            val avRx = (552 * w) / 1000
+            val avTy = (542 * h) / 1000
+            val avBy = (569 * h) / 1000
+            when {
+                px in avLx..avRx && py in avTy..avBy -> when {
+                    px == avLx || px == avRx || py == avTy || py == avBy -> 0xFFE5E5E5.toInt()
+                    nx in 531..543 && ny in 550..561 -> 0xFF3A7AFE.toInt()
+                    else -> 0xFFFFFFFF.toInt()
+                }
+                else -> landscape16x9Pixels(px, py)
+            }
+        }
+        for (extra in listOf(
+            listOf(
+                OcrLineBlock("白底头像首行", intArrayOf(558, 544, 770, 552), confidence = 0.88f),
+                OcrLineBlock("白底头像次行", intArrayOf(558, 559, 770, 567), confidence = 0.87f),
+                OcrLineBlock("微字封面", intArrayOf(794, 561, 862, 565), confidence = 0.89f),
+            ),
+            listOf(OcrLineBlock("新动态微字", intArrayOf(695, 559, 862, 566), confidence = 0.86f)),
+            listOf(OcrLineBlock("长摘要左微字", intArrayOf(558, 559, 806, 566), confidence = 0.86f)),
+        )) {
+            val whiteAvatarOkOut = runMeThumbnailDriver(extraBlocks = extra, pixelFn = whiteAvatarFramedPixels)
+            assertDebugMenuStateOrReleaseHidden(whiteAvatarOkOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+            assertFalse(whiteAvatarOkOut.any { it.hasBubbleContainerProof })
+            assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(whiteAvatarOkOut, wxid).ok)
+        }
+
+        // Counterexample E2: 1px semicircle-capped hollow capsule with tight 3px inner white padding MUST still reject!
+        val tightHollowCapsulePixels: (Int, Int) -> Int = { px, py ->
+            val r = 19
+            val cyCap = 1325
+            val leftCx = 613 + r
+            val rightCx = 831 - r
+            val onStraightBorder = (py == cyCap - r || py == cyCap + r) && px in leftCx..rightCx
+            val dxL = leftCx - px
+            val dxR = px - rightCx
+            val dy = py - cyCap
+            val onLeftCap = px < leftCx && kotlin.math.abs(dxL * dxL + dy * dy - r * r) <= r
+            val onRightCap = px > rightCx && kotlin.math.abs(dxR * dxR + dy * dy - r * r) <= r
+            when {
+                onStraightBorder || onLeftCap || onRightCap -> 0xFF9E9E9E.toInt()
+                px in (leftCx - 4)..(rightCx + 4) && py in (cyCap - r + 4)..(cyCap + r - 4) &&
+                    ((py in setOf(cyCap - r + 4, cyCap + r - 4) && px % 6 != 0) || px % 4 == 0) -> 0xFF4A4A4A.toInt()
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        val tightHollowCapsuleOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("紧凑圆角空心胶囊", intArrayOf(568, 552, 770, 564), confidence = 0.91f)),
+            pixelFn = tightHollowCapsulePixels,
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(tightHollowCapsuleOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(tightHollowCapsuleOut, wxid).ok)
+
+        // Counterexample E3: 1px-bordered 308px wide composite card wrapping [text + gap + 16:9 thumbnail] MUST reject!
+        val borderedCompositeCardPixels: (Int, Int) -> Int = { px, py ->
+            val cardLx = (600 * w) / 1000
+            val cardRx = (885 * w) / 1000
+            val cardTy = (546 * h) / 1000
+            val cardBy = (570 * h) / 1000
+            when {
+                (py == cardTy || py == cardBy) && px in cardLx..cardRx -> 0xFF9E9E9E.toInt()
+                (px == cardLx || px == cardRx) && py in cardTy..cardBy -> 0xFF9E9E9E.toInt()
+                else -> landscape16x9Pixels(px, py)
+            }
+        }
+        val borderedCompositeOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("外框复合卡片", intArrayOf(604, 548, 881, 568), confidence = 0.88f)),
+            pixelFn = borderedCompositeCardPixels,
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(borderedCompositeOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(borderedCompositeOut, wxid).ok)
+
+        // Counterexample E4: 2-line tall narrow semicircle-capped hollow capsule (R_outer=39, R_inner=35) MUST reject!
+        val tallTwoLineCapsulePixels: (Int, Int) -> Int = { px, py ->
+            val rOut = 39
+            val rIn = 35
+            val cyCap = 1320
+            val leftCx = 799
+            val rightCx = 800
+            val dx = when {
+                px < leftCx -> leftCx - px
+                px > rightCx -> px - rightCx
+                else -> 0
+            }
+            val dy = py - cyCap
+            val distSq = dx * dx + dy * dy
+            val onBorder = distSq in (rIn * rIn)..(rOut * rOut)
+            val inKerning = (px / 18) % 3 == 2 && (px % 18) in 0..2
+            when {
+                onBorder -> 0xFF9E9E9E.toInt()
+                px in 771..828 && py in 1293..1313 && !inKerning && px % 3 == 0 -> 0xFF4A4A4A.toInt()
+                px in 771..828 && py in 1327..1347 && !inKerning && px % 3 == 1 -> 0xFF4A4A4A.toInt()
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        val tallTwoLineCapsuleOut = runMeThumbnailDriver(
+            extraBlocks = listOf(
+                OcrLineBlock("双行顶", intArrayOf(714, 544, 767, 553), confidence = 0.90f),
+                OcrLineBlock("双行底", intArrayOf(714, 559, 767, 568), confidence = 0.90f),
+            ),
+            pixelFn = tallTwoLineCapsulePixels,
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(tallTwoLineCapsuleOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(tallTwoLineCapsuleOut, wxid).ok)
+
+        // Counterexample F: 16:9 compact (100x57px, aspect ~1.75) flat-solid green/red pill with 4-norm-unit micro-caption MUST reject!
+        val flatLandscapePillPixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            when {
+                nx in 780..872 && (ny in 538..545 || ny in 571..578) -> 0xFFFFFFFF.toInt()
+                nx in 780..872 && ny in 546..570 -> if (nx in 800..852 && ny in 556..562) 0xFF1A1A1A.toInt() else 0xFF95EC69.toInt()
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        val flatLandscapePillOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("好", intArrayOf(796, 557, 856, 561), confidence = 0.92f)),
+            pixelFn = flatLandscapePillPixels,
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(flatLandscapePillOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(flatLandscapePillOut, wxid).ok)
     }
 
     @Test
