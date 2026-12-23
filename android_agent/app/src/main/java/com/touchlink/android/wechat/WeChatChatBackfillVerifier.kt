@@ -629,6 +629,87 @@ object WeChatChatBackfillVerifier {
     private fun canonicalizeTimeBarForCorroboration(text: String): String =
         text.trim().replace('：', ':').replace(Regex("\\s+"), "")
 
+    private fun isCjkIdeographChar(ch: Char): Boolean {
+        val cp = ch.code
+        return cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0xF900..0xFAFF
+    }
+
+    private fun isAsciiAlnumChar(ch: Char): Boolean =
+        ch in '0'..'9' || ch in 'a'..'z' || ch in 'A'..'Z'
+
+    private fun isCjkSentencePausePunct(ch: Char): Boolean =
+        ch == ',' || ch == '，' || ch == '。' ||
+            ch == '!' || ch == '！' || ch == '?' || ch == '？' ||
+            ch == ';' || ch == '；' || ch == ':' || ch == '：'
+
+    internal fun canonicalizeCjkSentencePunctuationLine(raw: String): String? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        if (s.contains("微信号") || s.contains("wechat", ignoreCase = true) || foldWechatIdLabelColonForMatch(s) != null) {
+            return null
+        }
+        var hasCjk = false
+        for (ch in s) {
+            val t = Character.getType(ch)
+            if (t == Character.FORMAT.toInt() || t == Character.CONTROL.toInt() || t == Character.SURROGATE.toInt()) {
+                return null
+            }
+            if (isCjkIdeographChar(ch)) hasCjk = true
+        }
+        if (!hasCjk) return null
+        val sb = StringBuilder(s.length)
+        for (i in s.indices) {
+            val ch = s[i]
+            if (ch == ' ' &&
+                i > 0 &&
+                i + 1 < s.length &&
+                (isCjkSentencePausePunct(s[i - 1]) || (s[i - 1] == '.' && i >= 2 && isCjkIdeographChar(s[i - 2]))) &&
+                isCjkIdeographChar(s[i + 1])
+            ) {
+                continue
+            }
+            val mapped = when (ch) {
+                '，' -> ','
+                '？' -> '?'
+                '！' -> '!'
+                '；' -> ';'
+                '：' -> ':'
+                '（' -> '('
+                '）' -> ')'
+                '【' -> '['
+                '】' -> ']'
+                '“', '”', '＂' -> '"'
+                '‘', '’', '＇' -> if (i > 0 && i + 1 < s.length && isAsciiAlnumChar(s[i - 1]) && isAsciiAlnumChar(s[i + 1])) ch else '\''
+                '～' -> '~'
+                '。' -> if (
+                    i > 0 &&
+                    isCjkIdeographChar(s[i - 1]) &&
+                    (i + 1 >= s.length || (!isAsciiAlnumChar(s[i + 1]) && s[i + 1] != '.' && s[i + 1] != '。'))
+                ) {
+                    '.'
+                } else {
+                    ch
+                }
+                else -> ch
+            }
+            sb.append(mapped)
+        }
+        return sb.toString()
+    }
+
+    internal fun canonicalizeCjkSentencePunctuationForAnchor(rawText: String): String {
+        if (rawText.isEmpty()) return rawText
+        if ('\n' !in rawText) {
+            return canonicalizeCjkSentencePunctuationLine(rawText) ?: rawText
+        }
+        val lines = rawText.split('\n')
+        val out = ArrayList<String>(lines.size)
+        for (line in lines) {
+            out.add(canonicalizeCjkSentencePunctuationLine(line) ?: line)
+        }
+        return out.joinToString("\n")
+    }
+
     internal fun hasCorroboratedTextConfidence(
         block: OcrLineBlock,
         allowWechatIdLabelColonFold: Boolean = false,
@@ -651,7 +732,11 @@ object WeChatChatBackfillVerifier {
         ) {
             return true
         }
-        if (!allowWechatIdLabelColonFold) return false
+        if (!allowWechatIdLabelColonFold) {
+            val canonPrimary = canonicalizeCjkSentencePunctuationLine(primary)
+            val canonSecondary = canonicalizeCjkSentencePunctuationLine(secondary)
+            return canonPrimary != null && canonPrimary == canonSecondary
+        }
         val foldedPrimary = foldWechatIdLabelColonForMatch(primary) ?: return false
         val foldedSecondary = foldWechatIdLabelColonForMatch(secondary) ?: return false
         return foldedPrimary == foldedSecondary
