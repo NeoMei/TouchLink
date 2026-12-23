@@ -820,7 +820,7 @@ class WeChatProjectionContinuityProof(
             ) {
                 continue
             }
-            val clean = normalizeForHash(item.text)
+            val clean = normalizeForHash(item.resolvedAnchorText())
             if (clean.length < 2) continue
             val hash = sha256Short("${item.side.name}:$clean")
             if (!seen.add(hash)) continue

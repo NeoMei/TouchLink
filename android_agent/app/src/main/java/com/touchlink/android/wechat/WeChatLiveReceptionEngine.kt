@@ -2633,8 +2633,9 @@ class WeChatLiveReceptionEngine(
             appendAnchorLocked(token)
             lastObservedAnchors.add(ObservedAnchorItem(token, item.bounds.copyOf()))
             if (token.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
-                val canonText = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationForAnchor(item.text)
-                val occHash = sha256Hex("${item.sectionTimeHint}|$canonText")
+                val canonTime = WeChatChatBackfillVerifier.canonicalizeSectionTimeHintForAnchor(item.sectionTimeHint)
+                val canonText = item.resolvedAnchorText()
+                val occHash = sha256Hex("$canonTime|$canonText")
                 val baseOcc = occurrenceCounts.getOrDefault(occHash, 0)
                 occurrenceCounts[occHash] = baseOcc + 1
                 progressKeys.add("${occHash.take(16)}:$baseOcc")
@@ -2734,8 +2735,9 @@ class WeChatLiveReceptionEngine(
                 stagedTokens.add(token to "")
                 continue
             }
-            val canonText = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationForAnchor(item.text)
-            val occHash = sha256Hex("${item.sectionTimeHint}|$canonText")
+            val canonTime = WeChatChatBackfillVerifier.canonicalizeSectionTimeHintForAnchor(item.sectionTimeHint)
+            val canonText = item.resolvedAnchorText()
+            val occHash = sha256Hex("$canonTime|$canonText")
             val baseOcc = stagedOccHashes[occHash] ?: occurrenceCounts.getOrDefault(occHash, 0)
             stagedOccHashes[occHash] = baseOcc + 1
 
@@ -3351,8 +3353,7 @@ class WeChatLiveReceptionEngine(
     private fun toAnchorToken(item: WeChatChatBackfillVerifier.ParsedChatItem): AnchorToken? {
         if (item.isSystemNotice) return null
         if (item.side == WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS) return null
-        val canonText = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationForAnchor(item.text)
-        return AnchorToken(side = item.side, textHash = sha256Hex(canonText))
+        return AnchorToken(side = item.side, textHash = sha256Hex(item.resolvedAnchorText()))
     }
 
     private fun appendAnchorLocked(token: AnchorToken) {
