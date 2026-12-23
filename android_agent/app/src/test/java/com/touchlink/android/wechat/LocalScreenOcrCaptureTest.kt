@@ -4609,6 +4609,33 @@ class LocalScreenOcrCaptureTest {
             assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(landscapeOkOut, wxid).ok)
         }
 
+        // Positive 7: Standalone right-side text with 1-2px clipped left/right vertical glyph stems (e.g. "[直播中]")
+        // situated between real 1px full-width WeChat hairline menu dividers within 30px of tyPx/byPx MUST pass!
+        val divTopPy = (534 * h) / 1000
+        val divBotPy = (578 * h) / 1000
+        val clippedGlyphsWithHairlineDividersPixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            val clipLx = (700 * w) / 1000
+            val clipRx = (852 * w) / 1000
+            val clipTy = (548 * h) / 1000
+            val clipBy = (564 * h) / 1000
+            val inKerning = (px / 22) % 3 == 2 && (px % 22) in 0..3
+            when {
+                (py == divTopPy || py == divBotPy) && nx in 140..999 -> 0xFFE5E5E5.toInt()
+                py in clipTy..clipBy && (px in (clipLx - 2)..(clipLx - 1) || px in (clipRx + 1)..(clipRx + 2)) -> 0xFF7A7A7A.toInt()
+                px in clipLx..clipRx && py in clipTy..clipBy && !inKerning && px % 4 == 0 -> 0xFF7A7A7A.toInt()
+                else -> buildThumbnailRowPixels(withMenuRowPixels = true, thumbLeftNorm = 999, thumbRightNorm = 998)(px, py)
+            }
+        }
+        val clippedGlyphsOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("[直播动态]", intArrayOf(700, 548, 852, 564), confidence = 0.89f)),
+            pixelFn = clippedGlyphsWithHairlineDividersPixels,
+        )
+        assertDebugMenuStateOrReleaseHidden(clippedGlyphsOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+        assertFalse(clippedGlyphsOut.any { it.hasBubbleContainerProof })
+        assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(clippedGlyphsOut, wxid).ok)
+
         // Counterexample E2: 1px semicircle-capped hollow capsule with tight 3px inner white padding MUST still reject!
         val tightHollowCapsulePixels: (Int, Int) -> Int = { px, py ->
             val r = 19
