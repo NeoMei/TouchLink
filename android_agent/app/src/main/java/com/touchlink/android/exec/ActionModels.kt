@@ -26,6 +26,7 @@ import com.touchlink.android.wechat.WeChatActionKind
 import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WeChatReconcileOcrHomeList
 import com.touchlink.android.wechat.WeChatSlot
 import com.touchlink.android.wechat.WeChatWindowSource
 import org.json.JSONArray
@@ -1110,6 +1111,58 @@ class ObservationCollector internal constructor(
             rawEnvelope = envelope,
             rawScreenshotB64 = finalB64,
         )
+        if (isUnreadReconcile && includeTree && !includeScreenshot &&
+            (annotated.envelope.optJSONArray("nodes")?.length() ?: 0) == 0
+        ) {
+            val ocrNodes = try {
+                val svc = AgentAccessibilityService.instance
+                val metas = svc?.getVisibleAppWindowMetas().orEmpty()
+                val singleWin = metas.singleOrNull()
+                val engineState = engine.snapshotUnreadEvidenceEngineState()
+                val activity = annotated.envelope.optString("activity", "").trim().ifBlank {
+                    singleWin?.let { svc?.getObservedWeChatActivityForWindow(it.windowId) }.orEmpty()
+                }
+                val pkg = annotated.envelope.optString("pkg", "").trim().ifBlank { prePkg }
+                WeChatReconcileOcrHomeList.resolveStructuralNodes(
+                    purpose = cleanPurpose,
+                    includeTree = includeTree,
+                    includeScreenshot = includeScreenshot,
+                    currentNodeCount = 0,
+                    imeVisible = (snap?.imeVisible ?: false) || (svc?.inspectImeVisibleForReconcile() ?: true),
+                    screenUnlocked = screenUnlocked && bridge.isDeviceUnlocked(),
+                    hasA11y = hasA11y && svc != null,
+                    pkg = pkg,
+                    activity = activity,
+                    guardDecision = guardDecision,
+                    expectedBoundWechatId = engineState.boundWechatId,
+                    cloneSlotWire = annotated.envelope.optString("active_clone_slot", guardDecision.activeCloneSlot),
+                    inAppAccountSwitched = engineState.inAppAccountSwitched,
+                    cloneOrChooserActive = engineState.cloneOrChooserActive,
+                    hasOcrConsentOrContinuity = engineState.hasOcrConsentSuspension || engineState.hasContinuityVerification,
+                    visibleWindows = metas,
+                    expectedWindowId = singleWin?.windowId ?: bridge.currentActiveWindowId(),
+                    loadProbe = { winId ->
+                        if (svc == null) {
+                            null to "no_service"
+                        } else {
+                            WeChatReconcileOcrHomeList.captureLiveProbe(svc, overlayGate, winId, activity)
+                        }
+                    },
+                    postShotCheck = { winId, probe ->
+                        if (svc == null || !bridge.isDeviceUnlocked()) {
+                            false
+                        } else {
+                            WeChatReconcileOcrHomeList.verifyLivePostShot(svc, engine, engineState.boundWechatId, guardDecision, winId, probe)
+                        }
+                    },
+                )
+            } catch (t: Throwable) {
+                null
+            }
+            if (ocrNodes != null && ocrNodes.length() > 0) {
+                WeChatReconcileOcrHomeList.annotateEnvelopeIfNeeded(annotated.envelope, ocrNodes)
+            }
+        }
         val envNodes = annotated.envelope.optJSONArray("nodes")?.length() ?: 0
         val preAnnotatedCount = envelope.optJSONArray("nodes")?.length() ?: 0
         val stripped = (capturedForGuard?.debugStats?.guardStrippedNodes == true) || preAnnotatedCount > envNodes

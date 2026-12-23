@@ -1678,6 +1678,54 @@ class AgentAccessibilityService : AccessibilityService() {
         return inspectWindowsInternal(w, h, retainRoots = false).visibleMetas
     }
 
+    internal fun inspectImeVisibleForReconcile(): Boolean {
+        val (w, h) = getScreenSize()
+        return inspectWindowsInternal(w, h, retainRoots = false).imeVisible
+    }
+
+    internal fun hasUnexpectedOverlayForOcrReconcile(screenW: Int, screenH: Int): Boolean {
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        for (w in winList) {
+            val rect = Rect()
+            w.getBoundsInScreen(rect)
+            val hasVisibleBounds = rect.width() > 0 && rect.height() > 0 &&
+                rect.right > 0 && rect.bottom > 0 &&
+                rect.left < screenW && rect.top < screenH
+            val title = w.title?.toString()?.trim().orEmpty()
+            val rootNode = runCatching { w.root }.getOrNull()
+            val rPkg = rootNode?.packageName?.toString()?.trim().orEmpty()
+            @Suppress("DEPRECATION")
+            runCatching { rootNode?.recycle() }
+            when (w.type) {
+                AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> return true
+                AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY,
+                -> {
+                    if (hasVisibleBounds && rPkg != OWN_PACKAGE) return true
+                }
+                AccessibilityWindowInfo.TYPE_APPLICATION -> {
+                    if (hasVisibleBounds && rPkg == OWN_PACKAGE) {
+                        val (sw, sh) = getScreenSize()
+                        val wNormH = (rect.height() * 1000) / sh.coerceAtLeast(1)
+                        val rectNormTop = (rect.top.coerceAtLeast(0) * 1000) / sh.coerceAtLeast(1)
+                        if (wNormH > 60 && rectNormTop < 130) return true
+                    }
+                    if (w.isFocused && w.isActive && rPkg == OWN_PACKAGE) return true
+                }
+                else -> {
+                    if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD && hasVisibleBounds && rPkg != OWN_PACKAGE) {
+                        if (rPkg == "com.android.systemui") {
+                            if (WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = title)) return true
+                        } else if (rPkg.isNotEmpty() || WeChatInAppAccountDetector.hasCloneTitleMarker(title)) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     private fun inspectWindowsInternal(
         screenW: Int,
         screenH: Int,
