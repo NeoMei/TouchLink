@@ -4636,6 +4636,39 @@ class LocalScreenOcrCaptureTest {
         assertFalse(clippedGlyphsOut.any { it.hasBubbleContainerProof })
         assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(clippedGlyphsOut, wxid).ok)
 
+        // Positive 8: 1px #E5E5E5-framed white-background friend avatar beside 2-line summary, plus short 2-3 char
+        // summary [695..770] or left-aligned micro-caption [786..806] merged into composite Me-row block MUST pass!
+        val whiteAvatarFramedPixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            val avLx = (522 * w) / 1000
+            val avRx = (552 * w) / 1000
+            val avTy = (542 * h) / 1000
+            val avBy = (569 * h) / 1000
+            when {
+                px in avLx..avRx && py in avTy..avBy -> when {
+                    px == avLx || px == avRx || py == avTy || py == avBy -> 0xFFE5E5E5.toInt()
+                    nx in 531..543 && ny in 550..561 -> 0xFF3A7AFE.toInt()
+                    else -> 0xFFFFFFFF.toInt()
+                }
+                else -> landscape16x9Pixels(px, py)
+            }
+        }
+        for (extra in listOf(
+            listOf(
+                OcrLineBlock("白底头像首行", intArrayOf(558, 544, 770, 552), confidence = 0.88f),
+                OcrLineBlock("白底头像次行", intArrayOf(558, 559, 770, 567), confidence = 0.87f),
+                OcrLineBlock("微字封面", intArrayOf(794, 561, 862, 565), confidence = 0.89f),
+            ),
+            listOf(OcrLineBlock("新动态微字", intArrayOf(695, 559, 862, 566), confidence = 0.86f)),
+            listOf(OcrLineBlock("长摘要左微字", intArrayOf(558, 559, 806, 566), confidence = 0.86f)),
+        )) {
+            val whiteAvatarOkOut = runMeThumbnailDriver(extraBlocks = extra, pixelFn = whiteAvatarFramedPixels)
+            assertDebugMenuStateOrReleaseHidden(whiteAvatarOkOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+            assertFalse(whiteAvatarOkOut.any { it.hasBubbleContainerProof })
+            assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(whiteAvatarOkOut, wxid).ok)
+        }
+
         // Counterexample E2: 1px semicircle-capped hollow capsule with tight 3px inner white padding MUST still reject!
         val tightHollowCapsulePixels: (Int, Int) -> Int = { px, py ->
             val r = 19

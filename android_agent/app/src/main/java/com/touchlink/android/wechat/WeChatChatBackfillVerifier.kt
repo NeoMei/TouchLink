@@ -4008,7 +4008,7 @@ object WeChatChatBackfillVerifier {
         }
         val leftWallColor = detectThinSideBorderOrCapsuleArcColor(lxPx - padBorderX, lxPx - 1, outerDir = -1)
         val rightWallColor = detectThinSideBorderOrCapsuleArcColor(rxPx + 1, rxPx + padBorderX, outerDir = 1)
-        if (leftWallColor != null || rightWallColor != null) {
+        if (leftWallColor != null && rightWallColor != null && rgbDistance(leftWallColor, rightWallColor) <= 36) {
             return false
         }
 
@@ -4065,8 +4065,8 @@ object WeChatChatBackfillVerifier {
         } ?: return false
         val yLoPx = ((y1 * heightPx) / 1000).coerceIn(0, heightPx - 1)
         val yHiPx = ((y2 * heightPx) / 1000).coerceIn(yLoPx + 1, heightPx - 1)
-        val splitLo = maxOf(x1 + 97, 693, x2 - 142)
-        val splitHi = minOf(x2 - 38, 885)
+        val splitLo = maxOf(x1 + 18, 658, x2 - 167)
+        val splitHi = minOf(x2 - 10, 885)
         if (splitHi < splitLo) return false
         for (splitNormX in splitLo..splitHi step 2) {
             val spx = ((splitNormX * widthPx) / 1000).coerceIn(0, widthPx - 1)
