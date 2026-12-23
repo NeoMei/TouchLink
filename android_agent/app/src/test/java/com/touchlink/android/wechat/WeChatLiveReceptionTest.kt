@@ -10796,4 +10796,302 @@ class WeChatLiveReceptionTest {
             assertEquals(negName, LiveReceptionStatus.IDLE, rNeg.status)
         }
     }
+
+    @Test
+    fun testFullWidthPostMediaMultiLineInboundBaselineAndIncrementalContinuityGuards() {
+        val (guardDec, custSess) = prepareVerifiedOcrSession(
+            role = ContactVerificationRole.CUSTOMER,
+            primaryWechatId = "wxid_cs_postmedia_01",
+            contactTitle = "宽气泡客户",
+            contactWechatId = "wxid_cust_postmedia_1",
+            verificationId = "cv_postmedia_1",
+            subscriptionId = "sub_postmedia_1",
+            baseTimeMs = 1_767_500_000_000L,
+        )
+        val obs = WindowObservationInput(pkg = WECHAT_PACKAGE, windowId = 998, nowMs = 1_767_500_001_000L)
+        val canvas = 0xFFEDEDED.toInt()
+        val inputRgb = 0xFFF7F7F7.toInt()
+        val dividerGray = 0xFFD9D9D9.toInt()
+        val textGray = 0xFF888888.toInt()
+        val whiteBubble = 0xFFFFFFFF.toInt()
+        val greenBubble = 0xFF95EC69.toInt()
+        val avatarFill = 0xFF3A7BD5.toInt()
+        val avatarStripe = 0xFF2B5EA8.toInt()
+        val mediaFill = 0xFF2D6A4F.toInt()
+        val mediaStripe = 0xFF52B788.toInt()
+        val widthPx = 1080
+        val heightPx = 2376
+
+        fun glyphStroke(px: Int, py: Int, rx: Int, ry: Int, rw: Int, rh: Int): Boolean {
+            if (px !in rx until (rx + rw) || py !in ry until (ry + rh)) return false
+            val gx = px - rx
+            val gy = py - ry
+            if (gx % 24 >= 16) return false
+            return (gy in 4 until (rh - 4)) && ((gx % 6 < 3) || (gy % 10 < 3))
+        }
+
+        fun buildPostMediaPixels(
+            shiftUpPx: Int = 0,
+            includeTrailing: Boolean = true,
+            includeTime1: Boolean = true,
+            msg1Bubble: SyntheticRect? = null,
+            msg1Avatar: SyntheticRect? = null,
+            msg2Bubble: SyntheticRect? = null,
+            msg2Avatar: SyntheticRect? = null,
+            extraSticker: SyntheticRect? = null,
+        ): (Int, Int) -> Int {
+            val avL = 32
+            val avR = 140
+            val avT = 1160 - shiftUpPx
+            val avB = 1268 - shiftUpPx
+            val mdL = 171
+            val mdR = 470
+            val mdT = 1160 - shiftUpPx
+            val mdB = 1698 - shiftUpPx
+            val trX = 384
+            val trW = 310
+            val trY = 1744 - shiftUpPx
+            val trH = 37
+            val tbX = 486
+            val tbW = 108
+            val tbY = 1852 - shiftUpPx
+            val tbH = 32
+            val inputTopPx = 2180
+            return { px, py ->
+                when {
+                    py in (inputTopPx - 4) until inputTopPx -> dividerGray
+                    py >= inputTopPx -> inputRgb
+                    px in avL..avR && py in avT..avB -> if ((px + py) % 6 < 3) avatarFill else avatarStripe
+                    px in mdL..mdR && py in mdT..mdB -> if ((px - mdL) % 24 < 12) mediaFill else mediaStripe
+                    extraSticker != null && extraSticker.contains(px, py) -> extraSticker.colorAt(px, py)
+                    msg1Avatar != null && msg1Avatar.contains(px, py) -> msg1Avatar.colorAt(px, py)
+                    msg1Bubble != null && msg1Bubble.contains(px, py) -> msg1Bubble.colorAt(px, py)
+                    msg2Avatar != null && msg2Avatar.contains(px, py) -> msg2Avatar.colorAt(px, py)
+                    msg2Bubble != null && msg2Bubble.contains(px, py) -> msg2Bubble.colorAt(px, py)
+                    includeTrailing && glyphStroke(px, py, trX, trY, trW, trH) -> textGray
+                    includeTime1 && glyphStroke(px, py, tbX, tbY, tbW, tbH) -> textGray
+                    else -> canvas
+                }
+            }
+        }
+
+        // Real WeChat 8.x symmetric full-width left bubble on 1080x2376: lx=165 (152‰), rx=915 (847‰ -> ml=152‰, mr=153‰, |ml-mr|=1 < 24),
+        // disambiguated exclusively by top-aligned square left customer avatar + empty right self-avatar slot!
+        val fullWidthMsg1Bubble = SyntheticRect(165, 1940, 750, 168, whiteBubble)
+        val fullWidthMsg1Avatar = SyntheticRect(36, 1940, 102, 102, avatarFill, avatarStripe)
+
+        val baseBlocks = listOf(
+            OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧消息模糊", intArrayOf(500, 260, 845, 295), confidence = 0.42f),
+            OcrLineBlock("13:50", intArrayOf(445, 380, 555, 410), confidence = 0.96f),
+            // Avatar texture low-conf OCR inside media avatar [32..140, 1160..1268] -> norm [29..130, 488..534]
+            OcrLineBlock("微", intArrayOf(56, 502, 95, 518), confidence = 0.46f),
+            // Trailing hint row at y=1744..1781 -> norm 734..750
+            OcrLineBlock("查看原图提示", intArrayOf(356, 734, 642, 750), confidence = 0.94f),
+            // Section time bar at y=1852..1884 -> norm 779..793
+            OcrLineBlock("14:07", intArrayOf(450, 779, 550, 793), confidence = 0.97f),
+            // 2-line full-width left bubble at y=1940..2108 -> line 1 spans 155..826 (centered-looking raw box!), line 2 spans 155..430
+            OcrLineBlock("首行满宽客户咨询文本不会误判居中", intArrayOf(155, 828, 826, 848), confidence = 0.97f),
+            OcrLineBlock("次行短尾续接", intArrayOf(155, 858, 430, 878), confidence = 0.97f),
+        )
+        val basePixels = buildPostMediaPixels(
+            msg1Bubble = fullWidthMsg1Bubble,
+            msg1Avatar = fullWidthMsg1Avatar,
+        )
+        val sampledBase = recognizeSyntheticChatFrame(baseBlocks, widthPx, heightPx, basePixels)
+        val baseObs = sampledBase.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
+        assertNotNull(baseObs)
+        assertFalse(baseObs!!.rejectReasonCode, baseObs.hasUnexplainedContentBelowMedia)
+        assertTrue(baseObs.rejectReasonCode, baseObs.hasNeutralBottomWhitespace)
+
+        // 1. Enable baseline with existing post-media 2-line full-width inbound bubble -> ACTIVE, 0 queued (history NOT re-uploaded!)
+        val live = WeChatLiveReceptionEngine()
+        val baseRes = live.enableFromOcr(
+            sampledBase, obs, guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(baseRes.mediaBoundaryRejectDiag + " / " + baseRes.debugDiagnostic, LiveReceptionStatus.ACTIVE, baseRes.status)
+        assertEquals(0, baseRes.newlyQueuedCount)
+        assertEquals(0, live.getPendingCount())
+
+        // 2. Stationary STEP on same screen -> ACTIVE, STEP_COLLECTED, 0 newly queued
+        val sameStep = live.stepFromOcr(
+            sampledBase, obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_000L, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.ACTIVE, sameStep.status)
+        assertEquals(0, sameStep.newlyQueuedCount)
+        assertEquals(0, live.getPendingCount())
+
+        // 2b. When a new post-media full-width inbound bubble auto-scrolls an old top blurred right bubble off-screen,
+        // leaving only avatar-texture OCR noise + corroborated trailing row + corroborated post-media inbound bubble,
+        // enableFromOcr + stepFromOcr MUST succeed (0 queued at baseline, 1 queued on next appended inbound),
+        // while noRightBlur WITHOUT post-media inbound bubble (tested in avatar-noise suite above) still rejects!
+        run {
+            val scrolledOffTopRightBlocks = baseBlocks.filterNot { it.text == "右侧旧消息模糊" }
+            val scrolledSampled = recognizeSyntheticChatFrame(scrolledOffTopRightBlocks, widthPx, heightPx, basePixels)
+            val scrolledEng = WeChatLiveReceptionEngine()
+            val scrolledRes = scrolledEng.enableFromOcr(
+                scrolledSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(
+                scrolledRes.mediaBoundaryRejectDiag + " / " + scrolledRes.debugDiagnostic,
+                LiveReceptionStatus.ACTIVE,
+                scrolledRes.status,
+            )
+            assertEquals(0, scrolledRes.newlyQueuedCount)
+            val scrolledSameStep = scrolledEng.stepFromOcr(
+                scrolledSampled, obs.copy(nowMs = obs.nowMs + 500L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 500L, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, scrolledSameStep.status)
+            assertEquals(0, scrolledSameStep.newlyQueuedCount)
+        }
+
+        // 3. Shifted-up STEP with a 2nd new full-width 2-line inbound bubble appended -> queues ONLY the 2nd bubble once!
+        val shift = 210
+        val shiftNorm = (shift * 1000) / heightPx // 88
+        val shiftedMsg1Bubble = SyntheticRect(165, 1940 - shift, 750, 168, whiteBubble)
+        val shiftedMsg1Avatar = SyntheticRect(36, 1940 - shift, 102, 102, avatarFill, avatarStripe)
+        val msg2Bubble = SyntheticRect(165, 1960, 750, 168, whiteBubble)
+        val msg2Avatar = SyntheticRect(36, 1960, 102, 102, avatarFill, avatarStripe)
+        val step2Blocks = listOf(
+            OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧消息模糊", intArrayOf(500, 260 - shiftNorm, 845, 295 - shiftNorm), confidence = 0.42f),
+            OcrLineBlock("13:50", intArrayOf(445, 380 - shiftNorm, 555, 410 - shiftNorm), confidence = 0.96f),
+            OcrLineBlock("微", intArrayOf(56, 502 - shiftNorm, 95, 518 - shiftNorm), confidence = 0.46f),
+            OcrLineBlock("查看原图提示", intArrayOf(356, 734 - shiftNorm, 642, 750 - shiftNorm), confidence = 0.94f),
+            OcrLineBlock("14:07", intArrayOf(450, 779 - shiftNorm, 550, 793 - shiftNorm), confidence = 0.97f),
+            OcrLineBlock("首行满宽客户咨询文本不会误判居中", intArrayOf(155, 828 - shiftNorm, 826, 848 - shiftNorm), confidence = 0.97f),
+            OcrLineBlock("次行短尾续接", intArrayOf(155, 858 - shiftNorm, 430, 878 - shiftNorm), confidence = 0.97f),
+            OcrLineBlock("第二条满宽新消息首行文本完整拼接", intArrayOf(155, 837, 826, 857), confidence = 0.98f),
+            OcrLineBlock("第二条短尾", intArrayOf(155, 867, 390, 887), confidence = 0.98f),
+        )
+        val step2Pixels = buildPostMediaPixels(
+            shiftUpPx = shift,
+            msg1Bubble = shiftedMsg1Bubble,
+            msg1Avatar = shiftedMsg1Avatar,
+            msg2Bubble = msg2Bubble,
+            msg2Avatar = msg2Avatar,
+        )
+        val sampledStep2 = recognizeSyntheticChatFrame(step2Blocks, widthPx, heightPx, step2Pixels)
+        val step2Res = live.stepFromOcr(
+            sampledStep2, obs.copy(nowMs = obs.nowMs + 2_000L), guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 2_000L, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(step2Res.errorCode + " / " + step2Res.debugDiagnostic, LiveReceptionStatus.ACTIVE, step2Res.status)
+        assertEquals(1, step2Res.newlyQueuedCount)
+        assertEquals(1, live.getPendingCount())
+        assertEquals("第二条满宽新消息首行文本完整拼接 第二条短尾", live.peekNextPending()?.contentText)
+
+        // 4. Symmetric full-width 2-line right-aligned green self bubble (lx=166 -> ml=153‰ in 145..169‰, rx=944 -> mr=125‰, ml-mr=28>=24) in normal chat
+        run {
+            val rightPixels: (Int, Int) -> Int = { px, py ->
+                when {
+                    py in 2176..2179 -> dividerGray
+                    py >= 2180 -> inputRgb
+                    px in 960..1055 && py in 900..995 -> avatarFill
+                    px in 166..944 && py in 900..1068 -> greenBubble
+                    else -> canvas
+                }
+            }
+            val rightBlocks = listOf(
+                OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("客服满宽自发首行不会误拆成居中提示", intArrayOf(182, 390, 852, 410), confidence = 0.97f),
+                OcrLineBlock("客服自发次行", intArrayOf(580, 420, 852, 440), confidence = 0.97f),
+            )
+            val sampledRight = recognizeSyntheticChatFrame(rightBlocks, widthPx, heightPx, rightPixels)
+            assertTrue(sampledRight[1].hasBubbleContainerProof)
+            assertEquals(sampledRight[1].bubbleId, sampledRight[2].bubbleId)
+            val eRight = WeChatLiveReceptionEngine()
+            val rRight = eRight.enableFromOcr(
+                sampledRight, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, rRight.status)
+            assertEquals(0, rRight.newlyQueuedCount)
+        }
+
+        // 5. Counterexamples: symmetric centered card with non-square / misaligned / dual-sided flanking graphics, missing avatar,
+        // right bubble below media (with or without trailing row), or mutated baseline history MUST fail-closed!
+        // 5a. Symmetric wide card with non-square vertical left accent bar (w=24, h=168 -> NOT a square avatar!)
+        val nonSquareLeftBarSampled = recognizeSyntheticChatFrame(
+            baseBlocks, widthPx, heightPx,
+            buildPostMediaPixels(
+                msg1Bubble = SyntheticRect(165, 1940, 750, 168, whiteBubble),
+                msg1Avatar = SyntheticRect(50, 1940, 24, 168, avatarFill),
+            ),
+        )
+        assertEquals(
+            LiveReceptionStatus.IDLE,
+            WeChatLiveReceptionEngine().enableFromOcr(
+                nonSquareLeftBarSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            ).status,
+        )
+
+        // 5a2. Symmetric wide card with graphics in BOTH left and right slots (not an exclusive one-sided bubble!)
+        val dualSlotSampled = recognizeSyntheticChatFrame(
+            baseBlocks, widthPx, heightPx,
+            buildPostMediaPixels(
+                msg1Bubble = fullWidthMsg1Bubble,
+                msg1Avatar = fullWidthMsg1Avatar,
+                extraSticker = SyntheticRect(942, 1940, 102, 102, avatarFill),
+            ),
+        )
+        assertEquals(
+            LiveReceptionStatus.IDLE,
+            WeChatLiveReceptionEngine().enableFromOcr(
+                dualSlotSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            ).status,
+        )
+
+        // 5b. Missing paired left avatar below media
+        val noAvSampled = recognizeSyntheticChatFrame(
+            baseBlocks, widthPx, heightPx,
+            buildPostMediaPixels(msg1Bubble = fullWidthMsg1Bubble, msg1Avatar = null),
+        )
+        assertEquals(
+            LiveReceptionStatus.IDLE,
+            WeChatLiveReceptionEngine().enableFromOcr(
+                noAvSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            ).status,
+        )
+
+        // 5c. Right self bubble below media WITHOUT trailing row MUST also reject with UNEXPLAINED_BELOW!
+        val rightBelowBlocksNoTr = listOf(
+            OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+            OcrLineBlock("右侧旧卡片模糊", intArrayOf(500, 260, 845, 295), confidence = 0.42f),
+            OcrLineBlock("客服下方回复", intArrayOf(560, 835, 860, 865), confidence = 0.97f),
+        )
+        val rightBelowPixelsNoTr = buildPostMediaPixels(
+            includeTrailing = false,
+            includeTime1 = false,
+            msg1Bubble = SyntheticRect(540, 1960, 395, 105, greenBubble),
+            msg1Avatar = SyntheticRect(955, 1960, 96, 96, avatarFill, avatarStripe),
+        )
+        val rightBelowSampled = recognizeSyntheticChatFrame(rightBelowBlocksNoTr, widthPx, heightPx, rightBelowPixelsNoTr)
+        assertTrue(rightBelowSampled[0].historyMediaBoundaryObservation!!.hasUnexplainedContentBelowMedia)
+        assertEquals(
+            LiveReceptionStatus.IDLE,
+            WeChatLiveReceptionEngine().enableFromOcr(
+                rightBelowSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            ).status,
+        )
+
+        // 5d. Mutating post-media baseline message text on later STEP -> LIVE_ANCHOR_LOST (PAUSED, 0 newly queued)
+        val mutatedBlocks = baseBlocks.dropLast(1) + OcrLineBlock("被篡改的基线次行", intArrayOf(155, 858, 430, 878), confidence = 0.97f)
+        val mutatedStep = live.stepFromOcr(
+            recognizeSyntheticChatFrame(mutatedBlocks, widthPx, heightPx, basePixels),
+            obs.copy(nowMs = obs.nowMs + 3_000L), guardDec, custSess,
+            wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 3_000L, explicitOneTimeUserConsent = true,
+        )
+        assertEquals(LiveReceptionStatus.PAUSED, mutatedStep.status)
+        assertEquals("LIVE_ANCHOR_LOST", mutatedStep.errorCode)
+        assertEquals(0, mutatedStep.newlyQueuedCount)
+    }
 }

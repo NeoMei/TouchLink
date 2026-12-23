@@ -1956,6 +1956,23 @@ class WeChatLiveReceptionEngine(
 
         if (baselineMediaBoundary != null) {
             activeHistoryMediaBoundary = baselineMediaBoundary
+            val mediaObsForBaseline = ocrBlocks.firstNotNullOfOrNull { it.historyMediaBoundaryObservation }
+            if (mediaObsForBaseline != null) {
+                val (_, effectiveBaselineParsed) = resolveEffectiveOcrStateForMediaBoundary(
+                    ocrBlocks = ocrBlocks,
+                    parsed = parsed,
+                    mediaObs = mediaObsForBaseline,
+                    conservativeManagerMode = isManager,
+                )
+                val boundaryBottomNorm = baselineMediaBoundary.trailingRow?.boundsNorm?.getOrNull(3)
+                    ?: baselineMediaBoundary.mediaBoundsNorm[3]
+                val baselinePostMediaItems = effectiveBaselineParsed.items.filter {
+                    it.bounds[1] >= boundaryBottomNorm - 6
+                }
+                if (baselinePostMediaItems.isNotEmpty()) {
+                    recordBaselineItemsLocked(baselinePostMediaItems)
+                }
+            }
         } else {
             recordBaselineItemsLocked(parsed.items)
         }
@@ -3654,15 +3671,26 @@ class WeChatLiveReceptionEngine(
         if (effectiveParsed.hasLowConfidenceInbound) {
             return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.LOW_CONF_INBOUND_PRESENT)
         }
-        if (!effectiveParsed.hasUncertainNoticeOrBubble) {
-            return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.NO_UNCERTAIN_HISTORY)
-        }
-
         val boundaryTopNorm = minOf(mediaObs.avatarBoundsNorm[1], mediaObs.mediaBoundsNorm[1])
         val mediaBottomNorm = mediaObs.mediaBoundsNorm[3]
         val trObs = mediaObs.trailingRow
+        val boundaryBottomNorm = trObs?.boundsNorm?.getOrNull(3) ?: mediaBottomNorm
+        val usedAvatarTextureDrop = effectiveBlocks.size < ocrBlocks.size
+        val hasVerifiedCorroboratedLeftBelow = effectiveParsed.items.any { item ->
+            hasValidBounds(item.bounds) &&
+                !(trObs != null && isMatchedTrailingRowItem(item, mediaBottomNorm, trObs)) &&
+                item.bounds[1] >= boundaryBottomNorm - 6 &&
+                item.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
+                !item.isSystemNotice &&
+                item.hasCorroboratedConfidence
+        }
+        if (!effectiveParsed.hasUncertainNoticeOrBubble && !(usedAvatarTextureDrop && hasVerifiedCorroboratedLeftBelow)) {
+            return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.NO_UNCERTAIN_HISTORY)
+        }
+
         var matchedTrailingCount = 0
         var hasBlurredRightAboveBoundary = false
+        var hasCorroboratedLeftBelow = false
         for (item in effectiveParsed.items) {
             if (!hasValidBounds(item.bounds)) {
                 return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.ABOVE_NOT_ONLY_RIGHT_LOW_CONF)
@@ -3677,8 +3705,26 @@ class WeChatLiveReceptionEngine(
             if (item.side == WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS) {
                 return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.ABOVE_NOT_ONLY_RIGHT_LOW_CONF)
             }
-            if (item.bounds[3] > boundaryTopNorm + 4 || item.bounds[1] >= boundaryTopNorm) {
+            val strictlyAbove = item.bounds[3] <= boundaryTopNorm + 4 && item.bounds[1] < boundaryTopNorm
+            val strictlyBelow = item.bounds[1] >= boundaryBottomNorm - 6
+            if (!strictlyAbove && !strictlyBelow) {
                 return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.ABOVE_NOT_ONLY_RIGHT_LOW_CONF)
+            }
+            if (strictlyBelow) {
+                val isVerifiedSectionTimeBelow = item.side == WeChatChatBackfillVerifier.ChatBubbleSide.CENTER_SYSTEM &&
+                    !item.isSystemNotice &&
+                    item.hasCorroboratedConfidence &&
+                    WeChatChatBackfillVerifier.isTimeBarTextForSampling(item.text)
+                val isCorroboratedLeftBelow = item.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
+                    !item.isSystemNotice &&
+                    item.hasCorroboratedConfidence
+                if (!isVerifiedSectionTimeBelow && !isCorroboratedLeftBelow) {
+                    return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.ABOVE_NOT_ONLY_RIGHT_LOW_CONF)
+                }
+                if (isCorroboratedLeftBelow) {
+                    hasCorroboratedLeftBelow = true
+                }
+                continue
             }
             if (!item.hasCorroboratedConfidence) {
                 if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF ||
@@ -3689,7 +3735,7 @@ class WeChatLiveReceptionEngine(
                 hasBlurredRightAboveBoundary = true
             }
         }
-        if (!hasBlurredRightAboveBoundary && matchedTrailingCount == 0) {
+        if (!hasBlurredRightAboveBoundary && matchedTrailingCount == 0 && !(usedAvatarTextureDrop && hasCorroboratedLeftBelow)) {
             return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.NO_BLURRED_RIGHT_ABOVE)
         }
 
@@ -3706,7 +3752,10 @@ class WeChatLiveReceptionEngine(
                     abs(blk.boundsNorm[0] - trObs.boundsNorm[0]) <= 35 &&
                     abs(blk.boundsNorm[2] - trObs.boundsNorm[2]) <= 35 &&
                     WeChatChatBackfillVerifier.sha256TextForMediaBoundary(blk.text) == trObs.textHash
-                !isTrBlock && blk.boundsNorm[3] > boundaryTopNorm + 4
+                val isCorroboratedPostMediaBlock = blk.boundsNorm.size == 4 &&
+                    blk.boundsNorm[1] >= boundaryBottomNorm - 6 &&
+                    WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(blk)
+                !isTrBlock && !isCorroboratedPostMediaBlock && blk.boundsNorm[3] > boundaryTopNorm + 4
             }
         ) {
             return BaselineMediaResolveOutcome.Rejected(BaselineMediaDiagReason.RISK_SIGNAL_IN_BAND)
