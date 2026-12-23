@@ -7492,19 +7492,24 @@ class WeChatConsentProgressTest {
             assertTrue(g.hasActiveOcrConsentSuspension())
 
             // Transient unreadable primary after bridge confirmation with stale preTapNowMs + sampleGuardNowInsideLock = true
-            // MUST stay OCR_CONSENT_SUSPENDED (never CLOCK_ROLLBACK)!
-            val obsUnreadDec = g.onWindowObservation(
-                WindowObservationInput(
-                    pkg = WECHAT_PACKAGE,
-                    windowTitle = "微信",
-                    windowId = winId,
-                    nowMs = preTapNowMs - 50L,
-                    visibleWindows = listOf(wechatFocused.copy(rootReadable = false)),
-                    sampleGuardNowInsideLock = true,
-                )
+            // MUST stay OCR_CONSENT_SUSPENDED (never CLOCK_ROLLBACK) across both engine and onWeChatWindowEvaluated!
+            val staleObsInput = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowTitle = "微信",
+                windowId = winId,
+                nowMs = preTapNowMs - 50L,
+                visibleWindows = listOf(wechatFocused.copy(rootReadable = false)),
+                sampleGuardNowInsideLock = true,
             )
+            val obsUnreadDec = g.onWindowObservation(staleObsInput)
             assertFalse(obsUnreadDec.allowed)
             assertEquals("OCR_CONSENT_SUSPENDED", obsUnreadDec.errorCode)
+            WeChatIsolationController.onWeChatWindowEvaluated(
+                windowInput = staleObsInput,
+                decision = obsUnreadDec,
+                wsOnline = true,
+                screenUnlocked = true,
+            )
             assertTrue(g.hasActiveOcrConsentSuspension())
             assertFalse(g.formatLiveGuardAttributionDiagnostic().contains("CLOCK_ROLLBACK"))
 
@@ -7513,7 +7518,11 @@ class WeChatConsentProgressTest {
             assertFalse(rolledBackDec.allowed)
             assertEquals("WECHAT_SOURCE_UNKNOWN", rolledBackDec.errorCode)
             assertFalse(g.hasActiveOcrConsentSuspension())
-            assertTrue(g.formatLiveGuardAttributionDiagnostic().contains("CLOCK_ROLLBACK"))
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(g.formatLiveGuardAttributionDiagnostic().contains("CLOCK_ROLLBACK"))
+            } else {
+                assertEquals("", g.formatLiveGuardAttributionDiagnostic())
+            }
         } finally {
             WeChatIsolationController.engine.updateConfig(WeChatIsolationConfig())
             WeChatIsolationController.engine.resetAllVerificationForManagedChange()

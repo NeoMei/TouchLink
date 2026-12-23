@@ -301,6 +301,13 @@ class WeChatLiveReceptionEngine(
         true
     }
 
+    private fun resolveLiveNowLocked(rawNowMs: Long, input: WindowObservationInput? = null): Long =
+        if (rawNowMs == WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS || input?.sampleGuardNowInsideLock == true) {
+            System.currentTimeMillis()
+        } else {
+            rawNowMs
+        }
+
     fun currentSessionToken(): Long = synchronized(lock) { activeSessionToken }
 
     fun beginOcrConsentSuspension(
@@ -878,6 +885,8 @@ class WeChatLiveReceptionEngine(
         ocrBlocks: List<OcrLineBlock>? = null,
         nowMs: Long = input.nowMs,
     ): LiveReceptionStepResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveLiveNowLocked(nowMs, input)
         fun rejectConfirm(
             code: String,
             msgZh: String,
@@ -1138,6 +1147,8 @@ class WeChatLiveReceptionEngine(
         requireSwitchCheckpointRestore: Boolean = false,
         expectedDeviceId: String = "",
     ): LiveReceptionStepResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveLiveNowLocked(nowMs, input)
         if (!screenUnlocked) {
             clearSwitchCheckpointsLocked()
             return if (requireSwitchCheckpointRestore) {
@@ -1751,6 +1762,8 @@ class WeChatLiveReceptionEngine(
         nowMs: Long = input.nowMs,
         explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveLiveNowLocked(nowMs, input)
         clearSwitchCheckpointsLocked()
         if (!screenUnlocked) {
             val res = if (status == LiveReceptionStatus.IDLE) {
@@ -1965,6 +1978,8 @@ class WeChatLiveReceptionEngine(
         screenUnlocked: Boolean,
         nowMs: Long = input.nowMs,
     ): LiveReceptionStepResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveLiveNowLocked(nowMs, input)
         if (status == LiveReceptionStatus.IDLE) {
             return LiveReceptionStepResult(
                 status = LiveReceptionStatus.IDLE,
@@ -2195,6 +2210,8 @@ class WeChatLiveReceptionEngine(
         nowMs: Long = input.nowMs,
         explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveLiveNowLocked(nowMs, input)
         clearSwitchCheckpointsLocked()
         if (status == LiveReceptionStatus.IDLE) {
             return LiveReceptionStepResult(

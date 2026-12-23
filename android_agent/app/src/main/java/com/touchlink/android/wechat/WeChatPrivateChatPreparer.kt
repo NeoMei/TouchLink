@@ -1317,7 +1317,8 @@ class WeChatPrivateChatPreparer internal constructor(
             ?: return GuardCheck.Fail("A11Y_NODES_EMPTY")
 
         checkIdentityAndStopFlags(req, startStopSeq)?.let { return GuardCheck.Fail(it) }
-        if (controller.engine.hasActiveOcrConsentSuspension(input.nowMs) ||
+        val guardNowMs = if (input.sampleGuardNowInsideLock) WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS else input.nowMs
+        if (controller.engine.hasActiveOcrConsentSuspension(guardNowMs) ||
             controller.scopedConsentManager.hasAnyPendingPrompt()
         ) {
             return GuardCheck.Fail("CONSENT_DIALOG_ACTIVE")

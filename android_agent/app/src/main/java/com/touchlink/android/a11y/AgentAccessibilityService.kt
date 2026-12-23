@@ -1122,7 +1122,7 @@ class AgentAccessibilityService : AccessibilityService() {
         isTextChanged: Boolean,
     ): Boolean {
         if (!WeChatIsolationController.isPrepareFlowActive()) return false
-        val decision = WeChatIsolationController.engine.checkScreenshotAllowed(now)
+        val decision = WeChatIsolationController.engine.checkScreenshotAllowed()
         val primaryVerified = decision.source == WeChatWindowSource.PRIMARY_VERIFIED
         if (!primaryVerified) return false
         val src = event.source ?: return false
@@ -1442,7 +1442,7 @@ class AgentAccessibilityService : AccessibilityService() {
                         false
                     }
                     WeChatIsolationController.onWeChatScroll(scrolledUp, windowId = event.windowId)
-                    maybeRunPassiveWeChatProbe(now, force = false)
+                    maybeRunPassiveWeChatProbe(System.currentTimeMillis(), force = false)
                 }
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
@@ -3697,7 +3697,7 @@ class AgentAccessibilityService : AccessibilityService() {
         personalJwtExpired: Boolean,
         activeTaskRunning: Boolean,
         hasActiveMediaProjection: Boolean,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): WeChatListUnreadEvidenceAnalyzer.UnreadEvidenceEnvironmentSnapshot {
         val (screenW, screenH) = getScreenSize()
         val inspected = inspectWindowsInternal(screenW, screenH, retainRoots = false)
@@ -3747,9 +3747,10 @@ class AgentAccessibilityService : AccessibilityService() {
         }
 
         val engineState = WeChatIsolationController.engine.snapshotUnreadEvidenceEngineState(nowMs)
+        val diagNowMs = if (nowMs == WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS) System.currentTimeMillis() else nowMs
         val diagState = AgentRuntime.resolveEffectiveUnreadReconcileDiag(
             a11yConnected = connected.value && instance != null,
-            nowMs = nowMs,
+            nowMs = diagNowMs,
         )
         val bindingEpoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
         val singleWinId = inspected.visibleMetas.singleOrNull()?.windowId ?: -1
