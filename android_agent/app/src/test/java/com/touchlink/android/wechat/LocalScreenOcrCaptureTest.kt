@@ -4656,6 +4656,40 @@ class LocalScreenOcrCaptureTest {
         assertDebugMenuStateOrReleaseHidden(borderedCompositeOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(borderedCompositeOut, wxid).ok)
 
+        // Counterexample E4: 2-line tall narrow semicircle-capped hollow capsule (R_outer=39, R_inner=35) MUST reject!
+        val tallTwoLineCapsulePixels: (Int, Int) -> Int = { px, py ->
+            val rOut = 39
+            val rIn = 35
+            val cyCap = 1320
+            val leftCx = 799
+            val rightCx = 800
+            val dx = when {
+                px < leftCx -> leftCx - px
+                px > rightCx -> px - rightCx
+                else -> 0
+            }
+            val dy = py - cyCap
+            val distSq = dx * dx + dy * dy
+            val onBorder = distSq in (rIn * rIn)..(rOut * rOut)
+            val inKerning = (px / 18) % 3 == 2 && (px % 18) in 0..2
+            when {
+                onBorder -> 0xFF9E9E9E.toInt()
+                px in 771..828 && py in 1293..1313 && !inKerning && px % 3 == 0 -> 0xFF4A4A4A.toInt()
+                px in 771..828 && py in 1327..1347 && !inKerning && px % 3 == 1 -> 0xFF4A4A4A.toInt()
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        val tallTwoLineCapsuleOut = runMeThumbnailDriver(
+            extraBlocks = listOf(
+                OcrLineBlock("双行顶", intArrayOf(714, 544, 767, 553), confidence = 0.90f),
+                OcrLineBlock("双行底", intArrayOf(714, 559, 767, 568), confidence = 0.90f),
+            ),
+            pixelFn = tallTwoLineCapsulePixels,
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(tallTwoLineCapsuleOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(tallTwoLineCapsuleOut, wxid).ok)
+
         // Counterexample F: 16:9 compact (100x57px, aspect ~1.75) flat-solid green/red pill with 4-norm-unit micro-caption MUST reject!
         val flatLandscapePillPixels: (Int, Int) -> Int = { px, py ->
             val nx = (px * 1000) / w
