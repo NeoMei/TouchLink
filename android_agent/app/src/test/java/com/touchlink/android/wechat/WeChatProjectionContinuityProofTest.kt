@@ -223,6 +223,34 @@ class WeChatProjectionContinuityProofTest {
         assertFalse(replay.ok)
         assertEquals("SESSION_ALREADY_COMPLETED", replay.errorCode)
         assertNull(replay.receipt)
+
+        // Return-to-chat anchor continuity across CJK fullwidth <-> halfwidth punctuation & post-comma bearing space jitter
+        val jitterProof = WeChatProjectionContinuityProof(spec())
+        val step2CorroboratedChat = listOf(
+            OcrLineBlock("林女士", intArrayOf(380, 60, 620, 110)),
+            OcrLineBlock("15：10", intArrayOf(440, 170, 560, 205), confidence = 0.61f, secondaryText = "15:10", secondaryConfidence = 0.96f),
+            OcrLineBlock(
+                text = "你好，帮我查下订单进度？",
+                boundsNorm = intArrayOf(150, 240, 610, 290),
+                confidence = 0.58f,
+                bubbleId = "ocr_b_1",
+                bubbleBoundsNorm = intArrayOf(132, 226, 640, 310),
+                hasBubbleContainerProof = true,
+                secondaryText = "你好,帮我查下订单进度?",
+                secondaryConfidence = 0.97f,
+            ),
+            OcrLineBlock("好的，马上核对！", intArrayOf(340, 360, 845, 410), confidence = 0.60f, secondaryText = "好的,马上核对!", secondaryConfidence = 0.96f),
+            OcrLineBlock("发送", intArrayOf(820, 900, 940, 950)),
+        )
+        advanceToReturnReady(jitterProof, chatMessages = step2CorroboratedChat)
+        val jitterReturnRes = jitterProof.step(
+            env(nowMs = 11_200L, activity = "com.tencent.mm.ui.LauncherUI", reportedWindowId = 101),
+            chatBlocks(inboundLine = "你好, 帮我查下订单进度?", outboundLine = "好的, 马上核对!"),
+        )
+        assertTrue(jitterReturnRes.ok)
+        assertTrue(jitterReturnRes.verified)
+        assertEquals(ContinuityProofStage.VERIFIED, jitterReturnRes.stage)
+        assertTrue(jitterReturnRes.matchedReturnAnchorCount >= 1)
     }
 
     @Test

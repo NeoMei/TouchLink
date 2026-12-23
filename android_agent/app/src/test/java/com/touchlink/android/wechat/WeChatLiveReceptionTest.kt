@@ -11221,6 +11221,207 @@ class WeChatLiveReceptionTest {
             assertEquals(LiveReceptionStatus.PAUSED, noTrNoticeStep.status)
             assertEquals("LIVE_ANCHOR_LOST", noTrNoticeStep.errorCode)
             assertEquals(0, noTrNoticeStep.newlyQueuedCount)
+
+            // Post-media 2-line inbound bubble with CJK fullwidth <-> halfwidth punctuation width difference
+            // between primary ML Kit (<0.70) and secondary PP-OCRv4 (>=0.70), plus cross-frame punctuation jitter
+            val punctWidthBlocks = listOf(
+                OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("13:50", intArrayOf(445, 380, 555, 410), confidence = 0.96f),
+                OcrLineBlock("微", intArrayOf(56, 502, 95, 518), confidence = 0.46f),
+                OcrLineBlock("查看原图提示", intArrayOf(356, 734, 642, 750), confidence = 0.94f),
+                OcrLineBlock("16:10", intArrayOf(450, 779, 550, 793), confidence = 0.62f, secondaryText = "16：10", secondaryConfidence = 0.96f),
+                OcrLineBlock(
+                    text = "今天下午可以安排发货，顺丰特快",
+                    boundsNorm = intArrayOf(155, 828, 826, 848),
+                    confidence = 0.61f,
+                    secondaryText = "今天下午可以安排发货,顺丰特快",
+                    secondaryConfidence = 0.95f,
+                ),
+                OcrLineBlock(
+                    text = "麻烦确认一下收货地址，可以吗？",
+                    boundsNorm = intArrayOf(155, 858, 560, 878),
+                    confidence = 0.58f,
+                    secondaryText = "麻烦确认一下收货地址,可以吗?",
+                    secondaryConfidence = 0.97f,
+                ),
+            )
+            val punctSampled = recognizeSyntheticChatFrame(punctWidthBlocks, widthPx, heightPx, basePixels)
+            val punctObs = punctSampled.firstNotNullOf { it.historyMediaBoundaryObservation }
+            assertFalse("punctObs must not flag unexplained below", punctObs.hasUnexplainedContentBelowMedia)
+            assertTrue("punctObs must keep neutral bottom whitespace", punctObs.hasNeutralBottomWhitespace)
+
+            val punctEng = WeChatLiveReceptionEngine()
+            val punctEnRes = punctEng.enableFromOcr(
+                punctSampled, obs, guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, punctEnRes.status)
+            assertEquals("", punctEnRes.errorCode)
+            assertEquals(0, punctEnRes.newlyQueuedCount)
+
+            // Cross-frame STEP where ML Kit jitters fullwidth/halfwidth punctuation & post-comma bearing space -> stays ACTIVE, 0 queued
+            val punctJitterStepBlocks = listOf(
+                OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("13:50", intArrayOf(445, 380, 555, 410), confidence = 0.96f),
+                OcrLineBlock("微", intArrayOf(56, 502, 95, 518), confidence = 0.46f),
+                OcrLineBlock("查看原图提示", intArrayOf(356, 734, 642, 750), confidence = 0.94f),
+                OcrLineBlock("16:10", intArrayOf(450, 779, 550, 793), confidence = 0.94f),
+                OcrLineBlock("今天下午可以安排发货, 顺丰特快", intArrayOf(155, 828, 826, 848), confidence = 0.92f),
+                OcrLineBlock("麻烦确认一下收货地址,可以吗?", intArrayOf(155, 858, 560, 878), confidence = 0.93f),
+            )
+            val punctStepSame = punctEng.stepFromOcr(
+                recognizeSyntheticChatFrame(punctJitterStepBlocks, widthPx, heightPx, basePixels),
+                obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_000L, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, punctStepSame.status)
+            assertEquals("", punctStepSame.errorCode)
+            assertEquals(0, punctStepSame.newlyQueuedCount)
+
+            // Appended new inbound bubble with corroborated exclamation/period width difference -> +1 queued with verbatim text
+            val punctAppendBlocks = listOf(
+                OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("13:50", intArrayOf(445, 380 - shiftNorm, 555, 410 - shiftNorm), confidence = 0.96f),
+                OcrLineBlock("微", intArrayOf(56, 502 - shiftNorm, 95, 518 - shiftNorm), confidence = 0.46f),
+                OcrLineBlock("查看原图提示", intArrayOf(356, 734 - shiftNorm, 642, 750 - shiftNorm), confidence = 0.94f),
+                OcrLineBlock("16:10", intArrayOf(450, 779 - shiftNorm, 550, 793 - shiftNorm), confidence = 0.94f),
+                OcrLineBlock("今天下午可以安排发货, 顺丰特快", intArrayOf(155, 828 - shiftNorm, 826, 848 - shiftNorm), confidence = 0.92f),
+                OcrLineBlock("麻烦确认一下收货地址,可以吗?", intArrayOf(155, 858 - shiftNorm, 560, 878 - shiftNorm), confidence = 0.93f),
+                OcrLineBlock(
+                    text = "地址没变，谢谢！",
+                    boundsNorm = intArrayOf(155, 845, 480, 872),
+                    confidence = 0.59f,
+                    secondaryText = "地址没变,谢谢!",
+                    secondaryConfidence = 0.96f,
+                ),
+            )
+            val punctAppendPixels = buildPostMediaPixels(
+                shiftUpPx = shift,
+                msg1Bubble = shiftedMsg1Bubble,
+                msg1Avatar = shiftedMsg1Avatar,
+                msg2Bubble = SyntheticRect(165, 1970, 380, 108, whiteBubble),
+                msg2Avatar = SyntheticRect(36, 1970, 102, 102, avatarFill, avatarStripe),
+            )
+            val punctStepNew = punctEng.stepFromOcr(
+                recognizeSyntheticChatFrame(punctAppendBlocks, widthPx, heightPx, punctAppendPixels),
+                obs.copy(nowMs = obs.nowMs + 2_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 2_000L, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.ACTIVE, punctStepNew.status)
+            assertEquals(1, punctStepNew.newlyQueuedCount)
+            assertEquals("地址没变，谢谢！", punctEng.peekNextPending()?.contentText)
+
+            // Multi-line bubble where sibling line mentions "微信号" + pure-numeric post-media time bar "16：10" <-> "16:10" jitter
+            run {
+                val siblingWxKeywordBase = listOf(
+                    OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("13:50", intArrayOf(445, 380, 555, 410), confidence = 0.96f),
+                    OcrLineBlock("微", intArrayOf(56, 502, 95, 518), confidence = 0.46f),
+                    OcrLineBlock("查看原图提示", intArrayOf(356, 734, 642, 750), confidence = 0.94f),
+                    OcrLineBlock("16：10", intArrayOf(450, 779, 550, 793), confidence = 0.62f, secondaryText = "16:10", secondaryConfidence = 0.96f),
+                    OcrLineBlock("你好，帮我查一下今天发货进度", intArrayOf(155, 828, 826, 848), 0.60f, secondaryText = "你好,帮我查一下今天发货进度", secondaryConfidence = 0.96f),
+                    OcrLineBlock("加我微信号发物流单号也可以", intArrayOf(155, 858, 560, 878), confidence = 0.95f),
+                )
+                val sibEng = WeChatLiveReceptionEngine()
+                val sibEn = sibEng.enableFromOcr(
+                    recognizeSyntheticChatFrame(siblingWxKeywordBase, widthPx, heightPx, basePixels),
+                    obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                )
+                assertEquals(LiveReceptionStatus.ACTIVE, sibEn.status)
+                assertEquals(0, sibEn.newlyQueuedCount)
+
+                val siblingWxKeywordJitter = listOf(
+                    OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+                    OcrLineBlock("13:50", intArrayOf(445, 380, 555, 410), confidence = 0.96f),
+                    OcrLineBlock("微", intArrayOf(56, 502, 95, 518), confidence = 0.46f),
+                    OcrLineBlock("查看原图提示", intArrayOf(356, 734, 642, 750), confidence = 0.94f),
+                    OcrLineBlock("16:10", intArrayOf(450, 779, 550, 793), confidence = 0.95f),
+                    OcrLineBlock("你好, 帮我查一下今天发货进度", intArrayOf(155, 828, 826, 848), confidence = 0.93f),
+                    OcrLineBlock("加我微信号发物流单号也可以", intArrayOf(155, 858, 560, 878), confidence = 0.95f),
+                )
+                val sibStep = sibEng.stepFromOcr(
+                    recognizeSyntheticChatFrame(siblingWxKeywordJitter, widthPx, heightPx, basePixels),
+                    obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_000L, explicitOneTimeUserConsent = true,
+                )
+                assertEquals(LiveReceptionStatus.ACTIVE, sibStep.status)
+                assertEquals("", sibStep.errorCode)
+                assertEquals(0, sibStep.newlyQueuedCount)
+            }
+
+            // Multi-viewport historical backfill overlap & dedupe across CJK punctuation/time-colon jitter
+            run {
+                val vp1 = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                    ocrBlocks = listOf(
+                        OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110), 0.96f),
+                        OcrLineBlock("16：10", intArrayOf(450, 220, 550, 250), 0.62f, secondaryText = "16:10", secondaryConfidence = 0.96f),
+                        OcrLineBlock("今天下午可以安排发货，顺丰特快", intArrayOf(155, 310, 780, 355), 0.61f, secondaryText = "今天下午可以安排发货,顺丰特快", secondaryConfidence = 0.96f),
+                        OcrLineBlock("麻烦确认一下收货地址，可以吗？", intArrayOf(155, 410, 720, 455), 0.59f, secondaryText = "麻烦确认一下收货地址,可以吗?", secondaryConfidence = 0.97f),
+                    ),
+                    targetCustomerName = "宽气泡客户",
+                    guardDecision = guardDec,
+                    expectedWechatId = custSess.primaryWechatId,
+                    verifiedContact = custSess,
+                )
+                assertTrue(vp1.ok)
+                assertEquals(2, vp1.inboundMessages.size)
+                val captured = vp1.inboundMessages.mapTo(HashSet()) { it.dedupeKey }
+                val priors = mapOf(vp1.scopeKey to listOf(vp1.viewportItems))
+
+                val vp2 = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
+                    ocrBlocks = listOf(
+                        OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110), 0.96f),
+                        OcrLineBlock("16:10", intArrayOf(450, 190, 550, 220), 0.95f),
+                        OcrLineBlock("今天下午可以安排发货, 顺丰特快", intArrayOf(155, 270, 780, 315), 0.94f),
+                        OcrLineBlock("麻烦确认一下收货地址,可以吗?", intArrayOf(155, 360, 720, 405), 0.95f),
+                        OcrLineBlock("我要拍下，2件顺丰！", intArrayOf(155, 460, 560, 505), 0.58f, secondaryText = "我要拍下, 2件顺丰!", secondaryConfidence = 0.96f),
+                    ),
+                    targetCustomerName = "宽气泡客户",
+                    guardDecision = guardDec,
+                    expectedWechatId = custSess.primaryWechatId,
+                    alreadyCapturedKeys = captured,
+                    verifiedContact = custSess,
+                    priorViewportsByScope = priors,
+                )
+                assertTrue("vp2 must overlap cleanly: ${vp2.errorCode}", vp2.ok)
+                assertEquals(listOf("我要拍下，2件顺丰！"), vp2.inboundMessages.map { it.text })
+            }
+
+            // Positive symmetry checks: curly apostrophe, CJK+pause+space+ASCII SKU/quantity, single-period space
+            val positiveSymmetryBlocks = listOf(
+                OcrLineBlock("请问iPhone’s手机壳有吗？", intArrayOf(182, 782, 620, 810), 0.59f, secondaryText = "请问iPhone's手机壳有吗?", secondaryConfidence = 0.96f),
+                OcrLineBlock("我要拍下，2件顺丰", intArrayOf(182, 782, 560, 810), 0.59f, secondaryText = "我要拍下, 2件顺丰", secondaryConfidence = 0.96f),
+                OcrLineBlock("尺码：XL码有货吗？", intArrayOf(182, 782, 560, 810), 0.59f, secondaryText = "尺码: XL码有货吗?", secondaryConfidence = 0.96f),
+                OcrLineBlock("好的。 请问几点发货？", intArrayOf(182, 782, 560, 810), 0.59f, secondaryText = "好的. 请问几点发货?", secondaryConfidence = 0.96f),
+            )
+            for ((posIdx, posBlk) in positiveSymmetryBlocks.withIndex()) {
+                assertTrue(
+                    "positive symmetry case $posIdx must corroborate",
+                    WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(posBlk, allowWechatIdLabelColonFold = false),
+                )
+            }
+
+            // Strict negative corroboration guards: distinct punctuation, decimals, word-space, format chars, WeChat ID label, Hanzi diff, double-period/ASCII-space
+            val negativeBlocks = listOf(
+                OcrLineBlock("请问可以吗？", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "请问可以吗!", secondaryConfidence = 0.97f),
+                OcrLineBlock("你好、谢谢", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "你好,谢谢", secondaryConfidence = 0.97f),
+                OcrLineBlock("总价3。5元", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "总价3.5元", secondaryConfidence = 0.97f),
+                OcrLineBlock("好的...", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "好的。", secondaryConfidence = 0.97f),
+                OcrLineBlock("好的。。 好的", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "好的.好的", secondaryConfidence = 0.97f),
+                OcrLineBlock("时间12: 30送到", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "时间12:30送到", secondaryConfidence = 0.97f),
+                OcrLineBlock("选项A, B都可以", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "选项A,B都可以", secondaryConfidence = 0.97f),
+                OcrLineBlock("请问 有现货吗？", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "请问有现货吗?", secondaryConfidence = 0.97f),
+                OcrLineBlock("请问可以吗？\u200B", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "请问可以吗?", secondaryConfidence = 0.97f),
+                OcrLineBlock("微信号：客户甲", intArrayOf(182, 220, 520, 260), 0.58f, secondaryText = "微信号:客户甲", secondaryConfidence = 0.97f),
+                OcrLineBlock("请问可以吗？", intArrayOf(182, 782, 520, 810), 0.58f, secondaryText = "清问可以吗?", secondaryConfidence = 0.97f),
+            )
+            for ((negIdx, negBlk) in negativeBlocks.withIndex()) {
+                assertFalse(
+                    "negative corroboration case $negIdx must remain rejected",
+                    WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(negBlk, allowWechatIdLabelColonFold = false),
+                )
+            }
         }
     }
 }

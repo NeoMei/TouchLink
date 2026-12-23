@@ -452,6 +452,7 @@ data class BackfillContextItem(
     val sectionTimeHint: String = "",
     val sourceMsgId: String = "",
     val dedupeKey: String = "",
+    internal val canonicalText: String = "",
 )
 
 data class ChatBackfillExtractResult(
@@ -629,6 +630,105 @@ object WeChatChatBackfillVerifier {
     private fun canonicalizeTimeBarForCorroboration(text: String): String =
         text.trim().replace('：', ':').replace(Regex("\\s+"), "")
 
+    private fun isCjkIdeographChar(ch: Char): Boolean {
+        val cp = ch.code
+        return cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0xF900..0xFAFF
+    }
+
+    private fun isAsciiAlnumChar(ch: Char): Boolean =
+        ch in '0'..'9' || ch in 'a'..'z' || ch in 'A'..'Z'
+
+    private fun isCjkClausePausePunct(ch: Char): Boolean =
+        ch == ',' || ch == '，' ||
+            ch == '!' || ch == '！' || ch == '?' || ch == '？' ||
+            ch == ';' || ch == '；' || ch == ':' || ch == '：'
+
+    private fun isSingleCjkPeriodAt(s: String, idx: Int): Boolean =
+        idx > 0 &&
+            (s[idx] == '。' || s[idx] == '.') &&
+            isCjkIdeographChar(s[idx - 1]) &&
+            (idx + 1 >= s.length || (!isAsciiAlnumChar(s[idx + 1]) && s[idx + 1] != '.' && s[idx + 1] != '。'))
+
+    internal fun canonicalizeCjkSentencePunctuationLine(raw: String): String? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        if (s.contains("微信号") || s.contains("wechat", ignoreCase = true) || foldWechatIdLabelColonForMatch(s) != null) {
+            return null
+        }
+        var hasCjk = false
+        for (ch in s) {
+            val t = Character.getType(ch)
+            if (t == Character.FORMAT.toInt() || t == Character.CONTROL.toInt() || t == Character.SURROGATE.toInt()) {
+                return null
+            }
+            if (isCjkIdeographChar(ch)) hasCjk = true
+        }
+        if (!hasCjk) return null
+        val sb = StringBuilder(s.length)
+        for (i in s.indices) {
+            val ch = s[i]
+            if (ch == ' ' && i > 0 && i + 1 < s.length) {
+                val prevIsClausePause = isCjkClausePausePunct(s[i - 1])
+                val prevIsSinglePeriod = isSingleCjkPeriodAt(s, i - 1)
+                val nextIsCjk = isCjkIdeographChar(s[i + 1])
+                val nextIsCjkClauseAsciiValue = isAsciiAlnumChar(s[i + 1]) &&
+                    prevIsClausePause &&
+                    i >= 2 &&
+                    isCjkIdeographChar(s[i - 2])
+                if ((prevIsClausePause || prevIsSinglePeriod) && (nextIsCjk || nextIsCjkClauseAsciiValue)) {
+                    continue
+                }
+            }
+            val mapped = when (ch) {
+                '，' -> ','
+                '？' -> '?'
+                '！' -> '!'
+                '；' -> ';'
+                '：' -> ':'
+                '（' -> '('
+                '）' -> ')'
+                '【' -> '['
+                '】' -> ']'
+                '“', '”', '＂' -> '"'
+                '‘', '’', '＇' -> '\''
+                '～' -> '~'
+                '。' -> if (isSingleCjkPeriodAt(s, i)) '.' else ch
+                else -> ch
+            }
+            sb.append(mapped)
+        }
+        return sb.toString()
+    }
+
+    internal fun canonicalizeSectionTimeHintForAnchor(hint: String): String {
+        val trimmed = hint.trim()
+        if (trimmed.isEmpty()) return ""
+        return if (TIME_BAR_REGEX.matches(trimmed)) {
+            canonicalizeTimeBarForCorroboration(trimmed)
+        } else {
+            trimmed.replace(Regex("\\s+"), " ")
+        }
+    }
+
+    internal fun canonicalizeMergedBubbleTextForAnchor(rawMultiLineText: String): String {
+        val trimmed = rawMultiLineText.trim()
+        if (trimmed.isEmpty()) return ""
+        if ('\n' !in trimmed && TIME_BAR_REGEX.matches(trimmed)) {
+            return canonicalizeTimeBarForCorroboration(trimmed)
+        }
+        val lines = rawMultiLineText.split('\n')
+        val parts = ArrayList<String>(lines.size)
+        for (line in lines) {
+            val canonLine = (canonicalizeCjkSentencePunctuationLine(line) ?: line)
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (canonLine.isNotEmpty()) {
+                parts.add(canonLine)
+            }
+        }
+        return parts.joinToString(" ")
+    }
+
     internal fun hasCorroboratedTextConfidence(
         block: OcrLineBlock,
         allowWechatIdLabelColonFold: Boolean = false,
@@ -651,7 +751,11 @@ object WeChatChatBackfillVerifier {
         ) {
             return true
         }
-        if (!allowWechatIdLabelColonFold) return false
+        if (!allowWechatIdLabelColonFold) {
+            val canonPrimary = canonicalizeCjkSentencePunctuationLine(primary)
+            val canonSecondary = canonicalizeCjkSentencePunctuationLine(secondary)
+            return canonPrimary != null && canonPrimary == canonSecondary
+        }
         val foldedPrimary = foldWechatIdLabelColonForMatch(primary) ?: return false
         val foldedSecondary = foldWechatIdLabelColonForMatch(secondary) ?: return false
         return foldedPrimary == foldedSecondary
@@ -946,7 +1050,11 @@ object WeChatChatBackfillVerifier {
         val confidence: Float = 1.0f,
         val hasBubbleContainerProof: Boolean = false,
         val hasCorroboratedConfidence: Boolean = hasValidHighConfidence(confidence),
-    )
+        internal val canonicalAnchorText: String = "",
+    ) {
+        internal fun resolvedAnchorText(): String =
+            canonicalAnchorText.ifEmpty { canonicalizeMergedBubbleTextForAnchor(text) }
+    }
 
     enum class PrivateChatUncertainDetail {
         NONE,
@@ -7171,6 +7279,7 @@ object WeChatChatBackfillVerifier {
                         isSystemNotice = false,
                         confidence = box.confidence,
                         hasCorroboratedConfidence = true,
+                        canonicalAnchorText = canonicalizeMergedBubbleTextForAnchor(txt),
                     )
                 )
                 continue
@@ -7197,6 +7306,7 @@ object WeChatChatBackfillVerifier {
             if (side == ChatBubbleSide.RIGHT_SELF) {
                 val normText = txt.replace(Regex("\\s+"), " ").trim()
                 if (normText.isNotEmpty()) {
+                    val canonText = canonicalizeMergedBubbleTextForAnchor(txt)
                     if (!box.isHighConfidenceText) {
                         hasUncertainNoticeOrBubble = true
                         if (uncertainNoticeDetail == PrivateChatUncertainDetail.NONE) {
@@ -7213,6 +7323,7 @@ object WeChatChatBackfillVerifier {
                             confidence = box.confidence,
                             hasBubbleContainerProof = box.hasBubbleContainerProof,
                             hasCorroboratedConfidence = box.isHighConfidenceText,
+                            canonicalAnchorText = canonText,
                         )
                     )
                 }
@@ -7242,6 +7353,7 @@ object WeChatChatBackfillVerifier {
                         confidence = box.confidence,
                         hasBubbleContainerProof = box.hasBubbleContainerProof,
                         hasCorroboratedConfidence = false,
+                        canonicalAnchorText = canonicalizeMergedBubbleTextForAnchor(txt),
                     )
                 )
                 continue
@@ -7249,6 +7361,7 @@ object WeChatChatBackfillVerifier {
 
             val normText = txt.replace(Regex("\\s+"), " ").trim()
             if (normText.isEmpty()) continue
+            val canonText = canonicalizeMergedBubbleTextForAnchor(txt)
             if (!box.isHighConfidenceText) {
                 hasLowConfidenceInbound = true
             }
@@ -7263,6 +7376,7 @@ object WeChatChatBackfillVerifier {
                     confidence = box.confidence,
                     hasBubbleContainerProof = box.hasBubbleContainerProof,
                     hasCorroboratedConfidence = box.isHighConfidenceText,
+                    canonicalAnchorText = canonText,
                 )
             )
         }
@@ -7304,8 +7418,13 @@ object WeChatChatBackfillVerifier {
     }
 
     private fun itemsOverlapCompatible(a: BackfillContextItem, b: ParsedChatItem): Boolean {
-        if (a.side != b.side || a.text != b.text) return false
-        return a.sectionTimeHint.isEmpty() || b.sectionTimeHint.isEmpty() || a.sectionTimeHint == b.sectionTimeHint
+        if (a.side != b.side) return false
+        val aCanon = a.canonicalText.ifEmpty { canonicalizeMergedBubbleTextForAnchor(a.text) }
+        val bCanon = b.resolvedAnchorText()
+        if (aCanon != bCanon) return false
+        val aTime = canonicalizeSectionTimeHintForAnchor(a.sectionTimeHint)
+        val bTime = canonicalizeSectionTimeHintForAnchor(b.sectionTimeHint)
+        return aTime.isEmpty() || bTime.isEmpty() || aTime == bTime
     }
 
     private data class OverlapResolution(
@@ -7433,20 +7552,21 @@ object WeChatChatBackfillVerifier {
         val prevParts = ArrayList<String>(3)
         val startIdx = (index - 3).coerceAtLeast(0)
         for (p in startIdx until index) {
-            prevParts.add("${currSeq[p].side.name}:${currSeq[p].text}")
+            prevParts.add("${currSeq[p].side.name}:${currSeq[p].resolvedAnchorText()}")
         }
         val prevSig = if (prevParts.isEmpty()) "START" else prevParts.joinToString(">")
         val nextSig = if (prevParts.isEmpty()) {
             val endIdx = (index + 2).coerceAtMost(currSeq.lastIndex)
             if (index + 1 <= endIdx) {
-                (index + 1..endIdx).joinToString(">") { n -> "${currSeq[n].side.name}:${currSeq[n].text}" }
+                (index + 1..endIdx).joinToString(">") { n -> "${currSeq[n].side.name}:${currSeq[n].resolvedAnchorText()}" }
             } else {
                 "END"
             }
         } else {
             ""
         }
-        return "${item.sectionTimeHint}|$prevSig|$nextSig|${item.text}"
+        val canonTime = canonicalizeSectionTimeHintForAnchor(item.sectionTimeHint)
+        return "$canonTime|$prevSig|$nextSig|${item.resolvedAnchorText()}"
     }
 
     private fun extractVerifiedInbound(
@@ -7586,6 +7706,7 @@ object WeChatChatBackfillVerifier {
                         side = item.side,
                         text = item.text,
                         sectionTimeHint = item.sectionTimeHint,
+                        canonicalText = item.resolvedAnchorText(),
                     )
                 )
                 continue
@@ -7638,6 +7759,7 @@ object WeChatChatBackfillVerifier {
                     sectionTimeHint = item.sectionTimeHint,
                     sourceMsgId = resolvedSourceMsgId,
                     dedupeKey = resolvedDedupeKey,
+                    canonicalText = item.resolvedAnchorText(),
                 )
             )
             if (matchedPrior != null || resolvedDedupeKey in alreadyCapturedKeys) {
