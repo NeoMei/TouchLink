@@ -7404,4 +7404,119 @@ class WeChatConsentProgressTest {
             assertFalse("$label must reject restore", g.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", winId, true, baseMs + 950L, listOf(wechatFocused)))
         }
     }
+
+    @Test
+    fun lockSerializedWallClockSamplingPreventsPreIpcFalseClockRollbackWhilePreservingRealRollbackGuard() {
+        val winId = 23
+        val wechatFocused = VisibleWindowMeta(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = winId,
+            isFocused = true,
+            isActive = true,
+            osWindowUserMatchPrimary = true,
+            rootReadable = true,
+        )
+        val bridgeMeta = VisibleWindowMeta(
+            pkg = WeChatInAppAccountDetector.TOUCHLINK_APP_PACKAGE,
+            windowTitle = "TouchLink",
+            windowId = 24,
+            isFocused = true,
+            isActive = true,
+            osWindowUserMatchPrimary = true,
+            rootReadable = true,
+        )
+        try {
+            WeChatIsolationController.engine.updateConfig(
+                WeChatIsolationConfig(
+                    boundWechatId = "wxid_cs_primary",
+                    sameDeviceDualMode = true,
+                    csSlot = WeChatSlot.PRIMARY.wire,
+                    subscriptionId = "sub_clock_lock",
+                    bindingVersion = 2,
+                    managedProfileActive = true,
+                )
+            )
+            val g = WeChatIsolationController.engine
+            val preTapNowMs = System.currentTimeMillis()
+            g.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.LauncherUI",
+                    windowTitle = "微信",
+                    windowId = winId,
+                    nowMs = preTapNowMs,
+                    visibleWindows = listOf(wechatFocused),
+                )
+            )
+            assertTrue(g.verifyPrimaryFromLocalOcr("wxid_cs_primary", windowId = winId).allowed)
+            Thread.sleep(5L)
+
+            // Simulate user tapping =接待: consent suspension starts AFTER preTapNowMs was captured by A11y event entry,
+            // while A11y IPC (getVisibleAppWindowMetas / collectInteractiveWindows) finishes later and calls guard APIs
+            // using lock-serialized default wall-clock sampling + sampleGuardNowInsideLock = true.
+            WeChatIsolationController.beginOcrConsentSuspension(expectedWindowId = winId, ocrMode = "live_baseline")
+            val sid = g.currentPendingConsentSessionId()
+            assertTrue(sid > 0L)
+
+            // Post-IPC checkScreenshotAllowed() (default lock-sampled clock) MUST stay OCR_CONSENT_SUSPENDED, NOT CLOCK_ROLLBACK!
+            val clickCheck = g.checkScreenshotAllowed()
+            assertFalse(clickCheck.allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", clickCheck.errorCode)
+            assertTrue(g.hasActiveOcrConsentSuspension())
+
+            // Post-IPC WindowObservationInput built with stale preTapNowMs (< createdAtMs) + sampleGuardNowInsideLock = true
+            // MUST resample wall clock inside engine lock and NEVER trigger false CLOCK_ROLLBACK!
+            g.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    activity = "com.tencent.mm.ui.LauncherUI",
+                    windowTitle = "微信",
+                    windowId = winId,
+                    nowMs = preTapNowMs - 50L,
+                    visibleWindows = listOf(wechatFocused),
+                    sampleGuardNowInsideLock = true,
+                )
+            )
+            assertTrue(g.hasActiveOcrConsentSuspension())
+
+            // dispatchOwnPackageWindowStateChanged with default lock-sampled clock during IPC delay MUST confirm bridge cleanly!
+            AgentAccessibilityService.dispatchOwnPackageWindowStateChanged(
+                cls = WeChatInAppAccountDetector.ONE_SHOT_OCR_CONSENT_ACTIVITY,
+                windowId = 24,
+                visibleMetasProvider = {
+                    Thread.sleep(3L)
+                    listOf(bridgeMeta)
+                },
+            )
+            assertTrue(g.hasActiveOcrConsentSuspension())
+
+            // Transient unreadable primary after bridge confirmation with stale preTapNowMs + sampleGuardNowInsideLock = true
+            // MUST stay OCR_CONSENT_SUSPENDED (never CLOCK_ROLLBACK)!
+            val obsUnreadDec = g.onWindowObservation(
+                WindowObservationInput(
+                    pkg = WECHAT_PACKAGE,
+                    windowTitle = "微信",
+                    windowId = winId,
+                    nowMs = preTapNowMs - 50L,
+                    visibleWindows = listOf(wechatFocused.copy(rootReadable = false)),
+                    sampleGuardNowInsideLock = true,
+                )
+            )
+            assertFalse(obsUnreadDec.allowed)
+            assertEquals("OCR_CONSENT_SUSPENDED", obsUnreadDec.errorCode)
+            assertTrue(g.hasActiveOcrConsentSuspension())
+            assertFalse(g.formatLiveGuardAttributionDiagnostic().contains("CLOCK_ROLLBACK"))
+
+            // Conversely, a genuine OS wall-clock rollback (nowMs < createdAtMs) MUST still fail closed with CLOCK_ROLLBACK!
+            val rolledBackDec = g.checkScreenshotAllowed(nowMs = preTapNowMs - 100L)
+            assertFalse(rolledBackDec.allowed)
+            assertEquals("WECHAT_SOURCE_UNKNOWN", rolledBackDec.errorCode)
+            assertFalse(g.hasActiveOcrConsentSuspension())
+            assertTrue(g.formatLiveGuardAttributionDiagnostic().contains("CLOCK_ROLLBACK"))
+        } finally {
+            WeChatIsolationController.engine.updateConfig(WeChatIsolationConfig())
+            WeChatIsolationController.engine.resetAllVerificationForManagedChange()
+        }
+    }
 }

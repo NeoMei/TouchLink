@@ -801,7 +801,7 @@ object WeChatIsolationController {
 
     fun beginOcrConsentSuspension(
         expectedWindowId: Int,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         ocrMode: String = "",
     ) {
         engine.beginOcrConsentSuspension(expectedWindowId, nowMs, ocrMode)
@@ -813,7 +813,7 @@ object WeChatIsolationController {
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
         ownWindowId: Int = -1,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         expectedConsentSessionId: Long = -1L,
     ): Long = engine.noteLiveOcrSystemConsentResult(
         ocrMode = ocrMode,
@@ -840,7 +840,7 @@ object WeChatIsolationController {
 
     internal fun isLivePreResultTransientRecheckEligible(
         expectedConsentSessionId: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = engine.isLivePreResultTransientRecheckEligible(
         expectedConsentSessionId = expectedConsentSessionId,
         nowMs = nowMs,
@@ -848,7 +848,7 @@ object WeChatIsolationController {
 
     internal fun isPreResultConsentMonitorNeeded(
         expectedConsentSessionId: Long,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = engine.isPreResultConsentMonitorNeeded(
         expectedConsentSessionId = expectedConsentSessionId,
         nowMs = nowMs,
@@ -893,7 +893,7 @@ object WeChatIsolationController {
         ocrMode: String,
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = engine.noteLiveOcrForegroundServiceEntered(
         expectedConsentSessionId = expectedConsentSessionId,
         ocrMode = ocrMode,
@@ -934,7 +934,7 @@ object WeChatIsolationController {
         windowId: Int,
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         expectedPreviousBridgeWindowId: Int = -1,
         expectedConsentSessionId: Long = -1L,
     ): Boolean {
@@ -1006,7 +1006,7 @@ object WeChatIsolationController {
         }
     }
 
-    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS): Boolean {
         val expired = liveEngine.expireOcrConsentSuspensionIfNeeded(nowMs)
         if (expired) {
             engine.cancelOcrConsentSuspension()
@@ -1074,7 +1074,7 @@ object WeChatIsolationController {
         windowTitle: String,
         windowId: Int,
         osWindowUserMatchPrimary: Boolean? = null,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         visibleWindows: List<VisibleWindowMeta> = emptyList(),
     ): Boolean {
         val guardRestored = engine.restoreOcrConsentIfMatching(
@@ -1729,7 +1729,7 @@ object WeChatIsolationController {
         guardEngine: WeChatGuardEngine = engine,
         liveReceptionEngine: WeChatLiveReceptionEngine = liveEngine,
         primaryVerified: Boolean = AgentRuntime.wechatPrimaryVerified.value,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): String {
         val guardDecision = guardEngine.checkScreenshotAllowed(nowMs)
         val contactSession = guardEngine.getActiveVerifiedContact(nowMs)
@@ -2791,6 +2791,7 @@ object WeChatIsolationController {
             nodes = snapshot?.nodes ?: emptyList(),
             osWindowUserMatchPrimary = null, // Public AccessibilityWindowInfo does not expose UserHandle
             visibleWindows = visibleWindows,
+            sampleGuardNowInsideLock = true,
         )
     }
 }

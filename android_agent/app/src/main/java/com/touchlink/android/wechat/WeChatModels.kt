@@ -212,6 +212,7 @@ data class WindowObservationInput(
     val osWindowUserMatchPrimary: Boolean? = null,
     val nowMs: Long = System.currentTimeMillis(),
     val visibleWindows: List<VisibleWindowMeta> = emptyList(),
+    val sampleGuardNowInsideLock: Boolean = false,
 )
 
 data class InAppAccountCheckResult(

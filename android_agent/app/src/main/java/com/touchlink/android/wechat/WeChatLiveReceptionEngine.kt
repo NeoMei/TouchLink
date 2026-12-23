@@ -305,8 +305,10 @@ class WeChatLiveReceptionEngine(
 
     fun beginOcrConsentSuspension(
         expectedWindowId: Int,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ) = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = if (nowMs == WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS) System.currentTimeMillis() else nowMs
         if (status == LiveReceptionStatus.IDLE || !activeOcrMode || activeSessionToken <= 0L) {
             pendingOcrConsentSnapshot = null
             return@synchronized
@@ -358,7 +360,9 @@ class WeChatLiveReceptionEngine(
         false
     }
 
-    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = if (nowMs == WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS) System.currentTimeMillis() else nowMs
         val snap = pendingOcrConsentSnapshot
         if (snap != null &&
             snap.activeServerExpiresAtMs > 0L &&
@@ -401,7 +405,7 @@ class WeChatLiveReceptionEngine(
         windowTitle: String,
         windowId: Int,
         osWindowUserMatchPrimary: Boolean? = null,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         expectedPrimaryWechatId: String? = null,
         expectedStableContactId: String? = null,
         expectedServerVerificationId: String? = null,
@@ -409,6 +413,8 @@ class WeChatLiveReceptionEngine(
         expectedBindingVersion: Int? = null,
         enforceSubscriptionMatch: Boolean = false,
     ): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = if (nowMs == WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS) System.currentTimeMillis() else nowMs
         val snap = pendingOcrConsentSnapshot
         pendingOcrConsentSnapshot = null
         if (snap != null &&

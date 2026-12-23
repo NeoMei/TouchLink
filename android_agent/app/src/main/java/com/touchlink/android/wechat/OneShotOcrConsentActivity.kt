@@ -701,7 +701,6 @@ class OneShotOcrConsentActivity : ComponentActivity() {
                     expectedFlowId = expectedFlowId,
                     expectedVerificationEpoch = expectedVerificationEpoch,
                     ownWindowId = coordinator.registeredWindowId(),
-                    nowMs = System.currentTimeMillis(),
                     expectedConsentSessionId = expectedConsentSessionId,
                 )
                 if (sid <= 0L && com.touchlink.android.BuildConfig.DEBUG) {
