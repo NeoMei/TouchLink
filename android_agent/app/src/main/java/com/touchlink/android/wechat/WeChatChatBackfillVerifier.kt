@@ -341,7 +341,50 @@ data class OcrLineBlock(
     internal val secondPassDiagState: String = "",
     internal val historyMediaBoundaryObservation: HistoryMediaBoundaryObservation? = null,
     internal val historyMediaBaselineProbe: HistoryMediaBaselineProbe? = null,
+    internal val provenBubbleSide: Int = 0,
 ) {
+    // Preserve 18-arg positional call sites used by external acceptance probes.
+    constructor(
+        text: String,
+        boundsNorm: IntArray,
+        confidence: Float,
+        bubbleId: String,
+        bubbleBoundsNorm: IntArray?,
+        hasBubbleContainerProof: Boolean,
+        secondaryText: String,
+        secondaryConfidence: Float,
+        recheckedMeId: String,
+        recheckedProfileId: String,
+        recheckedProfileTitle: String,
+        profileTitleRecheckState: String,
+        recheckedMeMenuLandmark: String,
+        menuRegionRecheckState: String,
+        menuNonMeContextSource: String,
+        secondPassDiagState: String,
+        historyMediaBoundaryObservation: HistoryMediaBoundaryObservation?,
+        historyMediaBaselineProbe: HistoryMediaBaselineProbe?,
+    ) : this(
+        text = text,
+        boundsNorm = boundsNorm,
+        confidence = confidence,
+        bubbleId = bubbleId,
+        bubbleBoundsNorm = bubbleBoundsNorm,
+        hasBubbleContainerProof = hasBubbleContainerProof,
+        secondaryText = secondaryText,
+        secondaryConfidence = secondaryConfidence,
+        recheckedMeId = recheckedMeId,
+        recheckedProfileId = recheckedProfileId,
+        recheckedProfileTitle = recheckedProfileTitle,
+        profileTitleRecheckState = profileTitleRecheckState,
+        recheckedMeMenuLandmark = recheckedMeMenuLandmark,
+        menuRegionRecheckState = menuRegionRecheckState,
+        menuNonMeContextSource = menuNonMeContextSource,
+        secondPassDiagState = secondPassDiagState,
+        historyMediaBoundaryObservation = historyMediaBoundaryObservation,
+        historyMediaBaselineProbe = historyMediaBaselineProbe,
+        provenBubbleSide = 0,
+    )
+
     // Preserve 17-arg Java call sites used by external acceptance probes.
     constructor(
         text: String,
@@ -6505,6 +6548,7 @@ object WeChatChatBackfillVerifier {
         val res: String = "",
         val win: String = "app",
         val isHighConfidenceText: Boolean = hasValidHighConfidence(confidence),
+        val provenBubbleSide: Int = 0,
     )
 
     private data class OcrClusterResult(
@@ -6815,7 +6859,7 @@ object WeChatChatBackfillVerifier {
             val txt = blk.text.trim()
             val b = blk.boundsNorm
             val inMessageBand = isBoundsInMessageBand(b)
-            val side = classifyBoxOrContainerSide(b, blk.hasBubbleContainerProof, blk.bubbleBoundsNorm)
+            val side = classifyBoxOrContainerSide(b, blk.hasBubbleContainerProof, blk.bubbleBoundsNorm, blk.provenBubbleSide)
             val prev = clustered.lastOrNull()
             if (inMessageBand && prev != null && isBoundsInMessageBand(prev.bounds)) {
                 val joinedTime = tryJoinSplitCenteredTimeBar(
@@ -6837,7 +6881,7 @@ object WeChatChatBackfillVerifier {
                 }
             }
             if (inMessageBand && prev != null && (side == ChatBubbleSide.LEFT_INBOUND || side == ChatBubbleSide.RIGHT_SELF)) {
-                val prevSide = classifyBoxOrContainerSide(prev.bounds, prev.hasBubbleContainerProof, prev.bubbleBoundsNorm)
+                val prevSide = classifyBoxOrContainerSide(prev.bounds, prev.hasBubbleContainerProof, prev.bubbleBoundsNorm, prev.provenBubbleSide)
                 if (isBoundsInMessageBand(prev.bounds) &&
                     prevSide == side &&
                     isMergeableChatText(prev, effectiveChromeMaxBubbleY, measuredInputBarTopNorm) &&
@@ -6898,6 +6942,7 @@ object WeChatChatBackfillVerifier {
                     bubbleBoundsNorm = blk.bubbleBoundsNorm?.copyOf(),
                     hasBubbleContainerProof = blk.hasBubbleContainerProof,
                     isHighConfidenceText = hasCorroboratedTextConfidence(blk),
+                    provenBubbleSide = blk.provenBubbleSide,
                 )
             )
         }
@@ -6915,8 +6960,8 @@ object WeChatChatBackfillVerifier {
         if (ml <= 235 && mr >= ml + 45 && x2 <= 855) return ChatBubbleSide.LEFT_INBOUND
         if (mr <= 235 && ml >= mr + 45 && x1 >= 145) return ChatBubbleSide.RIGHT_SELF
         if (x2 - x1 >= 600) {
-            if (ml <= 190 && mr >= 170 && mr >= ml + 24 && x2 <= 855) return ChatBubbleSide.LEFT_INBOUND
-            if (mr <= 190 && ml >= 170 && ml >= mr + 24 && x1 >= 145) return ChatBubbleSide.RIGHT_SELF
+            if (ml <= 190 && mr >= 145 && mr >= ml + 24 && x2 <= 855) return ChatBubbleSide.LEFT_INBOUND
+            if (mr <= 190 && ml >= 145 && ml >= mr + 24 && x1 >= 145) return ChatBubbleSide.RIGHT_SELF
         }
         return classifySide(containerBounds)
     }
@@ -6925,11 +6970,14 @@ object WeChatChatBackfillVerifier {
         bounds: IntArray,
         hasBubbleContainerProof: Boolean,
         bubbleBoundsNorm: IntArray?,
+        provenBubbleSide: Int = 0,
     ): ChatBubbleSide {
         val raw = classifySide(bounds)
         if (raw == ChatBubbleSide.LEFT_INBOUND || raw == ChatBubbleSide.RIGHT_SELF) return raw
         if (hasBubbleContainerProof && bubbleBoundsNorm != null && bubbleBoundsNorm.size == 4 && bounds.size == 4) {
             if (bounds[0] >= bubbleBoundsNorm[0] - 8 && bounds[2] <= bubbleBoundsNorm[2] + 8) {
+                if (provenBubbleSide == 1) return ChatBubbleSide.LEFT_INBOUND
+                if (provenBubbleSide == 2) return ChatBubbleSide.RIGHT_SELF
                 val containerSide = classifyProvenContainerSide(bubbleBoundsNorm)
                 if (containerSide == ChatBubbleSide.LEFT_INBOUND || containerSide == ChatBubbleSide.RIGHT_SELF) {
                     return containerSide
@@ -7144,7 +7192,7 @@ object WeChatChatBackfillVerifier {
                 continue
             }
 
-            val side = classifyBoxOrContainerSide(box.bounds, box.hasBubbleContainerProof, box.bubbleBoundsNorm)
+            val side = classifyBoxOrContainerSide(box.bounds, box.hasBubbleContainerProof, box.bubbleBoundsNorm, box.provenBubbleSide)
 
             if (side == ChatBubbleSide.RIGHT_SELF) {
                 val normText = txt.replace(Regex("\\s+"), " ").trim()
