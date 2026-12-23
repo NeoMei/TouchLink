@@ -3363,7 +3363,9 @@ object WeChatChatBackfillVerifier {
                 for (i in 0 until sideColors.size) {
                     for (j in i + 1 until sideColors.size) {
                         if (rgbDistance(sideColors[i], sideColors[j]) <= 36) {
-                            if (isEmbeddedMeRowMediaThumbnailFromPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)) {
+                            if (isEmbeddedMeRowMediaThumbnailFromPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb) ||
+                                isUnborderedMeRowPlainTextOnPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)
+                            ) {
                                 return RightSideMeCardPixelCheck.UNIFORM_CARD
                             }
                             return RightSideMeCardPixelCheck.SUSPECTED_BUBBLE
@@ -3375,7 +3377,9 @@ object WeChatChatBackfillVerifier {
                 for (i in 0 until sideColors.size) {
                     for (j in i + 1 until sideColors.size) {
                         if (rgbDistance(sideColors[i], sideColors[j]) <= 72) {
-                            if (isEmbeddedMeRowMediaThumbnailFromPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)) {
+                            if (isEmbeddedMeRowMediaThumbnailFromPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb) ||
+                                isUnborderedMeRowPlainTextOnPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)
+                            ) {
                                 return RightSideMeCardPixelCheck.UNIFORM_CARD
                             }
                             return RightSideMeCardPixelCheck.SUSPECTED_BUBBLE
@@ -3436,7 +3440,7 @@ object WeChatChatBackfillVerifier {
         val maxByPx = minOf((872 * heightPx) / 1000, initByPx + maxVertExpandPx).coerceIn(minTyPx + 1, heightPx - 1)
         val padYPx = maxOf(16, (12 * heightPx) / 1000)
         val maxHorizGapPx = maxOf(4, (4 * widthPx) / 1000)
-        val maxVertGapPx = maxOf(20, (14 * heightPx) / 1000)
+        val maxVertGapPx = maxOf(24, (20 * heightPx) / 1000)
         val dividerCheckPxs = intArrayOf(
             ((180 * widthPx) / 1000).coerceIn(0, widthPx - 1),
             ((290 * widthPx) / 1000).coerceIn(0, widthPx - 1),
@@ -3720,6 +3724,241 @@ object WeChatChatBackfillVerifier {
         if (countDistinctToneClusters(nonBg) < 3) return false
         if (nonCaptionNonBg.size < 6) return false
         return countDistinctToneClusters(nonCaptionNonBg) >= 2
+    }
+
+    internal fun isUnborderedMeRowPlainTextOnPixels(
+        boundsNorm: IntArray,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        precomputedRowBgRgb: Int? = null,
+    ): Boolean {
+        if (boundsNorm.size != 4 || widthPx < 200 || heightPx < 300) return false
+        val x1 = boundsNorm[0]
+        val y1 = boundsNorm[1]
+        val x2 = boundsNorm[2]
+        val y2 = boundsNorm[3]
+        if (x1 !in 300..905 || x2 !in (x1 + 24)..938 || y1 !in 235..855 || y2 !in (y1 + 5)..868) return false
+        if ((y2 - y1) > 64) return false
+
+        fun readClampedPx(px: Int, py: Int): Int =
+            pixelReader(px.coerceIn(0, widthPx - 1), py.coerceIn(0, heightPx - 1))
+
+        fun readNorm(nx: Int, ny: Int): Int {
+            val px = ((nx.coerceIn(0, 999) * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            val py = ((ny.coerceIn(0, 999) * heightPx) / 1000).coerceIn(0, heightPx - 1)
+            return pixelReader(px, py)
+        }
+
+        val cy = ((y1 + y2) / 2).coerceIn(0, 999)
+        val rowBgRgb = precomputedRowBgRgb ?: run {
+            val leftSamples = listOf(readNorm(16, cy), readNorm(32, cy), readNorm(48, cy))
+            leftSamples.firstOrNull { cand -> leftSamples.count { rgbDistance(it, cand) <= 20 } >= 2 }
+        } ?: return false
+
+        if (listOf(16, 32, 48).count { rgbDistance(readNorm(it, cy), rowBgRgb) <= 20 } < 2) return false
+        if (listOf(972, 982, 990).count { rgbDistance(readNorm(it, cy), rowBgRgb) <= 20 } < 2) return false
+
+        // Require full-width Me-tab menu row structural landmarks (left icon, left title, right chevron)
+        // within +/-22 norm units of cy so 2-line stacked right-side summaries reach the row midpoint,
+        // while blank/flat canvases and chat screens without Me-row structure fail closed.
+        var iconHits = 0
+        for (nx in 58..104 step 4) {
+            for (ny in (cy - 22).coerceAtLeast(0)..(cy + 22).coerceAtMost(999) step 4) {
+                if (rgbDistance(readNorm(nx, ny), rowBgRgb) > 25) {
+                    iconHits++
+                    if (iconHits >= 2) break
+                }
+            }
+            if (iconHits >= 2) break
+        }
+        if (iconHits < 2) return false
+
+        var titleHits = 0
+        for (nx in 128..275 step 4) {
+            for (ny in (cy - 20).coerceAtLeast(0)..(cy + 20).coerceAtMost(999) step 4) {
+                if (rgbDistance(readNorm(nx, ny), rowBgRgb) > 36) {
+                    titleHits++
+                    if (titleHits >= 2) break
+                }
+            }
+            if (titleHits >= 2) break
+        }
+        if (titleHits < 2) return false
+
+        var sawChevron = false
+        for (ny in (cy - 18).coerceAtLeast(0)..(cy + 18).coerceAtMost(999) step 3) {
+            if ((924..965 step 2).any { nx -> rgbDistance(readNorm(nx, ny), rowBgRgb) > 20 }) {
+                sawChevron = true
+                break
+            }
+        }
+        if (!sawChevron) return false
+
+        val lxPx = ((x1 * widthPx) / 1000).coerceIn(0, widthPx - 1)
+        val rxPx = ((x2 * widthPx) / 1000).coerceIn(lxPx + 1, widthPx - 1)
+        val tyPx = ((y1 * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        val byPx = ((y2 * heightPx) / 1000).coerceIn(tyPx + 1, heightPx - 1)
+        val cwPx = rxPx - lxPx + 1
+        val chPx = byPx - tyPx + 1
+        if (cwPx < 24 || chPx < 10) return false
+
+        // 1) Interior background check (17x7 grid): plain text strokes drawn directly on rowBgRgb leave >= 35%
+        //    of interior pixels at rowBgRgb, rejecting all solid-filled bubbles, gray chips, and colored pills.
+        var totalInterior = 0
+        var bgInterior = 0
+        var inkInterior = 0
+        for (gy in 0..6) {
+            val py = tyPx + ((byPx - tyPx) * gy) / 6
+            for (gx in 0..16) {
+                val px = lxPx + ((rxPx - lxPx) * gx) / 16
+                totalInterior++
+                if (rgbDistance(readClampedPx(px, py), rowBgRgb) <= 20) {
+                    bgInterior++
+                } else {
+                    inkInterior++
+                }
+            }
+        }
+        if (bgInterior * 100 < totalInterior * 35 || inkInterior < 3) return false
+
+        // 2) Reject hollow/outlined boxes or rounded border pills (even 1px thin borders) drawn on rowBgRgb.
+        val dividerCheckPxs = intArrayOf(
+            ((180 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+            ((290 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+            ((400 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+            ((510 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+            ((965 * widthPx) / 1000).coerceIn(0, widthPx - 1),
+        )
+        val divOutsideStepPx = maxOf(3, (4 * heightPx) / 1000)
+        fun isFullWidthMenuDivider(py: Int, refColor: Int): Boolean {
+            if (rgbDistance(refColor, rowBgRgb) <= 20) return false
+            var spanMatches = 0
+            for (refPx in dividerCheckPxs) {
+                if (rgbDistance(readClampedPx(refPx, py), refColor) <= 24 &&
+                    rgbDistance(readClampedPx(refPx, py - divOutsideStepPx), rowBgRgb) <= 20 &&
+                    rgbDistance(readClampedPx(refPx, py + divOutsideStepPx), rowBgRgb) <= 20
+                ) {
+                    spanMatches++
+                }
+            }
+            return spanMatches >= 4
+        }
+
+        val innerLx = lxPx + cwPx / 6
+        val innerRx = (rxPx - cwPx / 6).coerceAtLeast(innerLx + 4)
+        val innerTy = tyPx + chPx / 6
+        val innerBy = (byPx - chPx / 6).coerceAtLeast(innerTy + 4)
+        val padBorderY = maxOf(16, (12 * heightPx) / 1000)
+        val padBorderX = maxOf(16, (14 * widthPx) / 1000)
+
+        fun detectContinuousHorizBorderColor(yStart: Int, yEnd: Int): Int? {
+            val lo = yStart.coerceIn(0, heightPx - 1)
+            val hi = yEnd.coerceIn(lo, heightPx - 1)
+            for (py in lo..hi) {
+                var nonBgCount = 0
+                val nonBg = IntArray(21)
+                for (k in 0..20) {
+                    val px = innerLx + ((innerRx - innerLx) * k) / 20
+                    val c = readClampedPx(px, py)
+                    if (rgbDistance(c, rowBgRgb) > 20) {
+                        nonBg[nonBgCount++] = c
+                    }
+                }
+                if (nonBgCount >= 16) {
+                    for (idx in 0 until nonBgCount) {
+                        val ref = nonBg[idx]
+                        var agree = 0
+                        for (j in 0 until nonBgCount) {
+                            if (rgbDistance(nonBg[j], ref) <= 28) agree++
+                        }
+                        if (agree >= 16 && !isFullWidthMenuDivider(py, ref)) {
+                            return ref
+                        }
+                    }
+                }
+            }
+            return null
+        }
+
+        fun detectContinuousVertBorderColor(xStart: Int, xEnd: Int, outerDir: Int): Int? {
+            val lo = xStart.coerceIn(0, widthPx - 1)
+            val hi = xEnd.coerceIn(lo, widthPx - 1)
+            val outerStep = maxOf(5, (6 * widthPx) / 1000) * outerDir
+            for (px in lo..hi) {
+                var nonBgCount = 0
+                val nonBg = IntArray(13)
+                for (k in 0..12) {
+                    val py = innerTy + ((innerBy - innerTy) * k) / 12
+                    val c = readClampedPx(px, py)
+                    if (rgbDistance(c, rowBgRgb) > 20) {
+                        nonBg[nonBgCount++] = c
+                    }
+                }
+                if (nonBgCount >= 10) {
+                    val outerBgOk = (0..4).count { k ->
+                        val py = innerTy + ((innerBy - innerTy) * k) / 4
+                        rgbDistance(readClampedPx(px + outerStep, py), rowBgRgb) <= 20
+                    } >= 4
+                    if (outerBgOk) {
+                        for (idx in 0 until nonBgCount) {
+                            val ref = nonBg[idx]
+                            var agree = 0
+                            for (j in 0 until nonBgCount) {
+                                if (rgbDistance(nonBg[j], ref) <= 24) agree++
+                            }
+                            if (agree >= 10) {
+                                return ref
+                            }
+                        }
+                    }
+                }
+            }
+            return null
+        }
+
+        val topBorderColor = detectContinuousHorizBorderColor(tyPx - padBorderY, tyPx + 2)
+        val botBorderColor = detectContinuousHorizBorderColor(byPx - 2, byPx + padBorderY)
+        if (topBorderColor != null && botBorderColor != null && rgbDistance(topBorderColor, botBorderColor) <= 36) {
+            return false
+        }
+        val leftWallColor = detectContinuousVertBorderColor(lxPx - padBorderX, lxPx + 2, outerDir = -1)
+        val rightWallColor = detectContinuousVertBorderColor(rxPx - 2, rxPx + padBorderX, outerDir = 1)
+        if (leftWallColor != null && rightWallColor != null && rgbDistance(leftWallColor, rightWallColor) <= 36) {
+            return false
+        }
+        for (hCol in listOfNotNull(topBorderColor, botBorderColor)) {
+            for (vCol in listOfNotNull(leftWallColor, rightWallColor)) {
+                if (rgbDistance(hCol, vCol) <= 36) return false
+            }
+        }
+
+        // 3) Require open horizontal rowBgRgb clearance both above and below the text (allowing a sibling line
+        //    of a 2-line Me-row summary) before reaching any full-width horizontal menu divider or container border.
+        val maxClearancePx = maxOf(44, (38 * heightPx) / 1000)
+        fun hasOpenRowBgClearance(startPy: Int, dir: Int): Boolean {
+            val midProbePx = (lxPx + rxPx) / 2
+            var steps = 1
+            while (steps <= maxClearancePx) {
+                val py = startPy + steps * dir
+                if (py !in 0 until heightPx) break
+                val cMid = readClampedPx(midProbePx, py)
+                if (isFullWidthMenuDivider(py, cMid)) break
+                if (steps > padBorderY && detectContinuousHorizBorderColor(py, py) != null) break
+                var bgCols = 0
+                for (k in 0..20) {
+                    val px = lxPx + ((rxPx - lxPx) * k) / 20
+                    if (rgbDistance(readClampedPx(px, py), rowBgRgb) <= 20) bgCols++
+                }
+                if (bgCols >= 17) return true
+                steps++
+            }
+            return false
+        }
+        if (!hasOpenRowBgClearance(tyPx, dir = -1) || !hasOpenRowBgClearance(byPx, dir = 1)) {
+            return false
+        }
+        return true
     }
 
     private fun isRightSideMeCardTextOnPixels(
