@@ -2670,6 +2670,18 @@ object LocalScreenOcrCapture {
                                 widthPx = widthPx,
                                 heightPx = heightPx,
                                 pixelReader = pixelReader,
+                            ) ||
+                            WeChatChatBackfillVerifier.isUnborderedMeRowPlainTextOnPixels(
+                                boundsNorm = b,
+                                widthPx = widthPx,
+                                heightPx = heightPx,
+                                pixelReader = pixelReader,
+                            ) ||
+                            WeChatChatBackfillVerifier.isCompositeMeRowSummaryAndThumbnailOnPixels(
+                                boundsNorm = b,
+                                widthPx = widthPx,
+                                heightPx = heightPx,
+                                pixelReader = pixelReader,
                             )
                         )
                 LineColorMeta(origIdx, side, canvas, if (fullWidthRow) null else bubble)

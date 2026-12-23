@@ -4573,17 +4573,17 @@ class LocalScreenOcrCaptureTest {
 
         // Positive 6: 16:9 letterboxed landscape video cover (ny=546..570 -> ~100x57px, aspect ~1.75) inside the
         // square Channels thumbnail slot with a tight 4-norm-unit micro-caption (y2 - y1 = 4 < 6), top-right red dot,
-        // dense 2-line left summary strokes, and merged [summary + micro-caption] variant.
+        // left friend avatar matching cover dark tone (rgbDist <= 12, testing LocalScreenOcrCapture bubble sampler!),
+        // dense 2-line Chinese text strokes with realistic inter-character kerning gaps, and merged composite variant.
         val landscape16x9Pixels: (Int, Int) -> Int = { px, py ->
             val nx = (px * 1000) / w
             val ny = (py * 1000) / h
+            val inKerningGap = (px / 22) % 3 == 2 && (px % 22) in 0..3
             when {
-                nx in 522..552 && ny in 542..569 -> if ((nx + ny) % 2 == 0) 0xFF6B6B6B.toInt() else 0xFF4F78A8.toInt()
+                nx in 522..552 && ny in 542..569 -> 0xFF282636.toInt()
                 nx in 874..888 && ny in 540..548 -> 0xFFFA5151.toInt()
-                // Dense 2-line Chinese text strokes (horizontal stroke rows reach >80% column ink, overall interior >=50% rowBg)
-                nx in 556..772 && ny in 543..553 && ((ny in setOf(545, 550) && px % 6 != 0) || px % 4 == 0) -> 0xFF7A7A7A.toInt()
-                nx in 556..772 && ny in 558..568 && ((ny in setOf(560, 565) && px % 6 != 2) || px % 4 == 1) -> 0xFF7A7A7A.toInt()
-                // White top/bottom letterbox bars inside 780..872 at ny=538..545 and 571..578
+                nx in 556..772 && ny in 543..553 && !inKerningGap && ((ny in setOf(545, 550) && px % 6 != 0) || px % 4 == 0) -> 0xFF7A7A7A.toInt()
+                nx in 556..772 && ny in 558..568 && !inKerningGap && ((ny in setOf(560, 565) && px % 6 != 2) || px % 4 == 1) -> 0xFF7A7A7A.toInt()
                 nx in 780..872 && (ny in 538..545 || ny in 571..578) -> 0xFFFFFFFF.toInt()
                 nx in 780..872 && ny in 546..570 -> when {
                     ny < 558 && nx < 826 -> 0xFF2E6BC6.toInt()
@@ -4605,8 +4605,56 @@ class LocalScreenOcrCaptureTest {
         )) {
             val landscapeOkOut = runMeThumbnailDriver(extraBlocks = extra, pixelFn = landscape16x9Pixels)
             assertDebugMenuStateOrReleaseHidden(landscapeOkOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+            assertFalse(landscapeOkOut.any { it.hasBubbleContainerProof })
             assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(landscapeOkOut, wxid).ok)
         }
+
+        // Counterexample E2: 1px semicircle-capped hollow capsule with tight 3px inner white padding MUST still reject!
+        val tightHollowCapsulePixels: (Int, Int) -> Int = { px, py ->
+            val r = 19
+            val cyCap = 1325
+            val leftCx = 613 + r
+            val rightCx = 831 - r
+            val onStraightBorder = (py == cyCap - r || py == cyCap + r) && px in leftCx..rightCx
+            val dxL = leftCx - px
+            val dxR = px - rightCx
+            val dy = py - cyCap
+            val onLeftCap = px < leftCx && kotlin.math.abs(dxL * dxL + dy * dy - r * r) <= r
+            val onRightCap = px > rightCx && kotlin.math.abs(dxR * dxR + dy * dy - r * r) <= r
+            when {
+                onStraightBorder || onLeftCap || onRightCap -> 0xFF9E9E9E.toInt()
+                px in (leftCx - 4)..(rightCx + 4) && py in (cyCap - r + 4)..(cyCap + r - 4) &&
+                    ((py in setOf(cyCap - r + 4, cyCap + r - 4) && px % 6 != 0) || px % 4 == 0) -> 0xFF4A4A4A.toInt()
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        val tightHollowCapsuleOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("紧凑圆角空心胶囊", intArrayOf(568, 552, 770, 564), confidence = 0.91f)),
+            pixelFn = tightHollowCapsulePixels,
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(tightHollowCapsuleOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(tightHollowCapsuleOut, wxid).ok)
+
+        // Counterexample E3: 1px-bordered 308px wide composite card wrapping [text + gap + 16:9 thumbnail] MUST reject!
+        val borderedCompositeCardPixels: (Int, Int) -> Int = { px, py ->
+            val cardLx = (600 * w) / 1000
+            val cardRx = (885 * w) / 1000
+            val cardTy = (546 * h) / 1000
+            val cardBy = (570 * h) / 1000
+            when {
+                (py == cardTy || py == cardBy) && px in cardLx..cardRx -> 0xFF9E9E9E.toInt()
+                (px == cardLx || px == cardRx) && py in cardTy..cardBy -> 0xFF9E9E9E.toInt()
+                else -> landscape16x9Pixels(px, py)
+            }
+        }
+        val borderedCompositeOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("外框复合卡片", intArrayOf(604, 548, 881, 568), confidence = 0.88f)),
+            pixelFn = borderedCompositeCardPixels,
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(borderedCompositeOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(borderedCompositeOut, wxid).ok)
 
         // Counterexample F: 16:9 compact (100x57px, aspect ~1.75) flat-solid green/red pill with 4-norm-unit micro-caption MUST reject!
         val flatLandscapePillPixels: (Int, Int) -> Int = { px, py ->

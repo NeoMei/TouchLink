@@ -3476,7 +3476,7 @@ object WeChatChatBackfillVerifier {
                     hits++
                     if (hits >= 2) return true
                 }
-                py += 2
+                py++
             }
             return false
         }
@@ -3848,46 +3848,60 @@ object WeChatChatBackfillVerifier {
             return spanMatches >= 4
         }
 
-        val innerLx = lxPx + cwPx / 6
-        val innerRx = (rxPx - cwPx / 6).coerceAtLeast(innerLx + 4)
+        val straightInsetPx = minOf(cwPx / 3, maxOf(cwPx / 6, (chPx + 1) / 2))
+        val innerLx = lxPx + straightInsetPx
+        val innerRx = (rxPx - straightInsetPx).coerceAtLeast(innerLx + 6)
         val innerTy = tyPx + chPx / 6
         val innerBy = (byPx - chPx / 6).coerceAtLeast(innerTy + 4)
-        val padBorderY = maxOf(18, (14 * heightPx) / 1000)
-        val padBorderX = maxOf(16, (14 * widthPx) / 1000)
+        val padBorderY = maxOf(22, (16 * heightPx) / 1000)
+        val padBorderX = maxOf(20, (18 * widthPx) / 1000)
         val flankStepPx = maxOf(4, (2 * heightPx) / 1000)
 
-        fun detectContinuousHorizBorderColor(yStart: Int, yEnd: Int): Int? {
-            val lo = yStart.coerceIn(flankStepPx, (heightPx - 1 - flankStepPx).coerceAtLeast(flankStepPx))
-            val hi = yEnd.coerceIn(lo, (heightPx - 1 - flankStepPx).coerceAtLeast(lo))
+        fun rowBgRatioAcrossInnerSpan(py: Int): Int {
+            val clampedPy = py.coerceIn(0, heightPx - 1)
+            var bgHits = 0
+            for (k in 0..20) {
+                val px = innerLx + ((innerRx - innerLx) * k) / 20
+                if (rgbDistance(readClampedPx(px, clampedPy), rowBgRgb) <= 20) bgHits++
+            }
+            return bgHits
+        }
+
+        fun detectIsolatedHorizBorderColor(yStart: Int, yEnd: Int, outerDir: Int): Int? {
+            if (innerRx - innerLx < 8) return null
+            val lo = yStart.coerceIn(1, (heightPx - 2).coerceAtLeast(1))
+            val hi = yEnd.coerceIn(lo, (heightPx - 2).coerceAtLeast(lo))
+            val spanLen = innerRx - innerLx + 1
             for (py in lo..hi) {
                 var nonBgCount = 0
-                val nonBg = IntArray(21)
-                for (k in 0..20) {
-                    val px = innerLx + ((innerRx - innerLx) * k) / 20
+                var firstNonBg = 0
+                var curBgGap = 0
+                var maxBgGap = 0
+                for (px in innerLx..innerRx) {
                     val c = readClampedPx(px, py)
                     if (rgbDistance(c, rowBgRgb) > 20) {
-                        nonBg[nonBgCount++] = c
+                        if (nonBgCount == 0) firstNonBg = c
+                        nonBgCount++
+                        curBgGap = 0
+                    } else {
+                        curBgGap++
+                        if (curBgGap > maxBgGap) maxBgGap = curBgGap
                     }
                 }
-                if (nonBgCount >= 18) {
-                    val aboveFlankBg = (0..20).count { k ->
-                        val px = innerLx + ((innerRx - innerLx) * k) / 20
-                        rgbDistance(readClampedPx(px, py - flankStepPx), rowBgRgb) <= 20
-                    } >= 14
-                    val belowFlankBg = (0..20).count { k ->
-                        val px = innerLx + ((innerRx - innerLx) * k) / 20
-                        rgbDistance(readClampedPx(px, py + flankStepPx), rowBgRgb) <= 20
-                    } >= 14
-                    if (aboveFlankBg && belowFlankBg) {
-                        for (idx in 0 until nonBgCount) {
-                            val ref = nonBg[idx]
-                            var agree = 0
-                            for (j in 0 until nonBgCount) {
-                                if (rgbDistance(nonBg[j], ref) <= 26) agree++
-                            }
-                            if (agree >= 18 && !isFullWidthMenuDivider(py, ref)) {
-                                return ref
-                            }
+                // A drawn horizontal pill/card border across the straight mid-span has >=92% coverage and no >=2px
+                // kerning gaps, whereas multi-character text strokes have inter-character rowBgRgb gaps >=2px.
+                if (nonBgCount * 100 >= spanLen * 92 && maxBgGap <= 1) {
+                    var agree = 0
+                    for (px in innerLx..innerRx) {
+                        if (rgbDistance(readClampedPx(px, py), firstNonBg) <= 26) agree++
+                    }
+                    if (agree * 100 >= spanLen * 90 && !isFullWidthMenuDivider(py, firstNonBg)) {
+                        val outerFlankOk = rowBgRatioAcrossInnerSpan(py + outerDir * flankStepPx) >= 14
+                        val innerFlankOk = (1..(flankStepPx + 2)).any { d ->
+                            rowBgRatioAcrossInnerSpan(py - outerDir * d) >= 17
+                        }
+                        if (outerFlankOk && innerFlankOk) {
+                            return firstNonBg
                         }
                     }
                 }
@@ -3899,17 +3913,19 @@ object WeChatChatBackfillVerifier {
             val lo = xStart.coerceIn(0, widthPx - 1)
             val hi = xEnd.coerceIn(lo, widthPx - 1)
             val outerStep = maxOf(5, (6 * widthPx) / 1000) * outerDir
+            val fullTy = (tyPx - 2).coerceAtLeast(0)
+            val fullBy = (byPx + 2).coerceAtMost(heightPx - 1)
             for (px in lo..hi) {
                 var nonBgCount = 0
-                val nonBg = IntArray(13)
-                for (k in 0..12) {
-                    val py = innerTy + ((innerBy - innerTy) * k) / 12
+                val nonBg = IntArray(15)
+                for (k in 0..14) {
+                    val py = fullTy + ((fullBy - fullTy) * k) / 14
                     val c = readClampedPx(px, py)
                     if (rgbDistance(c, rowBgRgb) > 20) {
                         nonBg[nonBgCount++] = c
                     }
                 }
-                if (nonBgCount >= 10) {
+                if (nonBgCount >= 13) {
                     val outerBgOk = (0..4).count { k ->
                         val py = innerTy + ((innerBy - innerTy) * k) / 4
                         rgbDistance(readClampedPx(px + outerStep, py), rowBgRgb) <= 20
@@ -3921,7 +3937,7 @@ object WeChatChatBackfillVerifier {
                             for (j in 0 until nonBgCount) {
                                 if (rgbDistance(nonBg[j], ref) <= 24) agree++
                             }
-                            if (agree >= 10) {
+                            if (agree >= 13) {
                                 return ref
                             }
                         }
@@ -3931,20 +3947,15 @@ object WeChatChatBackfillVerifier {
             return null
         }
 
-        val topBorderColor = detectContinuousHorizBorderColor(tyPx - padBorderY, tyPx + 2)
-        val botBorderColor = detectContinuousHorizBorderColor(byPx - 2, byPx + padBorderY)
-        if (topBorderColor != null && botBorderColor != null && rgbDistance(topBorderColor, botBorderColor) <= 36) {
+        val topBorderColor = detectIsolatedHorizBorderColor(tyPx - padBorderY, tyPx + 1, outerDir = -1)
+        val botBorderColor = detectIsolatedHorizBorderColor(byPx - 1, byPx + padBorderY, outerDir = 1)
+        if (topBorderColor != null || botBorderColor != null) {
             return false
         }
-        val leftWallColor = detectContinuousVertBorderColor(lxPx - padBorderX, lxPx + 2, outerDir = -1)
-        val rightWallColor = detectContinuousVertBorderColor(rxPx - 2, rxPx + padBorderX, outerDir = 1)
+        val leftWallColor = detectContinuousVertBorderColor(lxPx - padBorderX, lxPx + 1, outerDir = -1)
+        val rightWallColor = detectContinuousVertBorderColor(rxPx - 1, rxPx + padBorderX, outerDir = 1)
         if (leftWallColor != null && rightWallColor != null && rgbDistance(leftWallColor, rightWallColor) <= 36) {
             return false
-        }
-        for (hCol in listOfNotNull(topBorderColor, botBorderColor)) {
-            for (vCol in listOfNotNull(leftWallColor, rightWallColor)) {
-                if (rgbDistance(hCol, vCol) <= 36) return false
-            }
         }
 
         // 3) Require open horizontal rowBgRgb clearance both above and below the text (allowing a sibling line
@@ -3958,7 +3969,7 @@ object WeChatChatBackfillVerifier {
                 if (py !in 0 until heightPx) break
                 val cMid = readClampedPx(midProbePx, py)
                 if (isFullWidthMenuDivider(py, cMid)) break
-                if (steps > padBorderY && detectContinuousHorizBorderColor(py, py) != null) break
+                if (detectIsolatedHorizBorderColor(py, py, outerDir = dir) != null) break
                 var bgCols = 0
                 for (k in 0..20) {
                     val px = lxPx + ((rxPx - lxPx) * k) / 20
@@ -3980,7 +3991,7 @@ object WeChatChatBackfillVerifier {
         widthPx: Int,
         heightPx: Int,
         pixelReader: (px: Int, py: Int) -> Int,
-        rowBgRgb: Int,
+        precomputedRowBgRgb: Int? = null,
     ): Boolean {
         if (boundsNorm.size != 4 || widthPx < 200 || heightPx < 300) return false
         val x1 = boundsNorm[0]
@@ -3990,6 +4001,14 @@ object WeChatChatBackfillVerifier {
         if (x1 !in 280..755 || x2 !in 740..938 || (x2 - x1) < 90 || y1 !in 235..855 || y2 !in (y1 + 3)..868) {
             return false
         }
+        val cy = ((y1 + y2) / 2).coerceIn(0, 999)
+        val cyPx = ((cy * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        val rowBgRgb = precomputedRowBgRgb ?: run {
+            val leftSamples = listOf(16, 32, 48).map { nx ->
+                pixelReader(((nx * widthPx) / 1000).coerceIn(0, widthPx - 1), cyPx)
+            }
+            leftSamples.firstOrNull { cand -> leftSamples.count { rgbDistance(it, cand) <= 20 } >= 2 }
+        } ?: return false
         val yLoPx = ((y1 * heightPx) / 1000).coerceIn(0, heightPx - 1)
         val yHiPx = ((y2 * heightPx) / 1000).coerceIn(yLoPx + 1, heightPx - 1)
         for (splitNormX in maxOf(x1 + 24, 655)..minOf(x2 - 12, 885) step 2) {
