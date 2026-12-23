@@ -210,6 +210,34 @@ class AgentAccessibilityService : AccessibilityService() {
             return PassiveProbeObservationPlan()
         }
 
+        internal fun shouldSkipUnfocusedBridgeHandoffDirectProbe(
+            plan: PassiveProbeObservationPlan,
+            visibleMetas: List<VisibleWindowMeta>,
+            isConfirmedOwnBridgeAwaitingSystemDialog: Boolean,
+            expectedPrimaryWindowId: Int,
+        ): Boolean {
+            if (!plan.useDirectSuspendedWindowInput || !isConfirmedOwnBridgeAwaitingSystemDialog) return false
+            if (expectedPrimaryWindowId <= 0 ||
+                plan.pkg.isNotEmpty() ||
+                plan.windowId != expectedPrimaryWindowId ||
+                plan.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(plan.windowTitle) ||
+                WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = plan.windowTitle)
+            ) {
+                return false
+            }
+            val sole = visibleMetas.singleOrNull() ?: return false
+            if (sole.rootReadable || sole.isDialog || sole.isFocused || sole.isActive) return false
+            if (sole.windowId != expectedPrimaryWindowId || sole.pkg.isNotBlank()) return false
+            if (sole.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(sole.windowTitle) ||
+                WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(windowTitle = sole.windowTitle)
+            ) {
+                return false
+            }
+            return true
+        }
+
         internal fun shouldIncludeUnconfirmedNonAppOcclusionForConsentInspection(
             hasPendingConsentSnapshot: Boolean,
             pkg: String,
@@ -2321,6 +2349,17 @@ class AgentAccessibilityService : AccessibilityService() {
                 return
             }
             if (plan.useDirectSuspendedWindowInput) {
+                val handoffExpectedWinId = WeChatIsolationController.engine
+                    .confirmOwnBridgeAwaitingSystemDialogExpectedWindowIdReadOnly(nowMs)
+                if (shouldSkipUnfocusedBridgeHandoffDirectProbe(
+                        plan = plan,
+                        visibleMetas = collected.visibleMetas,
+                        isConfirmedOwnBridgeAwaitingSystemDialog = handoffExpectedWinId > 0,
+                        expectedPrimaryWindowId = handoffExpectedWinId,
+                    )
+                ) {
+                    return
+                }
                 val windowInput = WindowObservationInput(
                     pkg = plan.pkg,
                     activity = "",

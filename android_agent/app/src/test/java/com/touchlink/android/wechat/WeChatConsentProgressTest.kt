@@ -6803,6 +6803,113 @@ class WeChatConsentProgressTest {
             assertFalse(gBad.checkScreenshotAllowed(5_300_210L + idx * 10_000L).allowed)
             assertFalse(gBad.checkActionAllowed(org.json.JSONObject().put("type", "click"), 5_300_210L + idx * 10_000L).allowed)
         }
+
+        // 4) Runtime passive-probe gate during confirmed own-bridge -> SystemUI handoff (SUSPENDED_BRIDGE, sys_cnt=0):
+        //    skips ONLY within the 1500ms bridge handoff grace window when sole visible window is the unfocused unreadable
+        //    expected primary WeChat window; never skips unproven primary, after 1500ms grace, after SystemUI confirm,
+        //    after BRIDGE_TO_SYSTEM_PENDING, on unregistered windowIds, clones, or multi-window.
+        val (gUnprovenHandoff, _) = setupConfirmedCustomer(baseMs = 5_380_000L, verifyPrimaryFirst = false)
+        assertTrue(gUnprovenHandoff.confirmAndNoteOcrConsentActivityWindow(24, "", gUnprovenHandoff.currentContactVerificationEpoch(), 5_380_150L))
+        assertFalse(gUnprovenHandoff.isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(5_380_180L))
+
+        val (gHandoff, _) = setupConfirmedCustomer(baseMs = 5_400_000L, verifyPrimaryFirst = true)
+        assertTrue(gHandoff.isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(5_400_180L))
+        assertFalse(gHandoff.isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(5_401_651L))
+        assertEquals(23, gHandoff.currentPendingConsentExpectedWindowIdReadOnly(5_400_180L))
+        val unfocusedPrimarySole = listOf(unreadPrimary.copy(isFocused = false, isActive = false))
+        val handoffPlan = AgentAccessibilityService.buildPassiveProbeObservationPlan(
+            visibleMetas = unfocusedPrimarySole,
+            hasAppWindows = false,
+            hasActiveConsentSuspension = gHandoff.hasActiveOcrConsentSuspension(5_400_180L),
+        )
+        assertTrue(
+            AgentAccessibilityService.shouldSkipUnfocusedBridgeHandoffDirectProbe(
+                plan = handoffPlan,
+                visibleMetas = unfocusedPrimarySole,
+                isConfirmedOwnBridgeAwaitingSystemDialog = gHandoff.isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(5_400_180L),
+                expectedPrimaryWindowId = gHandoff.currentPendingConsentExpectedWindowIdReadOnly(5_400_180L),
+            )
+        )
+        assertFalse(
+            AgentAccessibilityService.shouldSkipUnfocusedBridgeHandoffDirectProbe(
+                plan = handoffPlan,
+                visibleMetas = unfocusedPrimarySole,
+                isConfirmedOwnBridgeAwaitingSystemDialog = gHandoff.isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(5_401_651L),
+                expectedPrimaryWindowId = gHandoff.currentPendingConsentExpectedWindowIdReadOnly(5_401_651L),
+            )
+        )
+        // Focused unreadable primary MUST NOT be skipped (it enters EXPECTED_PRIMARY transient deferral normally),
+        // while a subsequent mid-handoff focus drop within 1500ms remains eligible until BRIDGE_TO_SYSTEM_PENDING or SystemUI:
+        val focusedPrimarySole = listOf(unreadPrimary)
+        val focusedPlan = AgentAccessibilityService.buildPassiveProbeObservationPlan(
+            visibleMetas = focusedPrimarySole,
+            hasAppWindows = false,
+            hasActiveConsentSuspension = true,
+        )
+        assertFalse(
+            AgentAccessibilityService.shouldSkipUnfocusedBridgeHandoffDirectProbe(
+                plan = focusedPlan,
+                visibleMetas = focusedPrimarySole,
+                isConfirmedOwnBridgeAwaitingSystemDialog = true,
+                expectedPrimaryWindowId = 23,
+            )
+        )
+        assertEquals(
+            "OCR_CONSENT_SUSPENDED",
+            gHandoff.onWindowObservation(
+                WindowObservationInput(
+                    pkg = focusedPlan.pkg,
+                    windowId = focusedPlan.windowId,
+                    nowMs = 5_400_190L,
+                    visibleWindows = focusedPrimarySole,
+                )
+            ).errorCode,
+        )
+        assertTrue(gHandoff.isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(5_400_210L))
+        // Unregistered windowId (26), clone marker, or post-SystemUI confirm MUST NOT be skipped:
+        val unregUnfocused = listOf(unregSysCandidate.copy(isFocused = false, isActive = false))
+        val unregPlan = AgentAccessibilityService.buildPassiveProbeObservationPlan(
+            visibleMetas = unregUnfocused,
+            hasAppWindows = false,
+            hasActiveConsentSuspension = true,
+        )
+        assertFalse(
+            AgentAccessibilityService.shouldSkipUnfocusedBridgeHandoffDirectProbe(
+                plan = unregPlan,
+                visibleMetas = unregUnfocused,
+                isConfirmedOwnBridgeAwaitingSystemDialog = true,
+                expectedPrimaryWindowId = 23,
+            )
+        )
+        val cloneUnfocused = listOf(unreadPrimary.copy(isFocused = false, isActive = false, osWindowUserMatchPrimary = false))
+        assertFalse(
+            AgentAccessibilityService.shouldSkipUnfocusedBridgeHandoffDirectProbe(
+                plan = handoffPlan,
+                visibleMetas = cloneUnfocused,
+                isConfirmedOwnBridgeAwaitingSystemDialog = true,
+                expectedPrimaryWindowId = 23,
+            )
+        )
+        assertEquals(
+            "OCR_CONSENT_SUSPENDED",
+            gHandoff.onWindowObservation(
+                WindowObservationInput(
+                    pkg = "",
+                    windowId = 26,
+                    nowMs = 5_400_215L,
+                    visibleWindows = listOf(unregSysCandidate),
+                )
+            ).errorCode,
+        )
+        assertFalse(gHandoff.isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(5_400_218L))
+        gHandoff.onForegroundOrWindowChanged(
+            "com.android.systemui",
+            "com.android.systemui.mediaprojection.permission.MediaProjectionPermissionActivity",
+            26,
+            5_400_220L,
+        )
+        assertFalse(gHandoff.isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(5_400_250L))
+        assertFalse(gHandoff.isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(5_410_000L))
     }
 
     @Test

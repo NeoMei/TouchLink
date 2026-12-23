@@ -63,6 +63,7 @@ class WeChatGuardEngine(
         val preResultSelectorDisappearedWait: Boolean = false,
         val requiresSoleReadablePrimaryOnRestore: Boolean = false,
         val requiresConfirmedSystemProjectionOnRestore: Boolean = false,
+        val bridgeConfirmedAtMs: Long? = null,
     )
 
     companion object {
@@ -2233,6 +2234,7 @@ class WeChatGuardEngine(
         pendingOcrConsentSnapshot = snap.copy(
             consentActivityWindowId = windowId,
             confirmedBridgeWindowIds = snap.confirmedBridgeWindowIds + windowId,
+            bridgeConfirmedAtMs = snap.bridgeConfirmedAtMs ?: nowMs,
         )
         if (consentTransitionStage == OcrConsentTransitionStage.SUSPENDED_PENDING) {
             consentTransitionStage = OcrConsentTransitionStage.SUSPENDED_BRIDGE
@@ -3058,6 +3060,100 @@ class WeChatGuardEngine(
     internal fun hasPendingOcrConsentSnapshotReadOnly(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
         val snap = pendingOcrConsentSnapshot ?: return@synchronized false
         nowMs in snap.createdAtMs..snap.expiresAtMs
+    }
+
+    internal fun currentPendingConsentExpectedWindowIdReadOnly(
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot ?: return@synchronized -1
+        if (nowMs !in snap.createdAtMs..snap.expiresAtMs) return@synchronized -1
+        snap.expectedWindowId
+    }
+
+    internal fun isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean = confirmOwnBridgeAwaitingSystemDialogExpectedWindowIdReadOnly(nowMs) > 0
+
+    internal fun confirmOwnBridgeAwaitingSystemDialogExpectedWindowIdReadOnly(
+        nowMs: Long = System.currentTimeMillis(),
+    ): Int = synchronized(lock) {
+        val snap = pendingOcrConsentSnapshot ?: return@synchronized -1
+        val cleanMode = snap.consentOcrMode.trim()
+        if (cleanMode != "live_baseline" && cleanMode != "live_increment") return@synchronized -1
+        if (nowMs !in snap.createdAtMs..snap.expiresAtMs) return@synchronized -1
+        val floor = snap.transientMonotonicFloorMs
+        if (floor != null && nowMs < floor) return@synchronized -1
+        val confirmedAt = snap.bridgeConfirmedAtMs ?: return@synchronized -1
+        if (nowMs < confirmedAt || (nowMs - confirmedAt) > OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS) {
+            return@synchronized -1
+        }
+        if (consentTransitionStage != OcrConsentTransitionStage.SUSPENDED_BRIDGE) return@synchronized -1
+        if (snap.systemConsentConfirmed || snap.consentResultAtMs != null || snap.preResultSelectorDisappearedWait) {
+            return@synchronized -1
+        }
+        val bridgeId = snap.consentActivityWindowId ?: return@synchronized -1
+        if (bridgeId <= 0 || bridgeId !in snap.confirmedBridgeWindowIds) return@synchronized -1
+        if (snap.projectionDialogId != null ||
+            snap.confirmedProjectionWindowIds.isNotEmpty() ||
+            snap.confirmedAppSelectorWindowIds.isNotEmpty()
+        ) {
+            return@synchronized -1
+        }
+        if (snap.expectedWindowId <= 0) return@synchronized -1
+        when (snap.activeTransientOrigin) {
+            OcrTransientWindowOrigin.NONE -> {
+                if (snap.transientUnreadableStartedAtMs != null || snap.transientUnreadableWindowId != null) {
+                    return@synchronized -1
+                }
+            }
+            OcrTransientWindowOrigin.EXPECTED_PRIMARY -> {
+                val tStart = snap.transientUnreadableStartedAtMs ?: return@synchronized -1
+                if (snap.transientUnreadableWindowId != snap.expectedWindowId ||
+                    nowMs < tStart ||
+                    (nowMs - tStart) > OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS
+                ) {
+                    return@synchronized -1
+                }
+            }
+            OcrTransientWindowOrigin.BRIDGE_TO_SYSTEM_PENDING,
+            OcrTransientWindowOrigin.CONFIRMED_SYSTEM -> return@synchronized -1
+        }
+        if (snap.currentSource != WeChatWindowSource.PRIMARY_VERIFIED || !snap.verifiedPrimaryByOcr) {
+            return@synchronized -1
+        }
+        if (snap.verifiedPrimaryWindowId == null || snap.verifiedPrimaryWindowId != snap.expectedWindowId) {
+            return@synchronized -1
+        }
+        val expectedBoundId = config.boundWechatId.trim()
+        if (expectedBoundId.isBlank() ||
+            snap.boundWechatId != expectedBoundId ||
+            snap.verifiedPrimaryWechatId != expectedBoundId
+        ) {
+            return@synchronized -1
+        }
+        if (snap.subscriptionId != config.subscriptionId.trim() ||
+            snap.bindingVersion != config.bindingVersion ||
+            snap.managedProfileActive != config.managedProfileActive
+        ) {
+            return@synchronized -1
+        }
+        if (snap.pendingVerificationFlow?.flowId.orEmpty() != pendingVerificationFlow?.flowId.orEmpty()) {
+            return@synchronized -1
+        }
+        if (snap.verificationEpoch != contactVerificationEpoch) return@synchronized -1
+        val contact = snap.verifiedContactSession ?: return@synchronized -1
+        if (contact.primaryWechatId != expectedBoundId) return@synchronized -1
+        if (contact.windowId > 0 && contact.windowId != snap.expectedWindowId) return@synchronized -1
+        if (nowMs < contact.verifiedAtMs || nowMs > contact.expiresAtMs || contact.isServerReceiptExpired(nowMs)) {
+            return@synchronized -1
+        }
+        if (inAppAccountSwitched ||
+            currentSource == WeChatWindowSource.CLONE_B ||
+            currentSource == WeChatWindowSource.DUAL_APP_CHOOSER
+        ) {
+            return@synchronized -1
+        }
+        snap.expectedWindowId
     }
 
     internal fun isConfirmedOcrProjectionWindowId(windowId: Int): Boolean = synchronized(lock) {
@@ -4242,6 +4338,8 @@ class WeChatGuardEngine(
                 confirmedAppSelectorWindowIds = nextAppSelectorWindowIds,
                 confirmedAppSelectorActivity = nextAppSelectorActivity,
             )
+        } else if (own && baseSnap.bridgeConfirmedAtMs == null) {
+            pendingOcrConsentSnapshot = baseSnap.copy(bridgeConfirmedAtMs = nowMs)
         } else if (baseSnap !== snap) {
             pendingOcrConsentSnapshot = baseSnap
         }
