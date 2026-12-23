@@ -4570,6 +4570,61 @@ class LocalScreenOcrCaptureTest {
             )
         }
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(hollowPillOut, wxid).ok)
+
+        // Positive 6: 16:9 letterboxed landscape video cover (ny=546..570 -> ~100x57px, aspect ~1.75) inside the
+        // square Channels thumbnail slot with a tight 4-norm-unit micro-caption (y2 - y1 = 4 < 6), top-right red dot,
+        // dense 2-line left summary strokes, and merged [summary + micro-caption] variant.
+        val landscape16x9Pixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            when {
+                nx in 522..552 && ny in 542..569 -> if ((nx + ny) % 2 == 0) 0xFF6B6B6B.toInt() else 0xFF4F78A8.toInt()
+                nx in 874..888 && ny in 540..548 -> 0xFFFA5151.toInt()
+                // Dense 2-line Chinese text strokes (horizontal stroke rows reach >80% column ink, overall interior >=50% rowBg)
+                nx in 556..772 && ny in 543..553 && ((ny in setOf(545, 550) && px % 6 != 0) || px % 4 == 0) -> 0xFF7A7A7A.toInt()
+                nx in 556..772 && ny in 558..568 && ((ny in setOf(560, 565) && px % 6 != 2) || px % 4 == 1) -> 0xFF7A7A7A.toInt()
+                // White top/bottom letterbox bars inside 780..872 at ny=538..545 and 571..578
+                nx in 780..872 && (ny in 538..545 || ny in 571..578) -> 0xFFFFFFFF.toInt()
+                nx in 780..872 && ny in 546..570 -> when {
+                    ny < 558 && nx < 826 -> 0xFF2E6BC6.toInt()
+                    ny < 558 -> 0xFFE68A2E.toInt()
+                    else -> 0xFF2A2438.toInt()
+                }
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        for (extra in listOf(
+            listOf(
+                OcrLineBlock("动态首行密排文字", intArrayOf(558, 544, 770, 552), confidence = 0.88f),
+                OcrLineBlock("动态次行密排文字", intArrayOf(558, 559, 770, 567), confidence = 0.87f),
+                OcrLineBlock("微字封面", intArrayOf(794, 561, 862, 565), confidence = 0.89f),
+            ),
+            listOf(
+                OcrLineBlock("合并摘要与微字封面", intArrayOf(558, 559, 862, 566), confidence = 0.86f),
+            ),
+        )) {
+            val landscapeOkOut = runMeThumbnailDriver(extraBlocks = extra, pixelFn = landscape16x9Pixels)
+            assertDebugMenuStateOrReleaseHidden(landscapeOkOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
+            assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(landscapeOkOut, wxid).ok)
+        }
+
+        // Counterexample F: 16:9 compact (100x57px, aspect ~1.75) flat-solid green/red pill with 4-norm-unit micro-caption MUST reject!
+        val flatLandscapePillPixels: (Int, Int) -> Int = { px, py ->
+            val nx = (px * 1000) / w
+            val ny = (py * 1000) / h
+            when {
+                nx in 780..872 && (ny in 538..545 || ny in 571..578) -> 0xFFFFFFFF.toInt()
+                nx in 780..872 && ny in 546..570 -> if (nx in 800..852 && ny in 556..562) 0xFF1A1A1A.toInt() else 0xFF95EC69.toInt()
+                else -> baseThumbRowPixels(px, py)
+            }
+        }
+        val flatLandscapePillOut = runMeThumbnailDriver(
+            extraBlocks = listOf(OcrLineBlock("好", intArrayOf(796, 557, 856, 561), confidence = 0.92f)),
+            pixelFn = flatLandscapePillPixels,
+            forbidMenuProbe = true,
+        )
+        assertDebugMenuStateOrReleaseHidden(flatLandscapePillOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.SKIPPED_NON_ME_CONTEXT)
+        assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(flatLandscapePillOut, wxid).ok)
     }
 
     @Test

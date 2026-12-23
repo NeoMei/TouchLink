@@ -3364,7 +3364,8 @@ object WeChatChatBackfillVerifier {
                     for (j in i + 1 until sideColors.size) {
                         if (rgbDistance(sideColors[i], sideColors[j]) <= 36) {
                             if (isEmbeddedMeRowMediaThumbnailFromPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb) ||
-                                isUnborderedMeRowPlainTextOnPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)
+                                isUnborderedMeRowPlainTextOnPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb) ||
+                                isCompositeMeRowSummaryAndThumbnailOnPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)
                             ) {
                                 return RightSideMeCardPixelCheck.UNIFORM_CARD
                             }
@@ -3378,7 +3379,8 @@ object WeChatChatBackfillVerifier {
                     for (j in i + 1 until sideColors.size) {
                         if (rgbDistance(sideColors[i], sideColors[j]) <= 72) {
                             if (isEmbeddedMeRowMediaThumbnailFromPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb) ||
-                                isUnborderedMeRowPlainTextOnPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)
+                                isUnborderedMeRowPlainTextOnPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb) ||
+                                isCompositeMeRowSummaryAndThumbnailOnPixels(boundsNorm, widthPx, heightPx, pixelReader, rowBgRgb)
                             ) {
                                 return RightSideMeCardPixelCheck.UNIFORM_CARD
                             }
@@ -3404,7 +3406,7 @@ object WeChatChatBackfillVerifier {
         val y1 = boundsNorm[1]
         val x2 = boundsNorm[2]
         val y2 = boundsNorm[3]
-        if (x1 !in 660..920 || x2 !in (x1 + 8)..935 || y1 !in 235..855 || y2 !in (y1 + 6)..868) return false
+        if (x1 !in 660..924 || x2 !in (x1 + 8)..938 || y1 !in 235..855 || y2 !in (y1 + 2)..868) return false
         if ((x2 - x1) > 165 || (y2 - y1) > 76) return false
 
         fun readClampedPx(px: Int, py: Int): Int =
@@ -3434,7 +3436,7 @@ object WeChatChatBackfillVerifier {
         var byPx = initByPx
 
         val minLxPx = ((655 * widthPx) / 1000).coerceIn(0, widthPx - 1)
-        val maxRxPx = ((922 * widthPx) / 1000).coerceIn(minLxPx + 1, widthPx - 1)
+        val maxRxPx = ((936 * widthPx) / 1000).coerceIn(minLxPx + 1, widthPx - 1)
         val maxVertExpandPx = maxOf(64, (72 * heightPx) / 1000)
         val minTyPx = maxOf((215 * heightPx) / 1000, initTyPx - maxVertExpandPx).coerceIn(0, heightPx - 1)
         val maxByPx = minOf((872 * heightPx) / 1000, initByPx + maxVertExpandPx).coerceIn(minTyPx + 1, heightPx - 1)
@@ -3562,7 +3564,7 @@ object WeChatChatBackfillVerifier {
         val maxSidePx = maxOf(144, (widthPx * 135) / 1000)
         if (cwPx !in 36..maxSidePx || chPx !in 36..maxSidePx) return false
         val aspect = cwPx.toFloat() / chPx.toFloat()
-        if (aspect !in 0.70f..1.40f) return false
+        if (aspect !in 0.70f..2.15f) return false
 
         // Evaluate left menu icon, left menu title, pre-chevron gap, and right chevron around the thumbnail's
         // vertical midpoint (rowMidY), since caption text inside a square thumbnail often sits near its bottom edge.
@@ -3595,11 +3597,12 @@ object WeChatChatBackfillVerifier {
         if (titleHits < 2) return false
 
         val rxNorm = ((rxPx * 1000) / widthPx).coerceIn(0, 999)
-        val gapBeforeChevronStart = (rxNorm + 2).coerceAtMost(924)
-        if (!(gapBeforeChevronStart..933).any { nx -> rgbDistance(readNorm(nx, rowMidY), rowBgRgb) <= 18 }) return false
+        val gapBeforeChevronStart = (rxNorm + 2).coerceAtMost(940)
+        if (!(gapBeforeChevronStart..945).any { nx -> rgbDistance(readNorm(nx, rowMidY), rowBgRgb) <= 18 }) return false
+        val chevronStartNorm = maxOf(924, rxNorm + 3)
         var sawChevron = false
         for (ny in (rowMidY - 8).coerceAtLeast(0)..(rowMidY + 8).coerceAtMost(999) step 4) {
-            if ((924..963 step 2).any { nx -> rgbDistance(readNorm(nx, ny), rowBgRgb) > 20 }) {
+            if ((chevronStartNorm..966 step 2).any { nx -> rgbDistance(readNorm(nx, ny), rowBgRgb) > 20 }) {
                 sawChevron = true
                 break
             }
@@ -3738,8 +3741,8 @@ object WeChatChatBackfillVerifier {
         val y1 = boundsNorm[1]
         val x2 = boundsNorm[2]
         val y2 = boundsNorm[3]
-        if (x1 !in 300..905 || x2 !in (x1 + 24)..938 || y1 !in 235..855 || y2 !in (y1 + 5)..868) return false
-        if ((y2 - y1) > 64) return false
+        if (x1 !in 280..905 || x2 !in (x1 + 16)..940 || y1 !in 235..855 || y2 !in (y1 + 3)..868) return false
+        if ((y2 - y1) > 68) return false
 
         fun readClampedPx(px: Int, py: Int): Int =
             pixelReader(px.coerceIn(0, widthPx - 1), py.coerceIn(0, heightPx - 1))
@@ -3801,7 +3804,7 @@ object WeChatChatBackfillVerifier {
         val byPx = ((y2 * heightPx) / 1000).coerceIn(tyPx + 1, heightPx - 1)
         val cwPx = rxPx - lxPx + 1
         val chPx = byPx - tyPx + 1
-        if (cwPx < 24 || chPx < 10) return false
+        if (cwPx < 16 || chPx < 7) return false
 
         // 1) Interior background check (17x7 grid): plain text strokes drawn directly on rowBgRgb leave >= 35%
         //    of interior pixels at rowBgRgb, rejecting all solid-filled bubbles, gray chips, and colored pills.
@@ -3849,12 +3852,13 @@ object WeChatChatBackfillVerifier {
         val innerRx = (rxPx - cwPx / 6).coerceAtLeast(innerLx + 4)
         val innerTy = tyPx + chPx / 6
         val innerBy = (byPx - chPx / 6).coerceAtLeast(innerTy + 4)
-        val padBorderY = maxOf(16, (12 * heightPx) / 1000)
+        val padBorderY = maxOf(18, (14 * heightPx) / 1000)
         val padBorderX = maxOf(16, (14 * widthPx) / 1000)
+        val flankStepPx = maxOf(4, (2 * heightPx) / 1000)
 
         fun detectContinuousHorizBorderColor(yStart: Int, yEnd: Int): Int? {
-            val lo = yStart.coerceIn(0, heightPx - 1)
-            val hi = yEnd.coerceIn(lo, heightPx - 1)
+            val lo = yStart.coerceIn(flankStepPx, (heightPx - 1 - flankStepPx).coerceAtLeast(flankStepPx))
+            val hi = yEnd.coerceIn(lo, (heightPx - 1 - flankStepPx).coerceAtLeast(lo))
             for (py in lo..hi) {
                 var nonBgCount = 0
                 val nonBg = IntArray(21)
@@ -3865,15 +3869,25 @@ object WeChatChatBackfillVerifier {
                         nonBg[nonBgCount++] = c
                     }
                 }
-                if (nonBgCount >= 16) {
-                    for (idx in 0 until nonBgCount) {
-                        val ref = nonBg[idx]
-                        var agree = 0
-                        for (j in 0 until nonBgCount) {
-                            if (rgbDistance(nonBg[j], ref) <= 28) agree++
-                        }
-                        if (agree >= 16 && !isFullWidthMenuDivider(py, ref)) {
-                            return ref
+                if (nonBgCount >= 18) {
+                    val aboveFlankBg = (0..20).count { k ->
+                        val px = innerLx + ((innerRx - innerLx) * k) / 20
+                        rgbDistance(readClampedPx(px, py - flankStepPx), rowBgRgb) <= 20
+                    } >= 14
+                    val belowFlankBg = (0..20).count { k ->
+                        val px = innerLx + ((innerRx - innerLx) * k) / 20
+                        rgbDistance(readClampedPx(px, py + flankStepPx), rowBgRgb) <= 20
+                    } >= 14
+                    if (aboveFlankBg && belowFlankBg) {
+                        for (idx in 0 until nonBgCount) {
+                            val ref = nonBg[idx]
+                            var agree = 0
+                            for (j in 0 until nonBgCount) {
+                                if (rgbDistance(nonBg[j], ref) <= 26) agree++
+                            }
+                            if (agree >= 18 && !isFullWidthMenuDivider(py, ref)) {
+                                return ref
+                            }
                         }
                     }
                 }
@@ -3935,7 +3949,7 @@ object WeChatChatBackfillVerifier {
 
         // 3) Require open horizontal rowBgRgb clearance both above and below the text (allowing a sibling line
         //    of a 2-line Me-row summary) before reaching any full-width horizontal menu divider or container border.
-        val maxClearancePx = maxOf(44, (38 * heightPx) / 1000)
+        val maxClearancePx = maxOf(54, (46 * heightPx) / 1000)
         fun hasOpenRowBgClearance(startPy: Int, dir: Int): Boolean {
             val midProbePx = (lxPx + rxPx) / 2
             var steps = 1
@@ -3959,6 +3973,46 @@ object WeChatChatBackfillVerifier {
             return false
         }
         return true
+    }
+
+    internal fun isCompositeMeRowSummaryAndThumbnailOnPixels(
+        boundsNorm: IntArray,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+        rowBgRgb: Int,
+    ): Boolean {
+        if (boundsNorm.size != 4 || widthPx < 200 || heightPx < 300) return false
+        val x1 = boundsNorm[0]
+        val y1 = boundsNorm[1]
+        val x2 = boundsNorm[2]
+        val y2 = boundsNorm[3]
+        if (x1 !in 280..755 || x2 !in 740..938 || (x2 - x1) < 90 || y1 !in 235..855 || y2 !in (y1 + 3)..868) {
+            return false
+        }
+        val yLoPx = ((y1 * heightPx) / 1000).coerceIn(0, heightPx - 1)
+        val yHiPx = ((y2 * heightPx) / 1000).coerceIn(yLoPx + 1, heightPx - 1)
+        for (splitNormX in maxOf(x1 + 24, 655)..minOf(x2 - 12, 885) step 2) {
+            val spx = ((splitNormX * widthPx) / 1000).coerceIn(0, widthPx - 1)
+            var totalY = 0
+            var bgY = 0
+            var py = yLoPx
+            while (py <= yHiPx) {
+                totalY++
+                if (rgbDistance(pixelReader(spx, py), rowBgRgb) <= 20) bgY++
+                py += 2
+            }
+            if (totalY > 0 && bgY * 100 >= totalY * 85) {
+                val leftTextBounds = intArrayOf(x1, y1, splitNormX - 2, y2)
+                val rightThumbBounds = intArrayOf(splitNormX + 2, y1, x2, y2)
+                if (isUnborderedMeRowPlainTextOnPixels(leftTextBounds, widthPx, heightPx, pixelReader, rowBgRgb) &&
+                    isEmbeddedMeRowMediaThumbnailFromPixels(rightThumbBounds, widthPx, heightPx, pixelReader, rowBgRgb)
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private fun isRightSideMeCardTextOnPixels(
