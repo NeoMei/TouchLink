@@ -11093,5 +11093,134 @@ class WeChatLiveReceptionTest {
         assertEquals(LiveReceptionStatus.PAUSED, mutatedStep.status)
         assertEquals("LIVE_ANCHOR_LOST", mutatedStep.errorCode)
         assertEquals(0, mutatedStep.newlyQueuedCount)
+
+        // 5e. Bottom-band clamping & wide-card disambiguation near input bar (measuredInputBarTopNorm=915, credibleMaxBubbleY=909):
+        // - Real 1-line full-width left bubble at b=[155, 886, 826, 906] (b[3]+32=938 crosses input bar!) MUST clamp probes and pass.
+        // - Post-media line crossing credibleMaxBubbleY (b[3]=912 > 909) MUST fail-closed (never silently dropped or replayed).
+        // - Avatarless asymmetric wide card near bottom (lx=152, rx=825 -> ml=152, mr=175) MUST NOT mistake input bar for left avatar.
+        // - Asymmetric wide card (lx=152, rx=822) with non-square 24x168 stripe or bottom-clipped continuous sidebar MUST fail-closed.
+        // - trObs == null session receiving system notice below media on STEP MUST fail-closed with LIVE_ANCHOR_LOST.
+        run {
+            val nearBottomRealBlocks = listOf(
+                OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧消息模糊", intArrayOf(500, 260, 845, 295), confidence = 0.42f),
+                OcrLineBlock("查看原图提示", intArrayOf(356, 734, 642, 750), confidence = 0.94f),
+                OcrLineBlock("14:07", intArrayOf(450, 779, 550, 793), confidence = 0.97f),
+                OcrLineBlock("贴近底栏但完整在界内的满宽单行咨询", intArrayOf(155, 886, 826, 906), confidence = 0.97f),
+            )
+            val nearBottomRealPixels = buildPostMediaPixels(
+                msg1Bubble = SyntheticRect(165, 2060, 750, 96, whiteBubble),
+                msg1Avatar = SyntheticRect(36, 2060, 96, 96, avatarFill, avatarStripe),
+            )
+            val nearBottomSampled = recognizeSyntheticChatFrame(nearBottomRealBlocks, widthPx, heightPx, nearBottomRealPixels)
+            assertEquals(1, nearBottomSampled.last().provenBubbleSide)
+            val nearBottomEng = WeChatLiveReceptionEngine()
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                nearBottomEng.enableFromOcr(
+                    nearBottomSampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+
+            // Line crossing credibleMaxBubbleY (b[3]=912 > 909) -> IDLE at baseline (never dropped & replayed)
+            val bandGapBlocks = nearBottomRealBlocks.dropLast(1) +
+                OcrLineBlock("越过解析底界909的单行气泡", intArrayOf(180, 892, 430, 912), confidence = 0.97f)
+            val bandGapSampled = recognizeSyntheticChatFrame(
+                bandGapBlocks, widthPx, heightPx,
+                buildPostMediaPixels(
+                    msg1Bubble = SyntheticRect(165, 2068, 360, 100, whiteBubble),
+                    msg1Avatar = SyntheticRect(36, 2068, 96, 96, avatarFill, avatarStripe),
+                ),
+            )
+            assertEquals(
+                LiveReceptionStatus.IDLE,
+                WeChatLiveReceptionEngine().enableFromOcr(
+                    bandGapSampled, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+
+            // Avatarless asymmetric wide card near bottom (lx=164->151‰, rx=891->825‰ => ml=151, mr=175, mr-ml=24) -> MUST reject
+            val avatarlessAsymNearBottom = recognizeSyntheticChatFrame(
+                nearBottomRealBlocks.dropLast(1) +
+                    OcrLineBlock("贴近底栏无头像宽卡片提示内容", intArrayOf(175, 886, 812, 906), confidence = 0.97f),
+                widthPx, heightPx,
+                buildPostMediaPixels(
+                    msg1Bubble = SyntheticRect(164, 2060, 727, 96, whiteBubble),
+                    msg1Avatar = null,
+                ),
+            )
+            assertEquals(0, avatarlessAsymNearBottom.last().provenBubbleSide)
+            assertEquals(
+                LiveReceptionStatus.IDLE,
+                WeChatLiveReceptionEngine().enableFromOcr(
+                    avatarlessAsymNearBottom, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+
+            // Asymmetric wide card (lx=164->151‰, rx=888->822‰) with non-square 24x168 vertical stripe -> MUST reject
+            val asymNonSquareStripe = recognizeSyntheticChatFrame(
+                baseBlocks, widthPx, heightPx,
+                buildPostMediaPixels(
+                    msg1Bubble = SyntheticRect(164, 1940, 724, 168, whiteBubble),
+                    msg1Avatar = SyntheticRect(50, 1940, 24, 168, avatarFill),
+                ),
+            )
+            assertEquals(0, asymNonSquareStripe[5].provenBubbleSide)
+            assertEquals(
+                LiveReceptionStatus.IDLE,
+                WeChatLiveReceptionEngine().enableFromOcr(
+                    asymNonSquareStripe, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+
+            // Bottom-clipped continuous 96px vertical column running into input bar (y=2074..2180) -> MUST reject
+            val bottomClippedSidebar = recognizeSyntheticChatFrame(
+                nearBottomRealBlocks, widthPx, heightPx,
+                buildPostMediaPixels(
+                    msg1Bubble = SyntheticRect(165, 2068, 750, 96, whiteBubble),
+                    msg1Avatar = SyntheticRect(36, 2074, 96, 108, avatarFill, avatarStripe),
+                ),
+            )
+            assertEquals(0, bottomClippedSidebar.last().provenBubbleSide)
+            assertEquals(
+                LiveReceptionStatus.IDLE,
+                WeChatLiveReceptionEngine().enableFromOcr(
+                    bottomClippedSidebar, obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+
+            // trObs == null session receiving centered system notice below media on STEP -> PAUSED (LIVE_ANCHOR_LOST)
+            val noTrBaseBlocks = listOf(
+                OcrLineBlock("宽气泡客户", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("右侧旧消息模糊", intArrayOf(500, 260, 845, 295), confidence = 0.42f),
+                OcrLineBlock("13:50", intArrayOf(445, 380, 555, 410), confidence = 0.96f),
+            )
+            val noTrBasePixels = buildPostMediaPixels(includeTrailing = false, includeTime1 = false)
+            val noTrEng = WeChatLiveReceptionEngine()
+            assertEquals(
+                LiveReceptionStatus.ACTIVE,
+                noTrEng.enableFromOcr(
+                    recognizeSyntheticChatFrame(noTrBaseBlocks, widthPx, heightPx, noTrBasePixels),
+                    obs, guardDec, custSess,
+                    wsOnline = true, screenUnlocked = true, explicitOneTimeUserConsent = true,
+                ).status,
+            )
+            val noTrNoticeStep = noTrEng.stepFromOcr(
+                recognizeSyntheticChatFrame(
+                    noTrBaseBlocks + OcrLineBlock("对方撤回了一条消息", intArrayOf(340, 820, 660, 850), confidence = 0.97f),
+                    widthPx, heightPx, noTrBasePixels,
+                ),
+                obs.copy(nowMs = obs.nowMs + 1_000L), guardDec, custSess,
+                wsOnline = true, screenUnlocked = true, nowMs = obs.nowMs + 1_000L, explicitOneTimeUserConsent = true,
+            )
+            assertEquals(LiveReceptionStatus.PAUSED, noTrNoticeStep.status)
+            assertEquals("LIVE_ANCHOR_LOST", noTrNoticeStep.errorCode)
+            assertEquals(0, noTrNoticeStep.newlyQueuedCount)
+        }
     }
 }

@@ -2474,9 +2474,7 @@ class WeChatLiveReceptionEngine(
             }
             val boundaryBottomNorm = mediaObs.trailingRow?.boundsNorm?.getOrNull(3) ?: mediaObs.mediaBoundsNorm[3]
             val itemsBelowMedia = effectiveParsed.items.filter { it.bounds[1] >= boundaryBottomNorm - 6 }
-            if (mediaObs.hasUnexplainedContentBelowMedia ||
-                (itemsBelowMedia.isEmpty() && !mediaObs.hasNeutralBottomWhitespace)
-            ) {
+            if (mediaObs.hasUnexplainedContentBelowMedia || !mediaObs.hasNeutralBottomWhitespace) {
                 status = LiveReceptionStatus.PAUSED
                 lastErrorCode = "LIVE_ANCHOR_LOST"
                 statusMessageZh = "检测到历史媒体边界下方存在未识别的非空白内容，存在漏收风险，实时接待已暂停"
@@ -3744,6 +3742,15 @@ class WeChatLiveReceptionEngine(
         } else {
             null
         }
+        val parserMeasuredInputTopNorm = WeChatChatBackfillVerifier.resolveMeasuredInputBarTopNorm(effectiveBlocks)
+        val parserOcrInputTopNorm = WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(effectiveBlocks, parserMeasuredInputTopNorm)
+        val credibleMaxBubbleY = WeChatChatBackfillVerifier.computeCredibleMaxMessageBottomNorm(
+            measuredInputBarTopNorm = parserMeasuredInputTopNorm,
+            ocrInputTopY = parserOcrInputTopNorm,
+        )
+        val parsedBelowItemTexts = effectiveParsed.items
+            .filter { hasValidBounds(it.bounds) && it.bounds[1] >= boundaryBottomNorm - 6 }
+            .map { it.text }
         if (hasLowConfRiskSignalInMessageBand(effectiveBlocks, measuredMaxBubbleY) { blk ->
                 val isTrBlock = trObs != null &&
                     blk.boundsNorm.size == 4 &&
@@ -3752,9 +3759,14 @@ class WeChatLiveReceptionEngine(
                     abs(blk.boundsNorm[0] - trObs.boundsNorm[0]) <= 35 &&
                     abs(blk.boundsNorm[2] - trObs.boundsNorm[2]) <= 35 &&
                     WeChatChatBackfillVerifier.sha256TextForMediaBoundary(blk.text) == trObs.textHash
+                val trimmedText = blk.text.trim()
                 val isCorroboratedPostMediaBlock = blk.boundsNorm.size == 4 &&
-                    blk.boundsNorm[1] >= boundaryBottomNorm - 6 &&
-                    WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(blk)
+                    trimmedText.isNotEmpty() &&
+                    blk.boundsNorm[1] >= maxOf(148, boundaryBottomNorm - 6) &&
+                    blk.boundsNorm[3] <= credibleMaxBubbleY &&
+                    !WeChatChatBackfillVerifier.isNonMessageChromeForSampling(blk, credibleMaxBubbleY, parserMeasuredInputTopNorm) &&
+                    WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(blk) &&
+                    parsedBelowItemTexts.any { it.contains(trimmedText) }
                 !isTrBlock && !isCorroboratedPostMediaBlock && blk.boundsNorm[3] > boundaryTopNorm + 4
             }
         ) {
@@ -3858,7 +3870,6 @@ class WeChatLiveReceptionEngine(
                 item.hasCorroboratedConfidence &&
                 WeChatChatBackfillVerifier.isTimeBarTextForSampling(item.text)
             if (strictlyBelow &&
-                trObs != null &&
                 item.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
                 !isVerifiedSectionTimeBelow
             ) {

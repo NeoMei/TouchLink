@@ -2589,28 +2589,53 @@ object LocalScreenOcrCapture {
 
             val ml = lx.coerceIn(0, 1000)
             val mr = 1000 - rx.coerceIn(0, 1000)
+            val avatarProbeMaxNorm = (measuredInputBarTopNorm?.minus(3) ?: 868).coerceIn(145, 950)
+            var cardBottomNorm = b[3].coerceIn(145, avatarProbeMaxNorm)
+            var nyDown = (b[3] + 8).coerceAtMost(avatarProbeMaxNorm)
+            var gapDown = 0
+            while (nyDown <= avatarProbeMaxNorm) {
+                if (isCardPx(cx, nyDown) || isCardPx(((lx + cx) / 2).coerceIn(0, 999), nyDown)) {
+                    cardBottomNorm = nyDown
+                    gapDown = 0
+                } else if (isCanvasPx(cx, nyDown)) {
+                    break
+                } else {
+                    gapDown++
+                    if (gapDown > 8) break
+                }
+                nyDown += 8
+            }
             val avatarProbeYs = intArrayOf(
-                railMid,
-                (b[1] - 32).coerceIn(145, 950),
-                (b[3] + 32).coerceIn(145, 950),
-                (cardTopNorm + 14).coerceIn(145, 950),
-                (cardTopNorm + 32).coerceIn(145, 950),
-                (cardTopNorm + 50).coerceIn(145, 950),
+                railMid.coerceIn(145, avatarProbeMaxNorm),
+                (b[1] - 32).coerceIn(145, avatarProbeMaxNorm),
+                (b[3] + 32).coerceIn(145, avatarProbeMaxNorm),
+                (cardTopNorm + 14).coerceIn(145, avatarProbeMaxNorm),
+                (cardTopNorm + 32).coerceIn(145, avatarProbeMaxNorm),
+                (cardTopNorm + 50).coerceIn(145, avatarProbeMaxNorm),
             )
-            fun hasTopAlignedSquareAvatarInSlot(slotLeftNorm: Int, slotRightNorm: Int, isLeftSlot: Boolean): Boolean {
+            fun hasSquareAvatarInSlot(
+                slotLeftNorm: Int,
+                slotRightNorm: Int,
+                isLeftSlot: Boolean,
+                requireStrictTopAlign: Boolean,
+            ): Boolean {
                 val px0 = ((slotLeftNorm * widthPx) / 1000).coerceIn(2, widthPx - 3)
                 val px1 = ((slotRightNorm * widthPx) / 1000).coerceIn(2, widthPx - 3)
                 if (px1 <= px0 + 12) return false
                 val cardTopPx = ((cardTopNorm * heightPx) / 1000).coerceIn(0, heightPx - 1)
+                val cardBottomPx = ((cardBottomNorm * heightPx) / 1000).coerceIn(cardTopPx, heightPx - 1)
                 val maxAvPx = max(24, (widthPx * 138) / 1000)
                 val minAvPx = max(14, (widthPx * 65) / 1000)
-                val barLimitPx = if (measuredInputBarTopNorm != null) {
-                    (((measuredInputBarTopNorm - 2) * heightPx) / 1000).coerceIn(2, heightPx - 2)
-                } else {
-                    heightPx - 2
-                }
+                val effectiveInputTopNorm = measuredInputBarTopNorm ?: 870
+                val barLimitPx = (((effectiveInputTopNorm - 2) * heightPx) / 1000).coerceIn(2, heightPx - 2)
+                val inputGuardPx = ((effectiveInputTopNorm * heightPx) / 1000 - 3).coerceIn(2, heightPx - 2)
                 val py0 = (cardTopPx - max(14, maxAvPx / 3)).coerceAtLeast((140 * heightPx) / 1000)
-                val py1 = (cardTopPx + maxAvPx + max(14, maxAvPx / 3)).coerceAtMost(barLimitPx)
+                val searchBottomTarget = if (requireStrictTopAlign) {
+                    cardTopPx + maxAvPx + max(14, maxAvPx / 3)
+                } else {
+                    maxOf(cardTopPx + maxAvPx + max(14, maxAvPx / 3), cardBottomPx + max(14, maxAvPx / 4))
+                }
+                val py1 = searchBottomTarget.coerceAtMost(barLimitPx)
                 if (py1 <= py0 + 12) return false
                 val stepPx = max(2, widthPx / 260)
                 var cL = Int.MAX_VALUE
@@ -2636,7 +2661,19 @@ object LocalScreenOcrCapture {
                 val ch = cB - cT + 1
                 if (cw !in minAvPx..(maxAvPx + stepPx * 2) || ch !in minAvPx..(maxAvPx + stepPx * 2)) return false
                 if (abs(cw - ch) > max(8, (maxOf(cw, ch) * 24) / 100)) return false
-                if (abs(cT - cardTopPx) > max(16, ch / 2)) return false
+                val maxAllowedTopPx = if (requireStrictTopAlign) {
+                    cardTopPx + max(16, ch / 2)
+                } else {
+                    maxOf(cardTopPx + max(16, ch / 2), cardBottomPx - ch / 2)
+                }
+                if (cT < cardTopPx - max(16, ch / 2) || cT > maxAllowedTopPx) return false
+                val termY = (cB + max(2, stepPx)).coerceAtMost(inputGuardPx)
+                if (termY <= cB) return false
+                val belowHits = (0 until 4).count { gx ->
+                    val sx = cL + ((cw * (15 + gx * 23)) / 100).coerceIn(0, cw - 1)
+                    rgbDist(pixelReader(sx, termY), cv) >= 20
+                }
+                if (belowHits > 1) return false
                 val minGapPx = max(6, widthPx / 120)
                 val gapPx = if (isLeftSlot) {
                     val bubLeftPx = ((lx * widthPx) / 1000).coerceIn(2, widthPx - 3)
@@ -2666,38 +2703,18 @@ object LocalScreenOcrCapture {
             val cSide = when {
                 mr <= 235 && ml >= mr + 45 && lx >= 145 -> 2
                 ml <= 235 && mr >= ml + 45 && rx in 146..855 -> 1
-                rx - lx >= 600 && mr <= 190 && ml >= 145 && ml >= mr + 24 && lx >= 145 -> {
-                    val hasRightAvatarFg = avatarProbeYs.any { ay ->
-                        ((rx + 18).coerceAtMost(968)..968 step 12).count { ax ->
-                            rgbDist(readNorm(ax, ay), cv) >= 24
-                        } >= 2
-                    }
-                    val leftAvatarSlotClear = (32..120 step 22).count { ax ->
-                        rgbDist(readNorm(ax, railMid), cv) <= 20
-                    } >= 4
-                    if (hasRightAvatarFg && leftAvatarSlotClear) 2 else 0
-                }
-                rx - lx >= 600 && ml <= 190 && mr >= 145 && mr >= ml + 24 && rx <= 855 -> {
-                    val hasLeftAvatarFg = avatarProbeYs.any { ay ->
-                        (32..(lx - 18).coerceAtLeast(32) step 12).count { ax ->
-                            rgbDist(readNorm(ax, ay), cv) >= 24
-                        } >= 2
-                    }
-                    val rightAvatarSlotClear = (880..968 step 22).count { ax ->
-                        rgbDist(readNorm(ax, railMid), cv) <= 20
-                    } >= 4
-                    if (hasLeftAvatarFg && rightAvatarSlotClear) 1 else 0
-                }
-                rx - lx >= 600 && ml in 115..190 && mr in 135..190 -> {
-                    val leftSqAv = lx >= 132 && rx <= 865 &&
-                        hasTopAlignedSquareAvatarInSlot(18, (lx - 10).coerceAtLeast(24), isLeftSlot = true)
+                rx - lx >= 600 && ml in 115..235 && mr in 115..235 -> {
+                    val strictLeftTopAlign = !(mr >= 170 && mr >= ml + 24)
+                    val strictRightTopAlign = !(ml >= 170 && ml >= mr + 24)
+                    val leftSqAv = lx >= 132 && rx <= 865 && mr >= 135 &&
+                        hasSquareAvatarInSlot(18, (lx - 10).coerceAtLeast(24), isLeftSlot = true, requireStrictTopAlign = strictLeftTopAlign)
                     val rightClear = (880..968 step 22).count { ax ->
                         rgbDist(readNorm(ax, railMid), cv) <= 20
                     } >= 4 && avatarProbeYs.all { ay ->
                         (888..968 step 20).count { ax -> rgbDist(readNorm(ax, ay), cv) >= 24 } <= 1
                     }
-                    val rightSqAv = rx <= 868 && lx >= 135 &&
-                        hasTopAlignedSquareAvatarInSlot((rx + 10).coerceAtMost(975), 982, isLeftSlot = false)
+                    val rightSqAv = rx <= 885 && lx >= 135 && ml >= 135 &&
+                        hasSquareAvatarInSlot((rx + 10).coerceAtMost(975), 988, isLeftSlot = false, requireStrictTopAlign = strictRightTopAlign)
                     val leftClear = (32..120 step 22).count { ax ->
                         rgbDist(readNorm(ax, railMid), cv) <= 20
                     } >= 4 && avatarProbeYs.all { ay ->
@@ -4706,6 +4723,21 @@ object LocalScreenOcrCapture {
             }
             else -> fromNormY(885)
         }
+        val parserMeasuredInputTopNorm = if (hasInputBarStructure && inputBarTopPx > 0) {
+            ((inputBarTopPx * 1000) / heightPx).coerceIn(780, 975)
+        } else {
+            null
+        }
+        val parserOcrInputTopNorm = WeChatChatBackfillVerifier.findOcrInputTopNormFromBlocks(blocks, parserMeasuredInputTopNorm)
+        val credibleMaxBubbleNorm = WeChatChatBackfillVerifier.computeCredibleMaxMessageBottomNorm(
+            measuredInputBarTopNorm = parserMeasuredInputTopNorm,
+            ocrInputTopY = parserOcrInputTopNorm,
+        )
+        fun isInCrediblePostMediaParserBand(blk: OcrLineBlock): Boolean =
+            blk.boundsNorm.size == 4 &&
+                blk.boundsNorm[1] >= 148 &&
+                blk.boundsNorm[3] <= credibleMaxBubbleNorm &&
+                !WeChatChatBackfillVerifier.isNonMessageChromeForSampling(blk, credibleMaxBubbleNorm, parserMeasuredInputTopNorm)
 
         data class BelowMsgCoverInfo(
             val topPx: Int,
@@ -4789,8 +4821,9 @@ object LocalScreenOcrCapture {
                 !allHaveContainerBounds &&
                 WeChatChatBackfillVerifier.isVerifiedSplitSectionTimeGroupForMediaBypass(group[0], group[1])
             if (allTimeBar || isSplitVerifiedTimeBarGroup) {
-                if (isSplitVerifiedTimeBarGroup ||
-                    group.all { WeChatChatBackfillVerifier.isVerifiedSectionTimeTextForMediaBypass(it) }
+                if (group.all { isInCrediblePostMediaParserBand(it) } &&
+                    (isSplitVerifiedTimeBarGroup ||
+                        group.all { WeChatChatBackfillVerifier.isVerifiedSectionTimeTextForMediaBypass(it) })
                 ) {
                     val r = intArrayOf(
                         max(0, tLeft - 4),
@@ -4964,8 +4997,10 @@ object LocalScreenOcrCapture {
                 }
             }
             val clipGuard = max(2, heightPx / 500)
+            val allInCredibleParserBand = group.all { isInCrediblePostMediaParserBand(it) }
             val isCompleteContainer = bubbleRgb != null &&
                 pairedAvatarFound &&
+                allInCredibleParserBand &&
                 bubBottom < inputBarTopPx - clipGuard &&
                 pairedAvatarBottom < inputBarTopPx - clipGuard
             msgCoverInfos.add(
