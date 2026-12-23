@@ -779,6 +779,13 @@ object WeChatIsolationController {
         return onPassiveContactVerificationStep(windowInput)
     }
 
+    private fun guardNowFor(windowInput: WindowObservationInput): Long =
+        if (windowInput.sampleGuardNowInsideLock || windowInput.nowMs == WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS) {
+            WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS
+        } else {
+            windowInput.nowMs
+        }
+
     private fun processContactProbe(
         windowInput: WindowObservationInput,
         decision: GuardDecision,
@@ -786,7 +793,7 @@ object WeChatIsolationController {
     ): ContactVerificationResult? {
         // The guard has already checked this observation. A temporary loss of
         // foreground during consent is not a new contact verification result.
-        if (engine.hasActiveOcrConsentSuspension(windowInput.nowMs)) return null
+        if (engine.hasActiveOcrConsentSuspension(guardNowFor(windowInput))) return null
         if (engine.hasActiveContinuityVerification()) return null
         if (!primaryLost && needsVerificationOcr(windowInput, decision)) {
             // The guard still runs and revokes invalid proofs. A passive probe
@@ -801,7 +808,7 @@ object WeChatIsolationController {
 
     fun beginOcrConsentSuspension(
         expectedWindowId: Int,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         ocrMode: String = "",
     ) {
         engine.beginOcrConsentSuspension(expectedWindowId, nowMs, ocrMode)
@@ -813,7 +820,7 @@ object WeChatIsolationController {
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
         ownWindowId: Int = -1,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         expectedConsentSessionId: Long = -1L,
     ): Long = engine.noteLiveOcrSystemConsentResult(
         ocrMode = ocrMode,
@@ -840,7 +847,7 @@ object WeChatIsolationController {
 
     internal fun isLivePreResultTransientRecheckEligible(
         expectedConsentSessionId: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = engine.isLivePreResultTransientRecheckEligible(
         expectedConsentSessionId = expectedConsentSessionId,
         nowMs = nowMs,
@@ -848,7 +855,7 @@ object WeChatIsolationController {
 
     internal fun isPreResultConsentMonitorNeeded(
         expectedConsentSessionId: Long,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = engine.isPreResultConsentMonitorNeeded(
         expectedConsentSessionId = expectedConsentSessionId,
         nowMs = nowMs,
@@ -865,11 +872,12 @@ object WeChatIsolationController {
         expectedVerificationEpoch: Long = -1L,
         expectedConsentSessionId: Long = -1L,
         sampleStartedAtMs: Long,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         deviceUnlocked: Boolean = true,
         preSampleContext: WeChatGuardEngine.OcrPreSampleContext? = null,
         conflictingEvidence: Boolean = false,
         probeErrorCode: String = "",
+        nowMsProvider: (() -> Long)? = null,
     ): WeChatGuardEngine.PreResultWaitRecheckOutcome = engine.confirmLivePreResultWaitingWindowIfMatching(
         pkg = pkg,
         activity = activity,
@@ -886,6 +894,7 @@ object WeChatIsolationController {
         preSampleContext = preSampleContext,
         conflictingEvidence = conflictingEvidence,
         probeErrorCode = probeErrorCode,
+        nowMsProvider = nowMsProvider,
     )
 
     internal fun noteLiveOcrForegroundServiceEntered(
@@ -893,7 +902,7 @@ object WeChatIsolationController {
         ocrMode: String,
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = engine.noteLiveOcrForegroundServiceEntered(
         expectedConsentSessionId = expectedConsentSessionId,
         ocrMode = ocrMode,
@@ -934,7 +943,7 @@ object WeChatIsolationController {
         windowId: Int,
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         expectedPreviousBridgeWindowId: Int = -1,
         expectedConsentSessionId: Long = -1L,
     ): Boolean {
@@ -1006,7 +1015,7 @@ object WeChatIsolationController {
         }
     }
 
-    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = System.currentTimeMillis()): Boolean {
+    fun expireOcrConsentSuspensionIfNeeded(nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS): Boolean {
         val expired = liveEngine.expireOcrConsentSuspensionIfNeeded(nowMs)
         if (expired) {
             engine.cancelOcrConsentSuspension()
@@ -1034,7 +1043,7 @@ object WeChatIsolationController {
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
         sampleStartedAtMs: Long = System.currentTimeMillis(),
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         triggerPath: WeChatGuardEngine.OcrConsentTriggerPath,
         requireActiveConsent: Boolean = true,
         preSampleContext: WeChatGuardEngine.OcrPreSampleContext? = null,
@@ -1046,6 +1055,7 @@ object WeChatIsolationController {
         deviceUnlocked: Boolean = true,
         requireActiveExpectedPrimaryOrigin: Boolean = false,
         expectedCaptureProbeToken: Long = -1L,
+        nowMsProvider: (() -> Long)? = null,
     ): WeChatGuardEngine.TransientReadableConfirmOutcome = engine.confirmTransientPrimaryWechatReadableIfMatching(
         pkg = pkg,
         windowTitle = windowTitle,
@@ -1067,6 +1077,7 @@ object WeChatIsolationController {
         deviceUnlocked = deviceUnlocked,
         requireActiveExpectedPrimaryOrigin = requireActiveExpectedPrimaryOrigin,
         expectedCaptureProbeToken = expectedCaptureProbeToken,
+        nowMsProvider = nowMsProvider,
     )
 
     fun restoreOcrConsentIfMatching(
@@ -1074,7 +1085,7 @@ object WeChatIsolationController {
         windowTitle: String,
         windowId: Int,
         osWindowUserMatchPrimary: Boolean? = null,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
         visibleWindows: List<VisibleWindowMeta> = emptyList(),
     ): Boolean {
         val guardRestored = engine.restoreOcrConsentIfMatching(
@@ -1136,7 +1147,7 @@ object WeChatIsolationController {
             expectedFlowId = expectedFlowId,
             expectedVerificationEpoch = expectedVerificationEpoch,
         )
-        updateRuntimeVerification(engine.checkScreenshotAllowed(windowInput.nowMs))
+        updateRuntimeVerification(engine.checkScreenshotAllowed(guardNowFor(windowInput)))
         updateContactRuntimeState(res)
         contactVerifyListener?.invoke(res)
         return res
@@ -1729,7 +1740,7 @@ object WeChatIsolationController {
         guardEngine: WeChatGuardEngine = engine,
         liveReceptionEngine: WeChatLiveReceptionEngine = liveEngine,
         primaryVerified: Boolean = AgentRuntime.wechatPrimaryVerified.value,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): String {
         val guardDecision = guardEngine.checkScreenshotAllowed(nowMs)
         val contactSession = guardEngine.getActiveVerifiedContact(nowMs)
@@ -1754,7 +1765,8 @@ object WeChatIsolationController {
     ): LiveReceptionStepResult {
         var roleWire = "none"
         val res = synchronized(managedLock) {
-            val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+            val guardNowMs = guardNowFor(windowInput)
+            val contact = engine.getActiveVerifiedContact(guardNowMs)
             roleWire = contact?.role?.liveWire() ?: "none"
             val requireRestore = (prepareFlowActive && prepareResumeOnly) || resumeOnly
             val managedDeviceId = if (hasValidManagedProfileLocked(lastManualSettings)) {
@@ -1784,7 +1796,7 @@ object WeChatIsolationController {
             if (stepRes.contactSessionInvalidated) {
                 engine.setLiveReceptionContinuity(false)
                 engine.clearContactVerificationForPrepare()
-                updateRuntimeVerification(engine.checkScreenshotAllowed(windowInput.nowMs))
+                updateRuntimeVerification(engine.checkScreenshotAllowed(guardNowMs))
             } else {
                 engine.setLiveReceptionContinuity(stepRes.status == LiveReceptionStatus.ACTIVE)
             }
@@ -1805,14 +1817,15 @@ object WeChatIsolationController {
         screenUnlocked: Boolean,
         ocrBlocks: List<OcrLineBlock>? = null,
     ): LiveReceptionStepResult {
-        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+        val guardNowMs = guardNowFor(windowInput)
+        val contact = engine.getActiveVerifiedContact(guardNowMs)
         val res = liveEngine.confirmReturnedToLatestPosition(
             input = windowInput,
             guardDecision = guardDecision,
             contactSession = contact,
             screenUnlocked = screenUnlocked,
             ocrBlocks = ocrBlocks,
-            nowMs = windowInput.nowMs,
+            nowMs = guardNowMs,
         )
         AgentRuntime.setWechatLiveState(res)
         liveStateListener?.invoke(res)
@@ -1864,7 +1877,8 @@ object WeChatIsolationController {
         screenUnlocked: Boolean,
         explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult {
-        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+        val guardNowMs = guardNowFor(windowInput)
+        val contact = engine.getActiveVerifiedContact(guardNowMs)
         val res = liveEngine.enableFromOcr(
             ocrBlocks = ocrBlocks,
             input = windowInput,
@@ -1872,11 +1886,11 @@ object WeChatIsolationController {
             contactSession = contact,
             wsOnline = wsOnline,
             screenUnlocked = screenUnlocked,
-            nowMs = windowInput.nowMs,
+            nowMs = guardNowMs,
             explicitOneTimeUserConsent = explicitOneTimeUserConsent,
         )
         if (res.status == LiveReceptionStatus.ACTIVE) {
-            engine.markActiveContactChatEnteredFromOcr(windowInput.nowMs)
+            engine.markActiveContactChatEnteredFromOcr(guardNowMs)
         }
         engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
         AgentRuntime.setWechatLiveState(res)
@@ -1894,7 +1908,7 @@ object WeChatIsolationController {
             (res.status != LiveReceptionStatus.ACTIVE || res.errorCode.isNotBlank())
         ) {
             val guardDiag = engine.formatLiveGuardDiagnostic(
-                nowMs = windowInput.nowMs,
+                nowMs = guardNowMs,
                 windowId = windowInput.windowId,
             )
             if (guardDiag.isNotBlank()) {
@@ -1920,7 +1934,8 @@ object WeChatIsolationController {
         screenUnlocked: Boolean,
         explicitOneTimeUserConsent: Boolean = false,
     ): LiveReceptionStepResult {
-        val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+        val guardNowMs = guardNowFor(windowInput)
+        val contact = engine.getActiveVerifiedContact(guardNowMs)
         val res = liveEngine.stepFromOcr(
             ocrBlocks = ocrBlocks,
             input = windowInput,
@@ -1928,7 +1943,7 @@ object WeChatIsolationController {
             contactSession = contact,
             wsOnline = wsOnline,
             screenUnlocked = screenUnlocked,
-            nowMs = windowInput.nowMs,
+            nowMs = guardNowMs,
             explicitOneTimeUserConsent = explicitOneTimeUserConsent,
         )
         if (res.contactSessionInvalidated) {
@@ -1937,12 +1952,12 @@ object WeChatIsolationController {
             if (!screenUnlocked) {
                 engine.onScreenLockedOrOff()
             }
-            updateRuntimeVerification(if (!screenUnlocked) engine.checkScreenshotAllowed(windowInput.nowMs) else guardDecision)
+            updateRuntimeVerification(if (!screenUnlocked) engine.checkScreenshotAllowed(guardNowMs) else guardDecision)
             AgentRuntime.log("LIVE", "本机识字实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
         } else {
             engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
             if (res.newlyQueuedCount > 0) {
-                engine.markActiveContactChatEnteredFromOcr(windowInput.nowMs)
+                engine.markActiveContactChatEnteredFromOcr(guardNowMs)
                 AgentRuntime.log("LIVE", "本机识字已采集可见增量 queued=${res.newlyQueuedCount} pending=${res.pendingCount}")
             }
         }
@@ -1956,7 +1971,7 @@ object WeChatIsolationController {
         }
         if (com.touchlink.android.BuildConfig.DEBUG && res.errorCode.isNotBlank()) {
             val guardDiag = engine.formatLiveGuardDiagnostic(
-                nowMs = windowInput.nowMs,
+                nowMs = guardNowMs,
                 windowId = windowInput.windowId,
             )
             if (guardDiag.isNotBlank()) {
@@ -2058,6 +2073,12 @@ object WeChatIsolationController {
                 decision = decision,
                 preserveUnreadReconcileDiag = isLegitimateTouchLinkForeground,
             )
+            val guardNowMs = guardNowFor(windowInput)
+            val runtimeObservedNowMs = if (windowInput.sampleGuardNowInsideLock || windowInput.nowMs == WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS) {
+                System.currentTimeMillis()
+            } else {
+                windowInput.nowMs
+            }
             AgentRuntime.onLiveWindowOrContentObserved(
                 pkg = cleanEvalPkg,
                 activity = windowInput.activity,
@@ -2065,7 +2086,7 @@ object WeChatIsolationController {
                 nodeCount = windowInput.nodes.size,
                 isWeChatAllowed = decision.allowed && decision.source == WeChatWindowSource.PRIMARY_VERIFIED,
                 isOwnApp = isLegitimateTouchLinkForeground,
-                nowMs = windowInput.nowMs,
+                nowMs = runtimeObservedNowMs,
             )
             val confirmedNonWeChatForeground = decision.source == WeChatWindowSource.NON_WECHAT &&
                 windowInput.pkg.trim() != ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE &&
@@ -2094,7 +2115,7 @@ object WeChatIsolationController {
                 scopedConsentManager.invalidateAll()
                 engine.invalidateOnConfirmedForegroundLeave(leaveCode, leaveReason)
                 updateRuntimeVerification(
-                    decision = engine.checkScreenshotAllowed(windowInput.nowMs),
+                    decision = engine.checkScreenshotAllowed(guardNowMs),
                     preserveUnreadReconcileDiag = isLegitimateTouchLinkForeground,
                 )
                 leaveNotice = buildContinuityInvalidationNoticeLocked(leaveCode, leaveReason)
@@ -2117,14 +2138,14 @@ object WeChatIsolationController {
                 processContactProbe(windowInput, decision, primaryLost = wasVerified && !AgentRuntime.wechatPrimaryVerified.value)
             }
             if (liveEngine.getStatus() != LiveReceptionStatus.IDLE && liveEngine.currentSessionToken() > 0L) {
-                val contact = engine.getActiveVerifiedContact(windowInput.nowMs)
+                val contact = engine.getActiveVerifiedContact(guardNowMs)
                 val res = liveEngine.step(
                     input = windowInput,
                     guardDecision = decision,
                     contactSession = contact,
                     wsOnline = wsOnline,
                     screenUnlocked = screenUnlocked,
-                    nowMs = windowInput.nowMs,
+                    nowMs = guardNowMs,
                 )
                 if (res.contactSessionInvalidated) {
                     engine.setLiveReceptionContinuity(false)
@@ -2132,7 +2153,7 @@ object WeChatIsolationController {
                     if (!screenUnlocked) {
                         engine.onScreenLockedOrOff()
                     }
-                    updateRuntimeVerification(if (!screenUnlocked) engine.checkScreenshotAllowed(windowInput.nowMs) else decision)
+                    updateRuntimeVerification(if (!screenUnlocked) engine.checkScreenshotAllowed(guardNowMs) else decision)
                     AgentRuntime.log("LIVE", "实时接待已暂停并销毁会话凭证 code=${res.errorCode}")
                 } else {
                     engine.setLiveReceptionContinuity(res.status == LiveReceptionStatus.ACTIVE)
@@ -2791,6 +2812,7 @@ object WeChatIsolationController {
             nodes = snapshot?.nodes ?: emptyList(),
             osWindowUserMatchPrimary = null, // Public AccessibilityWindowInfo does not expose UserHandle
             visibleWindows = visibleWindows,
+            sampleGuardNowInsideLock = true,
         )
     }
 }

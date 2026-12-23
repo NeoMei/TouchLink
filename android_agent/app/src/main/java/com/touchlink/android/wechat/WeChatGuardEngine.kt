@@ -68,7 +68,18 @@ class WeChatGuardEngine(
 
     companion object {
         internal const val OCR_CONSENT_TRANSIENT_UNREADABLE_GRACE_MS = 1_500L
+        internal const val AUTO_LOCK_WALL_CLOCK_MS: Long = Long.MIN_VALUE
     }
+
+    private fun resolveWallNow(rawNowMs: Long): Long =
+        if (rawNowMs == AUTO_LOCK_WALL_CLOCK_MS) System.currentTimeMillis() else rawNowMs
+
+    private fun resolveInputLocked(raw: WindowObservationInput): WindowObservationInput =
+        if (raw.sampleGuardNowInsideLock || raw.nowMs == AUTO_LOCK_WALL_CLOCK_MS) {
+            raw.copy(nowMs = System.currentTimeMillis(), sampleGuardNowInsideLock = false)
+        } else {
+            raw
+        }
 
     enum class LiveTimingMode {
         NONE,
@@ -603,12 +614,14 @@ class WeChatGuardEngine(
     }
 
     internal fun formatLiveGuardDiagnostic(
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         windowId: Int = -1,
         debugEnabled: Boolean = com.touchlink.android.BuildConfig.DEBUG,
     ): String {
         if (!com.touchlink.android.BuildConfig.DEBUG || !debugEnabled) return ""
         return synchronized(lock) {
+            @Suppress("NAME_SHADOWING")
+            val nowMs = resolveWallNow(nowMs)
             val effWinId = if (windowId > 0) windowId else currentWindowId
             val freshPrimary = currentSource == WeChatWindowSource.PRIMARY_VERIFIED &&
                 !inAppAccountSwitched &&
@@ -719,7 +732,10 @@ class WeChatGuardEngine(
         windowId: Int = -1,
         nowMs: Long? = null,
         timingSite: LiveTimingSite = LiveTimingSite.NONE,
+        nowMsProvider: (() -> Long)? = null,
     ) = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = nowMsProvider?.invoke() ?: nowMs
         val snap = pendingOcrConsentSnapshot
         if (firstConsentFailureAttribution != null && snap == null) return@synchronized
         val timing = if (snap != null && nowMs != null) {
@@ -1012,9 +1028,11 @@ class WeChatGuardEngine(
 
     fun beginOcrConsentSuspension(
         expectedWindowId: Int,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         ocrMode: String = "",
     ) = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         consentFailureCode = ""
         firstConsentFailureAttribution = null
         consentRestoreState = LiveGuardRestoreState.NONE
@@ -1078,9 +1096,11 @@ class WeChatGuardEngine(
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
         ownWindowId: Int = -1,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         expectedConsentSessionId: Long = -1L,
     ): Long = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         if (expectedConsentSessionId > 0L) {
             val activeSnap = pendingOcrConsentSnapshot
             if (activeSnap != null && activeSnap.consentSessionId != expectedConsentSessionId) {
@@ -1222,8 +1242,10 @@ class WeChatGuardEngine(
 
     internal fun isLivePreResultTransientRecheckEligible(
         expectedConsentSessionId: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val snap = pendingOcrConsentSnapshot ?: return@synchronized false
         if (expectedConsentSessionId > 0L && snap.consentSessionId != expectedConsentSessionId) {
             return@synchronized false
@@ -1253,8 +1275,10 @@ class WeChatGuardEngine(
 
     internal fun isPreResultConsentMonitorNeeded(
         expectedConsentSessionId: Long,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         if (expectedConsentSessionId <= 0L) return@synchronized false
         val snap = pendingOcrConsentSnapshot ?: return@synchronized false
         if (snap.consentSessionId != expectedConsentSessionId) return@synchronized false
@@ -1311,12 +1335,15 @@ class WeChatGuardEngine(
         expectedVerificationEpoch: Long = -1L,
         expectedConsentSessionId: Long = -1L,
         sampleStartedAtMs: Long,
-        nowMs: Long,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         deviceUnlocked: Boolean = true,
         preSampleContext: OcrPreSampleContext? = null,
         conflictingEvidence: Boolean = false,
         probeErrorCode: String = "",
+        nowMsProvider: (() -> Long)? = null,
     ): PreResultWaitRecheckOutcome = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = nowMsProvider?.invoke() ?: resolveWallNow(nowMs)
         val snap = pendingOcrConsentSnapshot
             ?: return@synchronized PreResultWaitRecheckOutcome(ok = false, eligible = false)
         if (expectedConsentSessionId > 0L && snap.consentSessionId != expectedConsentSessionId) {
@@ -1992,8 +2019,10 @@ class WeChatGuardEngine(
         ocrMode: String,
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val cleanMode = ocrMode.trim()
         if (cleanMode != "live_baseline" && cleanMode != "live_increment") {
             return@synchronized false
@@ -2107,13 +2136,13 @@ class WeChatGuardEngine(
         }
     }
 
-    internal fun noteOcrConsentActivityWindow(windowId: Int, nowMs: Long = System.currentTimeMillis()) {
+    internal fun noteOcrConsentActivityWindow(windowId: Int, nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS) {
         confirmAndNoteOcrConsentActivityWindow(windowId = windowId, nowMs = nowMs)
     }
 
     internal fun noteOcrConsentActivityWindowIfUnregistered(
         windowId: Int,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ) {
         val alreadyRegistered = synchronized(lock) {
             pendingOcrConsentSnapshot?.consentActivityWindowId != null
@@ -2127,10 +2156,12 @@ class WeChatGuardEngine(
         windowId: Int,
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         expectedPreviousBridgeWindowId: Int = -1,
         expectedConsentSessionId: Long = -1L,
     ): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val preCheckSnap = pendingOcrConsentSnapshot
         if (expectedConsentSessionId > 0L &&
             (preCheckSnap == null || preCheckSnap.consentSessionId != expectedConsentSessionId)
@@ -2505,7 +2536,7 @@ class WeChatGuardEngine(
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
         sampleStartedAtMs: Long,
-        nowMs: Long,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         triggerPath: OcrConsentTriggerPath,
         requireActiveConsent: Boolean = true,
         preSampleContext: OcrPreSampleContext? = null,
@@ -2517,7 +2548,10 @@ class WeChatGuardEngine(
         deviceUnlocked: Boolean = true,
         requireActiveExpectedPrimaryOrigin: Boolean = false,
         expectedCaptureProbeToken: Long = -1L,
+        nowMsProvider: (() -> Long)? = null,
     ): TransientReadableConfirmOutcome = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = nowMsProvider?.invoke() ?: resolveWallNow(nowMs)
         if (expectedCaptureProbeToken > 0L && expectedCaptureProbeToken !in activeLiveCaptureProbeTokens) {
             return@synchronized TransientReadableConfirmOutcome(
                 ok = true,
@@ -3057,26 +3091,32 @@ class WeChatGuardEngine(
             )
     }
 
-    internal fun hasPendingOcrConsentSnapshotReadOnly(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+    internal fun hasPendingOcrConsentSnapshotReadOnly(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val snap = pendingOcrConsentSnapshot ?: return@synchronized false
         nowMs in snap.createdAtMs..snap.expiresAtMs
     }
 
     internal fun currentPendingConsentExpectedWindowIdReadOnly(
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): Int = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val snap = pendingOcrConsentSnapshot ?: return@synchronized -1
         if (nowMs !in snap.createdAtMs..snap.expiresAtMs) return@synchronized -1
         snap.expectedWindowId
     }
 
     internal fun isConfirmedOwnBridgeAwaitingSystemDialogReadOnly(
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): Boolean = confirmOwnBridgeAwaitingSystemDialogExpectedWindowIdReadOnly(nowMs) > 0
 
     internal fun confirmOwnBridgeAwaitingSystemDialogExpectedWindowIdReadOnly(
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): Int = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val snap = pendingOcrConsentSnapshot ?: return@synchronized -1
         val cleanMode = snap.consentOcrMode.trim()
         if (cleanMode != "live_baseline" && cleanMode != "live_increment") return@synchronized -1
@@ -3162,7 +3202,9 @@ class WeChatGuardEngine(
         windowId == snap.projectionDialogId || windowId in snap.confirmedProjectionWindowIds
     }
 
-    fun hasActiveOcrConsentSuspension(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+    fun hasActiveOcrConsentSuspension(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         if (expireTransientDeferralIfNeededLocked(nowMs, OcrConsentEventKind.SUSPENSION_EXPIRY, OcrConsentTriggerPath.SUSPENSION_CHECK) != null) {
             return@synchronized false
         }
@@ -3223,9 +3265,11 @@ class WeChatGuardEngine(
     internal fun hasActiveOcrConsentSuspensionFor(
         expectedFlowId: String = "",
         expectedVerificationEpoch: Long = -1L,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         expectedConsentSessionId: Long = -1L,
     ): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         if (expectedConsentSessionId > 0L) {
             val activeSnap = pendingOcrConsentSnapshot ?: return@synchronized false
             if (activeSnap.consentSessionId != expectedConsentSessionId) {
@@ -3265,9 +3309,11 @@ class WeChatGuardEngine(
         windowTitle: String,
         windowId: Int,
         osWindowUserMatchPrimary: Boolean? = null,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         visibleWindows: List<VisibleWindowMeta> = emptyList(),
     ): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         var snap = pendingOcrConsentSnapshot
         pendingOcrConsentSnapshot = null
         fun failRestore(
@@ -3523,7 +3569,9 @@ class WeChatGuardEngine(
         true
     }
 
-    fun markActiveContactChatEnteredFromOcr(nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+    fun markActiveContactChatEnteredFromOcr(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS) = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val sess = verifiedContactSession ?: return@synchronized
         if (currentSource != WeChatWindowSource.PRIMARY_VERIFIED || inAppAccountSwitched) return@synchronized
         val hardCap = sess.effectiveServerExpiresAtMs()
@@ -4419,11 +4467,13 @@ class WeChatGuardEngine(
         pkg: String,
         activity: String = "",
         windowId: Int = -1,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         windowTitle: String = "",
         visibleWindows: List<VisibleWindowMeta> = emptyList(),
         projectionControlsPresent: Boolean = false,
     ): GuardDecision = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val rawCleanPkg = pkg.trim()
         val hadPendingConsentAtEntry = pendingOcrConsentSnapshot != null
         observeConsentOverlayLocked(
@@ -4644,6 +4694,8 @@ class WeChatGuardEngine(
         input: WindowObservationInput,
         projectionControlsPresent: Boolean = false,
     ): GuardDecision = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val input = resolveInputLocked(input)
         val isChooser = WeChatInAppAccountDetector.isDualAppChooser(input.nodes)
         val hasReadableNodes = WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)
         val hadPendingConsentAtEntry = pendingOcrConsentSnapshot != null
@@ -5034,8 +5086,10 @@ class WeChatGuardEngine(
     fun verifyPrimaryFromLocalOcr(
         observedWechatId: String,
         windowId: Int = -1,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): GuardDecision = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val cleanId = observedWechatId.trim()
         val expected = config.boundWechatId.trim()
         if (expected.isEmpty()) {
@@ -5177,7 +5231,9 @@ class WeChatGuardEngine(
         )
     }
 
-    fun checkScreenshotAllowed(nowMs: Long = System.currentTimeMillis()): GuardDecision = synchronized(lock) {
+    fun checkScreenshotAllowed(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS): GuardDecision = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         expirePendingConsentOnGuardCheckLocked(nowMs)?.let { return it }
         suspendedDecisionLocked(nowMs)
             ?: continuityActiveBlockDecisionLocked()
@@ -5186,8 +5242,10 @@ class WeChatGuardEngine(
 
     fun checkActionAllowed(
         action: JSONObject,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): GuardDecision = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val requestedSlot = action.optString("clone_slot", "").trim().lowercase()
         if (requestedSlot == WeChatSlot.CLONE.wire) {
             return GuardDecision(
@@ -5351,9 +5409,11 @@ class WeChatGuardEngine(
         role: ContactVerificationRole,
         targetDisplayName: String = "",
         pairingCode: String = "",
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         expectedStableContactId: String = "",
     ): ContactVerificationResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val boundId = config.boundWechatId.trim()
         if (boundId.isEmpty()) {
             return ContactVerificationResult(
@@ -5457,10 +5517,12 @@ class WeChatGuardEngine(
         projectionSessionId: String,
         startedAtMs: Long,
         ttlMs: Long = ContinuitySessionConfig.DEFAULT_TTL_MS,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
         expectedFlowId: String? = null,
         expectedEpoch: Long? = null,
     ): ContinuityBeginOutcome = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val cleanProjId = projectionSessionId.trim()
         if (cleanProjId.isEmpty()) {
             return@synchronized ContinuityBeginOutcome(
@@ -6119,14 +6181,18 @@ class WeChatGuardEngine(
         localVerificationId.isNotBlank() && verifiedContactSession?.verificationId == localVerificationId
     }
 
-    fun getActiveVerifiedContact(nowMs: Long = System.currentTimeMillis()): VerifiedContactSession? = synchronized(lock) {
+    fun getActiveVerifiedContact(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS): VerifiedContactSession? = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         activeVerifiedContactForWindowLocked(nowMs, currentWindowId, lastObservedNodes)
     }
 
     fun getVerifiedContactForCustomer(
         customerName: String,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): VerifiedContactSession? = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         val active = activeVerifiedContactForWindowLocked(nowMs, currentWindowId, lastObservedNodes) ?: return null
         val matchTitle = WeChatInAppAccountDetector.titlesMatch(active.displayTitle, customerName) ||
             WeChatInAppAccountDetector.titlesMatch(active.chatWindowTitle, customerName) ||
@@ -6164,6 +6230,8 @@ class WeChatGuardEngine(
     }
 
     fun stepContactVerification(input: WindowObservationInput): ContactVerificationResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val input = resolveInputLocked(input)
         val decision = onWindowObservation(input)
         continuityActiveBlockDecisionLocked()?.let { blocked ->
             return ContactVerificationResult(
@@ -6332,6 +6400,8 @@ class WeChatGuardEngine(
         expectedFlowId: String? = null,
         expectedVerificationEpoch: Long? = null,
     ): ContactVerificationResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val input = resolveInputLocked(input)
         continuityActiveBlockDecisionLocked()?.let { blocked ->
             return ContactVerificationResult(
                 ok = false,
@@ -7070,6 +7140,8 @@ class WeChatGuardEngine(
         rawEnvelope: JSONObject,
         rawScreenshotB64: String?,
     ): FilteredObservationResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val input = resolveInputLocked(input)
         val rawDecision = onWindowObservation(input)
         val decision = continuityActiveBlockDecisionLocked()?.let { blocked ->
             if (rawDecision.allowed) blocked else rawDecision
@@ -7081,8 +7153,10 @@ class WeChatGuardEngine(
         decision: GuardDecision,
         rawEnvelope: JSONObject,
         rawScreenshotB64: String?,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
     ): FilteredObservationResult = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
         applyDecisionToObservationLocked(decision, rawEnvelope, rawScreenshotB64, nowMs)
     }
 
@@ -8065,8 +8139,10 @@ class WeChatGuardEngine(
         val decision: GuardDecision,
     )
 
-    internal fun snapshotUnreadEvidenceEngineState(nowMs: Long = System.currentTimeMillis()): UnreadEvidenceEngineState =
+    internal fun snapshotUnreadEvidenceEngineState(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS): UnreadEvidenceEngineState =
         synchronized(lock) {
+            @Suppress("NAME_SHADOWING")
+            val nowMs = resolveWallNow(nowMs)
             UnreadEvidenceEngineState(
                 boundWechatId = config.boundWechatId.trim(),
                 verifiedPrimaryWechatId = verifiedPrimaryWechatId,

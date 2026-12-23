@@ -199,7 +199,6 @@ class AgentForegroundService : Service() {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
             }
             if (!unlocked) {
-                val sampleDoneMs = clockMs()
                 if (probeStoppedChecker()) {
                     return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
                 }
@@ -210,7 +209,6 @@ class AgentForegroundService : Service() {
                     expectedFlowId = expectedFlowId,
                     expectedVerificationEpoch = expectedVerificationEpoch,
                     sampleStartedAtMs = sampleStartedAtMs,
-                    nowMs = sampleDoneMs,
                     triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.LIVE_METADATA_PROBE,
                     requireActiveConsent = true,
                     preSampleContext = preSampleContext,
@@ -222,6 +220,7 @@ class AgentForegroundService : Service() {
                     deviceUnlocked = false,
                     requireActiveExpectedPrimaryOrigin = true,
                     expectedCaptureProbeToken = expectedCaptureProbeToken,
+                    nowMsProvider = clockMs,
                 )
                 if (res.probeStopped) {
                     return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
@@ -248,7 +247,6 @@ class AgentForegroundService : Service() {
                 )
             }
             val pre = preconditionProvider()
-            val sampleCompletedAtMs = clockMs()
             if (probeStoppedChecker()) {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
             }
@@ -284,7 +282,6 @@ class AgentForegroundService : Service() {
                     expectedFlowId = expectedFlowId,
                     expectedVerificationEpoch = expectedVerificationEpoch,
                     sampleStartedAtMs = sampleStartedAtMs,
-                    nowMs = sampleCompletedAtMs,
                     triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.LIVE_METADATA_PROBE,
                     requireActiveConsent = true,
                     preSampleContext = preSampleContext,
@@ -296,6 +293,7 @@ class AgentForegroundService : Service() {
                     deviceUnlocked = true,
                     requireActiveExpectedPrimaryOrigin = true,
                     expectedCaptureProbeToken = expectedCaptureProbeToken,
+                    nowMsProvider = clockMs,
                 )
                 if (failRes.probeStopped) {
                     return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
@@ -339,7 +337,6 @@ class AgentForegroundService : Service() {
                 expectedFlowId = expectedFlowId,
                 expectedVerificationEpoch = expectedVerificationEpoch,
                 sampleStartedAtMs = sampleStartedAtMs,
-                nowMs = sampleCompletedAtMs,
                 triggerPath = WeChatGuardEngine.OcrConsentTriggerPath.LIVE_METADATA_PROBE,
                 requireActiveConsent = true,
                 preSampleContext = preSampleContext,
@@ -351,6 +348,7 @@ class AgentForegroundService : Service() {
                 deviceUnlocked = true,
                 requireActiveExpectedPrimaryOrigin = true,
                 expectedCaptureProbeToken = expectedCaptureProbeToken,
+                nowMsProvider = clockMs,
             )
             if (confirm.probeStopped) {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
@@ -558,7 +556,6 @@ class AgentForegroundService : Service() {
             val preSampleContext = controller.captureOcrPreSampleContext()
             val sampleStartedAtMs = clockMs()
             if (isUnlocked != null && !isUnlocked()) {
-                val sampleDoneMs = clockMs()
                 val res = controller.confirmTransientPrimaryWechatReadableIfMatching(
                     pkg = "",
                     windowTitle = "",
@@ -566,7 +563,6 @@ class AgentForegroundService : Service() {
                     expectedFlowId = expectedFlowId,
                     expectedVerificationEpoch = expectedVerificationEpoch,
                     sampleStartedAtMs = sampleStartedAtMs,
-                    nowMs = sampleDoneMs,
                     triggerPath = triggerPath,
                     requireActiveConsent = requireActiveConsent,
                     preSampleContext = preSampleContext,
@@ -574,11 +570,13 @@ class AgentForegroundService : Service() {
                     expectedOcrMode = expectedOcrMode,
                     expectedConsentSessionId = expectedConsentSessionId,
                     deviceUnlocked = false,
+                    nowMsProvider = clockMs,
                 )
                 throw IllegalStateException("${res.errorCode.ifBlank { "SCREEN_LOCKED" }}: ${res.reasonZh.ifBlank { "屏幕已锁定或熄屏，已中止本机识字" }}")
             }
             val pre = preconditionProvider()
-            val sampleCompletedAtMs = clockMs()
+            var sampleCompletedAtMs = 0L
+            val completedClockProvider = { clockMs().also { sampleCompletedAtMs = it } }
             if (!pre.ok) {
                 val staleSession = expectedConsentSessionId > 0L &&
                     controller.engine.isOcrConsentSupersededBySessionId(expectedConsentSessionId)
@@ -588,8 +586,8 @@ class AgentForegroundService : Service() {
                         triggerPath = triggerPath,
                         visibleWindows = pre.visibleWindows,
                         windowId = pre.windowId,
-                        nowMs = sampleCompletedAtMs,
                         timingSite = timingSite,
+                        nowMsProvider = completedClockProvider,
                     )
                 }
                 throw IllegalStateException(
@@ -606,8 +604,8 @@ class AgentForegroundService : Service() {
                         triggerPath = triggerPath,
                         visibleWindows = pre.visibleWindows,
                         windowId = pre.windowId,
-                        nowMs = sampleCompletedAtMs,
                         timingSite = timingSite,
+                        nowMsProvider = completedClockProvider,
                     )
                 }
                 throw IllegalStateException(
@@ -624,7 +622,6 @@ class AgentForegroundService : Service() {
                 expectedFlowId = expectedFlowId,
                 expectedVerificationEpoch = expectedVerificationEpoch,
                 sampleStartedAtMs = sampleStartedAtMs,
-                nowMs = sampleCompletedAtMs,
                 triggerPath = triggerPath,
                 requireActiveConsent = requireActiveConsent,
                 preSampleContext = preSampleContext,
@@ -632,6 +629,7 @@ class AgentForegroundService : Service() {
                 expectedOcrMode = expectedOcrMode,
                 expectedConsentSessionId = expectedConsentSessionId,
                 deviceUnlocked = true,
+                nowMsProvider = completedClockProvider,
             )
             if (!confirm.ok) {
                 throw IllegalStateException("${confirm.errorCode}: ${confirm.reasonZh}")
@@ -664,7 +662,6 @@ class AgentForegroundService : Service() {
             val sampleStartedAtMs = clockMs()
             val unlockedBefore = isUnlocked()
             if (!unlockedBefore) {
-                val sampleDoneMs = clockMs()
                 return controller.confirmLivePreResultWaitingWindowIfMatching(
                     pkg = "",
                     activity = "",
@@ -674,14 +671,13 @@ class AgentForegroundService : Service() {
                     expectedVerificationEpoch = expectedVerificationEpoch,
                     expectedConsentSessionId = expectedConsentSessionId,
                     sampleStartedAtMs = sampleStartedAtMs,
-                    nowMs = sampleDoneMs,
                     deviceUnlocked = false,
                     preSampleContext = preSampleContext,
+                    nowMsProvider = clockMs,
                 )
             }
             val pre = preconditionProvider()
             val unlockedAfter = isUnlocked()
-            val sampleCompletedAtMs = clockMs()
             return controller.confirmLivePreResultWaitingWindowIfMatching(
                 pkg = pre.pkg,
                 activity = pre.observedActivity,
@@ -693,11 +689,11 @@ class AgentForegroundService : Service() {
                 expectedVerificationEpoch = expectedVerificationEpoch,
                 expectedConsentSessionId = expectedConsentSessionId,
                 sampleStartedAtMs = sampleStartedAtMs,
-                nowMs = sampleCompletedAtMs,
                 deviceUnlocked = unlockedBefore && unlockedAfter,
                 preSampleContext = preSampleContext,
                 conflictingEvidence = pre.conflictingEvidence,
                 probeErrorCode = pre.errorCode,
+                nowMsProvider = clockMs,
             )
         }
 
@@ -1793,7 +1789,6 @@ class AgentForegroundService : Service() {
                     ocrMode = ocrMode,
                     expectedFlowId = expectedFlowId,
                     expectedVerificationEpoch = expectedEpoch,
-                    nowMs = System.currentTimeMillis(),
                 ))
         ) {
             liveBottomConfirmSlot.clearIfMatches(callbackSessionId)
@@ -1961,13 +1956,11 @@ class AgentForegroundService : Service() {
                 val fgPkg = postCheck.pkg
                 val winTitle = postCheck.windowTitle
                 val winId = postCheck.windowId
-                val evalNowMs = System.currentTimeMillis()
                 val restored = WeChatIsolationController.restoreOcrConsentIfMatching(
                     pkg = fgPkg,
                     windowTitle = winTitle,
                     windowId = winId,
                     osWindowUserMatchPrimary = postCheck.osWindowUserMatchPrimary,
-                    nowMs = evalNowMs,
                     visibleWindows = postCheck.visibleWindows,
                 )
 
@@ -1981,7 +1974,6 @@ class AgentForegroundService : Service() {
                     val decision = WeChatIsolationController.engine.verifyPrimaryFromLocalOcr(
                         observedWechatId = meRes.observedWechatId,
                         windowId = winId,
-                        nowMs = evalNowMs,
                     )
                     WeChatIsolationController.updateRuntimeVerification(decision)
                     if (!decision.allowed) {
@@ -2003,8 +1995,8 @@ class AgentForegroundService : Service() {
                         windowId = winId,
                         nodeCount = 0,
                         nodes = emptyList(),
-                        nowMs = evalNowMs,
                         visibleWindows = postCheck.visibleWindows,
+                        sampleGuardNowInsideLock = true,
                     )
                     val res = WeChatIsolationController.onOcrContactVerificationStep(
                         ocrBlocks = blocks,
@@ -2031,14 +2023,14 @@ class AgentForegroundService : Service() {
                         windowId = winId,
                         nodeCount = 0,
                         nodes = emptyList(),
-                        nowMs = evalNowMs,
                         visibleWindows = postCheck.visibleWindows,
+                        sampleGuardNowInsideLock = true,
                     )
-                    val guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed(windowInput.nowMs)
+                    val guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed()
                     val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
                     val unlocked = svc.isDeviceInteractiveAndUnlocked()
                     val res = if (ocrMode == "live_baseline") {
-                        val currentContact = WeChatIsolationController.engine.getActiveVerifiedContact(windowInput.nowMs)
+                        val currentContact = WeChatIsolationController.engine.getActiveVerifiedContact()
                         val currentEpoch = WeChatIsolationController.engine.currentContactVerificationEpoch()
                         val epochMatches = expectedEpoch < 0L || expectedEpoch == currentEpoch
                         val confirmReturn = if (currentContact != null && epochMatches) {
@@ -2108,7 +2100,7 @@ class AgentForegroundService : Service() {
                     return@launch
                 }
 
-                val decision = WeChatIsolationController.engine.checkScreenshotAllowed(evalNowMs)
+                val decision = WeChatIsolationController.engine.checkScreenshotAllowed()
                 val latestSettings = SettingsStore(this@AgentForegroundService).load()
                 val bindingSnapshot = WeChatIsolationController.captureBindingSnapshot(latestSettings)
                 bindingSnapshot.validationError()?.let { (code, reason) ->

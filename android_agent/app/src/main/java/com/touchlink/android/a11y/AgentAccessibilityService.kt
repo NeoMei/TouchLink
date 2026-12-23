@@ -33,7 +33,7 @@ import com.touchlink.android.wechat.UnreadReconcileBindingEpoch
 import com.touchlink.android.wechat.VisibleWindowMeta
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatBindingSnapshot
-import com.touchlink.android.wechat.WECHAT_PACKAGE
+import com.touchlink.android.wechat.WeChatGuardEngine
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer
@@ -420,7 +420,7 @@ class AgentAccessibilityService : AccessibilityService() {
         internal fun dispatchOwnPackageWindowStateChanged(
             cls: String,
             windowId: Int,
-            nowMs: Long = System.currentTimeMillis(),
+            nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
             visibleMetasProvider: () -> List<VisibleWindowMeta>,
             onScopedLeftForeground: (activity: String) -> Unit = {},
         ) {
@@ -1122,7 +1122,7 @@ class AgentAccessibilityService : AccessibilityService() {
         isTextChanged: Boolean,
     ): Boolean {
         if (!WeChatIsolationController.isPrepareFlowActive()) return false
-        val decision = WeChatIsolationController.engine.checkScreenshotAllowed(now)
+        val decision = WeChatIsolationController.engine.checkScreenshotAllowed()
         val primaryVerified = decision.source == WeChatWindowSource.PRIMARY_VERIFIED
         if (!primaryVerified) return false
         val src = event.source ?: return false
@@ -1204,7 +1204,6 @@ class AgentAccessibilityService : AccessibilityService() {
                 dispatchOwnPackageWindowStateChanged(
                     cls = event.className?.toString().orEmpty(),
                     windowId = event.windowId,
-                    nowMs = now,
                     visibleMetasProvider = { getVisibleAppWindowMetas() },
                     onScopedLeftForeground = { act ->
                         _currentPackage.value = pkg
@@ -1257,9 +1256,9 @@ class AgentAccessibilityService : AccessibilityService() {
             if (hasWeChatOrUnknown ||
                 WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
                 WeChatIsolationController.hasActiveScopedCaptureOrContinuity() ||
-                WeChatIsolationController.engine.checkScreenshotAllowed(now).source != WeChatWindowSource.NON_WECHAT
+                WeChatIsolationController.engine.checkScreenshotAllowed().source != WeChatWindowSource.NON_WECHAT
             ) {
-                maybeRunPassiveWeChatProbe(now, force = true)
+                maybeRunPassiveWeChatProbe(System.currentTimeMillis(), force = true)
             }
             return
         }
@@ -1290,11 +1289,10 @@ class AgentAccessibilityService : AccessibilityService() {
                     pkg = pkg,
                     activity = cls,
                     windowId = event.windowId,
-                    nowMs = now,
                     windowTitle = nonWeChatWindowTitle,
                     visibleWindows = visibleMetas,
                     projectionControlsPresent = pkg == "com.android.systemui" &&
-                        WeChatIsolationController.engine.hasPendingOcrConsentSnapshotReadOnly(now) &&
+                        WeChatIsolationController.engine.hasPendingOcrConsentSnapshotReadOnly() &&
                         hasProjectionControls(event.windowId),
                 )
                 val systemUiTitleForScoped = if (pkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE) {
@@ -1385,7 +1383,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     }
                 }
                 if (hasWeChatVisible) {
-                    maybeRunPassiveWeChatProbe(now, force = true)
+                    maybeRunPassiveWeChatProbe(System.currentTimeMillis(), force = true)
                 } else {
                     WeChatIsolationController.onWeChatWindowEvaluated(
                         windowInput = WindowObservationInput(
@@ -1393,8 +1391,8 @@ class AgentAccessibilityService : AccessibilityService() {
                             activity = if (fgDecision.allowed) cls else "",
                             windowTitle = if (fgDecision.allowed) nonWeChatWindowTitle else "",
                             windowId = event.windowId,
-                            nowMs = now,
                             visibleWindows = visibleMetas,
+                            sampleGuardNowInsideLock = true,
                         ),
                         decision = fgDecision,
                         wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED,
@@ -1405,9 +1403,9 @@ class AgentAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 lastEventTimeMs = now
                 if (WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
-                    WeChatIsolationController.engine.checkScreenshotAllowed(now).source != WeChatWindowSource.NON_WECHAT
+                    WeChatIsolationController.engine.checkScreenshotAllowed().source != WeChatWindowSource.NON_WECHAT
                 ) {
-                    maybeRunPassiveWeChatProbe(now, force = false)
+                    maybeRunPassiveWeChatProbe(System.currentTimeMillis(), force = false)
                 }
             }
             AccessibilityEvent.TYPE_VIEW_CLICKED -> {
@@ -1421,7 +1419,7 @@ class AgentAccessibilityService : AccessibilityService() {
                             WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
                     }
                 val clickSafe = !hasWeChatOrClone ||
-                    (visibleMetas.size <= 1 && WeChatIsolationController.engine.checkScreenshotAllowed(now).allowed)
+                    (visibleMetas.size <= 1 && WeChatIsolationController.engine.checkScreenshotAllowed().allowed)
                 if (clickSafe) {
                     val label = event.text?.firstOrNull()?.toString()?.take(20).orEmpty()
                     recordActionEvent(now, if (label.isNotEmpty()) "VIEW_CLICKED:$label" else "VIEW_CLICKED")
@@ -1444,7 +1442,7 @@ class AgentAccessibilityService : AccessibilityService() {
                         false
                     }
                     WeChatIsolationController.onWeChatScroll(scrolledUp, windowId = event.windowId)
-                    maybeRunPassiveWeChatProbe(now, force = false)
+                    maybeRunPassiveWeChatProbe(System.currentTimeMillis(), force = false)
                 }
             }
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
@@ -1488,7 +1486,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 if (wechatVisible) {
                     if (cls.contains("Toast", ignoreCase = true)) {
                         val toastSafe = visibleMetas.size <= 1 &&
-                            WeChatIsolationController.engine.checkScreenshotAllowed(now).allowed &&
+                            WeChatIsolationController.engine.checkScreenshotAllowed().allowed &&
                             visibleMetas.none { WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle) }
                         if (toastSafe) {
                             val texts = event.text?.mapNotNull { it?.toString()?.trim() }?.filter { it.isNotEmpty() }.orEmpty()
@@ -2314,7 +2312,7 @@ class AgentAccessibilityService : AccessibilityService() {
         val rot = getDisplayRotationDegrees()
         val collected = collectInteractiveWindows(w, h)
         try {
-            val hasActiveSuspension = WeChatIsolationController.engine.hasActiveOcrConsentSuspension(nowMs)
+            val hasActiveSuspension = WeChatIsolationController.engine.hasActiveOcrConsentSuspension()
             val plan = buildPassiveProbeObservationPlan(
                 visibleMetas = collected.visibleMetas,
                 hasAppWindows = collected.appWindows.isNotEmpty(),
@@ -2329,7 +2327,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     nodeCount = 0,
                     nodes = emptyList(),
                     visibleWindows = collected.visibleMetas,
-                    nowMs = nowMs,
+                    sampleGuardNowInsideLock = true,
                 )
                 val projControls = plan.pkg == "com.android.systemui" && hasProjectionControls(plan.windowId)
                 val decision = WeChatIsolationController.engine.onWindowObservation(
@@ -2350,7 +2348,7 @@ class AgentAccessibilityService : AccessibilityService() {
             }
             if (plan.useDirectSuspendedWindowInput) {
                 val handoffExpectedWinId = WeChatIsolationController.engine
-                    .confirmOwnBridgeAwaitingSystemDialogExpectedWindowIdReadOnly(nowMs)
+                    .confirmOwnBridgeAwaitingSystemDialogExpectedWindowIdReadOnly()
                 if (shouldSkipUnfocusedBridgeHandoffDirectProbe(
                         plan = plan,
                         visibleMetas = collected.visibleMetas,
@@ -2369,7 +2367,7 @@ class AgentAccessibilityService : AccessibilityService() {
                     nodeCount = 0,
                     nodes = emptyList(),
                     visibleWindows = collected.visibleMetas,
-                    nowMs = nowMs,
+                    sampleGuardNowInsideLock = true,
                 )
                 if (WeChatIsolationController.isPrepareFlowActive() ||
                     epochBefore != WeChatIsolationController.currentSessionEpoch()
@@ -3699,7 +3697,7 @@ class AgentAccessibilityService : AccessibilityService() {
         personalJwtExpired: Boolean,
         activeTaskRunning: Boolean,
         hasActiveMediaProjection: Boolean,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS,
     ): WeChatListUnreadEvidenceAnalyzer.UnreadEvidenceEnvironmentSnapshot {
         val (screenW, screenH) = getScreenSize()
         val inspected = inspectWindowsInternal(screenW, screenH, retainRoots = false)
@@ -3749,9 +3747,10 @@ class AgentAccessibilityService : AccessibilityService() {
         }
 
         val engineState = WeChatIsolationController.engine.snapshotUnreadEvidenceEngineState(nowMs)
+        val diagNowMs = if (nowMs == WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS) System.currentTimeMillis() else nowMs
         val diagState = AgentRuntime.resolveEffectiveUnreadReconcileDiag(
             a11yConnected = connected.value && instance != null,
-            nowMs = nowMs,
+            nowMs = diagNowMs,
         )
         val bindingEpoch = AgentRuntime.captureUnreadReconcileBindingEpoch()
         val singleWinId = inspected.visibleMetas.singleOrNull()?.windowId ?: -1
