@@ -4,6 +4,9 @@ import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.a11y.NodeSelector
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.wechat.SOURCE_PROOF_OCR_CONTACT_PROFILE
+import com.touchlink.android.wechat.WeChatIsolationController
+import com.touchlink.android.wechat.WeChatVerifiedSendOcr
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 import kotlin.random.Random
@@ -110,6 +113,37 @@ class HybridActionRouter internal constructor(
             }
             delay(ms)
             return ExecResult(true, "local", detail = "wait(${ms}ms)", latencyMs = ms)
+        }
+
+        // Controlled OCR verified-send path (single focused primary WeChat window, empty a11y tree).
+        val requireVerifiedStable = action.optBoolean("require_verified_stable_contact", false)
+        val expectedStable = action.optString("expected_stable_contact_id", "").trim()
+        val activeOcrContact = WeChatIsolationController.engine.getActiveVerifiedContact(System.currentTimeMillis())
+            ?.takeIf {
+                it.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
+                    it.serverVerificationId.isNotBlank() &&
+                    !it.isServerReceiptExpired(System.currentTimeMillis())
+            }
+        if (requireVerifiedStable && expectedStable.isNotEmpty() && activeOcrContact != null &&
+            activeOcrContact.stableContactId == expectedStable
+        ) {
+            val svc = AgentAccessibilityService.instance
+            if (svc != null) {
+                if (type == "set_text") {
+                    val r = WeChatVerifiedSendOcr.executeVerifiedOcrSetText(svc, null, action, ::verifyGuard)
+                    if (r.ok) {
+                        svc.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = policy.settleWaitMs)
+                    }
+                    return r
+                }
+                if (type == "tap") {
+                    val r = WeChatVerifiedSendOcr.executeVerifiedOcrTap(svc, null, action, ::verifyGuard)
+                    if (r.ok) {
+                        svc.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = policy.settleWaitMs)
+                    }
+                    return r
+                }
+            }
         }
 
         verifyGuard()?.let { return it }

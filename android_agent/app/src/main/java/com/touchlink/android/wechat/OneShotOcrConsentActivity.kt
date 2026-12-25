@@ -695,7 +695,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         }
         val data = res.data
         if (res.resultCode == RESULT_OK && data != null) {
-            val consentSessionId = if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
+            val consentSessionId = if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") {
                 val sid = WeChatIsolationController.noteLiveOcrSystemConsentResult(
                     ocrMode = ocrMode,
                     expectedFlowId = expectedFlowId,
@@ -726,7 +726,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             }
             ContextCompat.startForegroundService(this, svc)
         } else {
-            if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
+            if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") {
                 WeChatIsolationController.noteLiveOcrSystemConsentCancelledOrEmpty(
                     ocrMode = ocrMode,
                     expectedFlowId = expectedFlowId,

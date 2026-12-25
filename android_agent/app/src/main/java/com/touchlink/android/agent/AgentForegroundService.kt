@@ -91,6 +91,9 @@ class AgentForegroundService : Service() {
     companion object {
         // Remote multi-tenant Server mode
         const val ACTION_START_REMOTE = "com.touchlink.android.ACTION_START_REMOTE"
+        const val ACTION_TEST_A11Y_IME_INPUT = "com.touchlink.android.ACTION_TEST_A11Y_IME_INPUT"
+        const val ACTION_DIAG_OCR_STATE = "com.touchlink.android.ACTION_DIAG_OCR_STATE"
+        const val ACTION_TEST_OCR_SEND_DRYRUN = "com.touchlink.android.ACTION_TEST_OCR_SEND_DRYRUN"
         const val ACTION_STOP_REMOTE = "com.touchlink.android.ACTION_STOP_REMOTE"
         const val ACTION_ATTACH_PROJECTION = "com.touchlink.android.ACTION_ATTACH_PROJECTION"
         const val ACTION_SELF_TEST = "com.touchlink.android.ACTION_SELF_TEST"
@@ -103,6 +106,8 @@ class AgentForegroundService : Service() {
         const val ACTION_ENABLE_LIVE_RECEPTION = "com.touchlink.android.ACTION_ENABLE_LIVE_RECEPTION"
         const val ACTION_DISABLE_LIVE_RECEPTION = "com.touchlink.android.ACTION_DISABLE_LIVE_RECEPTION"
         const val ACTION_RETRY_LIVE_RECEPTION = "com.touchlink.android.ACTION_RETRY_LIVE_RECEPTION"
+        const val ACTION_RESUME_LIVE_AFTER_EXPIRY = "com.touchlink.android.ACTION_RESUME_LIVE_AFTER_EXPIRY"
+        const val EXTRA_PRIOR_TAIL_ANCHOR = "prior_tail_anchor"
         const val EXTRA_VERIFY_ROLE = "verify_role"
         const val EXTRA_VERIFY_TARGET = "verify_target"
         const val EXTRA_VERIFY_EXPECTED_STABLE_ID = "verify_expected_stable_id"
@@ -170,7 +175,7 @@ class AgentForegroundService : Service() {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
             }
             val cleanMode = ocrMode.trim()
-            if (cleanMode != "live_baseline" && cleanMode != "live_increment") {
+            if (cleanMode != "live_baseline" && cleanMode != "live_increment" && cleanMode != "live_resume") {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false)
             }
             if (expectedConsentSessionId <= 0L) {
@@ -1143,6 +1148,9 @@ class AgentForegroundService : Service() {
         WeChatIsolationController.setScopedCaptureActiveProbe {
             scopedVerifyCoordinator.isCaptureStartedVolatile()
         }
+        WeChatIsolationController.setLiveWatchLoopStopProbe {
+            stopLiveWatchLoop()
+        }
         WeChatIsolationController.setLiveStateListener { res ->
             reportLiveOverlay(res)
             if (res.pendingCount > 0 && res.status == LiveReceptionStatus.ACTIVE && res.sessionToken > 0L) {
@@ -1344,6 +1352,93 @@ class AgentForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START_REMOTE -> startRemoteHosting()
+            ACTION_TEST_A11Y_IME_INPUT -> {
+                val txt = intent.getStringExtra("text").orEmpty()
+                val clr = intent.getBooleanExtra("clear", false)
+                scope.launch {
+                    val svc = com.touchlink.android.a11y.AgentAccessibilityService.instance
+                    val r = if (svc == null) {
+                        org.json.JSONObject().put("ok", false).put("reason", "a11y_instance_null")
+                    } else {
+                        svc.commitTextToFocusedInput(txt, clearExisting = clr)
+                    }
+                    android.util.Log.i("TouchLink", "[A11Y_IME] TEST_RESULT $r")
+                }
+            }
+            ACTION_TEST_OCR_SEND_DRYRUN -> {
+                val txt = intent.getStringExtra("text").orEmpty()
+                scope.launch {
+                    val svc = com.touchlink.android.a11y.AgentAccessibilityService.instance
+                    if (svc == null || txt.isBlank()) {
+                        android.util.Log.i("TouchLink", "[OCR_DRYRUN] skipped svcNull=${svc == null} txtBlank=${txt.isBlank()}")
+                    } else {
+                        try {
+                            val contact = WeChatIsolationController.engine.getActiveVerifiedContact(System.currentTimeMillis())
+                            val winId = contact?.windowId?.takeIf { it > 0 }
+                                ?: (svc.getVisibleAppWindowMetas().singleOrNull()?.windowId ?: -1)
+                            android.util.Log.i("TouchLink", "[OCR_DRYRUN] begin contact=${contact?.stableContactId} winId=$winId textLen=${txt.length}")
+                            if (contact == null || winId <= 0) {
+                                android.util.Log.i("TouchLink", "[OCR_DRYRUN] FAIL no active verified contact or window")
+                            } else {
+                                val action = org.json.JSONObject().put("text", txt).put("expected_stable_contact_id", contact.stableContactId)
+                                val gdAct = WeChatIsolationController.engine.checkActionAllowed(action)
+                                android.util.Log.i("TouchLink", "[OCR_DRYRUN] checkActionAllowed allowed=${gdAct.allowed} code=${gdAct.errorCode} src=${gdAct.source}")
+                                val setRes = com.touchlink.android.wechat.WeChatVerifiedSendOcr.executeVerifiedOcrSetText(svc, null, action, verifyGuard = { null })
+                                android.util.Log.i("TouchLink", "[OCR_DRYRUN] setRes ok=${setRes.ok} code=${setRes.errorCode} detail=${setRes.detail} ms=${setRes.latencyMs}")
+                                val env = org.json.JSONObject()
+                                val built = if (setRes.ok) {
+                                    val gd = WeChatIsolationController.engine.checkScreenshotAllowed()
+                                    com.touchlink.android.wechat.WeChatVerifiedSendOcr.captureAndBuildEnvelope(svc, null, env, gd, winId, contact)
+                                } else false
+                                val nodes = env.optJSONArray("nodes")
+                                val nodeSummary = mutableListOf<String>()
+                                var editBox: IntArray? = null
+                                if (nodes != null) {
+                                    for (i in 0 until nodes.length()) {
+                                        val n = nodes.optJSONObject(i) ?: continue
+                                        val b = n.optJSONArray("bounds")
+                                        if (n.optString("cls") == "android.widget.EditText" && b != null && b.length() == 4) {
+                                            editBox = intArrayOf(b.optInt(0), b.optInt(1), b.optInt(2), b.optInt(3))
+                                        }
+                                        nodeSummary.add("${n.optString("cls")}:${n.optString("text").take(48)}@${b?.let { "${it.optInt(0)},${it.optInt(1)},${it.optInt(2)},${it.optInt(3)}" }}")
+                                    }
+                                }
+                                android.util.Log.i("TouchLink", "[OCR_DRYRUN] envelope built=$built nodes=$nodeSummary")
+                                val tapX = editBox?.let { (it[0] + it[2]) / 2 } ?: 220
+                                val tapY = editBox?.let { (it[1] + it[3]) / 2 } ?: 940
+                                val tapped = svc.dispatchNormTap(tapX, tapY, durationMs = 80L)
+                                kotlinx.coroutines.delay(1100L)
+                                var cleared = svc.clearFocusedInputAndVerify()
+                                if (!cleared) {
+                                    kotlinx.coroutines.delay(600L)
+                                    cleared = svc.clearFocusedInputAndVerify()
+                                }
+                                android.util.Log.i("TouchLink", "[OCR_DRYRUN] cleanup tapped=$tapped at=($tapX,$tapY) cleared=$cleared imeVisible=${svc.inspectImeVisibleForReconcile()}")
+                                if (svc.inspectImeVisibleForReconcile()) {
+                                    svc.performGlobalNamedAction("back")
+                                    kotlinx.coroutines.delay(600L)
+                                }
+                                android.util.Log.i("TouchLink", "[OCR_DRYRUN] end imeVisible=${svc.inspectImeVisibleForReconcile()}")
+                            }
+                        } catch (t: Throwable) {
+                            android.util.Log.w("TouchLink", "[OCR_DRYRUN] exception ${t::class.simpleName}: ${t.message}")
+                        }
+                    }
+                }
+            }
+            ACTION_DIAG_OCR_STATE -> {
+                val svc = com.touchlink.android.a11y.AgentAccessibilityService.instance
+                val nowMs = System.currentTimeMillis()
+                val guard = WeChatIsolationController.engine.checkScreenshotAllowed()
+                val contact = WeChatIsolationController.engine.getActiveVerifiedContact(nowMs)
+                val rep = WeChatIsolationController.evaluateCapabilities(this, svc != null)
+                val metas = svc?.getVisibleAppWindowMetas().orEmpty()
+                android.util.Log.i("TouchLink", "[DIAG_OCR] guard allowed=${guard.allowed} code=${guard.errorCode} src=${guard.source} win=${guard.observedWechatId} a11yCurPkg=${com.touchlink.android.a11y.AgentAccessibilityService.currentPackage.value}")
+                android.util.Log.i("TouchLink", "[DIAG_OCR] contact=${contact?.stableContactId} srvIdBlank=${contact?.serverVerificationId.isNullOrBlank()} expired=${contact?.isServerReceiptExpired(nowMs)} winId=${contact?.windowId} proof=${contact?.sourceProof}")
+                android.util.Log.i("TouchLink", "[DIAG_OCR] caps=${rep.capabilities} a11yOn=${svc != null} paused=${AgentRuntime.devicePaused.value}")
+                android.util.Log.i("TouchLink", "[DIAG_OCR] metas=${metas.map { "pkg=${it.pkg} win=${it.windowId} foc=${it.isFocused} act=${it.isActive} dlg=${it.isDialog} rootOk=${it.rootReadable} osU=${it.osWindowUserMatchPrimary}" }}")
+                android.util.Log.i("TouchLink", "[DIAG_OCR] liveDiag=${WeChatIsolationController.engine.formatLiveGuardDiagnostic(nowMs, svc?.getForegroundAppWindowMeta()?.third ?: -1, true)}")
+            }
             ACTION_STOP_REMOTE -> stopRemoteHosting("用户停止远程托管")
             ACTION_ATTACH_PROJECTION -> attachProjectionForRemote(intent)
             ACTION_SELF_TEST -> runHybridSelfTest()
@@ -1352,12 +1447,24 @@ class AgentForegroundService : Service() {
             ACTION_RUN_ONESHOT_OCR_BACKFILL -> runOneShotOcrBackfill(intent)
             ACTION_START_CONTACT_VERIFY -> startContactVerificationFromIntent(intent)
             ACTION_STEP_CONTACT_VERIFY -> runContactVerificationStep()
-            ACTION_CANCEL_CONTACT_VERIFY -> scopedVerifyCoordinator.cancelOrInvalidate(
-                reasonCode = "CONTINUITY_CANCELLED",
-                reasonZh = "已取消客户连续核验，可重新发起核验",
-            )
+            ACTION_CANCEL_CONTACT_VERIFY -> {
+                WeChatIsolationController.resetLiveForContactVerificationStart("已取消核验并停止旧实时接待会话")
+                scopedVerifyCoordinator.cancelOrInvalidate(
+                    reasonCode = "CONTINUITY_CANCELLED",
+                    reasonZh = "已取消客户连续核验，可重新发起核验",
+                    clearPendingFlow = true,
+                )
+            }
             ACTION_ENABLE_LIVE_RECEPTION -> enableLiveReceptionFromUser(explicitBottomConfirmTap = false)
             ACTION_DISABLE_LIVE_RECEPTION -> disableLiveReceptionFromUser()
+            ACTION_RESUME_LIVE_AFTER_EXPIRY -> {
+                val priorAnchor = intent.getStringExtra(EXTRA_PRIOR_TAIL_ANCHOR).orEmpty().trim()
+                if (priorAnchor.isNotBlank()) {
+                    launchUserConsentedOneShotOcr("live_resume", priorAnchor)
+                } else {
+                    reportOcrLaunchError("live_resume", "缺少 prior_tail_anchor 参数，无法定位中断前基线锚点", "RESUME_ANCHOR_INVALID")
+                }
+            }
             ACTION_RETRY_LIVE_RECEPTION -> {
                 if (AgentRuntime.wsState.value == WsConnState.REGISTERED) {
                     val resumed = WeChatIsolationController.liveEngine.resumeForManualRetry()
@@ -1565,7 +1672,7 @@ class AgentForegroundService : Service() {
                 )
             }
         }
-        if ((ocrMode == "live_baseline" || ocrMode == "live_increment") && pendingSid > 0L) {
+        if ((ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") && pendingSid > 0L) {
             preResultMonitorSlot.replaceAndTrack(pendingSid) {
                 scope.launch {
                     runBoundedLivePreResultConsentMonitor(
@@ -1587,7 +1694,7 @@ class AgentForegroundService : Service() {
                     )
                 }
             }
-        } else if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
+        } else if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") {
             preResultMonitorSlot.cancelAll()
         }
         try {
@@ -1630,7 +1737,7 @@ class AgentForegroundService : Service() {
             expectedVerificationEpoch = expectedVerificationEpoch,
             expectedConsentSessionId = expectedConsentSessionId,
         )
-        val isLive = ocrMode == "live_baseline" || ocrMode == "live_increment"
+        val isLive = ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume"
         if (isLive) {
             preResultMonitorSlot.cancelIfMatches(
                 expectedConsentSessionId = expectedConsentSessionId,
@@ -1691,7 +1798,7 @@ class AgentForegroundService : Service() {
                 )
                 showVerificationReceipt("blocked", resolvedCode)
             }
-            "live_baseline", "live_increment" -> {
+            "live_baseline", "live_increment", "live_resume" -> {
                 if (expectedConsentSessionId > 0L) {
                     liveBottomConfirmSlot.clearIfMatches(expectedConsentSessionId)
                 } else if (ocrMode == "live_baseline") {
@@ -1742,7 +1849,7 @@ class AgentForegroundService : Service() {
             -1L,
         )
         val callbackSessionId = if (expectedConsentSessionId > 0L) expectedConsentSessionId else launchedConsentSessionId
-        val isLiveOcrMode = ocrMode == "live_baseline" || ocrMode == "live_increment"
+        val isLiveOcrMode = ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume"
         val supersededByNewerSession = WeChatIsolationController.engine.isOcrConsentSupersededByNewerSession(
             expectedFlowId = expectedFlowId,
             expectedVerificationEpoch = expectedEpoch,
@@ -1901,6 +2008,8 @@ class AgentForegroundService : Service() {
                         },
                         overlayGate = floatingBall,
                         recheckMeId = ocrMode == "me_tab" || ocrMode == "verify_step",
+                        preservePartialOnTimeout = isLiveOcrMode,
+                        contrastConflictRecheck = isLiveOcrMode,
                     )
                 }
                 val blocks = if (isLiveOcrMode) {
@@ -2016,7 +2125,7 @@ class AgentForegroundService : Service() {
                     return@launch
                 }
 
-                if (ocrMode == "live_baseline" || ocrMode == "live_increment") {
+                if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") {
                     val windowInput = com.touchlink.android.wechat.WindowObservationInput(
                         pkg = fgPkg,
                         windowTitle = winTitle,
@@ -2072,6 +2181,15 @@ class AgentForegroundService : Service() {
                                 explicitOneTimeUserConsent = true,
                             )
                         }
+                    } else if (ocrMode == "live_resume") {
+                        WeChatIsolationController.resumeInterruptedLiveFromOcr(
+                            ocrBlocks = blocks,
+                            windowInput = windowInput,
+                            guardDecision = guardDecision,
+                            wsOnline = wsOnline,
+                            screenUnlocked = unlocked,
+                            priorTailAnchorText = intent.getStringExtra(OneShotOcrConsentActivity.EXTRA_TARGET_CUSTOMER).orEmpty().trim(),
+                        )
                     } else {
                         WeChatIsolationController.stepLiveReceptionFromOcr(
                             ocrBlocks = blocks,
@@ -2254,10 +2372,11 @@ class AgentForegroundService : Service() {
     }
 
     private fun startContactVerificationFromIntent(intent: Intent) {
+        WeChatIsolationController.resetLiveForContactVerificationStart()
         scopedVerifyCoordinator.cancelOrInvalidate(
             reasonCode = "CONTACT_VERIFICATION_SUPERSEDED",
             reasonZh = "核验目标已更新，已结束旧连续核验",
-            clearPendingFlow = false,
+            clearPendingFlow = true,
             notifyListener = false,
             emitUi = false,
         )
@@ -3381,6 +3500,7 @@ class AgentForegroundService : Service() {
         WeChatIsolationController.setScopedConsentResultListener(null)
         WeChatIsolationController.setScopedContinuityInvalidationListener(null)
         WeChatIsolationController.setScopedCaptureActiveProbe(null)
+        WeChatIsolationController.setLiveWatchLoopStopProbe(null)
         WeChatIsolationController.setLiveStateListener(null)
         WeChatIsolationController.setContactVerificationListener(null)
         AgentAccessibilityService.eventListener = null

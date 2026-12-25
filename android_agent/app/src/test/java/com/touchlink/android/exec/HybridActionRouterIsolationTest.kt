@@ -801,6 +801,9 @@ class HybridActionRouterIsolationTest {
             }
         }
         h2.a11yBridge.matchedNode = nonHumanNode
+        // With gesture-first ordering (anti-automation), simulate gesture returning false so execution
+        // falls through to ACTION_CLICK where the clone switch happens mid-action.
+        h2.a11yBridge.onDispatchTap = { false }
         val r2 = h2.router.execute(
             JSONObject().put("type", "click_node").put("selector", JSONObject().put("text", "发送")),
             ExecPolicy(executor = "auto", fallback = "esp32", humanize = HumanizeMode.OFF, verifyChange = false, jitterMinMs = 0L, jitterMaxMs = 0L),
@@ -808,7 +811,7 @@ class HybridActionRouterIsolationTest {
         assertFalse(r2.ok)
         assertEquals("CLONE_WINDOW_FORBIDDEN", r2.errorCode)
         assertEquals(1, nonHumanNode.clickUpTreeCalls)
-        assertEquals(0, h2.a11yBridge.tapCalls)
+        assertEquals(1, h2.a11yBridge.tapCalls)
         assertEquals(0, h2.esp32Bridge.sentCommands.size)
 
         val h3 = createHarness(verifyPrimary = true)

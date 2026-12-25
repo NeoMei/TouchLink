@@ -594,7 +594,7 @@ class ServerWsClient(
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
-        .pingInterval(25, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -611,15 +611,20 @@ class ServerWsClient(
     private var reconnectJob: Job? = null
     private var backoffMs = 1500L
     private var networkCallbackRegistered = false
+    private val connectLock = Any()
+    @Volatile
+    private var lastInboundAtMs: Long = 0L
     private val pendingPushAcks = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
 
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            if (shouldReconnect && ws == null) {
-                AgentRuntime.log("WS", "检测到网络恢复，立即尝试重连...")
-                backoffMs = 1500L
-                reconnectJob?.cancel()
-                connectInternal()
+            synchronized(connectLock) {
+                if (shouldReconnect && ws == null) {
+                    AgentRuntime.log("WS", "检测到网络恢复，立即尝试重连...")
+                    backoffMs = 1500L
+                    reconnectJob?.cancel()
+                    connectInternalLocked()
+                }
             }
         }
     }
@@ -646,28 +651,44 @@ class ServerWsClient(
     }
 
     fun start(settings: AgentSettings) {
-        currentSettings = settings
-        WeChatIsolationController.syncSettings(settings)
-        WeChatIsolationController.refreshSystemProbe(context)
-        managedSessionManager.onSettingsUpdated(settings.deviceId, settings.deviceToken.isNotBlank())
-        shouldReconnect = true
-        backoffMs = 1500L
-        registerNetworkCallback()
-        connectInternal()
+        synchronized(connectLock) {
+            val prevSettings = currentSettings
+            val sameTarget = prevSettings != null &&
+                prevSettings.serverWsUrl.trim() == settings.serverWsUrl.trim() &&
+                prevSettings.deviceId.trim() == settings.deviceId.trim() &&
+                prevSettings.deviceToken == settings.deviceToken
+            currentSettings = settings
+            WeChatIsolationController.syncSettings(settings)
+            WeChatIsolationController.refreshSystemProbe(context)
+            managedSessionManager.onSettingsUpdated(settings.deviceId, settings.deviceToken.isNotBlank())
+            shouldReconnect = true
+            registerNetworkCallback()
+            if (sameTarget && ws != null) {
+                AgentRuntime.log("WS", "远程连接已在运行且目标一致，忽略重复启动（保持当前会话与核验凭证）")
+                return
+            }
+            backoffMs = 1500L
+            reconnectJob?.cancel()
+            connectInternalLocked()
+        }
     }
 
     fun stop(reason: String = "用户断开托管") {
-        shouldReconnect = false
-        unregisterNetworkCallback()
-        reconnectJob?.cancel()
-        heartbeatJob?.cancel()
+        val old: WebSocket?
+        val connId: String?
+        synchronized(connectLock) {
+            shouldReconnect = false
+            unregisterNetworkCallback()
+            reconnectJob?.cancel()
+            heartbeatJob?.cancel()
+            old = ws
+            connId = activeConnectionId
+            ws = null
+            activeConnectionId = null
+            failPendingPushAcks("连接已关闭: $reason")
+            runCatching { old?.cancel() }
+        }
         dispatcher.cancelActiveWork(reason)
-        val old = ws
-        val connId = activeConnectionId
-        ws = null
-        activeConnectionId = null
-        failPendingPushAcks("连接已关闭: $reason")
-        runCatching { old?.close(1000, reason) }
         AgentRuntime.setWsState(WsConnState.DISCONNECTED)
         managedSessionManager.onDisconnected(connId, "连接已断开，已丢弃受管配置并停止旧核验")
         WeChatIsolationController.onConnectionStateChanged(false)
@@ -709,7 +730,8 @@ class ServerWsClient(
         }
     }
 
-    private fun connectInternal() {
+    private fun connectInternalLocked() {
+        if (ws != null) return
         val s = currentSettings ?: return
         val baseUrl = s.serverWsUrl.trim()
         if (baseUrl.isEmpty()) {
@@ -721,8 +743,6 @@ class ServerWsClient(
         val sep = if (baseUrl.contains('?')) '&' else '?'
         val fullUrl = "${baseUrl}${sep}device_id=${s.deviceId}"
 
-        runCatching { ws?.cancel() }
-        ws = null
         AgentRuntime.setWsState(WsConnState.CONNECTING)
         AgentRuntime.log("WS", "正在连接 $fullUrl")
 
@@ -733,12 +753,14 @@ class ServerWsClient(
             reqBuilder.addHeader("Authorization", "Bearer ${s.deviceToken}")
         }
 
+        lastInboundAtMs = System.currentTimeMillis()
         ws = client.newWebSocket(reqBuilder.build(), wsListener)
     }
 
     private val wsListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             if (webSocket !== ws) return
+            lastInboundAtMs = System.currentTimeMillis()
             backoffMs = 1500L
             val s = currentSettings ?: settingsProvider()
             val connId = managedSessionManager.openConnection(s.deviceId, s.deviceToken.isNotBlank())
@@ -752,6 +774,7 @@ class ServerWsClient(
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             if (webSocket !== ws) return
+            lastInboundAtMs = System.currentTimeMillis()
             val connId = activeConnectionId ?: return
             runCatching {
                 val obj = JSONObject(text)
@@ -848,54 +871,62 @@ class ServerWsClient(
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             if (webSocket !== ws) return
+            lastInboundAtMs = System.currentTimeMillis()
             AgentRuntime.log("WS", "服务端关闭连接 ($code): $reason")
             webSocket.close(1000, null)
         }
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-            if (webSocket !== ws) return
             val stopRetry = (code == 4401)
-            handleDisconnected("closed($code): $reason", authRejected = stopRetry)
+            handleDisconnected("closed($code): $reason", authRejected = stopRetry, deadSocket = webSocket)
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-            if (webSocket !== ws) return
             val httpInfo = response?.let { " HTTP ${it.code}" }.orEmpty()
             val stopRetry = (response?.code == 401 || response?.code == 403)
-            handleDisconnected("${t.message ?: "network error"}$httpInfo", authRejected = stopRetry)
+            handleDisconnected("${t.message ?: "network error"}$httpInfo", authRejected = stopRetry, deadSocket = webSocket)
         }
     }
 
-    private fun handleDisconnected(reason: String, authRejected: Boolean = false) {
-        heartbeatJob?.cancel()
-        val connId = activeConnectionId
-        ws = null
-        activeConnectionId = null
-        failPendingPushAcks("连接断开: $reason")
-        // Immediately stop any in-flight gestures when socket drops so phone never taps blindly!
+    private fun handleDisconnected(reason: String, authRejected: Boolean = false, deadSocket: WebSocket? = null) {
+        val connId: String?
+        val cleanReason = WeChatPrivacySanitizer.redactStrictWeChatMessage(reason)
+        synchronized(connectLock) {
+            if (deadSocket != null && ws !== deadSocket) {
+                runCatching { deadSocket.cancel() }
+                return
+            }
+            heartbeatJob?.cancel()
+            connId = activeConnectionId
+            ws = null
+            activeConnectionId = null
+            failPendingPushAcks("连接断开: $cleanReason")
+            AgentRuntime.bumpWsSessionEpoch()
+            AgentRuntime.setWsState(WsConnState.DISCONNECTED)
+            if (authRejected) {
+                shouldReconnect = false
+            }
+            if (shouldReconnect && !authRejected) {
+                reconnectJob?.cancel()
+                reconnectJob = scope.launch {
+                    val waitMs = Random.nextLong(500L, backoffMs.coerceAtLeast(1000L) + 1L)
+                    AgentRuntime.log("WS", "${"%.1f".format(waitMs / 1000.0)}s 后自动重连...")
+                    delay(waitMs)
+                    synchronized(connectLock) {
+                        backoffMs = min(30_000L, (backoffMs * 1.8).toLong())
+                        if (shouldReconnect && ws == null) {
+                            connectInternalLocked()
+                        }
+                    }
+                }
+            }
+        }
         dispatcher.cancelActiveWork("连接断开，中止本地动作")
-        AgentRuntime.bumpWsSessionEpoch()
-        AgentRuntime.setWsState(WsConnState.DISCONNECTED)
         managedSessionManager.onDisconnected(connId, "连接已断开，已丢弃受管配置并停止旧核验")
         WeChatIsolationController.onConnectionStateChanged(false)
-        AgentRuntime.log("WS", "连接断开: ${WeChatPrivacySanitizer.redactStrictWeChatMessage(reason)}")
+        AgentRuntime.log("WS", "连接断开: $cleanReason")
         if (authRejected) {
-            shouldReconnect = false
             AgentRuntime.log("WS", "鉴权被拒 (4401/401)，已停止自动重连，请检查 Device ID 与 Token")
-            return
-        }
-        if (!shouldReconnect) return
-
-        reconnectJob?.cancel()
-        reconnectJob = scope.launch {
-            // Full-jitter exponential backoff to prevent thundering-herd reconnect storms
-            val waitMs = Random.nextLong(500L, backoffMs.coerceAtLeast(1000L) + 1L)
-            AgentRuntime.log("WS", "${"%.1f".format(waitMs / 1000.0)}s 后自动重连...")
-            delay(waitMs)
-            backoffMs = min(30_000L, (backoffMs * 1.8).toLong())
-            if (shouldReconnect && ws == null) {
-                connectInternal()
-            }
         }
     }
 
@@ -967,17 +998,30 @@ class ServerWsClient(
     }
 
     private fun startHeartbeatLoop(webSocket: WebSocket, connectionId: String) {
-        heartbeatJob?.cancel()
-        heartbeatJob = scope.launch {
-            while (isActive && ws === webSocket) {
-                delay(15_000L)
-                val latest = runCatching { settingsProvider() }.getOrElse { currentSettings ?: AgentSettings() }
-                if (managedSessionManager.onSettingsUpdated(latest.deviceId, latest.deviceToken.isNotBlank())) {
-                    currentSettings = latest
-                    webSocket.close(1000, "device changed")
-                    break
+        synchronized(connectLock) {
+            heartbeatJob?.cancel()
+            lastInboundAtMs = System.currentTimeMillis()
+            heartbeatJob = scope.launch {
+                while (isActive) {
+                    val stillAlive = synchronized(connectLock) { ws === webSocket }
+                    if (!stillAlive) break
+                    delay(15_000L)
+                    val aliveAfterWait = synchronized(connectLock) { ws === webSocket }
+                    if (!aliveAfterWait) break
+                    val sinceInbound = System.currentTimeMillis() - lastInboundAtMs
+                    if (sinceInbound > 35_000L) {
+                        AgentRuntime.log("WS", "超过 ${sinceInbound}ms 未收到服务端任何消息，主动重建连接")
+                        handleDisconnected("application heartbeat watchdog timeout (${sinceInbound}ms)", deadSocket = webSocket)
+                        break
+                    }
+                    val latest = runCatching { settingsProvider() }.getOrElse { currentSettings ?: AgentSettings() }
+                    if (managedSessionManager.onSettingsUpdated(latest.deviceId, latest.deviceToken.isNotBlank())) {
+                        currentSettings = latest
+                        handleDisconnected("device settings changed", deadSocket = webSocket)
+                        break
+                    }
+                    if (!sendHeartbeatFrame(webSocket, connectionId, includeAppUsage = true)) break
                 }
-                if (!sendHeartbeatFrame(webSocket, connectionId, includeAppUsage = true)) break
             }
         }
     }

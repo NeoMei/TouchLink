@@ -1,6 +1,7 @@
 package com.touchlink.android.a11y
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.InputMethod
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
@@ -17,6 +18,7 @@ import android.view.Surface
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inputmethod.EditorInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.exec.TouchPoint
@@ -41,11 +43,14 @@ import com.touchlink.android.wechat.WeChatListUnreadEvidenceCoordinator
 import com.touchlink.android.wechat.WeChatSlot
 import com.touchlink.android.wechat.WeChatWindowSource
 import com.touchlink.android.wechat.WindowObservationInput
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
@@ -99,6 +104,38 @@ data class ScreenshotCaptureResult(
 class AgentAccessibilityService : AccessibilityService() {
     companion object {
         internal const val OWN_PACKAGE = "com.touchlink.android"
+
+        /**
+         * When an IME window emits accessibility events, event.packageName is the IME package
+         * (e.g. com.tencent.wetype, com.sohu.inputmethod.sogou) rather than the underlying app.
+         * If the only visible non-dialog application window is a single primary WeChat window
+         * (no clone marker, no multi-window overlay), that IME event belongs to a keyboard
+         * overlay on top of that WeChat window rather than a foreground app switch.
+         */
+        internal fun resolvePrimaryWeChatWindowForImeEvent(
+            imeEventPkg: String,
+            activeImePkgs: Set<String>,
+            visibleMetas: List<VisibleWindowMeta>,
+        ): VisibleWindowMeta? {
+            val cleanImePkg = imeEventPkg.trim()
+            if (cleanImePkg.isEmpty() || cleanImePkg == WECHAT_PACKAGE ||
+                cleanImePkg == OWN_PACKAGE || cleanImePkg == ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE
+            ) {
+                return null
+            }
+            if (cleanImePkg !in activeImePkgs) return null
+            val nonDialogMetas = visibleMetas.filterNot { it.isDialog }
+            if (nonDialogMetas.size != 1 || visibleMetas.size != 1) return null
+            val w = nonDialogMetas.single()
+            if (!WeChatInAppAccountDetector.isWeChatPackage(w.pkg)) return null
+            if (w.osWindowUserMatchPrimary == false || w.isDialog) return null
+            if (WeChatInAppAccountDetector.hasCloneTitleMarker(w.windowTitle) ||
+                WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(w.windowTitle)
+            ) {
+                return null
+            }
+            return w
+        }
 
         @Volatile
         var instance: AgentAccessibilityService? = null
@@ -620,20 +657,41 @@ class AgentAccessibilityService : AccessibilityService() {
             if (!isAllowedUnreadListActivity(pass1.activity)) {
                 return UnreadCacheRereadSkipReason.WRONG_SCREEN_ACTIVITY
             }
-            if (!pass1.guardDecision.allowed ||
-                pass1.guardDecision.source != WeChatWindowSource.PRIMARY_VERIFIED ||
-                !pass1.guardDecision.inAppAccountVerified ||
-                pass1.guardDecision.observedWechatId.isBlank()
-            ) {
+            val zeroChildStaleRoot = pass1.rootZeroChildCount == 1 && pass1.snapshot.nodes.isEmpty()
+            val staleZeroRootUnclassified = zeroChildStaleRoot &&
+                pass1.osWindowUserMatchPrimary == true &&
+                pass1.guardDecision.source == WeChatWindowSource.UNKNOWN &&
+                pass1.guardDecision.errorCode in setOf("WECHAT_SOURCE_UNKNOWN", "WECHAT_PRIMARY_UNVERIFIED")
+            val pass1AlreadyPrimary = pass1.guardDecision.allowed &&
+                pass1.guardDecision.source == WeChatWindowSource.PRIMARY_VERIFIED &&
+                pass1.guardDecision.inAppAccountVerified &&
+                pass1.guardDecision.observedWechatId.isNotBlank()
+            if (!pass1AlreadyPrimary && !staleZeroRootUnclassified) {
                 return UnreadCacheRereadSkipReason.GUARD_NOT_PRIMARY_VERIFIED
             }
-            if (!hasValidBindingAndEpochConsistency(
-                    epoch = pass1.bindingEpoch,
-                    binding = pass1.bindingSnapshot,
-                    observedWechatId = pass1.guardDecision.observedWechatId,
-                )
-            ) {
-                return UnreadCacheRereadSkipReason.BINDING_INVALID
+            val bindingCheckWxId = pass1.guardDecision.observedWechatId.trim().ifBlank {
+                pass1.bindingEpoch.primaryWechatId.trim()
+            }
+            if (pass1AlreadyPrimary) {
+                if (!hasValidBindingAndEpochConsistency(
+                        epoch = pass1.bindingEpoch,
+                        binding = pass1.bindingSnapshot,
+                        observedWechatId = pass1.guardDecision.observedWechatId,
+                    )
+                ) {
+                    return UnreadCacheRereadSkipReason.BINDING_INVALID
+                }
+            } else {
+                val epSub = pass1.bindingEpoch.subscriptionId.trim()
+                val epDev = pass1.bindingEpoch.deviceId.trim()
+                val epVer = pass1.bindingEpoch.bindingVersion
+                if (epSub.isEmpty() || epDev.isEmpty() || epVer <= 0 || bindingCheckWxId.isEmpty() ||
+                    !pass1.bindingSnapshot.managedProfileActive ||
+                    pass1.bindingSnapshot.cleanSubscriptionId != epSub ||
+                    pass1.bindingSnapshot.validBindingVersion != epVer
+                ) {
+                    return UnreadCacheRereadSkipReason.BINDING_INVALID
+                }
             }
             // Check non-empty first read after full security/binding/window guards on all Android API levels.
             if (pass1.rootZeroChildCount != 1 || pass1.rootToken == null || pass1.snapshot.nodes.isNotEmpty()) {
@@ -649,13 +707,16 @@ class AgentAccessibilityService : AccessibilityService() {
             pass1: UnreadReconcileWindowSnapshot<T>,
             pass2: UnreadReconcileWindowSnapshot<T>,
         ): UnreadCacheRereadOutcome {
+            val pass1ExpectedWxId = pass1.guardDecision.observedWechatId.trim()
+                .ifBlank { pass1.bindingEpoch.primaryWechatId.trim() }
             if (pass2.consentOrContinuityActive ||
                 !pass2.screenUnlocked ||
                 !pass2.guardDecision.allowed ||
                 pass2.guardDecision.source != WeChatWindowSource.PRIMARY_VERIFIED ||
                 !pass2.guardDecision.inAppAccountVerified ||
                 pass2.guardDecision.observedWechatId.isBlank() ||
-                pass2.guardDecision.observedWechatId != pass1.guardDecision.observedWechatId
+                pass1ExpectedWxId.isBlank() ||
+                pass2.guardDecision.observedWechatId != pass1ExpectedWxId
             ) {
                 return UnreadCacheRereadOutcome.REJECTED_IDENTITY_OR_GUARD
             }
@@ -1152,6 +1213,15 @@ class AgentAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        if (Build.VERSION.SDK_INT >= 33) {
+            runCatching {
+                val info = serviceInfo
+                if (info != null && (info.flags and AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR) == 0) {
+                    info.flags = info.flags or AccessibilityServiceInfo.FLAG_INPUT_METHOD_EDITOR
+                    setServiceInfo(info)
+                }
+            }
+        }
         instance = this
         _connected.value = true
         AgentRuntime.onAccessibilityConnectedChanged(true)
@@ -1275,6 +1345,30 @@ class AgentAccessibilityService : AccessibilityService() {
                 lastEventTimeMs = now
                 val cls = event.className?.toString().orEmpty()
                 val visibleMetas = getVisibleAppWindowMetas()
+                val imeHostWin = resolvePrimaryWeChatWindowForImeEvent(
+                    imeEventPkg = pkg,
+                    activeImePkgs = activeInputMethodWindowPkgs(),
+                    visibleMetas = visibleMetas,
+                )
+                val eventPkg = if (imeHostWin != null) {
+                    if (WeChatIsolationController.isPrepareFlowActive()) {
+                        AgentRuntime.log("ISO", "IME 键盘浮层事件归一化到主微信窗口 (imePkg=$pkg -> host=${imeHostWin.pkg})")
+                    }
+                    imeHostWin.pkg
+                } else {
+                    pkg
+                }
+                val eventWinId = if (imeHostWin != null) imeHostWin.windowId else event.windowId
+                val imeActivityKeep: String? = if (imeHostWin != null) {
+                    val trackedAct = getObservedWeChatActivityForWindow(imeHostWin.windowId)
+                    trackedAct.ifBlank {
+                        val curAct = _currentActivity.value
+                        if (curAct.startsWith("com.tencent.mm") || curAct.startsWith(".ui.")) curAct else ""
+                    }
+                } else {
+                    null
+                }
+                val eventCls = imeActivityKeep ?: cls
                 val hasWeChatVisible = WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
                     visibleMetas.any {
                         WeChatInAppAccountDetector.isWeChatPackage(it.pkg) ||
@@ -1286,9 +1380,9 @@ class AgentAccessibilityService : AccessibilityService() {
                     ""
                 }
                 val fgDecision = WeChatIsolationController.engine.onForegroundOrWindowChanged(
-                    pkg = pkg,
-                    activity = cls,
-                    windowId = event.windowId,
+                    pkg = eventPkg,
+                    activity = eventCls,
+                    windowId = eventWinId,
                     windowTitle = nonWeChatWindowTitle,
                     visibleWindows = visibleMetas,
                     projectionControlsPresent = pkg == "com.android.systemui" &&
@@ -1308,8 +1402,8 @@ class AgentAccessibilityService : AccessibilityService() {
                     } ||
                     WeChatInAppAccountDetector.hasCloneTitleMarker(nonWeChatWindowTitle)
                 WeChatIsolationController.onScopedConsentForegroundEvent(
-                    pkg = pkg,
-                    activity = cls,
+                    pkg = eventPkg,
+                    activity = eventCls,
                     windowTitle = systemUiTitleForScoped,
                     hasCloneOrChooser = cloneOrChooserForScoped,
                     eventUptimeMs = event.eventTime.takeIf { it > 0L },
@@ -1340,25 +1434,25 @@ class AgentAccessibilityService : AccessibilityService() {
                         reasonCode = "NOT_IN_WECHAT",
                     )
                 }
-                val effectivePkg = if (!fgDecision.allowed && hasWeChatVisible) WECHAT_PACKAGE else pkg
+                val effectivePkg = if (!fgDecision.allowed && hasWeChatVisible) WECHAT_PACKAGE else eventPkg
                 val pkgChanged = effectivePkg != _currentPackage.value
                 _currentPackage.value = effectivePkg
                 if (!fgDecision.allowed) {
                     _currentActivity.value = ""
                     clearObservationCaches()
-                } else if (cls.isNotBlank() && !cls.startsWith("android.widget.") && !cls.startsWith("android.view.")) {
-                    _currentActivity.value = cls
+                } else if (eventCls.isNotBlank() && !eventCls.startsWith("android.widget.") && !eventCls.startsWith("android.view.")) {
+                    _currentActivity.value = eventCls
                 }
-                if (WeChatInAppAccountDetector.isWeChatPackage(pkg) &&
+                if (WeChatInAppAccountDetector.isWeChatPackage(eventPkg) &&
                     !cloneOrChooserForScoped &&
-                    !WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(cls, emptyList())
+                    !WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(eventCls, emptyList())
                 ) {
-                    if (cls.isNotBlank() && !cls.startsWith("android.widget.") && !cls.startsWith("android.view.") && !cls.startsWith("androidx.")) {
-                        observedWeChatActivity = cls
-                        observedWeChatWindowId = event.windowId
+                    if (eventCls.isNotBlank() && !eventCls.startsWith("android.widget.") && !eventCls.startsWith("android.view.") && !eventCls.startsWith("androidx.")) {
+                        observedWeChatActivity = eventCls
+                        observedWeChatWindowId = eventWinId
                     }
                 } else if (cloneOrChooserForScoped ||
-                    (!WeChatInAppAccountDetector.isWeChatPackage(pkg) &&
+                    (!WeChatInAppAccountDetector.isWeChatPackage(eventPkg) &&
                         pkg != ScopedMediaProjectionConsentHelper.SYSTEM_UI_PACKAGE &&
                         pkg != OWN_PACKAGE)
                 ) {
@@ -1678,9 +1772,156 @@ class AgentAccessibilityService : AccessibilityService() {
         return inspectWindowsInternal(w, h, retainRoots = false).visibleMetas
     }
 
+    /**
+     * Read-only check for WeChat Form A empty shell root (`needClearNodeInfo` skip).
+     * Never feeds `WeChatGuardEngine`, so probing here cannot clear existing PRIMARY_VERIFIED proof.
+     */
+    fun isPrimaryWeChatEmptyShellRootNow(): Boolean {
+        if (!isDeviceInteractiveAndUnlocked()) return false
+        val (w, h) = getScreenSize()
+        val collected = collectInteractiveWindows(w, h)
+        return try {
+            if (collected.appWindows.size != 1 || collected.visibleMetas.size != 1) return false
+            val meta = collected.visibleMetas.single()
+            if (meta.pkg != WECHAT_PACKAGE || !meta.isFocused || !meta.rootReadable) return false
+            if (meta.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(meta.windowTitle)
+            ) return false
+            val root = collected.appWindows.single().root
+            val vr = Rect()
+            root.getBoundsInScreen(vr)
+            root.childCount == 0 && vr.width() == 0 && vr.height() == 0
+        } finally {
+            for (win in collected.appWindows) {
+                @Suppress("DEPRECATION")
+                runCatching { win.root.recycle() }
+            }
+        }
+    }
+
+    internal fun activeInputMethodWindowPkgs(): Set<String> {
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        val out = HashSet<String>()
+        for (w in winList) {
+            if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val r = runCatching { w.root }.getOrNull()
+            var p = r?.packageName?.toString()?.trim().orEmpty()
+            @Suppress("DEPRECATION")
+            runCatching { r?.recycle() }
+            if (p.isEmpty()) {
+                // Fallback: match common IME package prefix via window title or visible bounds presence
+                val t = w.title?.toString()?.trim().orEmpty()
+                if (t.contains("InputMethod", ignoreCase = true) || t.contains("输入法")) {
+                    p = "__ime_window__"
+                }
+            }
+            if (p.isNotEmpty()) out.add(p)
+        }
+        // Also check default_input_method setting as a corroborating system IME package id
+        val defaultIme = runCatching {
+            android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.DEFAULT_INPUT_METHOD)
+                ?.substringBefore('/')
+                ?.trim()
+                .orEmpty()
+        }.getOrDefault("")
+        if (defaultIme.isNotEmpty() && out.isNotEmpty()) {
+            out.add(defaultIme)
+        }
+        return out
+    }
+
     internal fun inspectImeVisibleForReconcile(): Boolean {
         val (w, h) = getScreenSize()
         return inspectWindowsInternal(w, h, retainRoots = false).imeVisible
+    }
+
+    internal data class ImeWindowBoundsInfo(
+        val visible: Boolean,
+        val boundsNorm: IntArray?,
+    )
+
+    internal fun inspectImeWindowBounds(): ImeWindowBoundsInfo {
+        val (w, h) = getScreenSize()
+        val res = inspectWindowsInternal(w, h, retainRoots = false)
+        return ImeWindowBoundsInfo(res.imeVisible, res.imeBoundsNorm)
+    }
+
+    /**
+     * Captures ONLY the specified single verified primary WeChat window into an in-memory software
+     * ARGB_8888 bitmap and runs [block] before recycling it. Never touches MediaProjection or disk.
+     */
+    internal suspend fun <T> withSingleWeChatWindowBitmap(
+        expectedWindowId: Int,
+        overlayGate: CaptureOverlayGate? = null,
+        beforeShotCheck: () -> Boolean,
+        block: suspend (Bitmap) -> T,
+    ): T? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+        if (!hasWindowScreenshotCapability() || expectedWindowId <= 0) return null
+        val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
+        if (elapsed in 0..1060L) delay(1060L - elapsed)
+
+        suspend fun runOnce(): T? {
+            if (!beforeShotCheck()) return null
+            lastScreenshotTimeMs = System.currentTimeMillis()
+            val bmp: Bitmap? = suspendCancellableCoroutine { cont ->
+                takeScreenshotOfWindow(
+                    expectedWindowId,
+                    screenshotExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            lastScreenshotTimeMs = System.currentTimeMillis()
+                            var hwBitmap: Bitmap? = null
+                            var softBitmap: Bitmap? = null
+                            try {
+                                hwBitmap = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                                runCatching { screenshot.hardwareBuffer.close() }
+                                val hw = hwBitmap
+                                if (hw == null) {
+                                    if (cont.isActive) cont.resume(null) {}
+                                    return
+                                }
+                                softBitmap = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                runCatching { hw.recycle() }
+                                hwBitmap = null
+                                val soft = softBitmap
+                                if (soft == null) {
+                                    if (cont.isActive) cont.resume(null) {}
+                                    return
+                                }
+                                softBitmap = null
+                                if (cont.isActive) {
+                                    cont.resume(soft) {}
+                                } else {
+                                    soft.recycle()
+                                }
+                            } catch (t: Throwable) {
+                                if (cont.isActive) cont.resume(null) {}
+                            } finally {
+                                runCatching { hwBitmap?.let { if (!it.isRecycled) it.recycle() } }
+                                runCatching { softBitmap?.let { if (!it.isRecycled) it.recycle() } }
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) cont.resume(null) {}
+                        }
+                    },
+                )
+            }
+            if (bmp == null) return null
+            return try {
+                if (!beforeShotCheck()) null else block(bmp)
+            } finally {
+                runCatching { if (!bmp.isRecycled) bmp.recycle() }
+            }
+        }
+
+        return if (overlayGate != null) {
+            overlayGate.withOverlayTemporarilyHidden { runOnce() }
+        } else {
+            runOnce()
+        }
     }
 
     internal fun hasUnexpectedOverlayForOcrReconcile(screenW: Int, screenH: Int): Boolean {
@@ -1757,7 +1998,14 @@ class AgentAccessibilityService : AccessibilityService() {
             val rect = Rect()
             w.getBoundsInScreen(rect)
             if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
-                if (rect.width() > 0 && rect.height() > 0) {
+                // ColorOS keeps a hidden GONE InputMethod window in windows with full-height bounds
+                // and IME window never has focus (WeChat EditText holds focus). Real displayed IME sits
+                // in the bottom band with height 180..75% of screen and top >= 25% of screen.
+                val isRealImeRect = rect.height() in 180..(screenH * 0.75f).toInt() &&
+                    rect.top >= (screenH * 0.25f).toInt() &&
+                    rect.bottom >= (screenH * 0.85f).toInt() &&
+                    rect.width() >= (screenW * 0.5f).toInt()
+                if (isRealImeRect) {
                     imeVisible = true
                     imeBoundsNorm = intArrayOf(
                         ((rect.left.coerceIn(0, screenW) * 1000) / screenW).coerceIn(0, 1000),
@@ -2770,7 +3018,7 @@ class AgentAccessibilityService : AccessibilityService() {
                         preClearSingle.isFocused &&
                         preClearSingle.isActive &&
                         preClearSingle.rootReadable &&
-                        preClearSingle.osWindowUserMatchPrimary != false &&
+                        preClearSingle.osWindowUserMatchPrimary == true &&
                         !WeChatInAppAccountDetector.hasCloneTitleMarker(preClearSingle.windowTitle) &&
                         !preClearAbnormalIme
                     if (preClearSafe) {
@@ -3070,7 +3318,7 @@ class AgentAccessibilityService : AccessibilityService() {
         return true
     }
 
-    fun clickUiNodeSummary(
+    suspend fun clickUiNodeSummary(
         summary: UiNodeSummary,
         allowSearchIme: Boolean = false,
     ): Boolean {
@@ -3134,7 +3382,28 @@ class AgentAccessibilityService : AccessibilityService() {
                         )
                     }
                 }
-                performClickUpTree(target)
+                // Anti-automation safe click: WeChat MMAccessibilityDelegateWrap can swallow
+                // performAccessibilityAction(ACTION_CLICK) and still return true (fake success),
+                // and each ACTION_CLICK increments MMKV MarkPerformAction counters.
+                // dispatchNormTap (system GestureDescription -> InputDispatcher MotionEvent) bypasses
+                // performAccessibilityAction entirely. Try gesture at fresh node bounds first.
+                val vr = Rect()
+                target.getBoundsInScreen(vr)
+                val nx = if (screenW > 0) (((vr.left + vr.right) / 2).coerceIn(0, screenW) * 1000 / screenW) else -1
+                val ny = if (screenH > 0) (((vr.top + vr.bottom) / 2).coerceIn(0, screenH) * 1000 / screenH) else -1
+                val hasValidBounds = vr.width() > 4 && vr.height() > 4 && nx in 1..999 && ny in 1..999
+                if (hasValidBounds) {
+                    android.util.Log.i("TouchLink", "[A11Y_SAFE_CLICK] gesture-first at norm=($nx,$ny) allowSearchIme=$allowSearchIme")
+                    val tapped = dispatchNormTap(nx, ny, durationMs = 85L)
+                    if (tapped) {
+                        true
+                    } else {
+                        android.util.Log.w("TouchLink", "[A11Y_SAFE_CLICK] dispatchNormTap returned false, single ACTION_CLICK fallback")
+                        performClickUpTree(target)
+                    }
+                } else {
+                    performClickUpTree(target)
+                }
             }
         } finally {
             @Suppress("DEPRECATION")
@@ -3142,7 +3411,7 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun setTextOnUiNodeSummary(summary: UiNodeSummary, text: String): Boolean {
+    suspend fun setTextOnUiNodeSummary(summary: UiNodeSummary, text: String): Boolean {
         if (summary.bounds.size != 4 || summary.bounds[1] > 220) {
             return false
         }
@@ -3198,23 +3467,68 @@ class AgentAccessibilityService : AccessibilityService() {
             ) {
                 false
             } else {
+                // Primary write path: focus via gesture tap (avoids performAccessibilityAction intercept
+                // & fake true) then commit exact text through Android 13+ accessibility InputMethod pipe
+                // (InputConnection.commitText bypasses MMEditText.setText's isEvilTraceNow stack check).
+                val vr2 = Rect()
+                target.getBoundsInScreen(vr2)
+                val hasBounds = vr2.width() > 4 && vr2.height() > 4
+                if (hasBounds) {
+                    val nx = (((vr2.left + vr2.right) / 2).coerceIn(0, screenW) * 1000) / screenW.coerceAtLeast(1)
+                    val ny = (((vr2.top + vr2.bottom) / 2).coerceIn(0, screenH) * 1000) / screenH.coerceAtLeast(1)
+                    val tapped = dispatchNormTap(nx, ny, durationMs = 80L)
+                    android.util.Log.i("TouchLink", "[A11Y_SAFE_INPUT] focus tap ($nx,$ny) ok=$tapped")
+                    kotlinx.coroutines.delay(900L)
+                } else {
+                    target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                    kotlinx.coroutines.delay(300L)
+                }
+
+                // Arm right before text insertion so the 700ms echo window covers commitText events.
                 WeChatIsolationController.programmaticSearchTracker.armSetText(
                     windowId = target.windowId,
                     expectedText = text,
                     nowMs = System.currentTimeMillis(),
                 )
-                if (!target.isFocused) {
-                    target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                    target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                val imeRes = commitTextToFocusedInput(text)
+                val committed = imeRes.optBoolean("committed")
+                val verifiedSurround = imeRes.optBoolean("verifiedBySurrounding")
+                android.util.Log.i(
+                    "TouchLink",
+                    "[A11Y_SAFE_INPUT] commitText committed=$committed verifiedBySurrounding=$verifiedSurround reason=${imeRes.optString("reason", "")}",
+                )
+                if (committed) {
+                    // Never blind re-commit (would duplicate). Accept when node readback matches OR surrounding text proved insertion.
+                    val nodeText = target.text?.toString()?.trim().orEmpty()
+                    val cleanTarget = text.trim()
+                    val surround = imeRes.optString("surroundingText")
+                    val nodeMatches = nodeText == cleanTarget || (nodeText.isNotEmpty() && cleanTarget.isNotEmpty() && nodeText.contains(cleanTarget))
+                    val surroundMatches = verifiedSurround && cleanTarget.isNotEmpty() &&
+                        surround.contains(cleanTarget.take(minOf(8, cleanTarget.length)))
+                    val okIme = nodeMatches || surroundMatches
+                    if (!okIme) {
+                        WeChatIsolationController.programmaticSearchTracker.abortSetText()
+                    }
+                    okIme
+                } else {
+                    // IME session not started: single fallback via ACTION_SET_TEXT.
+                    if (!target.isFocused) {
+                        target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                        kotlinx.coroutines.delay(200L)
+                    }
+                    val setArgs = android.os.Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+                    }
+                    val setOk = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+                    android.util.Log.i("TouchLink", "[A11Y_SAFE_INPUT] fallback ACTION_SET_TEXT ok=$setOk")
+                    if (!setOk) {
+                        WeChatIsolationController.programmaticSearchTracker.abortSetText()
+                        false
+                    } else {
+                        kotlinx.coroutines.delay(250L)
+                        true
+                    }
                 }
-                val setArgs = android.os.Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-                }
-                val setOk = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
-                if (!setOk) {
-                    WeChatIsolationController.programmaticSearchTracker.abortSetText()
-                }
-                setOk
             }
         } finally {
             @Suppress("DEPRECATION")
@@ -3442,18 +3756,347 @@ class AgentAccessibilityService : AccessibilityService() {
         val (w, h) = getScreenSize()
         val px1 = (x1.coerceIn(0, 1000) * w / 1000f).coerceIn(1f, (w - 1).toFloat())
         val py1 = (y1.coerceIn(0, 1000) * h / 1000f).coerceIn(1f, (h - 1).toFloat())
-        val px2 = (x2.coerceIn(0, 1000) * w / 1000f).coerceIn(1f, (w - 1).toFloat())
-        val py2 = (y2.coerceIn(0, 1000) * h / 1000f).coerceIn(1f, (h - 1).toFloat())
-        val holdPath = Path().apply { moveTo(px1, py1) }
-        val dragPath = Path().apply {
+        // Single continuous stroke: hold in place for holdMs, then optionally finish at target.
+        // (Avoids split-stroke timing pitfalls where continueStroke with 0L short-circuits the hold.)
+        val holdDur = holdMs.coerceIn(150L, 2500L)
+        val totalDur = if (x1 != x2 || y1 != y2) holdDur + dragMs.coerceIn(50L, 2000L) else holdDur
+        val path = Path().apply {
             moveTo(px1, py1)
-            lineTo(px2, py2)
+            if (x1 != x2 || y1 != y2) {
+                // Keep stationary during hold phase by inserting a near-duplicate point first.
+                lineTo(px1 + 0.4f, py1 + 0.4f)
+                val px2 = (x2.coerceIn(0, 1000) * w / 1000f).coerceIn(1f, (w - 1).toFloat())
+                val py2 = (y2.coerceIn(0, 1000) * h / 1000f).coerceIn(1f, (h - 1).toFloat())
+                lineTo(px2, py2)
+            } else {
+                // 0.5px stationary micro-segment keeps the finger down for the full duration.
+                lineTo((px1 + 0.5f).coerceAtMost(w - 1f), (py1 + 0.5f).coerceAtMost(h - 1f))
+            }
         }
-        val sHold = GestureDescription.StrokeDescription(holdPath, 0L, holdMs.coerceIn(150L, 1500L), true)
-        val sDrag = sHold.continueStroke(dragPath, 0L, dragMs.coerceIn(150L, 2000L), false)
-        val okHold = dispatchGestureAsync(GestureDescription.Builder().addStroke(sHold).build())
-        if (!okHold) return false
-        return dispatchGestureAsync(GestureDescription.Builder().addStroke(sDrag).build())
+        val stroke = GestureDescription.StrokeDescription(path, 0L, totalDur, false)
+        val single = GestureDescription.Builder().addStroke(stroke).build()
+        android.util.Log.i("TouchLink", "[OCR_SEND] dispatchNormDrag start ($x1,$y1)->($x2,$y2) dur=${totalDur}ms")
+        return dispatchGestureAsync(single)
+    }
+
+    /**
+     * Sets text on the single visible primary WeChat bottom chat input field via ACTION_SET_TEXT
+     * without requiring keyboard focus. Returns (ok, nodeTextAfterWrite, reasonTag).
+     * Guard invariants: single primary WeChat window, no clone markers, non-password editable node
+     * in bottom band, refuses to overwrite existing non-hint user draft.
+     */
+    fun setBottomChatInputText(text: String): Triple<Boolean, String, String> {
+        val (screenW, screenH) = getScreenSize()
+        if (!isDeviceInteractiveAndUnlocked()) return Triple(false, "", "screen_not_interactive")
+        val collected = collectInteractiveWindows(screenW, screenH)
+        val targets = ArrayList<AccessibilityNodeInfo>()
+        val diagSamples = ArrayList<String>()
+        try {
+            if (collected.appWindows.size != 1 || collected.visibleMetas.size != 1) {
+                return Triple(false, "", "multi_windows:${collected.visibleMetas.size}")
+            }
+            val meta = collected.visibleMetas.single()
+            if (!WeChatInAppAccountDetector.isWeChatPackage(meta.pkg) ||
+                meta.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(meta.windowTitle)
+            ) {
+                return Triple(false, "", "not_primary_wechat")
+            }
+            val vr = Rect()
+            var visited = 0
+            fun visit(node: AccessibilityNodeInfo, depth: Int, inheritedPkg: String) {
+                if (depth > 45 || visited > 2500) return
+                visited++
+                node.getBoundsInScreen(vr)
+                val nodePkg = node.packageName?.toString()?.takeIf { it.isNotBlank() } ?: inheritedPkg
+                // Prune only on the child's OWN non-empty bounds clearly outside the bottom chat bar band.
+                val ownHasArea = vr.width() > 0 && vr.height() > 0
+                val childInBottomBand = ownHasArea &&
+                    (vr.bottom >= screenH * 0.55f) && (vr.top <= screenH * 0.995f)
+                val mayDescend = !ownHasArea || childInBottomBand || depth <= 2
+                if (mayDescend) {
+                    val cls = node.className?.toString().orEmpty()
+                    val supportsSetText = runCatching {
+                        node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+                    }.getOrDefault(false)
+                    val isInputCandidate = !node.isPassword &&
+                        (node.isEditable || cls.contains("EditText", ignoreCase = true) || supportsSetText)
+                    if (isInputCandidate && vr.top * 1000 / screenH > 220) {
+                        val ny1 = if (screenH > 0) vr.top * 1000 / screenH else 0
+                        val ny2 = if (screenH > 0) vr.bottom * 1000 / screenH else 0
+                        val nx1 = if (screenW > 0) vr.left * 1000 / screenW else 0
+                        val nx2 = if (screenW > 0) vr.right * 1000 / screenW else 0
+                        val actIds = runCatching { node.actionList.map { it.id } }.getOrDefault(emptyList())
+                        if (diagSamples.size < 12) {
+                            diagSamples.add("cls=${cls.substringAfterLast('.')} b=[$nx1,$ny1,$nx2,$ny2] ed=${node.isEditable} set=$supportsSetText pkg=$nodePkg acts=$actIds txt=${node.text?.toString()?.take(12).orEmpty()} hint=${node.hintText?.toString()?.take(8).orEmpty()}")
+                        }
+                        if (nodePkg == WECHAT_PACKAGE && ny1 in 550..990 && ny2 >= 600 && nx2 >= 450 && (nx2 - nx1) >= 200) {
+                            targets.add(AccessibilityNodeInfo.obtain(node))
+                        }
+                    }
+                    val cnt = node.childCount
+                    for (i in 0 until cnt) {
+                        val c = node.getChild(i) ?: continue
+                        try {
+                            visit(c, depth + 1, nodePkg)
+                        } finally {
+                            @Suppress("DEPRECATION")
+                            runCatching { c.recycle() }
+                        }
+                    }
+                }
+            }
+            try {
+                visit(collected.appWindows.single().root, 0, meta.pkg)
+                if (targets.isEmpty()) {
+                    val f = runCatching { rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+                    if (f != null) {
+                        try {
+                            f.getBoundsInScreen(vr)
+                            val ny1 = vr.top * 1000 / screenH
+                            if (!f.isPassword && ny1 in 550..990) {
+                                targets.add(AccessibilityNodeInfo.obtain(f))
+                                diagSamples.add("fallback FOCUS_INPUT b=[$vr] cls=${f.className} pkg=${f.packageName}")
+                            }
+                        } finally {
+                            @Suppress("DEPRECATION")
+                            runCatching { f.recycle() }
+                        }
+                    }
+                }
+            } finally {
+                for (win in collected.appWindows) {
+                    @Suppress("DEPRECATION")
+                    runCatching { win.root.recycle() }
+                }
+            }
+            android.util.Log.i("TouchLink", "[OCR_SEND] bottom input candidates=${targets.size} visited=$visited samples=$diagSamples")
+            if (targets.size != 1) {
+                return Triple(false, "", "editable_candidates:${targets.size}")
+            }
+            val target = targets[0]
+            val cur = target.text?.toString().orEmpty()
+            val isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && target.isShowingHintText
+            val hintStr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) target.hintText?.toString().orEmpty() else ""
+            val curCompact = cur.replace(" ", "").trim()
+            val isKnownPlaceholder = isHint ||
+                (hintStr.isNotBlank() && cur == hintStr) ||
+                curCompact in setOf("可按住转文字", "按住转文字", "发消息", "发送消息")
+            if (cur.isNotEmpty() && !isKnownPlaceholder) {
+                return Triple(false, cur, "existing_draft")
+            }
+            WeChatIsolationController.programmaticSearchTracker.armSetText(
+                windowId = target.windowId,
+                expectedText = text,
+                nowMs = System.currentTimeMillis(),
+            )
+            target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            val setArgs = android.os.Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            }
+            val ok = target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setArgs)
+            if (!ok) WeChatIsolationController.programmaticSearchTracker.abortSetText()
+            Thread.sleep(250L)
+            if (inspectImeVisibleForReconcile()) {
+                performGlobalNamedAction("back")
+                Thread.sleep(380L)
+            }
+            val rawAfter = target.text?.toString().orEmpty()
+            val rawAfterCompact = rawAfter.replace(" ", "").trim()
+            val after = if (rawAfterCompact in setOf("可按住转文字", "按住转文字", "发消息", "发送消息")) "" else rawAfter
+            android.util.Log.i("TouchLink", "[OCR_SEND] bottom ACTION_SET_TEXT ok=$ok afterLen=${after.length}")
+            val afterCompact = after.replace(" ", "")
+            val targetCompact = text.replace(" ", "")
+            val matchesExact = after == text || afterCompact == targetCompact
+            if (ok && after.isNotEmpty() && !matchesExact && afterCompact.length >= (targetCompact.length / 2)) {
+                val clearArgs = android.os.Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+                }
+                target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, clearArgs)
+                return Triple(false, "", "set_text_partial_rolled_back")
+            }
+            return Triple(ok && (matchesExact || after.isEmpty()), after, if (ok) "set_text_ok" else "set_text_action_false")
+        } finally {
+            for (t in targets) runCatching { @Suppress("DEPRECATION") t.recycle() }
+        }
+    }
+
+    /**
+     * Reads bottom chat input EditText text if a unique primary WeChat bottom editable node exists.
+     * Returns null when node tree does not expose a unique bottom editable field.
+     */
+    fun readBottomChatInputNodeText(): String? {
+        val (screenW, screenH) = getScreenSize()
+        val collected = collectInteractiveWindows(screenW, screenH)
+        val found = ArrayList<String>()
+        val vr = Rect()
+        fun visit(node: AccessibilityNodeInfo, depth: Int, inheritedPkg: String) {
+            if (depth > 45) return
+            node.getBoundsInScreen(vr)
+            val ownHasArea = vr.width() > 0 && vr.height() > 0
+            val mayDescend = !ownHasArea || (vr.bottom >= screenH * 0.55f && vr.top <= screenH * 0.995f) || depth <= 2
+            if (!mayDescend) return
+            val nodePkg = node.packageName?.toString()?.takeIf { it.isNotBlank() } ?: inheritedPkg
+            val cls = node.className?.toString().orEmpty()
+            val supportsSetText = runCatching {
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+            }.getOrDefault(false)
+            if (!node.isPassword && (node.isEditable || cls.contains("EditText", ignoreCase = true) || supportsSetText) && nodePkg == WECHAT_PACKAGE) {
+                val r = vr
+                val ny1 = if (screenH > 0) r.top * 1000 / screenH else 0
+                if (ny1 in 550..990 && r.width() > 0) {
+                    val t = node.text?.toString().orEmpty()
+                    val isHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+                    val hintStr = node.hintText?.toString().orEmpty()
+                    found.add(if (isHint || (t.isNotEmpty() && t == hintStr)) "" else t)
+                }
+            }
+            val cnt = node.childCount
+            for (i in 0 until cnt) {
+                val c = node.getChild(i) ?: continue
+                try {
+                    visit(c, depth + 1, nodePkg)
+                } finally {
+                    @Suppress("DEPRECATION")
+                    runCatching { c.recycle() }
+                }
+            }
+        }
+        try {
+            if (collected.appWindows.size == 1) {
+                val pkg = runCatching { collected.appWindows.single().root.packageName?.toString() }.getOrNull().orEmpty()
+                visit(collected.appWindows.single().root, 0, pkg)
+            }
+        } finally {
+            for (win in collected.appWindows) {
+                @Suppress("DEPRECATION")
+                runCatching { win.root.recycle() }
+            }
+        }
+        return if (found.size == 1) found[0] else null
+    }
+
+    /**
+     * Searches primary WeChat popup/dialog windows (type WINDOW/TYPE_APPLICATION overlays owned by
+     * com.tencent.mm) for a clickable "粘贴"/"Paste" label. Safe only when primary WeChat main window
+     * is focused and no clone/unknown app window is visible. Returns norm center (x, y) or null.
+     */
+    fun findPasteMenuInWeChatWindows(): Pair<Int, Int>? {
+        val (screenW, screenH) = getScreenSize()
+        val winList = runCatching { windows }.getOrNull().orEmpty()
+        var pastePos: Pair<Int, Int>? = null
+        var mainWechatFocused = false
+        for (w in winList) {
+            if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+            val r = runCatching { w.root }.getOrNull() ?: continue
+            try {
+                val pkg = r.packageName?.toString().orEmpty()
+                if (WeChatInAppAccountDetector.isWeChatPackage(pkg) && w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.isFocused) {
+                    mainWechatFocused = true
+                }
+                if (!WeChatInAppAccountDetector.isWeChatPackage(pkg)) continue
+                if (WeChatInAppAccountDetector.hasCloneTitleMarker(w.title?.toString().orEmpty())) continue
+                val labels = ArrayList<AccessibilityNodeInfo>()
+                fun visit(n: AccessibilityNodeInfo, depth: Int) {
+                    if (depth > 30 || labels.isNotEmpty()) return
+                    val txt = n.text?.toString()?.replace(" ", "")?.trim().orEmpty()
+                    val desc = n.contentDescription?.toString()?.replace(" ", "")?.trim().orEmpty()
+                    val matched = ((txt.contains("粘贴") || desc.contains("粘贴")) &&
+                        !txt.contains("粘贴为") && !txt.contains("粘贴到")) ||
+                        txt.equals("Paste", ignoreCase = true) || desc.equals("Paste", ignoreCase = true)
+                    if (matched) {
+                        labels.add(n)
+                        return
+                    }
+                    val cnt = n.childCount
+                    for (i in 0 until cnt) {
+                        val c = n.getChild(i) ?: continue
+                        try {
+                            visit(c, depth + 1)
+                        } finally {
+                            @Suppress("DEPRECATION")
+                            runCatching { c.recycle() }
+                        }
+                    }
+                }
+                visit(r, 0)
+                if (labels.isNotEmpty() && pastePos == null) {
+                    val target = labels[0]
+                    val rr = Rect()
+                    target.getBoundsInScreen(rr)
+                    val cx = ((rr.left + rr.right) / 2).coerceIn(0, screenW)
+                    val cy = ((rr.top + rr.bottom) / 2).coerceIn(0, screenH)
+                    if (rr.width() > 0 && rr.height() > 0) {
+                        pastePos = (cx * 1000 / screenW) to (cy * 1000 / screenH)
+                        android.util.Log.i("TouchLink", "[OCR_SEND] found 粘贴 via a11y window bounds=$rr pos=$pastePos")
+                    }
+                }
+                for (l in labels) @Suppress("DEPRECATION") runCatching { l.recycle() }
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { r.recycle() }
+            }
+        }
+        return if (mainWechatFocused) pastePos else null
+    }
+
+    /**
+     * Performs ACTION_PASTE directly on the single bottom chat EditText of primary WeChat.
+     * Runs inside WeChat's own view so clipboard read permission is governed by WeChat focus.
+     */
+    fun pasteClipboardToBottomChatInput(): Boolean {
+        val (screenW, screenH) = getScreenSize()
+        val collected = collectInteractiveWindows(screenW, screenH)
+        val targets = ArrayList<AccessibilityNodeInfo>()
+        val vr = Rect()
+        fun visit(node: AccessibilityNodeInfo, depth: Int, inheritedPkg: String) {
+            if (depth > 45) return
+            node.getBoundsInScreen(vr)
+            val ownHasArea = vr.width() > 0 && vr.height() > 0
+            val mayDescend = !ownHasArea || (vr.bottom >= screenH * 0.55f && vr.top <= screenH * 0.995f) || depth <= 2
+            if (!mayDescend) return
+            val nodePkg = node.packageName?.toString()?.takeIf { it.isNotBlank() } ?: inheritedPkg
+            val cls = node.className?.toString().orEmpty()
+            val supportsPaste = runCatching {
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_PASTE }
+            }.getOrDefault(false)
+            val supportsSetText = runCatching {
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+            }.getOrDefault(false)
+            if (!node.isPassword && (node.isEditable || cls.contains("EditText", ignoreCase = true) || supportsPaste || supportsSetText) && nodePkg == WECHAT_PACKAGE) {
+                val r = vr
+                val ny1 = if (screenH > 0) r.top * 1000 / screenH else 0
+                if (ny1 >= 550 && ny1 <= 990 && r.width() > screenW * 0.25) {
+                    targets.add(AccessibilityNodeInfo.obtain(node))
+                }
+            }
+            val cnt = node.childCount
+            for (i in 0 until cnt) {
+                val c = node.getChild(i) ?: continue
+                try {
+                    visit(c, depth + 1, nodePkg)
+                } finally {
+                    @Suppress("DEPRECATION")
+                    runCatching { c.recycle() }
+                }
+            }
+        }
+        try {
+            if (collected.appWindows.size != 1) return false
+            val pkg = runCatching { collected.appWindows.single().root.packageName?.toString() }.getOrNull().orEmpty()
+            visit(collected.appWindows.single().root, 0, pkg)
+            if (targets.size != 1) return false
+            val t = targets[0]
+            val ok = t.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            android.util.Log.i("TouchLink", "[OCR_SEND] bottom ACTION_PASTE ok=$ok")
+            return ok
+        } finally {
+            for (t in targets) @Suppress("DEPRECATION") runCatching { t.recycle() }
+            for (win in collected.appWindows) {
+                @Suppress("DEPRECATION")
+                runCatching { win.root.recycle() }
+            }
+        }
     }
 
     suspend fun dispatchNormPinch(
@@ -3664,6 +4307,256 @@ class AgentAccessibilityService : AccessibilityService() {
                     cont.resume(ScreenshotCaptureResult(null, "a11y", blocked = false))
                 }
             }
+        }
+    }
+
+    /**
+     * Captures the full display via AccessibilityService.takeScreenshot for locating WeChat's own
+     * paste context menu (which is rendered in a child PopupWindow window, invisible to single-window
+     * windowId screenshots). Security invariants preserved:
+     * - screen unlocked and interactive
+     * - guard engine still reports PRIMARY_VERIFIED and allowed
+     * - current foreground app package is still com.tencent.mm (no other app in front)
+     * - IME keyboard not visible
+     * - no unexpected non-WeChat overlay occluding the screen
+     * WeChat's own small PopupWindow is allowed during this narrow lookup.
+     */
+    internal suspend fun capturePrimaryDisplayForPasteMenu(overlayGate: CaptureOverlayGate?): Bitmap? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        suspend fun preOk(): Boolean {
+            if (!isDeviceInteractiveAndUnlocked()) return false
+            val guard = evaluateLiveGuardForCapture()
+            if (!guard.allowed || guard.source != WeChatWindowSource.PRIMARY_VERIFIED) return false
+            val pkg = _currentPackage.value.trim()
+            if (!WeChatInAppAccountDetector.isWeChatPackage(pkg)) return false
+            val (sw, sh) = getScreenSize()
+            // Ignore IME window in overlay scan (we intentionally open keyboard before long-press).
+            val winList = runCatching { windows }.getOrNull().orEmpty()
+            for (w in winList) {
+                if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    val rr = Rect()
+                    w.getBoundsInScreen(rr)
+                    if (rr.width() <= 0 || rr.height() <= 0) continue
+                    val r = runCatching { w.root }.getOrNull()
+                    val rPkg = r?.packageName?.toString()?.trim().orEmpty()
+                    runCatching { r?.recycle() }
+                    if (rPkg == OWN_PACKAGE || rPkg == "com.android.systemui") continue
+                    if (WeChatInAppAccountDetector.isWeChatPackage(rPkg)) continue
+                    if (rPkg.isNotEmpty()) return false
+                }
+            }
+            if (hasUnexpectedOverlayForOcrReconcile(sw, sh)) {
+                // hasUnexpectedOverlayForOcrReconcile ignores IME already, so any hit here is non-IME.
+                return false
+            }
+            val metas = getVisibleAppWindowMetas()
+            if (metas.any { m ->
+                    m.osWindowUserMatchPrimary == false ||
+                    (WeChatInAppAccountDetector.hasCloneTitleMarker(m.windowTitle) &&
+                        (m.pkg.isBlank() || WeChatInAppAccountDetector.isWeChatPackage(m.pkg)))
+                }) return false
+            return true
+        }
+        val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
+        if (elapsed in 0..1080L) delay(1080L - elapsed)
+        if (!preOk()) return null
+        lastScreenshotTimeMs = System.currentTimeMillis()
+        val bmp = withTimeoutOrNull(5_000L) {
+            suspendCancellableCoroutine<Bitmap?> { cont ->
+                runCatching {
+                    takeScreenshot(
+                        Display.DEFAULT_DISPLAY,
+                        screenshotExecutor,
+                        object : TakeScreenshotCallback {
+                            override fun onSuccess(screenshot: ScreenshotResult) {
+                                lastScreenshotTimeMs = System.currentTimeMillis()
+                                var hw: Bitmap? = null
+                                var soft: Bitmap? = null
+                                try {
+                                    hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                                    runCatching { screenshot.hardwareBuffer.close() }
+                                    if (hw != null) {
+                                        soft = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                    }
+                                } catch (_: Throwable) {
+                                    soft = null
+                                } finally {
+                                    runCatching { hw?.recycle() }
+                                }
+                                if (cont.isActive) cont.resume(soft) {}
+                            }
+                            override fun onFailure(errorCode: Int) {
+                                lastScreenshotTimeMs = System.currentTimeMillis()
+                                if (cont.isActive) cont.resume(null) {}
+                            }
+                        },
+                    )
+                }.onFailure {
+                    if (cont.isActive) cont.resume(null) {}
+                }
+            }
+        }
+        if (bmp == null) return null
+        if (!preOk()) {
+            runCatching { bmp.recycle() }
+            return null
+        }
+        return bmp
+    }
+
+    inner class TouchLinkEditorInputMethod(service: AccessibilityService) : InputMethod(service) {
+        @Volatile
+        var generation: Long = 0L
+            private set
+
+        override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
+            super.onStartInput(attribute, restarting)
+            generation += 1
+            android.util.Log.i(
+                "TouchLink",
+                "[A11Y_IME] onStartInput pkg=${attribute?.packageName} restarting=$restarting gen=$generation",
+            )
+        }
+
+        override fun onFinishInput() {
+            super.onFinishInput()
+            generation += 1
+            android.util.Log.i("TouchLink", "[A11Y_IME] onFinishInput gen=$generation")
+        }
+    }
+
+    private val touchLinkImeSession = TouchLinkEditorInputMethod(this)
+
+    override fun onCreateInputMethod(): InputMethod {
+        android.util.Log.i("TouchLink", "[A11Y_IME] onCreateInputMethod called by framework")
+        return touchLinkImeSession
+    }
+
+    /**
+     * Commits [text] directly into the currently focused editor through Android 13+ accessibility
+     * InputMethod pipe (FLAG_INPUT_METHOD_EDITOR). Does not replace the on-screen keyboard.
+     * Verifies via getSurroundingText when editor provides it.
+     */
+    suspend fun readFocusedLeftOfCaret(): String? = withContext(Dispatchers.Main) {
+        if (Build.VERSION.SDK_INT < 33) return@withContext null
+        val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext null
+        if (!im.currentInputStarted) return@withContext null
+        val conn = im.currentInputConnection ?: return@withContext null
+        return@withContext try {
+            val st = conn.getSurroundingText(1024, 256, 0) ?: return@withContext null
+            val t = st.text?.toString() ?: return@withContext null
+            val s = st.selectionStart.coerceIn(0, t.length)
+            t.substring(0, s)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    suspend fun clearFocusedInputAndVerify(): Boolean = withContext(Dispatchers.Main) {
+        if (Build.VERSION.SDK_INT < 33) return@withContext false
+        val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext false
+        if (!im.currentInputStarted) return@withContext false
+        val conn = im.currentInputConnection ?: return@withContext false
+        val pkg = im.currentInputEditorInfo?.packageName
+        if (!pkg.isNullOrBlank() && pkg != WECHAT_PACKAGE) return@withContext false
+        return@withContext try {
+            val before = conn.getSurroundingText(4096, 4096, 0)
+            val beforeText = before?.text?.toString().orEmpty()
+            val beforeLen = beforeText.length
+            if (beforeLen == 0) {
+                true
+            } else {
+                runCatching { conn.performContextMenuAction(android.R.id.selectAll) }
+                delay(120L)
+                conn.commitText("", 1, null)
+                delay(200L)
+                runCatching { conn.deleteSurroundingText(4096, 4096) }
+                conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MOVE_HOME))
+                conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MOVE_HOME))
+                val delTimes = beforeLen.coerceIn(64, 400)
+                repeat(delTimes) {
+                    conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_FORWARD_DEL))
+                    conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_FORWARD_DEL))
+                    conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DEL))
+                    conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DEL))
+                }
+                delay(350L)
+                val after = conn.getSurroundingText(4096, 4096, 0)
+                val afterTxt = after?.text?.toString().orEmpty()
+                val isEmptyOrHint = afterTxt.isEmpty() || afterTxt.trim() in setOf("可按住转文字", "按住转文字")
+                android.util.Log.i("TouchLink", "[A11Y_IME] clearFocusedInput beforeLen=" + beforeLen + " afterLen=" + afterTxt.length + " ok=" + isEmptyOrHint)
+                isEmptyOrHint
+            }
+        } catch (t: Throwable) {
+            android.util.Log.w("TouchLink", "[A11Y_IME] clearFocusedInput failed: ${t.message}")
+            false
+        }
+    }
+
+    suspend fun commitTextToFocusedInput(text: String, clearExisting: Boolean = false): JSONObject = withContext(Dispatchers.Main) {
+        val res = JSONObject()
+        if (Build.VERSION.SDK_INT < 33) {
+            return@withContext res.put("ok", false).put("reason", "api_below_33")
+        }
+        val im = inputMethod as? TouchLinkEditorInputMethod
+        if (im == null) {
+            return@withContext res.put("ok", false).put("reason", "input_method_null")
+        }
+        val conn = im.currentInputConnection
+        val started = im.currentInputStarted
+        val pkg = im.currentInputEditorInfo?.packageName
+        android.util.Log.i(
+            "TouchLink",
+            "[A11Y_IME] commitTextToFocusedInput started=$started pkg=$pkg connNull=${conn == null} textLen=${text.length}",
+        )
+        if (!started || conn == null) {
+            return@withContext res.put("ok", false).put("reason", "input_not_started").put("started", started).put("pkg", pkg ?: "")
+        }
+        if (pkg != null && pkg.isNotBlank() && pkg != WECHAT_PACKAGE) {
+            return@withContext res.put("ok", false).put("reason", "focused_pkg_not_wechat").put("pkg", pkg)
+        }
+        try {
+            val before = try { conn.getSurroundingText(512, 128, 0) } catch (_: Throwable) { null }
+            if (clearExisting) {
+                // Best-effort select-all replacement via setSelection on full length if known.
+                val st = before?.selectionStart ?: -1
+                val en = before?.selectionEnd ?: -1
+                val off = before?.offset ?: 0
+                if (st >= 0 && off >= 0) {
+                    val docEndGuess = off + (before?.text?.length ?: 0)
+                    if (st == 0 || before?.text?.isNotEmpty() == true) {
+                        conn.setSelection(0, maxOf(docEndGuess, 512))
+                    }
+                }
+            }
+            val genBefore = im.generation
+            conn.commitText(text, 1, null)
+            delay(350L)
+            val after = try { conn.getSurroundingText(1024, 256, 0) } catch (_: Throwable) { null }
+            val afterText = after?.text?.toString()
+            val afterSelStart = after?.selectionStart ?: -1
+            val verified = if (afterText != null && afterSelStart >= 0 && afterSelStart <= afterText.length) {
+                // Cursor sits right after the committed text when append succeeded.
+                val left = afterText.substring(0, afterSelStart)
+                left.endsWith(text)
+            } else {
+                false
+            }
+            android.util.Log.i(
+                "TouchLink",
+                "[A11Y_IME] commit result: genChanged=${im.generation != genBefore} verifiedBySurrounding=$verified afterText=${afterText?.take(120)} selStart=$afterSelStart",
+            )
+            return@withContext res
+                .put("ok", true)
+                .put("committed", true)
+                .put("verifiedBySurrounding", verified)
+                .put("surroundingText", afterText ?: "")
+                .put("selectionStart", afterSelStart)
+                .put("pkg", pkg ?: "")
+        } catch (t: Throwable) {
+            android.util.Log.w("TouchLink", "[A11Y_IME] commitText failed: ${t.message}")
+            return@withContext res.put("ok", false).put("reason", "exception:" + (t.message ?: t.javaClass.simpleName))
         }
     }
 

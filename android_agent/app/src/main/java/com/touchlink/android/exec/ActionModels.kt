@@ -17,6 +17,7 @@ import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.capture.ScreenCaptureManager
 import com.touchlink.android.overlay.CaptureOverlayGate
 import com.touchlink.android.wechat.GuardDecision
+import com.touchlink.android.wechat.OBSERVE_PURPOSE_VERIFIED_SEND_CHAT
 import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
 import com.touchlink.android.wechat.UnreadReconcileBindingEpoch
 import com.touchlink.android.wechat.VerifiedContactSession
@@ -28,6 +29,7 @@ import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatReconcileOcrHomeList
 import com.touchlink.android.wechat.WeChatSlot
+import com.touchlink.android.wechat.WeChatVerifiedSendOcr
 import com.touchlink.android.wechat.WeChatWindowSource
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1111,8 +1113,13 @@ class ObservationCollector internal constructor(
             rawEnvelope = envelope,
             rawScreenshotB64 = finalB64,
         )
+        val needsHomeListCorroboration =
+            (annotated.envelope.optJSONArray("nodes")?.length() ?: 0) == 0 ||
+                !WeChatReconcileOcrHomeList.hasBottomHomeTabNodes(annotated.envelope.optJSONArray("nodes"))
         if (isUnreadReconcile && includeTree && !includeScreenshot &&
-            (annotated.envelope.optJSONArray("nodes")?.length() ?: 0) == 0
+            needsHomeListCorroboration &&
+            guardDecision.allowed &&
+            guardDecision.source == WeChatWindowSource.PRIMARY_VERIFIED
         ) {
             val ocrNodes = try {
                 val svc = AgentAccessibilityService.instance
@@ -1159,8 +1166,43 @@ class ObservationCollector internal constructor(
             } catch (t: Throwable) {
                 null
             }
-            if (ocrNodes != null && ocrNodes.length() > 0) {
-                WeChatReconcileOcrHomeList.annotateEnvelopeIfNeeded(annotated.envelope, ocrNodes)
+            if (ocrNodes != null && ocrNodes.isNotEmpty()) {
+                // Ensure envelope still matches guard proof before replacing partial/non-home nodes
+                val recheck = engine.checkScreenshotAllowed()
+                if (recheck.allowed && recheck.source == WeChatWindowSource.PRIMARY_VERIFIED &&
+                    recheck.observedWechatId.trim() == guardDecision.observedWechatId.trim()
+                ) {
+                    WeChatReconcileOcrHomeList.annotateEnvelopeIfNeeded(annotated.envelope, ocrNodes)
+                    android.util.Log.i("TouchLink", "[OCR_REC] annotated ${ocrNodes.size} structural landmark nodes")
+                }
+            }
+        }
+        if (cleanPurpose == OBSERVE_PURPOSE_VERIFIED_SEND_CHAT && includeTree && !includeScreenshot &&
+            guardDecision.allowed && guardDecision.source == WeChatWindowSource.PRIMARY_VERIFIED
+        ) {
+            val svc = AgentAccessibilityService.instance
+            if (svc != null) {
+                val singleWin = svc.getVisibleAppWindowMetas().singleOrNull { it.pkg == WECHAT_PACKAGE }
+                val winId = singleWin?.windowId ?: bridge.currentActiveWindowId()
+                val contact = engine.getActiveVerifiedContact(System.currentTimeMillis())
+                if (contact != null) {
+                    val ok = try {
+                        WeChatVerifiedSendOcr.captureAndBuildEnvelope(
+                            svc = svc,
+                            overlayGate = overlayGate,
+                            envelope = annotated.envelope,
+                            guardDecision = guardDecision,
+                            expectedWindowId = winId,
+                            contact = contact,
+                        )
+                    } catch (t: Throwable) {
+                        android.util.Log.w("TouchLink", "verified send OCR snapshot error: ${t::class.simpleName} ${t.message}")
+                        false
+                    }
+                    if (!ok) {
+                        android.util.Log.w("TouchLink", "[OCR_SEND] verified_send_chat snapshot did not pass OCR verification")
+                    }
+                }
             }
         }
         val envNodes = annotated.envelope.optJSONArray("nodes")?.length() ?: 0

@@ -114,35 +114,30 @@ class WeChatReconcileOcrHomeListTest {
         val arr = runResolve()
         assertNotNull(arr)
         val nodes = arr!!
-        assertEquals(5, nodes.length())
-        val texts = (0 until nodes.length()).map { nodes.getJSONObject(it).getString("text") }
+        assertEquals(5, nodes.size)
+        val texts = nodes.map { it.text }
         assertEquals(listOf("微信", "微信", "通讯录", "发现", "我"), texts)
-        for (i in 0 until nodes.length()) {
-            val o = nodes.getJSONObject(i)
-            assertFalse(o.optBoolean("selected", false))
-            val flags = o.optJSONArray("flags")
-            if (flags != null) {
-                for (j in 0 until flags.length()) assertFalse(flags.getString(j).contains("selected", true))
-            }
-            assertFalse("${o.getString("text")} ${o.getString("desc")}".contains("未读"))
-            val b = o.getJSONArray("bounds")
-            assertEquals(4, b.length())
-            assertTrue(b.getInt(2) > b.getInt(0))
-            assertTrue(b.getInt(3) > b.getInt(1))
+        for (n in nodes) {
+            assertFalse(n.flags.any { it.contains("selected", true) })
+            assertFalse("${n.text} ${n.desc}".contains("未读"))
+            assertEquals(4, n.bounds.size)
+            assertTrue(n.bounds[2] > n.bounds[0])
+            assertTrue(n.bounds[3] > n.bounds[1])
+            assertTrue(n.bounds[3] <= 1000)
         }
-        val bottomTopPx = nodes.getJSONObject(1).getJSONArray("bounds").getInt(1)
-        assertTrue(bottomTopPx > 2100)
+        assertTrue(nodes[1].bounds[1] in 880..1000)
+        assertTrue(WeChatReconcileOcrHomeList.hasBottomHomeTabNodes(JSONObject().apply { WeChatReconcileOcrHomeList.annotateEnvelopeIfNeeded(this, nodes) }.getJSONArray("nodes")))
     }
 
     @Test
     fun `header with unread count and split header suffix are both accepted without unread labels`() = runBlocking {
         val withCount = runResolve(topBlocks = listOf(block("微信(12)", 38, 52, 250, 92)))
         assertNotNull(withCount)
-        assertTrue(withCount!!.getJSONObject(0).getString("text").startsWith("微信"))
+        assertTrue(withCount!![0].text.startsWith("微信"))
 
         val split = runResolve(topBlocks = listOf(block("微信", 38, 52, 175, 92), block("(3)", 182, 54, 250, 90)))
         assertNotNull(split)
-        assertEquals(5, split!!.length())
+        assertEquals(5, split!!.size)
     }
 
     @Test
@@ -222,10 +217,88 @@ class WeChatReconcileOcrHomeListTest {
             .put("node_count", 0)
         val nodes = ok!!
         WeChatReconcileOcrHomeList.annotateEnvelopeIfNeeded(env, nodes)
-        assertEquals(nodes.length(), env.getInt("node_count"))
-        assertEquals(nodes.length(), env.getJSONArray("nodes").length())
+        assertEquals(nodes.size, env.getInt("node_count"))
+        assertEquals(nodes.size, env.getJSONArray("nodes").length())
         assertEquals("neomei", env.getString("logged_in_wechat_id"))
         assertEquals("primary_verified", env.getString("wechat_window_source"))
         assertTrue(env.isNull("screenshot_b64"))
+    }
+
+    @Test
+    fun `accepts adjacent fragment split for Faxi`() {
+        val bottom = listOf(
+            block("微信", 96, 957, 152, 970),
+            block("通讯录", 327, 957, 423, 970),
+            block("发", 597, 957, 622, 970, conf = 0.82f),
+            OcrLineBlock("现", intArrayOf(625, 958, 650, 970), confidence = 0.664f, secondaryText = "现", secondaryConfidence = 0.91f),
+            block("我", 861, 957, 887, 970, conf = 0.88f),
+        )
+        val (ok, nodes) = WeChatReconcileOcrHomeList.matchHomeListNodes(
+            fullWidthPx = 1080,
+            fullHeightPx = 2376,
+            topOcrBlocks = listOf(block("微信(5)", 430, 68, 566, 89, conf = 0.85f)),
+            bottomOcrBlocks = bottom,
+            bottomPixelReader = ::bottomReaderWithGreenTab0,
+        )
+        assertTrue(ok)
+        assertEquals(5, nodes.size)
+        assertEquals("发现", nodes[3].text)
+    }
+
+    @Test
+    fun `accepts low mlkit confidence corroborated by high secondary confidence`() {
+        val top = OcrLineBlock(
+            text = "微信(5)",
+            boundsNorm = intArrayOf(430, 68, 566, 89),
+            confidence = 0.629f,
+            secondaryText = "微信(5)",
+            secondaryConfidence = 0.94f,
+        )
+        val bottom = listOf(
+            block("微信", 96, 957, 152, 970, conf = 0.76f),
+            OcrLineBlock("LO", intArrayOf(330, 957, 350, 970), confidence = 0.52f, secondaryText = "通讯录", secondaryConfidence = 0.92f),
+            block("发", 597, 957, 622, 970, conf = 0.82f),
+            OcrLineBlock("x", intArrayOf(625, 958, 650, 970), confidence = 0.4f, secondaryText = "现", secondaryConfidence = 0.91f),
+            block("我", 861, 957, 887, 970, conf = 0.88f),
+        )
+        val (ok, nodes) = WeChatReconcileOcrHomeList.matchHomeListNodes(
+            fullWidthPx = 1080,
+            fullHeightPx = 2376,
+            topOcrBlocks = listOf(top),
+            bottomOcrBlocks = bottom,
+            bottomPixelReader = ::bottomReaderWithGreenTab0,
+        )
+        assertTrue(ok)
+        assertEquals(5, nodes.size)
+        assertEquals("通讯录", nodes[2].text)
+    }
+
+    @Test
+    fun `still rejects wrong slot position even if text matches`() {
+        val bottom = listOf(
+            block("微信", 96, 957, 152, 970),
+            block("通讯录", 580, 948, 670, 982),
+            block("发现", 327, 957, 423, 970),
+            block("我", 861, 957, 887, 970),
+        )
+        val (ok, _) = WeChatReconcileOcrHomeList.matchHomeListNodes(
+            fullWidthPx = 1080,
+            fullHeightPx = 2376,
+            topOcrBlocks = listOf(block("微信(5)", 430, 68, 566, 89)),
+            bottomOcrBlocks = bottom,
+            bottomPixelReader = ::bottomReaderWithGreenTab0,
+        )
+        assertFalse(ok)
+    }
+
+    @Test
+    fun `hasBottomHomeTabNodes detects missing tab and accepts complete bottom bar`() {
+        val full = bottomTabs().mapIndexed { i, b ->
+            org.json.JSONObject().put("text", b.text).put("bounds", org.json.JSONArray().apply { b.boundsNorm.forEach { v -> put(v) } })
+        }
+        val arr = org.json.JSONArray()
+        full.forEach { arr.put(it) }
+        assertTrue(WeChatReconcileOcrHomeList.hasBottomHomeTabNodes(arr))
+        assertFalse(WeChatReconcileOcrHomeList.hasBottomHomeTabNodes(org.json.JSONArray().put(full[0])))
     }
 }

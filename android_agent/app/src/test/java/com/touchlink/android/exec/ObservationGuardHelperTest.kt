@@ -2240,6 +2240,68 @@ class ObservationGuardHelperTest {
         assertEquals(UnreadCacheRereadOutcome.REJECTED_IDENTITY_OR_GUARD, blockedRes.diag.outcome)
         assertFalse(blockedRes.selectedPass.guardDecision.allowed)
         assertEquals("CLONE_WINDOW_FORBIDDEN", blockedRes.selectedPass.guardDecision.errorCode)
+
+        // 5) Stale zero-child root with UNKNOWN source + WECHAT_SOURCE_UNKNOWN: allow clearCachedSubtree reread,
+        // but only adopt when pass2 proves PRIMARY_VERIFIED with the bound primaryWechatId from bindingEpoch.
+        val staleUnknownPass1 = makePass(
+            guardDecision = GuardDecision(
+                allowed = false,
+                errorCode = "WECHAT_SOURCE_UNKNOWN",
+                source = WeChatWindowSource.UNKNOWN,
+            ),
+        )
+        val staleOkRes = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+            purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+            includeTree = true,
+            includeScreenshot = false,
+            expectedBindingEpoch = epoch1,
+            pass1 = staleUnknownPass1,
+            apiLevel = 35,
+            clearSubtreeOnce = { true },
+            recollectOnce = {
+                makePass(
+                    rootToken = "root_recovered",
+                    snapshot = populatedSnap,
+                    rootZeroChildCount = 0,
+                )
+            },
+        )
+        assertTrue(staleOkRes.adopted)
+        assertEquals(populatedSnap, staleOkRes.selectedPass.snapshot)
+
+        // Must NOT reread stale UNKNOWN if osWindowUserMatchPrimary is not explicitly true
+        val staleWrongUser = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+            purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+            includeTree = true,
+            includeScreenshot = false,
+            expectedBindingEpoch = epoch1,
+            pass1 = staleUnknownPass1.copy(osWindowUserMatchPrimary = false),
+            apiLevel = 35,
+            clearSubtreeOnce = { error("must not clear for non-primary user") },
+            recollectOnce = { error("must not recollect for non-primary user") },
+        )
+        assertFalse(staleWrongUser.adopted)
+
+        // Must NOT adopt pass2 whose resolved WeChat id differs from bindingEpoch.primaryWechatId
+        val staleWrongId = AgentAccessibilityService.executeUnreadReconcileSubtreeRereadFlow(
+            purpose = OBSERVE_PURPOSE_UNREAD_RECONCILE,
+            includeTree = true,
+            includeScreenshot = false,
+            expectedBindingEpoch = epoch1,
+            pass1 = staleUnknownPass1,
+            apiLevel = 35,
+            clearSubtreeOnce = { true },
+            recollectOnce = {
+                makePass(
+                    rootToken = "root_wrong_id",
+                    snapshot = populatedSnap,
+                    rootZeroChildCount = 0,
+                    guardDecision = primaryAllowed.copy(observedWechatId = "wxid_attacker_other"),
+                )
+            },
+        )
+        assertFalse(staleWrongId.adopted)
+        assertEquals(UnreadCacheRereadOutcome.REJECTED_IDENTITY_OR_GUARD, staleWrongId.diag.outcome)
     }
 
     @Test
@@ -2690,7 +2752,12 @@ class ObservationGuardHelperTest {
                 assertEquals("请问这款还在吗", rpcNodes.getJSONObject(1).getString("text"))
                 assertNotNull("api=$api cache updated", cachedSnapshot)
                 assertEquals(2, cachedSnapshot!!.nodes.size)
-                assertEquals(0, AgentRuntime.logs.value.count { it.tag == "OBS_DIAG" })
+                assertEquals(
+                    0,
+                    AgentRuntime.logs.value.count {
+                        it.tag == "OBS_DIAG" && !it.message.startsWith("OBS_RPC purpose_reconcile=true")
+                    }
+                )
                 val cacheLogs = AgentRuntime.logs.value.filter { it.tag == "OBS_CACHE" }
                 assertEquals(1, cacheLogs.size)
                 assertTrue(cacheLogs[0].message.contains("skip=NOT_ZERO_CHILD"))

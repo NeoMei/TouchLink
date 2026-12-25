@@ -368,17 +368,23 @@ class A11yExecutor internal constructor(
                 bridge.performGlobalNamedAction("recents")
             }
             "enter", "search", "done" -> {
-                val node = bridge.findFocusedEditableNode()
-                    ?: bridge.findMatchingNode(NodeSelector(editableOnly = true)).first
-                if (node != null) {
-                    try {
-                        verifyGuard()?.let { return it }
-                        node.performImeEnter()
-                    } finally {
-                        node.recycle()
-                    }
-                } else {
+                // WeChat MMAccessibilityDelegateWrap intercepts performAccessibilityAction (including
+                // ACTION_IME_ENTER) and returns fake true. Never send ACTION_IME_ENTER blindly on WeChat.
+                if (bridge.currentPackage() == "com.tencent.mm") {
                     false
+                } else {
+                    val node = bridge.findFocusedEditableNode()
+                        ?: bridge.findMatchingNode(NodeSelector(editableOnly = true)).first
+                    if (node != null) {
+                        try {
+                            verifyGuard()?.let { return it }
+                            node.performImeEnter()
+                        } finally {
+                            node.recycle()
+                        }
+                    } else {
+                        false
+                    }
                 }
             }
             else -> false
@@ -461,14 +467,22 @@ class A11yExecutor internal constructor(
                 }
                 ok
             } else {
-                verifyGuard()?.let { return it }
-                var ok = node.performClickUpTree(targetAction)
-                if (!ok && touchPoint != null) {
-                    val dur = if (longClick) action.optLong("ms", 650L) else 55L
+                // Gesture-first even in OFF humanize mode: WeChat's performAccessibilityAction can
+                // return fake true without acting and records every ACTION_CLICK for telemetry.
+                if (touchPoint != null) {
+                    val dur = if (longClick) action.optLong("ms", 650L) else 80L
+                    val (sx, sy) = if (humanize != HumanizeMode.OFF) Humanizer.tapMicroSlipPx(humanize) else (0f to 0f)
                     verifyGuard()?.let { return it }
-                    ok = bridge.dispatchNormTap(touchPoint.first, touchPoint.second, dur)
+                    var ok = bridge.dispatchNormTap(touchPoint.first, touchPoint.second, dur, sx, sy)
+                    if (!ok) {
+                        verifyGuard()?.let { return it }
+                        ok = node.performClickUpTree(targetAction)
+                    }
+                    ok
+                } else {
+                    verifyGuard()?.let { return it }
+                    node.performClickUpTree(targetAction)
                 }
-                ok
             }
         } finally {
             node.recycle()

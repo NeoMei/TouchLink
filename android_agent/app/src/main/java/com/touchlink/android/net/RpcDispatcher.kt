@@ -13,6 +13,7 @@ import com.touchlink.android.exec.HybridActionRouter
 import com.touchlink.android.exec.ObservationCollector
 import com.touchlink.android.exec.formatObserveTreeDiagnostic
 import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
+import com.touchlink.android.wechat.OBSERVE_PURPOSE_VERIFIED_SEND_CHAT
 import com.touchlink.android.wechat.UnreadReconcileBindingEpoch
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatPrivateChatPreparer
@@ -340,6 +341,10 @@ class RpcDispatcher(
         val result = JSONObject().put("ok", true).put("observation", obs.envelope)
         if (BuildConfig.DEBUG && debugEnabled && includeTree) {
             val rpcCount = result.optJSONObject("observation")?.optJSONArray("nodes")?.length() ?: 0
+            if (purpose.trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE) {
+                val o = result.optJSONObject("observation")
+                AgentRuntime.log("OBS_DIAG", "OBS_RPC purpose_reconcile=true rpc_n=$rpcCount node_count=${o?.optInt("node_count")} pkg=${o?.optString("pkg")} src=${o?.optString("wechat_window_source")} wxid=${o?.optString("logged_in_wechat_id")}")
+            }
             val diag = resolveObserveRpcDiagnostic(
                 obs = obs,
                 includeTree = includeTree,
@@ -400,15 +405,31 @@ class RpcDispatcher(
         val res = router.execute(actionObj, policy)
         val out = res.toJson()
         if (returnObserve) {
-            val obs = observer.collect(
-                includeTree = true,
-                includeScreenshot = includeScreenshot,
-                screenshotQuality = quality,
-                maxNodes = maxNodes,
-                screenshotMaxDim = maxDim,
-                somOverlay = somOverlay,
-            )
-            out.put("observation", obs)
+            val explicitPurpose = params.optString("purpose", actionObj.optString("purpose", "")).trim()
+            val useVerifiedSendOcr = explicitPurpose == OBSERVE_PURPOSE_VERIFIED_SEND_CHAT ||
+                actionObj.optBoolean("require_verified_stable_contact", false)
+            if (useVerifiedSendOcr) {
+                val obs = observer.collectDetailedForPurpose(
+                    includeTree = true,
+                    includeScreenshot = includeScreenshot,
+                    screenshotQuality = quality,
+                    maxNodes = maxNodes,
+                    screenshotMaxDim = maxDim,
+                    somOverlay = somOverlay,
+                    purpose = OBSERVE_PURPOSE_VERIFIED_SEND_CHAT,
+                )
+                out.put("observation", obs.envelope)
+            } else {
+                val obs = observer.collect(
+                    includeTree = true,
+                    includeScreenshot = includeScreenshot,
+                    screenshotQuality = quality,
+                    maxNodes = maxNodes,
+                    screenshotMaxDim = maxDim,
+                    somOverlay = somOverlay,
+                )
+                out.put("observation", obs)
+            }
         }
         return out
     }
