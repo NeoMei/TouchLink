@@ -431,11 +431,17 @@ class WeChatPrivateChatPreparer internal constructor(
             return fail("CONTINUITY_VERIFICATION_ACTIVE")
         }
         val current = controller.engine.getActiveVerifiedContact(nowMs) ?: return fail("CONTACT_SESSION_EXPIRED")
-        if (current.serverVerificationId.isBlank() || current.isServerReceiptExpired(nowMs) ||
+        if (current.serverVerificationId.isBlank() ||
+            current.serverVerificationId != existing.serverVerificationId ||
+            current.isServerReceiptExpired(nowMs) ||
             !current.hasSufficientServerReceiptMargin(nowMs) ||
             current.stableContactId != req.stableContactId ||
             current.primaryWechatId != req.verifiedWechatId ||
-            current.role != req.role
+            current.role != req.role ||
+            current.subscriptionId != req.subscriptionId ||
+            current.bindingVersion != req.bindingVersion ||
+            current.windowId <= 0 ||
+            current.displayTitle.trim() != req.displayName.trim()
         ) {
             return fail("CONTROLLED_CHAT_REQUIRED")
         }
@@ -449,36 +455,75 @@ class WeChatPrivateChatPreparer internal constructor(
             return fail("WECHAT_SOURCE_UNKNOWN")
         }
         val winId = singleWin.windowId
-        if (winId <= 0) return fail("WECHAT_SOURCE_UNKNOWN")
+        if (winId <= 0 || current.windowId != winId) {
+            return fail("CONTROLLED_CHAT_REQUIRED")
+        }
 
-        // Ensure continuity before and during capture; do NOT start MediaProjection or touch tree.
+        val saved = current.copy()
         WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
-        controller.setPrepareFlowActive(true)
+        var outcome: ProfileRecheckOutcome = ProfileRecheckOutcome(false, reasonCode = "NOT_RUN")
+        var postStopCode: String? = null
         try {
-            val snap = WeChatVerifiedSendOcr.captureSingleWindowForPrepare(svc, winId, req.displayName)
-            checkIdentityAndStopFlags(req, startStopSeq)?.let { return fail(it) }
-            if (snap == null || !snap.ok || snap.inputGeometry == null) {
-                AgentRuntime.log("PREP", "OCR 复用会话核验未通过 reason=${snap?.reason ?: "no_capture"}")
-                return fail("TITLE_MISSING")
-            }
-            val after = controller.engine.getActiveVerifiedContact(System.currentTimeMillis())
-                ?: return fail("CONTACT_SESSION_EXPIRED")
-            if (after.serverVerificationId != current.serverVerificationId ||
-                after.stableContactId != req.stableContactId ||
-                after.primaryWechatId != req.verifiedWechatId
-            ) {
-                return fail("STABLE_CONTACT_MISMATCH")
-            }
-            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
-            AgentRuntime.log("PREP", "复用已核验 OCR 私聊凭证 role=${req.role.liveWire()} stable=${req.stableContactId}")
-            return PreparePrivateChatResult(
-                ok = true,
-                contactVerificationId = after.serverVerificationId,
+            controller.setPrepareFlowActive(true)
+            outcome = WeChatOcrProfileRecheck.verifySameNameContactByProfile(
+                svc = svc,
+                req = req,
+                saved = saved,
+                checkStop = { checkIdentityAndStopFlags(req, startStopSeq) },
             )
+            postStopCode = checkIdentityAndStopFlags(req, startStopSeq)
         } finally {
             controller.setPrepareFlowActive(false)
-            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+            WeChatIsolationController.engine.revokePrepareWindowTransition()
         }
+
+        if (postStopCode != null) {
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+            return fail(postStopCode)
+        }
+        val oc = outcome
+        if (!oc.ok || oc.windowId <= 0) {
+            val code = oc.reasonCode.orEmpty()
+            if (oc.hardIdentityMismatch == true ||
+                code.startsWith("RETURN_") ||
+                code.startsWith("ORIGIN_PRIVATE_CHAT_MISMATCH") ||
+                code == "WECHAT_FLAG_SECURE_BLOCKED"
+            ) {
+                controller.clearContactVerificationForPrepare()
+            }
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+            AgentRuntime.log("PREP", "OCR 资料页同名复核未通过 reason=" + code + " hard=" + (oc.hardIdentityMismatch == true))
+            return fail("CONTROLLED_CHAT_REQUIRED")
+        }
+
+        val restoreNow = System.currentTimeMillis()
+        val restored = controller.engine.restoreOcrContactSessionAfterProfileRecheck(
+            saved = saved,
+            windowId = oc.windowId,
+            nowMs = restoreNow,
+        ) && controller.engine.refreshOcrVerifiedSendContinuity(restoreNow)
+        val after = controller.engine.getActiveVerifiedContact(restoreNow)
+        if (!restored || after == null ||
+            after.serverVerificationId != saved.serverVerificationId ||
+            after.stableContactId != req.stableContactId ||
+            after.primaryWechatId != req.verifiedWechatId ||
+            after.windowId != oc.windowId ||
+            after.isServerReceiptExpired(restoreNow)
+        ) {
+            controller.clearContactVerificationForPrepare()
+            AgentRuntime.log("PREP", "OCR 资料页复核后联系人会话恢复失败，已清除联系人凭证")
+            return fail("CONTROLLED_CHAT_REQUIRED")
+        }
+
+        AgentRuntime.log(
+            "PREP",
+            "OCR 资料页同名复核通过，复用原服务端回执 role=" + req.role.liveWire() +
+                " stable=" + req.stableContactId + " win=" + oc.windowId,
+        )
+        return PreparePrivateChatResult(
+            ok = true,
+            contactVerificationId = saved.serverVerificationId,
+        )
     }
 
     private suspend fun executeSwitchAndVerify(

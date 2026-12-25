@@ -3498,20 +3498,30 @@ class AgentAccessibilityService : AccessibilityService() {
                     "[A11Y_SAFE_INPUT] commitText committed=$committed verifiedBySurrounding=$verifiedSurround reason=${imeRes.optString("reason", "")}",
                 )
                 if (committed) {
-                    // Never blind re-commit (would duplicate). Accept when node readback matches OR surrounding text proved insertion.
+                    // Never blind re-commit (would duplicate). Require EXACT node or surrounding text match (no prefix/contains).
                     val nodeText = target.text?.toString()?.trim().orEmpty()
                     val cleanTarget = text.trim()
                     val surround = imeRes.optString("surroundingText")
-                    val nodeMatches = nodeText == cleanTarget || (nodeText.isNotEmpty() && cleanTarget.isNotEmpty() && nodeText.contains(cleanTarget))
-                    val surroundMatches = verifiedSurround && cleanTarget.isNotEmpty() &&
-                        surround.contains(cleanTarget.take(minOf(8, cleanTarget.length)))
+                    val selStart = imeRes.optInt("selectionStart", -1)
+                    val nodeMatches = ImeCommitPolicy.nodeTextMatchesExact(nodeText, cleanTarget)
+                    val surroundMatches = ImeCommitPolicy.surroundingTextMatchesExact(
+                        surround,
+                        selStart,
+                        cleanTarget,
+                        verifiedSurround,
+                    )
                     val okIme = nodeMatches || surroundMatches
                     if (!okIme) {
                         WeChatIsolationController.programmaticSearchTracker.abortSetText()
                     }
                     okIme
-                } else {
-                    // IME session not started: single fallback via ACTION_SET_TEXT.
+                } else if (ImeCommitPolicy.shouldRetryImeCommit(
+                        commitInvoked = imeRes.optBoolean("commitInvoked", false),
+                        committed = committed,
+                        verifiedBySurrounding = verifiedSurround,
+                    ) && !imeRes.optBoolean("clearInvoked", false)
+                ) {
+                    // Only when commitText was NEVER invoked (e.g. input_not_started): single ACTION_SET_TEXT attempt.
                     if (!target.isFocused) {
                         target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                         kotlinx.coroutines.delay(200L)
@@ -3526,8 +3536,17 @@ class AgentAccessibilityService : AccessibilityService() {
                         false
                     } else {
                         kotlinx.coroutines.delay(250L)
-                        true
+                        val readBack = target.text?.toString()
+                        val okSet = ImeCommitPolicy.nodeTextMatchesExact(readBack, text)
+                        if (!okSet) {
+                            WeChatIsolationController.programmaticSearchTracker.abortSetText()
+                        }
+                        okSet
                     }
+                } else {
+                    // commitText was already invoked: state may contain partial/full text. Never write again.
+                    WeChatIsolationController.programmaticSearchTracker.abortSetText()
+                    false
                 }
             }
         } finally {
@@ -4321,90 +4340,6 @@ class AgentAccessibilityService : AccessibilityService() {
      * - no unexpected non-WeChat overlay occluding the screen
      * WeChat's own small PopupWindow is allowed during this narrow lookup.
      */
-    internal suspend fun capturePrimaryDisplayForPasteMenu(overlayGate: CaptureOverlayGate?): Bitmap? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        suspend fun preOk(): Boolean {
-            if (!isDeviceInteractiveAndUnlocked()) return false
-            val guard = evaluateLiveGuardForCapture()
-            if (!guard.allowed || guard.source != WeChatWindowSource.PRIMARY_VERIFIED) return false
-            val pkg = _currentPackage.value.trim()
-            if (!WeChatInAppAccountDetector.isWeChatPackage(pkg)) return false
-            val (sw, sh) = getScreenSize()
-            // Ignore IME window in overlay scan (we intentionally open keyboard before long-press).
-            val winList = runCatching { windows }.getOrNull().orEmpty()
-            for (w in winList) {
-                if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
-                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
-                    val rr = Rect()
-                    w.getBoundsInScreen(rr)
-                    if (rr.width() <= 0 || rr.height() <= 0) continue
-                    val r = runCatching { w.root }.getOrNull()
-                    val rPkg = r?.packageName?.toString()?.trim().orEmpty()
-                    runCatching { r?.recycle() }
-                    if (rPkg == OWN_PACKAGE || rPkg == "com.android.systemui") continue
-                    if (WeChatInAppAccountDetector.isWeChatPackage(rPkg)) continue
-                    if (rPkg.isNotEmpty()) return false
-                }
-            }
-            if (hasUnexpectedOverlayForOcrReconcile(sw, sh)) {
-                // hasUnexpectedOverlayForOcrReconcile ignores IME already, so any hit here is non-IME.
-                return false
-            }
-            val metas = getVisibleAppWindowMetas()
-            if (metas.any { m ->
-                    m.osWindowUserMatchPrimary == false ||
-                    (WeChatInAppAccountDetector.hasCloneTitleMarker(m.windowTitle) &&
-                        (m.pkg.isBlank() || WeChatInAppAccountDetector.isWeChatPackage(m.pkg)))
-                }) return false
-            return true
-        }
-        val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
-        if (elapsed in 0..1080L) delay(1080L - elapsed)
-        if (!preOk()) return null
-        lastScreenshotTimeMs = System.currentTimeMillis()
-        val bmp = withTimeoutOrNull(5_000L) {
-            suspendCancellableCoroutine<Bitmap?> { cont ->
-                runCatching {
-                    takeScreenshot(
-                        Display.DEFAULT_DISPLAY,
-                        screenshotExecutor,
-                        object : TakeScreenshotCallback {
-                            override fun onSuccess(screenshot: ScreenshotResult) {
-                                lastScreenshotTimeMs = System.currentTimeMillis()
-                                var hw: Bitmap? = null
-                                var soft: Bitmap? = null
-                                try {
-                                    hw = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
-                                    runCatching { screenshot.hardwareBuffer.close() }
-                                    if (hw != null) {
-                                        soft = hw.copy(Bitmap.Config.ARGB_8888, false)
-                                    }
-                                } catch (_: Throwable) {
-                                    soft = null
-                                } finally {
-                                    runCatching { hw?.recycle() }
-                                }
-                                if (cont.isActive) cont.resume(soft) {}
-                            }
-                            override fun onFailure(errorCode: Int) {
-                                lastScreenshotTimeMs = System.currentTimeMillis()
-                                if (cont.isActive) cont.resume(null) {}
-                            }
-                        },
-                    )
-                }.onFailure {
-                    if (cont.isActive) cont.resume(null) {}
-                }
-            }
-        }
-        if (bmp == null) return null
-        if (!preOk()) {
-            runCatching { bmp.recycle() }
-            return null
-        }
-        return bmp
-    }
-
     inner class TouchLinkEditorInputMethod(service: AccessibilityService) : InputMethod(service) {
         @Volatile
         var generation: Long = 0L
@@ -4433,24 +4368,36 @@ class AgentAccessibilityService : AccessibilityService() {
         return touchLinkImeSession
     }
 
+    private fun readFocusedSurroundingSliceOrNull(beforeLen: Int, afterLen: Int): ImeCommitPolicy.SurroundingSlice? {
+        if (Build.VERSION.SDK_INT < 33) return null
+        val im = inputMethod as? TouchLinkEditorInputMethod ?: return null
+        if (!im.currentInputStarted) return null
+        val conn = im.currentInputConnection ?: return null
+        return try {
+            val st = conn.getSurroundingText(beforeLen, afterLen, 0) ?: return null
+            ImeCommitPolicy.parseSurroundingSlice(st.text?.toString(), st.offset, st.selectionStart)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun sendImeKeyToFocusedInput(keyCode: Int) {
+        if (Build.VERSION.SDK_INT < 33) return
+        val im = inputMethod as? TouchLinkEditorInputMethod ?: return
+        val conn = im.currentInputConnection ?: return
+        runCatching { conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, keyCode)) }
+        runCatching { conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, keyCode)) }
+    }
+
     /**
      * Commits [text] directly into the currently focused editor through Android 13+ accessibility
      * InputMethod pipe (FLAG_INPUT_METHOD_EDITOR). Does not replace the on-screen keyboard.
      * Verifies via getSurroundingText when editor provides it.
      */
     suspend fun readFocusedLeftOfCaret(): String? = withContext(Dispatchers.Main) {
-        if (Build.VERSION.SDK_INT < 33) return@withContext null
-        val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext null
-        if (!im.currentInputStarted) return@withContext null
-        val conn = im.currentInputConnection ?: return@withContext null
-        return@withContext try {
-            val st = conn.getSurroundingText(1024, 256, 0) ?: return@withContext null
-            val t = st.text?.toString() ?: return@withContext null
-            val s = st.selectionStart.coerceIn(0, t.length)
-            t.substring(0, s)
-        } catch (_: Throwable) {
-            null
-        }
+        val slice = readFocusedSurroundingSliceOrNull(4096, 512) ?: return@withContext null
+        if (!ImeCommitPolicy.sliceCoversFullLeftOfCaret(slice)) return@withContext null
+        return@withContext slice.leftOfCaret
     }
 
     suspend fun clearFocusedInputAndVerify(): Boolean = withContext(Dispatchers.Main) {
@@ -4460,36 +4407,48 @@ class AgentAccessibilityService : AccessibilityService() {
         val conn = im.currentInputConnection ?: return@withContext false
         val pkg = im.currentInputEditorInfo?.packageName
         if (!pkg.isNullOrBlank() && pkg != WECHAT_PACKAGE) return@withContext false
+
+        fun sliceIsEmpty(s: ImeCommitPolicy.SurroundingSlice?): Boolean =
+            s != null && ImeCommitPolicy.sliceCoversFullLeftOfCaret(s, maxTrustedLength = 8192) &&
+                s.leftOfCaret.isEmpty() && s.rightOfCaret.isEmpty()
+
         return@withContext try {
-            val before = conn.getSurroundingText(4096, 4096, 0)
-            val beforeText = before?.text?.toString().orEmpty()
-            val beforeLen = beforeText.length
-            if (beforeLen == 0) {
-                true
-            } else {
-                runCatching { conn.performContextMenuAction(android.R.id.selectAll) }
-                delay(120L)
-                conn.commitText("", 1, null)
-                delay(200L)
-                runCatching { conn.deleteSurroundingText(4096, 4096) }
-                conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MOVE_HOME))
-                conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MOVE_HOME))
-                val delTimes = beforeLen.coerceIn(64, 400)
-                repeat(delTimes) {
-                    conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_FORWARD_DEL))
-                    conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_FORWARD_DEL))
-                    conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DEL))
-                    conn.sendKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DEL))
+            val beforeSlice = readFocusedSurroundingSliceOrNull(16384, 16384)
+            val beforeLeftLen = beforeSlice?.leftOfCaret?.length ?: 0
+            val beforeRightLen = beforeSlice?.rightOfCaret?.length ?: 0
+            if (!sliceIsEmpty(beforeSlice)) {
+                // 1) Delete exact surrounding character counts around cursor (works regardless of offset convention).
+                val delBefore = (if (beforeSlice != null) beforeLeftLen else 8192).coerceAtLeast(1).coerceAtMost(16384)
+                val delAfter = (if (beforeSlice != null) beforeRightLen else 8192).coerceAtLeast(1).coerceAtMost(16384)
+                runCatching { conn.deleteSurroundingText(delBefore, delAfter) }
+                delay(250L)
+
+                // 2) Verify; if still non-empty, move caret to HOME and delete forward via IME key events.
+                val mid = readFocusedSurroundingSliceOrNull(16384, 16384)
+                if (!sliceIsEmpty(mid)) {
+                    sendImeKeyToFocusedInput(android.view.KeyEvent.KEYCODE_MOVE_HOME)
+                    delay(120L)
+                    runCatching { conn.deleteSurroundingText(8192, 8192) }
+                    delay(200L)
+                    val remain = (readFocusedSurroundingSliceOrNull(16384, 16384)?.rightOfCaret?.length ?: 128)
+                        .coerceIn(1, 512)
+                    repeat(remain) { sendImeKeyToFocusedInput(android.view.KeyEvent.KEYCODE_FORWARD_DEL) }
+                    delay(350L)
                 }
-                delay(350L)
-                val after = conn.getSurroundingText(4096, 4096, 0)
-                val afterTxt = after?.text?.toString().orEmpty()
-                val isEmptyOrHint = afterTxt.isEmpty() || afterTxt.trim() in setOf("可按住转文字", "按住转文字")
-                android.util.Log.i("TouchLink", "[A11Y_IME] clearFocusedInput beforeLen=" + beforeLen + " afterLen=" + afterTxt.length + " ok=" + isEmptyOrHint)
-                isEmptyOrHint
             }
+            val after = readFocusedSurroundingSliceOrNull(16384, 16384)
+            val ok = sliceIsEmpty(after)
+            android.util.Log.i(
+                "TouchLink",
+                "[A11Y_IME] clearFocusedInput beforeLen=" + (beforeLeftLen + beforeRightLen) +
+                    " afterLen=" + (after?.let { it.leftOfCaret.length + it.rightOfCaret.length } ?: -1) +
+                    " ok=" + ok,
+            )
+            ok
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (t: Throwable) {
-            android.util.Log.w("TouchLink", "[A11Y_IME] clearFocusedInput failed: ${t.message}")
+            android.util.Log.w("TouchLink", "[A11Y_IME] clearFocusedInput failed: " + t.message)
             false
         }
     }
@@ -4516,47 +4475,61 @@ class AgentAccessibilityService : AccessibilityService() {
         if (pkg != null && pkg.isNotBlank() && pkg != WECHAT_PACKAGE) {
             return@withContext res.put("ok", false).put("reason", "focused_pkg_not_wechat").put("pkg", pkg)
         }
+        res.put("commitInvoked", false).put("committed", false).put("commitStateUnknown", false)
+            .put("clearInvoked", false).put("verifiedBySurrounding", false)
+        var commitInvoked = false
+        var clearInvoked = false
         try {
-            val before = try { conn.getSurroundingText(512, 128, 0) } catch (_: Throwable) { null }
             if (clearExisting) {
-                // Best-effort select-all replacement via setSelection on full length if known.
-                val st = before?.selectionStart ?: -1
-                val en = before?.selectionEnd ?: -1
-                val off = before?.offset ?: 0
-                if (st >= 0 && off >= 0) {
-                    val docEndGuess = off + (before?.text?.length ?: 0)
-                    if (st == 0 || before?.text?.isNotEmpty() == true) {
-                        conn.setSelection(0, maxOf(docEndGuess, 512))
-                    }
+                val pre = readFocusedSurroundingSliceOrNull(8192, 8192)
+                val preNonEmpty = pre != null && (pre.leftOfCaret.isNotEmpty() || pre.rightOfCaret.isNotEmpty())
+                if (preNonEmpty) {
+                    clearInvoked = true
+                    res.put("clearInvoked", true)
+                    clearFocusedInputAndVerify()
                 }
             }
             val genBefore = im.generation
+            commitInvoked = true
+            res.put("commitInvoked", true).put("committed", true).put("commitStateUnknown", true)
             conn.commitText(text, 1, null)
-            delay(350L)
-            val after = try { conn.getSurroundingText(1024, 256, 0) } catch (_: Throwable) { null }
-            val afterText = after?.text?.toString()
-            val afterSelStart = after?.selectionStart ?: -1
-            val verified = if (afterText != null && afterSelStart >= 0 && afterSelStart <= afterText.length) {
-                // Cursor sits right after the committed text when append succeeded.
-                val left = afterText.substring(0, afterSelStart)
-                left.endsWith(text)
-            } else {
-                false
-            }
+            delay(450L)
+            val slice = readFocusedSurroundingSliceOrNull(8192, 8192)
+            val verified = ImeCommitPolicy.isExactSurroundingMatch(slice, text)
+            val leftText = slice?.leftOfCaret
             android.util.Log.i(
                 "TouchLink",
-                "[A11Y_IME] commit result: genChanged=${im.generation != genBefore} verifiedBySurrounding=$verified afterText=${afterText?.take(120)} selStart=$afterSelStart",
+                "[A11Y_IME] commit result: genChanged=" + (im.generation != genBefore) +
+                    " verifiedBySurrounding=" + verified +
+                    " leftLen=" + (leftText?.length ?: -1) +
+                    " rightLen=" + (slice?.rightOfCaret?.length ?: -1) +
+                    " offset=" + (slice?.offset ?: -99) +
+                    " sliceLen=" + (slice?.text?.length ?: -1),
             )
             return@withContext res
                 .put("ok", true)
                 .put("committed", true)
+                .put("commitInvoked", commitInvoked)
+                .put("commitStateUnknown", !verified)
+                .put("clearInvoked", clearInvoked)
                 .put("verifiedBySurrounding", verified)
-                .put("surroundingText", afterText ?: "")
-                .put("selectionStart", afterSelStart)
+                .put("surroundingText", leftText ?: "")
+                .put("selectionStart", leftText?.length ?: -1)
                 .put("pkg", pkg ?: "")
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            res.put("ok", false).put("commitInvoked", commitInvoked)
+                .put("committed", commitInvoked || clearInvoked)
+                .put("commitStateUnknown", commitInvoked || clearInvoked)
+                .put("reason", "cancelled")
+            throw ce
         } catch (t: Throwable) {
             android.util.Log.w("TouchLink", "[A11Y_IME] commitText failed: ${t.message}")
-            return@withContext res.put("ok", false).put("reason", "exception:" + (t.message ?: t.javaClass.simpleName))
+            return@withContext res.put("ok", false)
+                .put("commitInvoked", commitInvoked)
+                .put("committed", commitInvoked || clearInvoked)
+                .put("commitStateUnknown", commitInvoked || clearInvoked)
+                .put("clearInvoked", clearInvoked)
+                .put("reason", "exception:" + (t.message ?: t.javaClass.simpleName))
         }
     }
 

@@ -294,7 +294,15 @@ class RpcDispatcher(
         val maxDim = params.optInt("screenshot_max_dim", 1440).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
         val maskPwd = params.optBoolean("mask_passwords", true)
-        val purpose = params.optString("purpose", "").trim()
+        val rawPurpose = params.optString("purpose", "").trim()
+        val purpose = if (rawPurpose.isEmpty() &&
+            (params.optBoolean("require_verified_stable_contact", false) ||
+                params.optString("expected_stable_contact_id", "").trim().isNotEmpty())
+        ) {
+            OBSERVE_PURPOSE_VERIFIED_SEND_CHAT
+        } else {
+            rawPurpose
+        }
         val preCaptureEpoch = if (includeTree && purpose == OBSERVE_PURPOSE_UNREAD_RECONCILE) {
             AgentRuntime.captureUnreadReconcileBindingEpoch()
         } else {

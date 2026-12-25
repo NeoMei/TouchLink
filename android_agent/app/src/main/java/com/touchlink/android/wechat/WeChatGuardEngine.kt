@@ -3605,6 +3605,13 @@ class WeChatGuardEngine(
         ) {
             return false
         }
+        if (sess.windowId > 0) {
+            val storedWinId = verifiedPrimaryWindowId ?: return false
+            val curWinId = currentWindowId
+            if (curWinId <= 0 || storedWinId <= 0 || storedWinId != curWinId || sess.windowId != curWinId) {
+                return false
+            }
+        }
         val hardCap = sess.effectiveServerExpiresAtMs()
         if (nowMs >= hardCap) {
             clearContactVerificationLocked()
@@ -4624,6 +4631,30 @@ class WeChatGuardEngine(
             transferAuthorizedPrimaryWindowLocked(effectiveWindowId)
             prepareWindowTransitionFromId = -1
         } else if (pkgChanged || winChanged || switchedScreen || !WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) {
+            val deferOcrPrepareWindowCheck = WeChatIsolationController.isPrepareFlowActive() &&
+                verifiedPrimaryByOcr &&
+                !pkgChanged &&
+                WeChatInAppAccountDetector.isWeChatPackage(cleanPkg) &&
+                !switchedScreen &&
+                !inAppAccountSwitched &&
+                currentSource != WeChatWindowSource.CLONE_B &&
+                currentSource != WeChatWindowSource.DUAL_APP_CHOOSER &&
+                effectiveWindowId > 0 &&
+                visibleWindows.size == 1 &&
+                singleWeChatWin?.osWindowUserMatchPrimary != false &&
+                !WeChatInAppAccountDetector.hasCloneTitleMarker(effectiveWindowTitle)
+            if (deferOcrPrepareWindowCheck) {
+                // Never implicitly bind an unconfirmed new window during profile recheck. Keep prior
+                // currentWindowId/proof intact so beforeShotCheck(expectedWindowId) fails closed until
+                // confirmAuthorizedProfileRecheckWindow() explicitly authorizes the chain transfer.
+                return@synchronized GuardDecision(
+                    allowed = false,
+                    errorCode = "WECHAT_WINDOW_TRANSITION_UNVERIFIED",
+                    reasonZh = "受控资料页复核期间出现待确认的窗口切换，已保留原主号核验绑定并拒绝本次未确认窗口事件",
+                    source = WeChatWindowSource.UNKNOWN,
+                    activeCloneSlot = WeChatSlot.PRIMARY.wire,
+                )
+            }
             prepareWindowTransitionFromId = -1
             lastObservedPrimaryImeOrEditable = false
             clearPrimaryVerificationLocked()
@@ -4852,6 +4883,25 @@ class WeChatGuardEngine(
             transferAuthorizedPrimaryWindowLocked(effectiveWindowId)
             prepareWindowTransitionFromId = -1
         } else if (pkgChanged || winChanged) {
+            val deferOcrPrepareWindowCheck = WeChatIsolationController.isPrepareFlowActive() &&
+                verifiedPrimaryByOcr &&
+                !pkgChanged &&
+                !isChooser &&
+                !inAppAccountSwitched &&
+                WeChatInAppAccountDetector.isWeChatPackage(cleanPkg) &&
+                effectiveWindowId > 0 &&
+                input.visibleWindows.size == 1 &&
+                effectiveOsMatch != false &&
+                !WeChatInAppAccountDetector.hasCloneTitleMarker(effectiveWindowTitle)
+            if (deferOcrPrepareWindowCheck) {
+                return@synchronized GuardDecision(
+                    allowed = false,
+                    errorCode = "WECHAT_WINDOW_TRANSITION_UNVERIFIED",
+                    reasonZh = "受控资料页复核期间出现待确认的窗口观察，已保留原主号核验绑定并拒绝本次未确认窗口事件",
+                    source = WeChatWindowSource.UNKNOWN,
+                    activeCloneSlot = WeChatSlot.PRIMARY.wire,
+                )
+            }
             prepareWindowTransitionFromId = -1
             lastObservedPrimaryImeOrEditable = false
             clearPrimaryVerificationLocked()
@@ -5056,7 +5106,10 @@ class WeChatGuardEngine(
 
         val hasReadableTree = WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)
         if (!hasReadableTree && effectiveOsMatch != true) {
-            if (!pkgChanged && !winChanged && input.visibleWindows.size <= 1 &&
+            val ocrWindowMatchesProof = effectiveWindowId > 0 &&
+                verifiedPrimaryWindowId == effectiveWindowId &&
+                (verifiedContactSession?.windowId?.let { it <= 0 || it == effectiveWindowId } ?: true)
+            if (!pkgChanged && !winChanged && ocrWindowMatchesProof && input.visibleWindows.size <= 1 &&
                 refreshOcrVerifiedSendContinuityLocked(input.nowMs)
             ) {
                 currentSource = WeChatWindowSource.PRIMARY_VERIFIED
@@ -5415,7 +5468,9 @@ class WeChatGuardEngine(
             val expectedStableId = action.optString("expected_stable_contact_id", "").trim()
             val requireVerifiedStable = action.optBoolean("require_verified_stable_contact", false) || expectedStableId.isNotEmpty()
             if (requireVerifiedStable) {
-                if (kind == WeChatActionKind.INPUT_OR_SEND) {
+                if (kind == WeChatActionKind.INPUT_OR_SEND ||
+                    (kind == WeChatActionKind.CLICK_OR_GESTURE && isVerifiedSendTapAction(action, requireVerifiedStable))
+                ) {
                     val activeContact = activeVerifiedContactForWindowLocked(nowMs, currentWindowId, lastObservedNodes)
                     if (activeContact == null) {
                         return GuardDecision(
@@ -7466,6 +7521,38 @@ class WeChatGuardEngine(
         return sel.optString("text", "").trim().ifEmpty { sel.optString("desc", "").trim() }
     }
 
+    private fun isVerifiedSendTapAction(action: JSONObject, requireVerifiedStableFlag: Boolean): Boolean {
+        val actionType = action.optString("type", "").trim().lowercase()
+        if (actionType != "tap" && actionType != "tap_coord") return false
+        if (actionType == "tap_coord") {
+            val yCoord = action.optInt("y", -1)
+            return yCoord !in 0 until 480
+        }
+        val selector = action.optJSONObject("selector")
+        val label = listOf(
+            action.optString("text", ""),
+            action.optString("desc", ""),
+            action.optString("content_desc", ""),
+            selector?.optString("text", "").orEmpty(),
+            selector?.optString("desc", "").orEmpty(),
+        ).map { it.trim() }.filter { it.isNotEmpty() }
+        if (label.any { it == "发送" || it.equals("Send", ignoreCase = true) }) {
+            return true
+        }
+        val hasExplicitY = action.has("y")
+        val y = action.optInt("y", -1)
+        val hasBottomNavTab = lastObservedNodes.any { n ->
+            n.bounds.size == 4 && n.bounds[1] >= 860 &&
+                (n.text.trim() in setOf("微信", "通讯录", "发现", "我") ||
+                    n.desc.trim() in setOf("微信", "通讯录", "发现", "我"))
+        }
+        val hitsInputBar = y in 480..1000 && (!hasBottomNavTab || y < 860)
+        val isSearchResultTap = label.isNotEmpty() && !hitsInputBar
+        if (isSearchResultTap) return false
+        // Coordinate-only verified-send taps (x/y + expected_stable_contact_id) carry no label or search evidence.
+        return requireVerifiedStableFlag || hitsInputBar
+    }
+
     private fun evaluateCurrentWindowDecisionLocked(nowMs: Long): GuardDecision {
         if (currentSource == WeChatWindowSource.NON_WECHAT && !WeChatInAppAccountDetector.isWeChatPackage(currentPkg)) {
             return GuardDecision(allowed = true, source = WeChatWindowSource.NON_WECHAT)
@@ -7918,6 +8005,30 @@ class WeChatGuardEngine(
                     transientStartMs = transientStartMs,
                 )
             }
+            val deferUnreadableDuringOcrPrepare = WeChatIsolationController.isPrepareFlowActive() &&
+                verifiedPrimaryByOcr &&
+                !inAppAccountSwitched &&
+                visibleWindows.size == 1 &&
+                wechatWindows.size == 1 &&
+                WeChatInAppAccountDetector.isWeChatPackage(wechatWindows.single().pkg) &&
+                wechatWindows.single().osWindowUserMatchPrimary != false &&
+                !WeChatInAppAccountDetector.hasCloneTitleMarker(wechatWindows.single().windowTitle) &&
+                WeChatInAppAccountDetector.isWeChatPackage(fallbackPkg) &&
+                !isDualChooserNodes
+            if (deferUnreadableDuringOcrPrepare) {
+                // Transient empty a11y root during WeChat activity transitions in controlled profile
+                // recheck: keep original verified primary window binding and contact receipt intact,
+                // never implicitly switch binding to this unreadable window, and still block actions
+                // until confirmAuthorizedProfileRecheckWindow() explicitly confirms the new window.
+                lastObservedNodes = emptyList()
+                return GuardDecision(
+                    allowed = false,
+                    errorCode = "WECHAT_WINDOW_TRANSITION_UNVERIFIED",
+                    reasonZh = "受控资料页复核转场中窗口无障碍节点暂不可读，已保留原主号核验绑定并暂停自动操作",
+                    source = WeChatWindowSource.UNKNOWN,
+                    activeCloneSlot = WeChatSlot.PRIMARY.wire,
+                )
+            }
             discardConsentLocked(
                 code = "UNREADABLE_WINDOW",
                 ownership = OcrConsentWindowOwnership.UNREGISTERED_UNREADABLE,
@@ -8031,9 +8142,10 @@ class WeChatGuardEngine(
     }
 
     private fun hasFreshMeTabProofLocked(nowMs: Long, windowId: Int): Boolean {
+        if (windowId <= 0) return false
         val storedWinId = verifiedPrimaryWindowId ?: return false
+        if (storedWinId <= 0 || windowId != storedWinId) return false
         if (verifiedPrimaryWechatId.isBlank()) return false
-        if (windowId > 0 && storedWinId > 0 && windowId != storedWinId) return false
         if ((nowMs - verifiedPrimaryAtMs) in 0..config.meTabProofTtlMs) return true
         // A server-confirmed OCR customer contact session (15-min receipt) continues to prove the bound
         // primary WeChat account on this exact window. The 6-step OCR flow itself takes ~100-120s, which
@@ -8045,7 +8157,7 @@ class WeChatGuardEngine(
             sess.primaryWechatId == verifiedPrimaryWechatId &&
             !sess.isServerReceiptExpired(nowMs) &&
             nowMs >= sess.verifiedAtMs && nowMs <= sess.expiresAtMs &&
-            (sess.windowId <= 0 || windowId <= 0 || sess.windowId == windowId)
+            (sess.windowId <= 0 || sess.windowId == windowId)
         ) {
             verifiedPrimaryAtMs = nowMs
             return true
@@ -8071,9 +8183,152 @@ class WeChatGuardEngine(
         pendingVerificationFlow = pendingVerificationFlow?.let { flow ->
             if (flow.windowId > 0) flow.copy(windowId = newWindowId) else flow
         }
-        verifiedContactSession = verifiedContactSession?.let { session ->
-            if (session.windowId > 0) session.copy(windowId = newWindowId) else session
+        verifiedContactSession = verifiedContactSession?.copy(windowId = newWindowId)
+        val curSess = verifiedContactSession
+        if (curSess != null) {
+            verifiedContactsByStableId.clear()
+            verifiedContactsByStableId[curSess.stableContactId] = curSess
         }
+    }
+
+    private val OCR_PROFILE_RECHECK_ALLOWED_ACTIVITIES = setOf(
+        "LauncherUI",
+        "SingleChatInfoUI",
+        "ContactInfoUI",
+        "ChattingUI",
+        "ChattingInfoUI",
+    )
+
+    /**
+     * Narrow, explicitly authorized window chain migration during OCR in-chat profile recheck
+     * (LauncherUI -> SingleChatInfoUI -> ContactInfoUI and back). Never active outside prepareFlowActive
+     * with a prior authorizePrepareWindowTransition() call for the exact current window.
+     */
+    private fun isAuthorizedOcrProfileRecheckTransferLocked(
+        cleanPkg: String,
+        activity: String,
+        newWindowId: Int,
+        visibleWindowCount: Int,
+        inChooser: Boolean,
+        hasReadableTree: Boolean,
+    ): Boolean {
+        if (!WeChatIsolationController.isPrepareFlowActive()) return false
+        if (!verifiedPrimaryByOcr || inAppAccountSwitched) return false
+        if (currentSource != WeChatWindowSource.PRIMARY_VERIFIED) return false
+        val fromWin = prepareWindowTransitionFromId
+        val storedWin = verifiedPrimaryWindowId ?: -1
+        if (fromWin <= 0 || fromWin != storedWin || currentWindowId != fromWin) return false
+        if (newWindowId <= 0 || newWindowId == fromWin) return false
+        if (visibleWindowCount != 1 || inChooser) return false
+        if (!WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) return false
+        val simpleOrFull = activity.trim()
+        if (simpleOrFull.isBlank()) return false
+        val simple = simpleOrFull.substringAfterLast('.')
+        if (simple in setOf("RoomChattingUI", "ChatroomUI") ||
+            simple.contains("Chatroom", ignoreCase = true) ||
+            simple.contains("Room", ignoreCase = true) ||
+            simple.contains("FTS", ignoreCase = true) ||
+            simple.contains("Search", ignoreCase = true)
+        ) return false
+        if (simple !in OCR_PROFILE_RECHECK_ALLOWED_ACTIVITIES) return false
+        if (pendingOcrConsentSnapshot != null || activeContinuityVerification != null) return false
+        if (WeChatInAppAccountDetector.isSwitchAccountOrLoginScreen(simpleOrFull, emptyList())) return false
+        val sess = verifiedContactSession ?: return false
+        if (sess.serverVerificationId.isBlank() || sess.isServerReceiptExpired(resolveWallNow(AUTO_LOCK_WALL_CLOCK_MS))) return false
+        return true
+    }
+
+    /**
+     * Actively confirms the Guard primary window binding after an authorized profile-recheck navigation
+     * when WeChat keeps ColorOS accessibility tree empty (passive onWindowObservation skipped in prepareFlow).
+     * Only allowed inside prepareFlowActive with matching authorized window chain; requires same source proof.
+     */
+    internal fun confirmAuthorizedProfileRecheckWindow(
+        newWindowId: Int,
+        activity: String,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): Boolean = synchronized(lock) {
+        val resolvedNow = resolveWallNow(nowMs)
+        if (newWindowId <= 0 || !WeChatIsolationController.isPrepareFlowActive()) return@synchronized false
+        val simple = activity.trim().substringAfterLast('.')
+        if (simple !in OCR_PROFILE_RECHECK_ALLOWED_ACTIVITIES) return@synchronized false
+        if (!verifiedPrimaryByOcr || inAppAccountSwitched ||
+            currentSource != WeChatWindowSource.PRIMARY_VERIFIED ||
+            currentSource == WeChatWindowSource.CLONE_B || currentSource == WeChatWindowSource.DUAL_APP_CHOOSER ||
+            pendingOcrConsentSnapshot != null || activeContinuityVerification != null
+        ) return@synchronized false
+        val storedWin = verifiedPrimaryWindowId ?: return@synchronized false
+        val sess = verifiedContactSession ?: return@synchronized false
+        if (sess.serverVerificationId.isBlank() || sess.isServerReceiptExpired(resolvedNow)) return@synchronized false
+        if (newWindowId == storedWin) {
+            prepareWindowTransitionFromId = -1
+            currentWindowId = newWindowId
+            currentPkg = WECHAT_PACKAGE
+            if (activity.isNotBlank()) currentActivity = activity
+            currentSource = WeChatWindowSource.PRIMARY_VERIFIED
+            verifiedPrimaryAtMs = resolvedNow
+            verifiedContactSession = sess.copy(windowId = newWindowId)
+            verifiedContactsByStableId.clear()
+            verifiedContactsByStableId[sess.stableContactId] = verifiedContactSession!!
+            refreshOcrVerifiedSendContinuityLocked(resolvedNow)
+            return@synchronized true
+        }
+        val allowedChainTransfer = if (prepareWindowTransitionFromId > 0) {
+            isAuthorizedOcrProfileRecheckTransferLocked(
+                WECHAT_PACKAGE, activity, newWindowId, 1, inChooser = false, hasReadableTree = false,
+            )
+        } else {
+            false
+        }
+        if (!allowedChainTransfer) {
+            return@synchronized false
+        }
+        transferAuthorizedPrimaryWindowLocked(newWindowId)
+        prepareWindowTransitionFromId = -1
+        currentWindowId = newWindowId
+        currentPkg = WECHAT_PACKAGE
+        if (activity.isNotBlank()) currentActivity = activity
+        currentSource = WeChatWindowSource.PRIMARY_VERIFIED
+        verifiedPrimaryAtMs = resolvedNow
+        return@synchronized true
+    }
+
+    /**
+     * Restore a still-unexpired server-confirmed OCR contact receipt after an in-chat profile recheck
+     * has explicitly verified profile.wechatId == session.stableContactId and returned to the same
+     * private chat title on [windowId]. Never mints a new serverVerificationId.
+     */
+    internal fun restoreOcrContactSessionAfterProfileRecheck(
+        saved: VerifiedContactSession,
+        windowId: Int,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): Boolean = synchronized(lock) {
+        val resolvedNow = resolveWallNow(nowMs)
+        if (windowId <= 0 || currentWindowId != windowId || verifiedPrimaryWindowId != windowId) return@synchronized false
+        if (!verifiedPrimaryByOcr || currentSource != WeChatWindowSource.PRIMARY_VERIFIED || inAppAccountSwitched) return@synchronized false
+        val boundId = config.boundWechatId.trim()
+        if (boundId.isBlank() || verifiedPrimaryWechatId != boundId || saved.primaryWechatId != boundId) return@synchronized false
+        if (saved.serverVerificationId.isBlank() || saved.isServerReceiptExpired(resolvedNow) ||
+            resolvedNow >= saved.effectiveServerExpiresAtMs() || resolvedNow < saved.verifiedAtMs
+        ) return@synchronized false
+        if (saved.stableContactId.isBlank() || saved.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE) return@synchronized false
+        val cfgSnap = config.toBindingSnapshot()
+        if (cfgSnap.validationError() != null ||
+            (saved.subscriptionId.isNotBlank() && saved.subscriptionId != cfgSnap.cleanSubscriptionId) ||
+            (saved.bindingVersion != null && saved.bindingVersion != cfgSnap.validBindingVersion)
+        ) return@synchronized false
+        verifiedPrimaryAtMs = resolvedNow
+        liveReceptionContinuityActive = true
+        val restored = saved.copy(
+            windowId = windowId,
+            chatEntered = true,
+            expiresAtMs = minOf(resolvedNow + 300_000L, saved.effectiveServerExpiresAtMs()),
+        )
+        verifiedContactSession = restored
+        verifiedContactsByStableId.clear()
+        verifiedContactsByStableId[restored.stableContactId] = restored
+        verifiedStableContactIdAvailable = true
+        true
     }
 
     private fun clearPrimaryVerificationLocked() {
@@ -8118,8 +8373,21 @@ class WeChatGuardEngine(
             clearContactVerificationLocked()
             return
         }
+        val hasOcrPrimaryProof = verifiedPrimaryByOcr
+        val ocrContactWindowValid = when {
+            !hasOcrPrimaryProof -> true
+            currentWindowId <= 0 -> false
+            verifiedPrimaryWindowId != currentWindowId -> false
+            session.windowId > 0 && session.windowId != currentWindowId -> false
+            else -> true
+        }
+        if (!ocrContactWindowValid && pendingOcrConsentSnapshot == null) {
+            clearContactVerificationLocked()
+            return
+        }
+        if (!ocrContactWindowValid) return
         if (!WeChatInAppAccountDetector.hasReadableUiNodes(nodes)) {
-            if (verifiedPrimaryByOcr && session.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE) {
+            if (hasOcrPrimaryProof && session.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE) {
                 if (liveReceptionContinuityActive || session.serverVerificationId.isNotBlank()) {
                     refreshOcrVerifiedSendContinuityLocked(nowMs)
                 }
@@ -8128,7 +8396,7 @@ class WeChatGuardEngine(
             }
             return
         }
-        if (verifiedPrimaryByOcr && session.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
+        if (hasOcrPrimaryProof && session.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
             session.serverVerificationId.isNotBlank() && !session.isServerReceiptExpired(nowMs) &&
             session.chatEntered
         ) {
@@ -8136,8 +8404,14 @@ class WeChatGuardEngine(
                 n.bounds.size == 4 && n.bounds[1] >= 860 && n.text.trim() in setOf("微信", "通讯录", "发现", "我")
             }
             if (bottomTabs < 2) {
-                // Sparse/partial OCR or IME-window text on a server-confirmed OCR contact session:
-                // do not treat partial non-chat nodes as leaving the verified private chat.
+                val chat = WeChatInAppAccountDetector.detectPrivateChatState(currentPkg, currentActivity, nodes)
+                val leftVerifiedChat = chat.isGroup ||
+                    (chat.isPrivateChat && !matchesSessionTitle(chat.chatTitle, session)) ||
+                    (chat.chatTitle.isNotBlank() && !chat.isGroup && !matchesSessionTitle(chat.chatTitle, session))
+                if (leftVerifiedChat) {
+                    clearContactVerificationLocked()
+                    return
+                }
                 refreshOcrVerifiedSendContinuityLocked(nowMs)
                 return
             }
@@ -8200,7 +8474,7 @@ class WeChatGuardEngine(
         if (!hasFreshMeTabProofLocked(nowMs, windowId)) return null
         val session = verifiedContactSession ?: return null
         if (session.primaryWechatId != verifiedPrimaryWechatId) return null
-        if (windowId > 0 && session.windowId > 0 && windowId != session.windowId) return null
+        if (session.windowId > 0 && windowId != session.windowId) return null
         if (nowMs < session.verifiedAtMs || nowMs > session.expiresAtMs) return null
         if (session.isServerReceiptExpired(nowMs)) return null
         return session
@@ -8211,13 +8485,22 @@ class WeChatGuardEngine(
         windowId: Int,
         nodes: List<UiNodeSummary>,
     ): VerifiedContactSession? {
+        if (windowId <= 0) return null
         val base = hasValidContactVerificationLocked(nowMs, windowId) ?: return null
         if (verifiedPrimaryByOcr && base.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE) {
+            val storedWinId = verifiedPrimaryWindowId
+            val primaryWindowOk = windowId > 0 && storedWinId != null && storedWinId > 0 &&
+                storedWinId == windowId && (base.windowId <= 0 || base.windowId == windowId)
+            if (!primaryWindowOk) return null
             if (!WeChatInAppAccountDetector.hasReadableUiNodes(nodes)) return base
             val bottomTabs = nodes.count { n ->
                 n.bounds.size == 4 && n.bounds[1] >= 860 && n.text.trim() in setOf("微信", "通讯录", "发现", "我")
             }
             if (bottomTabs >= 2) return null
+            val chat = WeChatInAppAccountDetector.detectPrivateChatState(currentPkg, currentActivity, nodes)
+            if (chat.isGroup || (chat.chatTitle.isNotBlank() && !matchesSessionTitle(chat.chatTitle, base))) {
+                return null
+            }
             // Verified OCR contact session in the same verified window: single-window OCR corroboration
             // in prepare/set_text/tap/snapshot performs exact header title verification.
             return base

@@ -20,6 +20,53 @@ internal interface RouterA11yBridge {
     fun resolveSelectorCenter(selObj: JSONObject, humanize: HumanizeMode, snapshotId: String?): Pair<Int, Int>?
 }
 
+internal object VerifiedSendRoutingPolicy {
+    private val OCR_CONTROLLED_TYPES = setOf("set_text", "tap")
+
+    fun shouldRejectHardwareExecutor(
+        requireVerifiedStable: Boolean,
+        type: String,
+        policyExecutor: String,
+    ): Boolean {
+        if (!requireVerifiedStable) return false
+        val cleanType = type.trim().lowercase()
+        val cleanExecutor = policyExecutor.trim().lowercase()
+        return cleanType.startsWith("esp_") || cleanExecutor == "esp32"
+    }
+
+    fun isVerifiedStableRequired(action: org.json.JSONObject): Boolean =
+        action.optBoolean("require_verified_stable_contact", false) ||
+            action.optString("expected_stable_contact_id", "").trim().isNotEmpty()
+
+    fun canRouteToEsp32Fallback(
+        requireVerifiedStable: Boolean,
+        policyFallback: String,
+    ): Boolean = !requireVerifiedStable && policyFallback == "esp32"
+
+    fun canUseStealthEsp32(
+        requireVerifiedStable: Boolean,
+        humanize: HumanizeMode,
+        policyExecutor: String,
+    ): Boolean = !requireVerifiedStable && humanize == HumanizeMode.STEALTH && policyExecutor == "auto"
+
+    fun isOcrControlledContext(
+        requireVerifiedStable: Boolean,
+        isOcrPrimary: Boolean,
+        hasOcrContactSession: Boolean,
+    ): Boolean = requireVerifiedStable && (isOcrPrimary || hasOcrContactSession)
+
+    fun isSendRegionTap(type: String, y: Int): Boolean =
+        type.trim().lowercase() == "tap" && y in 480..1000
+
+    fun isSupportedOcrControlledType(type: String): Boolean =
+        type.trim().lowercase() in OCR_CONTROLLED_TYPES
+
+    fun isExplicitNonSendTapCoordinate(type: String, hasExplicitY: Boolean, y: Int): Boolean {
+        if (type.trim().lowercase() != "tap" || !hasExplicitY) return false
+        return y in 0 until 480
+    }
+}
+
 private object DefaultRouterA11yBridge : RouterA11yBridge {
     override fun hasService(): Boolean = AgentAccessibilityService.instance != null
 
@@ -72,7 +119,10 @@ class HybridActionRouter internal constructor(
     )
 
     suspend fun execute(action: JSONObject, policy: ExecPolicy): ExecResult {
-        val type = action.optString("type", "").lowercase()
+        val rawType = action.optString("type", "").lowercase()
+        val requireVerifiedStable = VerifiedSendRoutingPolicy.isVerifiedStableRequired(action)
+        val expectedStable = action.optString("expected_stable_contact_id", "").trim()
+        val type = rawType
         val humanize = policy.humanize
 
         val (baseline, initialBlocked) = guard.begin(action)
@@ -90,6 +140,16 @@ class HybridActionRouter internal constructor(
         }
 
         val dispatchGuard: () -> ExecResult? = { verifyGuard() }
+
+        if (VerifiedSendRoutingPolicy.shouldRejectHardwareExecutor(requireVerifiedStable, type, policy.executor)) {
+            AgentRuntime.log("ISO", "[VERIFIED_SEND_ACTION_REJECTED] 已阻断已核验发送上下文中的硬件执行路径($type)")
+            return ExecResult(
+                ok = false,
+                executorActual = "local",
+                errorCode = "VERIFIED_SEND_ACTION_REJECTED",
+                detail = "hardware executor rejected when require_verified_stable_contact=true: type=$type, executor=${policy.executor}",
+            )
+        }
 
         // Organic human reaction/reading pacing before executing actions
         val preDelay = if (policy.jitterMaxMs > 0 && policy.jitterMaxMs >= policy.jitterMinMs) {
@@ -116,34 +176,84 @@ class HybridActionRouter internal constructor(
         }
 
         // Controlled OCR verified-send path (single focused primary WeChat window, empty a11y tree).
-        val requireVerifiedStable = action.optBoolean("require_verified_stable_contact", false)
-        val expectedStable = action.optString("expected_stable_contact_id", "").trim()
-        val activeOcrContact = WeChatIsolationController.engine.getActiveVerifiedContact(System.currentTimeMillis())
-            ?.takeIf {
+        val engine = WeChatIsolationController.engine
+        val nowMs = System.currentTimeMillis()
+        val rawActiveContact = engine.getActiveVerifiedContact(nowMs)
+        val isOcrPrimaryProof = engine.isOcrPrimaryVerified()
+        val isOcrContactSession = rawActiveContact?.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE
+        val isOcrControlled = VerifiedSendRoutingPolicy.isOcrControlledContext(
+            requireVerifiedStable = requireVerifiedStable,
+            isOcrPrimary = isOcrPrimaryProof,
+            hasOcrContactSession = isOcrContactSession,
+        )
+        if (isOcrControlled) {
+            if (expectedStable.isBlank()) {
+                return ExecResult(
+                    false, "local",
+                    errorCode = "STABLE_CONTACT_UNVERIFIED",
+                    detail = "expected_stable_contact_id is required in OCR verified-send context",
+                )
+            }
+            val activeOcrContact = rawActiveContact?.takeIf {
                 it.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
                     it.serverVerificationId.isNotBlank() &&
-                    !it.isServerReceiptExpired(System.currentTimeMillis())
+                    !it.isServerReceiptExpired(nowMs)
             }
-        if (requireVerifiedStable && expectedStable.isNotEmpty() && activeOcrContact != null &&
-            activeOcrContact.stableContactId == expectedStable
-        ) {
+            if (activeOcrContact == null) {
+                return ExecResult(
+                    false, "local",
+                    errorCode = "STABLE_CONTACT_UNVERIFIED",
+                    detail = "valid server-confirmed OCR contact session is missing in OCR verified-send context",
+                )
+            }
+            if (activeOcrContact.stableContactId != expectedStable) {
+                return ExecResult(
+                    false, "local",
+                    errorCode = "STABLE_CONTACT_MISMATCH",
+                    detail = "active OCR contact (${activeOcrContact.stableContactId}) does not match expected ($expectedStable)",
+                )
+            }
+            if (!VerifiedSendRoutingPolicy.isSupportedOcrControlledType(type)) {
+                return ExecResult(
+                    false, "local",
+                    errorCode = "VERIFIED_SEND_ACTION_REJECTED",
+                    detail = "unsupported action type in OCR verified-send context: $type",
+                )
+            }
+            if (type == "set_text" && action.optBoolean("submit", false)) {
+                return ExecResult(
+                    false, "ocr_verified",
+                    errorCode = "VERIFIED_SEND_ACTION_REJECTED",
+                    detail = "submit not allowed in controlled set_text",
+                )
+            }
+            val explicitY = action.optInt("y", -1)
+            if (VerifiedSendRoutingPolicy.isExplicitNonSendTapCoordinate(type, action.has("y"), explicitY)) {
+                return ExecResult(
+                    false, "ocr_verified",
+                    errorCode = "VERIFIED_SEND_ACTION_REJECTED",
+                    detail = "non-send tap coordinate rejected in OCR verified-send context",
+                )
+            }
             val svc = AgentAccessibilityService.instance
-            if (svc != null) {
-                if (type == "set_text") {
-                    val r = WeChatVerifiedSendOcr.executeVerifiedOcrSetText(svc, null, action, ::verifyGuard)
-                    if (r.ok) {
-                        svc.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = policy.settleWaitMs)
-                    }
-                    return r
+                ?: return ExecResult(
+                    false, "local",
+                    errorCode = "WECHAT_PRIMARY_UNVERIFIED",
+                    detail = "AccessibilityService unavailable in OCR verified-send context",
+                )
+            if (type == "set_text") {
+                val r = WeChatVerifiedSendOcr.executeVerifiedOcrSetText(svc, null, action, ::verifyGuard)
+                if (r.ok) {
+                    svc.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = policy.settleWaitMs)
                 }
-                if (type == "tap") {
-                    val r = WeChatVerifiedSendOcr.executeVerifiedOcrTap(svc, null, action, ::verifyGuard)
-                    if (r.ok) {
-                        svc.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = policy.settleWaitMs)
-                    }
-                    return r
-                }
+                return r
             }
+            // Only tap and set_text pass isSupportedOcrControlledType above.
+            val r = WeChatVerifiedSendOcr.executeVerifiedOcrTap(svc, null, action, ::verifyGuard)
+            if (r.ok) {
+                svc.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = policy.settleWaitMs)
+            }
+            return r
         }
 
         verifyGuard()?.let { return it }
@@ -153,7 +263,7 @@ class HybridActionRouter internal constructor(
         // Step 0: Direct L3 ESP32 actions or forced hardware policy
         val isExplicitEspAction = type.startsWith("esp_")
         val isPkgForcedEsp = currentPkg.isNotBlank() && currentPkg in policy.esp32OnlyPackages
-        if (isExplicitEspAction || policy.executor == "esp32") {
+        if (!requireVerifiedStable && (isExplicitEspAction || policy.executor == "esp32")) {
             val center = resolvePointIfA11yAvailable(action, humanize, policy.snapshotId)
             verifyGuard()?.let { return it }
             val espRes = esp32Executor.executeWithGuard(
@@ -168,7 +278,7 @@ class HybridActionRouter internal constructor(
         }
 
         // Step 1: L1 Native Intent / System API fast path
-        if (intentExecutor.canHandle(type) || policy.executor == "intent") {
+        if (!requireVerifiedStable && (intentExecutor.canHandle(type) || policy.executor == "intent")) {
             verifyGuard()?.let { return it }
             val res = intentExecutor.executeWithGuard(action, dispatchGuard)
             if (!res.ok && ActionIsolationGuard.isBlockedResult(res)) return res
@@ -183,7 +293,9 @@ class HybridActionRouter internal constructor(
         }
 
         // Stealth hardware-preferred mode: use ESP32 HID directly when ready
-        if (humanize == HumanizeMode.STEALTH && policy.executor == "auto" && esp32Executor.isReady() && canFallbackToEsp32(type)) {
+        if (VerifiedSendRoutingPolicy.canUseStealthEsp32(requireVerifiedStable, humanize, policy.executor) &&
+            esp32Executor.isReady() && canFallbackToEsp32(type)
+        ) {
             val pt = resolvePointIfA11yAvailable(action, humanize, policy.snapshotId)
             val needsCoords = type in setOf("click_node", "long_click_node", "tap_coord", "double_tap")
             if (!needsCoords || pt != null) {
@@ -206,7 +318,7 @@ class HybridActionRouter internal constructor(
         }
 
         // If current package is marked esp32-only for UI interactions, skip L2 A11y
-        if (isPkgForcedEsp) {
+        if (!requireVerifiedStable && isPkgForcedEsp) {
             AgentRuntime.log("RTR", "包名 $currentPkg 命中强制硬件策略，直走 ESP32")
             val center = resolvePointIfA11yAvailable(action, humanize, policy.snapshotId)
             verifyGuard()?.let { return it }
@@ -223,7 +335,9 @@ class HybridActionRouter internal constructor(
 
         // If A11y is disabled (e.g., Clean-OS phone pool), route directly to ESP32 if allowed
         if (!a11yExecutor.isAvailable()) {
-            return if (policy.fallback == "esp32" && canFallbackToEsp32(type)) {
+            return if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, policy.fallback) &&
+                canFallbackToEsp32(type)
+            ) {
                 verifyGuard()?.let { return it }
                 AgentRuntime.log("RTR", "无障碍未启用，降级至 ESP32 执行 $type")
                 esp32Executor.executeWithGuard(
@@ -233,7 +347,17 @@ class HybridActionRouter internal constructor(
                     guardCheck = dispatchGuard,
                 )
             } else {
-                ExecResult(false, "a11y", fallbackReason = "a11y_disabled", errorCode = "A11Y_OFF", detail = "AccessibilityService unavailable")
+                ExecResult(
+                    ok = false,
+                    executorActual = "a11y",
+                    fallbackReason = "a11y_disabled",
+                    errorCode = if (requireVerifiedStable) "VERIFIED_SEND_ACTION_REJECTED" else "A11Y_OFF",
+                    detail = if (requireVerifiedStable) {
+                        "verified-send requires guard-checked A11y execution, ESP32 fallback forbidden (a11y unavailable)"
+                    } else {
+                        "AccessibilityService unavailable"
+                    },
+                )
             }
         }
 
@@ -247,19 +371,35 @@ class HybridActionRouter internal constructor(
         val beforeActionTs = System.currentTimeMillis()
 
         verifyGuard()?.let { return it }
+        val a11yAction = if (requireVerifiedStable && type == "tap") {
+            JSONObject(action.toString()).put("type", "tap_coord")
+        } else {
+            action
+        }
         val l2Result = a11yExecutor.executeWithGuard(
-            action = action,
+            action = a11yAction,
             humanize = humanize,
             snapshotId = policy.snapshotId,
             guardCheck = dispatchGuard,
         )
         if (!l2Result.ok && ActionIsolationGuard.isBlockedResult(l2Result)) return l2Result
+        if (requireVerifiedStable && !l2Result.ok) {
+            verifyGuard()?.let { return it }
+            return l2Result.copy(
+                errorCode = "VERIFIED_SEND_ACTION_REJECTED",
+                detail = "verified-send A11y action failed (" +
+                    "${l2Result.fallbackReason ?: l2Result.errorCode ?: "rejected"}); ESP32 fallback forbidden",
+            )
+        }
 
         if (l2Result.ok) {
             // If caller specified an explicit post-condition (`expect`), verify it directly!
             if (policy.expect != null && hasBridgeSvc) {
                 val met = a11yExecutor.verifyExpect(policy.expect, beforeHash)
-                if (met || !policy.idempotent || policy.fallback != "esp32" || l2Result.resolvedCenterNorm == null) {
+                if (met || !policy.idempotent ||
+                    !VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, policy.fallback) ||
+                    l2Result.resolvedCenterNorm == null
+                ) {
                     return l2Result.copy(expectMet = met)
                 }
                 verifyGuard()?.let { return it }
@@ -297,7 +437,9 @@ class HybridActionRouter internal constructor(
                 return l2Result
             }
             // Genuine zero-effect click on an idempotent target -> safe fallback to ESP32 hardware touch
-            if (policy.fallback == "esp32" && l2Result.resolvedCenterNorm != null) {
+            if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, policy.fallback) &&
+                l2Result.resolvedCenterNorm != null
+            ) {
                 verifyGuard()?.let { return it }
                 AgentRuntime.log("RTR", "无障碍点击后零事件且界面无变化，自动降级 ESP32 硬件点击 ${l2Result.resolvedCenterNorm}")
                 return esp32Executor.executeWithGuard(
@@ -312,7 +454,9 @@ class HybridActionRouter internal constructor(
         }
 
         // Step 3: L2 failed -> auto-fallback to ESP32 when permitted & coordinates exist
-        if (policy.fallback == "esp32" && canFallbackToEsp32(type)) {
+        if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, policy.fallback) &&
+            canFallbackToEsp32(type)
+        ) {
             val center = l2Result.resolvedCenterNorm
                 ?: if (action.has("x") && action.has("y")) action.optInt("x") to action.optInt("y") else null
             val needsCoords = type in setOf("click_node", "long_click_node", "tap_coord", "double_tap")
@@ -321,7 +465,7 @@ class HybridActionRouter internal constructor(
                 val reason = l2Result.fallbackReason ?: "a11y_action_rejected"
                 AgentRuntime.log("RTR", "L2($type) 失败 [$reason]，自动降级 ESP32")
                 val espRes = esp32Executor.executeWithGuard(
-                    action = action,
+                    action = a11yAction,
                     overrideCenter = center,
                     fallbackReason = reason,
                     humanize = humanize,

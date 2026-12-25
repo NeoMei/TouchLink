@@ -284,6 +284,15 @@ internal object ObservationGuardHelper {
         }
         return current
     }
+
+    fun canCaptureVerifiedSendOcrEnvelope(
+        guardDecision: GuardDecision,
+        windowId: Int,
+    ): Boolean =
+        guardDecision.allowed &&
+            guardDecision.source == WeChatWindowSource.PRIMARY_VERIFIED &&
+            guardDecision.inAppAccountVerified &&
+            windowId > 0
 }
 
 internal data class ActionExecutionBaseline(
@@ -558,6 +567,7 @@ internal class ActionIsolationGuard(
             "STABLE_CONTACT_MISMATCH",
             "WECHAT_ID_UNCONFIGURED",
             "WECHAT_PRIMARY_UNVERIFIED",
+            "VERIFIED_SEND_ACTION_REJECTED",
             "WECHAT_CONFIG_CHANGED",
             "WECHAT_WINDOW_CONTEXT_CHANGED",
             "CLONE_SLOT_CHANGED",
@@ -1177,30 +1187,30 @@ class ObservationCollector internal constructor(
                 }
             }
         }
-        if (cleanPurpose == OBSERVE_PURPOSE_VERIFIED_SEND_CHAT && includeTree && !includeScreenshot &&
-            guardDecision.allowed && guardDecision.source == WeChatWindowSource.PRIMARY_VERIFIED
-        ) {
+        if (cleanPurpose == OBSERVE_PURPOSE_VERIFIED_SEND_CHAT && includeTree && !includeScreenshot) {
             val svc = AgentAccessibilityService.instance
             if (svc != null) {
                 val singleWin = svc.getVisibleAppWindowMetas().singleOrNull { it.pkg == WECHAT_PACKAGE }
                 val winId = singleWin?.windowId ?: bridge.currentActiveWindowId()
-                val contact = engine.getActiveVerifiedContact(System.currentTimeMillis())
-                if (contact != null) {
-                    val ok = try {
-                        WeChatVerifiedSendOcr.captureAndBuildEnvelope(
-                            svc = svc,
-                            overlayGate = overlayGate,
-                            envelope = annotated.envelope,
-                            guardDecision = guardDecision,
-                            expectedWindowId = winId,
-                            contact = contact,
-                        )
-                    } catch (t: Throwable) {
-                        android.util.Log.w("TouchLink", "verified send OCR snapshot error: ${t::class.simpleName} ${t.message}")
-                        false
-                    }
-                    if (!ok) {
-                        android.util.Log.w("TouchLink", "[OCR_SEND] verified_send_chat snapshot did not pass OCR verification")
+                if (ObservationGuardHelper.canCaptureVerifiedSendOcrEnvelope(guardDecision, winId)) {
+                    val contact = engine.getActiveVerifiedContact(System.currentTimeMillis())
+                    if (contact != null) {
+                        val ok = try {
+                            WeChatVerifiedSendOcr.captureAndBuildEnvelope(
+                                svc = svc,
+                                overlayGate = overlayGate,
+                                envelope = annotated.envelope,
+                                guardDecision = guardDecision,
+                                expectedWindowId = winId,
+                                contact = contact,
+                            )
+                        } catch (t: Throwable) {
+                            android.util.Log.w("TouchLink", "verified send OCR snapshot error: ${t::class.simpleName} ${t.message}")
+                            false
+                        }
+                        if (!ok) {
+                            android.util.Log.w("TouchLink", "[OCR_SEND] verified_send_chat snapshot did not pass OCR verification")
+                        }
                     }
                 }
             }

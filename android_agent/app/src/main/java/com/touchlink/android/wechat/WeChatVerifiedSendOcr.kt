@@ -1,23 +1,19 @@
 package com.touchlink.android.wechat
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.graphics.Bitmap
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.a11y.ImeCommitPolicy
 import com.touchlink.android.a11y.UiNodeSummary
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.exec.ExecResult
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.overlay.CaptureOverlayGate
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -67,17 +63,49 @@ internal object WeChatVerifiedSendOcr {
         "登录密码", "验证码登录", "紧急联系人", "账号找回", "登录设备",
     )
 
-    @Volatile
-    private var lastVerifiedExactInputText: String? = null
+    private val sendStateLock = Any()
 
     @Volatile
-    private var pendingSentReplyText: String? = null
+    private var lastVerifiedExactInput: VerifiedSendOcrPolicy.ExactInputCache? = null
 
     @Volatile
-    private var preSendBottomRightCy: Int = -1
+    private var pendingPostSend: VerifiedSendOcrPolicy.PendingPostSendVerification? = null
 
     @Volatile
-    private var confirmedPostSendBubbleBounds: IntArray? = null
+    private var confirmedBubbleCredential: VerifiedSendOcrPolicy.ConfirmedBubbleCredential? = null
+
+    private fun clearSendInputAndBubbleState() = synchronized(sendStateLock) {
+        lastVerifiedExactInput = null
+        pendingPostSend = null
+        confirmedBubbleCredential = null
+    }
+
+    private fun pruneExpiredSendState(nowMs: Long) = synchronized(sendStateLock) {
+        val e = lastVerifiedExactInput
+        if (e != null && (nowMs < e.verifiedAtMs || nowMs - e.verifiedAtMs > VerifiedSendOcrPolicy.EXACT_INPUT_TTL_MS)) {
+            lastVerifiedExactInput = null
+        }
+        val pend = pendingPostSend
+        if (pend != null && (nowMs < pend.createdAtMs || nowMs - pend.createdAtMs > VerifiedSendOcrPolicy.POST_SEND_PENDING_TTL_MS)) {
+            pendingPostSend = null
+            confirmedBubbleCredential = null
+        }
+        val cred = confirmedBubbleCredential
+        if (cred != null && (nowMs < cred.createdAtMs || nowMs - cred.createdAtMs > VerifiedSendOcrPolicy.CONFIRMED_BUBBLE_TTL_MS)) {
+            confirmedBubbleCredential = null
+        }
+    }
+
+    private fun titleBoundsForEnvelope(raw: IntArray): IntArray {
+        val b = raw.copyOf()
+        if (b.size != 4) return intArrayOf(180, 45, 420, 90)
+        val h = (b[3] - b[1]).coerceIn(24, 70)
+        val cy = (b[1] + b[3]) / 2
+        val targetCy = cy.coerceIn(45, 100)
+        b[1] = (targetCy - h / 2).coerceAtLeast(12)
+        b[3] = (b[1] + h).coerceAtMost(124)
+        return b
+    }
 
     private fun toRemoteWindowBounds(raw: IntArray): IntArray {
         val b = raw.copyOf()
@@ -172,20 +200,29 @@ internal object WeChatVerifiedSendOcr {
         expectedWindowId: Int,
         contact: VerifiedContactSession,
     ): Boolean {
-        val preGuard = guardDecision
-        if (!preGuard.allowed || preGuard.source != WeChatWindowSource.PRIMARY_VERIFIED) return false
+        val nowBeforeScan = System.currentTimeMillis()
+        pruneExpiredSendState(nowBeforeScan)
+        if (!guardDecision.allowed || guardDecision.source != WeChatWindowSource.PRIMARY_VERIFIED ||
+            !guardDecision.inAppAccountVerified
+        ) return false
         val boundId = WeChatIsolationController.engine.getConfig().boundWechatId.trim()
-        if (boundId.isBlank() || preGuard.observedWechatId.trim() != boundId) return false
+        if (boundId.isBlank() || guardDecision.observedWechatId.trim() != boundId) return false
+        if (expectedWindowId <= 0 || contact.windowId != expectedWindowId ||
+            currentSinglePrimaryWinId(svc) != expectedWindowId ||
+            WeChatIsolationController.isPrepareFlowActive()
+        ) {
+            logDiag("reject window/prepare context mismatch win=" + expectedWindowId + " contactWin=" + contact.windowId)
+            return false
+        }
         if (contact.primaryWechatId != boundId || contact.serverVerificationId.isBlank() ||
-            contact.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE || contact.isServerReceiptExpired(System.currentTimeMillis())
+            contact.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE || contact.isServerReceiptExpired(nowBeforeScan)
         ) {
             logDiag("reject contact proof incomplete")
             return false
         }
+        if (!isPrimaryWindowEnvOk(svc, expectedWindowId, allowIme = true)) return false
 
-        // Keep verifiedPrimaryAtMs & contact expiry alive across active server-verified OCR session.
         WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
-
         if (svc.inspectImeVisibleForReconcile()) {
             WeChatIsolationController.setPrepareFlowActive(true)
             try {
@@ -195,45 +232,43 @@ internal object WeChatVerifiedSendOcr {
                 WeChatIsolationController.setPrepareFlowActive(false)
                 WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
             }
+            if (WeChatIsolationController.isPrepareFlowActive()) return false
         }
 
-        val postGuard: GuardDecision
-        val nodeInputTextBefore = svc.readBottomChatInputNodeText()
-        val rawScan = captureSingleWindow(svc, overlayGate, expectedWindowId, allowIme = true) { bmp ->
-            scanBitmap(bmp, contact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+        val activePending = synchronized(sendStateLock) {
+            VerifiedSendOcrPolicy.validPendingFor(
+                pendingPostSend, contact.stableContactId, contact.serverVerificationId, expectedWindowId, nowBeforeScan,
+            )
+        }
+        val scan = captureSingleWindow(svc, overlayGate, expectedWindowId, allowIme = true) { bmp ->
+            scanBitmap(
+                bmp, contact.displayTitle,
+                includeBubbles = activePending != null,
+                includeMessageBubbles = activePending != null,
+            )
         } ?: run {
             logDiag("capture failed or env not ok")
             return false
         }
-        // Only override with non-null AND non-blank node text when we are NOT using exact committed text.
-        val scan = if (!nodeInputTextBefore.isNullOrEmpty() && lastVerifiedExactInputText.isNullOrBlank()) {
-            rawScan.copy(inputText = nodeInputTextBefore)
-        } else {
-            rawScan
-        }
 
         val nowMs = System.currentTimeMillis()
         val currentContact = WeChatIsolationController.engine.getActiveVerifiedContact(nowMs)
-        postGuard = WeChatIsolationController.engine.checkScreenshotAllowed(nowMs)
+        val postGuard = WeChatIsolationController.engine.checkScreenshotAllowed(nowMs)
+        val curSingleWin = currentSinglePrimaryWinId(svc)
         if (!postGuard.allowed || postGuard.source != WeChatWindowSource.PRIMARY_VERIFIED ||
-            postGuard.observedWechatId.trim() != boundId ||
+            !postGuard.inAppAccountVerified || postGuard.observedWechatId.trim() != boundId ||
             currentContact == null || currentContact.serverVerificationId != contact.serverVerificationId ||
             currentContact.stableContactId != contact.stableContactId ||
-            currentContact.windowId.let { it > 0 && expectedWindowId > 0 && it != expectedWindowId }
+            currentContact.windowId != expectedWindowId || curSingleWin != expectedWindowId ||
+            WeChatIsolationController.isPrepareFlowActive()
         ) {
-            logDiag("post-shot guard/contact check failed")
+            logDiag("post-shot guard/contact/window check failed curWin=$curSingleWin")
             return false
         }
-
-        if (!scan.ok || scan.inputGeometry == null) {
-            logDiag("scan rejected reason=${scan.reason}")
+        if (!scan.ok || scan.inputGeometry == null || VerifiedSendOcrPolicy.hasGroupTitleMarker(scan.titleText)) {
+            logDiag("scan rejected reason=" + scan.reason)
             return false
         }
-
-        // Populate lastObservedNodes via a single-window onWindowObservation with clean non-empty structural
-        // context? No: do NOT overwrite a11y tree with synthetic nodes (would make hasReadableUiNodes true
-        // and flip detectPrivateChatState onto synthesized nodes). Instead, activeVerifiedContactForWindowLocked
-        // already returns base for OCR contact sessions when lastObservedNodes is empty/unreadable.
         WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
 
         val nodes = ArrayList<UiNodeSummary>()
@@ -242,24 +277,28 @@ internal object WeChatVerifiedSendOcr {
                 id = 9101,
                 cls = "android.widget.TextView",
                 res = "",
-                text = scan.titleText,
+                text = contact.displayTitle.trim().ifBlank { scan.titleText },
                 desc = "",
-                bounds = scan.titleBoundsNorm.copyOf(),
+                bounds = titleBoundsForEnvelope(scan.titleBoundsNorm),
                 flags = emptyList(),
                 src = "ocr",
-            )
+            ),
         )
         val geom = scan.inputGeometry
         val inputFlags = mutableListOf("editable")
-        val lastVerified = lastVerifiedExactInputText
-        val effectiveInputText = if (!lastVerified.isNullOrBlank() &&
-            inputTextSufficientlyMatches(scan.inputText, lastVerified)
-        ) {
-            lastVerified
-        } else {
-            scan.inputText
+        val effectiveInputText = synchronized(sendStateLock) {
+            val cached = VerifiedSendOcrPolicy.validExactInputFor(
+                lastVerifiedExactInput, contact.stableContactId, contact.serverVerificationId, expectedWindowId, nowMs,
+            )
+            when {
+                cached != null && VerifiedSendOcrPolicy.inputTextSufficientlyMatches(scan.inputText, cached.text) -> cached.text
+                cached != null && cached.surroundProven && scan.inputText.isNotEmpty() -> cached.text
+                else -> {
+                    if (scan.inputText.isEmpty()) lastVerifiedExactInput = null
+                    scan.inputText
+                }
+            }
         }
-        if (scan.inputText.isEmpty()) lastVerifiedExactInputText = null
         if (effectiveInputText.isEmpty()) inputFlags.add("showing_hint")
         nodes.add(
             UiNodeSummary(
@@ -271,9 +310,9 @@ internal object WeChatVerifiedSendOcr {
                 bounds = geom.boxNorm.copyOf(),
                 flags = inputFlags,
                 src = "ocr",
-            )
+            ),
         )
-        if (scan.hasSendButton && scan.sendBoundsNorm != null) {
+        if (scan.hasSendButton && scan.sendBoundsNorm != null && scan.inputText.isNotEmpty()) {
             nodes.add(
                 UiNodeSummary(
                     id = 9103,
@@ -284,96 +323,66 @@ internal object WeChatVerifiedSendOcr {
                     bounds = scan.sendBoundsNorm.copyOf(),
                     flags = listOf("clickable"),
                     src = "ocr",
-                )
+                ),
             )
         }
-        val pendingReply = pendingSentReplyText
-        var confirmedReplyBubbleBounds: IntArray? = null
-        val cachedBubble = confirmedPostSendBubbleBounds
-        val bubbleConfirmedForReply = !pendingReply.isNullOrBlank() && (
-            effectiveInputText.isEmpty() || cachedBubble != null
-        )
-        if (bubbleConfirmedForReply) {
-            val cached = cachedBubble
-            if (cached != null) {
-                // Input box is empty (or post-send confirmed bubble found); ensure EditText node does not carry the sent text.
-                val editIdx = nodes.indexOfFirst { it.id == 9102 }
-                if (editIdx >= 0 && inputTextSufficientlyMatches(nodes[editIdx].text, pendingReply)) {
-                    nodes[editIdx] = nodes[editIdx].copy(text = "", flags = listOf("editable", "showing_hint"))
+
+        if (activePending != null) {
+            var foundBounds: IntArray? = null
+            synchronized(sendStateLock) {
+                val cachedCred = VerifiedSendOcrPolicy.validConfirmedBubbleFor(
+                    confirmedBubbleCredential, activePending, nowMs,
+                )
+                if (cachedCred != null && scan.inputText.isEmpty()) {
+                    foundBounds = cachedCred.boundsNorm.copyOf()
+                } else if (scan.bubbleBlocks.isNotEmpty()) {
+                    val groups = clusterRightBubbleGroups(scan.bubbleBlocks).map {
+                        VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds)
+                    }
+                    val found = VerifiedSendOcrPolicy.findConfirmedNewBottomBubble(
+                        activePending.baselineBottomBounds,
+                        activePending.baselineBottomText,
+                        activePending.baselineMatchCount,
+                        groups,
+                        scan.inputText,
+                        activePending.replyText,
+                    )
+                    if (found != null) {
+                        foundBounds = found.bounds.copyOf()
+                    }
                 }
-                val bnds = toRemoteWindowBounds(cached)
-                confirmedReplyBubbleBounds = bnds
+                if (foundBounds != null && scan.inputText.isEmpty()) {
+                    pendingPostSend = null
+                    confirmedBubbleCredential = null
+                    lastVerifiedExactInput = null
+                }
+            }
+            val fb = foundBounds
+            if (fb != null && scan.inputText.isEmpty()) {
                 nodes.add(
                     UiNodeSummary(
                         id = 9199,
                         cls = "android.widget.TextView",
                         res = "",
-                        text = pendingReply,
+                        text = activePending.replyText,
                         desc = "",
-                        bounds = bnds,
+                        bounds = toRemoteWindowBounds(fb),
                         flags = emptyList(),
                         src = "ocr",
-                    )
+                    ),
                 )
-                pendingSentReplyText = null
-                confirmedPostSendBubbleBounds = null
-                logDiag("envelope using freshly OCR-confirmed post-send bubble bounds=${bnds.joinToString(",")}")
+                logDiag("envelope confirmed NEW bottom bubble bounds=" + fb.joinToString(","))
             } else {
-                val rightGroups = clusterRightBubbleGroups(scan.bubbleBlocks)
-                val matchedGroup = rightGroups.firstOrNull { g ->
-                    val gy2 = g.bounds[3]
-                    gy2 >= 520 &&
-                        (g.bounds[0] >= 380 || (g.bounds[0] + g.bounds[2]) / 2 >= 480) &&
-                        rightBubbleMatchesText(g.text, pendingReply)
-                }
-                if (matchedGroup != null) {
-                    val bnds = toRemoteWindowBounds(matchedGroup.bounds)
-                    confirmedReplyBubbleBounds = bnds
-                    nodes.add(
-                        UiNodeSummary(
-                            id = 9199,
-                            cls = "android.widget.TextView",
-                            res = "",
-                            text = matchedGroup.text,
-                            desc = "",
-                            bounds = bnds,
-                            flags = emptyList(),
-                            src = "ocr",
-                        )
-                    )
-                    pendingSentReplyText = null
-                    logDiag("envelope fresh-scan confirmed bubble text=${matchedGroup.text} bounds=${bnds.joinToString(",")}")
-                } else {
-                    logDiag("envelope bubble not matched rightGroups=${rightGroups.map { it.text }}")
-                }
-            }
-        }
-        scan.bubbleBlocks.forEachIndexed { idx, b ->
-            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-            if (cy in 135..910 && b.text.isNotBlank() &&
-                !(confirmedReplyBubbleBounds != null &&
-                    b.boundsNorm[0] == confirmedReplyBubbleBounds[0] && b.boundsNorm[1] == confirmedReplyBubbleBounds[1])
-            ) {
-                nodes.add(
-                    UiNodeSummary(
-                        id = 9200 + idx,
-                        cls = "android.widget.TextView",
-                        res = "",
-                        text = b.text.trim(),
-                        desc = "",
-                        bounds = b.boundsNorm.copyOf(),
-                        flags = emptyList(),
-                        src = "ocr",
-                    )
-                )
+                logDiag("envelope post-send bubble not yet confirmed; reporting unknown safely")
             }
         }
 
         val arr = JSONArray()
         nodes.forEach { arr.put(it.toJson()) }
         envelope.put("pkg", WECHAT_PACKAGE)
-        envelope.put("android_user_id", 0)
-        envelope.put("is_clone", false)
+        envelope.remove("android_user_id")
+        envelope.remove("user_id")
+        envelope.remove("is_clone")
         envelope.put("active_clone_slot", WeChatSlot.PRIMARY.wire)
         envelope.put("wechat_clone_slot", WeChatSlot.PRIMARY.wire)
         envelope.put("clone_slot", WeChatSlot.PRIMARY.wire)
@@ -398,8 +407,8 @@ internal object WeChatVerifiedSendOcr {
         envelope.put("truncated_nodes", 0)
         envelope.remove("ui_diff")
         logDiag(
-            "snapshot ok win=$expectedWindowId title=${scan.titleText} inputLen=${scan.inputText.length} " +
-                "send=${scan.hasSendButton} bubbles=${scan.bubbleBlocks.size} inputBox=${geom.boxNorm.joinToString(",")}",
+            "snapshot ok win=" + expectedWindowId + " title=" + scan.titleText + " inputLen=" + effectiveInputText.length +
+                " send=" + scan.hasSendButton + " pending=" + (activePending != null) + " nodes=" + nodes.size,
         )
         return true
     }
@@ -458,7 +467,8 @@ internal object WeChatVerifiedSendOcr {
         val expectedClean = expectedDisplayName.trim()
         val matchedTitle = titleCandidates.firstOrNull { b ->
             val t = b.text.trim()
-            t == expectedClean || WeChatInAppAccountDetector.titlesMatch(t, expectedClean)
+            !VerifiedSendOcrPolicy.hasGroupTitleMarker(t) &&
+                (t == expectedClean || WeChatInAppAccountDetector.titlesMatch(t, expectedClean))
         }
         if (matchedTitle == null) {
             logDiag("title mismatch expected=$expectedClean candidates=${titleCandidates.map { it.text.trim() }}")
@@ -470,6 +480,13 @@ internal object WeChatVerifiedSendOcr {
             cy >= 910 && b.text.trim() in setOf("微信", "通讯录", "发现", "我")
         } >= 3
         if (hasHomeTabs) return SnapshotScan(false, "on_home_tab_list")
+        val mb = matchedTitle.boundsNorm
+        val detachedMemberCount = topLines.any { frag ->
+            Regex("""\(\d+\)$""").matches(frag.text.trim()) &&
+                (frag.boundsNorm[0] - mb[2]) in 0..180 &&
+                abs(((frag.boundsNorm[1] + frag.boundsNorm[3]) / 2) - ((mb[1] + mb[3]) / 2)) <= 24
+        }
+        if (detachedMemberCount) return SnapshotScan(false, "group_member_count_in_header")
 
         // 2. Input bar geometry. Caller hides IME before verified_send_chat snapshot so input bar is in bottom band.
         val inputBox = findWhiteInputBox(bmp) ?: return SnapshotScan(false, "input_box_not_found")
@@ -645,12 +662,7 @@ internal object WeChatVerifiedSendOcr {
         }
     }
     internal fun rightBubbleMatchesText(ocrGroupText: String, expectedReply: String): Boolean {
-        val a = canonicalForCompare(ocrGroupText)
-        val b = canonicalForCompare(expectedReply)
-        if (a.isEmpty() || b.isEmpty()) return false
-        if (a == b || a.contains(b)) return true
-        val snippet = b.take(minOf(14, b.length))
-        return snippet.length >= 6 && a.contains(snippet) && abs(a.length - b.length) <= max(4, b.length / 5)
+        return VerifiedSendOcrPolicy.rightBubbleMatchesText(ocrGroupText, expectedReply)
     }
 
     internal suspend fun executeVerifiedOcrSetText(
@@ -668,7 +680,6 @@ internal object WeChatVerifiedSendOcr {
         }
         verifyGuard()?.let { return it }
 
-        // Must NOT overwrite user draft: read current input text first (keyboard hidden).
         val preContact = WeChatIsolationController.engine.getActiveVerifiedContact(nowMsProvider())
             ?: return ExecResult(false, "ocr_verified", errorCode = "STABLE_CONTACT_UNVERIFIED", detail = "active OCR contact session missing")
         if (preContact.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE || preContact.serverVerificationId.isBlank() ||
@@ -677,8 +688,11 @@ internal object WeChatVerifiedSendOcr {
         ) {
             return ExecResult(false, "ocr_verified", errorCode = "STABLE_CONTACT_MISMATCH", detail = "OCR contact session mismatch")
         }
-        val winId = preContact.windowId.takeIf { it > 0 } ?: currentSinglePrimaryWinId(svc) ?: -1
-        if (winId <= 0) return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "no single primary WeChat window")
+        val winId = preContact.windowId
+        if (winId <= 0 || currentSinglePrimaryWinId(svc) != winId || WeChatIsolationController.isPrepareFlowActive()) {
+            clearSendInputAndBubbleState()
+            return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "window mismatch or prepare flow active")
+        }
 
         val preScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
             scanBitmap(bmp, preContact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
@@ -687,7 +701,7 @@ internal object WeChatVerifiedSendOcr {
             return ExecResult(
                 false, "ocr_verified",
                 errorCode = preScan?.reason?.substringBefore(":") ?: "PRE_SET_TEXT_OCR_FAILED",
-                detail = "pre set_text scan failed: ${preScan?.reason ?: "null"}",
+                detail = "pre set_text scan failed: " + (preScan?.reason ?: "null"),
             )
         }
         if (preScan.inputText.isNotEmpty()) {
@@ -704,315 +718,88 @@ internal object WeChatVerifiedSendOcr {
         WeChatIsolationController.setPrepareFlowActive(true)
         try {
             verifyGuard()?.let { return it }
+            clearSendInputAndBubbleState()
 
-            // PRIMARY PATH: Official Accessibility InputMethod pipe (API 33+, FLAG_INPUT_METHOD_EDITOR).
-            // Commits exact Unicode text directly into the focused WeChat editor via commitText,
-            // verified character-for-character via getSurroundingText (no clipboard, no popup, no IME switch).
-            run {
-                val tapLeftX = box[0] + 70
-                val tapMidY = (box[1] + box[3]) / 2
+            val tapLeftX = box[0] + 70
+            val tapMidY = (box[1] + box[3]) / 2
+            svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 80L)
+            delay(1400L)
+            var imeRes = svc.commitTextToFocusedInput(text)
+            if (!imeRes.optBoolean("verifiedBySurrounding", false) && ImeCommitPolicy.shouldRetryImeCommit(
+                    imeRes.optBoolean("commitInvoked", false),
+                    imeRes.optBoolean("committed", false),
+                    imeRes.optBoolean("verifiedBySurrounding", false),
+                ) && !imeRes.optBoolean("clearInvoked", false)
+            ) {
+                logDiag("IME session not started yet (commitInvoked=false); re-tapping input once and retrying once")
                 svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 80L)
-                delay(1400L)
-                var imeRes = svc.commitTextToFocusedInput(text)
-                // If session wasn't started yet (timing), tap once more and retry ONCE (commitText inserts, so
-                // only retry if verifiedBySurrounding is still false AND surrounding text is still empty).
-                if (imeRes.optBoolean("verifiedBySurrounding") != true) {
-                    val curSurround = imeRes.optString("surroundingText", "")
-                    val selStart = imeRes.optInt("selectionStart", -1)
-                    val alreadyEmpty = curSurround.isEmpty() || (selStart == 0 && !curSurround.contains(text.take(8)))
-                    if (!imeRes.optBoolean("committed") || alreadyEmpty) {
-                        if (imeRes.optBoolean("committed")) {
-                            // Partial/unverified write: clear via deleteSurroundingText through input connection is safer than re-committing.
-                            logDiag("IME commit returned committed=true but unverified, refusing blind re-commit")
-                        } else {
-                            logDiag("IME commit not started yet, re-tapping input once and retrying")
-                            svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 80L)
-                            delay(1200L)
-                            imeRes = svc.commitTextToFocusedInput(text)
-                        }
-                    } else {
-                        logDiag("IME commit inserted text into non-empty context, refusing blind re-commit surroundLen=${curSurround.length}")
-                    }
-                }
-                logDiag("IME commitToFocusedInput result=$imeRes")
-                val committedFlag = imeRes.optBoolean("committed")
-                if (imeRes.optBoolean("verifiedBySurrounding")) {
-                    // Hide IME keyboard via Back so single-window screenshot & remote send button coords sit in bottom band.
-                    var hideTries = 0
-                    while (hideTries < 2) {
-                        if (!svc.inspectImeVisibleForReconcile()) break
-                        val fg = svc.getVisibleAppWindowMetas().singleOrNull()
-                        if (fg == null || fg.pkg != WECHAT_PACKAGE || !fg.isFocused) break
-                        svc.performGlobalNamedAction("back")
-                        delay(800L)
-                        hideTries++
-                    }
-                    delay(300L)
-                    val postScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
-                        scanBitmap(bmp, preContact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
-                    }
-                    val hasSend = postScan != null && postScan.ok && postScan.hasSendButton
-                    logDiag("IME commit post-hide scan ok=${postScan?.ok} reason=${postScan?.reason} hasSend=$hasSend inputLen=${postScan?.inputText?.length}")
-                    // Note: once IME is hidden, currentInputStarted is false on some devices; before hiding we already
-                    // proved exact match via getSurroundingText, and no external writer could modify it while hidden.
-                    if (hasSend) {
-                        lastVerifiedExactInputText = text
-                        WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
-                        return ExecResult(
-                            true, "ocr_verified",
-                            detail = "a11y_ime_commit_verified_ok(len=${text.length})",
-                            latencyMs = System.currentTimeMillis() - t0,
-                            resolvedCenterNorm = tapX to tapY,
-                        )
-                    }
-                    // Committed via IME but green send button missing: NEVER fall back to paste (would duplicate text).
-                    lastVerifiedExactInputText = null
-                    return ExecResult(
-                        false, "ocr_verified",
-                        errorCode = "SEND_BUTTON_UNVERIFIED",
-                        detail = "IME commit verified text but green send button not seen after hiding IME (postScanOk=${postScan?.ok}, reason=${postScan?.reason}, refusing fallback)",
-                    )
-                }
-                if (committedFlag) {
-                    // commitText already ran once: never fall back to set_text/paste (would duplicate input).
-                    logDiag("IME commit partial/unverified; NOT falling back to paste to prevent duplicate text")
-                    return ExecResult(
-                        false, "ocr_verified",
-                        errorCode = INPUT_TEXT_MISMATCH,
-                        detail = "IME commit unverified after write, stopped safely without fallback",
-                    )
-                }
+                delay(1200L)
+                imeRes = svc.commitTextToFocusedInput(text)
             }
+            val surroundVerified = imeRes.optBoolean("verifiedBySurrounding", false)
+            logDiag("IME commitToFocusedInput ok=" + imeRes.optBoolean("ok") + " surroundVerified=" + surroundVerified)
 
-            // ACTION_SET_TEXT was removed intentionally (static reverse-engineering of WeChat 8.0.80):
-            // - MMAccessibilityDelegateWrap.performAccessibilityAction swallows it with fake true;
-            // - MMEditText.setText() checks isEvilTraceNow() and drops the text + reports evil_text_change.
-            // Since commitText above returned committed=false (nothing was inserted), we can safely try
-            // the visual paste menu fallback (pure gestures, no ACTION_SET_TEXT / ACTION_PASTE Binder calls).
-            verifyGuard()?.let { return it }
-
-            // Direct long-press clipboard paste on empty input bar (verified on ColorOS 16 WeChat:
-            // node tree is empty shell, tapping input opens IME; long-pressing empty input shows
-            // '粘贴已复制的文字' bubble above input bar and pastes WITHOUT opening IME).
-            val clipOk = setPrimaryClip(svc, text)
-            if (!clipOk) {
-                return ExecResult(false, "ocr_verified", errorCode = "CLIPBOARD_SET_FAILED", detail = "failed to set clipboard")
-            }
-            delay(250L)
-            verifyGuard()?.let { return it }
-            suspend fun findPasteMenuItem(approxBoxTopPx: Int): Pair<Int, Int>? {
-                val bmp = svc.capturePrimaryDisplayForPasteMenu(overlayGate) ?: run {
-                    logDiag("paste menu full-display capture unavailable")
-                    return null
-                }
-                try {
-                    val w = bmp.width
-                    val h = bmp.height
-                    val yStart = (approxBoxTopPx - (h * 0.10f).toInt()).coerceAtLeast(0)
-                    val yEnd = (approxBoxTopPx + (h * 0.02f).toInt()).coerceAtMost(h)
-                    val lines = recognizeRegion(bmp, 0, yStart, w, yEnd, scale = 2)
-                    logDiag("paste menu OCR lines=" + lines.map { it.text.trim() }.filter { it.isNotBlank() })
-                    val hit = lines.firstOrNull { b ->
-                        val t = b.text.replace(" ", "").trim()
-                        val okLabel = (t.contains("粘贴") && !t.contains("粘贴为") && !t.contains("粘贴到")) ||
-                            t.equals("Paste", ignoreCase = true) ||
-                            (t.startsWith("粘") && t.length <= 4)
-                        if (!okLabel) return@firstOrNull false
-                        val bNorm = b.boundsNorm
-                        val cyPx = (bNorm[1] + bNorm[3]) * h / 2000
-                        val cxPx = (bNorm[0] + bNorm[2]) * w / 2000
-                        cyPx < approxBoxTopPx - 15 && cyPx > approxBoxTopPx - (h * 0.09f).toInt() && cxPx < w * 0.45f
-                    }
-                    if (hit != null) {
-                        val b = hit.boundsNorm
-                        val cx = (b[0] + b[2]) / 2
-                        val cy = (b[1] + b[3]) / 2
-                        logDiag("paste menu OCR hit text=${hit.text} norm=($cx,$cy)")
-                        return cx to cy
-                    }
-                    val bar = findBlackMenuBarRect(bmp, approxBoxTopPx)
-                    if (bar != null) {
-                        val barW = bar[2] - bar[0]
-                        val cxPx = bar[0] + (barW * 0.11f).toInt().coerceAtMost(90)
-                        val cyPx = (bar[1] + bar[3]) / 2
-                        val nx = cxPx * 1000 / w
-                        val ny = cyPx * 1000 / h
-                        logDiag("paste menu black-bar fallback rect=${bar.joinToString(",")} -> ($nx,$ny)")
-                        return nx to ny
-                    }
-                    return null
-                } finally {
-                    runCatching { bmp.recycle() }
-                }
-            }
-
-            suspend fun readCurrentInputAfterImeHidden(): SnapshotScan? {
-                // After paste, keyboard may be visible. Press Back ONCE only if IME is actually visible.
-                if (svc.inspectImeVisibleForReconcile()) {
-                    svc.performGlobalNamedAction("back")
-                    var wWait = 0
-                    while (svc.inspectImeVisibleForReconcile() && wWait < 8) {
-                        delay(250L)
-                        wWait++
-                    }
-                    delay(300L)
-                }
-                WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
-                val scan = captureSingleWindow(svc, overlayGate, winId, allowIme = false) { bmp ->
-                    scanBitmap(bmp, preContact.displayTitle)
-                }
-                if (scan != null && scan.ok && scan.hasSendButton &&
-                    inputTextSufficientlyMatches(scan.inputText, text)
-                ) {
-                    // OCR confirms non-empty content matching our pasted text; return exact text for strict compare.
-                    return scan.copy(inputText = text)
-                }
-                return scan
-            }
-
-            suspend fun tryLongPressPasteMenu(): Boolean {
-                // Step A: Tap left part of input box to focus & raise IME keyboard (user-verified sequence).
-                val tapLeftX = box[0] + 70
-                val tapMidY = (box[1] + box[3]) / 2
-                logDiag("tapping input box to open keyboard at ($tapLeftX,$tapMidY)")
-                svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 80L)
-                delay(1500L)
-
-                // Step B: Locate raised input box (white bar between y=1200..1600 px) via single-window or full screenshot.
-                var raisedTopNorm = (box[1] - 380).coerceAtLeast(500)
-                var raisedMidNorm = (raisedTopNorm + box[3] - 380) / 2
-                val raisedBmp = svc.capturePrimaryDisplayForPasteMenu(overlayGate)
-                if (raisedBmp != null) {
-                    try {
-                        val w = raisedBmp.width
-                        val h = raisedBmp.height
-                        val raisedBox = findWhiteInputBox(raisedBmp)
-                        val origBoxTopPx = box[1] * h / 1000
-                    if (raisedBox != null && raisedBox[1] < origBoxTopPx - 120) {
-                            raisedTopNorm = raisedBox[1] * 1000 / h
-                            raisedMidNorm = ((raisedBox[1] + raisedBox[3]) / 2) * 1000 / h
-                            logDiag("raised input box found after IME open: px=${raisedBox.joinToString(",")} midNorm=$raisedMidNorm")
-                        } else {
-                            // Fallback: infer IME-open position from known WeChat layout (~y=1330..1435 px)
-                            raisedTopNorm = (1330 * 1000 / h)
-                            raisedMidNorm = (1380 * 1000 / h)
-                            logDiag("raised input box not auto-detected, using inferred midNorm=$raisedMidNorm")
-                        }
-                    } finally {
-                        runCatching { raisedBmp.recycle() }
-                    }
-                } else {
-                    raisedTopNorm = 559
-                    raisedMidNorm = 581
-                    logDiag("raised bmp unavailable, using fallback midNorm=$raisedMidNorm")
-                }
-
-                if (WeChatIsolationController.engine.checkScreenshotAllowed().let { !it.allowed }) {
-                    logDiag("guard not allowed before long press, aborting")
-                    return false
-                }
-
-                // Long press at left inner part of the raised input box (away from center mic button).
-                val (sw, sh) = svc.getScreenSize()
-                val lpX1 = box[0] + 35  // norm ~158 -> px ~171 (well left of center mic ~780)
-                val lpX2 = box[0] + 85  // norm ~208 -> px ~225
-                val lpY = raisedMidNorm.coerceIn(520, 650)
-                val raisedTopPx = lpY * sh / 1000 - 48
-
-                logDiag("long press raised input at ($lpX1,$lpY)")
-                val lp1 = svc.dispatchNormDrag(lpX1, lpY, lpX1, lpY, holdMs = 1000L, dragMs = 0L)
-                logDiag("long press 1 dispatched=$lp1")
-                delay(600L)
-                var pos = findPasteMenuItem(raisedTopPx)
-                var extra = 0
-                while (pos == null && extra < 2) {
-                    extra++
-                    delay(450L)
-                    pos = findPasteMenuItem(raisedTopPx)
-                }
-                if (pos == null) {
-                    // Retry: if keyboard is visible, Back only hides keyboard; then tap input box again.
-                    logDiag("menu not found on first long press, retrying at ($lpX2,$lpY)")
+            if (!surroundVerified) {
+                synchronized(sendStateLock) { lastVerifiedExactInput = null }
+                if (imeRes.optBoolean("commitInvoked", false) || imeRes.optBoolean("clearInvoked", false)) {
+                    val cleaned = runCatching { svc.clearFocusedInputAndVerify() }.getOrDefault(false)
+                    logDiag("IME unverified after commitInvoked=true -> cleanup cleared=" + cleaned)
                     if (svc.inspectImeVisibleForReconcile()) {
                         svc.performGlobalNamedAction("back")
-                        delay(800L)
+                        delay(500L)
                     }
-                    // Dismiss any stray popup by tapping chat background above input (y ~ 500 norm, never a bubble button)
-                    svc.dispatchNormTap(500, 480, durationMs = 70L)
-                    delay(500L)
-                    svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 80L)
-                    delay(1300L)
-                    val lp2 = svc.dispatchNormDrag(lpX2, lpY, lpX2, lpY, holdMs = 1050L, dragMs = 0L)
-                    logDiag("long press 2 dispatched=$lp2")
-                    delay(600L)
-                    pos = findPasteMenuItem(raisedTopPx) ?: findPasteMenuItem(raisedTopPx)
                 }
-                if (pos == null) {
-                    logDiag("paste menu not found after retries")
-                    if (svc.inspectImeVisibleForReconcile()) svc.performGlobalNamedAction("back")
-                    return false
-                }
-                logDiag("tapping paste menu at $pos")
-                val tapped = svc.dispatchNormTap(pos.first, pos.second, durationMs = 90L)
-                logDiag("paste menu tap result=$tapped")
-                delay(800L)
-                return tapped
-            }
-
-
-            var matches = false
-            var lastActual = ""
-
-            // Removed ACTION_PASTE node call: performAccessibilityAction intercepts it with fake true,
-            // and its Binder stack matches intercept_stack telemetry. Use pure-gesture long-press menu below.
-
-            if (!matches) {
-                if (!setPrimaryClip(svc, text)) {
-                    clearPrimaryClip(svc)
-                    return ExecResult(false, "ocr_verified", errorCode = "CLIPBOARD_SET_FAILED", detail = "failed to re-set clipboard for menu paste")
-                }
-                delay(300L)
-                val menuOk = tryLongPressPasteMenu()
-                delay(900L)
-                if (!menuOk) {
-                    clearPrimaryClip(svc)
-                    lastVerifiedExactInputText = null
-                    return ExecResult(
-                        false, "ocr_verified",
-                        errorCode = "PASTE_MENU_NOT_FOUND",
-                        detail = "Long-press paste bubble not found or not clickable (lastActualLen=${lastActual.length})",
-                    )
-                }
-                val s2 = readCurrentInputAfterImeHidden()
-                val a2 = s2?.inputText.orEmpty()
-                lastActual = a2
-                matches = s2 != null && s2.ok && s2.hasSendButton && inputTextSufficientlyMatches(a2, text)
-                if (matches && s2 != null) {
-                    // Remember exact target so downstream envelope emits exact UTF-16 body for strict remote compare.
-                    lastVerifiedExactInputText = text
-                }
-            }
-
-            clearPrimaryClip(svc)
-            logDiag("set_text final verify ok=$matches expectedLen=${text.length} actualLen=${lastActual.length} raw=${lastActual.take(40)}")
-            if (!matches) {
-                lastVerifiedExactInputText = null
-                if (svc.inspectImeVisibleForReconcile()) svc.performGlobalNamedAction("back")
                 return ExecResult(
                     false, "ocr_verified",
                     errorCode = INPUT_TEXT_MISMATCH,
-                    detail = "post-paste OCR input text mismatch (expected ${text.length} chars, got ${lastActual.length}: ${lastActual.take(40)})",
+                    detail = "IME commitText not verified by surrounding text (commitInvoked=" +
+                        imeRes.optBoolean("commitInvoked") + ", reason=" + imeRes.optString("reason") + "); refusing paste fallback",
                 )
             }
-            if (svc.inspectImeVisibleForReconcile()) {
+
+            var hideTries = 0
+            while (hideTries < 2 && svc.inspectImeVisibleForReconcile()) {
+                val fg = svc.getVisibleAppWindowMetas().singleOrNull()
+                if (fg == null || fg.pkg != WECHAT_PACKAGE || !fg.isFocused) break
                 svc.performGlobalNamedAction("back")
-                delay(450L)
+                delay(800L)
+                hideTries++
             }
-            lastVerifiedExactInputText = text
+            delay(300L)
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+
+            val postScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+                scanBitmap(bmp, preContact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+            }
+            val hasSend = postScan != null && postScan.ok && postScan.hasSendButton && postScan.sendBoundsNorm != null
+            val textOk = postScan != null && postScan.inputText.isNotEmpty() && (
+                VerifiedSendOcrPolicy.inputTextSufficientlyMatches(postScan.inputText, text) || surroundVerified
+            )
+            logDiag("IME commit post-hide scan ok=${postScan?.ok} reason=${postScan?.reason} hasSend=$hasSend textOk=$textOk inputLen=${postScan?.inputText?.length}")
+            if (!hasSend || !textOk) {
+                synchronized(sendStateLock) { lastVerifiedExactInput = null }
+                runCatching { svc.clearFocusedInputAndVerify() }
+                return ExecResult(
+                    false, "ocr_verified",
+                    errorCode = INPUT_TEXT_MISMATCH,
+                    detail = "post-commit input box OCR verification failed (hasSend=$hasSend, inputLen=${postScan?.inputText?.length}); refusing fallback",
+                )
+            }
+
+            synchronized(sendStateLock) {
+                lastVerifiedExactInput = VerifiedSendOcrPolicy.ExactInputCache(
+                    stableContactId = preContact.stableContactId,
+                    serverVerificationId = preContact.serverVerificationId,
+                    windowId = winId,
+                    text = text,
+                    verifiedAtMs = nowMsProvider(),
+                    surroundProven = surroundVerified,
+                )
+            }
             WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
             return ExecResult(
                 true, "ocr_verified",
-                detail = "ocr_clipboard_paste_ok(len=${text.length})",
+                detail = "a11y_ime_commit_verified_ok(len=${text.length},surround=$surroundVerified)",
                 latencyMs = System.currentTimeMillis() - t0,
                 resolvedCenterNorm = tapX to tapY,
             )
@@ -1040,30 +827,33 @@ internal object WeChatVerifiedSendOcr {
         ) {
             return ExecResult(false, "ocr_verified", errorCode = "STABLE_CONTACT_MISMATCH", detail = "OCR contact mismatch before tap")
         }
-        val winId = contact.windowId.takeIf { it > 0 } ?: currentSinglePrimaryWinId(svc) ?: -1
-        if (winId <= 0) return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "no single primary WeChat window before tap")
+        val winId = contact.windowId
+        if (winId <= 0 || currentSinglePrimaryWinId(svc) != winId || WeChatIsolationController.isPrepareFlowActive()) {
+            return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "window mismatch or prepare flow active before tap")
+        }
 
         val reqX = action.optInt("x", -1)
         val reqY = action.optInt("y", -1)
-        // Fast pre-tap scan: skip message-list bubble OCR entirely (we know target reply from lastVerifiedExactInputText).
         val scan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
-            scanBitmap(bmp, contact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+            scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
         }
-        val cachedExact = lastVerifiedExactInputText
-        val preTapTextOk = !cachedExact.isNullOrBlank() && (
-            inputTextSufficientlyMatches(scan?.inputText.orEmpty(), cachedExact) ||
-                (scan != null && scan.ok && scan.hasSendButton && scan.inputText.isNotEmpty())
+        val cachedExact = synchronized(sendStateLock) {
+            VerifiedSendOcrPolicy.validExactInputFor(
+                lastVerifiedExactInput, contact.stableContactId, contact.serverVerificationId, winId, nowMsProvider(),
+            )
+        }
+        val preTapTextOk = cachedExact != null && scan != null && (
+            VerifiedSendOcrPolicy.inputTextSufficientlyMatches(scan.inputText, cachedExact.text) ||
+                (cachedExact.surroundProven && scan.inputText.isNotEmpty())
         )
         if (scan == null || !scan.ok || !scan.hasSendButton || scan.sendBoundsNorm == null || !preTapTextOk) {
-            logDiag("pre-tap scan rejected ok=${scan?.ok} reason=${scan?.reason} hasSend=${scan?.hasSendButton} inputLen=${scan?.inputText?.length} lastExactLen=${lastVerifiedExactInputText?.length}")
-            return ExecResult(false, "ocr_verified", errorCode = "SEND_BUTTON_UNVERIFIED", detail = "green 发送 button or non-empty input not OCR-verified at tap time")
+            logDiag("pre-tap scan rejected ok=${scan?.ok} reason=${scan?.reason} hasSend=${scan?.hasSendButton} inputLen=${scan?.inputText?.length} cachedExact=${cachedExact != null}")
+            return ExecResult(false, "ocr_verified", errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH", detail = "pre-tap exact committed text or green send button not verified")
         }
-        val exactReply = lastVerifiedExactInputText?.takeIf { inputTextSufficientlyMatches(scan.inputText, it) }
-            ?: lastVerifiedExactInputText ?: scan.inputText
+        val exactReply = cachedExact.text
         val sb = scan.sendBoundsNorm
         val scx = (sb[0] + sb[2]) / 2
         val scy = (sb[1] + sb[3]) / 2
-        // Coordinates from remote pre-tap snapshot must match fresh on-device scan (within tolerance).
         if (reqX in 0..1000 && reqY in 0..1000 && (abs(scx - reqX) > 45 || abs(scy - reqY) > 45)) {
             return ExecResult(
                 false, "ocr_verified", errorCode = "SEND_BUTTON_POSITION_CHANGED",
@@ -1074,50 +864,96 @@ internal object WeChatVerifiedSendOcr {
         WeChatIsolationController.setPrepareFlowActive(true)
         try {
             verifyGuard()?.let { return it }
-            confirmedPostSendBubbleBounds = null
-            pendingSentReplyText = exactReply
-            val ok = svc.dispatchNormTap(scx, scy, durationMs = 85L)
-            if (!ok) {
-                return ExecResult(false, "ocr_verified", errorCode = "SEND_TAP_DISPATCH_FAILED", detail = "dispatchNormTap failed")
+            val leftOfCaret = svc.readFocusedLeftOfCaret()
+            if (!leftOfCaret.isNullOrEmpty() &&
+                VerifiedSendOcrPolicy.canonicalForCompare(leftOfCaret) != VerifiedSendOcrPolicy.canonicalForCompare(exactReply)
+            ) {
+                synchronized(sendStateLock) { lastVerifiedExactInput = null }
+                return ExecResult(false, "ocr_verified", errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH", detail = "focused caret-left text changed before send tap")
             }
-            delay(1300L)
-            lastVerifiedExactInputText = null
+            if (svc.inspectImeVisibleForReconcile()) {
+                val fg = svc.getVisibleAppWindowMetas().singleOrNull()
+                if (fg != null && fg.pkg == WECHAT_PACKAGE && fg.isFocused) {
+                    svc.performGlobalNamedAction("back")
+                    delay(700L)
+                }
+            }
+
+            val baselineGroups = clusterRightBubbleGroups(scan.bubbleBlocks)
+                .map { VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds) }
+                .filter { VerifiedSendOcrPolicy.isRightBubbleGroup(it.bounds) }
+                .sortedBy { it.bounds[3] }
+            val baselineBottom = baselineGroups.lastOrNull()
+            val baselineMatchCount = baselineGroups.count { VerifiedSendOcrPolicy.rightBubbleMatchesText(it.text, exactReply) }
+            val nowMs = System.currentTimeMillis()
+            synchronized(sendStateLock) {
+                confirmedBubbleCredential = null
+                lastVerifiedExactInput = null
+                pendingPostSend = VerifiedSendOcrPolicy.PendingPostSendVerification(
+                    stableContactId = contact.stableContactId,
+                    serverVerificationId = contact.serverVerificationId,
+                    windowId = winId,
+                    replyText = exactReply,
+                    baselineBottomBounds = baselineBottom?.bounds?.copyOf(),
+                    baselineBottomText = baselineBottom?.text.orEmpty(),
+                    baselineMatchCount = baselineMatchCount,
+                    createdAtMs = nowMs,
+                )
+            }
+
+            val dispatched = svc.dispatchNormTap(scx, scy, durationMs = 85L)
+            if (!dispatched) {
+                logDiag("dispatchNormTap returned false after pending recorded; reporting send_dispatched_unconfirmed (never re-tap)")
+                return ExecResult(
+                    true, "ocr_verified",
+                    detail = "send_dispatched_unconfirmed",
+                    latencyMs = System.currentTimeMillis() - t0,
+                    resolvedCenterNorm = scx to scy,
+                )
+            }
+            delay(1200L)
             WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
 
-            // Confirm right-side bubble in up to 3 bounded screenshot+OCR passes.
-            // Budget kept well inside the remote 35s RPC deadline (including return_observe snapshot).
-            val confirmDeadline = System.currentTimeMillis() + 9500L
-            confirmedPostSendBubbleBounds = null
+            val confirmDeadline = t0 + 9_000L
             var confirmedSeen = false
             var attempt = 0
             while (!confirmedSeen && attempt < 3 && System.currentTimeMillis() < confirmDeadline) {
                 attempt++
-                val pollScan = captureSingleWindow(svc, null, winId, allowIme = true) { bmp ->
+                val pollScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
                     scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
                 }
                 if (pollScan != null && pollScan.ok && pollScan.inputText.isEmpty()) {
-                    val groups = clusterRightBubbleGroups(pollScan.bubbleBlocks)
-                    val foundG = groups.firstOrNull { g ->
-                        g.bounds[3] >= 520 &&
-                            (g.bounds[0] >= 380 || (g.bounds[0] + g.bounds[2]) / 2 >= 480) &&
-                            rightBubbleMatchesText(g.text, exactReply)
+                    val groups = clusterRightBubbleGroups(pollScan.bubbleBlocks).map {
+                        VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds)
                     }
-                    if (foundG != null) {
+                    val found = VerifiedSendOcrPolicy.findConfirmedNewBottomBubble(
+                        baselineBottom?.bounds, baselineBottom?.text.orEmpty(), baselineMatchCount,
+                        groups, pollScan.inputText, exactReply,
+                    )
+                    if (found != null) {
                         confirmedSeen = true
-                        confirmedPostSendBubbleBounds = foundG.bounds.copyOf()
-                        logDiag("post-tap real OCR bubble confirmed text=${foundG.text} rawBounds=${foundG.bounds.joinToString(",")}")
+                        synchronized(sendStateLock) {
+                            confirmedBubbleCredential = VerifiedSendOcrPolicy.ConfirmedBubbleCredential(
+                                stableContactId = contact.stableContactId,
+                                serverVerificationId = contact.serverVerificationId,
+                                windowId = winId,
+                                text = exactReply,
+                                boundsNorm = found.bounds.copyOf(),
+                                createdAtMs = System.currentTimeMillis(),
+                            )
+                        }
+                        logDiag("post-tap real OCR new bottom bubble confirmed bounds=" + found.bounds.joinToString(","))
                     } else {
-                        logDiag("post-tap poll $attempt rightGroups=${groups.takeLast(4).map { it.text.take(30) }}")
+                        logDiag("post-tap poll $attempt no new bottom bubble yet")
                     }
                 } else {
-                    logDiag("post-tap poll $attempt state: ok=${pollScan?.ok} reason=${pollScan?.reason} inputLen=${pollScan?.inputText?.length}")
+                    logDiag("post-tap poll $attempt state ok=${pollScan?.ok} inputLen=${pollScan?.inputText?.length}")
                 }
-                if (!confirmedSeen) delay(600L)
+                if (!confirmedSeen) delay(500L)
             }
-            logDiag("post-tap bubble precheck confirmed=$confirmedSeen elapsedMs=${System.currentTimeMillis() - t0}")
             return ExecResult(
                 true, "ocr_verified",
-                detail = "verified_ocr_send_tap_ok",
+                detail = if (confirmedSeen) "verified_ocr_send_tap_confirmed" else "send_dispatched_unconfirmed",
                 latencyMs = System.currentTimeMillis() - t0,
                 resolvedCenterNorm = scx to scy,
             )
@@ -1170,148 +1006,17 @@ internal object WeChatVerifiedSendOcr {
         )
     }
 
-    private fun textMatchesNormalized(actual: String, expected: String): Boolean {
-        if (actual == expected) return true
-        return canonicalForCompare(actual) == canonicalForCompare(expected)
-    }
-
-    private fun alnumCjkOnly(raw: String): String {
-        val sb = StringBuilder()
-        for (ch in canonicalForCompare(raw)) {
-            if (ch.isLetterOrDigit() || ch.code in 0x4E00..0x9FFF) sb.append(ch)
-        }
-        return sb.toString()
-    }
-
-    private fun levenshtein(a: String, b: String): Int {
-        if (a == b) return 0
-        if (a.isEmpty()) return b.length
-        if (b.isEmpty()) return a.length
-        var prev = IntArray(b.length + 1) { it }
-        var curr = IntArray(b.length + 1)
-        for (i in 1..a.length) {
-            curr[0] = i
-            for (j in 1..b.length) {
-                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
-                curr[j] = minOf(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
-            }
-            val tmp = prev
-            prev = curr
-            curr = tmp
-        }
-        return prev[b.length]
-    }
-
     internal fun inputTextSufficientlyMatches(actual: String, expected: String): Boolean {
-        if (actual.isBlank()) return false
-        if (textMatchesNormalized(actual, expected)) return true
-        val a = alnumCjkOnly(actual)
-        val b = alnumCjkOnly(expected)
-        if (a.isEmpty() || b.isEmpty()) return false
-        if (a == b || (a.length >= (b.length * 0.85f).toInt() && b.contains(a))) return true
-        val maxLen = maxOf(a.length, b.length)
-        val ratio = 1.0 - levenshtein(a, b).toDouble() / maxLen.toDouble()
-        return ratio >= 0.78
-    }
-
-    private fun isNearBlackMenu(c: Int): Boolean {
-        val r = (c shr 16) and 0xFF
-        val g = (c shr 8) and 0xFF
-        val b = c and 0xFF
-        return r <= 42 && g <= 42 && b <= 42
+        return VerifiedSendOcrPolicy.inputTextSufficientlyMatches(actual, expected)
     }
 
     /**
      * Finds WeChat's black horizontal input context menu bar (黑底白字工具条) above the input box.
      * Returns IntArray(leftPx, topPx, rightPx, bottomPx) or null.
      */
-    private fun findBlackMenuBarRect(bmp: Bitmap, inputBoxTopPx: Int): IntArray? {
-        val w = bmp.width
-        val h = bmp.height
-        val minY = (inputBoxTopPx - (h * 0.14f).toInt()).coerceAtLeast((h * 0.35f).toInt())
-        val maxY = (inputBoxTopPx + (h * 0.01f).toInt()).coerceAtMost(h - 1)
-        var bestTop = -1
-        var bestBot = -1
-        var bestLeft = -1
-        var bestRight = -1
-        var y = minY
-        while (y < maxY) {
-            var left = -1
-            var right = -1
-            var cnt = 0
-            var x = (w * 0.01f).toInt()
-            while (x < (w * 0.99f).toInt()) {
-                if (isNearBlackMenu(bmp.getPixel(x, y))) {
-                    if (left < 0) left = x
-                    right = x
-                    cnt++
-                }
-                x += 3
-            }
-            if (cnt >= ((w * 0.28f).toInt() / 3) && right - left > w * 0.25f) {
-                // Check vertical thickness >= 50px at horizontal midpoint of the run
-                val midX = (left + right) / 2
-                var top = y
-                while (top > minY && isNearBlackMenu(bmp.getPixel(midX, top - 1))) top--
-                var bot = y
-                while (bot < maxY - 1 && isNearBlackMenu(bmp.getPixel(midX, bot + 1))) bot++
-                val thick = bot - top
-                if (thick in 50..230) {
-                    // Find true left/right bounds at midY (skip arrow notch below)
-                    val midY = (top + bot) / 2
-                    var l2 = midX
-                    var r2 = midX
-                    while (l2 > 0 && isNearBlackMenu(bmp.getPixel(l2 - 1, midY))) l2--
-                    while (r2 < w - 1 && isNearBlackMenu(bmp.getPixel(r2 + 1, midY))) r2++
-                    if (r2 - l2 > w * 0.25f) {
-                        bestLeft = l2
-                        bestRight = r2
-                        bestTop = top
-                        bestBot = bot
-                        break
-                    }
-                }
-                y = bot + 2
-            } else {
-                y += 2
-            }
-        }
-        return if (bestTop >= 0) intArrayOf(bestLeft, bestTop, bestRight, bestBot) else null
-    }
 
     internal fun canonicalForCompare(raw: String): String {
-        var s = raw.replace("\n", "").replace(" ", "").replace("\t", "").replace("\r", "")
-        val map = mapOf(
-            '，' to ',', '。' to '.', '！' to '!', '？' to '?', '：' to ':', '；' to ';',
-            '（' to '(', '）' to ')', '【' to '[', '】' to ']', '、' to ',',
-        )
-        s = buildString { for (c in s) append(map[c] ?: c) }
-        // OCR often confuses leading/trailing punctuation-free greeting; keep as-is (strict canonical match)
-        return s
-    }
-
-    private suspend fun setPrimaryClip(svc: AgentAccessibilityService, text: String): Boolean {
-        return try {
-            withContext(Dispatchers.Main) {
-                val cm = svc.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("touchlink_send", text))
-            }
-            true
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    private suspend fun clearPrimaryClip(svc: AgentAccessibilityService) {
-        try {
-            withContext(Dispatchers.Main) {
-                val cm = svc.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) cm.clearPrimaryClip()
-            }
-        } catch (_: Throwable) {
-        }
+        return VerifiedSendOcrPolicy.canonicalForCompare(raw)
     }
 
     private fun pxRectToNorm(r: IntArray, w: Int, h: Int): IntArray = intArrayOf(
