@@ -801,6 +801,9 @@ class HybridActionRouterIsolationTest {
             }
         }
         h2.a11yBridge.matchedNode = nonHumanNode
+        // With gesture-first ordering (anti-automation), simulate gesture returning false so execution
+        // falls through to ACTION_CLICK where the clone switch happens mid-action.
+        h2.a11yBridge.onDispatchTap = { false }
         val r2 = h2.router.execute(
             JSONObject().put("type", "click_node").put("selector", JSONObject().put("text", "发送")),
             ExecPolicy(executor = "auto", fallback = "esp32", humanize = HumanizeMode.OFF, verifyChange = false, jitterMinMs = 0L, jitterMaxMs = 0L),
@@ -808,7 +811,7 @@ class HybridActionRouterIsolationTest {
         assertFalse(r2.ok)
         assertEquals("CLONE_WINDOW_FORBIDDEN", r2.errorCode)
         assertEquals(1, nonHumanNode.clickUpTreeCalls)
-        assertEquals(0, h2.a11yBridge.tapCalls)
+        assertEquals(1, h2.a11yBridge.tapCalls)
         assertEquals(0, h2.esp32Bridge.sentCommands.size)
 
         val h3 = createHarness(verifyPrimary = true)
@@ -1128,5 +1131,216 @@ class HybridActionRouterIsolationTest {
         )
         assertTrue(resWsAppend.ok)
         assertEquals(listOf(" \n 新回复"), wsDraftAppendNode.setTexts)
+    }
+
+    @Test
+    fun verifiedSendRoutingPolicyRejectsHardwareExecutorWhenRequired() {
+        assertTrue(
+            VerifiedSendRoutingPolicy.shouldRejectHardwareExecutor(
+                requireVerifiedStable = true,
+                type = "set_text",
+                policyExecutor = "esp32",
+            )
+        )
+        assertTrue(
+            VerifiedSendRoutingPolicy.shouldRejectHardwareExecutor(
+                requireVerifiedStable = true,
+                type = "esp_paste_text",
+                policyExecutor = "auto",
+            )
+        )
+        assertTrue(
+            VerifiedSendRoutingPolicy.shouldRejectHardwareExecutor(
+                requireVerifiedStable = true,
+                type = "esp_tap",
+                policyExecutor = "a11y",
+            )
+        )
+
+        // Normal a11y sessions send require_verified_stable_contact=true with policy.executor="auto".
+        assertFalse(
+            VerifiedSendRoutingPolicy.shouldRejectHardwareExecutor(
+                requireVerifiedStable = true,
+                type = "set_text",
+                policyExecutor = "auto",
+            )
+        )
+        assertFalse(
+            VerifiedSendRoutingPolicy.shouldRejectHardwareExecutor(
+                requireVerifiedStable = true,
+                type = "tap",
+                policyExecutor = "a11y",
+            )
+        )
+        assertFalse(
+            VerifiedSendRoutingPolicy.shouldRejectHardwareExecutor(
+                requireVerifiedStable = false,
+                type = "esp_paste_text",
+                policyExecutor = "esp32",
+            )
+        )
+    }
+
+    @Test
+    fun verifiedSendRoutingPolicyOcrContextAndTypeAllowlist() {
+        assertTrue(VerifiedSendRoutingPolicy.isOcrControlledContext(true, true, false))
+        assertTrue(VerifiedSendRoutingPolicy.isOcrControlledContext(true, false, true))
+        assertTrue(VerifiedSendRoutingPolicy.isOcrControlledContext(true, true, true))
+        assertFalse(VerifiedSendRoutingPolicy.isOcrControlledContext(true, false, false))
+        assertFalse(VerifiedSendRoutingPolicy.isOcrControlledContext(false, true, true))
+
+        assertTrue(VerifiedSendRoutingPolicy.isSupportedOcrControlledType("set_text"))
+        assertTrue(VerifiedSendRoutingPolicy.isSupportedOcrControlledType("tap"))
+        assertFalse(VerifiedSendRoutingPolicy.isSupportedOcrControlledType("tap_coord"))
+        assertFalse(VerifiedSendRoutingPolicy.isSupportedOcrControlledType("click_node"))
+        assertFalse(VerifiedSendRoutingPolicy.isSupportedOcrControlledType("press_key"))
+        assertFalse(VerifiedSendRoutingPolicy.isSupportedOcrControlledType("global_action"))
+        assertFalse(VerifiedSendRoutingPolicy.isSupportedOcrControlledType("long_click_node"))
+        assertFalse(VerifiedSendRoutingPolicy.isSupportedOcrControlledType("swipe_coord"))
+        assertFalse(VerifiedSendRoutingPolicy.isSupportedOcrControlledType("esp_paste_text"))
+        assertFalse(VerifiedSendRoutingPolicy.isSupportedOcrControlledType(""))
+
+        assertFalse(VerifiedSendRoutingPolicy.isSendRegionTap("tap", 300))
+        assertTrue(VerifiedSendRoutingPolicy.isSendRegionTap("tap", 948))
+        assertTrue(VerifiedSendRoutingPolicy.isSendRegionTap("tap", 480))
+        assertFalse(VerifiedSendRoutingPolicy.isSendRegionTap("tap", 479))
+        assertFalse(VerifiedSendRoutingPolicy.isSendRegionTap("tap", -1))
+        assertFalse(VerifiedSendRoutingPolicy.isSendRegionTap("click_node", 948))
+
+        assertTrue(VerifiedSendRoutingPolicy.isExplicitNonSendTapCoordinate("tap", true, 300))
+        assertFalse(VerifiedSendRoutingPolicy.isExplicitNonSendTapCoordinate("tap", true, 948))
+        assertFalse(VerifiedSendRoutingPolicy.isExplicitNonSendTapCoordinate("tap", false, -1))
+    }
+
+    @Test
+    fun requireVerifiedStableRejectsEspActionsAndForcedEsp32PolicyWithoutEspCommands() = runBlocking {
+        val h = createHarness(verifyPrimary = true, verifyContact = true)
+        h.esp32Bridge.ready = true
+        val policyAuto = ExecPolicy(
+            executor = "auto",
+            fallback = "esp32",
+            humanize = HumanizeMode.OFF,
+            jitterMinMs = 0L,
+            jitterMaxMs = 0L,
+        )
+
+        val espPaste = h.router.execute(
+            JSONObject()
+                .put("type", "esp_paste_text")
+                .put("text", "blocked paste")
+                .put("x", 300)
+                .put("y", 900)
+                .put("expected_stable_contact_id", "wxid_lin_1")
+                .put("require_verified_stable_contact", true),
+            policyAuto,
+        )
+        assertFalse(espPaste.ok)
+        assertEquals("local", espPaste.executorActual)
+        assertEquals("VERIFIED_SEND_ACTION_REJECTED", espPaste.errorCode)
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+        assertEquals(0, h.esp32Bridge.clipWriteCount)
+        assertEquals(0, h.a11yBridge.totalDispatches())
+
+        val forcedEspPolicy = ExecPolicy(
+            executor = "esp32",
+            fallback = "esp32",
+            humanize = HumanizeMode.OFF,
+            jitterMinMs = 0L,
+            jitterMaxMs = 0L,
+        )
+        val forcedSetText = h.router.execute(
+            JSONObject()
+                .put("type", "set_text")
+                .put("text", "blocked set_text")
+                .put("expected_stable_contact_id", "wxid_lin_1")
+                .put("require_verified_stable_contact", true),
+            forcedEspPolicy,
+        )
+        assertFalse(forcedSetText.ok)
+        assertEquals("local", forcedSetText.executorActual)
+        assertEquals("VERIFIED_SEND_ACTION_REJECTED", forcedSetText.errorCode)
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+        assertEquals(0, h.esp32Bridge.clipWriteCount)
+        assertEquals(0, h.a11yBridge.totalDispatches())
+    }
+    @Test
+    fun nonOcrVerifiedStableRejectsEspFallbackWhenA11yUnavailableOrFailedAndMarksIsolation() = runBlocking {
+        val policy = ExecPolicy(
+            executor = "auto",
+            fallback = "esp32",
+            humanize = HumanizeMode.OFF,
+            jitterMinMs = 0L,
+            jitterMaxMs = 0L,
+        )
+
+        // 1. A11y unavailable -> must NOT fall back to ESP32, returns VERIFIED_SEND_ACTION_REJECTED (a11y).
+        val hOff = createHarness(verifyPrimary = true, verifyContact = true)
+        hOff.a11yBridge.available = false
+        hOff.esp32Bridge.ready = true
+        val rOffSet = hOff.router.execute(
+            JSONObject()
+                .put("type", "set_text")
+                .put("text", "草稿")
+                .put("expected_stable_contact_id", "wxid_lin_1")
+                .put("require_verified_stable_contact", true),
+            policy,
+        )
+        assertFalse(rOffSet.ok)
+        assertEquals("VERIFIED_SEND_ACTION_REJECTED", rOffSet.errorCode)
+        assertTrue(hOff.esp32Bridge.sentCommands.isEmpty())
+        assertEquals(0, hOff.esp32Bridge.clipWriteCount)
+
+        val rOffTap = hOff.router.execute(
+            JSONObject()
+                .put("type", "tap")
+                .put("x", 930)
+                .put("y", 900)
+                .put("expected_stable_contact_id", "wxid_lin_1")
+                .put("require_verified_stable_contact", true),
+            policy,
+        )
+        assertFalse(rOffTap.ok)
+        assertEquals("VERIFIED_SEND_ACTION_REJECTED", rOffTap.errorCode)
+        assertTrue(hOff.esp32Bridge.sentCommands.isEmpty())
+
+        // ActionIsolationGuard.isBlockedResult must treat VERIFIED_SEND_ACTION_REJECTED as blocked
+        // both when executorActual="local" and when it came from "a11y".
+        assertTrue(
+            ActionIsolationGuard.isBlockedResult(
+                ExecResult(false, "local", errorCode = "VERIFIED_SEND_ACTION_REJECTED"),
+            ),
+        )
+        assertTrue(
+            ActionIsolationGuard.isBlockedResult(
+                ExecResult(false, "a11y", errorCode = "VERIFIED_SEND_ACTION_REJECTED"),
+            ),
+        )
+        assertTrue(
+            ActionIsolationGuard.isBlockedResult(
+                ExecResult(false, "ocr_verified", errorCode = "VERIFIED_SEND_ACTION_REJECTED"),
+            ),
+        )
+
+        // 2. Non-OCR session where guard rejects or A11y fails: guard-blocked tap never reaches ESP32.
+        val hBlocked = createHarness(verifyPrimary = true, verifyContact = false)
+        hBlocked.esp32Bridge.ready = true
+        val rGuardBlocked = hBlocked.router.execute(
+            JSONObject()
+                .put("type", "tap")
+                .put("x", 930)
+                .put("y", 900)
+                .put("expected_stable_contact_id", "wxid_not_verified")
+                .put("require_verified_stable_contact", true),
+            policy,
+        )
+        assertFalse(rGuardBlocked.ok)
+        assertEquals(0, hBlocked.esp32Bridge.sentCommands.size)
+        assertTrue(hBlocked.esp32Bridge.sentCommands.isEmpty())
+        assertEquals(0, hBlocked.esp32Bridge.clipWriteCount)
+
+        // 3. Pure policy helper checks for routing fallbacks.
+        assertFalse(VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(true, "esp32"))
+        assertTrue(VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(false, "esp32"))
+        assertFalse(VerifiedSendRoutingPolicy.canUseStealthEsp32(true, HumanizeMode.STEALTH, "auto"))
     }
 }

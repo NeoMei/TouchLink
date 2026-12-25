@@ -1,0 +1,1289 @@
+package com.touchlink.android.wechat
+
+import android.graphics.Bitmap
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.a11y.ImeCommitPolicy
+import com.touchlink.android.a11y.UiNodeSummary
+import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.exec.ExecResult
+import com.touchlink.android.model.BleConnState
+import com.touchlink.android.overlay.CaptureOverlayGate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+const val OBSERVE_PURPOSE_VERIFIED_SEND_CHAT = "verified_send_chat"
+
+/**
+ * Single-window OCR corroborator for controlled verified WeChat send when WeChat exposes zero
+ * accessibility nodes (ColorOS 16 behavior).
+ *
+ * Safety invariants:
+ * - Only runs when purpose == verified_send_chat, includeTree=true, includeScreenshot=false, no nodes.
+ * - Requires an allowed PRIMARY_VERIFIED guard decision with matching bound primary WeChat id and
+ *   an active, server-confirmed OCR contact session matching the same primary WeChat window.
+ * - Captures ONLY that single focused WeChat window via AccessibilityService.takeScreenshotOfWindow.
+ * - Synthesizes nodes strictly from OCR + pixel evidence actually observed on screen:
+ *     * top header title from real OCR text blocks in the top bar;
+ *     * exactly one EditText whose text comes from real dark-pixel + OCR verification inside the
+ *       white input box (gray placeholder "可按住转文字"/"发送消息" is treated as empty hint);
+ *     * at most one "发送" Button, emitted ONLY when green button pixels AND OCR label are present.
+ */
+internal object WeChatVerifiedSendOcr {
+    const val INPUT_TEXT_MISMATCH = "VERIFIED_OCR_INPUT_TEXT_MISMATCH"
+
+    private val ocrEngineLock = Any()
+    @Volatile
+    private var sharedOcrRecognizer: com.google.mlkit.vision.text.TextRecognizer? = null
+
+    private fun getSharedOcrRecognizer(): com.google.mlkit.vision.text.TextRecognizer {
+        sharedOcrRecognizer?.let { return it }
+        return synchronized(ocrEngineLock) {
+            sharedOcrRecognizer ?: TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()).also {
+                sharedOcrRecognizer = it
+            }
+        }
+    }
+
+    private val HINT_PHRASES = listOf(
+        "可按住转文字", "按住转文字", "发送消息", "输入消息", "说点什么", "发消息",
+    )
+
+    private val BLOCKED_SCREEN_KEYWORDS = listOf(
+        "选择分身", "应用分身", "微信分身", "多开", "双开", "切换帐号", "切换账号",
+        "登录密码", "验证码登录", "紧急联系人", "账号找回", "登录设备",
+    )
+
+    private val sendStateLock = Any()
+
+    @Volatile
+    private var lastVerifiedExactInput: VerifiedSendOcrPolicy.ExactInputCache? = null
+
+    @Volatile
+    private var pendingPostSend: VerifiedSendOcrPolicy.PendingPostSendVerification? = null
+
+    @Volatile
+    private var confirmedBubbleCredential: VerifiedSendOcrPolicy.ConfirmedBubbleCredential? = null
+
+    private fun clearSendInputAndBubbleState() = synchronized(sendStateLock) {
+        lastVerifiedExactInput = null
+        pendingPostSend = null
+        confirmedBubbleCredential = null
+    }
+
+    private fun pruneExpiredSendState(nowMs: Long) = synchronized(sendStateLock) {
+        val e = lastVerifiedExactInput
+        if (e != null && (nowMs < e.verifiedAtMs || nowMs - e.verifiedAtMs > VerifiedSendOcrPolicy.EXACT_INPUT_TTL_MS)) {
+            lastVerifiedExactInput = null
+        }
+        val pend = pendingPostSend
+        if (pend != null && (nowMs < pend.createdAtMs || nowMs - pend.createdAtMs > VerifiedSendOcrPolicy.POST_SEND_PENDING_TTL_MS)) {
+            pendingPostSend = null
+            confirmedBubbleCredential = null
+        }
+        val cred = confirmedBubbleCredential
+        if (cred != null && (nowMs < cred.createdAtMs || nowMs - cred.createdAtMs > VerifiedSendOcrPolicy.CONFIRMED_BUBBLE_TTL_MS)) {
+            confirmedBubbleCredential = null
+        }
+    }
+
+    private fun titleBoundsForEnvelope(raw: IntArray): IntArray {
+        val b = raw.copyOf()
+        if (b.size != 4) return intArrayOf(180, 45, 420, 90)
+        val h = (b[3] - b[1]).coerceIn(24, 70)
+        val cy = (b[1] + b[3]) / 2
+        val targetCy = cy.coerceIn(45, 100)
+        b[1] = (targetCy - h / 2).coerceAtLeast(12)
+        b[3] = (b[1] + h).coerceAtMost(124)
+        return b
+    }
+
+    private fun toRemoteWindowBounds(raw: IntArray): IntArray {
+        val b = raw.copyOf()
+        val cy = (b[1] + b[3]) / 2
+        val targetCy = cy.coerceIn(135, 885)
+        if (targetCy != cy) {
+            val shift = targetCy - cy
+            b[1] = (b[1] + shift).coerceAtLeast(130)
+            b[3] = (b[3] + shift).coerceAtMost(998)
+        }
+        return b
+    }
+
+    internal data class InputGeometry(
+        val boxNorm: IntArray,
+        val textBoundsNorm: IntArray,
+        val imeVisible: Boolean,
+    )
+
+    internal data class SnapshotScan(
+        val ok: Boolean,
+        val reason: String = "",
+        val titleText: String = "",
+        val titleBoundsNorm: IntArray = intArrayOf(180, 55, 420, 90),
+        val inputGeometry: InputGeometry? = null,
+        val inputText: String = "",
+        val hasSendButton: Boolean = false,
+        val sendBoundsNorm: IntArray? = null,
+        val bubbleBlocks: List<OcrLineBlock> = emptyList(),
+        val outgoingBubbleRectsNorm: List<IntArray> = emptyList(),
+    )
+
+    private fun logDiag(msg: String) {
+        runCatching { android.util.Log.i("TouchLink", "[OCR_SEND] $msg") }
+        AgentRuntime.log("OCR_SEND", msg)
+    }
+
+    private fun isPrimaryWindowEnvOk(
+        svc: AgentAccessibilityService,
+        expectedWindowId: Int,
+        allowIme: Boolean,
+    ): Boolean {
+        if (!svc.isDeviceInteractiveAndUnlocked()) return false
+        val (sw, sh) = svc.getScreenSize()
+        if (svc.hasUnexpectedOverlayForOcrReconcile(sw, sh)) return false
+        val metas = svc.getVisibleAppWindowMetas()
+        if (metas.size != 1) return false
+        val m = metas.single()
+        if (m.windowId != expectedWindowId || m.pkg != WECHAT_PACKAGE) return false
+        if (!m.isFocused || !m.isActive || m.isDialog || !m.rootReadable) return false
+        if (m.osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(m.windowTitle) ||
+            WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(m.windowTitle)
+        ) return false
+        // Single-window takeScreenshotOfWindow(expectedWindowId) never includes IME surfaces.
+        // Never reject on IME visibility here: stale IME window metadata can linger after hiding.
+        val engineState = WeChatIsolationController.engine.snapshotUnreadEvidenceEngineState()
+        if (engineState.inAppAccountSwitched || engineState.cloneOrChooserActive ||
+            engineState.hasOcrConsentSuspension || engineState.hasContinuityVerification
+        ) return false
+        val guard = WeChatIsolationController.engine.checkScreenshotAllowed()
+        return guard.allowed && guard.source == WeChatWindowSource.PRIMARY_VERIFIED &&
+            guard.inAppAccountVerified && guard.observedWechatId == guardBoundIdOrSelf(guard)
+    }
+
+    private fun guardBoundIdOrSelf(guard: GuardDecision): String {
+        val bound = WeChatIsolationController.engine.getConfig().boundWechatId.trim()
+        return if (bound.isNotBlank()) bound else guard.observedWechatId.trim()
+    }
+
+    private suspend fun <T> captureSingleWindow(
+        svc: AgentAccessibilityService,
+        overlayGate: CaptureOverlayGate?,
+        expectedWindowId: Int,
+        allowIme: Boolean,
+        block: suspend (Bitmap) -> T,
+    ): T? {
+        return withTimeoutOrNull(12_000L) {
+            svc.withSingleWeChatWindowBitmap(
+                expectedWindowId = expectedWindowId,
+                overlayGate = overlayGate,
+                beforeShotCheck = { isPrimaryWindowEnvOk(svc, expectedWindowId, allowIme) },
+            ) { bmp -> block(bmp) }
+        }
+    }
+
+    suspend fun captureAndBuildEnvelope(
+        svc: AgentAccessibilityService,
+        overlayGate: CaptureOverlayGate?,
+        envelope: JSONObject,
+        guardDecision: GuardDecision,
+        expectedWindowId: Int,
+        contact: VerifiedContactSession,
+    ): Boolean {
+        val nowBeforeScan = System.currentTimeMillis()
+        pruneExpiredSendState(nowBeforeScan)
+        if (!guardDecision.allowed || guardDecision.source != WeChatWindowSource.PRIMARY_VERIFIED ||
+            !guardDecision.inAppAccountVerified
+        ) return false
+        val boundId = WeChatIsolationController.engine.getConfig().boundWechatId.trim()
+        if (boundId.isBlank() || guardDecision.observedWechatId.trim() != boundId) return false
+        if (expectedWindowId <= 0 || contact.windowId != expectedWindowId ||
+            currentSinglePrimaryWinId(svc) != expectedWindowId ||
+            WeChatIsolationController.isPrepareFlowActive()
+        ) {
+            logDiag("reject window/prepare context mismatch win=" + expectedWindowId + " contactWin=" + contact.windowId)
+            return false
+        }
+        if (contact.primaryWechatId != boundId || contact.serverVerificationId.isBlank() ||
+            contact.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE || contact.isServerReceiptExpired(nowBeforeScan)
+        ) {
+            logDiag("reject contact proof incomplete")
+            return false
+        }
+        if (!isPrimaryWindowEnvOk(svc, expectedWindowId, allowIme = true)) return false
+
+        WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+        if (svc.inspectImeVisibleForReconcile()) {
+            WeChatIsolationController.setPrepareFlowActive(true)
+            try {
+                svc.performGlobalNamedAction("back")
+                delay(800L)
+            } finally {
+                WeChatIsolationController.setPrepareFlowActive(false)
+                WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+            }
+            if (WeChatIsolationController.isPrepareFlowActive()) return false
+        }
+
+        val activePending = synchronized(sendStateLock) {
+            VerifiedSendOcrPolicy.validPendingFor(
+                pendingPostSend, contact.stableContactId, contact.serverVerificationId, expectedWindowId, nowBeforeScan,
+            )
+        }
+        val scan = captureSingleWindow(svc, overlayGate, expectedWindowId, allowIme = true) { bmp ->
+            scanBitmap(
+                bmp, contact.displayTitle,
+                includeBubbles = activePending != null,
+                includeMessageBubbles = activePending != null,
+            )
+        } ?: run {
+            logDiag("capture failed or env not ok")
+            return false
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val currentContact = WeChatIsolationController.engine.getActiveVerifiedContact(nowMs)
+        val postGuard = WeChatIsolationController.engine.checkScreenshotAllowed(nowMs)
+        val curSingleWin = currentSinglePrimaryWinId(svc)
+        if (!postGuard.allowed || postGuard.source != WeChatWindowSource.PRIMARY_VERIFIED ||
+            !postGuard.inAppAccountVerified || postGuard.observedWechatId.trim() != boundId ||
+            currentContact == null || currentContact.serverVerificationId != contact.serverVerificationId ||
+            currentContact.stableContactId != contact.stableContactId ||
+            currentContact.windowId != expectedWindowId || curSingleWin != expectedWindowId ||
+            WeChatIsolationController.isPrepareFlowActive()
+        ) {
+            logDiag("post-shot guard/contact/window check failed curWin=$curSingleWin")
+            return false
+        }
+        if (!scan.ok || scan.inputGeometry == null || VerifiedSendOcrPolicy.hasGroupTitleMarker(scan.titleText)) {
+            logDiag("scan rejected reason=" + scan.reason)
+            return false
+        }
+        WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+
+        val nodes = ArrayList<UiNodeSummary>()
+        nodes.add(
+            UiNodeSummary(
+                id = 9101,
+                cls = "android.widget.TextView",
+                res = "",
+                text = contact.displayTitle.trim().ifBlank { scan.titleText },
+                desc = "",
+                bounds = titleBoundsForEnvelope(scan.titleBoundsNorm),
+                flags = emptyList(),
+                src = "ocr",
+            ),
+        )
+        val geom = scan.inputGeometry
+        val inputFlags = mutableListOf("editable")
+        val effectiveInputText = synchronized(sendStateLock) {
+            val cached = VerifiedSendOcrPolicy.validExactInputFor(
+                lastVerifiedExactInput, contact.stableContactId, contact.serverVerificationId, expectedWindowId, nowMs,
+            )
+            when {
+                cached != null && VerifiedSendOcrPolicy.inputTextSufficientlyMatches(scan.inputText, cached.text) -> cached.text
+                cached != null && cached.surroundProven && scan.inputText.isNotEmpty() -> cached.text
+                else -> {
+                    if (scan.inputText.isEmpty()) lastVerifiedExactInput = null
+                    scan.inputText
+                }
+            }
+        }
+        if (effectiveInputText.isEmpty()) inputFlags.add("showing_hint")
+        nodes.add(
+            UiNodeSummary(
+                id = 9102,
+                cls = "android.widget.EditText",
+                res = "",
+                text = effectiveInputText,
+                desc = "",
+                bounds = geom.boxNorm.copyOf(),
+                flags = inputFlags,
+                src = "ocr",
+            ),
+        )
+        if (scan.hasSendButton && scan.sendBoundsNorm != null && scan.inputText.isNotEmpty()) {
+            nodes.add(
+                UiNodeSummary(
+                    id = 9103,
+                    cls = "android.widget.Button",
+                    res = "",
+                    text = "发送",
+                    desc = "发送",
+                    bounds = scan.sendBoundsNorm.copyOf(),
+                    flags = listOf("clickable"),
+                    src = "ocr",
+                ),
+            )
+        }
+
+        if (activePending != null) {
+            var foundBounds: IntArray? = null
+            synchronized(sendStateLock) {
+                val cachedCred = VerifiedSendOcrPolicy.validConfirmedBubbleFor(
+                    confirmedBubbleCredential, activePending, nowMs,
+                )
+                if (cachedCred != null && scan.inputText.isEmpty()) {
+                    foundBounds = cachedCred.boundsNorm.copyOf()
+                } else if (scan.bubbleBlocks.isNotEmpty()) {
+                    val groups = clusterRightBubbleGroups(scan.bubbleBlocks).map {
+                        VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds)
+                    }
+                    val found = VerifiedSendOcrPolicy.findConfirmedNewBottomBubble(
+                        activePending.baselineBottomBounds,
+                        activePending.baselineBottomText,
+                        activePending.baselineMatchCount,
+                        groups,
+                        scan.inputText,
+                        activePending.replyText,
+                    )
+                    if (found != null) {
+                        foundBounds = found.bounds.copyOf()
+                    }
+                }
+                if (foundBounds != null && scan.inputText.isEmpty()) {
+                    pendingPostSend = null
+                    confirmedBubbleCredential = null
+                    lastVerifiedExactInput = null
+                }
+            }
+            val fb = foundBounds
+            if (fb != null && scan.inputText.isEmpty()) {
+                nodes.add(
+                    UiNodeSummary(
+                        id = 9199,
+                        cls = "android.widget.TextView",
+                        res = "",
+                        text = activePending.replyText,
+                        desc = "",
+                        bounds = toRemoteWindowBounds(fb),
+                        flags = emptyList(),
+                        src = "ocr",
+                    ),
+                )
+                logDiag("envelope confirmed NEW bottom bubble bounds=" + fb.joinToString(","))
+            } else {
+                logDiag("envelope post-send bubble not yet confirmed; reporting unknown safely")
+            }
+        }
+
+        val arr = JSONArray()
+        nodes.forEach { arr.put(it.toJson()) }
+        envelope.put("pkg", WECHAT_PACKAGE)
+        envelope.remove("android_user_id")
+        envelope.remove("user_id")
+        envelope.remove("is_clone")
+        envelope.put("active_clone_slot", WeChatSlot.PRIMARY.wire)
+        envelope.put("wechat_clone_slot", WeChatSlot.PRIMARY.wire)
+        envelope.put("clone_slot", WeChatSlot.PRIMARY.wire)
+        envelope.put("wechat_login_state", "logged_in")
+        envelope.put("logged_in", true)
+        envelope.put("verified_wechat_id", boundId)
+        envelope.put("logged_in_wechat_id", boundId)
+        if (contact.subscriptionId.isNotBlank()) envelope.put("subscription_id", contact.subscriptionId)
+        contact.bindingVersion?.takeIf { it > 0 }?.let { envelope.put("binding_version", it) }
+        envelope.put("contact_verification_id", contact.serverVerificationId)
+        envelope.put("stable_contact_id_verified", true)
+        envelope.put("verified_stable_contact_id", contact.stableContactId)
+        envelope.put("stable_contact_id", contact.stableContactId)
+        envelope.put("role", contact.role.liveWire())
+        envelope.put("live_role", contact.role.liveWire())
+        envelope.put("is_group", false)
+        envelope.put("wechat_window_source", "primary_verified")
+        envelope.put("isolation_blocked", false)
+        envelope.remove("block_error_code")
+        envelope.put("nodes", arr)
+        envelope.put("node_count", nodes.size)
+        envelope.put("truncated_nodes", 0)
+        envelope.remove("ui_diff")
+        logDiag(
+            "snapshot ok win=" + expectedWindowId + " title=" + scan.titleText + " inputLen=" + effectiveInputText.length +
+                " send=" + scan.hasSendButton + " pending=" + (activePending != null) + " nodes=" + nodes.size,
+        )
+        return true
+    }
+
+    internal suspend fun captureSingleWindowForPrepare(
+        svc: AgentAccessibilityService,
+        expectedWindowId: Int,
+        expectedDisplayName: String,
+    ): SnapshotScan? {
+        if (svc.inspectImeVisibleForReconcile()) {
+            svc.performGlobalNamedAction("back")
+            delay(800L)
+        }
+        return captureSingleWindow(svc, null, expectedWindowId, allowIme = false) { bmp ->
+            scanBitmap(bmp, expectedDisplayName)
+        }
+    }
+
+    internal suspend fun scanBitmap(
+        bmp: Bitmap,
+        expectedDisplayName: String,
+        includeBubbles: Boolean = true,
+        includeMessageBubbles: Boolean = true,
+    ): SnapshotScan {
+        val tStart = System.currentTimeMillis()
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0) return SnapshotScan(false, "bad_bitmap")
+        if (isNearBlackFrame(bmp)) {
+            logDiag("FLAG_SECURE suspected: captured frame is near-black (${w}x${h}), refusing OCR/automation")
+            return SnapshotScan(false, "WECHAT_FLAG_SECURE_BLOCKED")
+        }
+
+        // OCR top bar and bottom input region. Skip full message-list OCR unless bubble confirmation is requested.
+        val topBottomPx = (h * 0.135f).toInt().coerceIn(80, h)
+        val bottomStartPx = (h * 0.60f).toInt().coerceIn(topBottomPx + 10, h - 1)
+        val topLines = recognizeRegion(bmp, 0, 0, w, topBottomPx, scale = 2)
+        val bottomLines = recognizeRegion(bmp, 0, bottomStartPx, w, h, scale = 2)
+        val allLines = topLines + bottomLines
+
+        if (allLines.any { b -> BLOCKED_SCREEN_KEYWORDS.any { kw -> b.text.contains(kw) } }) {
+            return SnapshotScan(false, "blocked_keyword_on_screen")
+        }
+
+        // 1. Header title candidates: TextView-like OCR blocks in top strip with norm cy in 35..130, cx in 110..860
+        val topCands = topLines.filter { b ->
+            val bNorm = b.boundsNorm
+            val cy = (bNorm[1] + bNorm[3]) / 2
+            val cx = (bNorm[0] + bNorm[2]) / 2
+            cy in 30..135 && cx in 100..860 && b.text.trim().isNotEmpty() &&
+                b.text.trim() !in setOf("返回", "更多", "Back", "返回聊天") &&
+                !Regex("^\\d{1,2}:\\d{2}$").matches(b.text.trim())
+        }
+        // Merge adjacent fragments on same baseline in center area (e.g. 酷客 + (1))
+        val titleCandidates = mergeSameLineBlocks(topCands)
+        val expectedClean = expectedDisplayName.trim()
+        val matchedTitle = titleCandidates.firstOrNull { b ->
+            val t = b.text.trim()
+            !VerifiedSendOcrPolicy.hasGroupTitleMarker(t) &&
+                (t == expectedClean || WeChatInAppAccountDetector.titlesMatch(t, expectedClean))
+        }
+        if (matchedTitle == null) {
+            logDiag("title mismatch expected=$expectedClean candidates=${titleCandidates.map { it.text.trim() }}")
+            return SnapshotScan(false, "title_mismatch:${titleCandidates.joinToString("|") { it.text.trim() }}")
+        }
+        // Also ensure no bottom home tab bar is visible (we must be in private chat, not home list)
+        val hasHomeTabs = bottomLines.count { b ->
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            cy >= 910 && b.text.trim() in setOf("微信", "通讯录", "发现", "我")
+        } >= 3
+        if (hasHomeTabs) return SnapshotScan(false, "on_home_tab_list")
+        val mb = matchedTitle.boundsNorm
+        val detachedMemberCount = topLines.any { frag ->
+            Regex("""\(\d+\)$""").matches(frag.text.trim()) &&
+                (frag.boundsNorm[0] - mb[2]) in 0..180 &&
+                abs(((frag.boundsNorm[1] + frag.boundsNorm[3]) / 2) - ((mb[1] + mb[3]) / 2)) <= 24
+        }
+        if (detachedMemberCount) return SnapshotScan(false, "group_member_count_in_header")
+
+        // 2. Input bar geometry. Caller hides IME before verified_send_chat snapshot so input bar is in bottom band.
+        val inputBox = findWhiteInputBox(bmp) ?: return SnapshotScan(false, "input_box_not_found")
+        val msgBottomPx = (inputBox[1] - (h * 0.006f).toInt()).coerceAtLeast(topBottomPx + 40)
+        val midLines = if (includeBubbles && includeMessageBubbles) {
+            recognizeRegion(bmp, 0, topBottomPx + 8, w, msgBottomPx, scale = 1)
+        } else {
+            emptyList()
+        }
+        val textRoi = intArrayOf(
+            inputBox[0] + ((inputBox[2] - inputBox[0]) * 0.05f).toInt(),
+            inputBox[1] + 6,
+            inputBox[2] - ((inputBox[2] - inputBox[0]) * 0.05f).toInt(),
+            inputBox[3] - 6,
+        )
+
+        val inputText = readInputBoxText(bmp, textRoi, bottomLines)
+
+        // 3. Send button: green rounded button to the right of input box within vertical span
+        var hasSend = false
+        var sendBounds: IntArray? = null
+        val rightStartX = (inputBox[2] + (w * 0.015f).toInt()).coerceAtMost(w - 2)
+        val yPad = ((inputBox[3] - inputBox[1]) * 0.35f).toInt()
+        val sy1 = (inputBox[1] - yPad).coerceAtLeast(0)
+        val sy2 = (inputBox[3] + yPad).coerceAtMost(h - 1)
+        if (rightStartX < sy2 && sy2 > sy1 && w - rightStartX > 20) {
+            val greenRect = findGreenButtonRect(bmp, rightStartX, sy1, w, sy2)
+            if (greenRect != null) {
+                val sendLabelHit = bottomLines.any { b ->
+                    val t = b.text.trim()
+                    val cxPx = (b.boundsNorm[0] + b.boundsNorm[2]) * w / 2000
+                    val cyPx = (b.boundsNorm[1] + b.boundsNorm[3]) * h / 2000
+                    (t == "发送" || t == "Send") &&
+                        cxPx in (greenRect[0] - 30)..(greenRect[2] + 30) &&
+                        cyPx in (greenRect[1] - 30)..(greenRect[3] + 30)
+                }
+                // Green rounded rect in right-hand slot of input bar is the WeChat send button;
+                // require either OCR label match OR crisp green rectangle filling right slot.
+                if (sendLabelHit || greenRect[0] - inputBox[2] >= 8) {
+                    hasSend = true
+                    sendBounds = pxRectToNorm(greenRect, w, h)
+                }
+            }
+        }
+
+        val outgoingRects = if (includeBubbles && includeMessageBubbles) {
+            findOutgoingBubbleRectsNorm(bmp)
+        } else {
+            emptyList()
+        }
+        val bubbles = if (outgoingRects.isNotEmpty()) {
+            midLines.filter { b ->
+                val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                b.text.isNotBlank() && outgoingRects.any { r ->
+                    cx in (r[0] - 15)..(r[2] + 15) && cy in (r[1] - 15)..(r[3] + 15)
+                }
+            }
+        } else {
+            emptyList()
+        }
+        logDiag("scanBitmap done ms=${System.currentTimeMillis() - tStart} inputLen=${inputText.length} hasSend=$hasSend includeBubbles=${includeBubbles && includeMessageBubbles}")
+
+        return SnapshotScan(
+            ok = true,
+            titleText = matchedTitle.text.trim(),
+            titleBoundsNorm = matchedTitle.boundsNorm.copyOf(),
+            inputGeometry = InputGeometry(
+                boxNorm = pxRectToNorm(inputBox, w, h),
+                textBoundsNorm = pxRectToNorm(textRoi, w, h),
+                imeVisible = false,
+            ),
+            inputText = inputText,
+            hasSendButton = hasSend,
+            sendBoundsNorm = sendBounds,
+            bubbleBlocks = bubbles,
+            outgoingBubbleRectsNorm = outgoingRects,
+        )
+    }
+
+    private data class BubbleGroup(val text: String, val bounds: IntArray)
+    private fun findOutgoingBubbleRectsNorm(bmp: Bitmap): List<IntArray> {
+        val w = bmp.width
+        val h = bmp.height
+        val cell = 12
+        val xStart = (w * 0.28f).toInt()
+        val xEnd = (w * 0.88f).toInt()
+        val yStart = (h * 0.13f).toInt()
+        val yEnd = (h * 0.91f).toInt()
+        val cols = ((xEnd - xStart) / cell) + 1
+        val rows = ((yEnd - yStart) / cell) + 1
+        val flags = BooleanArray(cols * rows)
+        for (gy in 0 until rows) {
+            val y = (yStart + gy * cell).coerceAtMost(h - 1)
+            for (gx in 0 until cols) {
+                val x = (xStart + gx * cell).coerceAtMost(w - 1)
+                val c = bmp.getPixel(x, y)
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                if (r in 115..185 && g >= 215 && b in 75..140 && (g - r) >= 45 && (g - b) >= 75) {
+                    flags[gy * cols + gx] = true
+                }
+            }
+        }
+        val seen = BooleanArray(flags.size)
+        val out = ArrayList<IntArray>()
+        for (gy in 0 until rows) {
+            for (gx in 0 until cols) {
+                val idx = gy * cols + gx
+                if (!flags[idx] || seen[idx]) continue
+                var minGx = gx; var maxGx = gx; var minGy = gy; var maxGy = gy
+                val stack = ArrayList<Int>()
+                stack.add(idx); seen[idx] = true
+                while (stack.isNotEmpty()) {
+                    val cur = stack.removeAt(stack.size - 1)
+                    val cx = cur % cols; val cy = cur / cols
+                    if (cx < minGx) minGx = cx
+                    if (cx > maxGx) maxGx = cx
+                    if (cy < minGy) minGy = cy
+                    if (cy > maxGy) maxGy = cy
+                    val nb = intArrayOf(cur - 1, cur + 1, cur - cols, cur + cols)
+                    for (nIdx in nb) {
+                        if (nIdx in flags.indices && flags[nIdx] && !seen[nIdx]) {
+                            val nX = nIdx % cols; val nY = nIdx / cols
+                            if (kotlin.math.abs(nX - cx) + kotlin.math.abs(nY - cy) == 1) {
+                                seen[nIdx] = true; stack.add(nIdx)
+                            }
+                        }
+                    }
+                }
+                val rx1 = xStart + minGx * cell
+                val ry1 = yStart + minGy * cell
+                val rx2 = (xStart + maxGx * cell + cell).coerceAtMost(w)
+                val ry2 = (yStart + maxGy * cell + cell).coerceAtMost(h)
+                if (rx2 - rx1 >= 90 && ry2 - ry1 >= 60) {
+                    out.add(pxRectToNorm(intArrayOf(rx1, ry1, rx2, ry2), w, h))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun clusterRightBubbleGroups(blocks: List<OcrLineBlock>): List<BubbleGroup> {
+        val candidates = blocks.filter { b ->
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            cy in 135..955 && b.text.isNotBlank()
+        }.sortedBy { it.boundsNorm[1] }
+        val groups = ArrayList<MutableList<OcrLineBlock>>()
+        for (b in candidates) {
+            val lastG = groups.lastOrNull()
+            val last = lastG?.lastOrNull()
+            if (last != null) {
+                val gapY = b.boundsNorm[1] - last.boundsNorm[3]
+                val overlapX = min(last.boundsNorm[2], b.boundsNorm[2]) - max(last.boundsNorm[0], b.boundsNorm[0])
+                val rightAlignDiff = abs(last.boundsNorm[2] - b.boundsNorm[2])
+                if (gapY in -10..65 && (overlapX > 40 || rightAlignDiff < 90)) {
+                    lastG.add(b)
+                    continue
+                }
+            }
+            groups.add(mutableListOf(b))
+        }
+        return groups.map { g ->
+            val txt = g.joinToString("") { it.text.trim().replace(" ", "") }
+            val bnds = intArrayOf(
+                g.minOf { it.boundsNorm[0] },
+                g.minOf { it.boundsNorm[1] },
+                g.maxOf { it.boundsNorm[2] },
+                g.maxOf { it.boundsNorm[3] },
+            )
+            BubbleGroup(txt, bnds)
+        }
+    }
+    internal fun rightBubbleMatchesText(ocrGroupText: String, expectedReply: String): Boolean {
+        return VerifiedSendOcrPolicy.rightBubbleMatchesText(ocrGroupText, expectedReply)
+    }
+
+    internal suspend fun executeVerifiedOcrSetText(
+        svc: AgentAccessibilityService,
+        overlayGate: CaptureOverlayGate?,
+        action: JSONObject,
+        verifyGuard: () -> ExecResult?,
+        nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    ): ExecResult {
+        val t0 = System.currentTimeMillis()
+        val text = action.optString("text", "")
+        val expectedStable = action.optString("expected_stable_contact_id", "").trim()
+        if (text.isBlank()) {
+            return ExecResult(false, "ocr_verified", errorCode = "EMPTY_TEXT", detail = "verified set_text text empty")
+        }
+        verifyGuard()?.let { return it }
+
+        val preContact = WeChatIsolationController.engine.getActiveVerifiedContact(nowMsProvider())
+            ?: return ExecResult(false, "ocr_verified", errorCode = "STABLE_CONTACT_UNVERIFIED", detail = "active OCR contact session missing")
+        if (preContact.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE || preContact.serverVerificationId.isBlank() ||
+            preContact.isServerReceiptExpired(nowMsProvider()) ||
+            (expectedStable.isNotEmpty() && preContact.stableContactId != expectedStable)
+        ) {
+            return ExecResult(false, "ocr_verified", errorCode = "STABLE_CONTACT_MISMATCH", detail = "OCR contact session mismatch")
+        }
+        val winId = preContact.windowId
+        if (winId <= 0 || currentSinglePrimaryWinId(svc) != winId || WeChatIsolationController.isPrepareFlowActive()) {
+            clearSendInputAndBubbleState()
+            return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "window mismatch or prepare flow active")
+        }
+
+        val preScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+            scanBitmap(bmp, preContact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+        }
+        if (preScan == null || !preScan.ok || preScan.inputGeometry == null) {
+            return ExecResult(
+                false, "ocr_verified",
+                errorCode = preScan?.reason?.substringBefore(":") ?: "PRE_SET_TEXT_OCR_FAILED",
+                detail = "pre set_text scan failed: " + (preScan?.reason ?: "null"),
+            )
+        }
+        if (preScan.inputText.isNotEmpty()) {
+            return ExecResult(
+                false, "ocr_verified",
+                errorCode = "CUSTOMER_INPUT_DRAFT_PRESENT",
+                detail = "input box already has draft text before set_text",
+            )
+        }
+
+        val box = preScan.inputGeometry.boxNorm
+        val tapX = (box[0] + box[2]) / 2
+        val tapY = (box[1] + box[3]) / 2
+        WeChatIsolationController.setPrepareFlowActive(true)
+        try {
+            verifyGuard()?.let { return it }
+            clearSendInputAndBubbleState()
+
+            val tapLeftX = box[0] + 70
+            val tapMidY = (box[1] + box[3]) / 2
+            svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 80L)
+            delay(1400L)
+            var imeRes = svc.commitTextToFocusedInput(text)
+            if (!imeRes.optBoolean("verifiedBySurrounding", false) && ImeCommitPolicy.shouldRetryImeCommit(
+                    imeRes.optBoolean("commitInvoked", false),
+                    imeRes.optBoolean("committed", false),
+                    imeRes.optBoolean("verifiedBySurrounding", false),
+                ) && !imeRes.optBoolean("clearInvoked", false)
+            ) {
+                logDiag("IME session not started yet (commitInvoked=false); re-tapping input once and retrying once")
+                svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 80L)
+                delay(1200L)
+                imeRes = svc.commitTextToFocusedInput(text)
+            }
+            val surroundVerified = imeRes.optBoolean("verifiedBySurrounding", false)
+            logDiag("IME commitToFocusedInput ok=" + imeRes.optBoolean("ok") + " surroundVerified=" + surroundVerified)
+
+            if (!surroundVerified) {
+                synchronized(sendStateLock) { lastVerifiedExactInput = null }
+                if (imeRes.optBoolean("commitInvoked", false) || imeRes.optBoolean("clearInvoked", false)) {
+                    val cleaned = runCatching { svc.clearFocusedInputAndVerify() }.getOrDefault(false)
+                    logDiag("IME unverified after commitInvoked=true -> cleanup cleared=" + cleaned)
+                    if (svc.inspectImeVisibleForReconcile()) {
+                        svc.performGlobalNamedAction("back")
+                        delay(500L)
+                    }
+                }
+                return ExecResult(
+                    false, "ocr_verified",
+                    errorCode = INPUT_TEXT_MISMATCH,
+                    detail = "IME commitText not verified by surrounding text (commitInvoked=" +
+                        imeRes.optBoolean("commitInvoked") + ", reason=" + imeRes.optString("reason") + "); refusing paste fallback",
+                )
+            }
+
+            var hideTries = 0
+            while (hideTries < 2 && svc.inspectImeVisibleForReconcile()) {
+                val fg = svc.getVisibleAppWindowMetas().singleOrNull()
+                if (fg == null || fg.pkg != WECHAT_PACKAGE || !fg.isFocused) break
+                svc.performGlobalNamedAction("back")
+                delay(800L)
+                hideTries++
+            }
+            delay(300L)
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+
+            val postScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+                scanBitmap(bmp, preContact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+            }
+            val hasSend = postScan != null && postScan.ok && postScan.hasSendButton && postScan.sendBoundsNorm != null
+            val textOk = postScan != null && postScan.inputText.isNotEmpty() && (
+                VerifiedSendOcrPolicy.inputTextSufficientlyMatches(postScan.inputText, text) || surroundVerified
+            )
+            logDiag("IME commit post-hide scan ok=${postScan?.ok} reason=${postScan?.reason} hasSend=$hasSend textOk=$textOk inputLen=${postScan?.inputText?.length}")
+            if (!hasSend || !textOk) {
+                synchronized(sendStateLock) { lastVerifiedExactInput = null }
+                runCatching { svc.clearFocusedInputAndVerify() }
+                return ExecResult(
+                    false, "ocr_verified",
+                    errorCode = INPUT_TEXT_MISMATCH,
+                    detail = "post-commit input box OCR verification failed (hasSend=$hasSend, inputLen=${postScan?.inputText?.length}); refusing fallback",
+                )
+            }
+
+            synchronized(sendStateLock) {
+                lastVerifiedExactInput = VerifiedSendOcrPolicy.ExactInputCache(
+                    stableContactId = preContact.stableContactId,
+                    serverVerificationId = preContact.serverVerificationId,
+                    windowId = winId,
+                    text = text,
+                    verifiedAtMs = nowMsProvider(),
+                    surroundProven = surroundVerified,
+                )
+            }
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+            return ExecResult(
+                true, "ocr_verified",
+                detail = "a11y_ime_commit_verified_ok(len=${text.length},surround=$surroundVerified)",
+                latencyMs = System.currentTimeMillis() - t0,
+                resolvedCenterNorm = tapX to tapY,
+            )
+        } finally {
+            WeChatIsolationController.setPrepareFlowActive(false)
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+        }
+    }
+
+    internal suspend fun executeVerifiedOcrTap(
+        svc: AgentAccessibilityService,
+        overlayGate: CaptureOverlayGate?,
+        action: JSONObject,
+        verifyGuard: () -> ExecResult?,
+        nowMsProvider: () -> Long = { System.currentTimeMillis() },
+    ): ExecResult {
+        val t0 = System.currentTimeMillis()
+        verifyGuard()?.let { return it }
+        val expectedStable = action.optString("expected_stable_contact_id", "").trim()
+        val contact = WeChatIsolationController.engine.getActiveVerifiedContact(nowMsProvider())
+            ?: return ExecResult(false, "ocr_verified", errorCode = "STABLE_CONTACT_UNVERIFIED", detail = "active OCR contact session missing before tap")
+        if (contact.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE || contact.serverVerificationId.isBlank() ||
+            contact.isServerReceiptExpired(nowMsProvider()) ||
+            (expectedStable.isNotEmpty() && contact.stableContactId != expectedStable)
+        ) {
+            return ExecResult(false, "ocr_verified", errorCode = "STABLE_CONTACT_MISMATCH", detail = "OCR contact mismatch before tap")
+        }
+        val winId = contact.windowId
+        if (winId <= 0 || currentSinglePrimaryWinId(svc) != winId || WeChatIsolationController.isPrepareFlowActive()) {
+            return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "window mismatch or prepare flow active before tap")
+        }
+
+        val reqX = action.optInt("x", -1)
+        val reqY = action.optInt("y", -1)
+        val scan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+            scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
+        }
+        val cachedExact = synchronized(sendStateLock) {
+            VerifiedSendOcrPolicy.validExactInputFor(
+                lastVerifiedExactInput, contact.stableContactId, contact.serverVerificationId, winId, nowMsProvider(),
+            )
+        }
+        val preTapTextOk = cachedExact != null && scan != null && (
+            VerifiedSendOcrPolicy.inputTextSufficientlyMatches(scan.inputText, cachedExact.text) ||
+                (cachedExact.surroundProven && scan.inputText.isNotEmpty())
+        )
+        if (scan == null || !scan.ok || !scan.hasSendButton || scan.sendBoundsNorm == null || !preTapTextOk) {
+            logDiag("pre-tap scan rejected ok=${scan?.ok} reason=${scan?.reason} hasSend=${scan?.hasSendButton} inputLen=${scan?.inputText?.length} cachedExact=${cachedExact != null}")
+            return ExecResult(false, "ocr_verified", errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH", detail = "pre-tap exact committed text or green send button not verified")
+        }
+        val exactReply = cachedExact.text
+        val sb = scan.sendBoundsNorm
+        val scx = (sb[0] + sb[2]) / 2
+        val scy = (sb[1] + sb[3]) / 2
+        if (reqX in 0..1000 && reqY in 0..1000 && (abs(scx - reqX) > 45 || abs(scy - reqY) > 45)) {
+            return ExecResult(
+                false, "ocr_verified", errorCode = "SEND_BUTTON_POSITION_CHANGED",
+                detail = "send button moved ($reqX,$reqY -> $scx,$scy)",
+            )
+        }
+
+        WeChatIsolationController.setPrepareFlowActive(true)
+        try {
+            verifyGuard()?.let { return it }
+            val leftOfCaret = svc.readFocusedLeftOfCaret()
+            if (!leftOfCaret.isNullOrEmpty() &&
+                VerifiedSendOcrPolicy.canonicalForCompare(leftOfCaret) != VerifiedSendOcrPolicy.canonicalForCompare(exactReply)
+            ) {
+                synchronized(sendStateLock) { lastVerifiedExactInput = null }
+                return ExecResult(false, "ocr_verified", errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH", detail = "focused caret-left text changed before send tap")
+            }
+            if (svc.inspectImeVisibleForReconcile()) {
+                val fg = svc.getVisibleAppWindowMetas().singleOrNull()
+                if (fg != null && fg.pkg == WECHAT_PACKAGE && fg.isFocused) {
+                    svc.performGlobalNamedAction("back")
+                    delay(700L)
+                }
+            }
+
+            val baselineGroups = clusterRightBubbleGroups(scan.bubbleBlocks)
+                .map { VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds) }
+                .filter { VerifiedSendOcrPolicy.isRightBubbleGroup(it.bounds) }
+                .sortedBy { it.bounds[3] }
+            val baselineBottom = baselineGroups.lastOrNull()
+            val baselineMatchCount = baselineGroups.count { VerifiedSendOcrPolicy.rightBubbleMatchesText(it.text, exactReply) }
+            val nowMs = System.currentTimeMillis()
+            synchronized(sendStateLock) {
+                confirmedBubbleCredential = null
+                lastVerifiedExactInput = null
+                pendingPostSend = VerifiedSendOcrPolicy.PendingPostSendVerification(
+                    stableContactId = contact.stableContactId,
+                    serverVerificationId = contact.serverVerificationId,
+                    windowId = winId,
+                    replyText = exactReply,
+                    baselineBottomBounds = baselineBottom?.bounds?.copyOf(),
+                    baselineBottomText = baselineBottom?.text.orEmpty(),
+                    baselineMatchCount = baselineMatchCount,
+                    createdAtMs = nowMs,
+                )
+            }
+
+            val dispatched = svc.dispatchNormTap(scx, scy, durationMs = 85L)
+            if (!dispatched) {
+                logDiag("dispatchNormTap returned false after pending recorded; reporting send_dispatched_unconfirmed (never re-tap)")
+                return ExecResult(
+                    true, "ocr_verified",
+                    detail = "send_dispatched_unconfirmed",
+                    latencyMs = System.currentTimeMillis() - t0,
+                    resolvedCenterNorm = scx to scy,
+                )
+            }
+            delay(1200L)
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+
+            val confirmDeadline = t0 + 9_000L
+            var confirmedSeen = false
+            var attempt = 0
+            while (!confirmedSeen && attempt < 3 && System.currentTimeMillis() < confirmDeadline) {
+                attempt++
+                val pollScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+                    scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
+                }
+                if (pollScan != null && pollScan.ok && pollScan.inputText.isEmpty()) {
+                    val groups = clusterRightBubbleGroups(pollScan.bubbleBlocks).map {
+                        VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds)
+                    }
+                    val found = VerifiedSendOcrPolicy.findConfirmedNewBottomBubble(
+                        baselineBottom?.bounds, baselineBottom?.text.orEmpty(), baselineMatchCount,
+                        groups, pollScan.inputText, exactReply,
+                    )
+                    if (found != null) {
+                        confirmedSeen = true
+                        synchronized(sendStateLock) {
+                            confirmedBubbleCredential = VerifiedSendOcrPolicy.ConfirmedBubbleCredential(
+                                stableContactId = contact.stableContactId,
+                                serverVerificationId = contact.serverVerificationId,
+                                windowId = winId,
+                                text = exactReply,
+                                boundsNorm = found.bounds.copyOf(),
+                                createdAtMs = System.currentTimeMillis(),
+                            )
+                        }
+                        logDiag("post-tap real OCR new bottom bubble confirmed bounds=" + found.bounds.joinToString(","))
+                    } else {
+                        logDiag("post-tap poll $attempt no new bottom bubble yet")
+                    }
+                } else {
+                    logDiag("post-tap poll $attempt state ok=${pollScan?.ok} inputLen=${pollScan?.inputText?.length}")
+                }
+                if (!confirmedSeen) delay(500L)
+            }
+            return ExecResult(
+                true, "ocr_verified",
+                detail = if (confirmedSeen) "verified_ocr_send_tap_confirmed" else "send_dispatched_unconfirmed",
+                latencyMs = System.currentTimeMillis() - t0,
+                resolvedCenterNorm = scx to scy,
+            )
+        } finally {
+            WeChatIsolationController.setPrepareFlowActive(false)
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+        }
+    }
+
+    private fun currentSinglePrimaryWinId(svc: AgentAccessibilityService): Int? {
+        val metas = svc.getVisibleAppWindowMetas()
+        if (metas.size != 1) return null
+        val m = metas.single()
+        if (m.pkg != WECHAT_PACKAGE || !m.isFocused || m.windowId <= 0) return null
+        return m.windowId
+    }
+
+    /**
+     * Detects `FLAG_SECURE` black frames (WeChat `checkEvilServiceStatus` / `screenshot_disable`).
+     * Excludes the top status bar and bottom navigation bar and checks mean luminance + stddev.
+     */
+    internal fun isNearBlackFrame(bmp: Bitmap): Boolean {
+        val w = bmp.width
+        val h = bmp.height
+        if (w < 32 || h < 64) return false
+        val x0 = w / 8
+        val x1 = (w * 7) / 8
+        val y0 = h / 10
+        val y1 = (h * 9) / 10
+        val sw = x1 - x0
+        val sh = y1 - y0
+        if (sw <= 0 || sh <= 0) return false
+        val step = 8
+        val cols = (sw + step - 1) / step
+        val rows = (sh + step - 1) / step
+        val pixels = IntArray(cols * rows)
+        var idx = 0
+        for (r in 0 until rows) {
+            val py = (y0 + r * step).coerceAtMost(h - 1)
+            for (c in 0 until cols) {
+                val px = (x0 + c * step).coerceAtMost(w - 1)
+                pixels[idx++] = bmp.getPixel(px, py)
+            }
+        }
+        return WeChatAccRiskGuard.isNearBlackPixelArray(
+            pixels = pixels,
+            width = cols,
+            height = rows,
+            stride = 1,
+        )
+    }
+
+    internal fun inputTextSufficientlyMatches(actual: String, expected: String): Boolean {
+        return VerifiedSendOcrPolicy.inputTextSufficientlyMatches(actual, expected)
+    }
+
+    /**
+     * Finds WeChat's black horizontal input context menu bar (黑底白字工具条) above the input box.
+     * Returns IntArray(leftPx, topPx, rightPx, bottomPx) or null.
+     */
+
+    internal fun canonicalForCompare(raw: String): String {
+        return VerifiedSendOcrPolicy.canonicalForCompare(raw)
+    }
+
+    private fun pxRectToNorm(r: IntArray, w: Int, h: Int): IntArray = intArrayOf(
+        (r[0] * 1000 / w).coerceIn(0, 1000),
+        (r[1] * 1000 / h).coerceIn(0, 1000),
+        (r[2] * 1000 / w).coerceIn(0, 1000),
+        (r[3] * 1000 / h).coerceIn(0, 1000),
+    )
+
+    private fun isNearWhite(c: Int): Boolean {
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        return r >= 253 && g >= 253 && b >= 253
+    }
+
+    private fun findWhiteInputBox(bmp: Bitmap): IntArray? {
+        val w = bmp.width
+        val h = bmp.height
+        val minY = (h * 0.62f).toInt()
+        val maxY = (h * 0.985f).toInt()
+        // WeChat chat input box interior is pure #FFFFFF (255), whereas the surrounding bottom bar is #F7F7F7 (247)
+        // and message bubbles above are white too. Anchor on left border (x in 0.105..0.14w, white after non-white)
+        // and right border (x in 0.68..0.795w, white before non-white 247 bar), so text strokes inside never break it.
+        data class RowEdge(val y: Int, val left: Int, val right: Int)
+        val edges = ArrayList<RowEdge>()
+        var y = minY
+        while (y < maxY) {
+            var left = -1
+            var lx = (w * 0.105f).toInt()
+            val lxEnd = (w * 0.14f).toInt()
+            while (lx < lxEnd) {
+                if (isNearWhite(bmp.getPixel(lx, y)) &&
+                    !isNearWhite(bmp.getPixel(lx - 2, y)) &&
+                    isNearWhite(bmp.getPixel((lx + 8).coerceAtMost(w - 1), y))
+                ) {
+                    left = lx
+                    break
+                }
+                lx++
+            }
+            if (left >= 0) {
+                var right = -1
+                var rx = (w * 0.795f).toInt()
+                val rxEnd = (w * 0.68f).toInt()
+                while (rx > rxEnd) {
+                    if (isNearWhite(bmp.getPixel(rx, y)) &&
+                        !isNearWhite(bmp.getPixel((rx + 2).coerceAtMost(w - 1), y)) &&
+                        isNearWhite(bmp.getPixel((rx - 8).coerceAtLeast(0), y))
+                    ) {
+                        right = rx
+                        break
+                    }
+                    rx--
+                }
+                if (right > left && (right - left) >= (w * 0.58f).toInt()) {
+                    edges.add(RowEdge(y, left, right))
+                }
+            }
+            y += 2
+        }
+        if (edges.isEmpty()) return null
+        val runs = ArrayList<MutableList<RowEdge>>()
+        for (e in edges) {
+            val lastRun = runs.lastOrNull()
+            if (lastRun == null || e.y - lastRun.last().y > 8) {
+                runs.add(mutableListOf(e))
+            } else {
+                lastRun.add(e)
+            }
+        }
+        val validRuns = runs.filter { it.last().y - it.first().y >= 44 }
+        if (validRuns.isEmpty()) return null
+        val run = validRuns.last()
+        val lefts = run.map { it.left }.sorted()
+        val rights = run.map { it.right }.sorted()
+        val x1 = lefts[lefts.size / 2]
+        val x2 = rights[rights.size / 2]
+        val y1 = run.first().y
+        val y2 = run.last().y
+        if (x2 - x1 < w * 0.55f) return null
+        return intArrayOf(x1, y1, x2, y2)
+    }
+
+    private suspend fun readInputBoxText(bmp: Bitmap, textRoiPx: IntArray, bottomLines: List<OcrLineBlock>): String {
+        val w = bmp.width
+        val h = bmp.height
+        val x1 = textRoiPx[0].coerceIn(0, w - 1)
+        val x2 = textRoiPx[2].coerceIn(x1 + 1, w)
+        val y1 = textRoiPx[1].coerceIn(0, h - 1)
+        val y2 = textRoiPx[3].coerceIn(y1 + 1, h)
+
+        // Dark-pixel evidence (real typed text is near-black #191919 ~ gray 25, cursor line is thin <4px wide)
+        var darkPixels = 0
+        var darkCols = 0
+        for (x in x1 until x2 step 2) {
+            var colDark = 0
+            for (y in y1 until y2) {
+                val c = bmp.getPixel(x, y)
+                val g = (((c shr 16) and 0xFF) + ((c shr 8) and 0xFF) + (c and 0xFF)) / 3
+                if (g < 95) {
+                    darkPixels++
+                    colDark++
+                }
+            }
+            // Text strokes span at least 3 rows of dark pixels in a column
+            if (colDark >= 3) darkCols++
+        }
+        if (darkCols < 6 || darkPixels < 30) return ""
+
+        // OCR crop of text ROI upscaled 2x for best punctuation accuracy
+        val ocrLines = recognizeRegion(bmp, x1, y1, x2, y2, scale = 3)
+        val filtered = ocrLines.filter { b ->
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            cy in (y1 * 1000 / h - 25)..(y2 * 1000 / h + 25) && b.text.isNotBlank()
+        }
+        // Group into visual lines by vertical center proximity FIRST, then order by x within each line.
+        // (Sorting purely by x scrambles multi-line text when line 2 starts further left than line 1.)
+        val lineGroups = ArrayList<MutableList<OcrLineBlock>>()
+        val lineCys = ArrayList<Int>()
+        for (b in filtered.sortedBy { it.boundsNorm[1] }) {
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            val bh = (b.boundsNorm[3] - b.boundsNorm[1]).coerceAtLeast(12)
+            val idx = lineCys.indexOfFirst { lcy -> abs(cy - lcy) <= max(10, (bh * 0.65f).toInt()) }
+            if (idx >= 0) {
+                lineGroups[idx].add(b)
+                lineCys[idx] = lineGroups[idx].map { (it.boundsNorm[1] + it.boundsNorm[3]) / 2 }.average().toInt()
+            } else {
+                lineGroups.add(mutableListOf(b))
+                lineCys.add(cy)
+            }
+        }
+        val orderedIndices = lineCys.indices.sortedBy { lineCys[it] }
+        val sorted = ArrayList<OcrLineBlock>()
+        for (li in orderedIndices) {
+            sorted.addAll(lineGroups[li].sortedBy { it.boundsNorm[0] })
+        }
+        val joined = sorted.joinToString(" ") { it.text.trim() }.trim()
+        val compact = joined.filterNot { it.isWhitespace() }
+        val hintCompact = compact.replace("转文字", "")
+        if (compact.isNotEmpty() && HINT_PHRASES.any { hint -> compact.contains(hint) || hintCompact == hint.replace("转文字", "") }) {
+            // If dark pixels are tiny (hint text is gray 204 so wouldn't pass <95 anyway), treat hint as empty.
+            if (darkCols < 12) return ""
+        }
+        return joined
+    }
+
+    private fun isGreenSendPixel(c: Int): Boolean {
+        val a = (c ushr 24) and 0xFF
+        if (a < 128) return false
+        val r = (c shr 16) and 0xFF
+        val g = (c shr 8) and 0xFF
+        val b = c and 0xFF
+        return g >= 145 && (g - r) >= 65 && (g - b) >= 55 && r <= 80
+    }
+
+    private fun findGreenButtonRect(bmp: Bitmap, x1: Int, y1: Int, x2: Int, y2: Int): IntArray? {
+        var minX = Int.MAX_VALUE
+        var minY = Int.MAX_VALUE
+        var maxX = Int.MIN_VALUE
+        var maxY = Int.MIN_VALUE
+        var count = 0
+        for (y in y1 until y2) {
+            for (x in x1 until x2) {
+                if (isGreenSendPixel(bmp.getPixel(x, y))) {
+                    count++
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (count < 800) return null
+        val bw = maxX - minX + 1
+        val bh = maxY - minY + 1
+        if (bw !in 40..240 || bh !in 40..180) return null
+        if (count < (bw * bh * 0.38f).toInt()) return null
+        return intArrayOf(minX, minY, maxX + 1, maxY + 1)
+    }
+
+    private fun mergeSameLineBlocks(blocks: List<OcrLineBlock>): List<OcrLineBlock> {
+        val sorted = blocks.sortedBy { it.boundsNorm[0] }
+        val out = ArrayList<OcrLineBlock>()
+        for (b in sorted) {
+            val prev = out.lastOrNull()
+            if (prev != null) {
+                val cy1 = (prev.boundsNorm[1] + prev.boundsNorm[3]) / 2
+                val cy2 = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                if (abs(cy1 - cy2) <= 18 && b.boundsNorm[0] - prev.boundsNorm[2] in 0..40) {
+                    val nb = intArrayOf(
+                        min(prev.boundsNorm[0], b.boundsNorm[0]),
+                        min(prev.boundsNorm[1], b.boundsNorm[1]),
+                        max(prev.boundsNorm[2], b.boundsNorm[2]),
+                        max(prev.boundsNorm[3], b.boundsNorm[3]),
+                    )
+                    out[out.size - 1] = prev.copy(text = prev.text + b.text, boundsNorm = nb)
+                    continue
+                }
+            }
+            out.add(b)
+        }
+        return out
+    }
+
+    private suspend fun recognizeRegion(
+        bmp: Bitmap,
+        x1: Int,
+        y1: Int,
+        x2: Int,
+        y2: Int,
+        scale: Int,
+    ): List<OcrLineBlock> {
+        val w = bmp.width
+        val h = bmp.height
+        val rx1 = x1.coerceIn(0, w - 1)
+        val ry1 = y1.coerceIn(0, h - 1)
+        val rx2 = x2.coerceIn(rx1 + 1, w)
+        val ry2 = y2.coerceIn(ry1 + 1, h)
+        val rw = rx2 - rx1
+        val rh = ry2 - ry1
+        val crop = Bitmap.createBitmap(bmp, rx1, ry1, rw, rh)
+        val scaled = if (scale > 1) {
+            Bitmap.createScaledBitmap(crop, rw * scale, rh * scale, true)
+        } else {
+            crop
+        }
+        val sw = scaled.width.coerceAtLeast(1)
+        val sh = scaled.height.coerceAtLeast(1)
+        try {
+            return withTimeoutOrNull(4500L) {
+                suspendCancellableCoroutine<List<OcrLineBlock>> { cont ->
+                    val recognizer = getSharedOcrRecognizer()
+                    runCatching {
+                        recognizer.process(InputImage.fromBitmap(scaled, 0)).addOnCompleteListener { task ->
+                            val out = ArrayList<OcrLineBlock>()
+                            if (task.isSuccessful && !task.isCanceled) {
+                                for (b in task.result.textBlocks) {
+                                    for (line in b.lines) {
+                                        val box = line.boundingBox ?: continue
+                                        val left = rx1 + (box.left * rw / sw)
+                                        val right = rx1 + (box.right * rw / sw)
+                                        val top = ry1 + (box.top * rh / sh)
+                                        val bottom = ry1 + (box.bottom * rh / sh)
+                                        LocalScreenOcrCapture.toNormalizedLineBlock(
+                                            rawText = line.text,
+                                            left = left,
+                                            top = top,
+                                            right = right,
+                                            bottom = bottom,
+                                            widthPx = w,
+                                            heightPx = h,
+                                            rawConfidence = line.confidence,
+                                        )?.let { out.add(it) }
+                                    }
+                                }
+                            }
+                            if (cont.isActive) cont.resume(out) {}
+                        }
+                    }.onFailure {
+                        if (cont.isActive) cont.resume(emptyList()) {}
+                    }
+                }
+            } ?: emptyList()
+        } finally {
+            runCatching { if (scaled !== crop && !scaled.isRecycled) scaled.recycle() }
+            runCatching { if (!crop.isRecycled) crop.recycle() }
+        }
+    }
+}

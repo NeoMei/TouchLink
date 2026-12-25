@@ -630,6 +630,34 @@ object WeChatChatBackfillVerifier {
     private fun canonicalizeTimeBarForCorroboration(text: String): String =
         text.trim().replace('：', ':').replace(Regex("\\s+"), "")
 
+    /**
+     * Secondary-pass verified centered time bar text.
+     * Handles primary OCR gluing 1-2 stray digit/stroke glyphs onto a valid minute-precision time bar
+     * (e.g. primary "昨天 13:561" vs secondary "昨天 13:56"). WeChat time bars never carry seconds,
+     * so a trailing suffix after a complete valid time bar is OCR stroke noise. Returns the canonical
+     * secondary text so baseline and live-step anchors hash the identical time string.
+     */
+    internal fun resolveCorroboratedTimeBarText(block: OcrLineBlock): String? {
+        // Only correct primary text that fails TIME_BAR_REGEX; keep valid primary strings verbatim.
+        if (TIME_BAR_REGEX.matches(block.text.trim())) return null
+        if (hasBubbleContainerEvidence(block)) return null
+        val b = block.boundsNorm
+        if (b.size != 4 || b[0] < 250 || b[2] > 750) return null
+        if (!hasValidHighConfidence(block.secondaryConfidence)) return null
+        val secondary = block.secondaryText.trim().replace('：', ':').replace(Regex("\\s+"), " ")
+        if (!TIME_BAR_REGEX.matches(secondary)) return null
+        val primary = block.text.trim()
+        if (primary.isEmpty()) return null
+        val pCompact = canonicalizeTimeBarForCorroboration(primary)
+        val sCompact = canonicalizeTimeBarForCorroboration(secondary)
+        if (primary == secondary || pCompact == sCompact) return sCompact
+        if (!pCompact.startsWith(sCompact)) return null
+        val suffix = pCompact.removePrefix(sCompact)
+        if (suffix.length !in 1..2) return null
+        if (!suffix.all { ch -> ch in '0'..'9' || ch == '|' || ch == 'l' || ch == 'I' }) return null
+        return sCompact
+    }
+
     private fun isCjkIdeographChar(ch: Char): Boolean {
         val cp = ch.code
         return cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0xF900..0xFAFF
@@ -729,6 +757,42 @@ object WeChatChatBackfillVerifier {
         return parts.joinToString(" ")
     }
 
+    private fun isEdgeOcrNoisePunct(ch: Char): Boolean = when (ch) {
+        '.', ',', '，', '。', '．', '·', '、', '?', '？', ':', '：', ';', '；',
+        '|', '｜', '!', '！', '\'', '’', '‘', '"', '“', '”', '~', '～', '-', '_', '—', '–', '－',
+        '【', '（', '(', '[', '〈', '〈', '〉', '《', '》', '「' -> true
+        else -> false
+    }
+
+    /**
+     * Strip at most 2 leading non-alphanumeric non-CJK glyph artifacts produced by
+     * left crop-boundary overlap with the avatar or bubble arrow (e.g. "?你好", "．你好", "【你站着").
+     * Trailing punctuation (such as "?" vs no "?") and all letters/digits/CJK are never stripped.
+     */
+    private fun stripEdgeOcrPunctuationNoise(s: String): String {
+        var start = 0
+        var end = s.length
+        var strippedStart = 0
+        while (start < end && strippedStart < 2 && isEdgeOcrNoisePunct(s[start])) {
+            start++
+            strippedStart++
+        }
+        return s.substring(start, end)
+    }
+
+    internal fun hasEdgeArtifactCjkCorroboration(primary: String, secondary: String): Boolean {
+        val cp = canonicalizeCjkSentencePunctuationLine(primary) ?: return false
+        val cs = canonicalizeCjkSentencePunctuationLine(secondary) ?: return false
+        val sp = stripEdgeOcrPunctuationNoise(cp)
+        val ss = stripEdgeOcrPunctuationNoise(cs)
+        if (sp.isEmpty() || sp != ss) return false
+        var cjkCount = 0
+        for (ch in sp) {
+            if (isCjkIdeographChar(ch)) cjkCount++
+        }
+        return cjkCount >= 3
+    }
+
     internal fun hasCorroboratedTextConfidence(
         block: OcrLineBlock,
         allowWechatIdLabelColonFold: Boolean = false,
@@ -741,20 +805,20 @@ object WeChatChatBackfillVerifier {
         if (primary.isEmpty() || secondary.isEmpty()) return false
         if (primary == secondary) return true
         val b = block.boundsNorm
-        if (!hasBubbleContainerEvidence(block) &&
-            b.size == 4 &&
-            b[0] >= 250 &&
-            b[2] <= 750 &&
-            TIME_BAR_REGEX.matches(primary) &&
-            TIME_BAR_REGEX.matches(secondary) &&
-            canonicalizeTimeBarForCorroboration(primary) == canonicalizeTimeBarForCorroboration(secondary)
-        ) {
-            return true
+        if (!hasBubbleContainerEvidence(block) && b.size == 4 && b[0] >= 250 && b[2] <= 750) {
+            if (resolveCorroboratedTimeBarText(block) != null) return true
+            if (TIME_BAR_REGEX.matches(primary) &&
+                TIME_BAR_REGEX.matches(secondary) &&
+                canonicalizeTimeBarForCorroboration(primary) == canonicalizeTimeBarForCorroboration(secondary)
+            ) {
+                return true
+            }
         }
         if (!allowWechatIdLabelColonFold) {
             val canonPrimary = canonicalizeCjkSentencePunctuationLine(primary)
             val canonSecondary = canonicalizeCjkSentencePunctuationLine(secondary)
-            return canonPrimary != null && canonPrimary == canonSecondary
+            if (canonPrimary != null && canonPrimary == canonSecondary) return true
+            return hasEdgeArtifactCjkCorroboration(primary, secondary)
         }
         val foldedPrimary = foldWechatIdLabelColonForMatch(primary) ?: return false
         val foldedSecondary = foldWechatIdLabelColonForMatch(secondary) ?: return false
@@ -6657,6 +6721,8 @@ object WeChatChatBackfillVerifier {
         val win: String = "app",
         val isHighConfidenceText: Boolean = hasValidHighConfidence(confidence),
         val provenBubbleSide: Int = 0,
+        val secondaryText: String = "",
+        val secondaryConfidence: Float = 0f,
     )
 
     private data class OcrClusterResult(
@@ -6895,7 +6961,7 @@ object WeChatChatBackfillVerifier {
     ): Boolean {
         return isMergeableChatText(
             box = VisibleTextBox(
-                text = blk.text.trim(),
+                text = resolveCorroboratedTimeBarText(blk) ?: blk.text.trim(),
                 cls = "OcrLine",
                 bounds = blk.boundsNorm,
                 confidence = blk.confidence,
@@ -6964,7 +7030,7 @@ object WeChatChatBackfillVerifier {
         val clustered = mutableListOf<VisibleTextBox>()
         var uncertainInboundBoundary = false
         for (blk in sorted) {
-            val txt = blk.text.trim()
+            val txt = resolveCorroboratedTimeBarText(blk) ?: blk.text.trim()
             val b = blk.boundsNorm
             val inMessageBand = isBoundsInMessageBand(b)
             val side = classifyBoxOrContainerSide(b, blk.hasBubbleContainerProof, blk.bubbleBoundsNorm, blk.provenBubbleSide)
@@ -7014,10 +7080,21 @@ object WeChatChatBackfillVerifier {
                         prev.bounds[1] = minOf(prev.bounds[1], b[1])
                         prev.bounds[2] = maxOf(prev.bounds[2], b[2])
                         prev.bounds[3] = maxOf(prev.bounds[3], b[3])
+                        val mergedSecondary = if (prev.secondaryText.isNotBlank() && blk.secondaryText.isNotBlank()) {
+                            "${prev.secondaryText}\n${blk.secondaryText}"
+                        } else {
+                            ""
+                        }
                         clustered[clustered.lastIndex] = prev.copy(
                             text = "${prev.text}\n$txt",
                             confidence = combineConfidence(prev.confidence, blk.confidence),
                             isHighConfidenceText = prev.isHighConfidenceText && hasCorroboratedTextConfidence(blk),
+                            secondaryText = mergedSecondary,
+                            secondaryConfidence = if (mergedSecondary.isNotEmpty()) {
+                                minOf(prev.secondaryConfidence, blk.secondaryConfidence)
+                            } else {
+                                0f
+                            },
                         )
                         continue
                     }
@@ -7051,6 +7128,8 @@ object WeChatChatBackfillVerifier {
                     hasBubbleContainerProof = blk.hasBubbleContainerProof,
                     isHighConfidenceText = hasCorroboratedTextConfidence(blk),
                     provenBubbleSide = blk.provenBubbleSide,
+                    secondaryText = blk.secondaryText,
+                    secondaryConfidence = blk.secondaryConfidence,
                 )
             )
         }
@@ -7254,6 +7333,7 @@ object WeChatChatBackfillVerifier {
                     if (uncertainNoticeDetail == PrivateChatUncertainDetail.NONE) {
                         uncertainNoticeDetail = PrivateChatUncertainDetail.LOW_CONF_TIME_BAR
                     }
+                    logLowConfidenceParseItemIfDebug("TIME_BAR", box, txt)
                     parsedItems.add(
                         ParsedChatItem(
                             text = txt,
@@ -7312,6 +7392,7 @@ object WeChatChatBackfillVerifier {
                         if (uncertainNoticeDetail == PrivateChatUncertainDetail.NONE) {
                             uncertainNoticeDetail = PrivateChatUncertainDetail.RIGHT_SELF_LOW_CONF
                         }
+                        logLowConfidenceParseItemIfDebug("RIGHT_SELF", box, txt)
                     }
                     parsedItems.add(
                         ParsedChatItem(
@@ -7342,6 +7423,7 @@ object WeChatChatBackfillVerifier {
                             PrivateChatUncertainDetail.BUBBLE_SIDE_AMBIGUOUS
                         }
                     }
+                        logLowConfidenceParseItemIfDebug("AMBIGUOUS_${side}", box, txt)
                 }
                 parsedItems.add(
                     ParsedChatItem(
@@ -7364,6 +7446,7 @@ object WeChatChatBackfillVerifier {
             val canonText = canonicalizeMergedBubbleTextForAnchor(txt)
             if (!box.isHighConfidenceText) {
                 hasLowConfidenceInbound = true
+                logLowConfidenceParseItemIfDebug("LEFT_INBOUND", box, txt)
             }
             val msgType = if (normText in NON_TEXT_PLACEHOLDERS) "non_text" else "text"
             parsedItems.add(
@@ -7398,6 +7481,34 @@ object WeChatChatBackfillVerifier {
             hasUncertainNoticeOrBubble = hasUncertainNoticeOrBubble,
             uncertainDetail = resolvedUncertainDetail,
         )
+    }
+
+    private fun logLowConfidenceParseItemIfDebug(tag: String, box: VisibleTextBox, txt: String) {
+        if (!com.touchlink.android.BuildConfig.DEBUG) return
+        runCatching {
+            val b = box.bounds.joinToString(",")
+            val sb = StringBuilder()
+            if (box.secondaryText.isNotEmpty()) {
+                sb.append(" secConf=").append("%.3f".format(box.secondaryConfidence))
+                    .append(" sec=[").append(box.secondaryText.take(32).replace('\n', '/')).append(']')
+            }
+            android.util.Log.i(
+                "TouchLink",
+                "[LIVE_OCR_LINE] kind=$tag b=[$b] pConf=%.3f isHigh=%s textLen=%d textHash=%s raw=[%s]%s".format(
+                    box.confidence,
+                    box.isHighConfidenceText,
+                    txt.length,
+                    sha256HexForDiag(txt).take(8),
+                    txt.take(32).replace('\n', '/'),
+                    sb.toString(),
+                ),
+            )
+        }
+    }
+
+    private fun sha256HexForDiag(raw: String): String {
+        val d = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return d.joinToString("") { "%02x".format(it) }
     }
 
     private fun resolveVerifiedStableContactId(

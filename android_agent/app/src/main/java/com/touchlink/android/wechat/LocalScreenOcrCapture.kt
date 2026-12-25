@@ -61,7 +61,7 @@ object LocalScreenOcrCapture {
 
     internal const val PIXEL_FORMAT_RGBA_8888 = 1
     internal const val MAX_FRAME_PIXELS = 67_108_864L
-    internal const val DEFAULT_SECOND_PASS_TIMEOUT_MS = 2400L
+    internal const val DEFAULT_SECOND_PASS_TIMEOUT_MS = 3600L
     internal const val COLD_SECOND_PASS_INIT_TIMEOUT_MS = 3000L
     private const val LOG_TAG = "TouchLinkOcr"
 
@@ -185,6 +185,8 @@ object LocalScreenOcrCapture {
         if (!prioritizeIdentity) {
             val b = block.boundsNorm
             if (b.size != 4) return 3
+            // Prioritize in-message-band bubble/CJK text lines so partial completion on timeout
+            // covers customer bubbles before chrome or status-bar tokens.
             if (b[1] <= 160 || b[1] >= 650) return 0
             val inTimeBarLane = !WeChatChatBackfillVerifier.hasBubbleContainerEvidence(block) &&
                 b[0] >= 250 && b[2] <= 750 &&
@@ -269,6 +271,7 @@ object LocalScreenOcrCapture {
         bitmapLease: RefCountedResource? = null,
         recheckMeId: Boolean = false,
         runBubbleAndProfileRecheck: Boolean = false,
+        preservePartialOnTimeout: Boolean = false,
     ): List<OcrLineBlock> {
         if (blocks.isEmpty() || widthPx <= 0 || heightPx <= 0) return blocks
         val shouldCheckProfile = runBubbleAndProfileRecheck &&
@@ -322,8 +325,12 @@ object LocalScreenOcrCapture {
                 inferred -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE
                 else -> WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INIT
             }
-            val baseOut = attachSecondPassDiagState(if (canPreserve) snap!! else blocks, state)
-            return if (!canPreserve && recheckMeId && baseOut.none { it.menuRegionRecheckState.isNotEmpty() }) {
+            val keepPartialLive = preservePartialOnTimeout && !recheckMeId && inferred && lineSnap != null
+            val baseOut = attachSecondPassDiagState(
+                if (canPreserve || keepPartialLive) (snap ?: lineSnap)!! else blocks,
+                state,
+            )
+            return if (!canPreserve && !keepPartialLive && recheckMeId && baseOut.none { it.menuRegionRecheckState.isNotEmpty() }) {
                 val menuTimeoutState = skipOverride ?: if (inferred) {
                     WeChatChatBackfillVerifier.MeMenuRegionRecheckState.ABORTED_TIMEOUT
                 } else {
@@ -1091,6 +1098,8 @@ object LocalScreenOcrCapture {
         afterCaptureCheck: (() -> Unit)? = null,
         overlayGate: CaptureOverlayGate? = null,
         recheckMeId: Boolean = false,
+        preservePartialOnTimeout: Boolean = false,
+        contrastConflictRecheck: Boolean = false,
     ): List<OcrLineBlock> {
         if (settleDelayMs > 0) {
             delay(settleDelayMs)
@@ -1116,7 +1125,15 @@ object LocalScreenOcrCapture {
             }
             throw t
         }
-        return recognizeOnDevice(bitmap, captureW, captureH, context.applicationContext ?: context, recheckMeId)
+        return recognizeOnDevice(
+            bitmap,
+            captureW,
+            captureH,
+            context.applicationContext ?: context,
+            recheckMeId,
+            preservePartialOnTimeout,
+            contrastConflictRecheck,
+        )
     }
 
     private suspend fun captureSingleBitmapOnce(
@@ -1325,9 +1342,12 @@ object LocalScreenOcrCapture {
         heightPx: Int,
         appContext: Context,
         recheckMeId: Boolean = false,
+        preservePartialOnTimeout: Boolean = false,
+        contrastConflictRecheck: Boolean = false,
     ): List<OcrLineBlock> {
         val cachedPixels = AtomicReference(extractBitmapPixelsOrNull(bitmap, widthPx, heightPx))
-        return recognizeWithDriver(
+        try {
+        val baseRecognized = recognizeWithDriver(
             widthPx = widthPx,
             heightPx = heightPx,
             pixelReader = { px, py ->
@@ -1339,8 +1359,7 @@ object LocalScreenOcrCapture {
                 }
             },
             recycleBitmap = {
-                cachedPixels.set(null)
-                if (!bitmap.isRecycled) bitmap.recycle()
+                // Deferred to recognizeOnDevice finally block so optional contrast recheck can still read pixels
             },
         secondPassFactory = { openOptionalSecondPassVerifier(appContext) },
         secondPassTimeoutMs = DEFAULT_SECOND_PASS_TIMEOUT_MS,
@@ -1348,6 +1367,7 @@ object LocalScreenOcrCapture {
         meRowReader = if (!recheckMeId) null else { bounds ->
             withTimeoutOrNull(2200L) { recognizeMeRow(bitmap, bounds, appContext) }.orEmpty()
         },
+        preservePartialOnTimeout = preservePartialOnTimeout,
         startRecognition = { isSubscribed, onTerminal ->
             val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
             try {
@@ -1409,8 +1429,186 @@ object LocalScreenOcrCapture {
                 throw OcrCaptureException("OCR_RECOGNITION_FAILED", "本机屏幕识字识别失败，请重试")
             }
         },
-    )
+        )
+
+        return if (contrastConflictRecheck && !recheckMeId) {
+            runContrastConflictMlKitRecheck(bitmap, widthPx, heightPx, baseRecognized)
+        } else {
+            baseRecognized
+        }
+        } finally {
+            cachedPixels.set(null)
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
     }
+
+
+    internal fun shouldRunContrastConflictMlKitRecheck(block: OcrLineBlock): Boolean {
+        val p = block.text.trim()
+        val s = block.secondaryText.trim()
+        if (p.length !in 4..40 || s.length !in 4..40) return false
+        if (block.confidence.isFinite() && block.confidence >= 0.70f) return false
+        if (!block.secondaryConfidence.isFinite() || block.secondaryConfidence < 0.90f || block.secondaryConfidence > 1.0f) return false
+        if (p.contains("微信号") || p.contains("wechat", ignoreCase = true)) return false
+        if (s.contains("微信号") || s.contains("wechat", ignoreCase = true)) return false
+        if (block.boundsNorm.size != 4) return false
+        val cy = (block.boundsNorm[1] + block.boundsNorm[3]) / 2
+        if (cy !in 145..875) return false
+        val cp = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationLine(p) ?: return false
+        val cs = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationLine(s) ?: return false
+        return cp != cs
+    }
+
+    private suspend fun runContrastConflictMlKitRecheck(
+        sourceBitmap: Bitmap,
+        widthPx: Int,
+        heightPx: Int,
+        blocks: List<OcrLineBlock>,
+    ): List<OcrLineBlock> {
+        if (sourceBitmap.isRecycled) return blocks
+        val candidates = blocks.mapIndexedNotNull { idx, b ->
+            if (shouldRunContrastConflictMlKitRecheck(b)) idx to b else null
+        }.take(8)
+        Log.i(
+            LOG_TAG,
+            "[LIVE_OCR_RECHECK] candidates=${candidates.size} details=" + candidates.joinToString(",") { (_, b) ->
+                "lines=${b.text.count { it == '\n' } + 1},b=${b.boundsNorm.joinToString(".")}"
+            },
+        )
+        if (candidates.isEmpty()) return blocks
+        val out = blocks.toMutableList()
+        for ((idx, blk) in candidates) {
+            val lineCount = blk.text.count { it == '\n' } + 1
+            val origTop = blk.boundsNorm[1]
+            val origHeight = (blk.boundsNorm[3] - origTop).coerceAtLeast(8)
+            // ML Kit occasionally groups two physical lines into one Line.text with '\n' while keeping the
+            // boundingBox of a single line. Expand downward proportionally so contrast crop covers all lines.
+            val expandedBottom = (origTop + origHeight * lineCount).coerceAtMost(895)
+            val rect = Rect(
+                blk.boundsNorm[0] * widthPx / 1000,
+                origTop * heightPx / 1000,
+                blk.boundsNorm[2] * widthPx / 1000,
+                expandedBottom * heightPx / 1000,
+            )
+            if (rect.width() < 20 || rect.height() !in 8..200) continue
+            val padX = 12
+            val padY = (rect.height() * 0.1f).toInt().coerceAtLeast(2)
+            rect.inset(-padX, -padY)
+            if (!rect.intersect(0, 0, widthPx, heightPx)) continue
+            val secCanon = canonicalizeForContrastMatch(blk.secondaryText)
+            var best: OcrLineBlock? = null
+            for (contrastParam in listOf(2.2f to -180f, 3.5f to -420f, 1.5f to -70f)) {
+                if (best != null) break
+                val enhanced = runCatching { buildContrastEnhancedRowBitmap(sourceBitmap, rect, contrastParam.first, contrastParam.second) }.getOrNull() ?: continue
+                val lines = try {
+                    withTimeoutOrNull(1500L) { recognizeMlKitPlainLines(enhanced) }.orEmpty()
+                } finally {
+                    runCatching { enhanced.recycle() }
+                }
+                best = lines.firstOrNull { line ->
+                    val lc = canonicalizeForContrastMatch(line.text)
+                    lc != null && secCanon != null && lc == secCanon
+                }
+                if (best == null) {
+                    Log.i(
+                        LOG_TAG,
+                        "[LIVE_OCR_RECHECK] miss param=$contrastParam lines=[" +
+                            lines.joinToString("|") { "${it.text.trim()}(conf=${it.confidence},y=${it.boundsNorm[1]})" } + "]",
+                    )
+                }
+            }
+            if (best != null) {
+                out[idx] = blk.copy(
+                    text = blk.secondaryText.trim(),
+                    confidence = best.confidence.coerceIn(0.7f, 1.0f),
+                )
+                Log.i(
+                    LOG_TAG,
+                    "[LIVE_OCR_RECHECK] matched secondary via contrast ML Kit secConf=${blk.secondaryConfidence} newConf=${out[idx].confidence} len=${out[idx].text.length}",
+                )
+            }
+        }
+        return out
+    }
+
+    private fun canonicalizeForContrastMatch(raw: String): String? {
+        val perLine = raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        val sb = StringBuilder()
+        for (ln in perLine) {
+            val c = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationLine(ln) ?: return null
+            sb.append(c.filter { ch -> !ch.isWhitespace() })
+        }
+        return sb.toString().takeIf { it.isNotEmpty() }
+    }
+
+    private fun buildContrastEnhancedRowBitmap(source: Bitmap, rect: Rect, scale: Float, bias: Float): Bitmap {
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
+            colorFilter = ColorMatrixColorFilter(
+                floatArrayOf(
+                    scale, 0f, 0f, 0f, bias,
+                    0f, scale, 0f, 0f, bias,
+                    0f, 0f, scale, 0f, bias,
+                    0f, 0f, 0f, 1f, 0f,
+                ),
+            )
+        }
+        val crop = Bitmap.createBitmap(rect.width() * 2, rect.height() * 2, Bitmap.Config.ARGB_8888)
+        try {
+            Canvas(crop).drawBitmap(source, rect, Rect(0, 0, crop.width, crop.height), paint)
+            return crop
+        } catch (t: Throwable) {
+            crop.recycle()
+            throw t
+        }
+    }
+
+    private suspend fun recognizeMlKitPlainLines(bitmap: Bitmap): List<OcrLineBlock> =
+        suspendCancellableCoroutine { cont ->
+            val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+            try {
+                recognizer.process(InputImage.fromBitmap(bitmap, 0))
+                    .addOnCompleteListener { task ->
+                        runCatching { recognizer.close() }
+                        if (!cont.isActive) return@addOnCompleteListener
+                        if (task.isSuccessful) {
+                            val list = mutableListOf<OcrLineBlock>()
+                            for (tb in task.result.textBlocks) {
+                                for (ln in tb.lines) {
+                                    val bb = ln.boundingBox ?: continue
+                                    val nb = toNormalizedLineBlock(
+                                        rawText = ln.text,
+                                        left = bb.left,
+                                        top = bb.top,
+                                        right = bb.right,
+                                        bottom = bb.bottom,
+                                        widthPx = bitmap.width,
+                                        heightPx = bitmap.height,
+                                        rawConfidence = ln.confidence,
+                                    ) ?: continue
+                                    list.add(nb)
+                                }
+                            }
+                            val singleLineText = if (list.size == 1) list[0].text.trim() else null
+                            if (singleLineText != null) {
+                                cont.resume(listOf(list[0].copy(text = singleLineText)))
+                            } else {
+                                // Preserve original concatenated order when ML Kit splits into multiple fragments
+                                val joined = list.joinToString("") { it.text.trim() }.trim()
+                                if (joined.isNotEmpty()) {
+                                    cont.resume(listOf(list.first().copy(text = joined)))
+                                } else {
+                                    cont.resume(emptyList())
+                                }
+                            }
+                        } else {
+                            cont.resume(emptyList())
+                        }
+                    }
+            } catch (t: Throwable) {
+                runCatching { recognizer.close() }
+                if (cont.isActive) cont.resume(emptyList())
+            }
+        }
 
     internal suspend fun recognizeWithDriver(
         widthPx: Int,
@@ -1421,6 +1619,7 @@ object LocalScreenOcrCapture {
         secondPassTimeoutMs: Long = DEFAULT_SECOND_PASS_TIMEOUT_MS,
         secondPassInitTimeoutMs: Long = 0L,
         meRowReader: (suspend (IntArray) -> List<OcrLineBlock>)? = null,
+        preservePartialOnTimeout: Boolean = false,
         startRecognition: (
             isSubscribed: () -> Boolean,
             onTerminal: (outcome: Result<List<OcrLineBlock>>?, closeRecognizer: () -> Unit) -> Unit,
@@ -1600,6 +1799,7 @@ object LocalScreenOcrCapture {
                 bitmapLease = bitmapLease,
                 recheckMeId = meRowReader != null,
                 runBubbleAndProfileRecheck = (meRowReader != null),
+                preservePartialOnTimeout = preservePartialOnTimeout,
             )
             coroutineContext.ensureActive()
             val segmented = if (meRowReader != null) {
@@ -3075,9 +3275,10 @@ object LocalScreenOcrCapture {
         precomputedInputBar: BottomInputBarMeasurement? = null,
         trailingRowExactReader: ((IntArray) -> SecondaryLineResult?)? = null,
     ): List<OcrLineBlock> {
-        if (blocks.isEmpty()) return blocks
+        val filtered = filterIsolatedAvatarTextureNoiseBlocks(blocks, widthPx, heightPx, pixelReader)
+        if (filtered.isEmpty()) return filtered
         val (obs, probe) = detectHistoryMediaBoundaryObservationWithProbe(
-            blocks = blocks,
+            blocks = filtered,
             widthPx = widthPx,
             heightPx = heightPx,
             pixelReader = pixelReader,
@@ -3085,12 +3286,138 @@ object LocalScreenOcrCapture {
             precomputedInputBar = precomputedInputBar,
             trailingRowExactReader = trailingRowExactReader,
         )
-        val out = blocks.toMutableList()
+        val out = filtered.toMutableList()
         out[0] = out[0].copy(
             historyMediaBoundaryObservation = obs,
             historyMediaBaselineProbe = probe,
         )
         return out
+    }
+
+    /**
+     * Remove OCR blocks where ML Kit treats an entire square avatar tile on the left avatar rail
+     * as a tiny 1-3 char ASCII token (e.g. a magnifier logo read as "Q").
+     * Strict pixel evidence is required:
+     *  - block lies strictly inside the left avatar rail (no overlap with bubble text starting at x>=147 norm),
+     *  - no bubble container evidence, short ASCII letter-containing token (never CJK or pure digits),
+     *  - near-square tile size matching an avatar (36..170 px),
+     *  - interior ring and inner grid are filled with non-canvas image pixels,
+     *  - surrounding outer ring is clean canvas background (isolated tile, not a bubble row).
+     */
+    internal fun filterIsolatedAvatarTextureNoiseBlocks(
+        blocks: List<OcrLineBlock>,
+        widthPx: Int,
+        heightPx: Int,
+        pixelReader: (px: Int, py: Int) -> Int,
+    ): List<OcrLineBlock> {
+        if (blocks.isEmpty() || widthPx < 200 || heightPx < 300) return blocks
+        fun rgbAtNorm(nx: Double, ny: Double): Int {
+            val px = (nx * widthPx / 1000.0).toInt().coerceIn(0, widthPx - 1)
+            val py = (ny * heightPx / 1000.0).toInt().coerceIn(0, heightPx - 1)
+            return pixelReader(px, py)
+        }
+        fun rgbDist(c1: Int, c2: Int): Int {
+            val r = abs(((c1 shr 16) and 0xFF) - ((c2 shr 16) and 0xFF))
+            val g = abs(((c1 shr 8) and 0xFF) - ((c2 shr 8) and 0xFF))
+            val b = abs((c1 and 0xFF) - (c2 and 0xFF))
+            return r + g + b
+        }
+        fun isShortAsciiAlphaToken(raw: String): Boolean {
+            val compact = raw.trim().replace(Regex("\\s+"), "")
+            if (compact.length !in 1..3) return false
+            var hasAlpha = false
+            for (ch in compact) {
+                if (ch !in 'A'..'Z' && ch !in 'a'..'z' && ch !in '0'..'9') return false
+                if (ch in 'A'..'Z' || ch in 'a'..'z') hasAlpha = true
+            }
+            return hasAlpha
+        }
+        val fractionsY = doubleArrayOf(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7)
+        val fractionsX = doubleArrayOf(0.12, 0.28, 0.5, 0.72, 0.88)
+        return blocks.filter { blk ->
+            val b = blk.boundsNorm
+            if (b.size != 4 || b[2] <= b[0] || b[3] <= b[1]) return@filter true
+            val x0 = b[0].toDouble()
+            val y0 = b[1].toDouble()
+            val x1 = b[2].toDouble()
+            val y1 = b[3].toDouble()
+            if (x0 < 15.0 || x0 > 60.0 || x1 < 90.0 || x1 > 145.0 || y0 < 145.0 || y1 > 900.0) return@filter true
+            if (WeChatChatBackfillVerifier.hasBubbleContainerEvidence(blk)) return@filter true
+            if (WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.text) ||
+                (blk.secondaryText.isNotEmpty() && WeChatChatBackfillVerifier.isRiskSignalTextForMediaBypass(blk.secondaryText))
+            ) {
+                return@filter true
+            }
+            if (!isShortAsciiAlphaToken(blk.text)) return@filter true
+            if (blk.secondaryText.isNotBlank() && !isShortAsciiAlphaToken(blk.secondaryText)) return@filter true
+            val wn = x1 - x0
+            val hn = y1 - y0
+            val wPx = wn * widthPx / 1000.0
+            val hPx = hn * heightPx / 1000.0
+
+            // Left avatar rail short Latin-letter token (e.g. magnifier logo read as "Q"):
+            // Geometry alone identifies an avatar tile when the box lies strictly on the left
+            // avatar rail, is near-square avatar-sized, and carries no bubble container proof.
+            // Pure digits (price/size codes) and bubble-contained tokens are already protected above.
+            if (x0 >= 15.0 && x0 <= 65.0 && x1 >= 85.0 && x1 <= 146.0 &&
+                wPx >= 36.0 && wPx <= 175.0 && hPx >= 36.0 && hPx <= 175.0 &&
+                abs(wPx - hPx) <= maxOf(22.0, minOf(wPx, hPx) * 0.45)
+            ) {
+                return@filter false
+            }
+
+            if (wPx < 36.0 || wPx > 170.0 || hPx < 36.0 || hPx > 170.0 ||
+                abs(wPx - hPx) > maxOf(10.0, minOf(wPx, hPx) * 0.22)
+            ) {
+                return@filter true
+            }
+            val ix = maxOf(3.0, wn * 0.04)
+            val iy = maxOf(2.0, hn * 0.07)
+            val inRing = ArrayList<Pair<Double, Double>>(24)
+            for (f in fractionsY) {
+                inRing.add((x0 + ix) to (y0 + hn * f))
+                inRing.add((x1 - ix) to (y0 + hn * f))
+            }
+            for (f in fractionsX) {
+                inRing.add((x0 + wn * f) to (y0 + iy))
+                inRing.add((x0 + wn * f) to (y1 - iy))
+            }
+            val ox = maxOf(5.0, wn * 0.06)
+            val oy = maxOf(4.0, hn * 0.05)
+            val outRing = ArrayList<Pair<Double, Double>>(24)
+            for (f in fractionsY) {
+                outRing.add((x0 - ox) to (y0 + hn * f))
+                outRing.add((x1 + ox) to (y0 + hn * f))
+            }
+            for (f in fractionsX) {
+                outRing.add((x0 + wn * f) to (y0 - oy))
+                outRing.add((x0 + wn * f) to (y1 + oy))
+            }
+            val outColors = outRing.map { (nx, ny) -> rgbAtNorm(nx, ny) }
+            var canvasRgb = outColors.first()
+            var bestCount = -1
+            for (cand in outColors) {
+                val cnt = outColors.count { rgbDist(it, cand) <= 24 }
+                if (cnt > bestCount) {
+                    bestCount = cnt
+                    canvasRgb = cand
+                }
+            }
+            if (bestCount < 20) return@filter true
+            val inNonCanvas = inRing.count { (nx, ny) -> rgbDist(rgbAtNorm(nx, ny), canvasRgb) >= 24 }
+            if (inNonCanvas < 19) return@filter true
+            var gridNonCanvas = 0
+            for (i in 0 until 4) {
+                for (j in 0 until 4) {
+                    val nx = x0 + wn * (0.15 + 0.23 * i)
+                    val ny = y0 + hn * (0.15 + 0.23 * j)
+                    if (rgbDist(rgbAtNorm(nx, ny), canvasRgb) >= 24) gridNonCanvas++
+                }
+            }
+            if (gridNonCanvas < 12) return@filter true
+            val outNonCanvas = outColors.count { rgbDist(it, canvasRgb) >= 24 }
+            outNonCanvas > 3
+        }
     }
 
     internal fun detectHistoryMediaBoundaryObservation(

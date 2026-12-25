@@ -2644,6 +2644,190 @@ class WeChatLiveReceptionEngine(
         }
     }
 
+    /**
+     * Resumes live reception after an interrupted/expired session using a caller-verified prior baseline
+     * tail bubble that is still visible on screen. Bubbles above and including the prior tail become the
+     * new baseline (never queued), while LEFT_INBOUND bubbles strictly below the tail are queued through
+     * the normal [processParsedLiveItemsLocked] pipeline under the fresh server contact receipt.
+     * Any ambiguity (missing/duplicate anchor, uncertain new bubble, low-confidence new inbound) rejects
+     * without mutating existing state.
+     */
+    fun resumeInterruptedOcrWithPriorTailAnchor(
+        ocrBlocks: List<OcrLineBlock>,
+        input: WindowObservationInput,
+        guardDecision: GuardDecision,
+        contactSession: VerifiedContactSession?,
+        wsOnline: Boolean,
+        screenUnlocked: Boolean,
+        priorTailAnchorText: String,
+        nowMs: Long = input.nowMs,
+        explicitOneTimeUserConsent: Boolean = false,
+    ): LiveReceptionStepResult = synchronized(lock) {
+        val effectiveNow = resolveLiveNowLocked(nowMs, input)
+        fun rejectStateless(code: String, msgZh: String, detail: LiveDiagDetail): LiveReceptionStepResult =
+            LiveReceptionStepResult(
+                status = LiveReceptionStatus.PAUSED,
+                newlyQueuedCount = 0,
+                pendingCount = pendingQueue.size,
+                deliveredCount = deliveredCount,
+                errorCode = code,
+                messageZh = msgZh,
+                contactSessionInvalidated = false,
+                sessionToken = activeSessionToken,
+            ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.REJECT, detail)
+
+        if (!screenUnlocked) {
+            return@synchronized rejectStateless("SCREEN_LOCKED", "屏幕已锁定或熄屏，已拒绝恢复实时增量", LiveDiagDetail.SCREEN_LOCKED)
+        }
+        if (!explicitOneTimeUserConsent) {
+            return@synchronized rejectStateless("SCREEN_CONSENT_REQUIRED", "恢复中断实时增量必须经过本次系统单次明确授权", LiveDiagDetail.CONSENT_REQUIRED)
+        }
+        if (!wsOnline) {
+            return@synchronized rejectStateless("WS_OFFLINE", "当前未连接服务端，已拒绝恢复实时增量", LiveDiagDetail.WS_OFFLINE)
+        }
+        if (guardDecision.source == WeChatWindowSource.CLONE_B ||
+            guardDecision.source == WeChatWindowSource.DUAL_APP_CHOOSER ||
+            input.osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(input.windowTitle)
+        ) {
+            return@synchronized rejectStateless("CLONE_WINDOW_FORBIDDEN", "检测到分身或双开选择窗口，禁止恢复实时增量", LiveDiagDetail.CONTINUITY_INVALID)
+        }
+        val preErr = validateContinuityLocked(input, guardDecision, contactSession, allowEmptyNodes = true, nowMs = effectiveNow)
+        if (preErr != null) {
+            return@synchronized rejectStateless(preErr.first, preErr.second, LiveDiagDetail.CONTINUITY_INVALID)
+        }
+        val sess = contactSession!!
+        if (sess.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE && sess.sourceProof != SOURCE_PROOF_A11Y_CONTACT_PROFILE) {
+            return@synchronized rejectStateless("CONTACT_UNVERIFIED", "缺少有效的联系人资料页核验凭证，不能恢复实时增量", LiveDiagDetail.CONTACT_UNVERIFIED)
+        }
+        val cleanAnchor = WeChatChatBackfillVerifier.canonicalizeMergedBubbleTextForAnchor(priorTailAnchorText)
+        if (cleanAnchor.isBlank()) {
+            return@synchronized rejectStateless("RESUME_ANCHOR_INVALID", "恢复基线锚点文本为空，已拒绝恢复", LiveDiagDetail.ANCHOR_LOST)
+        }
+        if (WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(ocrBlocks)) {
+            return@synchronized rejectStateless(
+                "CHAT_NOT_AT_BOTTOM",
+                "检测到当前会话不在最新消息底部，已保守拒绝恢复实时增量，请回到最新消息处后重试",
+                LiveDiagDetail.NOT_AT_BOTTOM,
+            )
+        }
+
+        val isManager = sess.role == ContactVerificationRole.MANAGER
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = ocrBlocks,
+            conservativeManagerMode = isManager,
+        )
+        if (!parsed.ok || parsed.isGroupDetected) {
+            return@synchronized rejectStateless(
+                parsed.errorCode.ifBlank { "NOT_IN_PRIVATE_CHAT" },
+                parsed.errorReasonZh.ifBlank { "当前画面不是已核验私聊，已拒绝恢复实时增量" },
+                LiveDiagDetail.PARSE_REJECTED,
+            )
+        }
+        if (!titlesMatchContact(parsed.observedHeaderTitle, sess)) {
+            return@synchronized rejectStateless(
+                "CHAT_CONTACT_MISMATCH",
+                "当前聊天标题「${parsed.observedHeaderTitle}」与已核验联系人「${sess.displayTitle}」不一致，已拒绝恢复",
+                LiveDiagDetail.CONTACT_MISMATCH,
+            )
+        }
+        val visiblePairs = parsed.items.mapNotNull { item ->
+            toAnchorToken(item)?.let { tok -> tok to item }
+        }
+        val anchorMatches = visiblePairs.withIndex().filter { (_, pair) ->
+            pair.second.resolvedAnchorText() == cleanAnchor
+        }
+        if (anchorMatches.isEmpty()) {
+            return@synchronized rejectStateless(
+                "RESUME_ANCHOR_NOT_FOUND",
+                "当前画面未找到指定的中断前基线锚点，已拒绝恢复",
+                LiveDiagDetail.ANCHOR_LOST,
+            )
+        }
+        if (anchorMatches.size != 1) {
+            return@synchronized rejectStateless(
+                "RESUME_ANCHOR_AMBIGUOUS",
+                "中断前基线锚点在画面中重复出现，无法唯一确定新消息起点，已拒绝恢复",
+                LiveDiagDetail.ANCHOR_LOST,
+            )
+        }
+        val anchorIdx = anchorMatches.single().index
+        val candidateItems = visiblePairs.subList(anchorIdx + 1, visiblePairs.size)
+        for ((_, item) in candidateItems) {
+            if (item.isSystemNotice ||
+                (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
+                    item.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF)
+            ) {
+                android.util.Log.i(
+                    "TouchLink",
+                    "LIVE_RESUME_REJECT_ITEM side=" + item.side + " msgType=" + item.msgType +
+                        " isSys=" + item.isSystemNotice + " conf=" + item.confidence +
+                        " b=" + item.bounds.joinToString(","),
+                )
+                return@synchronized rejectStateless(
+                    "CHAT_NOTICE_OR_BUBBLE_UNCERTAIN",
+                    "锚点下方存在归属不明的文字或系统提示，已拒绝自动恢复",
+                    LiveDiagDetail.CENTERED_NOTICE_UNCERTAIN,
+                )
+            }
+            if (item.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
+                if (!WeChatChatBackfillVerifier.hasValidHighConfidence(item.confidence) && !item.hasCorroboratedConfidence) {
+                    return@synchronized rejectStateless(
+                        "OCR_LOW_CONFIDENCE",
+                        "锚点下方存在低置信度来信，已保守拒绝恢复",
+                        LiveDiagDetail.LEFT_INBOUND_LOW_CONF,
+                    )
+                }
+                if (item.text.isBlank()) {
+                    return@synchronized rejectStateless(
+                        "OCR_EMPTY_INBOUND",
+                        "锚点下方存在空文本来信，已保守拒绝恢复",
+                        LiveDiagDetail.LEFT_INBOUND_LOW_CONF,
+                    )
+                }
+            } else if (isManager && item.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) {
+                return@synchronized rejectStateless(
+                    "OCR_BUBBLE_BOUNDARY_UNCERTAIN",
+                    "锚点下方存在经理指令归属不明的消息，已保守拒绝恢复",
+                    LiveDiagDetail.MANAGER_BOUNDARY_UNCERTAIN,
+                )
+            }
+        }
+
+        clearStateLocked(
+            LiveReceptionStatus.ACTIVE,
+            "",
+            "已按中断前基线锚点恢复「${parsed.observedHeaderTitle}」实时会话并绑定新核验回执",
+            clearCheckpoints = true,
+            clearHistoryScrollBlock = true,
+        )
+        activeSessionToken = nextSessionToken++
+        activeReceptionSessionId = newReceptionSessionId()
+        activePrimaryWechatId = sess.primaryWechatId
+        activeStableContactId = sess.stableContactId
+        activeServerVerificationId = sess.serverVerificationId
+        activeServerExpiresAtMs = if (sess.serverVerificationId.isNotBlank()) sess.effectiveServerExpiresAtMs() else 0L
+        activeRoleWire = sess.role.liveWire()
+        activeHeaderTitle = parsed.observedHeaderTitle
+        activeSubscriptionId = sess.subscriptionId
+        activeBindingVersion = sess.bindingVersion
+        activeWindowId = input.windowId
+        activeSourceProof = SOURCE_PROOF_OCR_LIVE_CHAT
+        activeOcrMode = true
+        recentScrollUpAtMs = 0L
+        pendingScrollUpWarning = false
+        recordBaselineItemsLocked(visiblePairs.subList(0, anchorIdx + 1).map { it.second })
+        return@synchronized processParsedLiveItemsLocked(
+            parsed = parsed,
+            sess = sess,
+            nowMs = effectiveNow,
+            sourceProof = SOURCE_PROOF_OCR_LIVE_CHAT,
+            captureConsentMode = "explicit_one_time_user_consent",
+            overrideVisiblePairs = visiblePairs,
+            overrideNewItems = candidateItems,
+        ).withLiveDiag(LiveDiagPhase.STEP, LiveDiagOutcome.OK, LiveDiagDetail.STEP_COLLECTED)
+    }
+
     private fun processParsedLiveItemsLocked(
         parsed: WeChatChatBackfillVerifier.ParsedPrivateChatScreen,
         sess: VerifiedContactSession,
@@ -3352,7 +3536,11 @@ class WeChatLiveReceptionEngine(
 
     private fun toAnchorToken(item: WeChatChatBackfillVerifier.ParsedChatItem): AnchorToken? {
         if (item.isSystemNotice) return null
-        if (item.side == WeChatChatBackfillVerifier.ChatBubbleSide.AMBIGUOUS) return null
+        if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
+            item.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+        ) {
+            return null
+        }
         return AnchorToken(side = item.side, textHash = sha256Hex(item.resolvedAnchorText()))
     }
 

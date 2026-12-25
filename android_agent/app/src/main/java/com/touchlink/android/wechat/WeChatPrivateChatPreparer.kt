@@ -313,6 +313,12 @@ class WeChatPrivateChatPreparer internal constructor(
         }
         val startStopSeq = controller.currentManualStopSeq()
 
+        val existingOcrContact = controller.engine.getActiveVerifiedContact(System.currentTimeMillis())
+            ?.takeIf { it.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE }
+        if (existingOcrContact != null) {
+            return prepareFromVerifiedOcrSession(req, existingOcrContact, startStopSeq)
+        }
+
         val initGate = checkGuardAndObserve(
             req = req,
             allowSearchInputIme = false,
@@ -402,6 +408,122 @@ class WeChatPrivateChatPreparer internal constructor(
             controller.finishControlledPrepareSwitch(switchSucceeded)
             controller.engine.cancelContactVerificationFlow()
         }
+    }
+
+    private suspend fun prepareFromVerifiedOcrSession(
+        req: PreparePrivateChatRequest,
+        existing: VerifiedContactSession,
+        startStopSeq: Long,
+    ): PreparePrivateChatResult {
+        val nowMs = System.currentTimeMillis()
+        checkIdentityAndStopFlags(req, startStopSeq)?.let { return fail(it) }
+        if (!host.isA11yConnected()) return fail("A11Y_DISABLED")
+        if (!host.isDeviceUnlocked()) return fail("SCREEN_LOCKED")
+        if (host.isDevicePaused()) return fail("DEVICE_PAUSED")
+        if (!host.isWsRegistered()) return fail("WS_OFFLINE")
+        val svc = AgentAccessibilityService.instance ?: return fail("A11Y_DISABLED")
+        if (controller.engine.hasActiveOcrConsentSuspension(nowMs) ||
+            controller.scopedConsentManager.hasAnyPendingPrompt()
+        ) {
+            return fail("CONSENT_DIALOG_ACTIVE")
+        }
+        if (controller.engine.hasActiveContinuityVerification()) {
+            return fail("CONTINUITY_VERIFICATION_ACTIVE")
+        }
+        val current = controller.engine.getActiveVerifiedContact(nowMs) ?: return fail("CONTACT_SESSION_EXPIRED")
+        if (current.serverVerificationId.isBlank() ||
+            current.serverVerificationId != existing.serverVerificationId ||
+            current.isServerReceiptExpired(nowMs) ||
+            !current.hasSufficientServerReceiptMargin(nowMs) ||
+            current.stableContactId != req.stableContactId ||
+            current.primaryWechatId != req.verifiedWechatId ||
+            current.role != req.role ||
+            current.subscriptionId != req.subscriptionId ||
+            current.bindingVersion != req.bindingVersion ||
+            current.windowId <= 0 ||
+            current.displayTitle.trim() != req.displayName.trim()
+        ) {
+            return fail("CONTROLLED_CHAT_REQUIRED")
+        }
+        val metas = svc.getVisibleAppWindowMetas()
+        val singleWin = metas.singleOrNull()
+        if (metas.size != 1 || singleWin == null || singleWin.pkg != WECHAT_PACKAGE ||
+            !singleWin.isFocused || !singleWin.isActive || singleWin.isDialog ||
+            !singleWin.rootReadable || singleWin.osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(singleWin.windowTitle)
+        ) {
+            return fail("WECHAT_SOURCE_UNKNOWN")
+        }
+        val winId = singleWin.windowId
+        if (winId <= 0 || current.windowId != winId) {
+            return fail("CONTROLLED_CHAT_REQUIRED")
+        }
+
+        val saved = current.copy()
+        WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+        var outcome: ProfileRecheckOutcome = ProfileRecheckOutcome(false, reasonCode = "NOT_RUN")
+        var postStopCode: String? = null
+        try {
+            controller.setPrepareFlowActive(true)
+            outcome = WeChatOcrProfileRecheck.verifySameNameContactByProfile(
+                svc = svc,
+                req = req,
+                saved = saved,
+                checkStop = { checkIdentityAndStopFlags(req, startStopSeq) },
+            )
+            postStopCode = checkIdentityAndStopFlags(req, startStopSeq)
+        } finally {
+            controller.setPrepareFlowActive(false)
+            WeChatIsolationController.engine.revokePrepareWindowTransition()
+        }
+
+        if (postStopCode != null) {
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+            return fail(postStopCode)
+        }
+        val oc = outcome
+        if (!oc.ok || oc.windowId <= 0) {
+            val code = oc.reasonCode.orEmpty()
+            if (oc.hardIdentityMismatch == true ||
+                code.startsWith("RETURN_") ||
+                code.startsWith("ORIGIN_PRIVATE_CHAT_MISMATCH") ||
+                code == "WECHAT_FLAG_SECURE_BLOCKED"
+            ) {
+                controller.clearContactVerificationForPrepare()
+            }
+            WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+            AgentRuntime.log("PREP", "OCR 资料页同名复核未通过 reason=" + code + " hard=" + (oc.hardIdentityMismatch == true))
+            return fail("CONTROLLED_CHAT_REQUIRED")
+        }
+
+        val restoreNow = System.currentTimeMillis()
+        val restored = controller.engine.restoreOcrContactSessionAfterProfileRecheck(
+            saved = saved,
+            windowId = oc.windowId,
+            nowMs = restoreNow,
+        ) && controller.engine.refreshOcrVerifiedSendContinuity(restoreNow)
+        val after = controller.engine.getActiveVerifiedContact(restoreNow)
+        if (!restored || after == null ||
+            after.serverVerificationId != saved.serverVerificationId ||
+            after.stableContactId != req.stableContactId ||
+            after.primaryWechatId != req.verifiedWechatId ||
+            after.windowId != oc.windowId ||
+            after.isServerReceiptExpired(restoreNow)
+        ) {
+            controller.clearContactVerificationForPrepare()
+            AgentRuntime.log("PREP", "OCR 资料页复核后联系人会话恢复失败，已清除联系人凭证")
+            return fail("CONTROLLED_CHAT_REQUIRED")
+        }
+
+        AgentRuntime.log(
+            "PREP",
+            "OCR 资料页同名复核通过，复用原服务端回执 role=" + req.role.liveWire() +
+                " stable=" + req.stableContactId + " win=" + oc.windowId,
+        )
+        return PreparePrivateChatResult(
+            ok = true,
+            contactVerificationId = saved.serverVerificationId,
+        )
     }
 
     private suspend fun executeSwitchAndVerify(
@@ -1312,6 +1434,22 @@ class WeChatPrivateChatPreparer internal constructor(
         }
         if (host.isPendingUploadActive() || controller.liveEngine.getPendingCount() > 0) {
             return GuardCheck.Fail("PENDING_LIVE_UPLOAD")
+        }
+        // Form A (`accinfo_clear_strike`): WeChat caches the clear-node-info random roll for 5 seconds.
+        // Before feeding an observation into GuardEngine (empty roots would clear verified primary
+        // proof), do a side-effect-free root check and step across at most two 5s cache windows.
+        run {
+            val svc = AgentAccessibilityService.instance
+            if (svc != null) {
+                var probe = 0
+                while (probe < 2 && svc.isPrimaryWeChatEmptyShellRootNow()) {
+                    val waitMs = if (probe == 0) 5_450L else 5_650L
+                    android.util.Log.i("TouchLink", "[ACC_RISK] Form A empty shell root detected before prepare observe, backing off ${waitMs}ms (probe=${probe + 1}/2)")
+                    checkIdentityAndStopFlags(req, startStopSeq)?.let { return GuardCheck.Fail(it) }
+                    kotlinx.coroutines.delay(waitMs)
+                    probe++
+                }
+            }
         }
         val (input, decision) = host.captureWeChatObservation()
             ?: return GuardCheck.Fail("A11Y_NODES_EMPTY")
