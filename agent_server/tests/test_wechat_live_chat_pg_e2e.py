@@ -572,8 +572,9 @@ async def test_wechat_login_state_and_contact_verification_lifecycle_pg(pg_live_
     phone2 = _LiveProtocolWsPhone(pg_live_env["ws_url"], "dev-pg-real-01", pg_live_env["real_tok"], _real_caps())
     await phone2.connect()
     try:
-        assert (await c.get("/api/v1/services/wechat-cs/channel/status", headers=mcp_hdr)).json()["subscription"]["wechat_login_state"] == "unknown"
-        old_ctv_after_reconnect = await phone2.push_event(
+        # Permanent verification survives WS reconnect for the same authenticated device & binding
+        assert (await c.get("/api/v1/services/wechat-cs/channel/status", headers=mcp_hdr)).json()["subscription"]["wechat_login_state"] == "logged_in"
+        reconn_live = await phone2.push_event(
             "WECHAT_CHAT_LIVE",
             {
                 "subscription_id": sub_id,
@@ -587,20 +588,19 @@ async def test_wechat_login_state_and_contact_verification_lifecycle_pg(pg_live_
                 "role": "customer",
                 "observed_header_title": "陈小姐",
                 "source_proof": "a11y_verified_live_chat",
-                "source_msg_id": "live_reconn_old_1",
-                "content_text": "断线旧会话凭证不得使用",
+                "source_msg_id": "live_reconn_keep_1",
+                "content_text": "重连后已核验凭证保持永久有效",
                 "occurred_at": "2026-12-21T01:11:00Z",
                 "direction": "inbound",
                 "is_group": False,
-                "dedupe_key": "live_reconn_old_1",
+                "dedupe_key": "live_reconn_keep_1",
                 "contact_verification_id": ctv_id_2,
             },
-            req_id="live_reconn_old",
+            req_id="live_reconn_keep",
             method="event.pushEventWithAck",
         )
-        assert old_ctv_after_reconnect["result"]["ok"] is False
-        assert old_ctv_after_reconnect["result"]["accepted"] is False
-        assert old_ctv_after_reconnect["result"]["error_code"] == "CONTACT_VERIFICATION_INVALID"
+        assert reconn_live["result"]["ok"] is True
+        assert reconn_live["result"]["accepted"] is True
 
         ctv3 = (
             await phone2.push_event(
@@ -2189,9 +2189,8 @@ async def test_media_projection_strict_matching_consent_and_no_history_promotion
                     method="event.pushEventWithAck",
                 )
             )["result"]
-            assert cross_conn["ok"] is False
-            assert cross_conn["accepted"] is False
-            assert cross_conn["error_code"] == "CONTACT_VERIFICATION_INVALID"
+            assert cross_conn["ok"] is True
+            assert cross_conn["accepted"] is True
         finally:
             await phone_reconn.close()
     finally:

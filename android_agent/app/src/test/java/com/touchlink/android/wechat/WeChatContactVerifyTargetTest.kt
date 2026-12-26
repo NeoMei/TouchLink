@@ -520,12 +520,12 @@ class WeChatContactVerifyTargetTest {
                 windowId = 61,
                 nodeCount = 5,
                 nodes = contactProfileNodes("客户B", "wxid_cust_b_2"),
-                nowMs = 40_500L + SERVER_CONTACT_VERIFICATION_TTL_MS + 1_000L,
+                nowMs = 40_500L + PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS + 1_000L,
             )
         )
         assertFalse(expiredA11y.ok)
         assertEquals("CONTACT_SESSION_EXPIRED", expiredA11y.errorCode)
-        assertNull(engine.getActiveVerifiedContact(nowMs = 40_500L + SERVER_CONTACT_VERIFICATION_TTL_MS + 1_000L))
+        assertNull(engine.getActiveVerifiedContact(nowMs = 40_500L + PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS + 1_000L))
 
         engine.startContactVerificationFlow(
             role = ContactVerificationRole.CUSTOMER,
@@ -541,7 +541,7 @@ class WeChatContactVerifyTargetTest {
             input = WindowObservationInput(
                 pkg = WECHAT_PACKAGE,
                 windowId = 61,
-                nowMs = 2_000_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 1_000L,
+                nowMs = 2_000_000L + PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS + 1_000L,
             ),
             explicitOneTimeUserConsent = true,
         )
@@ -770,7 +770,7 @@ class WeChatContactVerifyTargetTest {
                     windowId = 81,
                     nodeCount = 4,
                     nodes = privateChatNodes("其他客户", "你好"),
-                    nowMs = 100_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 1_000L,
+                    nowMs = 100_000L + PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS + 1_000L,
                 )
             )
             assertFalse(timedOutA11y!!.ok)
@@ -791,13 +791,13 @@ class WeChatContactVerifyTargetTest {
                     windowId = 81,
                     nodeCount = 5,
                     nodes = contactProfileNodes("其他客户", "wxid_unwanted_99"),
-                    nowMs = 100_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 2_000L,
+                    nowMs = 100_000L + PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS + 2_000L,
                 )
             )
             assertFalse(retryA11yAfterExpiry!!.ok)
             assertEquals("CONTACT_SESSION_EXPIRED", retryA11yAfterExpiry.errorCode)
             assertFalse(controller.engine.hasPendingContactVerification())
-            assertNull(controller.engine.getActiveVerifiedContact(nowMs = 100_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 2_000L))
+            assertNull(controller.engine.getActiveVerifiedContact(nowMs = 100_000L + PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS + 2_000L))
 
             // Subsequent OCR verify_step callback must ALSO stay blocked (no silent unconstrained CUSTOMER start).
             val retryOcrAfterExpiry = controller.onOcrContactVerificationStep(
@@ -809,7 +809,7 @@ class WeChatContactVerifyTargetTest {
                 windowInput = WindowObservationInput(
                     pkg = WECHAT_PACKAGE,
                     windowId = 81,
-                    nowMs = 100_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 3_000L,
+                    nowMs = 100_000L + PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS + 3_000L,
                 ),
                 explicitOneTimeUserConsent = true,
             )
@@ -950,7 +950,7 @@ class WeChatContactVerifyTargetTest {
                     windowId = 91,
                     nodeCount = 4,
                     nodes = privateChatNodes("运营经理", "绑定 ZX78CV"),
-                    nowMs = 20_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 1L,
+                    nowMs = 20_000L + PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS + 1L,
                 )
             )
             assertFalse(mgrExpired!!.ok)
@@ -967,7 +967,7 @@ class WeChatContactVerifyTargetTest {
                 windowInput = WindowObservationInput(
                     pkg = WECHAT_PACKAGE,
                     windowId = 91,
-                    nowMs = 20_000L + SERVER_CONTACT_VERIFICATION_TTL_MS + 500L,
+                    nowMs = 20_000L + PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS + 500L,
                 ),
                 explicitOneTimeUserConsent = true,
             )

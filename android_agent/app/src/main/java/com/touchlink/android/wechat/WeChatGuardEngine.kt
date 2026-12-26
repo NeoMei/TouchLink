@@ -656,11 +656,11 @@ class WeChatGuardEngine(
                 verifiedPrimaryWechatId.isBlank() -> LiveGuardPostReason.PRIMARY_ID_MISSING
                 storedWin == null -> LiveGuardPostReason.PRIMARY_WINDOW_MISSING
                 effWinId > 0 && storedWin > 0 && effWinId != storedWin -> LiveGuardPostReason.PRIMARY_WINDOW_MISMATCH
-                (nowMs - verifiedPrimaryAtMs) !in 0..config.meTabProofTtlMs -> LiveGuardPostReason.PRIMARY_EXPIRED
+                !isMeTabProofWithinConfigTtlLocked(nowMs) -> LiveGuardPostReason.PRIMARY_EXPIRED
                 sess == null -> LiveGuardPostReason.CONTACT_MISSING
                 sess.primaryWechatId != verifiedPrimaryWechatId -> LiveGuardPostReason.CONTACT_PRIMARY_MISMATCH
                 effWinId > 0 && sess.windowId > 0 && effWinId != sess.windowId -> LiveGuardPostReason.CONTACT_WINDOW_MISMATCH
-                nowMs < sess.verifiedAtMs || nowMs > sess.expiresAtMs || sess.isServerReceiptExpired(nowMs) ->
+                sess.isLocalExpired(nowMs) || sess.isServerReceiptExpired(nowMs) ->
                     LiveGuardPostReason.CONTACT_EXPIRED
                 !WeChatInAppAccountDetector.hasReadableUiNodes(lastObservedNodes) &&
                     (!verifiedPrimaryByOcr || sess.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE) ->
@@ -875,6 +875,12 @@ class WeChatGuardEngine(
     private var pendingVerificationFlowExpired: Boolean = false
     private var verifiedContactSession: VerifiedContactSession? = null
     private val verifiedContactsByStableId = LinkedHashMap<String, VerifiedContactSession>()
+    private var permanentPrimaryWechatId: String = ""
+    private var permanentPrimaryWechatName: String = ""
+    private var permanentPrimaryByOcr: Boolean = false
+    private var permanentPrimaryVerifiedAtMs: Long = 0L
+    private var permanentBindingSnapshot: WeChatBindingSnapshot = WeChatBindingSnapshot()
+    private val permanentContactsByKey = LinkedHashMap<String, VerifiedContactSession>()
     private val recentPrimaryNotifications = ArrayDeque<WeChatNotificationSignal>()
     private val uploadedVerificationDedupeKeys = LinkedHashSet<String>()
 
@@ -962,7 +968,8 @@ class WeChatGuardEngine(
         if (changed) {
             pendingOcrConsentSnapshot = null
             invalidateContinuityVerificationLocked()
-
+            clearPrimaryVerificationLocked()
+            clearPermanentVerificationVaultLocked()
             pendingVerificationFlow = null
             pendingVerificationFlowExpired = false
             contactVerificationEpoch++
@@ -999,6 +1006,7 @@ class WeChatGuardEngine(
         liveTimingState = LiveTimingState()
         invalidateContinuityVerificationLocked()
         clearPrimaryVerificationLocked()
+        clearPermanentVerificationVaultLocked()
         lastObservedNodes = emptyList()
         markIsolationBlockedLocked(System.currentTimeMillis())
         pendingVerificationFlow = null
@@ -3280,7 +3288,7 @@ class WeChatGuardEngine(
         val contact = snap.verifiedContactSession ?: return@synchronized -1
         if (contact.primaryWechatId != expectedBoundId) return@synchronized -1
         if (contact.windowId > 0 && contact.windowId != snap.expectedWindowId) return@synchronized -1
-        if (nowMs < contact.verifiedAtMs || nowMs > contact.expiresAtMs || contact.isServerReceiptExpired(nowMs)) {
+        if (contact.isLocalExpired(nowMs) || contact.isServerReceiptExpired(nowMs)) {
             return@synchronized -1
         }
         if (inAppAccountSwitched ||
@@ -3498,8 +3506,7 @@ class WeChatGuardEngine(
             val contact = snap.verifiedContactSession
             if (snap.confirmedProjectionWindowIds.isEmpty() ||
                 contact == null ||
-                nowMs < contact.verifiedAtMs ||
-                nowMs > contact.expiresAtMs ||
+                contact.isLocalExpired(nowMs) ||
                 contact.isServerReceiptExpired(nowMs)
             ) {
                 markIsolationBlockedLocked(nowMs)
@@ -3696,7 +3703,6 @@ class WeChatGuardEngine(
             pendingVerificationFlowExpired = false
         }
         verifiedContactSession = snap.verifiedContactSession
-        verifiedContactsByStableId.clear()
         snap.verifiedContactSession?.let { verifiedContactsByStableId[it.stableContactId] = it }
         verifiedStableContactIdAvailable = snap.verifiedStableContactIdAvailable
         liveReceptionContinuityActive = snap.liveReceptionContinuityActive
@@ -3708,20 +3714,20 @@ class WeChatGuardEngine(
         val nowMs = resolveWallNow(nowMs)
         val sess = verifiedContactSession ?: return@synchronized
         if (currentSource != WeChatWindowSource.PRIMARY_VERIFIED || inAppAccountSwitched) return@synchronized
-        val hardCap = sess.effectiveServerExpiresAtMs()
-        if (sess.serverVerificationId.isNotBlank() && nowMs >= hardCap) {
+        if (sess.isServerReceiptExpired(nowMs)) {
             clearContactVerificationLocked()
             return@synchronized
         }
+        val hardCap = sess.effectiveServerExpiresAtMs()
         verifiedPrimaryAtMs = nowMs
         liveReceptionContinuityActive = true
         val updated = sess.copy(
             chatEntered = true,
-            expiresAtMs = if (sess.serverVerificationId.isNotBlank()) minOf(nowMs + 300_000L, hardCap) else nowMs + 300_000L,
+            expiresAtMs = if (isPermanentVerificationExpiry(hardCap)) Long.MAX_VALUE else minOf(addVerificationTtlMs(nowMs, 300_000L), hardCap),
         )
         verifiedContactSession = updated
-        verifiedContactsByStableId.clear()
         verifiedContactsByStableId[updated.stableContactId] = updated
+        recordPermanentVerifiedContactLocked(updated, nowMs)
     }
 
     private fun refreshOcrVerifiedSendContinuityLocked(nowMs: Long): Boolean {
@@ -3742,20 +3748,20 @@ class WeChatGuardEngine(
                 return false
             }
         }
-        val hardCap = sess.effectiveServerExpiresAtMs()
-        if (nowMs >= hardCap) {
+        if (sess.isServerReceiptExpired(nowMs)) {
             clearContactVerificationLocked()
             return false
         }
+        val hardCap = sess.effectiveServerExpiresAtMs()
         verifiedPrimaryAtMs = nowMs
         liveReceptionContinuityActive = true
         val updated = sess.copy(
             chatEntered = true,
-            expiresAtMs = minOf(nowMs + 300_000L, hardCap),
+            expiresAtMs = if (isPermanentVerificationExpiry(hardCap)) Long.MAX_VALUE else minOf(addVerificationTtlMs(nowMs, 300_000L), hardCap),
         )
         verifiedContactSession = updated
-        verifiedContactsByStableId.clear()
         verifiedContactsByStableId[updated.stableContactId] = updated
+        recordPermanentVerifiedContactLocked(updated, nowMs)
         return true
     }
 
@@ -3777,6 +3783,7 @@ class WeChatGuardEngine(
         subscriptionId: String = "",
         bindingVersion: Int? = null,
         nowMs: Long? = null,
+        serverTtlMsOverride: Long? = null,
     ): VerifiedContactSession? = confirmServerContactVerificationDetailed(
         localVerificationId = localVerificationId,
         serverVerificationId = serverVerificationId,
@@ -3784,6 +3791,7 @@ class WeChatGuardEngine(
         bindingVersion = bindingVersion,
         nowMs = nowMs,
         fillMissingConfigBinding = false,
+        serverTtlMsOverride = serverTtlMsOverride,
     ).session
 
     internal fun confirmServerContactVerificationDetailed(
@@ -3793,6 +3801,7 @@ class WeChatGuardEngine(
         bindingVersion: Int? = null,
         nowMs: Long? = null,
         fillMissingConfigBinding: Boolean = false,
+        serverTtlMsOverride: Long? = null,
     ): ServerContactConfirmOutcome = synchronized(lock) {
         val cleanServerId = serverVerificationId.trim()
         val cleanSub = subscriptionId.trim()
@@ -3822,6 +3831,7 @@ class WeChatGuardEngine(
                 sess.primaryWechatId != expectedBoundId
             if (accountSwitched) {
                 clearPrimaryVerificationLocked()
+                clearPermanentVerificationVaultLocked()
             } else {
                 clearContactVerificationLocked()
             }
@@ -3834,7 +3844,7 @@ class WeChatGuardEngine(
         if (nowMs != null) {
             val proofWinId = verifiedPrimaryWindowId ?: sess.windowId
             val freshMe = hasFreshMeTabProofLocked(nowMs, proofWinId)
-            if (!freshMe || nowMs < sess.verifiedAtMs || nowMs > sess.expiresAtMs) {
+            if (!freshMe || sess.isLocalExpired(nowMs)) {
                 if (!freshMe) {
                     clearPrimaryVerificationLocked()
                 } else {
@@ -3856,6 +3866,7 @@ class WeChatGuardEngine(
             sessVer != cfgVer
         ) {
             clearContactVerificationLocked()
+            clearPermanentVerificationVaultLocked()
             return@synchronized ServerContactConfirmOutcome(
                 invalidated = true,
                 errorCode = if (sess.managedProfileActive && !config.managedProfileActive) "MANAGED_PROFILE_REQUIRED" else "CONTACT_BINDING_CONFLICT",
@@ -3868,6 +3879,7 @@ class WeChatGuardEngine(
             (sessVer != null && cleanVer != null && cleanVer != sessVer)
         ) {
             clearContactVerificationLocked()
+            clearPermanentVerificationVaultLocked()
             return@synchronized ServerContactConfirmOutcome(
                 invalidated = true,
                 errorCode = "CONTACT_BINDING_CONFLICT",
@@ -3875,7 +3887,8 @@ class WeChatGuardEngine(
             )
         }
         val confirmNowMs = nowMs ?: sess.verifiedAtMs
-        val serverExpMs = confirmNowMs + SERVER_CONTACT_VERIFICATION_TTL_MS
+        val effectiveTtlMs = serverTtlMsOverride ?: config.serverContactVerificationTtlMs
+        val serverExpMs = addVerificationTtlMs(confirmNowMs, effectiveTtlMs)
         val nextSub = cfgSub.ifBlank { sessSub.ifBlank { cleanSub } }
         val nextVer = cfgVer ?: sessVer ?: cleanVer
         val updated = sess.copy(
@@ -3887,7 +3900,6 @@ class WeChatGuardEngine(
             expiresAtMs = serverExpMs,
         )
         verifiedContactSession = updated
-        verifiedContactsByStableId.clear()
         verifiedContactsByStableId[updated.stableContactId] = updated
         if (fillMissingConfigBinding) {
             val mergedCfgSub = cfgSub.ifBlank { nextSub }
@@ -3899,6 +3911,7 @@ class WeChatGuardEngine(
                 )
             }
         }
+        recordPermanentVerifiedContactLocked(updated, confirmNowMs)
         ServerContactConfirmOutcome(session = updated)
     }
 
@@ -4799,7 +4812,7 @@ class WeChatGuardEngine(
                             !verifiedPrimaryByOcr &&
                             verifiedPrimaryWechatId.isNotBlank() &&
                             verifiedPrimaryWechatId == config.boundWechatId.trim() &&
-                            (nowMs - verifiedPrimaryAtMs) in 0..config.meTabProofTtlMs &&
+                            isMeTabProofWithinConfigTtlLocked(nowMs) &&
                             !WeChatInAppAccountDetector.hasCloneTitleMarker(effectiveWindowTitle) &&
                             singleWeChatWin?.osWindowUserMatchPrimary != false &&
                             visibleWindows.size <= 1
@@ -5151,7 +5164,7 @@ class WeChatGuardEngine(
                             !verifiedPrimaryByOcr &&
                             verifiedPrimaryWechatId.isNotBlank() &&
                             verifiedPrimaryWechatId == config.boundWechatId.trim() &&
-                            (input.nowMs - verifiedPrimaryAtMs) in 0..config.meTabProofTtlMs &&
+                            isMeTabProofWithinConfigTtlLocked(input.nowMs) &&
                             input.visibleWindows.size <= 1 &&
                             effectiveOsMatch != false &&
                             !WeChatInAppAccountDetector.hasCloneTitleMarker(effectiveWindowTitle) &&
@@ -5335,6 +5348,7 @@ class WeChatGuardEngine(
                 pendingOcrConsentSnapshot = null
                 invalidateContinuityVerificationLocked(bumpEpoch = true)
                 clearPrimaryVerificationLocked()
+                clearPermanentVerificationVaultLocked()
                 lastObservedNodes = emptyList()
                 markIsolationBlockedLocked(input.nowMs)
                 currentSource = WeChatWindowSource.UNKNOWN
@@ -5350,6 +5364,7 @@ class WeChatGuardEngine(
                 pendingOcrConsentSnapshot = null
                 invalidateContinuityVerificationLocked(bumpEpoch = true)
                 clearPrimaryVerificationLocked()
+                clearPermanentVerificationVaultLocked()
                 lastObservedNodes = emptyList()
                 markIsolationBlockedLocked(input.nowMs)
                 inAppAccountSwitched = true
@@ -5530,6 +5545,7 @@ class WeChatGuardEngine(
         if (cleanId != expected) {
             invalidateContinuityVerificationLocked(bumpEpoch = true)
             clearPrimaryVerificationLocked()
+            clearPermanentVerificationVaultLocked()
             inAppAccountSwitched = true
             switchedObservedWechatId = cleanId
             currentSource = WeChatWindowSource.UNKNOWN
@@ -6302,6 +6318,7 @@ class WeChatGuardEngine(
             if (errCode == "IN_APP_ACCOUNT_SWITCH_UI" || errCode == "IN_APP_ACCOUNT_SWITCHED") {
                 inAppAccountSwitched = true
                 clearPrimaryVerificationLocked()
+                clearPermanentVerificationVaultLocked()
             } else if (errCode == "CLONE_WINDOW_FORBIDDEN" || errCode == "CLONE_OR_CHOOSER_FORBIDDEN") {
                 clearPrimaryVerificationLocked()
             } else if (errCode == "SESSION_EXPIRED") {
@@ -6624,7 +6641,7 @@ class WeChatGuardEngine(
     private fun markPendingFlowExpiredLocked(): ContactVerificationResult {
         pendingVerificationFlow = null
         invalidateContinuityVerificationLocked()
-        clearContactVerificationLocked()
+        clearPrimaryVerificationLocked()
         pendingVerificationFlowExpired = true
         pendingOcrConsentSnapshot = null
         contactVerificationEpoch++
@@ -6655,7 +6672,7 @@ class WeChatGuardEngine(
     }
 
     private fun isPendingVerificationFlowExpiredLocked(flow: PendingVerificationFlow, nowMs: Long): Boolean {
-        return nowMs < flow.startedAtMs || (nowMs - flow.startedAtMs) > SERVER_CONTACT_VERIFICATION_TTL_MS
+        return nowMs < flow.startedAtMs || (nowMs - flow.startedAtMs) > PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS
     }
 
     private fun matchesPendingFlowForReuseLocked(
@@ -6944,6 +6961,7 @@ class WeChatGuardEngine(
             clearPrimaryVerificationLocked()
             if (code == "IN_APP_ACCOUNT_SWITCH_UI") {
                 inAppAccountSwitched = true
+                clearPermanentVerificationVaultLocked()
             }
             return ContactVerificationResult(
                 ok = false,
@@ -7347,7 +7365,7 @@ class WeChatGuardEngine(
             pairingCode = observedPairingCode,
             sourceProof = sourceProof,
             verifiedAtMs = nowMs,
-            expiresAtMs = nowMs + 300_000L,
+            expiresAtMs = addVerificationTtlMs(nowMs, 300_000L),
             dedupeKey = dedupeKey,
             subscriptionId = flowSnap.cleanSubscriptionId,
             bindingVersion = flowSnap.validBindingVersion,
@@ -7356,7 +7374,6 @@ class WeChatGuardEngine(
             managedProfileActive = flowSnap.managedProfileActive,
         )
         verifiedContactSession = session
-        verifiedContactsByStableId.clear()
         verifiedContactsByStableId[session.stableContactId] = session
         verifiedStableContactIdAvailable = true
         pendingVerificationFlow = null
@@ -7806,13 +7823,18 @@ class WeChatGuardEngine(
                 (s.role == ContactVerificationRole.CUSTOMER || s.role == ContactVerificationRole.MANAGER) &&
                 hasFreshMeTabProofLocked(nowMs, currentWindowId)
         }
+        val hasPermanentOcrContact = hasPermanentVerifiedOcrContactLocked(nowMs)
         val supportsVerifiedChatPrepareOcr = a11yEnabled &&
             !devicePaused &&
             screenUnlocked &&
             supportsScopedIngress &&
             !inAppAccountSwitched &&
-            currentSource == WeChatWindowSource.PRIMARY_VERIFIED &&
-            activeOcrContact != null
+            currentSource != WeChatWindowSource.CLONE_B &&
+            currentSource != WeChatWindowSource.DUAL_APP_CHOOSER &&
+            (
+                (currentSource == WeChatWindowSource.PRIMARY_VERIFIED && activeOcrContact != null) ||
+                    hasPermanentOcrContact
+            )
         val supportsVerifiedChatPrepare = supportsVerifiedChatPrepareA11y || supportsVerifiedChatPrepareOcr
         val supportsVerifiedChatFollow = supportsVerifiedChatPrepareA11y
 
@@ -8046,7 +8068,7 @@ class WeChatGuardEngine(
         val contact = snap.verifiedContactSession ?: return false
         if (contact.primaryWechatId != expectedBoundId) return false
         if (contact.windowId > 0 && contact.windowId != snap.expectedWindowId) return false
-        if (nowMs < contact.verifiedAtMs || nowMs > contact.expiresAtMs || contact.isServerReceiptExpired(nowMs)) {
+        if (contact.isLocalExpired(nowMs) || contact.isServerReceiptExpired(nowMs)) {
             return false
         }
         if (inAppAccountSwitched ||
@@ -8553,6 +8575,315 @@ class WeChatGuardEngine(
             dualAppChooserObserved
     }
 
+    private fun hasPermanentConfirmedPrimaryLocked(nowMs: Long): Boolean {
+        val boundId = config.boundWechatId.trim()
+        if (boundId.isBlank() || inAppAccountSwitched) return false
+        val cfgSnap = config.toBindingSnapshot()
+        if (permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)) return false
+        return permanentContactsByKey.values.any { s ->
+            s.serverVerificationId.isNotBlank() &&
+                s.primaryWechatId == boundId &&
+                s.matchesBindingSnapshot(cfgSnap) &&
+                !s.isServerReceiptExpired(nowMs)
+        }
+    }
+
+    private fun isMeTabProofWithinConfigTtlLocked(nowMs: Long): Boolean {
+        val elapsed = nowMs - verifiedPrimaryAtMs
+        if (elapsed < 0L) return false
+        if (isPermanentVerificationExpiry(config.meTabProofTtlMs) || elapsed <= config.meTabProofTtlMs) {
+            return true
+        }
+        return hasPermanentConfirmedPrimaryLocked(nowMs)
+    }
+
+    private fun permanentContactKey(role: ContactVerificationRole, stableContactId: String): String =
+        "${role.wire}:${stableContactId.trim()}"
+
+    private fun clearPermanentVerificationVaultLocked() {
+        permanentPrimaryWechatId = ""
+        permanentPrimaryWechatName = ""
+        permanentPrimaryByOcr = false
+        permanentPrimaryVerifiedAtMs = 0L
+        permanentBindingSnapshot = WeChatBindingSnapshot()
+        permanentContactsByKey.clear()
+        verifiedContactsByStableId.clear()
+    }
+
+    private fun recordPermanentVerifiedContactLocked(session: VerifiedContactSession, nowMs: Long) {
+        if (session.serverVerificationId.isBlank() || session.stableContactId.isBlank()) return
+        val boundId = config.boundWechatId.trim()
+        if (boundId.isBlank() || session.primaryWechatId != boundId) return
+        val snap = WeChatBindingSnapshot(
+            subscriptionId = session.subscriptionId.trim(),
+            bindingVersion = session.bindingVersion?.takeIf { it > 0 },
+            managedProfileActive = session.managedProfileActive,
+        )
+        if (!snap.matches(config.toBindingSnapshot())) return
+        if (permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(snap)) {
+            permanentContactsByKey.clear()
+        }
+        permanentPrimaryWechatId = boundId
+        if (verifiedPrimaryWechatName.isNotBlank()) {
+            permanentPrimaryWechatName = verifiedPrimaryWechatName
+        }
+        permanentPrimaryByOcr = verifiedPrimaryByOcr || session.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE
+        permanentPrimaryVerifiedAtMs = if (verifiedPrimaryAtMs > 0L) verifiedPrimaryAtMs else nowMs
+        permanentBindingSnapshot = snap
+        permanentContactsByKey[permanentContactKey(session.role, session.stableContactId)] = session.copy(windowId = -1)
+    }
+
+    private fun hasPermanentVerifiedOcrContactLocked(nowMs: Long): Boolean {
+        val boundId = config.boundWechatId.trim()
+        if (boundId.isBlank() || inAppAccountSwitched) return false
+        val cfgSnap = config.toBindingSnapshot()
+        if (permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)) return false
+        return permanentContactsByKey.values.any { s ->
+            s.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
+                s.serverVerificationId.isNotBlank() &&
+                s.primaryWechatId == boundId &&
+                s.matchesBindingSnapshot(cfgSnap) &&
+                !s.isServerReceiptExpired(nowMs)
+        }
+    }
+
+    fun exportPermanentVerificationVault(): PermanentVerificationVaultSnapshot? = synchronized(lock) {
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        if (boundId.isBlank() || inAppAccountSwitched ||
+            permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)
+        ) {
+            return@synchronized null
+        }
+        val validContacts = permanentContactsByKey.values.filter { s ->
+            s.serverVerificationId.isNotBlank() &&
+                s.primaryWechatId == boundId &&
+                s.matchesBindingSnapshot(cfgSnap)
+        }
+        PermanentVerificationVaultSnapshot(
+            primaryWechatId = permanentPrimaryWechatId,
+            primaryWechatName = permanentPrimaryWechatName,
+            primaryByOcr = permanentPrimaryByOcr,
+            primaryVerifiedAtMs = permanentPrimaryVerifiedAtMs,
+            subscriptionId = cfgSnap.cleanSubscriptionId,
+            bindingVersion = cfgSnap.validBindingVersion,
+            managedProfileActive = cfgSnap.managedProfileActive,
+            contacts = validContacts,
+        )
+    }
+
+    fun hydratePermanentVerificationVault(vault: PermanentVerificationVaultSnapshot): Boolean = synchronized(lock) {
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        val vaultSnap = WeChatBindingSnapshot(
+            subscriptionId = vault.subscriptionId.trim(),
+            bindingVersion = vault.bindingVersion?.takeIf { it > 0 },
+            managedProfileActive = vault.managedProfileActive,
+        )
+        if (boundId.isBlank() || inAppAccountSwitched ||
+            vault.primaryWechatId.trim() != boundId || !vaultSnap.matches(cfgSnap)
+        ) {
+            return@synchronized false
+        }
+        permanentPrimaryWechatId = boundId
+        permanentPrimaryWechatName = vault.primaryWechatName
+        permanentPrimaryByOcr = vault.primaryByOcr
+        permanentPrimaryVerifiedAtMs = vault.primaryVerifiedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
+        permanentBindingSnapshot = cfgSnap
+        for (c in vault.contacts) {
+            if (c.serverVerificationId.isNotBlank() &&
+                c.primaryWechatId == boundId &&
+                c.matchesBindingSnapshot(cfgSnap)
+            ) {
+                val key = permanentContactKey(c.role, c.stableContactId)
+                if (!permanentContactsByKey.containsKey(key)) {
+                    permanentContactsByKey[key] = c.copy(windowId = -1)
+                }
+            }
+        }
+        true
+    }
+
+    fun removePermanentVerifiedContact(
+        role: ContactVerificationRole,
+        stableContactId: String,
+    ): Boolean = synchronized(lock) {
+        val key = permanentContactKey(role, stableContactId)
+        val removed = permanentContactsByKey.remove(key) != null
+        verifiedContactsByStableId.remove(stableContactId.trim())
+        if (verifiedContactSession?.role == role && verifiedContactSession?.stableContactId == stableContactId.trim()) {
+            verifiedContactSession = null
+            verifiedStableContactIdAvailable = false
+            liveReceptionContinuityActive = false
+        }
+        removed
+    }
+
+    fun hasPermanentPrimaryProof(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
+        hasPermanentConfirmedPrimaryLocked(nowMs)
+    }
+
+    fun hasAnyPermanentVerifiedContacts(nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS): Boolean = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        if (boundId.isBlank() || inAppAccountSwitched ||
+            permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)
+        ) {
+            return@synchronized false
+        }
+        permanentContactsByKey.values.any { s ->
+            s.serverVerificationId.isNotBlank() &&
+                s.primaryWechatId == boundId &&
+                s.matchesBindingSnapshot(cfgSnap) &&
+                !s.isServerReceiptExpired(nowMs)
+        }
+    }
+
+    fun findPermanentVerifiedContact(
+        role: ContactVerificationRole,
+        stableContactId: String,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): VerifiedContactSession? = synchronized(lock) {
+        @Suppress("NAME_SHADOWING")
+        val nowMs = resolveWallNow(nowMs)
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        if (boundId.isBlank() || inAppAccountSwitched ||
+            permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)
+        ) {
+            return@synchronized null
+        }
+        val cand = permanentContactsByKey[permanentContactKey(role, stableContactId)] ?: return@synchronized null
+        if (cand.serverVerificationId.isBlank() ||
+            cand.primaryWechatId != boundId ||
+            !cand.matchesBindingSnapshot(cfgSnap) ||
+            cand.isServerReceiptExpired(nowMs)
+        ) {
+            return@synchronized null
+        }
+        cand
+    }
+
+    fun restorePermanentPrimaryOnSoleWindow(
+        windowId: Int,
+        osWindowUserMatchPrimary: Boolean?,
+        visibleWindows: List<VisibleWindowMeta>,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): Boolean = synchronized(lock) {
+        val resolvedNow = resolveWallNow(nowMs)
+        if (windowId <= 0 || inAppAccountSwitched || osWindowUserMatchPrimary == false ||
+            currentSource == WeChatWindowSource.CLONE_B ||
+            currentSource == WeChatWindowSource.DUAL_APP_CHOOSER ||
+            pendingOcrConsentSnapshot != null || activeContinuityVerification != null
+        ) {
+            return@synchronized false
+        }
+        val single = visibleWindows.singleOrNull() ?: return@synchronized false
+        if (visibleWindows.size != 1 || single.pkg != WECHAT_PACKAGE || single.windowId != windowId ||
+            single.isDialog || !single.rootReadable || isWindowCloneSignal(single)
+        ) {
+            return@synchronized false
+        }
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        if (boundId.isBlank() || permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)) {
+            return@synchronized false
+        }
+        if (!hasPermanentConfirmedPrimaryLocked(resolvedNow) &&
+            !isPermanentVerificationExpiry(config.meTabProofTtlMs) &&
+            (resolvedNow - permanentPrimaryVerifiedAtMs) !in 0..config.meTabProofTtlMs
+        ) {
+            return@synchronized false
+        }
+        currentPkg = WECHAT_PACKAGE
+        currentWindowId = windowId
+        verifiedPrimaryWindowId = windowId
+        verifiedPrimaryWechatId = permanentPrimaryWechatId
+        verifiedPrimaryWechatName = permanentPrimaryWechatName
+        verifiedPrimaryAtMs = resolvedNow
+        verifiedPrimaryByOcr = permanentPrimaryByOcr
+        currentSource = WeChatWindowSource.PRIMARY_VERIFIED
+        true
+    }
+
+    fun activatePermanentContactForSoleWindow(
+        session: VerifiedContactSession,
+        windowId: Int,
+        osWindowUserMatchPrimary: Boolean?,
+        visibleWindows: List<VisibleWindowMeta>,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): VerifiedContactSession? = synchronized(lock) {
+        val resolvedNow = resolveWallNow(nowMs)
+        if (!restorePermanentPrimaryOnSoleWindow(windowId, osWindowUserMatchPrimary, visibleWindows, resolvedNow)) {
+            return@synchronized null
+        }
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        if (session.serverVerificationId.isBlank() ||
+            session.primaryWechatId != boundId ||
+            !session.matchesBindingSnapshot(cfgSnap) ||
+            session.isServerReceiptExpired(resolvedNow)
+        ) {
+            return@synchronized null
+        }
+        val hardCap = session.effectiveServerExpiresAtMs()
+        val activated = session.copy(
+            windowId = windowId,
+            chatEntered = true,
+            expiresAtMs = if (isPermanentVerificationExpiry(hardCap)) Long.MAX_VALUE else hardCap,
+        )
+        verifiedContactSession = activated
+        verifiedContactsByStableId[activated.stableContactId] = activated
+        verifiedStableContactIdAvailable = true
+        activated
+    }
+
+    fun activatePermanentContactByChatTitleOnSoleWindow(
+        chatTitle: String,
+        windowId: Int,
+        osWindowUserMatchPrimary: Boolean?,
+        visibleWindows: List<VisibleWindowMeta>,
+        preferredRole: ContactVerificationRole? = null,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): VerifiedContactSession? = synchronized(lock) {
+        val cleanTitle = chatTitle.trim()
+        val resolvedNow = resolveWallNow(nowMs)
+        if (cleanTitle.isEmpty() || cleanTitle in setOf("微信", "WeChat") ||
+            VerifiedSendOcrPolicy.hasGroupTitleMarker(cleanTitle)
+        ) {
+            return@synchronized null
+        }
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        if (boundId.isBlank() || permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)) {
+            return@synchronized null
+        }
+        val allMatching = permanentContactsByKey.values.filter { cand ->
+            cand.serverVerificationId.isNotBlank() &&
+                cand.primaryWechatId == boundId &&
+                cand.matchesBindingSnapshot(cfgSnap) &&
+                !cand.isServerReceiptExpired(resolvedNow) &&
+                matchesSessionTitle(cleanTitle, cand)
+        }
+        val candidates = if (preferredRole != null) {
+            allMatching.filter { it.role == preferredRole }.ifEmpty { allMatching }
+        } else {
+            allMatching
+        }
+        val unique = candidates.singleOrNull() ?: return@synchronized null
+        activatePermanentContactForSoleWindow(
+            session = unique,
+            windowId = windowId,
+            osWindowUserMatchPrimary = osWindowUserMatchPrimary,
+            visibleWindows = visibleWindows,
+            nowMs = resolvedNow,
+        )
+    }
+
     private fun hasFreshMeTabProofLocked(nowMs: Long, windowId: Int): Boolean {
         if (windowId <= 0) return false
         val flow = pendingVerificationFlow
@@ -8573,24 +8904,23 @@ class WeChatGuardEngine(
         val storedWinId = verifiedPrimaryWindowId ?: return false
         if (storedWinId <= 0 || windowId != storedWinId) return false
         if (verifiedPrimaryWechatId.isBlank()) return false
-        val baseFresh = (nowMs - verifiedPrimaryAtMs) in 0..config.meTabProofTtlMs
+        val baseFresh = isMeTabProofWithinConfigTtlLocked(nowMs)
         val flowGraceFresh = !baseFresh &&
             (nowMs - verifiedPrimaryAtMs) >= 0L &&
-            (nowMs - verifiedPrimaryAtMs) <= SERVER_CONTACT_VERIFICATION_TTL_MS &&
+            (nowMs - verifiedPrimaryAtMs) <= PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS &&
             isActiveContactVerificationPrimaryFlowLocked(nowMs)
         if (baseFresh || flowGraceFresh) {
             return true
         }
-        // A server-confirmed OCR customer contact session (15-min receipt) continues to prove the bound
-        // primary WeChat account on this exact window. The 6-step OCR flow itself takes ~100-120s, which
-        // otherwise exhausts the 120s Me-tab wall clock right when contact verification finishes.
+        // A server-confirmed OCR customer contact session continues to prove the bound
+        // primary WeChat account on this exact window.
         val sess = verifiedContactSession
         if (verifiedPrimaryByOcr && sess != null &&
             sess.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
             sess.serverVerificationId.isNotBlank() &&
             sess.primaryWechatId == verifiedPrimaryWechatId &&
             !sess.isServerReceiptExpired(nowMs) &&
-            nowMs >= sess.verifiedAtMs && nowMs <= sess.expiresAtMs &&
+            !sess.isLocalExpired(nowMs) &&
             (sess.windowId <= 0 || sess.windowId == windowId)
         ) {
             verifiedPrimaryAtMs = nowMs
@@ -8683,11 +9013,12 @@ class WeChatGuardEngine(
         if (boundId.isBlank() || verifiedPrimaryWechatId != boundId) return false
         val storedWin = verifiedPrimaryWindowId ?: return false
         if (storedWin <= 0 || (currentWindowId > 0 && currentWindowId != storedWin)) return false
-        val sess = verifiedContactSession ?: return false
+        val sess = verifiedContactSession
+        if (sess == null) {
+            return hasPermanentVerifiedOcrContactLocked(nowMs)
+        }
         if (sess.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE || sess.serverVerificationId.isNotBlank().not()) return false
-        if (sess.primaryWechatId != boundId || nowMs < sess.verifiedAtMs || nowMs > sess.expiresAtMs ||
-            nowMs >= sess.effectiveServerExpiresAtMs() || sess.isServerReceiptExpired(nowMs)
-        ) return false
+        if (sess.primaryWechatId != boundId || sess.isLocalExpired(nowMs) || sess.isServerReceiptExpired(nowMs)) return false
         val cfgSnap = config.toBindingSnapshot()
         if ((sess.subscriptionId.isNotBlank() && sess.subscriptionId != cfgSnap.cleanSubscriptionId) ||
             (sess.bindingVersion != null && sess.bindingVersion != cfgSnap.validBindingVersion)
@@ -8726,7 +9057,7 @@ class WeChatGuardEngine(
             simpleAct.contains("FTS") || simpleAct.contains("Search", ignoreCase = true)
         ) return false
 
-        if (visibleWindows.isEmpty()) return true
+        if (visibleWindows.isEmpty()) return verifiedContactSession != null
         val single = visibleWindows.singleOrNull() ?: return false
         if (single.pkg != WECHAT_PACKAGE || single.windowId != effectiveWindowId || single.isDialog ||
             isWindowCloneSignal(single)
@@ -8780,7 +9111,6 @@ class WeChatGuardEngine(
         verifiedContactSession = verifiedContactSession?.copy(windowId = newWindowId)
         val curSess = verifiedContactSession
         if (curSess != null) {
-            verifiedContactsByStableId.clear()
             verifiedContactsByStableId[curSess.stableContactId] = curSess
         }
     }
@@ -8862,7 +9192,6 @@ class WeChatGuardEngine(
             currentSource = WeChatWindowSource.PRIMARY_VERIFIED
             verifiedPrimaryAtMs = resolvedNow
             verifiedContactSession = sess.copy(windowId = newWindowId)
-            verifiedContactsByStableId.clear()
             verifiedContactsByStableId[sess.stableContactId] = verifiedContactSession!!
             refreshOcrVerifiedSendContinuityLocked(resolvedNow)
             return@synchronized true
@@ -8903,7 +9232,7 @@ class WeChatGuardEngine(
         val boundId = config.boundWechatId.trim()
         if (boundId.isBlank() || verifiedPrimaryWechatId != boundId || saved.primaryWechatId != boundId) return@synchronized false
         if (saved.serverVerificationId.isBlank() || saved.isServerReceiptExpired(resolvedNow) ||
-            resolvedNow >= saved.effectiveServerExpiresAtMs() || resolvedNow < saved.verifiedAtMs
+            resolvedNow < saved.verifiedAtMs
         ) return@synchronized false
         if (saved.stableContactId.isBlank() || saved.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE) return@synchronized false
         val cfgSnap = config.toBindingSnapshot()
@@ -8913,14 +9242,15 @@ class WeChatGuardEngine(
         ) return@synchronized false
         verifiedPrimaryAtMs = resolvedNow
         liveReceptionContinuityActive = true
+        val hardCap = saved.effectiveServerExpiresAtMs()
         val restored = saved.copy(
             windowId = windowId,
             chatEntered = true,
-            expiresAtMs = minOf(resolvedNow + 300_000L, saved.effectiveServerExpiresAtMs()),
+            expiresAtMs = if (isPermanentVerificationExpiry(hardCap)) Long.MAX_VALUE else minOf(addVerificationTtlMs(resolvedNow, 300_000L), hardCap),
         )
         verifiedContactSession = restored
-        verifiedContactsByStableId.clear()
         verifiedContactsByStableId[restored.stableContactId] = restored
+        recordPermanentVerifiedContactLocked(restored, resolvedNow)
         verifiedStableContactIdAvailable = true
         true
     }
@@ -8987,7 +9317,6 @@ class WeChatGuardEngine(
 
     private fun clearContactVerificationLocked(preserveVerifiedStepAnchor: Boolean = false) {
         verifiedContactSession = null
-        verifiedContactsByStableId.clear()
         verifiedStableContactIdAvailable = false
         liveReceptionContinuityActive = false
         val flow = pendingVerificationFlow ?: return
@@ -9018,8 +9347,7 @@ class WeChatGuardEngine(
     private fun validateActiveContactContinuityLocked(nodes: List<UiNodeSummary>, nowMs: Long) {
         val session = verifiedContactSession ?: return
         if (pendingVerificationFlow != null) return
-        if (nowMs < session.verifiedAtMs ||
-            nowMs > session.expiresAtMs ||
+        if (session.isLocalExpired(nowMs) ||
             session.isServerReceiptExpired(nowMs) ||
             session.primaryWechatId != verifiedPrimaryWechatId
         ) {
@@ -9076,13 +9404,15 @@ class WeChatGuardEngine(
         }
         if (chat.isPrivateChat) {
             if (matchesSessionTitle(chat.chatTitle, session)) {
-                val hardCap = session.effectiveServerExpiresAtMs()
-                if (session.serverVerificationId.isNotBlank() && nowMs >= hardCap) {
+                if (session.isServerReceiptExpired(nowMs)) {
                     clearContactVerificationLocked()
                     return
                 }
-                val refreshedExpires = if (liveReceptionContinuityActive) {
-                    if (session.serverVerificationId.isNotBlank()) minOf(nowMs + 300_000L, hardCap) else nowMs + 300_000L
+                val hardCap = session.effectiveServerExpiresAtMs()
+                val refreshedExpires = if (isPermanentVerificationExpiry(hardCap)) {
+                    Long.MAX_VALUE
+                } else if (liveReceptionContinuityActive) {
+                    if (session.serverVerificationId.isNotBlank()) minOf(addVerificationTtlMs(nowMs, 300_000L), hardCap) else addVerificationTtlMs(nowMs, 300_000L)
                 } else {
                     if (session.serverVerificationId.isNotBlank()) minOf(session.expiresAtMs, hardCap) else session.expiresAtMs
                 }
@@ -9128,7 +9458,7 @@ class WeChatGuardEngine(
         val session = verifiedContactSession ?: return null
         if (session.primaryWechatId != verifiedPrimaryWechatId) return null
         if (session.windowId > 0 && windowId != session.windowId) return null
-        if (nowMs < session.verifiedAtMs || nowMs > session.expiresAtMs) return null
+        if (session.isLocalExpired(nowMs)) return null
         if (session.isServerReceiptExpired(nowMs)) return null
         return session
     }

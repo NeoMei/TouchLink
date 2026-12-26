@@ -83,8 +83,16 @@ _ACTIVE_WS_WORKER_SESSION: contextvars.ContextVar[tuple[str, str] | None] = cont
 )
 
 
-DEFAULT_CONTACT_VERIFICATION_TTL_SEC = 900
+DEFAULT_CONTACT_VERIFICATION_TTL_SEC: int | None = None
 MAX_SUPERSEDED_CONTACT_VERIFICATIONS_PER_DEVICE = 64
+
+
+@dataclass
+class _DeviceVerificationStore:
+    auth_token_hash: str = ""
+    wechat_login_verifications: dict[str, dict[str, Any]] = field(default_factory=dict)
+    wechat_contact_verifications: dict[str, dict[str, Any]] = field(default_factory=dict)
+    superseded_contact_verifications: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 class DeviceWsHub:
@@ -92,6 +100,7 @@ class DeviceWsHub:
 
     def __init__(self, *, now_fn: Callable[[], datetime] | None = None) -> None:
         self._sessions: dict[str, DeviceSession] = {}
+        self._device_verifications: dict[str, _DeviceVerificationStore] = {}
         self._lock = asyncio.Lock()
         self._reconnect_events: dict[str, asyncio.Event] = {}
         self._now_fn = now_fn
@@ -105,6 +114,28 @@ class DeviceWsHub:
         self.rpc_timeouts: int = 0
         self.frames_rejected: int = 0
 
+    def _get_or_create_verification_store(
+        self,
+        device_id: str,
+        *,
+        authenticated: bool = True,
+        auth_token_hash: str = "",
+    ) -> _DeviceVerificationStore:
+        store = self._device_verifications.get(device_id)
+        if store is None:
+            store = _DeviceVerificationStore(auth_token_hash=auth_token_hash)
+            self._device_verifications[device_id] = store
+            return store
+        if not authenticated or (
+            store.auth_token_hash
+            and auth_token_hash
+            and store.auth_token_hash != auth_token_hash
+        ):
+            self._clear_store_verifications(store)
+        if auth_token_hash:
+            store.auth_token_hash = auth_token_hash
+        return store
+
     async def attach(
         self,
         device_id: str,
@@ -117,7 +148,6 @@ class DeviceWsHub:
             old = self._sessions.pop(device_id, None)
             if old is not None:
                 self._stop_session_worker(old)
-                self._clear_session_verifications(old)
                 self._fail_pending(old, "Replaced by new WebSocket connection")
                 try:
                     await asyncio.wait_for(
@@ -126,11 +156,19 @@ class DeviceWsHub:
                     )
                 except Exception:
                     pass
+            store = self._get_or_create_verification_store(
+                device_id,
+                authenticated=authenticated,
+                auth_token_hash=auth_token_hash,
+            )
             sess = DeviceSession(
                 device_id=device_id,
                 websocket=websocket,
                 authenticated=authenticated,
                 auth_token_hash=auth_token_hash,
+                wechat_login_verifications=store.wechat_login_verifications,
+                wechat_contact_verifications=store.wechat_contact_verifications,
+                superseded_contact_verifications=store.superseded_contact_verifications,
             )
             self._sessions[device_id] = sess
             return sess
@@ -146,7 +184,6 @@ class DeviceWsHub:
                 if ev is not None:
                     ev.clear()
             self._stop_session_worker(session)
-            self._clear_session_verifications(session)
             self._fail_pending(session, "Device disconnected")
             return was_current
 
@@ -197,6 +234,7 @@ class DeviceWsHub:
         cmd_max_us: int = -1,
         supports_wechat_managed_profile: bool | None = None,
         session: DeviceSession | None = None,
+        wake_waiters: bool = True,
     ) -> bool:
         sess = self._sessions.get(device_id)
         if sess is None or sess.closed or (session is not None and sess is not session):
@@ -221,10 +259,19 @@ class DeviceWsHub:
         sess.cmd_max_us = cmd_max_us
         sess.last_seen = datetime.now(timezone.utc)
         sess.last_db_flush_mono = time.monotonic()
+        if wake_waiters:
+            ev = self._reconnect_events.get(device_id)
+            if ev is not None:
+                ev.set()
+        return True
+
+    def notify_reconnected(self, device_id: str, *, session: DeviceSession | None = None) -> None:
+        sess = self._sessions.get(device_id)
+        if sess is None or sess.closed or not sess.registered or (session is not None and sess is not session):
+            return
         ev = self._reconnect_events.get(device_id)
         if ev is not None:
             ev.set()
-        return True
 
     async def wait_for_reconnect(self, device_id: str, timeout_sec: float) -> bool:
         """Waits up to timeout_sec for device_id to reconnect and finish registration."""
@@ -439,8 +486,8 @@ class DeviceWsHub:
         return self._now_fn() if self._now_fn is not None else datetime.now(timezone.utc)
 
     @staticmethod
-    def _clear_session_verifications(
-        sess: DeviceSession,
+    def _clear_store_verifications(
+        target: DeviceSession | _DeviceVerificationStore,
         *,
         subscription_id: str | None = None,
         live_role: str | None = None,
@@ -448,15 +495,15 @@ class DeviceWsHub:
         if live_role is not None:
             stale_ids = [
                 cid
-                for cid, item in sess.wechat_contact_verifications.items()
+                for cid, item in target.wechat_contact_verifications.items()
                 if (subscription_id is None or item.get("subscription_id") == subscription_id)
                 and item.get("live_role") == live_role
             ]
             for cid in stale_ids:
-                sess.wechat_contact_verifications.pop(cid, None)
+                target.wechat_contact_verifications.pop(cid, None)
             stale_sup = [
                 old_cid
-                for old_cid, item in sess.superseded_contact_verifications.items()
+                for old_cid, item in target.superseded_contact_verifications.items()
                 if not isinstance(item, dict)
                 or (
                     (subscription_id is None or item.get("subscription_id") == subscription_id)
@@ -464,42 +511,56 @@ class DeviceWsHub:
                 )
             ]
             for old_cid in stale_sup:
-                sess.superseded_contact_verifications.pop(old_cid, None)
+                target.superseded_contact_verifications.pop(old_cid, None)
             return
         if subscription_id is None:
-            sess.wechat_login_verifications.clear()
-            sess.wechat_contact_verifications.clear()
-            sess.superseded_contact_verifications.clear()
+            target.wechat_login_verifications.clear()
+            target.wechat_contact_verifications.clear()
+            target.superseded_contact_verifications.clear()
             return
-        sess.wechat_login_verifications.pop(subscription_id, None)
+        target.wechat_login_verifications.pop(subscription_id, None)
         stale_ids = [
             cid
-            for cid, item in sess.wechat_contact_verifications.items()
+            for cid, item in target.wechat_contact_verifications.items()
             if item.get("subscription_id") == subscription_id
         ]
         for cid in stale_ids:
-            sess.wechat_contact_verifications.pop(cid, None)
+            target.wechat_contact_verifications.pop(cid, None)
         stale_sup = [
             old_cid
-            for old_cid, item in sess.superseded_contact_verifications.items()
+            for old_cid, item in target.superseded_contact_verifications.items()
             if not isinstance(item, dict) or item.get("subscription_id") == subscription_id
         ]
         for old_cid in stale_sup:
-            sess.superseded_contact_verifications.pop(old_cid, None)
+            target.superseded_contact_verifications.pop(old_cid, None)
+
+    @classmethod
+    def _clear_session_verifications(
+        cls,
+        sess: DeviceSession,
+        *,
+        subscription_id: str | None = None,
+        live_role: str | None = None,
+    ) -> None:
+        cls._clear_store_verifications(
+            sess,
+            subscription_id=subscription_id,
+            live_role=live_role,
+        )
 
     @staticmethod
     def _prune_expired_verifications(sess: DeviceSession, now: datetime) -> None:
         expired_subs = [
             sid
             for sid, item in sess.wechat_login_verifications.items()
-            if item.get("expires_at") is not None and item["expires_at"] <= now
+            if isinstance(item.get("expires_at"), datetime) and item["expires_at"] <= now
         ]
         for sid in expired_subs:
             sess.wechat_login_verifications.pop(sid, None)
         expired_cids = [
             cid
             for cid, item in sess.wechat_contact_verifications.items()
-            if item.get("expires_at") is not None and item["expires_at"] <= now
+            if isinstance(item.get("expires_at"), datetime) and item["expires_at"] <= now
         ]
         for cid in expired_cids:
             sess.wechat_contact_verifications.pop(cid, None)
@@ -507,9 +568,11 @@ class DeviceWsHub:
             old_cid
             for old_cid, item in sess.superseded_contact_verifications.items()
             if not isinstance(item, dict)
-            or item.get("expires_at") is None
-            or item["expires_at"] <= now
-            or item.get("ws_session_id") != sess.ws_session_id
+            or (
+                item.get("expires_at") is not None
+                and (not isinstance(item.get("expires_at"), datetime) or item["expires_at"] <= now)
+            )
+            or item.get("device_id") != sess.device_id
         ]
         for old_cid in expired_sup:
             sess.superseded_contact_verifications.pop(old_cid, None)
@@ -532,14 +595,113 @@ class DeviceWsHub:
         subscription_id: str | None = None,
         live_role: str | None = None,
     ) -> None:
-        targets = [self._sessions.get(device_id)] if device_id else list(self._sessions.values())
-        for sess in targets:
-            if sess is not None:
-                self._clear_session_verifications(
-                    sess,
-                    subscription_id=subscription_id,
-                    live_role=live_role,
-                )
+        stores: list[DeviceSession | _DeviceVerificationStore] = []
+        if device_id:
+            store = self._device_verifications.get(device_id)
+            if store is not None:
+                stores.append(store)
+            sess = self._sessions.get(device_id)
+            if sess is not None and sess.wechat_contact_verifications is not (
+                store.wechat_contact_verifications if store is not None else None
+            ):
+                stores.append(sess)
+        else:
+            seen_ids: set[int] = set()
+            for store in self._device_verifications.values():
+                seen_ids.add(id(store.wechat_contact_verifications))
+                stores.append(store)
+            for sess in self._sessions.values():
+                if id(sess.wechat_contact_verifications) not in seen_ids:
+                    stores.append(sess)
+        for target in stores:
+            self._clear_store_verifications(
+                target,
+                subscription_id=subscription_id,
+                live_role=live_role,
+            )
+
+    def restore_permanent_wechat_verifications(
+        self,
+        device_id: str,
+        *,
+        subscription_id: str,
+        binding_version: int,
+        verified_wechat_id: str,
+        wechat_clone_slot: str = "primary",
+        login_source_proof: str = "media_projection_contact_profile",
+        login_verified_at: datetime | None = None,
+        contacts: list[dict[str, Any]] | None = None,
+    ) -> int:
+        if not device_id or not subscription_id or int(binding_version or 0) <= 0 or not verified_wechat_id:
+            return 0
+        sess = self._sessions.get(device_id)
+        store = self._get_or_create_verification_store(
+            device_id,
+            authenticated=sess.authenticated if sess is not None else True,
+            auth_token_hash=sess.auth_token_hash if sess is not None else "",
+        )
+        now = self._now()
+        ws_sid = sess.ws_session_id if sess is not None else ""
+        existing_login = store.wechat_login_verifications.get(subscription_id)
+        if (
+            existing_login is None
+            or int(existing_login.get("binding_version") or 0) < int(binding_version)
+            or existing_login.get("verified_wechat_id") != verified_wechat_id
+        ):
+            store.wechat_login_verifications[subscription_id] = {
+                "subscription_id": subscription_id,
+                "device_id": device_id,
+                "ws_session_id": ws_sid,
+                "binding_version": int(binding_version),
+                "verified_wechat_id": verified_wechat_id,
+                "wechat_clone_slot": wechat_clone_slot,
+                "source_proof": login_source_proof,
+                "verified_at": login_verified_at or now,
+                "expires_at": None,
+            }
+
+        restored_count = 0
+        for item in contacts or []:
+            if not isinstance(item, dict):
+                continue
+            ctv_id = str(item.get("contact_verification_id") or "").strip()
+            stable_id = str(item.get("stable_contact_id") or "").strip()
+            display_name = str(item.get("contact_display_name") or "").strip()
+            live_role = str(item.get("live_role") or "").strip()
+            source_proof = str(item.get("source_proof") or "").strip()
+            if not ctv_id or not stable_id or not display_name or live_role not in ("customer", "operator"):
+                continue
+            has_newer = any(
+                existing.get("subscription_id") == subscription_id
+                and int(existing.get("binding_version") or 0) == int(binding_version)
+                and existing.get("verified_wechat_id") == verified_wechat_id
+                and existing.get("live_role") == live_role
+                and existing.get("stable_contact_id") == stable_id
+                for existing in store.wechat_contact_verifications.values()
+            )
+            if has_newer:
+                continue
+            verified_at = item.get("verified_at")
+            if not isinstance(verified_at, datetime):
+                verified_at = login_verified_at or now
+            store.wechat_contact_verifications[ctv_id] = {
+                "contact_verification_id": ctv_id,
+                "subscription_id": subscription_id,
+                "device_id": device_id,
+                "ws_session_id": ws_sid,
+                "binding_version": int(binding_version),
+                "verified_wechat_id": verified_wechat_id,
+                "wechat_clone_slot": wechat_clone_slot,
+                "stable_contact_id": stable_id,
+                "contact_display_name": display_name,
+                "live_role": live_role,
+                "source_proof": source_proof,
+                "dedupe_key": str(item.get("dedupe_key") or ""),
+                "verified_at": verified_at,
+                "expires_at": None,
+            }
+            restored_count += 1
+        return restored_count
 
     def record_wechat_contact_verification(
         self,
@@ -554,7 +716,7 @@ class DeviceWsHub:
         live_role: str,
         source_proof: str,
         dedupe_key: str = "",
-        ttl_sec: int = DEFAULT_CONTACT_VERIFICATION_TTL_SEC,
+        ttl_sec: int | None = DEFAULT_CONTACT_VERIFICATION_TTL_SEC,
         reuse_on_same_dedupe: bool = False,
     ) -> dict[str, Any] | None:
         sess = self._sessions.get(device_id)
@@ -562,7 +724,7 @@ class DeviceWsHub:
             return None
         now = self._now()
         self._prune_expired_verifications(sess, now)
-        exp = now + timedelta(seconds=max(1, int(ttl_sec)))
+        exp = now + timedelta(seconds=max(1, int(ttl_sec))) if (ttl_sec is not None and int(ttl_sec) > 0) else None
 
         sess.wechat_login_verifications[subscription_id] = {
             "subscription_id": subscription_id,
@@ -591,6 +753,7 @@ class DeviceWsHub:
                 ):
                     existing["verified_at"] = now
                     existing["expires_at"] = exp
+                    existing["ws_session_id"] = sess.ws_session_id
                     return dict(existing)
 
         stale_same_contact = [
@@ -604,16 +767,15 @@ class DeviceWsHub:
         for old_cid in stale_same_contact:
             old_item = sess.wechat_contact_verifications.get(old_cid) or {}
             old_exp = old_item.get("expires_at")
+            old_unexpired = old_exp is None or (isinstance(old_exp, datetime) and old_exp > now)
             if (
                 int(old_item.get("binding_version") or 0) == int(binding_version)
                 and old_item.get("verified_wechat_id") == verified_wechat_id
                 and old_item.get("wechat_clone_slot") == wechat_clone_slot
                 and old_item.get("contact_display_name") == contact_display_name
                 and old_item.get("source_proof") == source_proof
-                and old_item.get("ws_session_id") == sess.ws_session_id
                 and old_item.get("device_id") == device_id
-                and isinstance(old_exp, datetime)
-                and old_exp > now
+                and old_unexpired
             ):
                 sess.superseded_contact_verifications[old_cid] = {
                     "target_id": ctv_id,
@@ -669,6 +831,7 @@ class DeviceWsHub:
         clean_id = (contact_verification_id or "").strip()
         rec = sess.wechat_contact_verifications.get(clean_id)
         superseded_exp: datetime | None = None
+        used_superseded = False
         superseded_root: dict[str, Any] | None = None
         if rec is None and allow_superseded and clean_id:
             cur_id = clean_id
@@ -681,12 +844,14 @@ class DeviceWsHub:
                 if superseded_root is None:
                     superseded_root = sup
                 sup_exp = sup.get("expires_at")
-                if not isinstance(sup_exp, datetime) or sup_exp <= now:
+                if sup_exp is not None and (not isinstance(sup_exp, datetime) or sup_exp <= now):
                     break
-                if sup.get("ws_session_id") != sess.ws_session_id or sup.get("device_id") != device_id:
+                if sup.get("device_id") != device_id:
                     break
-                if superseded_exp is None or sup_exp < superseded_exp:
-                    superseded_exp = sup_exp
+                if isinstance(sup_exp, datetime):
+                    if superseded_exp is None or sup_exp < superseded_exp:
+                        superseded_exp = sup_exp
+                used_superseded = True
                 visited.append(cur_id)
                 visited_set.add(cur_id)
                 target_id = str(sup.get("target_id") or "")
@@ -701,9 +866,9 @@ class DeviceWsHub:
                     sess.superseded_contact_verifications.pop(dead_cid, None)
                 return None
             if (
-                superseded_root is None
-                or superseded_exp is None
-                or superseded_exp <= now
+                not used_superseded
+                or superseded_root is None
+                or (superseded_exp is not None and superseded_exp <= now)
                 or rec.get("subscription_id") != superseded_root.get("subscription_id")
                 or int(rec.get("binding_version") or 0) != int(superseded_root.get("binding_version") or 0)
                 or rec.get("verified_wechat_id") != superseded_root.get("verified_wechat_id")
@@ -716,20 +881,25 @@ class DeviceWsHub:
                 for dead_cid in visited:
                     sess.superseded_contact_verifications.pop(dead_cid, None)
                 return None
-        if rec is None or rec.get("ws_session_id") != sess.ws_session_id or rec.get("device_id") != device_id:
+        if rec is None or rec.get("device_id") != device_id:
             return None
         rec_exp = rec.get("expires_at")
-        if rec_exp is not None and rec_exp <= now:
+        if isinstance(rec_exp, datetime) and rec_exp <= now:
             return None
         out = dict(rec)
+        out["ws_session_id"] = sess.ws_session_id
         if superseded_exp is not None:
             out["expires_at"] = min(superseded_exp, rec_exp) if isinstance(rec_exp, datetime) else superseded_exp
         return out
 
     def invalidate_wechat_contact_verification(self, device_id: str, contact_verification_id: str) -> None:
+        clean_id = (contact_verification_id or "").strip()
+        store = self._device_verifications.get(device_id)
+        if store is not None:
+            store.wechat_contact_verifications.pop(clean_id, None)
+            store.superseded_contact_verifications.pop(clean_id, None)
         sess = self._sessions.get(device_id)
         if sess is not None:
-            clean_id = (contact_verification_id or "").strip()
             sess.wechat_contact_verifications.pop(clean_id, None)
             sess.superseded_contact_verifications.pop(clean_id, None)
 
@@ -751,21 +921,22 @@ class DeviceWsHub:
         if rec is None:
             return None
         if (
-            rec.get("ws_session_id") != sess.ws_session_id
-            or rec.get("device_id") != device_id
+            rec.get("device_id") != device_id
             or int(rec.get("binding_version") or 0) != int(binding_version)
             or rec.get("verified_wechat_id") != wechat_id
             or rec.get("wechat_clone_slot") != clone_slot
         ):
             return None
-        return dict(rec)
+        out = dict(rec)
+        out["ws_session_id"] = sess.ws_session_id
+        return out
 
     def refresh_wechat_login_verification(
         self,
         device_id: str,
         subscription_id: str,
         *,
-        ttl_sec: int = DEFAULT_CONTACT_VERIFICATION_TTL_SEC,
+        ttl_sec: int | None = DEFAULT_CONTACT_VERIFICATION_TTL_SEC,
     ) -> None:
         sess = self._sessions.get(device_id)
         if sess is None or not sess.registered:
@@ -774,7 +945,9 @@ class DeviceWsHub:
         if rec is not None:
             now = self._now()
             rec["verified_at"] = now
-            rec["expires_at"] = now + timedelta(seconds=max(1, int(ttl_sec)))
+            rec["ws_session_id"] = sess.ws_session_id
+            if ttl_sec is not None and int(ttl_sec) > 0:
+                rec["expires_at"] = now + timedelta(seconds=max(1, int(ttl_sec)))
 
     def count_active_contact_verifications(
         self,
@@ -793,9 +966,9 @@ class DeviceWsHub:
             1
             for item in sess.wechat_contact_verifications.values()
             if item.get("subscription_id") == subscription_id
+            and item.get("device_id") == device_id
             and int(item.get("binding_version") or 0) == int(binding_version)
             and item.get("verified_wechat_id") == wechat_id
-            and item.get("ws_session_id") == sess.ws_session_id
         )
 
     def has_active_wechat_contact_verification(
@@ -816,8 +989,7 @@ class DeviceWsHub:
         now = self._now()
         self._prune_expired_verifications(sess, now)
         return any(
-            item.get("ws_session_id") == sess.ws_session_id
-            and item.get("device_id") == device_id
+            item.get("device_id") == device_id
             and item.get("subscription_id") == subscription_id
             and int(item.get("binding_version") or 0) == int(binding_version)
             and item.get("verified_wechat_id") == verified_wechat_id

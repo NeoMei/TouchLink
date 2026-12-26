@@ -1040,6 +1040,170 @@ def evaluate_subscription_wechat_login_state(
     }
 
 
+def _persist_permanent_verification_on_sub(
+    sub: ServiceSubscription,
+    *,
+    device_id: str,
+    binding_version: int,
+    verified_wechat_id: str,
+    wechat_clone_slot: str,
+    ctv_rec: dict[str, Any] | None,
+) -> None:
+    if ctv_rec is None:
+        return
+    ctv_id = str(ctv_rec.get("contact_verification_id") or "").strip()
+    stable_id = str(ctv_rec.get("stable_contact_id") or "").strip()
+    display_name = str(ctv_rec.get("contact_display_name") or "").strip()
+    live_role = str(ctv_rec.get("live_role") or "").strip()
+    source_proof = str(ctv_rec.get("source_proof") or "").strip()
+    if not ctv_id or not stable_id or not display_name or live_role not in ("customer", "operator"):
+        return
+    verified_at = ctv_rec.get("verified_at")
+    verified_iso = verified_at.isoformat() if isinstance(verified_at, datetime) else utcnow().isoformat()
+
+    channel_cfg = dict(sub.channel_config_json or {})
+    prev = channel_cfg.get("permanent_verifications")
+    if (
+        isinstance(prev, dict)
+        and int(prev.get("binding_version") or 0) == int(binding_version)
+        and str(prev.get("device_id") or "").strip() == device_id
+        and str(prev.get("verified_wechat_id") or "").strip() == verified_wechat_id
+        and str(prev.get("wechat_clone_slot") or "primary").strip() == wechat_clone_slot
+    ):
+        contacts_map = dict(prev.get("contacts") or {})
+    else:
+        contacts_map = {}
+
+    contacts_map[f"{live_role}:{stable_id}"] = {
+        "contact_verification_id": ctv_id,
+        "stable_contact_id": stable_id,
+        "contact_display_name": display_name,
+        "live_role": live_role,
+        "source_proof": source_proof,
+        "dedupe_key": str(ctv_rec.get("dedupe_key") or ""),
+        "verified_at": verified_iso,
+    }
+    channel_cfg["permanent_verifications"] = {
+        "binding_version": int(binding_version),
+        "device_id": device_id,
+        "verified_wechat_id": verified_wechat_id,
+        "wechat_clone_slot": wechat_clone_slot,
+        "login_source_proof": source_proof,
+        "login_verified_at": verified_iso,
+        "contacts": contacts_map,
+    }
+    sub.channel_config_json = channel_cfg
+
+
+def clear_persisted_permanent_verifications_on_sub(
+    sub: ServiceSubscription,
+    *,
+    live_role: str | None = None,
+    contact_verification_id: str | None = None,
+) -> bool:
+    channel_cfg = dict(sub.channel_config_json or {})
+    prev = channel_cfg.get("permanent_verifications")
+    if not isinstance(prev, dict):
+        return False
+    if live_role is None and not contact_verification_id:
+        channel_cfg.pop("permanent_verifications", None)
+        sub.channel_config_json = channel_cfg
+        return True
+    contacts_map = dict(prev.get("contacts") or {})
+    removed = False
+    for key in list(contacts_map.keys()):
+        item = contacts_map.get(key)
+        if not isinstance(item, dict):
+            contacts_map.pop(key, None)
+            removed = True
+            continue
+        if live_role is not None and item.get("live_role") == live_role:
+            contacts_map.pop(key, None)
+            removed = True
+        elif contact_verification_id and item.get("contact_verification_id") == contact_verification_id:
+            contacts_map.pop(key, None)
+            removed = True
+    if not removed:
+        return False
+    updated_perm = dict(prev)
+    updated_perm["contacts"] = contacts_map
+    channel_cfg["permanent_verifications"] = updated_perm
+    sub.channel_config_json = channel_cfg
+    return True
+
+
+async def rehydrate_device_permanent_verifications(
+    db,
+    ws_hub,
+    *,
+    device_id: str,
+) -> int:
+    clean_dev = (device_id or "").strip()
+    if not clean_dev or ws_hub is None:
+        return 0
+    restored = 0
+    now = utcnow()
+    async with db.session_factory() as session:
+        dev_row = await session.get(Device, clean_dev)
+        if is_simulated_device(dev_row, ws_hub, clean_dev):
+            return 0
+        subs = list(
+            (
+                await session.execute(
+                    select(ServiceSubscription).where(
+                        ServiceSubscription.service_code == "wechat_cs",
+                        ServiceSubscription.status == "active",
+                        ServiceSubscription.bound_device_id == clean_dev,
+                    )
+                )
+            ).scalars().all()
+        )
+        for sub in subs:
+            exp = _as_utc(sub.expires_at)
+            if exp is not None and exp <= now:
+                continue
+            if (sub.channel_type or "device_wechat").strip() != "device_wechat":
+                continue
+            if (sub.wechat_clone_slot or "primary").strip() != "primary":
+                continue
+            wxid = (sub.wechat_id or "").strip()
+            cur_bv = int(sub.binding_version or 1)
+            if not wxid or cur_bv <= 0:
+                continue
+            perm = (sub.channel_config_json or {}).get("permanent_verifications")
+            if not isinstance(perm, dict):
+                continue
+            if (
+                int(perm.get("binding_version") or 0) != cur_bv
+                or str(perm.get("device_id") or "").strip() != clean_dev
+                or str(perm.get("verified_wechat_id") or "").strip() != wxid
+                or str(perm.get("wechat_clone_slot") or "primary").strip() != "primary"
+            ):
+                continue
+            login_at = _parse_utc_iso8601(perm.get("login_verified_at")) or now
+            raw_contacts = perm.get("contacts")
+            contact_items: list[dict[str, Any]] = []
+            if isinstance(raw_contacts, dict):
+                for raw_item in raw_contacts.values():
+                    if not isinstance(raw_item, dict):
+                        continue
+                    item_copy = dict(raw_item)
+                    item_copy["verified_at"] = _parse_utc_iso8601(raw_item.get("verified_at")) or login_at
+                    contact_items.append(item_copy)
+            ws_hub.restore_permanent_wechat_verifications(
+                clean_dev,
+                subscription_id=sub.id,
+                binding_version=cur_bv,
+                verified_wechat_id=wxid,
+                wechat_clone_slot="primary",
+                login_source_proof=str(perm.get("login_source_proof") or "media_projection_contact_profile"),
+                login_verified_at=login_at,
+                contacts=contact_items,
+            )
+            restored += 1
+    return restored
+
+
 def evaluate_device_verification_capability(
     dev: Device | None,
     ws_hub,
@@ -1391,9 +1555,6 @@ async def smart_open_customer_chat(
                     and title_ok
                     and no_group_suffix
                 ):
-                    return True, "", "", probe_obs
-            else:
-                if probe_in_chat and title_ok and no_group_suffix:
                     return True, "", "", probe_obs
         if is_wechat_home_list(probe_obs):
             home_obs = probe_obs
@@ -3512,6 +3673,16 @@ async def record_device_contact_verified_event(
                 dedupe_key=dedupe_key,
                 reuse_on_same_dedupe=True,
             )
+            if ctv_rec is not None:
+                _persist_permanent_verification_on_sub(
+                    sub,
+                    device_id=device_id,
+                    binding_version=cur_bv,
+                    verified_wechat_id=verified_wxid,
+                    wechat_clone_slot=cur_slot,
+                    ctv_rec=ctv_rec,
+                )
+                await session.commit()
             return {
                 "ok": True,
                 "deduplicated": True,
@@ -3712,7 +3883,6 @@ async def record_device_contact_verified_event(
             action_detail=f"stable_contact_hash={stable_hash}; slot={cur_slot}; bv={cur_bv}; proof={source_proof}",
             status="verified_device",
         )
-        await session.commit()
         ctv_rec = ws_hub.record_wechat_contact_verification(
             device_id,
             subscription_id=sub.id,
@@ -3726,6 +3896,16 @@ async def record_device_contact_verified_event(
             dedupe_key=dedupe_key,
             reuse_on_same_dedupe=False,
         )
+        if ctv_rec is not None:
+            _persist_permanent_verification_on_sub(
+                sub,
+                device_id=device_id,
+                binding_version=cur_bv,
+                verified_wechat_id=verified_wxid,
+                wechat_clone_slot=cur_slot,
+                ctv_rec=ctv_rec,
+            )
+            await session.commit()
         return {
             "ok": True,
             "deduplicated": not created,
@@ -3921,10 +4101,10 @@ async def record_device_chat_live_event(
         )
 
     cv = ws_hub.get_wechat_contact_verification(device_id, ctv_id, allow_superseded=True)
-    if cv is None or cv.get("ws_session_id") != sess.ws_session_id or cv.get("device_id") != device_id:
+    if cv is None or cv.get("device_id") != device_id:
         return await _finish_reject(
             "CONTACT_VERIFICATION_INVALID",
-            "联系人核验会话不存在、已过期或连接已重置，请重新进入对方资料页完成核验",
+            "联系人核验会话不存在或已失效，请进入对方资料页完成核验",
         )
     if cv.get("verified_wechat_id") != verified_wxid:
         ws_hub.clear_wechat_verifications(device_id, subscription_id=sub_id)
@@ -3985,6 +4165,8 @@ async def record_device_chat_live_event(
 
             exp_wxid = (sub.wechat_id or "").strip()
             if not exp_wxid or exp_wxid != verified_wxid:
+                if clear_persisted_permanent_verifications_on_sub(sub):
+                    await session.commit()
                 ws_hub.clear_wechat_verifications(device_id, subscription_id=sub.id)
                 return await _finish_reject(
                     "IN_APP_ACCOUNT_SWITCHED",
@@ -4002,6 +4184,8 @@ async def record_device_chat_live_event(
             cfg = get_operator_relay_config(sub)
             if role == "customer":
                 if cfg["enabled"] and cfg["binding_state"] == "bound" and cfg["operator_wechat_id"] == stable_id:
+                    if clear_persisted_permanent_verifications_on_sub(sub, contact_verification_id=ctv_id):
+                        await session.commit()
                     ws_hub.invalidate_wechat_contact_verification(device_id, ctv_id)
                     return await _finish_reject("OPERATOR_ROLE_CONFLICT", "当前联系人已绑定为经理微信号，不可按客户入站")
 
@@ -4014,6 +4198,8 @@ async def record_device_chat_live_event(
                         allow_create=False,
                     )
                 except (AmbiguousCustomerError, CustomerIdentityConflictError, LookupError):
+                    if clear_persisted_permanent_verifications_on_sub(sub, contact_verification_id=ctv_id):
+                        await session.commit()
                     ws_hub.invalidate_wechat_contact_verification(device_id, ctv_id)
                     return await _finish_reject(
                         "STABLE_CONTACT_UNVERIFIED",
@@ -4026,6 +4212,8 @@ async def record_device_chat_live_event(
                     or int(cust.stable_contact_binding_version or 0) != cur_bv
                     or cust.customer_name != header_title
                 ):
+                    if clear_persisted_permanent_verifications_on_sub(sub, contact_verification_id=ctv_id):
+                        await session.commit()
                     ws_hub.invalidate_wechat_contact_verification(device_id, ctv_id)
                     return await _finish_reject(
                         "STABLE_CONTACT_UNVERIFIED",

@@ -1344,6 +1344,9 @@ class WeChatPreparePrivateChatTest {
 
     @Test
     fun serverReceiptFixed900sCannotExtendForeverAndRejectsReuseWhenMarginLowOrExpired() = runBlocking {
+        WeChatIsolationController.engine.updateConfig(
+            WeChatIsolationController.engine.getConfig().copy(serverContactVerificationTtlMs = 900_000L)
+        )
         val t0 = 90_000L
         val oldId = seedVerifiedPrimaryAndCustomerA(nowMs = t0)
         val confirmAt = t0 + 250L

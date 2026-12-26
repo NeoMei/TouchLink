@@ -6,6 +6,7 @@ import com.touchlink.android.model.UNIHUB_ORIGIN
 import com.touchlink.android.model.appForAuthority
 import com.touchlink.android.model.LlmProvider
 import com.touchlink.android.model.RunMode
+import com.touchlink.android.wechat.PermanentVerificationVaultSnapshot
 import java.util.UUID
 
 class SettingsStore(context: Context) {
@@ -122,5 +123,18 @@ class SettingsStore(context: Context) {
 
     fun saveLastGoal(goal: String) {
         prefs.edit().putString("last_goal", goal).apply()
+    }
+
+    fun loadPermanentVerificationVault(): PermanentVerificationVaultSnapshot? {
+        val raw = prefs.getString("permanent_wechat_verifications_json", "").orEmpty()
+        return PermanentVerificationVaultSnapshot.fromJsonString(raw)
+    }
+
+    fun savePermanentVerificationVault(vault: PermanentVerificationVaultSnapshot?) {
+        if (vault == null || vault.primaryWechatId.isBlank()) {
+            prefs.edit().remove("permanent_wechat_verifications_json").apply()
+        } else {
+            prefs.edit().putString("permanent_wechat_verifications_json", vault.toJsonString()).apply()
+        }
     }
 }

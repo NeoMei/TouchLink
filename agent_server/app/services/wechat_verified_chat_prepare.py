@@ -395,7 +395,8 @@ def verify_hub_contact_credential(
     if cv is None:
         return False, "CONTACT_VERIFICATION_INVALID", "联系人核验凭证不存在、已过期或连接已重置", {}
 
-    exp_at = _as_utc(cv.get("expires_at")) if isinstance(cv.get("expires_at"), datetime) else None
+    raw_exp = cv.get("expires_at")
+    exp_at = _as_utc(raw_exp) if isinstance(raw_exp, datetime) else None
     sess_ws_id = expected_ws_session_id or getattr(sess, "ws_session_id", "")
 
     def _clear_bound() -> None:
@@ -408,7 +409,7 @@ def verify_hub_contact_credential(
             expected_binding_version=int(binding_version),
         )
 
-    if exp_at is None or exp_at <= datetime.now(timezone.utc):
+    if raw_exp is not None and (exp_at is None or exp_at <= datetime.now(timezone.utc)):
         _invalidate_contact_verification_for_session(
             ws_hub,
             device_id,
@@ -418,7 +419,7 @@ def verify_hub_contact_credential(
         )
         return False, "CONTACT_VERIFICATION_EXPIRED", "联系人核验凭证已过期，已阻断发送", {}
 
-    if cv.get("ws_session_id") != getattr(sess, "ws_session_id", "") or cv.get("device_id") != device_id:
+    if cv.get("device_id") != device_id:
         return False, "CONTACT_VERIFICATION_INVALID", "联系人核验凭证与当前连接或设备不匹配", {}
 
     if cv.get("wechat_clone_slot") != "primary":

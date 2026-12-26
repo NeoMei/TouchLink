@@ -137,6 +137,7 @@ class WeChatLiveExpiryReceiptsTest {
             subscriptionId = subscriptionId,
             bindingVersion = bindingVersion,
             nowMs = baseTimeMs + 400L,
+            serverTtlMsOverride = 900_000L,
         )
         assertNotNull(confirmed)
         return confirmed!!

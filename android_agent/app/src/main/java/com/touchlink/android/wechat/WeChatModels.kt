@@ -104,6 +104,7 @@ data class WeChatIsolationConfig(
     val subscriptionId: String = "",
     val bindingVersion: Int? = null,
     val managedProfileActive: Boolean = false,
+    val serverContactVerificationTtlMs: Long = SERVER_CONTACT_VERIFICATION_TTL_MS,
 ) {
     val isActive: Boolean
         get() = sameDeviceDualMode || boundAccountName.isNotBlank() || boundWechatId.isNotBlank()
@@ -323,8 +324,17 @@ data class PendingVerificationFlow(
     val managedProfileActive: Boolean = false,
 )
 
-const val SERVER_CONTACT_VERIFICATION_TTL_MS = 900_000L
+const val PENDING_CONTACT_VERIFICATION_FLOW_TTL_MS = 900_000L
+const val SERVER_CONTACT_VERIFICATION_TTL_MS = Long.MAX_VALUE
 const val SERVER_CONTACT_VERIFICATION_REUSE_MARGIN_MS = 60_000L
+
+internal fun isPermanentVerificationExpiry(expiresAtMs: Long): Boolean =
+    expiresAtMs <= 0L || expiresAtMs == Long.MAX_VALUE
+
+internal fun addVerificationTtlMs(baseMs: Long, ttlMs: Long): Long {
+    if (ttlMs <= 0L || ttlMs == Long.MAX_VALUE) return Long.MAX_VALUE
+    return if (Long.MAX_VALUE - baseMs <= ttlMs) Long.MAX_VALUE else baseMs + ttlMs
+}
 
 data class VerifiedContactSession(
     val verificationId: String,
@@ -341,7 +351,7 @@ data class VerifiedContactSession(
     val pairingCode: String = "",
     val sourceProof: String = "a11y_contact_profile",
     val verifiedAtMs: Long = System.currentTimeMillis(),
-    val expiresAtMs: Long = System.currentTimeMillis() + 300_000L,
+    val expiresAtMs: Long = Long.MAX_VALUE,
     val dedupeKey: String = "",
     val serverVerificationId: String = "",
     val subscriptionId: String = "",
@@ -364,21 +374,162 @@ data class VerifiedContactSession(
             selfVer == snapVer &&
             (!snapshot.managedProfileActive || managedProfileActive)
     }
+
+    fun isLocalExpired(nowMs: Long): Boolean =
+        nowMs < verifiedAtMs || (!isPermanentVerificationExpiry(expiresAtMs) && nowMs > expiresAtMs)
+
     fun effectiveServerExpiresAtMs(): Long = when {
-        serverExpiresAtMs > 0L -> serverExpiresAtMs
-        serverVerificationId.isNotBlank() -> verifiedAtMs + SERVER_CONTACT_VERIFICATION_TTL_MS
+        serverExpiresAtMs in 1L until Long.MAX_VALUE -> serverExpiresAtMs
+        serverExpiresAtMs == Long.MAX_VALUE && serverVerificationId.isNotBlank() -> Long.MAX_VALUE
+        serverVerificationId.isNotBlank() -> addVerificationTtlMs(verifiedAtMs, SERVER_CONTACT_VERIFICATION_TTL_MS)
         else -> expiresAtMs
     }
 
-    fun isServerReceiptExpired(nowMs: Long): Boolean =
-        serverVerificationId.isNotBlank() && nowMs >= effectiveServerExpiresAtMs()
+    fun isServerReceiptExpired(nowMs: Long): Boolean {
+        if (serverVerificationId.isBlank()) return false
+        val exp = effectiveServerExpiresAtMs()
+        return !isPermanentVerificationExpiry(exp) && nowMs >= exp
+    }
 
     fun hasSufficientServerReceiptMargin(
         nowMs: Long,
         marginMs: Long = SERVER_CONTACT_VERIFICATION_REUSE_MARGIN_MS,
     ): Boolean {
         if (serverVerificationId.isBlank()) return false
-        return effectiveServerExpiresAtMs() - nowMs > marginMs
+        val exp = effectiveServerExpiresAtMs()
+        if (isPermanentVerificationExpiry(exp)) return true
+        return exp - nowMs > marginMs
+    }
+
+    fun toVaultJson(): JSONObject = JSONObject().apply {
+        put("verification_id", verificationId)
+        put("role", role.wire)
+        put("stable_contact_id", stableContactId)
+        put("display_title", displayTitle)
+        put("profile_nickname", profileNickname)
+        put("primary_wechat_id", primaryWechatId)
+        put("android_user_id", androidUserId)
+        put("clone_slot", cloneSlot)
+        put("chat_window_title", chatWindowTitle)
+        put("inbound_confirmed", inboundConfirmed)
+        put("source_proof", sourceProof)
+        put("verified_at_ms", verifiedAtMs)
+        put("expires_at_ms", expiresAtMs)
+        put("dedupe_key", dedupeKey)
+        put("server_verification_id", serverVerificationId)
+        put("subscription_id", subscriptionId)
+        if (bindingVersion != null && bindingVersion > 0) {
+            put("binding_version", bindingVersion)
+        }
+        put("chat_entered", chatEntered)
+        put("capture_consent_mode", captureConsentMode)
+        put("server_verified_at_ms", serverVerifiedAtMs)
+        put("server_expires_at_ms", serverExpiresAtMs)
+        put("managed_profile_active", managedProfileActive)
+    }
+
+    companion object {
+        fun fromVaultJson(obj: JSONObject): VerifiedContactSession? {
+            val verId = obj.optString("verification_id", "").trim()
+            val roleWire = obj.optString("role", "").trim().lowercase()
+            val role = when (roleWire) {
+                "manager", "operator" -> ContactVerificationRole.MANAGER
+                "customer" -> ContactVerificationRole.CUSTOMER
+                else -> return null
+            }
+            val stableId = obj.optString("stable_contact_id", "").trim()
+            val displayTitle = obj.optString("display_title", "").trim()
+            val primaryWxid = obj.optString("primary_wechat_id", "").trim()
+            val serverVerId = obj.optString("server_verification_id", "").trim()
+            if (verId.isEmpty() || stableId.isEmpty() || displayTitle.isEmpty() || primaryWxid.isEmpty() || serverVerId.isEmpty()) {
+                return null
+            }
+            return VerifiedContactSession(
+                verificationId = verId,
+                role = role,
+                stableContactId = stableId,
+                displayTitle = displayTitle,
+                profileNickname = obj.optString("profile_nickname", "").trim(),
+                primaryWechatId = primaryWxid,
+                androidUserId = obj.optInt("android_user_id", 0),
+                cloneSlot = obj.optString("clone_slot", "primary").trim().ifBlank { "primary" },
+                windowId = -1,
+                chatWindowTitle = obj.optString("chat_window_title", displayTitle).trim().ifBlank { displayTitle },
+                inboundConfirmed = obj.optBoolean("inbound_confirmed", false),
+                pairingCode = "",
+                sourceProof = obj.optString("source_proof", "a11y_contact_profile").trim(),
+                verifiedAtMs = obj.optLong("verified_at_ms", System.currentTimeMillis()),
+                expiresAtMs = obj.optLong("expires_at_ms", Long.MAX_VALUE),
+                dedupeKey = obj.optString("dedupe_key", "").trim(),
+                serverVerificationId = serverVerId,
+                subscriptionId = obj.optString("subscription_id", "").trim(),
+                bindingVersion = parsePositiveBindingVersion(obj, "binding_version"),
+                chatEntered = obj.optBoolean("chat_entered", true),
+                captureConsentMode = obj.optString("capture_consent_mode", "").trim(),
+                serverVerifiedAtMs = obj.optLong("server_verified_at_ms", 0L),
+                serverExpiresAtMs = obj.optLong("server_expires_at_ms", Long.MAX_VALUE),
+                managedProfileActive = obj.optBoolean("managed_profile_active", false),
+            )
+        }
+    }
+}
+
+data class PermanentVerificationVaultSnapshot(
+    val primaryWechatId: String,
+    val primaryWechatName: String = "",
+    val primaryByOcr: Boolean = false,
+    val primaryVerifiedAtMs: Long = 0L,
+    val subscriptionId: String = "",
+    val bindingVersion: Int? = null,
+    val managedProfileActive: Boolean = false,
+    val contacts: List<VerifiedContactSession> = emptyList(),
+) {
+    fun toJsonString(): String = JSONObject().apply {
+        put("primary_wechat_id", primaryWechatId)
+        put("primary_wechat_name", primaryWechatName)
+        put("primary_by_ocr", primaryByOcr)
+        put("primary_verified_at_ms", primaryVerifiedAtMs)
+        put("subscription_id", subscriptionId)
+        if (bindingVersion != null && bindingVersion > 0) {
+            put("binding_version", bindingVersion)
+        }
+        put("managed_profile_active", managedProfileActive)
+        val arr = org.json.JSONArray()
+        for (c in contacts) {
+            arr.put(c.toVaultJson())
+        }
+        put("contacts", arr)
+    }.toString()
+
+    companion object {
+        fun fromJsonString(raw: String): PermanentVerificationVaultSnapshot? {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return null
+            return runCatching {
+                val obj = JSONObject(clean)
+                val primaryId = obj.optString("primary_wechat_id", "").trim()
+                if (primaryId.isEmpty()) return null
+                val arr = obj.optJSONArray("contacts")
+                val contacts = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val item = arr.optJSONObject(i) ?: continue
+                            VerifiedContactSession.fromVaultJson(item)?.let { add(it) }
+                        }
+                    }
+                }
+                PermanentVerificationVaultSnapshot(
+                    primaryWechatId = primaryId,
+                    primaryWechatName = obj.optString("primary_wechat_name", "").trim(),
+                    primaryByOcr = obj.optBoolean("primary_by_ocr", false),
+                    primaryVerifiedAtMs = obj.optLong("primary_verified_at_ms", 0L),
+                    subscriptionId = obj.optString("subscription_id", "").trim(),
+                    bindingVersion = parsePositiveBindingVersion(obj, "binding_version"),
+                    managedProfileActive = obj.optBoolean("managed_profile_active", false),
+                    contacts = contacts,
+                )
+            }.getOrNull()
+        }
     }
 }
 
