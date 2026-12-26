@@ -2452,206 +2452,510 @@ async def execute_idempotent_outbound_send(
                         else:
                             input_pos = pre_input_state["input_pos"]
                             verification["input_target_verified"] = True
-                            set_action: dict[str, Any] = {
-                                "type": "set_text",
-                                "x": input_pos[0],
-                                "y": input_pos[1],
-                                "text": reply,
-                                "clear_first": False,
-                                "submit": False,
-                            }
-                            if require_verified_contact and expected_cust_stable_id:
-                                set_action["expected_stable_contact_id"] = expected_cust_stable_id
-                                set_action["require_verified_stable_contact"] = True
-                            set_res = await ws_hub.call_rpc(
-                                dev_id,
-                                "action.exec",
-                                {
-                                    "action": set_action,
-                                    "executor": "auto",
-                                    "fallback": "esp32",
-                                    "humanize": "stealth",
-                                },
+
+                            async def _call_esp32_rpc_with_busy_retry(
+                                method_name: str,
+                                rpc_params: dict[str, Any],
+                                *,
+                                timeout: float,
+                            ) -> dict[str, Any]:
+                                res_obj = await ws_hub.call_rpc(dev_id, method_name, rpc_params, timeout=timeout)
+                                if (
+                                    isinstance(res_obj, dict)
+                                    and res_obj.get("ok") is not True
+                                    and str(res_obj.get("error_code") or "") == "BUSY"
+                                ):
+                                    await asyncio.sleep(0.15)
+                                    res_obj = await ws_hub.call_rpc(dev_id, method_name, rpc_params, timeout=timeout)
+                                return res_obj if isinstance(res_obj, dict) else {}
+
+                            async def _try_cancel_esp32_draft(cancel_draft_id: str = "") -> bool:
+                                await asyncio.sleep(0.08)
+                                try:
+                                    cancel_res = await _call_esp32_rpc_with_busy_retry(
+                                        "wechat.esp32PinyinCancel",
+                                        {
+                                            "stable_contact_id": expected_cust_stable_id,
+                                            "draft_id": cancel_draft_id,
+                                            "clear_on_abort": True,
+                                        },
+                                        timeout=20.0,
+                                    )
+                                    return bool(cancel_res.get("ok") is True and cancel_res.get("input_cleared") is True)
+                                except RpcCallError:
+                                    return False
+
+                            sess_now = ws_hub.get_session(dev_id) if ws_hub is not None else None
+                            sess_caps = set(getattr(sess_now, "capabilities", None) or [])
+                            sess_methods = set(getattr(sess_now, "supported_methods", None) or [])
+                            esp32_hw_available = (
+                                sess_now is not None
+                                and bool(getattr(sess_now, "registered", False))
+                                and clone_slot == "primary"
+                                and require_verified_contact
+                                and bool(expected_cust_stable_id)
+                                and verify_ui
+                                and _utf16_unit_len(reply) < _UI_TREE_MAX_UTF16_UNITS
+                                and "esp32_hid" in sess_caps
+                                and {
+                                    "wechat.esp32PinyinDraft",
+                                    "wechat.esp32PinyinApproveSend",
+                                    "wechat.esp32PinyinCancel",
+                                }.issubset(sess_methods)
                             )
-                            _assert_action_ok(set_res, "chat_set_text")
-                            verification["input_ok"] = True
-                            await asyncio.sleep(0.4)
-
-                            tap_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
-                            if not tap_ok:
-                                final_status = g_status
-                                err_code = g_code
-                                err_detail = g_detail
-                                outcome_verified = True
-                            else:
-                                pre_tap_raw = await ws_hub.call_rpc(
-                                    dev_id,
-                                    "observe.snapshot",
-                                    {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120, "purpose": "verified_send_chat"},
+                            planned_esp32_segments: list[dict[str, Any]] | None = None
+                            if esp32_hw_available:
+                                from app.services.wechat_esp32_pinyin import (
+                                    PinyinPlanError,
+                                    plan_esp32_pinyin_segments,
                                 )
-                                pre_tap_obs = unwrap_observation(pre_tap_raw)
-                                pre_tap_dict = pre_tap_obs if isinstance(pre_tap_obs, dict) else {}
-                                pre_pkg = str(pre_tap_dict.get("pkg") or pre_tap_dict.get("package") or "").strip()
-                                pre_tap_err_code = ""
-                                pre_tap_err_detail = ""
-                                if pre_pkg != WECHAT_PACKAGE:
-                                    pre_tap_err_code = "PRE_SEND_TARGET_MISMATCH"
-                                    pre_tap_err_detail = (
-                                        "点击发送前检测到当前前台已离开微信，已中止发送"
-                                        if pre_pkg
-                                        else "点击发送前未能确认当前前台应用为微信，已中止发送"
-                                    )
-                                else:
-                                    try:
-                                        _assert_obs_matches_bound_wechat(
-                                            pre_tap_dict,
-                                            expected_clone_slot=clone_slot,
-                                            expected_wechat_id=db_sub.wechat_id or "",
-                                            expected_wechat_account_name=db_sub.wechat_account_name or "",
-                                        )
-                                    except RuntimeError as acc_exc:
-                                        acc_msg = str(acc_exc)
-                                        if ws_hub is not None and (
-                                            acc_msg.startswith("IN_APP_ACCOUNT_SWITCHED:") or acc_msg.startswith("CLONE_SLOT_MISMATCH:")
-                                        ):
-                                            ws_hub.clear_wechat_verifications(dev_id)
-                                        if ":" in acc_msg:
-                                            pre_tap_err_code, pre_tap_err_detail = [p.strip() for p in acc_msg.split(":", 1)]
-                                        else:
-                                            pre_tap_err_code = "PRE_SEND_TARGET_MISMATCH"
-                                            pre_tap_err_detail = "点击发送前账号状态校验失败，已中止发送"
 
-                                if not pre_tap_err_code:
-                                    pre_title_ok, _ = verify_chat_title(
-                                        pre_tap_dict, cname, exact_only=require_verified_contact
-                                    )
-                                    if not pre_title_ok:
-                                        pre_tap_err_code = "PRE_SEND_TARGET_MISMATCH"
-                                        pre_tap_err_detail = "点击发送前未能确认当前仍在目标客户聊天窗口，已中止发送"
-                                    elif require_verified_contact:
-                                        pre_obs_verified = pre_tap_dict.get("stable_contact_id_verified") is True
-                                        pre_obs_stable = str(pre_tap_dict.get("verified_stable_contact_id") or "").strip()
-                                        if not pre_obs_verified or pre_obs_stable != expected_cust_stable_id:
-                                            pre_tap_err_code = "STABLE_CONTACT_MISMATCH" if pre_obs_stable else "STABLE_CONTACT_UNVERIFIED"
-                                            pre_tap_err_detail = "点击发送前检测到当前聊天对象微信号未核验或与目标客户不一致，已中止发送"
+                                try:
+                                    planned_esp32_segments = plan_esp32_pinyin_segments(reply)
+                                except PinyinPlanError as py_exc:
+                                    verification["esp32_skipped_reason"] = py_exc.code
+                                    planned_esp32_segments = None
 
-                                if pre_tap_err_code:
-                                    final_status = "failed"
-                                    final_conf = "failed"
-                                    err_code = pre_tap_err_code
-                                    err_detail = pre_tap_err_detail
-                                    verification["pre_tap_target_verified"] = False
-                                    outcome_verified = True
-                                else:
-                                    pre_tap_state = inspect_chat_input_state(pre_tap_dict)
-                                    if pre_tap_state["input_count"] != 1 or pre_tap_state["send_count"] != 1 or pre_tap_state["send_pos"] is None:
+                            run_tier2_ime = planned_esp32_segments is None
+                            need_post_tier1_reobserve = False
+
+                            if planned_esp32_segments is not None:
+                                try:
+                                    draft_res = await _call_esp32_rpc_with_busy_retry(
+                                        "wechat.esp32PinyinDraft",
+                                        {
+                                            "stable_contact_id": expected_cust_stable_id,
+                                            "target_text": reply,
+                                            "segments": planned_esp32_segments,
+                                            "clear_on_abort": True,
+                                        },
+                                        timeout=75.0,
+                                    )
+                                except RpcCallError as draft_exc:
+                                    if await _try_cancel_esp32_draft():
+                                        verification["esp32_fallback_reason"] = "ESP32_DRAFT_RPC_ERROR"
+                                        run_tier2_ime = True
+                                        need_post_tier1_reobserve = True
+                                    else:
                                         final_status = "failed"
                                         final_conf = "failed"
-                                        err_code = "PRE_SEND_TARGET_UNCONFIRMED"
-                                        err_detail = "点击发送前未能安全确认输入框或发送按钮，已中止发送"
-                                        verification["pre_tap_target_verified"] = False
-                                        outcome_verified = True
-                                    else:
-                                        actual_input_text = pre_tap_state["input_text"]
-                                        text_matches = (
-                                            _utf16_unit_len(reply) < _UI_TREE_MAX_UTF16_UNITS
-                                            and _utf16_unit_len(actual_input_text) < _UI_TREE_MAX_UTF16_UNITS
-                                            and actual_input_text == reply
+                                        err_code = "ESP32_DRAFT_RESIDUE_UNCLEARED"
+                                        err_detail = (
+                                            f"硬件拼音填入通信异常({draft_exc})且未能确认输入框已清空，已中止自动回退以避免重复拼接"
                                         )
-                                        final_guard_ok = True
-                                        if text_matches:
-                                            final_guard_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
-                                        if not text_matches:
-                                            final_status = "failed"
-                                            final_conf = "failed"
-                                            err_code = "PRE_SEND_INPUT_TEXT_MISMATCH"
-                                            err_detail = "点击发送前检测到输入框文本与待发送内容不一致，已中止发送以避免误发"
-                                            verification["pre_tap_target_verified"] = True
-                                            verification["pre_tap_text_verified"] = False
-                                            outcome_verified = True
-                                        elif not final_guard_ok:
+                                        verification["send_driver"] = "esp32_ble_hid_pinyin"
+                                        outcome_verified = True
+                                else:
+                                    hw_draft_id = str(draft_res.get("draft_id") or "").strip()
+                                    if (
+                                        draft_res.get("ok") is True
+                                        and str(draft_res.get("status") or "") == "ready_for_approval"
+                                        and hw_draft_id
+                                    ):
+                                        verification["esp32_draft_id"] = hw_draft_id
+                                        verification["input_ok"] = True
+                                        await asyncio.sleep(0.08)
+                                        hw_tap_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
+                                        if not hw_tap_ok:
+                                            await _try_cancel_esp32_draft(hw_draft_id)
                                             final_status = g_status
                                             err_code = g_code
                                             err_detail = g_detail
+                                            verification["send_driver"] = "esp32_ble_hid_pinyin"
                                             outcome_verified = True
                                         else:
-                                            send_pos = pre_tap_state["send_pos"]
-                                            verification["pre_tap_target_verified"] = True
-                                            verification["pre_tap_text_verified"] = True
                                             tap_sent = True
-                                            tap_send_action: dict[str, Any] = {"type": "tap", "x": send_pos[0], "y": send_pos[1]}
-                                            if require_verified_contact and expected_cust_stable_id:
-                                                tap_send_action["expected_stable_contact_id"] = expected_cust_stable_id
-                                                tap_send_action["require_verified_stable_contact"] = True
                                             try:
-                                                tap_res = await ws_hub.call_rpc(
-                                                    dev_id,
-                                                    "action.exec",
+                                                app_res = await _call_esp32_rpc_with_busy_retry(
+                                                    "wechat.esp32PinyinApproveSend",
                                                     {
-                                                        "action": tap_send_action,
-                                                        "executor": "auto",
-                                                        "fallback": "esp32",
-                                                        "humanize": "stealth",
-                                                        "return_observe": True,
+                                                        "draft_id": hw_draft_id,
+                                                        "stable_contact_id": expected_cust_stable_id,
+                                                        "target_text": reply,
                                                     },
+                                                    timeout=45.0,
                                                 )
-                                            except RpcCallError as tap_exc:
+                                            except RpcCallError as app_exc:
                                                 final_status = "unknown"
                                                 final_conf = "unknown"
                                                 err_code = "SEND_RESULT_UNKNOWN"
-                                                err_detail = f"点击发送后通信异常({tap_exc})，发送结果未知，禁止盲目重发"
+                                                err_detail = (
+                                                    f"硬件拼音点击发送后通信异常({app_exc})，发送结果未知，禁止盲目重发"
+                                                )
+                                                verification["send_driver"] = "esp32_ble_hid_pinyin"
                                                 verification["tap_send_ok"] = None
                                                 outcome_verified = True
                                             else:
-                                                if tap_res.get("ok") is not True:
-                                                    final_status = "failed"
-                                                    final_conf = "failed"
-                                                    err_code = str(tap_res.get("error_code") or "SEND_TAP_FAILED")
-                                                    err_detail = str(tap_res.get("detail") or "点击发送按钮失败")
-                                                    verification["tap_send_ok"] = False
+                                                app_deliv = str(app_res.get("delivery_status") or "").strip()
+                                                app_err = str(app_res.get("error_code") or "").strip()
+                                                if app_res.get("ok") is True and app_deliv == "ui_displayed":
+                                                    final_status = "ui_displayed"
+                                                    final_conf = "ui_verified"
+                                                    verification["send_driver"] = "esp32_ble_hid_pinyin"
+                                                    verification["pre_tap_target_verified"] = True
+                                                    verification["pre_tap_text_verified"] = True
+                                                    verification["tap_send_ok"] = True
+                                                    verification["post_send_ui_verdict"] = "ui_displayed"
+                                                    verification["post_send_ui_visible"] = True
+                                                    verification["post_send_ui_detail"] = (
+                                                        "ESP32 蓝牙硬件拼音键入并确认右侧新气泡上屏且输入框清空"
+                                                    )
+                                                    outcome_verified = True
+                                                elif app_deliv == "rejected" or app_err in ("A11Y_DISABLED", "BUSY"):
+                                                    tap_sent = False
+                                                    if await _try_cancel_esp32_draft(hw_draft_id):
+                                                        verification["esp32_fallback_reason"] = (
+                                                            app_err or "ESP32_APPROVE_REJECTED_BEFORE_TAP"
+                                                        )
+                                                        run_tier2_ime = True
+                                                        need_post_tier1_reobserve = True
+                                                    else:
+                                                        final_status = "failed"
+                                                        final_conf = "failed"
+                                                        err_code = app_err or "ESP32_DRAFT_RESIDUE_UNCLEARED"
+                                                        err_detail = str(
+                                                            app_res.get("error_detail")
+                                                            or "硬件拼音发送前拦截后未能确认输入框清空，已中止自动回退"
+                                                        )
+                                                        verification["send_driver"] = "esp32_ble_hid_pinyin"
+                                                        outcome_verified = True
+                                                else:
+                                                    final_status = "unknown"
+                                                    final_conf = "unknown"
+                                                    err_code = app_err or "SEND_RESULT_UNKNOWN"
+                                                    err_detail = str(
+                                                        app_res.get("error_detail")
+                                                        or "硬件拼音点击发送后未能确认右侧新气泡，结果未知，禁止盲目重发"
+                                                    )
+                                                    verification["send_driver"] = "esp32_ble_hid_pinyin"
+                                                    verification["tap_send_ok"] = None
+                                                    verification["post_send_ui_verdict"] = "unknown"
+                                                    verification["post_send_ui_visible"] = None
+                                                    outcome_verified = True
+                                    else:
+                                        draft_err_code = str(draft_res.get("error_code") or "ESP32_DRAFT_ABORTED")
+                                        partial_typed = bool(draft_res.get("partial_typed"))
+                                        input_cleared = draft_res.get("input_cleared") is True
+                                        if (partial_typed and not input_cleared) or draft_err_code == "DRAFT_ALREADY_STAGED":
+                                            input_cleared = await _try_cancel_esp32_draft()
+                                        if (not partial_typed or input_cleared) and (
+                                            draft_err_code != "DRAFT_ALREADY_STAGED" or input_cleared
+                                        ):
+                                            verification["esp32_fallback_reason"] = draft_err_code
+                                            run_tier2_ime = True
+                                            need_post_tier1_reobserve = True
+                                        else:
+                                            final_status = "failed"
+                                            final_conf = "failed"
+                                            err_code = "ESP32_DRAFT_RESIDUE_UNCLEARED"
+                                            err_detail = str(
+                                                draft_res.get("error_detail")
+                                                or "硬件拼音草稿中止后未能确认输入框已清空，已停止自动回退以避免重复拼接"
+                                            )
+                                            verification["send_driver"] = "esp32_ble_hid_pinyin"
+                                            outcome_verified = True
+
+                            if run_tier2_ime and need_post_tier1_reobserve:
+                                await asyncio.sleep(0.08)
+                                fb_guard_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
+                                if not fb_guard_ok:
+                                    final_status = g_status
+                                    err_code = g_code
+                                    err_detail = g_detail
+                                    outcome_verified = True
+                                    run_tier2_ime = False
+                                else:
+                                    fb_raw = await ws_hub.call_rpc(
+                                        dev_id,
+                                        "observe.snapshot",
+                                        {
+                                            "include_tree": True,
+                                            "include_screenshot": False,
+                                            "som_overlay": False,
+                                            "max_nodes": 120,
+                                            "purpose": "verified_send_chat",
+                                        },
+                                    )
+                                    fb_obs = unwrap_observation(fb_raw)
+                                    fb_dict = fb_obs if isinstance(fb_obs, dict) else {}
+                                    fb_pkg = str(fb_dict.get("pkg") or fb_dict.get("package") or "").strip()
+                                    fb_err_code = ""
+                                    fb_err_detail = ""
+                                    if fb_pkg != WECHAT_PACKAGE:
+                                        fb_err_code = "PRE_SEND_TARGET_MISMATCH"
+                                        fb_err_detail = "回退受控输入法前检测到当前前台已离开微信，已中止发送"
+                                    else:
+                                        try:
+                                            _assert_obs_matches_bound_wechat(
+                                                fb_dict,
+                                                expected_clone_slot=clone_slot,
+                                                expected_wechat_id=db_sub.wechat_id or "",
+                                                expected_wechat_account_name=db_sub.wechat_account_name or "",
+                                            )
+                                        except RuntimeError as acc_exc:
+                                            acc_msg = str(acc_exc)
+                                            if ws_hub is not None and (
+                                                acc_msg.startswith("IN_APP_ACCOUNT_SWITCHED:")
+                                                or acc_msg.startswith("CLONE_SLOT_MISMATCH:")
+                                            ):
+                                                ws_hub.clear_wechat_verifications(dev_id)
+                                            if ":" in acc_msg:
+                                                fb_err_code, fb_err_detail = [
+                                                    p.strip() for p in acc_msg.split(":", 1)
+                                                ]
+                                            else:
+                                                fb_err_code = "PRE_SEND_TARGET_MISMATCH"
+                                                fb_err_detail = "回退受控输入法前账号状态校验失败，已中止发送"
+                                    if not fb_err_code:
+                                        fb_title_ok, _ = verify_chat_title(
+                                            fb_dict, cname, exact_only=require_verified_contact
+                                        )
+                                        if not fb_title_ok:
+                                            fb_err_code = "PRE_SEND_TARGET_MISMATCH"
+                                            fb_err_detail = "回退受控输入法前未能确认当前仍在目标客户聊天窗口，已中止发送"
+                                        elif require_verified_contact:
+                                            fb_verified = fb_dict.get("stable_contact_id_verified") is True
+                                            fb_stable = str(fb_dict.get("verified_stable_contact_id") or "").strip()
+                                            if not fb_verified or fb_stable != expected_cust_stable_id:
+                                                fb_err_code = (
+                                                    "STABLE_CONTACT_MISMATCH"
+                                                    if fb_stable
+                                                    else "STABLE_CONTACT_UNVERIFIED"
+                                                )
+                                                fb_err_detail = "回退受控输入法前检测到当前聊天对象微信号未核验或不一致，已中止发送"
+                                    if fb_err_code:
+                                        final_status = "failed"
+                                        final_conf = "failed"
+                                        err_code = fb_err_code
+                                        err_detail = fb_err_detail
+                                        outcome_verified = True
+                                        run_tier2_ime = False
+                                    else:
+                                        fb_input_state = inspect_chat_input_state(fb_dict)
+                                        if fb_input_state["has_draft"]:
+                                            final_status = "failed"
+                                            final_conf = "failed"
+                                            err_code = "CUSTOMER_INPUT_DRAFT_PRESENT"
+                                            err_detail = "硬件拼音回退后检测到输入框仍有残余草稿，已中止发送以避免覆盖或拼接"
+                                            verification["draft_detected"] = True
+                                            outcome_verified = True
+                                            run_tier2_ime = False
+                                        elif (
+                                            fb_input_state["input_count"] != 1
+                                            or fb_input_state["input_pos"] is None
+                                        ):
+                                            final_status = "failed"
+                                            final_conf = "failed"
+                                            err_code = "CHAT_INPUT_TARGET_UNCONFIRMED"
+                                            err_detail = "硬件拼音回退后未能安全确认唯一聊天输入框目标，已中止发送"
+                                            verification["input_target_verified"] = False
+                                            outcome_verified = True
+                                            run_tier2_ime = False
+                                        else:
+                                            input_pos = fb_input_state["input_pos"]
+
+                            if run_tier2_ime:
+                                verification["send_driver"] = "controlled_a11y_ime"
+                                set_action: dict[str, Any] = {
+                                    "type": "set_text",
+                                    "x": input_pos[0],
+                                    "y": input_pos[1],
+                                    "text": reply,
+                                    "clear_first": False,
+                                    "submit": False,
+                                }
+                                if require_verified_contact and expected_cust_stable_id:
+                                    set_action["expected_stable_contact_id"] = expected_cust_stable_id
+                                    set_action["require_verified_stable_contact"] = True
+                                set_res = await ws_hub.call_rpc(
+                                    dev_id,
+                                    "action.exec",
+                                    {
+                                        "action": set_action,
+                                        "executor": "auto",
+                                        "fallback": "esp32",
+                                        "humanize": "stealth",
+                                    },
+                                )
+                                _assert_action_ok(set_res, "chat_set_text")
+                                verification["input_ok"] = True
+                                await asyncio.sleep(0.4)
+
+                                tap_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
+                                if not tap_ok:
+                                    final_status = g_status
+                                    err_code = g_code
+                                    err_detail = g_detail
+                                    outcome_verified = True
+                                else:
+                                    pre_tap_raw = await ws_hub.call_rpc(
+                                        dev_id,
+                                        "observe.snapshot",
+                                        {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120, "purpose": "verified_send_chat"},
+                                    )
+                                    pre_tap_obs = unwrap_observation(pre_tap_raw)
+                                    pre_tap_dict = pre_tap_obs if isinstance(pre_tap_obs, dict) else {}
+                                    pre_pkg = str(pre_tap_dict.get("pkg") or pre_tap_dict.get("package") or "").strip()
+                                    pre_tap_err_code = ""
+                                    pre_tap_err_detail = ""
+                                    if pre_pkg != WECHAT_PACKAGE:
+                                        pre_tap_err_code = "PRE_SEND_TARGET_MISMATCH"
+                                        pre_tap_err_detail = (
+                                            "点击发送前检测到当前前台已离开微信，已中止发送"
+                                            if pre_pkg
+                                            else "点击发送前未能确认当前前台应用为微信，已中止发送"
+                                        )
+                                    else:
+                                        try:
+                                            _assert_obs_matches_bound_wechat(
+                                                pre_tap_dict,
+                                                expected_clone_slot=clone_slot,
+                                                expected_wechat_id=db_sub.wechat_id or "",
+                                                expected_wechat_account_name=db_sub.wechat_account_name or "",
+                                            )
+                                        except RuntimeError as acc_exc:
+                                            acc_msg = str(acc_exc)
+                                            if ws_hub is not None and (
+                                                acc_msg.startswith("IN_APP_ACCOUNT_SWITCHED:") or acc_msg.startswith("CLONE_SLOT_MISMATCH:")
+                                            ):
+                                                ws_hub.clear_wechat_verifications(dev_id)
+                                            if ":" in acc_msg:
+                                                pre_tap_err_code, pre_tap_err_detail = [p.strip() for p in acc_msg.split(":", 1)]
+                                            else:
+                                                pre_tap_err_code = "PRE_SEND_TARGET_MISMATCH"
+                                                pre_tap_err_detail = "点击发送前账号状态校验失败，已中止发送"
+
+                                    if not pre_tap_err_code:
+                                        pre_title_ok, _ = verify_chat_title(
+                                            pre_tap_dict, cname, exact_only=require_verified_contact
+                                        )
+                                        if not pre_title_ok:
+                                            pre_tap_err_code = "PRE_SEND_TARGET_MISMATCH"
+                                            pre_tap_err_detail = "点击发送前未能确认当前仍在目标客户聊天窗口，已中止发送"
+                                        elif require_verified_contact:
+                                            pre_obs_verified = pre_tap_dict.get("stable_contact_id_verified") is True
+                                            pre_obs_stable = str(pre_tap_dict.get("verified_stable_contact_id") or "").strip()
+                                            if not pre_obs_verified or pre_obs_stable != expected_cust_stable_id:
+                                                pre_tap_err_code = "STABLE_CONTACT_MISMATCH" if pre_obs_stable else "STABLE_CONTACT_UNVERIFIED"
+                                                pre_tap_err_detail = "点击发送前检测到当前聊天对象微信号未核验或与目标客户不一致，已中止发送"
+
+                                    if pre_tap_err_code:
+                                        final_status = "failed"
+                                        final_conf = "failed"
+                                        err_code = pre_tap_err_code
+                                        err_detail = pre_tap_err_detail
+                                        verification["pre_tap_target_verified"] = False
+                                        outcome_verified = True
+                                    else:
+                                        pre_tap_state = inspect_chat_input_state(pre_tap_dict)
+                                        if pre_tap_state["input_count"] != 1 or pre_tap_state["send_count"] != 1 or pre_tap_state["send_pos"] is None:
+                                            final_status = "failed"
+                                            final_conf = "failed"
+                                            err_code = "PRE_SEND_TARGET_UNCONFIRMED"
+                                            err_detail = "点击发送前未能安全确认输入框或发送按钮，已中止发送"
+                                            verification["pre_tap_target_verified"] = False
+                                            outcome_verified = True
+                                        else:
+                                            actual_input_text = pre_tap_state["input_text"]
+                                            text_matches = (
+                                                _utf16_unit_len(reply) < _UI_TREE_MAX_UTF16_UNITS
+                                                and _utf16_unit_len(actual_input_text) < _UI_TREE_MAX_UTF16_UNITS
+                                                and actual_input_text == reply
+                                            )
+                                            final_guard_ok = True
+                                            if text_matches:
+                                                final_guard_ok, g_status, g_code, g_detail = await _check_in_lock_guards()
+                                            if not text_matches:
+                                                final_status = "failed"
+                                                final_conf = "failed"
+                                                err_code = "PRE_SEND_INPUT_TEXT_MISMATCH"
+                                                err_detail = "点击发送前检测到输入框文本与待发送内容不一致，已中止发送以避免误发"
+                                                verification["pre_tap_target_verified"] = True
+                                                verification["pre_tap_text_verified"] = False
+                                                outcome_verified = True
+                                            elif not final_guard_ok:
+                                                final_status = g_status
+                                                err_code = g_code
+                                                err_detail = g_detail
+                                                outcome_verified = True
+                                            else:
+                                                send_pos = pre_tap_state["send_pos"]
+                                                verification["pre_tap_target_verified"] = True
+                                                verification["pre_tap_text_verified"] = True
+                                                tap_sent = True
+                                                tap_send_action: dict[str, Any] = {"type": "tap", "x": send_pos[0], "y": send_pos[1]}
+                                                if require_verified_contact and expected_cust_stable_id:
+                                                    tap_send_action["expected_stable_contact_id"] = expected_cust_stable_id
+                                                    tap_send_action["require_verified_stable_contact"] = True
+                                                try:
+                                                    tap_res = await ws_hub.call_rpc(
+                                                        dev_id,
+                                                        "action.exec",
+                                                        {
+                                                            "action": tap_send_action,
+                                                            "executor": "auto",
+                                                            "fallback": "esp32",
+                                                            "humanize": "stealth",
+                                                            "return_observe": True,
+                                                        },
+                                                    )
+                                                except RpcCallError as tap_exc:
+                                                    final_status = "unknown"
+                                                    final_conf = "unknown"
+                                                    err_code = "SEND_RESULT_UNKNOWN"
+                                                    err_detail = f"点击发送后通信异常({tap_exc})，发送结果未知，禁止盲目重发"
+                                                    verification["tap_send_ok"] = None
                                                     outcome_verified = True
                                                 else:
-                                                    verification["tap_send_ok"] = True
-                                                    post_obs = unwrap_observation(tap_res)
-                                                    if not isinstance(post_obs, dict) or not (post_obs.get("nodes") or []):
-                                                        try:
-                                                            snap_after = await ws_hub.call_rpc(
-                                                                dev_id,
-                                                                "observe.snapshot",
-                                                                {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120, "purpose": "verified_send_chat"},
-                                                            )
-                                                            post_obs = unwrap_observation(snap_after)
-                                                        except RpcCallError:
-                                                            post_obs = {}
-
-                                                    if verify_ui:
-                                                        verdict, v_detail = verify_message_displayed_in_chat(
-                                                            post_obs if isinstance(post_obs, dict) else {},
-                                                            reply,
-                                                        )
-                                                        verification["post_send_ui_verdict"] = verdict
-                                                        verification["post_send_ui_detail"] = v_detail
-                                                        if verdict == "ui_displayed":
-                                                            final_status = "ui_displayed"
-                                                            final_conf = "ui_verified"
-                                                            verification["post_send_ui_visible"] = True
-                                                        elif verdict == "failed":
-                                                            final_status = "failed"
-                                                            final_conf = "failed"
-                                                            err_code = "TEXT_STILL_IN_INPUT"
-                                                            err_detail = v_detail
-                                                            verification["post_send_ui_visible"] = False
-                                                        else:
-                                                            final_status = "unknown"
-                                                            final_conf = "unknown"
-                                                            err_code = "POST_SEND_VERIFY_INCONCLUSIVE"
-                                                            err_detail = v_detail
-                                                            verification["post_send_ui_visible"] = None
+                                                    if tap_res.get("ok") is not True:
+                                                        final_status = "failed"
+                                                        final_conf = "failed"
+                                                        err_code = str(tap_res.get("error_code") or "SEND_TAP_FAILED")
+                                                        err_detail = str(tap_res.get("detail") or "点击发送按钮失败")
+                                                        verification["tap_send_ok"] = False
                                                         outcome_verified = True
                                                     else:
-                                                        final_status = "accepted"
-                                                        final_conf = "accepted_only"
-                                                        outcome_verified = True
+                                                        verification["tap_send_ok"] = True
+                                                        post_obs = unwrap_observation(tap_res)
+                                                        if not isinstance(post_obs, dict) or not (post_obs.get("nodes") or []):
+                                                            try:
+                                                                snap_after = await ws_hub.call_rpc(
+                                                                    dev_id,
+                                                                    "observe.snapshot",
+                                                                    {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120, "purpose": "verified_send_chat"},
+                                                                )
+                                                                post_obs = unwrap_observation(snap_after)
+                                                            except RpcCallError:
+                                                                post_obs = {}
+
+                                                        if verify_ui:
+                                                            verdict, v_detail = verify_message_displayed_in_chat(
+                                                                post_obs if isinstance(post_obs, dict) else {},
+                                                                reply,
+                                                            )
+                                                            verification["post_send_ui_verdict"] = verdict
+                                                            verification["post_send_ui_detail"] = v_detail
+                                                            if verdict == "ui_displayed":
+                                                                final_status = "ui_displayed"
+                                                                final_conf = "ui_verified"
+                                                                verification["post_send_ui_visible"] = True
+                                                            elif verdict == "failed":
+                                                                final_status = "failed"
+                                                                final_conf = "failed"
+                                                                err_code = "TEXT_STILL_IN_INPUT"
+                                                                err_detail = v_detail
+                                                                verification["post_send_ui_visible"] = False
+                                                            else:
+                                                                final_status = "unknown"
+                                                                final_conf = "unknown"
+                                                                err_code = "POST_SEND_VERIFY_INCONCLUSIVE"
+                                                                err_detail = v_detail
+                                                                verification["post_send_ui_visible"] = None
+                                                            outcome_verified = True
+                                                        else:
+                                                            final_status = "accepted"
+                                                            final_conf = "accepted_only"
+                                                            outcome_verified = True
     except asyncio.CancelledError:
         if not outcome_verified:
             if tap_sent:
