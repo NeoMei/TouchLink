@@ -1,4 +1,5 @@
 #include "ble_agent.h"
+#include "tl_core.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
+#include "nvs.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
 
@@ -271,6 +273,7 @@ static volatile bool s_sub_nus_tx = false;
 static volatile bool s_app_active = false; /* true only when Mobile App actively subscribed or sent NUS data */
 static bool s_sub_bat = false;
 static bool s_encrypted = false;
+static bool s_gatt_changed_pending_enc = false;
 
 static ble_agent_rx_cb_t s_rx_cb = NULL;
 static ble_agent_state_cb_t s_state_cb = NULL;
@@ -413,22 +416,38 @@ static int gatt_access_nus(uint16_t conn_handle, uint16_t attr_handle,
         ble_hs_mbuf_to_flat(ctxt->om, buf, len, &out_len);
         buf[out_len] = '\0';
 
+        /* Self-heal bonded peers with a stale GATT handle cache (2-byte CCCD landing on NUS RX) */
+        if (tl_ble_is_stale_cccd_payload((const uint8_t *)buf, out_len)) {
+            ESP_LOGW(TAG, "Stale bonded GATT cache write (2B CCCD 0x%02x%02x on NUS RX) -> indicating Service Changed",
+                     (unsigned)(uint8_t)buf[0], (unsigned)(uint8_t)buf[1]);
+            ble_svc_gatt_changed(0x0001, 0xFFFF);
+            return 0;
+        }
+
+        bool is_noise = false;
+        const char *clean = tl_cmd_sanitize_payload(buf, out_len, &is_noise);
+        if (!clean || is_noise) {
+            ESP_LOGW(TAG, "Ignored non-command/control GATT RX frame (%u B)", out_len);
+            return 0;
+        }
+        size_t clean_len = strlen(clean);
+
         /* Reject unencrypted sensitive config commands (wifi_set / server_set) */
-        bool is_sensitive = (strstr(buf, "\"wifi_set\"") != NULL || strstr(buf, "\"server_set\"") != NULL);
+        bool is_sensitive = (strstr(clean, "\"wifi_set\"") != NULL || strstr(clean, "\"server_set\"") != NULL);
         if (is_sensitive && !s_encrypted) {
-            ESP_LOGW(TAG, "Rejected unencrypted sensitive GATT write (%u B)", out_len);
+            ESP_LOGW(TAG, "Rejected unencrypted sensitive GATT write (%u B)", (unsigned)clean_len);
             ble_agent_tx_notify("{\"ok\":false,\"err\":\"enc_required\"}");
             return BLE_ATT_ERR_INSUFFICIENT_ENC;
         }
 
         s_app_active = true;
-        if (is_sensitive || strstr(buf, "\"text\"") != NULL) {
-            ESP_LOGI(TAG, "GATT RX (%u B): [redacted sensitive payload]", out_len);
+        if (is_sensitive || strstr(clean, "\"text\"") != NULL) {
+            ESP_LOGI(TAG, "GATT RX (%u B): [redacted sensitive payload]", (unsigned)clean_len);
         } else {
-            ESP_LOGI(TAG, "GATT RX (%u B): %.96s", out_len, buf);
+            ESP_LOGI(TAG, "GATT RX (%u B): %.96s", (unsigned)clean_len, clean);
         }
-        if (s_rx_cb && out_len > 0) {
-            s_rx_cb(buf, out_len);
+        if (s_rx_cb && clean_len > 0) {
+            s_rx_cb(clean, clean_len);
         }
         return 0;
     }
@@ -698,6 +717,11 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
                      desc.conn_itvl * 1.25f);
             if (s_encrypted) {
                 request_fast_conn_params(event->enc_change.conn_handle);
+                if (s_gatt_changed_pending_enc) {
+                    s_gatt_changed_pending_enc = false;
+                    ESP_LOGI(TAG, "Delivering Service Changed indication to encrypted bonded peer");
+                    ble_svc_gatt_changed(0x0001, 0xFFFF);
+                }
             }
         }
         refresh_hid_ready_state();
@@ -819,6 +843,39 @@ static void on_nimble_reset(int reason)
     s_app_active = false;
 }
 
+static void check_and_indicate_gatt_layout_change(void)
+{
+    char cur_sig[48];
+    snprintf(cur_sig, sizeof(cur_sig), "tx%u_tm%u_t%u_b%u",
+             (unsigned)s_hdl_nus_tx,
+             (unsigned)s_hdl_hid_touch_max,
+             (unsigned)s_hdl_hid_touch,
+             (unsigned)s_hdl_bat_lvl);
+
+    nvs_handle_t nvs = 0;
+    char prev_sig[48] = "";
+    bool changed = true;
+    if (nvs_open("touchlink", NVS_READWRITE, &nvs) == ESP_OK) {
+        size_t sz = sizeof(prev_sig);
+        if (nvs_get_str(nvs, "gatt_sig", prev_sig, &sz) == ESP_OK &&
+            strcmp(prev_sig, cur_sig) == 0) {
+            changed = false;
+        }
+        if (changed) {
+            nvs_set_str(nvs, "gatt_sig", cur_sig);
+            nvs_commit(nvs);
+        }
+        nvs_close(nvs);
+    }
+
+    if (changed) {
+        s_gatt_changed_pending_enc = true;
+        ESP_LOGW(TAG, "GATT handle layout updated ('%s' -> '%s') -> indicating Service Changed (0x0001..0xFFFF)",
+                 prev_sig[0] ? prev_sig : "legacy", cur_sig);
+        ble_svc_gatt_changed(0x0001, 0xFFFF);
+    }
+}
+
 static void on_nimble_sync(void)
 {
     int rc = ble_hs_util_ensure_addr(0);
@@ -835,6 +892,7 @@ static void on_nimble_sync(void)
     ble_hs_id_copy_addr(s_own_addr_type, addr, NULL);
     ESP_LOGI(TAG, "BLE Ready | Addr: %02X:%02X:%02X:%02X:%02X:%02X",
              addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+    check_and_indicate_gatt_layout_change();
     start_advertising();
 }
 

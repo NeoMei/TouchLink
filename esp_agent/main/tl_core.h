@@ -63,6 +63,22 @@ const char *tl_json_unique_string(const cJSON *object, const char *name);
 bool tl_is_stop_command(const char *s, size_t len);
 
 /**
+ * Detect a 2-byte BLE CCCD write ({0x00..0x03, 0x00}) that landed on NUS RX
+ * because a bonded central reused a stale cached GATT handle table after a
+ * firmware GATT layout update.
+ */
+bool tl_ble_is_stale_cccd_payload(const uint8_t *data, size_t len);
+
+/**
+ * Validate and left-trim a raw command buffer before feeding cmd_engine.
+ * Rejects empty/whitespace-only frames, embedded NUL bytes, and non-whitespace
+ * ASCII control characters (0x00..0x08, 0x0B..0x0C, 0x0E..0x1F, 0x7F), while
+ * preserving valid UTF-8 multibyte text (>= 0x80). Sets `*out_is_noise = true`
+ * and returns NULL when the frame should be dropped as non-command noise.
+ */
+const char *tl_cmd_sanitize_payload(const char *raw, size_t len, bool *out_is_noise);
+
+/**
  * Returns true while an associated STA should keep waiting for DHCP assignment
  * rather than being torn down by the association timeout watchdog.
  */
