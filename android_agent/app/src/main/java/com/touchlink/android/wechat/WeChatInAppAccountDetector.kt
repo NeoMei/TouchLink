@@ -4,7 +4,7 @@ import com.touchlink.android.a11y.UiNodeSummary
 import kotlin.math.abs
 
 object WeChatInAppAccountDetector {
-    private val PAIRING_CODE_REGEX = Regex("^\\s*绑定[\\s\\u3000]+([A-Za-z0-9]{4,16})\\s*$")
+    private val PAIRING_CODE_REGEX = Regex("^\\s*绑定[\\s\\u3000]*([A-Za-z0-9]{4,16})\\s*$")
     private val WECHAT_ID_INLINE_REGEX = Regex("^(?:微信号|WeChat\\s*ID)\\s*[:：]?\\s*([A-Za-z0-9_-]{4,64})$", RegexOption.IGNORE_CASE)
     private val WECHAT_ID_VALUE_REGEX = Regex("^[A-Za-z][A-Za-z0-9_-]{3,63}$")
     private val GROUP_COUNT_REGEX = Regex(".+[\\(（]\\d+[\\)）]$")
@@ -17,7 +17,10 @@ object WeChatInAppAccountDetector {
     private val CLONE_TITLE_KEYWORDS = listOf("分身", "双开", "应用分身", "(clone)", "clone", "dual", "multiapp")
     private val ME_TAB_LANDMARKS = setOf("服务", "支付", "收藏", "朋友圈", "卡包", "表情", "设置", "Services", "Pay", "Favorites", "Moments", "Settings")
     private val ME_TAB_EXCLUSIVE_LANDMARKS = setOf("服务", "支付", "卡包", "表情", "设置", "Services", "Pay", "Settings")
-    private val CHAT_INPUT_HINTS = setOf("发送", "按住 说话", "输入消息", "更多功能按钮", "Send", "Hold to Talk", "切换到按住说话", "切换到键盘")
+    private val CHAT_INPUT_HINTS = setOf(
+        "发送", "按住 说话", "可按住 说话", "可按住 转文字", "按住 转文字",
+        "输入消息", "更多功能按钮", "Send", "Hold to Talk", "切换到按住说话", "切换到键盘",
+    )
     private val SWITCH_OR_LOGIN_ACTIVITY_REGEX = Regex(
         "(?:^|\\.)(?:[A-Za-z0-9_]*SwitchAccount[A-Za-z0-9_]*|[A-Za-z0-9_]*Login[A-Za-z0-9_]*UI|MobileInputUI)$",
         RegexOption.IGNORE_CASE,
@@ -229,6 +232,18 @@ object WeChatInAppAccountDetector {
         if (projectionActivityMarkers.any { actLower.contains(it) }) {
             return true
         }
+        // When passive probe cannot read activity name (activity=""), Android 14+'s single-app selector
+        // uses window title "选择要分享的应用" (or English equivalent) rather than a "Dialog" title.
+        val selectorTitleMarkers = listOf(
+            "选择要分享",
+            "選擇要分享",
+            "select an app to share",
+            "select app to share",
+            "choose an app to share",
+        )
+        if (actLower.isEmpty() && selectorTitleMarkers.any { titleLower.contains(it) }) {
+            return true
+        }
         if (actLower.contains("dialog")) {
             val projectionTitleMarkers = listOf(
                 "投屏",
@@ -324,7 +339,10 @@ object WeChatInAppAccountDetector {
         val hasChatUi = nodes.any { n ->
             val label = "${n.text} ${n.desc} ${n.hint}".trim()
             (n.flags.contains("editable") && n.bounds.size == 4 && n.bounds[1] >= 520) ||
-                CHAT_INPUT_HINTS.any { label == it || label.contains("按住 说话") || label.contains("更多功能按钮") }
+                CHAT_INPUT_HINTS.any {
+                    label == it || label.contains("按住 说话") || label.contains("可按住 转文字") ||
+                        label.contains("按住 转文字") || label.contains("更多功能按钮")
+                }
         }
         val hasMeExclusive = nodes.any { n ->
             n.text.trim() in ME_TAB_EXCLUSIVE_LANDMARKS || n.desc.trim() in ME_TAB_EXCLUSIVE_LANDMARKS
@@ -708,8 +726,12 @@ object WeChatInAppAccountDetector {
         }
     }
 
-    fun normalizeContactTitle(raw: String?): String =
-        raw.orEmpty().trim().replace(Regex("\\s+"), " ").lowercase()
+    private val TRAILING_GENDER_OR_ICON_GLITCH_REGEX = Regex("[\\s&＆♀♂⚤⚧⚥]+$")
+
+    fun normalizeContactTitle(raw: String?): String {
+        val collapsed = raw.orEmpty().trim().replace(Regex("\\s+"), " ").lowercase()
+        return collapsed.replace(TRAILING_GENDER_OR_ICON_GLITCH_REGEX, "").trim()
+    }
 
     fun titlesMatch(a: String?, b: String?): Boolean {
         val na = normalizeContactTitle(a)

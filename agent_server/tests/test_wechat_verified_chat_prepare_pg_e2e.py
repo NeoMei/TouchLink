@@ -1611,6 +1611,9 @@ async def test_prepare_clears_stale_verifications_scoped_to_session_and_binding(
     rpc_plan: dict[str, Any] = {}
 
     async def _fake_call_rpc(device_id: str, method: str, params: dict[str, Any] | None = None, timeout: float = 35.0, *, session=None):
+        if method == "observe.snapshot":
+            assert params and params["purpose"] == "verified_send_chat"
+            assert params["include_tree"] is True and params["include_screenshot"] is False
         handler = rpc_plan[method]
         res = handler(params or {}, session)
         if asyncio.iscoroutine(res):

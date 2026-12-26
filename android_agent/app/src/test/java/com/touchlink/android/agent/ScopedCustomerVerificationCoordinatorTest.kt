@@ -2969,7 +2969,8 @@ class ScopedCustomerVerificationCoordinatorTest {
         coordinator.onScopedConsentResult(testScope, handle1)
         withTimeout(3_000) {
             while (coordinator.isStepInFlight() ||
-                capturedLogs.none { it.first == "VFY_DIAG" && it.second.startsWith("scoped_step1_diag") }
+                (com.touchlink.android.BuildConfig.DEBUG &&
+                    capturedLogs.none { it.first == "VFY_DIAG" && it.second.startsWith("scoped_step1_diag") })
             ) {
                 kotlinx.coroutines.delay(10)
             }
@@ -2978,28 +2979,39 @@ class ScopedCustomerVerificationCoordinatorTest {
         assertEquals(ContinuityProofStage.NEED_PRIMARY_ME_TAB, WeChatIsolationController.engine.currentContinuityVerificationSessionInfo()?.stage)
         val vfyStep1 = capturedLogs.last { it.first == "VFY" && it.second.startsWith("scoped_step1 ") }.second
         assertEquals("scoped_step1 ok=false stage=NEED_PRIMARY_ME_TAB code=NOT_ME_TAB_SCREEN", vfyStep1)
-        val step1Diag = capturedLogs.last { it.first == "VFY_DIAG" && it.second.startsWith("scoped_step1_diag ") }.second
-        assertTrue(step1Diag, step1Diag.contains("me_cause=MENU_BUBBLE"))
-        assertTrue(step1Diag, step1Diag.contains("bubble_zone=MENU_ROW"))
-        assertTrue(step1Diag, step1Diag.contains("bubble_class=MENU_LANDMARK_MISCLASS"))
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            val step1Diag = capturedLogs.last { it.first == "VFY_DIAG" && it.second.startsWith("scoped_step1_diag ") }.second
+            assertTrue(step1Diag, step1Diag.contains("me_cause=MENU_BUBBLE"))
+            assertTrue(step1Diag, step1Diag.contains("bubble_zone=MENU_ROW"))
+            assertTrue(step1Diag, step1Diag.contains("bubble_class=MENU_LANDMARK_MISCLASS"))
+        } else {
+            assertTrue(capturedLogs.none { it.first == "VFY_DIAG" })
+        }
 
-        // 2. Retry on Me tab fails due to upper account row bubble -> emits scoped_manual_step_diag
+        // 2. Retry on Me tab fails due to upper account row bubble -> emits scoped_manual_step_diag in Debug, stripped in Release
         wallNowMs += 200L; elapsedNowMs += 200L
         ocrBlocksOverride = meTabBlocks().map { blk ->
             if (blk.text.startsWith("微信号")) blk.copy(hasBubbleContainerProof = true) else blk
         }
+        val prevVfyCount = capturedLogs.count { it.first == "VFY" }
         assertEquals(VerifyTapDispatchOutcome.HANDLED, coordinator.handleVerifyTap(testScope, a11ySnap, needsOcr = true))
         withTimeout(3_000) {
             while (coordinator.isStepInFlight() ||
-                capturedLogs.none { it.first == "VFY_DIAG" && it.second.startsWith("scoped_manual_step_diag") }
+                capturedLogs.count { it.first == "VFY" } <= prevVfyCount ||
+                (com.touchlink.android.BuildConfig.DEBUG &&
+                    capturedLogs.none { it.first == "VFY_DIAG" && it.second.startsWith("scoped_manual_step_diag") })
             ) {
                 kotlinx.coroutines.delay(10)
             }
         }
-        val meRetryDiag = capturedLogs.last { it.first == "VFY_DIAG" && it.second.startsWith("scoped_manual_step_diag ") }.second
-        assertTrue(meRetryDiag, meRetryDiag.contains("attempt=NEED_PRIMARY_ME_TAB"))
-        assertTrue(meRetryDiag, meRetryDiag.contains("bubble_zone=UPPER_ACCOUNT_ROW"))
-        assertTrue(meRetryDiag, meRetryDiag.contains("bubble_class=UPPER_ACCOUNT_ROW_MISCLASS"))
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            val meRetryDiag = capturedLogs.last { it.first == "VFY_DIAG" && it.second.startsWith("scoped_manual_step_diag ") }.second
+            assertTrue(meRetryDiag, meRetryDiag.contains("attempt=NEED_PRIMARY_ME_TAB"))
+            assertTrue(meRetryDiag, meRetryDiag.contains("bubble_zone=UPPER_ACCOUNT_ROW"))
+            assertTrue(meRetryDiag, meRetryDiag.contains("bubble_class=UPPER_ACCOUNT_ROW_MISCLASS"))
+        } else {
+            assertTrue(capturedLogs.none { it.first == "VFY_DIAG" })
+        }
 
         // 3. Succeed Me tab retry, then fail Step 2 private chat on CHAT_ANCHOR_INSUFFICIENT (low confidence message)
         wallNowMs += 200L; elapsedNowMs += 200L
@@ -3026,11 +3038,15 @@ class ScopedCustomerVerificationCoordinatorTest {
         }
         val chatVfy = capturedLogs.last { it.first == "VFY" && it.second.startsWith("scoped_manual_step ") }.second
         assertEquals("scoped_manual_step ok=false stage=INVALIDATED code=CHAT_ANCHOR_INSUFFICIENT anchors=0", chatVfy)
-        val chatDiag = capturedLogs.last { it.first == "VFY_DIAG" && it.second.startsWith("scoped_manual_step_diag ") }.second
-        assertTrue(chatDiag, chatDiag.contains("attempt=NEED_PRIVATE_CHAT"))
-        assertTrue(chatDiag, chatDiag.contains("code=CHAT_ANCHOR_INSUFFICIENT"))
-        assertTrue(chatDiag, chatDiag.contains("chat_detail=MESSAGE_LOW_CONFIDENCE"))
-        assertTrue(chatDiag, chatDiag.contains("low_conf=true"))
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            val chatDiag = capturedLogs.last { it.first == "VFY_DIAG" && it.second.startsWith("scoped_manual_step_diag ") }.second
+            assertTrue(chatDiag, chatDiag.contains("attempt=NEED_PRIVATE_CHAT"))
+            assertTrue(chatDiag, chatDiag.contains("code=CHAT_ANCHOR_INSUFFICIENT"))
+            assertTrue(chatDiag, chatDiag.contains("chat_detail=MESSAGE_LOW_CONFIDENCE"))
+            assertTrue(chatDiag, chatDiag.contains("low_conf=true"))
+        } else {
+            assertTrue(capturedLogs.none { it.first == "VFY_DIAG" })
+        }
 
         // 4. Verify zero leakage across all VFY & VFY_DIAG logs and UI receipts
         for ((tag, msg) in capturedLogs) {
@@ -3359,7 +3375,9 @@ class ScopedCustomerVerificationCoordinatorTest {
                     },
                     frameRecognizer = { _, _ ->
                         enteredOldFrame.complete(Unit)
-                        releaseOldFrame.await()
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            releaseOldFrame.await()
+                        }
                         meTabBlocks()
                     },
                 )

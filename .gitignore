@@ -7,6 +7,8 @@ dependencies.lock
 
 # Android build artifacts
 .gradle/
+.kotlin/
+android_agent/.kotlin/
 android_agent/app/build/
 android_agent/local.properties
 

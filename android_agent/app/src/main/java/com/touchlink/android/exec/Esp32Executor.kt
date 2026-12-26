@@ -105,6 +105,8 @@ class Esp32Executor internal constructor(
 ) {
     constructor(context: Context) : this(ActionIsolationGuard(), DefaultEsp32Bridge(context))
 
+    internal val internalBridge: Esp32Bridge get() = bridge
+
     fun isReady(): Boolean = bridge.isReady()
 
     suspend fun ensureReady(): Boolean {

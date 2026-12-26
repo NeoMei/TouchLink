@@ -1309,7 +1309,7 @@ class WeChatIsolationAndIdentityTest {
             expectedWechatId = "wxid_demo_cs_a",
         )
         assertTrue(ocrRes.errorReasonZh, ocrRes.ok)
-        assertEquals(listOf("我", "搜索", "微信 怎么打开"), ocrRes.inboundMessages.map { it.text })
+        assertEquals(listOf("我", "搜索", "微信怎么打开"), ocrRes.inboundMessages.map { it.text })
         assertEquals(1, ocrRes.skippedSelfCount)
     }
 

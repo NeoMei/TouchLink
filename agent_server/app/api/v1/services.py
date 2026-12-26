@@ -3692,3 +3692,70 @@ async def list_wechat_cs_operator_relay_messages(
                 for m in rows
             ]
         }
+
+
+class Esp32PinyinDraftRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    subscription_id: str = ""
+    action: str = Field(default="draft", pattern="^(draft|approve|cancel)$")
+    stable_contact_id: str = ""
+    target_text: str = ""
+    segments: list[dict[str, Any]] | None = None
+    draft_id: str = ""
+    clear_on_abort: bool = True
+
+
+@router.post("/api/v1/services/wechat-cs/esp32-pinyin-draft")
+async def control_wechat_cs_esp32_pinyin_draft(
+    req: Esp32PinyinDraftRequest,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+):
+    from app.gateway.ws_hub import RpcCallError
+
+    sub, _ = await _authenticate_channel_sub(
+        request, subscription_id=req.subscription_id, authorization=authorization, x_api_key=x_api_key
+    )
+    dev_id = (sub.bound_device_id or "").strip()
+    if not dev_id:
+        raise HTTPException(status_code=409, detail="DEVICE_UNBOUND: 当前客服实例未绑定专属设备")
+    ws_hub = request.app.state.ws_hub
+    sess = ws_hub.get_session(dev_id)
+    if sess is None or not sess.registered:
+        raise HTTPException(status_code=409, detail="DEVICE_OFFLINE: 绑定客服手机当前离线")
+
+    rpc_method = (
+        "wechat.esp32PinyinDraft"
+        if req.action == "draft"
+        else ("wechat.esp32PinyinApproveSend" if req.action == "approve" else "wechat.esp32PinyinCancel")
+    )
+    rpc_params: dict[str, Any] = {
+        "stable_contact_id": req.stable_contact_id.strip(),
+        "target_text": req.target_text,
+        "draft_id": req.draft_id.strip(),
+        "clear_on_abort": req.clear_on_abort,
+    }
+    if req.segments is not None:
+        rpc_params["segments"] = req.segments
+
+    try:
+        res = await ws_hub.call_rpc(dev_id, rpc_method, rpc_params, timeout=75.0)
+    except RpcCallError as exc:
+        raise HTTPException(status_code=502, detail=f"ESP32_PINYIN_RPC_FAILED: {exc}")
+
+    async with request.app.state.db.session_factory() as session:
+        record_audit_log(
+            session,
+            sub=sub,
+            actor="controlled_hardware_pinyin",
+            action_taken=f"esp32_pinyin.{req.action}",
+            action_detail=redact_sensitive_text(
+                f"action={req.action} ok={bool(res.get('ok'))} draft_id={res.get('draft_id') or req.draft_id or ''} "
+                f"status={res.get('status') or res.get('delivery_status') or ''} code={res.get('error_code') or ''}"
+            ),
+            status="ok" if bool(res.get("ok")) else "aborted",
+            device_id=dev_id,
+        )
+        await session.commit()
+    return res

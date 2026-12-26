@@ -1574,7 +1574,7 @@ class WeChatLiveReceptionEngine(
     internal fun formatBaselineMediaRejectDiag(
         reason: BaselineMediaDiagReason,
         debugEnabled: Boolean = com.touchlink.android.BuildConfig.DEBUG,
-    ): String = if (com.touchlink.android.BuildConfig.DEBUG && debugEnabled) {
+    ): String = if (debugEnabled) {
         "LIVE_MEDIA_DIAG reason=${reason.name}"
     } else {
         ""
@@ -1584,7 +1584,7 @@ class WeChatLiveReceptionEngine(
         probe: HistoryMediaBaselineProbe,
         delivery: MediaProbeEngineDelivery,
         debugEnabled: Boolean = com.touchlink.android.BuildConfig.DEBUG,
-    ): String = if (com.touchlink.android.BuildConfig.DEBUG && debugEnabled) {
+    ): String = if (debugEnabled) {
         "LIVE_MEDIA_PROBE stage=${probe.stage.name} reason=${probe.reason.name} " +
             "input_bar=${probe.inputBarCategory.name} input_top=${probe.inputTopBucket.name} " +
             "cands=${probe.candidateBucket.name} aspect=${probe.aspectBucket.name} " +
@@ -1717,7 +1717,7 @@ class WeChatLiveReceptionEngine(
         outcome: LiveDiagOutcome,
         detail: LiveDiagDetail,
         debugEnabled: Boolean = com.touchlink.android.BuildConfig.DEBUG,
-    ): String = if (com.touchlink.android.BuildConfig.DEBUG && debugEnabled) {
+    ): String = if (debugEnabled) {
         "LIVE_DIAG phase=${phase.name} result=${outcome.name} detail=${detail.name}"
     } else {
         ""
@@ -2662,6 +2662,7 @@ class WeChatLiveReceptionEngine(
         priorTailAnchorText: String,
         nowMs: Long = input.nowMs,
         explicitOneTimeUserConsent: Boolean = false,
+        resolvedOperatorAnchor: WeChatChatBackfillVerifier.ParsedChatItem? = null,
     ): LiveReceptionStepResult = synchronized(lock) {
         val effectiveNow = resolveLiveNowLocked(nowMs, input)
         fun rejectStateless(code: String, msgZh: String, detail: LiveDiagDetail): LiveReceptionStepResult =
@@ -2700,7 +2701,10 @@ class WeChatLiveReceptionEngine(
         if (sess.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE && sess.sourceProof != SOURCE_PROOF_A11Y_CONTACT_PROFILE) {
             return@synchronized rejectStateless("CONTACT_UNVERIFIED", "缺少有效的联系人资料页核验凭证，不能恢复实时增量", LiveDiagDetail.CONTACT_UNVERIFIED)
         }
-        val cleanAnchor = WeChatChatBackfillVerifier.canonicalizeMergedBubbleTextForAnchor(priorTailAnchorText)
+        val cleanAnchor = if (sess.role == ContactVerificationRole.MANAGER && resolvedOperatorAnchor != null) {
+            // Already canonical, including the boundaries of the wrapped lines.
+            resolvedOperatorAnchor.resolvedAnchorText()
+        } else WeChatChatBackfillVerifier.canonicalizeMergedBubbleTextForAnchor(priorTailAnchorText)
         if (cleanAnchor.isBlank()) {
             return@synchronized rejectStateless("RESUME_ANCHOR_INVALID", "恢复基线锚点文本为空，已拒绝恢复", LiveDiagDetail.ANCHOR_LOST)
         }
@@ -2735,7 +2739,9 @@ class WeChatLiveReceptionEngine(
             toAnchorToken(item)?.let { tok -> tok to item }
         }
         val anchorMatches = visiblePairs.withIndex().filter { (_, pair) ->
-            pair.second.resolvedAnchorText() == cleanAnchor
+            pair.second.resolvedAnchorText() == cleanAnchor &&
+                (resolvedOperatorAnchor == null || (pair.second.side == resolvedOperatorAnchor.side &&
+                    pair.second.bounds.contentEquals(resolvedOperatorAnchor.bounds)))
         }
         if (anchorMatches.isEmpty()) {
             return@synchronized rejectStateless(

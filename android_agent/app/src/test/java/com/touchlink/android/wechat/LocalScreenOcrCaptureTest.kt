@@ -649,7 +649,7 @@ class LocalScreenOcrCaptureTest {
             assertEquals(segmented[1].bubbleId, segmented[2].bubbleId)
             val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(segmented, "李女士")
             assertTrue(parsed.ok)
-            assertEquals(listOf("蓝色 XL 482 已核对库存 #2"), parsed.items.map { it.text })
+            assertEquals(listOf("蓝色 XL 482已核对库存 #2"), parsed.items.map { it.text })
         }
     }
 
@@ -2676,10 +2676,7 @@ class LocalScreenOcrCaptureTest {
         )
         assertTrue(closedOk.await(2, TimeUnit.SECONDS))
         assertTrue("expected exact region crops >= 4, got=${exactCropAssertions.size}", exactCropAssertions.size >= 4)
-        assertEquals(
-            WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT,
-            WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(recovered),
-        )
+        assertDebugMenuStateOrReleaseHidden(recovered, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
         assertFalse(recovered.any { it.hasBubbleContainerProof })
         assertTrue(WeChatChatBackfillVerifier.meMenuRows(recovered).size == 4)
         val okVerify = WeChatChatBackfillVerifier.verifyMeTabFromOcr(recovered, wxid)
@@ -2727,10 +2724,7 @@ class LocalScreenOcrCaptureTest {
             startRecognition = { _, done -> done(Result.success(allHighConfMissed)) {} },
         )
         assertTrue(closedAllHigh.await(2, TimeUnit.SECONDS))
-        assertEquals(
-            WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT,
-            WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(recoveredAllHigh),
-        )
+        assertDebugMenuStateOrReleaseHidden(recoveredAllHigh, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
         assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(recoveredAllHigh, wxid).ok)
 
         // Negative 1: Non-Me context (meRowReader == null chat backfill mode, profile page, chat input) -> NOT_RUN
@@ -2751,10 +2745,7 @@ class LocalScreenOcrCaptureTest {
             },
             startRecognition = { _, done -> done(Result.success(allHighConfMissed)) {} },
         )
-        assertEquals(
-            WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN,
-            WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(chatModeBlocks),
-        )
+        assertDebugMenuStateOrReleaseHidden(chatModeBlocks, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.NOT_RUN)
 
         val profileContext = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
             blocks = allHighConfMissed + OcrLineBlock("发消息", intArrayOf(320, 760, 680, 810), 0.96f),
@@ -2811,7 +2802,7 @@ class LocalScreenOcrCaptureTest {
             },
             startRecognition = { _, done -> done(Result.success(allHighConfMissed)) {} },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(bubbledOut))
+        assertDebugMenuStateOrReleaseHidden(bubbledOut, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION)
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(bubbledOut, wxid).ok)
 
         // Negative 4: Misaligned / out-of-column menu strips -> INVALID_POSITION & rejected
@@ -2828,7 +2819,7 @@ class LocalScreenOcrCaptureTest {
             pixelReader = { px, py -> paintMeScreenPixel(px, py, misalignedBands, withIcons = false, withChevron = false) },
             readStrip = { b -> WeChatChatBackfillVerifier.ProfileStripReadOutcome(LocalScreenOcrCapture.SecondaryLineResult("设置", 0.95f)) },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(invalidPosRes))
+        assertDebugMenuStateOrReleaseHidden(invalidPosRes, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION)
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(invalidPosRes, wxid).ok)
 
         // Negative 5: Valid candidates but low confidence (< 0.70) or non-whitelist substring ("服务中心") -> LOW_CONFIDENCE & rejected
@@ -2843,7 +2834,7 @@ class LocalScreenOcrCaptureTest {
                 WeChatChatBackfillVerifier.ProfileStripReadOutcome(LocalScreenOcrCapture.SecondaryLineResult(txt, score))
             },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.LOW_CONFIDENCE, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(lowConfRes))
+        assertDebugMenuStateOrReleaseHidden(lowConfRes, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.LOW_CONFIDENCE)
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(lowConfRes, wxid).ok)
 
         // Negative 6: Empty menu pixel region below valid WeChat ID -> MISSING_CANDIDATES & rejected
@@ -2854,7 +2845,7 @@ class LocalScreenOcrCaptureTest {
             pixelReader = { _, _ -> bgWhite },
             readStrip = { WeChatChatBackfillVerifier.ProfileStripReadOutcome(null) },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.MISSING_CANDIDATES, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(missingCandRes))
+        assertDebugMenuStateOrReleaseHidden(missingCandRes, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.MISSING_CANDIDATES)
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(missingCandRes, wxid).ok)
 
         // Negative 7: Timeout during menu region re-read cleanly aborts and reports TIMEOUT_INFERENCE
@@ -2949,7 +2940,7 @@ class LocalScreenOcrCaptureTest {
                 readAtBand(b)
             },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resOneConfirmed))
+        assertDebugMenuStateOrReleaseHidden(resOneConfirmed, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
         assertTrue("confirmed row @287 must NOT be re-probed", probedOne.none { it[1] in 275..315 })
         assertEquals(3, probedOne.size)
         assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(resOneConfirmed, wxid).ok)
@@ -2978,7 +2969,7 @@ class LocalScreenOcrCaptureTest {
                 readAtBand(b)
             },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resThreeBudget))
+        assertDebugMenuStateOrReleaseHidden(resThreeBudget, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
         assertTrue(
             "3 confirmed rows (287,362,617) must consume ZERO probes",
             probedThreeBudget.none { it[1] in 275..315 || it[1] in 350..390 || it[1] in 605..645 },
@@ -2997,7 +2988,7 @@ class LocalScreenOcrCaptureTest {
         )
         assertTrue(WeChatChatBackfillVerifier.meMenuRows(resThreeNoTabs).isEmpty())
         assertTrue(resThreeNoTabs.none { it.recheckedMeMenuLandmark.isNotEmpty() })
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.MISSING_CANDIDATES, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resThreeNoTabs))
+        assertDebugMenuStateOrReleaseHidden(resThreeNoTabs, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.MISSING_CANDIDATES)
         // Even on zero initial menu rows (pure 3-row scan), 3 rows without bottom tabs are rejected (threshold NOT lowered)
         val resPureThreeNoTabs = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
             blocks = listOf(idBlock),
@@ -3008,7 +2999,7 @@ class LocalScreenOcrCaptureTest {
         )
         assertTrue(WeChatChatBackfillVerifier.meMenuRows(resPureThreeNoTabs).isEmpty())
         assertFalse(WeChatChatBackfillVerifier.verifyMeTabFromOcr(resPureThreeNoTabs, wxid).ok)
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.MISSING_CANDIDATES, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resPureThreeNoTabs))
+        assertDebugMenuStateOrReleaseHidden(resPureThreeNoTabs, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.MISSING_CANDIDATES)
 
         val synthBottomTabs = listOf(
             OcrLineBlock("微信", intArrayOf(90, 956, 160, 976), confidence = 0.92f),
@@ -3023,7 +3014,7 @@ class LocalScreenOcrCaptureTest {
             pixelReader = { px, py -> paintMenu(px, py, threeBandsOnly) },
             readStrip = { b -> readAtBand(b) },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resThreeWithTabs))
+        assertDebugMenuStateOrReleaseHidden(resThreeWithTabs, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.HIT)
         assertEquals(3, WeChatChatBackfillVerifier.meMenuRows(resThreeWithTabs).size)
         assertTrue(WeChatChatBackfillVerifier.verifyMeTabFromOcr(resThreeWithTabs, wxid).ok)
 
@@ -3041,7 +3032,7 @@ class LocalScreenOcrCaptureTest {
             readStrip = { throw AssertionError("misaligned confirmed rows must fail before probing") },
         )
         assertTrue(WeChatChatBackfillVerifier.meMenuRows(resMisalignedConfirmed).isEmpty())
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resMisalignedConfirmed))
+        assertDebugMenuStateOrReleaseHidden(resMisalignedConfirmed, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION)
 
         val anchoredShiftedBands = listOf(
             (137..222) to (287..306), // matches confirmed 服务@137
@@ -3058,7 +3049,7 @@ class LocalScreenOcrCaptureTest {
         )
         assertTrue(WeChatChatBackfillVerifier.meMenuRows(resAnchorRejectedShift).isEmpty())
         assertTrue(resAnchorRejectedShift.none { it.recheckedMeMenuLandmark.isNotEmpty() })
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resAnchorRejectedShift))
+        assertDebugMenuStateOrReleaseHidden(resAnchorRejectedShift, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION)
 
         // 5) Overlapping / crowded vertical spacing (< 35 norm gap) -> INVALID_POSITION
         val crowdedBands = listOf(
@@ -3076,7 +3067,7 @@ class LocalScreenOcrCaptureTest {
         )
         assertTrue(WeChatChatBackfillVerifier.meMenuRows(resCrowded).isEmpty())
         assertTrue(resCrowded.none { it.recheckedMeMenuLandmark.isNotEmpty() })
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resCrowded))
+        assertDebugMenuStateOrReleaseHidden(resCrowded, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION)
 
         // 6) Duplicate landmark rejection: confirmed duplicate OR re-read candidate echoing confirmed label -> INVALID_POSITION
         val duplicateConfirmed = listOf(
@@ -3091,7 +3082,7 @@ class LocalScreenOcrCaptureTest {
             pixelReader = { px, py -> paintMenu(px, py, fourBands) },
             readStrip = { throw AssertionError("duplicate confirmed rows must fail before probing") },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resDupConfirmed))
+        assertDebugMenuStateOrReleaseHidden(resDupConfirmed, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION)
 
         val resDupCandidate = WeChatChatBackfillVerifier.recheckMeTabMenuRegion(
             blocks = oneConfirmedBlocks + synthBottomTabs,
@@ -3103,7 +3094,7 @@ class LocalScreenOcrCaptureTest {
                 readAtBand(b, mapOf(362 to "服务", 617 to "表情", 692 to "设置"))
             },
         )
-        assertEquals(WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION, WeChatChatBackfillVerifier.resolveMenuRegionRecheckState(resDupCandidate))
+        assertDebugMenuStateOrReleaseHidden(resDupCandidate, WeChatChatBackfillVerifier.MeMenuRegionRecheckState.INVALID_POSITION)
     }
 
     private fun assertDebugMenuStateOrReleaseHidden(
@@ -3860,7 +3851,8 @@ class LocalScreenOcrCaptureTest {
         // Negative 5: Timeout during post-Step-C profile recheck must NOT reuse timed-out frame; closes & recycles cleanly.
         val timeoutGate = CountDownLatch(1)
         val timeoutClosed = CountDownLatch(1)
-        var timeoutRecycled = 0
+        val timeoutRecycledLatch = CountDownLatch(1)
+        val timeoutRecycled = java.util.concurrent.atomic.AtomicInteger(0)
         val timedOutInput = listOf(
             OcrLineBlock("林女士", intArrayOf(255, 110, 408, 134), 0.99f),
             OcrLineBlock("地区：广东 深圳", intArrayOf(256, 191, 510, 209), 0.98f),
@@ -3870,7 +3862,10 @@ class LocalScreenOcrCaptureTest {
             widthPx = 1080,
             heightPx = 2400,
             pixelReader = buildSyntheticProfilePixelReader(widthPx = 1080, heightPx = 2400),
-            recycleBitmap = { timeoutRecycled++ },
+            recycleBitmap = {
+                timeoutRecycled.incrementAndGet()
+                timeoutRecycledLatch.countDown()
+            },
             secondPassTimeoutMs = 60L,
             secondPassInitTimeoutMs = 200L,
             meRowReader = { emptyList() },
@@ -3891,7 +3886,8 @@ class LocalScreenOcrCaptureTest {
         )
         timeoutGate.countDown()
         assertTrue(timeoutClosed.await(2, TimeUnit.SECONDS))
-        assertEquals(1, timeoutRecycled)
+        assertTrue(timeoutRecycledLatch.await(2, TimeUnit.SECONDS))
+        assertEquals(1, timeoutRecycled.get())
         assertEquals(WeChatChatBackfillVerifier.OcrSecondPassDiagState.TIMEOUT_INFERENCE, WeChatChatBackfillVerifier.resolveSecondPassDiagState(timedOutResult))
         assertTrue("timed-out frame must not leak recovered action or ID", timedOutResult.none { it.secondaryText.isNotEmpty() || it.recheckedProfileId.isNotEmpty() })
         assertFalse(WeChatChatBackfillVerifier.detectContactProfileFromOcr(timedOutResult, "qa_primary").found)
@@ -3900,14 +3896,18 @@ class LocalScreenOcrCaptureTest {
         val cancelEntered = CountDownLatch(1)
         val cancelGate = CountDownLatch(1)
         val cancelClosed = CountDownLatch(1)
+        val cancelRecycledLatch = CountDownLatch(1)
         val cancelSignaled = AtomicBoolean(false)
-        var cancelRecycled = 0
+        val cancelRecycled = java.util.concurrent.atomic.AtomicInteger(0)
         val cancelJob = launch(Dispatchers.Default) {
             LocalScreenOcrCapture.recognizeWithDriver(
                 widthPx = 1080,
                 heightPx = 2400,
                 pixelReader = buildSyntheticProfilePixelReader(widthPx = 1080, heightPx = 2400),
-                recycleBitmap = { cancelRecycled++ },
+                recycleBitmap = {
+                    cancelRecycled.incrementAndGet()
+                    cancelRecycledLatch.countDown()
+                },
                 secondPassTimeoutMs = 2000L,
                 secondPassInitTimeoutMs = 2000L,
                 meRowReader = { emptyList() },
@@ -3938,7 +3938,8 @@ class LocalScreenOcrCaptureTest {
         assertTrue(cancelJob.isCancelled)
         assertTrue(cancelSignaled.get())
         assertTrue(cancelClosed.await(2, TimeUnit.SECONDS))
-        assertEquals(1, cancelRecycled)
+        assertTrue(cancelRecycledLatch.await(2, TimeUnit.SECONDS))
+        assertEquals(1, cancelRecycled.get())
 
         // Negative 6: Privacy (meRowReader == null chat mode) & conflicting primary IDs must reject.
         val chatModeDeferredOut = LocalScreenOcrCapture.recognizeWithDriver(

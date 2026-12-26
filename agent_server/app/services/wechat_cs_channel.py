@@ -1252,6 +1252,7 @@ async def open_wechat_and_handle_clone(
     expected_wechat_id: str = "",
     expected_wechat_account_name: str = "",
     session: Any = None,
+    allow_chooser_tap: bool = True,
 ) -> dict[str, Any]:
     """Opens WeChat on the bound device via `call_rpc`, verifies slot & in-app account isolation, and unwraps `observation`."""
     async def _call_dev_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -1271,7 +1272,18 @@ async def open_wechat_and_handle_clone(
     )
     obs = unwrap_observation(snap_raw)
     obs_dict = obs if isinstance(obs, dict) else {}
-    dual_tap = find_dual_app_choice(obs_dict, clone_slot=clone_slot)
+    win_source = str(obs_dict.get("wechat_window_source") or "").strip().lower()
+    block_code = str(obs_dict.get("block_error_code") or "").strip()
+    chooser_visible = (
+        win_source == "dual_app_chooser"
+        or block_code in {"DUAL_APP_CHOOSER_ACTIVE", "DUAL_APP_CHOOSER_VISIBLE", "DUAL_WECHAT_CHOOSER_BLOCKED"}
+        or is_system_dual_app_chooser(obs_dict, clone_slot=clone_slot)
+    )
+    if chooser_visible and not allow_chooser_tap:
+        raise RuntimeError(
+            "DUAL_APP_CHOOSER_VISIBLE: 检测到系统分身选择器，禁止推断或自动点击分身选项，已中止发送"
+        )
+    dual_tap = find_dual_app_choice(obs_dict, clone_slot=clone_slot) if allow_chooser_tap else None
     if dual_tap is not None:
         tap_res = await _call_dev_rpc(
             "action.exec",
@@ -1319,13 +1331,93 @@ async def smart_open_customer_chat(
             {},
         )
 
-    home_obs = await open_wechat_and_handle_clone(
-        ws_hub,
-        dev_id,
-        clone_slot,
-        expected_wechat_id=expected_wechat_id,
-        expected_wechat_account_name=expected_wechat_account_name,
-    )
+    probe_params: dict[str, Any] = {
+        "include_tree": True,
+        "include_screenshot": False,
+        "som_overlay": False,
+        "max_nodes": 120,
+    }
+    if require_verified_stable_contact:
+        probe_params["purpose"] = "verified_send_chat"
+    probe_raw = await ws_hub.call_rpc(dev_id, "observe.snapshot", probe_params)
+    probe_unwrapped = unwrap_observation(probe_raw)
+    probe_obs = probe_unwrapped if isinstance(probe_unwrapped, dict) else {}
+    probe_win_source = str(probe_obs.get("wechat_window_source") or "").strip().lower()
+    probe_block_code = str(probe_obs.get("block_error_code") or "").strip()
+    if (
+        probe_win_source == "dual_app_chooser"
+        or probe_block_code in {"DUAL_APP_CHOOSER_ACTIVE", "DUAL_APP_CHOOSER_VISIBLE", "DUAL_WECHAT_CHOOSER_BLOCKED"}
+        or is_system_dual_app_chooser(probe_obs, clone_slot=clone_slot)
+    ):
+        return (
+            False,
+            "DUAL_APP_CHOOSER_VISIBLE",
+            "检测到系统分身应用选择器，禁止推断分身身份，已中止发送",
+            probe_obs,
+        )
+
+    probe_pkg = str(probe_obs.get("pkg") or probe_obs.get("package") or "").strip()
+    home_obs: dict[str, Any] | None = None
+    if probe_pkg == WECHAT_PACKAGE:
+        try:
+            _assert_obs_matches_bound_wechat(
+                probe_obs,
+                expected_clone_slot=clone_slot or "primary",
+                expected_wechat_id=expected_wechat_id,
+                expected_wechat_account_name=expected_wechat_account_name,
+            )
+        except RuntimeError as exc:
+            if ws_hub is not None and (
+                str(exc).startswith("IN_APP_ACCOUNT_SWITCHED:") or str(exc).startswith("CLONE_SLOT_MISMATCH:")
+            ):
+                ws_hub.clear_wechat_verifications(dev_id)
+            raise
+        if probe_obs.get("is_group") is not True:
+            probe_in_chat = inspect_chat_input_state(probe_obs)["input_count"] == 1
+            title_ok, det_title = verify_chat_title(probe_obs, customer_name, exact_only=True)
+            no_group_suffix = not re.search(r"[\(（]\d+[\)）]$", det_title or "")
+            if require_verified_stable_contact:
+                probe_verified = probe_obs.get("stable_contact_id_verified") is True
+                probe_stable_id = str(probe_obs.get("verified_stable_contact_id") or "").strip()
+                probe_has_live_session_proof = (
+                    bool(str(probe_obs.get("contact_verification_id") or "").strip())
+                    or probe_obs.get("wechat_ocr_corroborated") is True
+                )
+                if (
+                    probe_in_chat
+                    and probe_verified
+                    and probe_stable_id == clean_stable
+                    and probe_has_live_session_proof
+                    and title_ok
+                    and no_group_suffix
+                ):
+                    return True, "", "", probe_obs
+            else:
+                if probe_in_chat and title_ok and no_group_suffix:
+                    return True, "", "", probe_obs
+        if is_wechat_home_list(probe_obs):
+            home_obs = probe_obs
+
+    if home_obs is None:
+        try:
+            home_obs = await open_wechat_and_handle_clone(
+                ws_hub,
+                dev_id,
+                clone_slot,
+                expected_wechat_id=expected_wechat_id,
+                expected_wechat_account_name=expected_wechat_account_name,
+                allow_chooser_tap=False,
+            )
+        except RuntimeError as open_exc:
+            open_msg = str(open_exc)
+            if open_msg.startswith("DUAL_APP_CHOOSER_VISIBLE:") or open_msg.startswith("DUAL_WECHAT_LAUNCH_BLOCKED:"):
+                return (
+                    False,
+                    "DUAL_APP_CHOOSER_VISIBLE",
+                    "检测到系统分身应用选择器或双开启动拦截，禁止推断分身身份，已中止发送",
+                    {},
+                )
+            raise
     if require_verified_stable_contact:
         home_pkg = str(home_obs.get("pkg") or home_obs.get("package") or "").strip()
         home_verified = home_obs.get("stable_contact_id_verified") is True
@@ -2234,7 +2326,7 @@ async def execute_idempotent_outbound_send(
                                 pre_tap_raw = await ws_hub.call_rpc(
                                     dev_id,
                                     "observe.snapshot",
-                                    {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
+                                    {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120, "purpose": "verified_send_chat"},
                                 )
                                 pre_tap_obs = unwrap_observation(pre_tap_raw)
                                 pre_tap_dict = pre_tap_obs if isinstance(pre_tap_obs, dict) else {}
@@ -2365,7 +2457,7 @@ async def execute_idempotent_outbound_send(
                                                             snap_after = await ws_hub.call_rpc(
                                                                 dev_id,
                                                                 "observe.snapshot",
-                                                                {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
+                                                                {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120, "purpose": "verified_send_chat"},
                                                             )
                                                             post_obs = unwrap_observation(snap_after)
                                                         except RpcCallError:

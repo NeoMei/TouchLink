@@ -801,7 +801,18 @@ object WeChatIsolationController {
             decision.errorCode == "WECHAT_SOURCE_UNKNOWN"
         val primary = decision.allowed && decision.source == WeChatWindowSource.PRIMARY_VERIFIED
         if (!missingProof && !primary) return false
+        val pendingMeta = engine.currentPendingVerificationFlowMeta(
+            nowMs = if (input.nowMs == WeChatGuardEngine.AUTO_LOCK_WALL_CLOCK_MS) System.currentTimeMillis() else input.nowMs,
+        )
         val readable = WeChatInAppAccountDetector.hasReadableUiNodes(input.nodes)
+        // Manager verification must produce media_projection_contact_profile evidence on private-chat & profile steps
+        // (and whenever UI tree is empty); Step 1 (Me tab) may advance from readable A11y nodes when present.
+        if (pendingMeta != null && !pendingMeta.expired && pendingMeta.role == ContactVerificationRole.MANAGER) {
+            val pastMeTabStep = pendingMeta.primaryWechatId.isNotBlank() && !pendingMeta.primaryProofLost
+            if (!readable || pastMeTabStep) {
+                return true
+            }
+        }
         return !readable || (!decision.inAppAccountVerified && input.visibleWindows.size == 1)
     }
 
@@ -1800,6 +1811,9 @@ object WeChatIsolationController {
         }
         if (guardEngine.hasPendingContactVerification()) {
             return "verify_step"
+        }
+        if (contactSession?.role == ContactVerificationRole.MANAGER && !liveReceptionEngine.isActive()) {
+            return "operator_command"
         }
         return "chat"
     }

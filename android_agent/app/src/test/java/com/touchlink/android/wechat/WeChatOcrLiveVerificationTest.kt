@@ -856,7 +856,7 @@ class WeChatOcrLiveVerificationTest {
         val segmentedParsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(segmented)
         assertTrue(segmentedParsed.ok)
         assertEquals(
-            listOf("第一行内容很长需要换行 第二行仍在同一个气泡内", "绑定 AB12CD", "接管当前客户"),
+            listOf("第一行内容很长需要换行第二行仍在同一个气泡内", "绑定 AB12CD", "接管当前客户"),
             segmentedParsed.items.map { it.text },
         )
 
@@ -1364,7 +1364,7 @@ class WeChatOcrLiveVerificationTest {
         assertTrue(backfillWithBubblesAndCenteredNotices.errorReasonZh, backfillWithBubblesAndCenteredNotices.ok)
         assertEquals(
             listOf(
-                "页面显示对方已收款， 但是订单还没更新",
+                "页面显示对方已收款，但是订单还没更新",
                 "刚才是不是拍了拍我",
                 "验证码：884210，对方已收款请核实",
                 "3条新消息",
@@ -2936,5 +2936,44 @@ class WeChatOcrLiveVerificationTest {
             ownWechatId = "qa782539",
         )
         assertFalse(badLayoutShouldNotPass.found)
+    }
+
+    @Test
+    fun bottomWhiteBubbleMergingIntoPixelInputBarIsCorrectedByOcrChromeAnchor() {
+        val obs = HistoryMediaBoundaryObservation(
+            status = HistoryMediaBoundaryStatus.UNIQUE_COMPLETE,
+            candidateCount = 1,
+            frameWidthPx = 1080,
+            frameHeightPx = 2376,
+            avatarBoundsPx = intArrayOf(30, 2062, 140, 2140),
+            mediaBoundsPx = intArrayOf(170, 2062, 500, 2140),
+            avatarBoundsNorm = intArrayOf(28, 868, 130, 900),
+            mediaBoundsNorm = intArrayOf(157, 868, 463, 900),
+            hasNeutralBottomWhitespace = true,
+            bottomWhitespacePx = 120,
+            avatarInnerSamples = intArrayOf(),
+            mediaInnerSamples = intArrayOf(),
+            hasInputBarStructure = true,
+            inputBarTopPx = 2062,
+        )
+        val blocks = listOf(
+            OcrLineBlock("点点", intArrayOf(420, 68, 580, 88)),
+            OcrLineBlock("22:17", intArrayOf(460, 810, 540, 826)),
+            OcrLineBlock("绑定 U9JXY4", intArrayOf(181, 870, 427, 888), confidence = 0.75f, historyMediaBoundaryObservation = obs),
+            OcrLineBlock("|可按住转文字", intArrayOf(339, 938, 550, 955), confidence = 0.47f, secondaryText = "可按住 转文字", secondaryConfidence = 0.93f),
+        )
+        val measuredTop = WeChatChatBackfillVerifier.resolveMeasuredInputBarTopNorm(blocks)
+        assertEquals(918, measuredTop)
+        val anchor = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(blocks)
+        assertTrue(anchor.isPrivateChat)
+        assertEquals("U9JXY4", anchor.inboundPairingCode)
+
+        val normalObs = obs.copy(inputBarTopPx = 2175)
+        val normalBlocks = listOf(
+            OcrLineBlock("点点", intArrayOf(420, 68, 580, 88)),
+            OcrLineBlock("可按住 转文字", intArrayOf(340, 939, 640, 958)),
+            OcrLineBlock("x", intArrayOf(10, 10, 20, 20), historyMediaBoundaryObservation = normalObs),
+        )
+        assertEquals(915, WeChatChatBackfillVerifier.resolveMeasuredInputBarTopNorm(normalBlocks))
     }
 }

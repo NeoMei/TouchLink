@@ -67,8 +67,15 @@ class RpcDispatcher(
     @Volatile
     private var privateChatPreparer: WeChatPrivateChatPreparer? = null
 
+    @Volatile
+    private var esp32PinyinHandler: (suspend (String, JSONObject) -> JSONObject)? = null
+
     fun setPrivateChatPreparer(preparer: WeChatPrivateChatPreparer?) {
         privateChatPreparer = preparer
+    }
+
+    fun setEsp32PinyinHandler(handler: (suspend (String, JSONObject) -> JSONObject)?) {
+        esp32PinyinHandler = handler
     }
 
     fun cancelActiveWork(reason: String, onlyForTaskId: String? = null) {
@@ -125,11 +132,14 @@ class RpcDispatcher(
 
         val isSerializedExec = method == "action.exec" ||
             method == "action.batch" ||
-            method == "wechat.preparePrivateChat"
+            method == "wechat.preparePrivateChat" ||
+            method == "wechat.esp32PinyinDraft" ||
+            method == "wechat.esp32PinyinApproveSend" ||
+            method == "wechat.esp32PinyinCancel"
         if (isSerializedExec && activeExecJob?.isActive == true) {
             AgentRuntime.log("RPC", "拒绝并发 $method：已有动作正在执行")
             if (reqId != null) {
-                if (method == "wechat.preparePrivateChat") {
+                if (method == "wechat.preparePrivateChat" || method.startsWith("wechat.esp32Pinyin")) {
                     sendReply(rpcSuccess(reqId, JSONObject().put("ok", false).put("error_code", "BUSY")))
                 } else {
                     sendReply(rpcError(reqId, -32012, "BUSY: another action is already in flight"))
@@ -154,6 +164,9 @@ class RpcDispatcher(
                 "action.batch",
                 "env.reset",
                 "wechat.preparePrivateChat",
+                "wechat.esp32PinyinDraft",
+                "wechat.esp32PinyinApproveSend",
+                "wechat.esp32PinyinCancel",
             )
 
             suspend fun runHandler(): JSONObject {
@@ -169,6 +182,10 @@ class RpcDispatcher(
                     "action.batch" -> handleBatch(params)
                     "env.reset" -> handleEnvReset(params)
                     "wechat.preparePrivateChat" -> handlePreparePrivateChat(params)
+                    "wechat.esp32PinyinDraft",
+                    "wechat.esp32PinyinApproveSend",
+                    "wechat.esp32PinyinCancel",
+                    -> handleEsp32PinyinRpc(method, params)
                     else -> throw IllegalArgumentException("METHOD_NOT_FOUND:$method")
                 }
             }
@@ -361,7 +378,7 @@ class RpcDispatcher(
         purpose: String = "",
     ): JSONObject {
         val result = JSONObject().put("ok", true).put("observation", obs.envelope)
-        if (BuildConfig.DEBUG && debugEnabled && includeTree) {
+        if (debugEnabled && includeTree) {
             val rpcCount = result.optJSONObject("observation")?.optJSONArray("nodes")?.length() ?: 0
             if (purpose.trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE) {
                 val o = result.optJSONObject("observation")
@@ -377,7 +394,7 @@ class RpcDispatcher(
                 AgentRuntime.log("OBS_DIAG", diag)
             }
         }
-        if (BuildConfig.DEBUG && debugEnabled &&
+        if (debugEnabled &&
             (purpose.trim() == OBSERVE_PURPOSE_UNREAD_RECONCILE || obs.cacheRereadDiag?.purposeReconcile == true) &&
             obs.cacheRereadDiagnostic.isNotBlank()
         ) {
@@ -392,7 +409,7 @@ class RpcDispatcher(
         rpcNodeCount: Int,
         debugEnabled: Boolean = BuildConfig.DEBUG,
     ): String? {
-        if (!BuildConfig.DEBUG || !debugEnabled || !includeTree || rpcNodeCount != 0) return null
+        if (!debugEnabled || !includeTree || rpcNodeCount != 0) return null
         val envCount = obs.envelope.optJSONArray("nodes")?.length() ?: 0
         if (obs.debugDiagnostic.isNotBlank() && envCount == rpcNodeCount) {
             return obs.debugDiagnostic
@@ -501,6 +518,12 @@ class RpcDispatcher(
         val preparer = privateChatPreparer
             ?: return JSONObject().put("ok", false).put("error_code", "UNSUPPORTED")
         return preparer.prepare(params).toJson()
+    }
+
+    private suspend fun handleEsp32PinyinRpc(method: String, params: JSONObject): JSONObject {
+        val handler = esp32PinyinHandler
+            ?: return JSONObject().put("ok", false).put("error_code", "UNSUPPORTED")
+        return handler(method, params)
     }
 
     private fun rpcSuccess(id: String, result: JSONObject): JSONObject = JSONObject().apply {

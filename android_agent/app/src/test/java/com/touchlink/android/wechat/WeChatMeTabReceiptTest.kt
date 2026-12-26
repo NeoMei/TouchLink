@@ -369,8 +369,18 @@ class WeChatMeTabReceiptTest {
         assertTrue(unknownProfileDiag, unknownProfileDiag.contains("profile_detail=PROFILE_CHECK_FAILED"))
         assertFalse(unknownProfileDiag, unknownProfileDiag.contains(unknownSecret))
 
-        // BuildConfig.DEBUG & debug-only gating verification
-        assertTrue(com.touchlink.android.BuildConfig.DEBUG)
+        // BuildConfig.DEBUG & debug-only gating verification across both Debug and Release variants
+        assertEquals(
+            com.touchlink.android.BuildConfig.DEBUG,
+            com.touchlink.android.agent.ScopedCustomerVerificationCoordinator.buildScopedDiagLogLine(
+                debugBuild = com.touchlink.android.BuildConfig.DEBUG,
+                eventName = "scoped_manual_step_diag",
+                attemptStage = ContinuityProofStage.NEED_PRIVATE_CHAT,
+                resultStage = ContinuityProofStage.INVALIDATED,
+                errorCode = "CHAT_ANCHOR_INSUFFICIENT",
+                diagnosticDetail = bubbleOnlyChatDiag,
+            ) != null,
+        )
         assertEquals(
             null,
             com.touchlink.android.agent.ScopedCustomerVerificationCoordinator.buildScopedDiagLogLine(
@@ -639,5 +649,16 @@ class WeChatMeTabReceiptTest {
                 diagnosticDetail = defaultDiag,
             ))
         }
+    }
+
+    @Test
+    fun continuityStageReceiptAfterSingleAppConsentClarifiesNoReconsentNeededOnNonMeScreen() {
+        val receipt = WeChatUiGuidance.continuityStageReceipt(
+            ContinuityProofStage.NEED_PRIMARY_ME_TAB,
+            "NOT_ME_TAB_SCREEN",
+        )
+        assertEquals("单应用已授权", receipt.title)
+        assertTrue(receipt.message, receipt.message.contains("免重选"))
+        assertTrue(receipt.message, receipt.message.contains("我"))
     }
 }

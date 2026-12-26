@@ -131,7 +131,7 @@ class WeChatBaselineHistoryScrollGuardTest {
         assertTrue(live.peekAllPending().isEmpty())
         assertFalse(immediateReject.debugDiagnostic.contains("BASELINE_SET"))
         assertEquals(
-            "LIVE_DIAG phase=BASELINE result=REJECT detail=HISTORY_SCROLL_UNRETURNED",
+            if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=REJECT detail=HISTORY_SCROLL_UNRETURNED" else "",
             immediateReject.debugDiagnostic,
         )
 
@@ -191,7 +191,7 @@ class WeChatBaselineHistoryScrollGuardTest {
         )
         assertEquals(LiveReceptionStatus.ACTIVE, enabled.status)
         assertEquals(
-            "LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET",
+            if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET" else "",
             enabled.debugDiagnostic,
         )
         assertEquals(0, enabled.newlyQueuedCount)
@@ -283,7 +283,7 @@ class WeChatBaselineHistoryScrollGuardTest {
         assertEquals(0, pillRes.pendingCount)
         assertTrue(pillRes.awaitingBottomConfirm)
         assertEquals(
-            "LIVE_DIAG phase=BASELINE result=REJECT detail=NOT_AT_BOTTOM",
+            if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=REJECT detail=NOT_AT_BOTTOM" else "",
             pillRes.debugDiagnostic,
         )
 
@@ -324,7 +324,11 @@ class WeChatBaselineHistoryScrollGuardTest {
             explicitOneTimeUserConsent = true,
         )
         assertEquals(LiveReceptionStatus.ACTIVE, cleanRes.status)
-        assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", cleanRes.debugDiagnostic)
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", cleanRes.debugDiagnostic)
+        } else {
+            assertEquals("", cleanRes.debugDiagnostic)
+        }
 
         // A11y mode with scrollable node having "fwd" in canScroll -> reject.
         val a11yLive = WeChatLiveReceptionEngine()
@@ -642,6 +646,7 @@ class WeChatBaselineHistoryScrollGuardTest {
     fun controllerConfirmAndEnableAndOverlayCoordinatorProvideActionableChinesePrompt() {
         val guard = WeChatIsolationController.engine
         try {
+            guard.resetAllVerificationForManagedChange()
             guard.updateConfig(
                 WeChatIsolationConfig(
                     sameDeviceDualMode = true,

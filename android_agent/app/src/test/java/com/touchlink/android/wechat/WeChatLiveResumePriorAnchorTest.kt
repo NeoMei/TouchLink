@@ -47,6 +47,30 @@ class WeChatLiveResumePriorAnchorTest {
     )
 
     @Test
+    fun verifiedOperatorUsesSameFrameBubbleBeforeTheCommand() {
+        val engine = WeChatLiveReceptionEngine()
+        val now = 100_000L
+        val ocr = withInputBar(listOf(
+            OcrLineBlock("点点", intArrayOf(440, 65, 560, 90)),
+            OcrLineBlock("这里是经理核对通知", intArrayOf(530, 668, 810, 692),
+                bubbleId="old", hasBubbleContainerProof=true, provenBubbleSide=2),
+            OcrLineBlock("10:56", intArrayOf(460, 815, 540, 831), confidence=0.51f),
+            OcrLineBlock("接管001", intArrayOf(189,869,346,888), confidence=0.999f, bubbleId="cmd",
+                hasBubbleContainerProof=true, provenBubbleSide=1),
+        ))
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(ocr, conservativeManagerMode=true)
+        val previous = parsed.items.first { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }
+        val res = engine.resumeInterruptedOcrWithPriorTailAnchor(
+            ocrBlocks=ocr, input=input(now).copy(windowTitle="点点"), guardDecision=guard(now),
+            contactSession=session(now).copy(role=ContactVerificationRole.MANAGER,
+                stableContactId="DianDianMusic", displayTitle="点点", chatWindowTitle="点点"),
+            wsOnline=true, screenUnlocked=true, priorTailAnchorText="", nowMs=now,
+            explicitOneTimeUserConsent=true, resolvedOperatorAnchor=previous)
+        assertTrue(res.errorCode, res.errorCode.isBlank())
+        assertEquals("接管001",engine.peekAllPending().single().contentText)
+    }
+
+    @Test
     fun resumeSkipsCenteredTimeBarBetweenAnchorAndNewInbound() {
         val engine = WeChatLiveReceptionEngine()
         val nowMs = 100_000L
@@ -238,5 +262,233 @@ class WeChatLiveResumePriorAnchorTest {
         assertEquals("CHAT_CONTACT_MISMATCH", wrongHeader.errorCode)
         assertFalse(wrongHeader.contactSessionInvalidated)
         assertNull(wrongHeaderEngine.peekNextPending())
+    }
+
+    @Test
+    fun contrastRecheckCropBottomDoesNotDoubleMultilineHeight() {
+        // Two-line merged bubble block: y1=480, y2=574 must not expand to 480 + 94*2 = 668 (cropping next time bar).
+        assertEquals(574, LocalScreenOcrCapture.computeContrastRecheckCropBottomNorm(intArrayOf(189, 480, 812, 574)))
+        assertEquals(290, LocalScreenOcrCapture.computeContrastRecheckCropBottomNorm(intArrayOf(150, 230, 560, 290)))
+        assertEquals(895, LocalScreenOcrCapture.computeContrastRecheckCropBottomNorm(intArrayOf(150, 860, 560, 920)))
+    }
+
+    private fun realisticTwoLineBubbleFrame(correctionApplied: Boolean, extra: List<OcrLineBlock> = emptyList()): List<OcrLineBlock> {
+        val primary = "你站著来回转圈,是在干嘛,一晚" + "\n" + "上了，还没搞定吗？"
+        val corrected = "你站着来回转圈，是在干嘛，一晚" + "\n" + "上了，还没搞定吗？"
+        val blocks = withInputBar(
+            listOf(
+                OcrLineBlock("酷客", intArrayOf(440, 65, 560, 90), confidence = 1.0f),
+                OcrLineBlock("周三 13:56", intArrayOf(440, 180, 560, 200), confidence = 0.99f),
+                OcrLineBlock(
+                    text = if (correctionApplied) corrected else primary,
+                    boundsNorm = intArrayOf(189, 225, 812, 295),
+                    confidence = if (correctionApplied) 0.7f else 0.53f,
+                    secondaryText = corrected,
+                    secondaryConfidence = 0.981f,
+                    anchorPrimaryText = primary,
+                ),
+                OcrLineBlock("昨天 08:23", intArrayOf(440, 320, 560, 340), confidence = 0.99f),
+                OcrLineBlock(priorTail, intArrayOf(189, 365, 735, 405), confidence = 0.98f),
+            )
+        )
+        return blocks + extra
+    }
+
+    @Test
+    fun verifiedTwoLineSecondaryCorrectionKeepsStableAnchorAndQueuesOnlyNewInbound() {
+        // After contrast recheck matches the secondary result, the block becomes high-confidence and
+        // its anchor hash must equal the anchor hash when correction is not applied on another frame.
+        val correctedParsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            realisticTwoLineBubbleFrame(correctionApplied = true),
+        )
+        assertTrue(correctedParsed.ok)
+        assertFalse(correctedParsed.hasLowConfidenceInbound)
+        assertFalse(correctedParsed.hasUncertainNoticeOrBubble)
+
+        val engine = WeChatLiveReceptionEngine()
+        val nowMs = 400_000L
+        val base = engine.enableFromOcr(
+            ocrBlocks = realisticTwoLineBubbleFrame(correctionApplied = true),
+            input = input(nowMs),
+            guardDecision = guard(nowMs),
+            contactSession = session(nowMs),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = nowMs,
+            explicitOneTimeUserConsent = true,
+        )
+        assertTrue(base.messageZh, base.errorCode.isBlank())
+        assertEquals(LiveReceptionStatus.ACTIVE, base.status)
+        assertEquals(0, base.newlyQueuedCount)
+
+        val withNew = realisticTwoLineBubbleFrame(
+            correctionApplied = true,
+            extra = listOf(OcrLineBlock(kukeNewMessage, intArrayOf(189, 430, 650, 470), confidence = 0.99f)),
+        )
+        val step = engine.stepFromOcr(
+            ocrBlocks = withNew,
+            input = input(nowMs + 2_000L),
+            guardDecision = guard(nowMs + 2_000L),
+            contactSession = session(nowMs + 2_000L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = nowMs + 2_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertTrue(step.messageZh, step.errorCode.isBlank())
+        assertEquals(LiveReceptionStatus.ACTIVE, step.status)
+        assertEquals(1, step.newlyQueuedCount)
+        assertEquals(kukeNewMessage, engine.peekNextPending()?.contentText)
+
+        val repeat = engine.stepFromOcr(
+            ocrBlocks = withNew,
+            input = input(nowMs + 3_000L),
+            guardDecision = guard(nowMs + 3_000L),
+            contactSession = session(nowMs + 3_000L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = nowMs + 3_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals(0, repeat.newlyQueuedCount)
+    }
+
+    @Test
+    fun orthographicVariantCorroborationAcceptsHighConfidenceSecondaryVariantOnly() {
+        val good = OcrLineBlock(
+            text = "你站著来回转圈,是在干嘛,一晚",
+            boundsNorm = intArrayOf(189, 225, 812, 260),
+            confidence = 0.534f,
+            secondaryText = "你站着来回转圈，是在干嘛，一晚",
+            secondaryConfidence = 0.981f,
+        )
+        assertTrue(WeChatChatBackfillVerifier.hasOrthographicVariantCorroboration(good))
+        assertTrue(WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(good))
+        assertFalse(LocalScreenOcrCapture.shouldRunContrastConflictMlKitRecheck(good))
+
+        // Homophone typo (清 vs 请 / 间 vs 问) must never be treated as orthographic variant.
+        assertFalse(
+            WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(
+                good.copy(
+                    text = "清间有现货吗现在可以发货吗",
+                    secondaryText = "请问有现货吗现在可以发货吗",
+                    secondaryConfidence = 0.999f,
+                ),
+            ),
+        )
+        // Secondary pass must be >= 0.96.
+        assertFalse(
+            WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(good.copy(secondaryConfidence = 0.94f)),
+        )
+        // More than one differing character must be rejected.
+        assertFalse(
+            WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(
+                good.copy(text = "你站著来回转圈,是在干麻,一晚"),
+            ),
+        )
+        // Short strings (<8 CJK) must be rejected.
+        assertFalse(
+            WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(
+                good.copy(
+                    text = "你站著在这",
+                    secondaryText = "你站着在这",
+                    boundsNorm = intArrayOf(189, 225, 420, 260),
+                ),
+            ),
+        )
+        // WeChat ID labels never bypass strict matching.
+        assertFalse(
+            WeChatChatBackfillVerifier.hasCorroboratedTextConfidence(
+                good.copy(text = "微信号著quukk2026x", secondaryText = "微信号着quukk2026x"),
+            ),
+        )
+    }
+
+    @Test
+    fun twoSeparatePhysicalLinesWithOrthographicVariantEnableLiveBaseline() {
+        fun frame(extra: List<OcrLineBlock> = emptyList()) = withInputBar(
+            listOf(
+                OcrLineBlock("酷客", intArrayOf(440, 65, 560, 90), confidence = 1.0f),
+                OcrLineBlock("昨天 08:23", intArrayOf(440, 180, 560, 200), confidence = 0.99f),
+                OcrLineBlock(
+                    text = "你站著来回转圈,是在干嘛,一晚",
+                    boundsNorm = intArrayOf(189, 225, 812, 260),
+                    confidence = 0.534f,
+                    secondaryText = "你站着来回转圈，是在干嘛，一晚",
+                    secondaryConfidence = 0.981f,
+                ),
+                OcrLineBlock(
+                    text = "上了,还没搞定吗?",
+                    boundsNorm = intArrayOf(189, 263, 560, 298),
+                    confidence = 0.99f,
+                ),
+            ) + extra,
+        )
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(frame())
+        assertTrue(parsed.ok)
+        assertFalse(parsed.hasLowConfidenceInbound)
+
+        val engine = WeChatLiveReceptionEngine()
+        val nowMs = 500_000L
+        val base = engine.enableFromOcr(
+            ocrBlocks = frame(),
+            input = input(nowMs),
+            guardDecision = guard(nowMs),
+            contactSession = session(nowMs),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = nowMs,
+            explicitOneTimeUserConsent = true,
+        )
+        assertTrue(base.messageZh, base.errorCode.isBlank())
+        assertEquals(LiveReceptionStatus.ACTIVE, base.status)
+
+        val step = engine.stepFromOcr(
+            ocrBlocks = frame(listOf(OcrLineBlock(kukeNewMessage, intArrayOf(189, 330, 650, 370), confidence = 0.99f))),
+            input = input(nowMs + 2_000L),
+            guardDecision = guard(nowMs + 2_000L),
+            contactSession = session(nowMs + 2_000L),
+            wsOnline = true,
+            screenUnlocked = true,
+            nowMs = nowMs + 2_000L,
+            explicitOneTimeUserConsent = true,
+        )
+        assertTrue(step.messageZh, step.errorCode.isBlank())
+        assertEquals(LiveReceptionStatus.ACTIVE, step.status)
+        assertEquals(1, step.newlyQueuedCount)
+        assertEquals(kukeNewMessage, engine.peekNextPending()?.contentText)
+    }
+
+    @Test
+    fun contrastMatchCanonicalizesCjkAdjacentDashToYiForInkStroke() {
+        assertEquals(
+            WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationLine("你站着来回转圈，是在干嘛，一晚"),
+            LocalScreenOcrCapture.canonicalizeForContrastMatch("你站着来回转圈,是在干嘛,-晚"),
+        )
+        assertEquals("转圈一是在干嘛一晚了", LocalScreenOcrCapture.canonicalizeForContrastMatch("转圈-是在干嘛-晚了"))
+        assertEquals(
+            LocalScreenOcrCapture.canonicalizeForContrastMatch("你站着来回转圈，是在干嘛，一晚"),
+            LocalScreenOcrCapture.canonicalizeForContrastMatch("你站著来回转圈,是在干嘛,一晚"),
+        )
+        // Pure ASCII codes without adjacent CJK keep '-' intact.
+        assertEquals("货号A-1", LocalScreenOcrCapture.canonicalizeForContrastMatch("货号A-1"))
+    }
+
+    @Test
+    fun crossEngineSingleCharConfirmationRequiresRepeatedAgreementAndHighSecondaryConfidence() {
+        val sec = LocalScreenOcrCapture.canonicalizeForContrastMatch("你好请问蓝色衬衣还有货吗?")!!
+        val mlkit = LocalScreenOcrCapture.canonicalizeForContrastMatch("你好请问蓝色村衣还有货吗?")!!
+        assertTrue(LocalScreenOcrCapture.isCrossEngineSingleCharConfirmed(listOf(mlkit, mlkit, mlkit), sec, 0.991f))
+        // Single isolated ML Kit sample only -> reject.
+        assertFalse(LocalScreenOcrCapture.isCrossEngineSingleCharConfirmed(listOf(mlkit, "其他不同结果文字甲乙丙丁戊"), sec, 0.991f))
+        // Low secondary confidence -> reject.
+        assertFalse(LocalScreenOcrCapture.isCrossEngineSingleCharConfirmed(listOf(mlkit, mlkit), sec, 0.97f))
+        // Punctuation difference must never pass.
+        val mlkitPunct = LocalScreenOcrCapture.canonicalizeForContrastMatch("你好请问蓝色衬衣还有货吗!")!!
+        assertFalse(LocalScreenOcrCapture.isCrossEngineSingleCharConfirmed(listOf(mlkitPunct, mlkitPunct), sec, 0.99f))
+        // Short line (<12 chars) -> reject.
+        val shortSec = LocalScreenOcrCapture.canonicalizeForContrastMatch("请问有货吗?")!!
+        val shortMl = LocalScreenOcrCapture.canonicalizeForContrastMatch("清问有货吗?")!!
+        assertFalse(LocalScreenOcrCapture.isCrossEngineSingleCharConfirmed(listOf(shortMl, shortMl), shortSec, 0.99f))
     }
 }

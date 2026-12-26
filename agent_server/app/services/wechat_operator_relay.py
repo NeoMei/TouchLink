@@ -50,11 +50,15 @@ from app.services.wechat_cs_engine import (
 from app.services.wechat_ui_locator import (
     device_exec_lock,
     inspect_chat_input_state,
+    is_system_dual_app_chooser,
     unwrap_observation,
     verify_chat_title,
     verify_message_displayed_in_chat,
 )
 from app.services.wechat_verified_chat_prepare import (
+    _is_primary_sub_ready,
+    _is_simulated_device,
+    device_has_verified_chat_prepare_capability,
     prepare_verified_private_chat,
     should_prepare_operator_chat,
     verify_hub_contact_credential,
@@ -178,6 +182,12 @@ def parse_pairing_code(text: str) -> str | None:
     return m.group(1).strip().upper() if m else None
 
 
+def _pairing_timestamp(dt: datetime | None) -> str | None:
+    # Keep SQLite UTC timestamps unambiguous for Date.parse in both clients.
+    value = _as_utc(dt)
+    return value.astimezone(timezone.utc).isoformat() if value is not None else None
+
+
 def serialize_operator_pairing(row: WeChatCsOperatorPairing) -> dict[str, Any]:
     return {
         "id": row.id,
@@ -198,11 +208,11 @@ def serialize_operator_pairing(row: WeChatCsOperatorPairing) -> dict[str, Any]:
         "verification_gap": row.verification_gap,
         "test_notice_id": row.test_notice_id,
         "test_notice_status": row.test_notice_status,
-        "expires_at": row.expires_at.isoformat() if row.expires_at else None,
-        "verified_at": row.verified_at.isoformat() if row.verified_at else None,
-        "confirmed_at": row.confirmed_at.isoformat() if row.confirmed_at else None,
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+        "expires_at": _pairing_timestamp(row.expires_at),
+        "verified_at": _pairing_timestamp(row.verified_at),
+        "confirmed_at": _pairing_timestamp(row.confirmed_at),
+        "created_at": _pairing_timestamp(row.created_at),
+        "updated_at": _pairing_timestamp(row.updated_at),
     }
 
 
@@ -2077,24 +2087,35 @@ async def send_restricted_operator_notice(
 
         existing = (
             await session.execute(
-                select(WeChatCsOperatorMessage).where(
+                select(WeChatCsOperatorMessage)
+                .where(
                     WeChatCsOperatorMessage.subscription_id == sub.id,
                     WeChatCsOperatorMessage.direction == "outbound",
                     WeChatCsOperatorMessage.source_msg_id == clean_req_id,
-                ).limit(1)
+                )
+                .order_by(WeChatCsOperatorMessage.created_at.desc())
+                .limit(1)
             )
         ).scalar_one_or_none()
+        upgrade_recorded_msg_id = ""
         if existing is not None:
-            return {
-                "ok": existing.delivery_status in ("recorded", "ui_displayed"),
-                "idempotent_replay": True,
-                "id": existing.id,
-                "handle_code": (existing.handle_code or "").strip(),
-                "text": existing.content_text,
-                "delivery_status": existing.delivery_status,
-                "error_code": str((existing.meta_json or {}).get("error_code") or ""),
-                "needs_review": existing.delivery_status == "needs_review",
-            }
+            if existing.delivery_status in ("ui_displayed", "unknown", "needs_review", "pending_delivery") or (
+                existing.delivery_status == "recorded" and not deliver_to_device
+            ):
+                return {
+                    "ok": existing.delivery_status in ("recorded", "ui_displayed"),
+                    "idempotent_replay": True,
+                    "id": existing.id,
+                    "handle_code": (existing.handle_code or "").strip(),
+                    "text": existing.content_text,
+                    "delivery_status": existing.delivery_status,
+                    "delivered_to_wechat_ui": existing.delivery_status == "ui_displayed",
+                    "retry_allowed": existing.delivery_status in ("recorded", "failed"),
+                    "error_code": str((existing.meta_json or {}).get("error_code") or ""),
+                    "needs_review": existing.delivery_status == "needs_review",
+                }
+            if existing.delivery_status == "recorded" and deliver_to_device:
+                upgrade_recorded_msg_id = existing.id
 
         if kind == "binding_test_notice":
             if not deliver_to_device:
@@ -2158,6 +2179,7 @@ async def send_restricted_operator_notice(
         expected_device_id=(sub.bound_device_id or "").strip(),
         allow_device_verified_pairing=(kind == "binding_test_notice"),
         reject_cancelled_pending=(kind in ("handoff_notice", "customer_followup") and bool(clean_hc)),
+        upgrade_recorded_msg_id=upgrade_recorded_msg_id,
     )
     if pairing_id:
         async with db.session_factory() as session:
@@ -2176,7 +2198,7 @@ async def send_restricted_operator_notice(
                 await session.commit()
     return {
         "ok": receipt["delivery_status"] in ("recorded", "ui_displayed"),
-        "idempotent_replay": False,
+        "idempotent_replay": bool(receipt.get("idempotent_replay", False)),
         **receipt,
     }
 
@@ -2313,6 +2335,140 @@ async def confirm_operator_pairing(
     sub.updated_at = now
     await session.flush()
     return row, updated, invalidated
+
+
+def _active_pairing_contact_proofs(
+    ws_hub,
+    device_id: str,
+    *,
+    subscription_id: str,
+    binding_version: int,
+    verified_wechat_id: str,
+    stable_contact_id: str,
+    contact_display_name: str,
+) -> set[str]:
+    sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
+    if sess is None or not getattr(sess, "registered", False) or getattr(sess, "closed", False):
+        return set()
+    now_utc = utcnow()
+    out: set[str] = set()
+    for item in (getattr(sess, "wechat_contact_verifications", None) or {}).values():
+        exp_at = _as_utc(item.get("expires_at")) if isinstance(item.get("expires_at"), datetime) else None
+        if (
+            item.get("ws_session_id") == getattr(sess, "ws_session_id", "")
+            and item.get("device_id") == device_id
+            and item.get("subscription_id") == subscription_id
+            and int(item.get("binding_version") or 0) == int(binding_version)
+            and item.get("verified_wechat_id") == verified_wechat_id
+            and item.get("wechat_clone_slot") == "primary"
+            and item.get("live_role") == "operator"
+            and item.get("stable_contact_id") == stable_contact_id
+            and item.get("contact_display_name") == contact_display_name
+            and exp_at is not None
+            and exp_at > now_utc
+        ):
+            proof = str(item.get("source_proof") or "").strip()
+            if proof:
+                out.add(proof)
+    return out
+
+
+async def resolve_pairing_test_notice_mode(
+    db,
+    ws_hub,
+    *,
+    sub_id: str,
+    device_id: str,
+    pairing_id: str,
+) -> str:
+    """Resolve open-chat strategy for an in-progress pairing `binding_test_notice`:
+    - `'prepare'`: active OCR (`media_projection_contact_profile`) pairing session on a
+      prepare-capable device (reuses verified OCR window via `prepareFromVerifiedOcrSession`
+      without re-emitting `WECHAT_CONTACT_VERIFIED` or calling `open_app`).
+    - `'legacy_open'`: simulated pairing, active `a11y_contact_profile` pairing, or legacy
+      non-prepare a11y device (Android `WeChatPrivateChatPreparer` only supports pre-bound
+      session reuse for `media_projection_contact_profile`).
+    - `'fail_closed'`: OCR pairing without prepare capability, or prepare-capable device
+      whose pairing contact verification session expired/disconnected (never falls back to
+      `open_app`).
+    """
+    clean_pairing = (pairing_id or "").strip()
+    if not sub_id or not device_id or not clean_pairing:
+        return "fail_closed"
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        if not _is_primary_sub_ready(sub, device_id):
+            return "fail_closed"
+        dev = await session.get(Device, device_id)
+        pairing = await session.get(WeChatCsOperatorPairing, clean_pairing)
+        if pairing is None or pairing.subscription_id != sub.id or pairing.status != "device_verified":
+            return "fail_closed"
+        p_exp = _as_utc(pairing.expires_at)
+        if p_exp is None or p_exp <= utcnow():
+            return "fail_closed"
+        bv = int(sub.binding_version or 1)
+        cfg = get_operator_relay_config(sub)
+        if not bool(cfg.get("enabled")):
+            return "fail_closed"
+        rbv = int(cfg.get("relay_binding_version") or 1)
+        if int(pairing.binding_version or 1) != bv or int(getattr(pairing, "relay_binding_version", 1) or 1) != rbv:
+            return "fail_closed"
+        if (pairing.observed_device_id or "").strip() != device_id or (pairing.observed_clone_slot or "").strip() != "primary":
+            return "fail_closed"
+
+        id_conf = (pairing.observed_identity_confidence or "").strip()
+        if id_conf == "simulated" or _is_simulated_device(dev, ws_hub, device_id):
+            return "legacy_open" if bool(cfg.get("allow_simulated_identity")) else "fail_closed"
+        if id_conf != "verified_device":
+            return "fail_closed"
+
+        sub_wxid = (sub.wechat_id or "").strip()
+        obs_wxid = (pairing.observed_sender_wechat_id or "").strip()
+        op_stable = (pairing.observed_stable_contact_key or "").strip()
+        if not obs_wxid or not op_stable or obs_wxid != op_stable:
+            return "fail_closed"
+        if not is_valid_wechat_id(op_stable) or op_stable == sub_wxid:
+            return "fail_closed"
+
+        sender_name = (pairing.observed_sender_name or "").strip()
+        if not sender_name or re.search(r"[\(（]\d+[\)）]$", sender_name):
+            return "fail_closed"
+
+        has_prepare_cap = device_has_verified_chat_prepare_capability(dev, ws_hub, device_id)
+        proofs = _active_pairing_contact_proofs(
+            ws_hub,
+            device_id,
+            subscription_id=sub.id,
+            binding_version=bv,
+            verified_wechat_id=sub_wxid,
+            stable_contact_id=op_stable,
+            contact_display_name=sender_name,
+        )
+        if "media_projection_contact_profile" in proofs:
+            return "prepare" if has_prepare_cap else "fail_closed"
+        if "a11y_contact_profile" in proofs:
+            return "legacy_open"
+        return "fail_closed" if has_prepare_cap else "legacy_open"
+
+
+async def should_prepare_pairing_test_notice_chat(
+    db,
+    ws_hub,
+    *,
+    sub_id: str,
+    device_id: str,
+    pairing_id: str,
+) -> bool:
+    return (
+        await resolve_pairing_test_notice_mode(
+            db,
+            ws_hub,
+            sub_id=sub_id,
+            device_id=device_id,
+            pairing_id=pairing_id,
+        )
+        == "prepare"
+    )
 
 
 async def _check_operator_receipt_guard(
@@ -2490,6 +2646,16 @@ def _verify_operator_pre_tap_snapshot(
     contact_verification_id: str = "",
     expected_ws_session_id: str = "",
 ) -> str:
+    if not isinstance(pre_tap_dict, dict):
+        return "PRE_SEND_TARGET_MISMATCH"
+    pre_win_source = str(pre_tap_dict.get("wechat_window_source") or "").strip().lower()
+    pre_block_code = str(pre_tap_dict.get("block_error_code") or "").strip()
+    if (
+        pre_win_source == "dual_app_chooser"
+        or pre_block_code in {"DUAL_APP_CHOOSER_ACTIVE", "DUAL_APP_CHOOSER_VISIBLE", "DUAL_WECHAT_CHOOSER_BLOCKED"}
+        or is_system_dual_app_chooser(pre_tap_dict, clone_slot=clone_slot or "primary")
+    ):
+        return "DUAL_APP_CHOOSER_VISIBLE"
     if not pre_tap_dict or not isinstance(pre_tap_dict.get("nodes"), list) or not pre_tap_dict.get("nodes"):
         return "PRE_SEND_TARGET_MISMATCH"
     if used_verified_prepare:
@@ -2581,6 +2747,8 @@ def _serialize_idempotent_receipt(existing: WeChatCsOperatorMessage) -> dict[str
         "handle_code": (existing.handle_code or "").strip(),
         "text": existing.content_text,
         "delivery_status": existing.delivery_status,
+        "delivered_to_wechat_ui": existing.delivery_status == "ui_displayed",
+        "retry_allowed": existing.delivery_status in ("recorded", "failed"),
         "error_code": str((existing.meta_json or {}).get("error_code") or ""),
         "needs_review": existing.delivery_status == "needs_review",
         "idempotent_replay": True,
@@ -2626,6 +2794,7 @@ async def send_operator_receipt(
     expected_device_id: str = "",
     allow_device_verified_pairing: bool = False,
     reject_cancelled_pending: bool = False,
+    upgrade_recorded_msg_id: str = "",
 ) -> dict[str, Any]:
     """
     Records an internal system receipt / forwarded customer notice addressed to the bound
@@ -2648,7 +2817,12 @@ async def send_operator_receipt(
                     sub_id=sub.id,
                     source_msg_id=clean_src,
                 )
-                if existing is not None:
+                if existing is not None and not (
+                    upgrade_recorded_msg_id
+                    and deliver_to_device
+                    and existing.id == upgrade_recorded_msg_id
+                    and existing.delivery_status == "recorded"
+                ):
                     return _serialize_idempotent_receipt(existing)
 
         delivery_status = "recorded"
@@ -2737,8 +2911,17 @@ async def send_operator_receipt(
                                 sub_id=sub.id,
                                 source_msg_id=clean_src,
                             )
+                            upgrading_existing: WeChatCsOperatorMessage | None = None
                             if existing_locked is not None:
-                                return _serialize_idempotent_receipt(existing_locked)
+                                if (
+                                    upgrade_recorded_msg_id
+                                    and deliver_to_device
+                                    and existing_locked.id == upgrade_recorded_msg_id
+                                    and existing_locked.delivery_status == "recorded"
+                                ):
+                                    upgrading_existing = existing_locked
+                                else:
+                                    return _serialize_idempotent_receipt(existing_locked)
                             pre_open_err, pre_open_ctx = await _check_operator_receipt_guard(
                                 session,
                                 ws_hub,
@@ -2761,6 +2944,8 @@ async def send_operator_receipt(
                                 delivery_status = "failed"
                                 error_code = pre_open_err
                                 op_outcome_verified = True
+                                if upgrading_existing is not None:
+                                    reserved_msg_id = upgrading_existing.id
                             else:
                                 op_chat_name = pre_open_ctx["op_chat_name"]
                                 op_stable_id = pre_open_ctx["op_stable_id"]
@@ -2768,38 +2953,69 @@ async def send_operator_receipt(
                                 clone_slot = pre_open_ctx["clone_slot"]
                                 exp_wxid = pre_open_ctx["exp_wxid"]
                                 exp_wxname = pre_open_ctx["exp_wxname"]
-                                reserved_msg = WeChatCsOperatorMessage(
-                                    subscription_id=sub.id,
-                                    user_id=sub.user_id,
-                                    direction="outbound",
-                                    operator_id=operator_id,
-                                    handle_code=clean_handle,
-                                    source_msg_id=clean_src,
-                                    message_digest=digest,
-                                    content_text=redacted,
-                                    delivery_status="pending_delivery",
-                                    meta_json={
+                                if upgrading_existing is not None:
+                                    upgrading_existing.delivery_status = "pending_delivery"
+                                    upgrading_existing.content_text = redacted
+                                    upgrading_existing.message_digest = digest
+                                    upgrading_existing.meta_json = {
+                                        **dict(upgrading_existing.meta_json or {}),
                                         "error_code": "",
                                         "deliver_to_device": True,
                                         "reserved_before_rpc": True,
+                                        "upgraded_from_recorded": True,
                                         "binding_version": int(pre_open_ctx["binding_version"]),
                                         "relay_binding_version": int(pre_open_ctx["relay_binding_version"]),
-                                    },
-                                )
-                                session.add(reserved_msg)
-                                await session.commit()
-                                reserved_msg_id = reserved_msg.id
+                                    }
+                                    await session.commit()
+                                    reserved_msg_id = upgrading_existing.id
+                                else:
+                                    reserved_msg = WeChatCsOperatorMessage(
+                                        subscription_id=sub.id,
+                                        user_id=sub.user_id,
+                                        direction="outbound",
+                                        operator_id=operator_id,
+                                        handle_code=clean_handle,
+                                        source_msg_id=clean_src,
+                                        message_digest=digest,
+                                        content_text=redacted,
+                                        delivery_status="pending_delivery",
+                                        meta_json={
+                                            "error_code": "",
+                                            "deliver_to_device": True,
+                                            "reserved_before_rpc": True,
+                                            "binding_version": int(pre_open_ctx["binding_version"]),
+                                            "relay_binding_version": int(pre_open_ctx["relay_binding_version"]),
+                                        },
+                                    )
+                                    session.add(reserved_msg)
+                                    await session.commit()
+                                    reserved_msg_id = reserved_msg.id
 
                         if not pre_open_err:
                             used_verified_prepare = False
                             prep_meta: dict[str, Any] = {}
                             prep_ws_session_id = ""
-                            if not allow_device_verified_pairing and await should_prepare_operator_chat(
-                                db,
-                                ws_hub,
-                                sub_id=sub.id,
-                                device_id=dev_id,
-                                allow_device_verified_pairing=allow_device_verified_pairing,
+                            pairing_prepare_mode = (
+                                await resolve_pairing_test_notice_mode(
+                                    db,
+                                    ws_hub,
+                                    sub_id=sub.id,
+                                    device_id=dev_id,
+                                    pairing_id=eff_expected_pairing_id,
+                                )
+                                if (allow_device_verified_pairing and eff_expected_pairing_id)
+                                else ""
+                            )
+                            use_pairing_prepare = pairing_prepare_mode == "prepare"
+                            if use_pairing_prepare or (
+                                not allow_device_verified_pairing
+                                and await should_prepare_operator_chat(
+                                    db,
+                                    ws_hub,
+                                    sub_id=sub.id,
+                                    device_id=dev_id,
+                                    allow_device_verified_pairing=allow_device_verified_pairing,
+                                )
                             ):
                                 used_verified_prepare = True
                                 ok_open, open_code, _, chat_obs = await prepare_verified_private_chat(
@@ -2816,6 +3032,18 @@ async def send_operator_receipt(
                                 )
                                 cur_sess = ws_hub.get_session(dev_id) if ws_hub is not None else None
                                 prep_ws_session_id = getattr(cur_sess, "ws_session_id", "") if cur_sess is not None else ""
+                            elif allow_device_verified_pairing and pairing_prepare_mode != "legacy_open":
+                                logger.warning(
+                                    "binding_test_notice controlled prepare ineligible; failing closed device=%s sub=%s pairing=%s",
+                                    dev_id,
+                                    sub.id,
+                                    eff_expected_pairing_id,
+                                )
+                                ok_open, open_code, chat_obs = (
+                                    False,
+                                    "PAIRING_PREPARE_INELIGIBLE",
+                                    {},
+                                )
                             else:
                                 ok_open, open_code, _, chat_obs = await smart_open_customer_chat(
                                     ws_hub,
@@ -2893,7 +3121,17 @@ async def send_operator_receipt(
                                                 pre_tap_raw = await ws_hub.call_rpc(
                                                     dev_id,
                                                     "observe.snapshot",
-                                                    {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
+                                                    {
+                                                        "include_tree": True,
+                                                        "include_screenshot": False,
+                                                        "som_overlay": False,
+                                                        "max_nodes": 120,
+                                                        **(
+                                                            {"purpose": "verified_send_chat"}
+                                                            if (used_verified_prepare or require_verified_op)
+                                                            else {}
+                                                        ),
+                                                    },
                                                 )
                                                 pre_tap_obs = unwrap_observation(pre_tap_raw)
                                                 pre_tap_dict = pre_tap_obs if isinstance(pre_tap_obs, dict) else {}
@@ -2975,6 +3213,11 @@ async def send_operator_receipt(
                                                                             "fallback": "esp32",
                                                                             "humanize": "stealth",
                                                                             "return_observe": True,
+                                                                            **(
+                                                                                {"purpose": "verified_send_chat"}
+                                                                                if (used_verified_prepare or require_verified_op)
+                                                                                else {}
+                                                                            ),
                                                                         },
                                                                     )
                                                                 except RpcCallError:
@@ -2986,6 +3229,25 @@ async def send_operator_receipt(
                                                                         error_code = str(tap_res.get("error_code") or "OP_RECEIPT_TAP_FAILED")
                                                                     else:
                                                                         post_obs = unwrap_observation(tap_res)
+                                                                        if (used_verified_prepare or require_verified_op) and (
+                                                                            not isinstance(post_obs, dict)
+                                                                            or not (post_obs.get("nodes") or [])
+                                                                        ):
+                                                                            try:
+                                                                                snap_after = await ws_hub.call_rpc(
+                                                                                    dev_id,
+                                                                                    "observe.snapshot",
+                                                                                    {
+                                                                                        "include_tree": True,
+                                                                                        "include_screenshot": False,
+                                                                                        "som_overlay": False,
+                                                                                        "max_nodes": 120,
+                                                                                        "purpose": "verified_send_chat",
+                                                                                    },
+                                                                                )
+                                                                                post_obs = unwrap_observation(snap_after)
+                                                                            except RpcCallError:
+                                                                                post_obs = {}
                                                                         verdict, _ = verify_message_displayed_in_chat(
                                                                             post_obs if isinstance(post_obs, dict) else {}, redacted
                                                                         )
@@ -3068,6 +3330,8 @@ async def send_operator_receipt(
                     "handle_code": clean_handle,
                     "text": redacted,
                     "delivery_status": delivery_status,
+                    "delivered_to_wechat_ui": delivery_status == "ui_displayed",
+                    "retry_allowed": delivery_status in ("recorded", "failed"),
                     "error_code": error_code,
                     "needs_review": delivery_status == "needs_review",
                     "idempotent_replay": False,
@@ -3115,6 +3379,8 @@ async def send_operator_receipt(
                     "handle_code": clean_handle,
                     "text": redacted,
                     "delivery_status": delivery_status,
+                    "delivered_to_wechat_ui": delivery_status == "ui_displayed",
+                    "retry_allowed": delivery_status in ("recorded", "failed"),
                     "error_code": error_code,
                     "needs_review": delivery_status == "needs_review",
                     "idempotent_replay": False,
@@ -3140,6 +3406,8 @@ async def send_operator_receipt(
                 "handle_code": clean_handle,
                 "text": redacted,
                 "delivery_status": delivery_status,
+                "delivered_to_wechat_ui": delivery_status == "ui_displayed",
+                "retry_allowed": delivery_status in ("recorded", "failed"),
                 "error_code": error_code,
                 "needs_review": delivery_status == "needs_review",
                 "idempotent_replay": False,
@@ -4128,6 +4396,74 @@ async def handle_operator_message_event(
                         "takeover_version": exp_tv,
                     }
 
+    async def _persist_command_receipt_outcome(
+        *,
+        target_sub_id: str,
+        cmd_id: str,
+        command_kind: str,
+        business_status: str,
+        receipt_handle_code: str,
+        customer_id: str,
+        customer_name: str,
+        operator_id_val: str,
+        operator_wechat_id_val: str,
+        binding_ver: int,
+        relay_binding_ver: int,
+        takeover_ver: int,
+        outbound_id_val: str,
+        receipt_payload: dict[str, Any],
+        idempotent_takeover: bool = False,
+    ) -> dict[str, Any] | None:
+        r_status = str(receipt_payload.get("delivery_status") or "")
+        r_err = str(receipt_payload.get("error_code") or "")
+        r_id = str(receipt_payload.get("id") or "")
+        r_ui = bool(receipt_payload.get("delivered_to_wechat_ui", r_status == "ui_displayed"))
+        r_retry = bool(receipt_payload.get("retry_allowed", r_status in ("recorded", "failed")))
+        updated_cmd_dict: dict[str, Any] | None = None
+        async with _locked_subscription_session(db, target_sub_id) as (r_session, r_sub):
+            if cmd_id:
+                cmd_obj = await r_session.get(WeChatCsOperatorCommand, cmd_id)
+                if cmd_obj is not None:
+                    cmd_obj.meta_json = {
+                        **dict(cmd_obj.meta_json or {}),
+                        "business_status": business_status,
+                        "receipt_id": r_id,
+                        "receipt_delivery_status": r_status,
+                        "receipt_error_code": r_err,
+                        "receipt_delivered_to_ui": r_ui,
+                    }
+                    updated_cmd_dict = serialize_operator_command(cmd_obj)
+            if r_sub is not None and command_kind in ("takeover", "history", "reply", "release") and receipt_handle_code:
+                await append_channel_event(
+                    r_session,
+                    sub=r_sub,
+                    event_type="operator_relay_status",
+                    customer_name=customer_name,
+                    customer_id=customer_id,
+                    direction="system",
+                    content_text=f"经理{command_kind}指令回执状态：{r_status}",
+                    meta_json={
+                        "action": "receipt_status",
+                        "command_kind": command_kind,
+                        "business_status": business_status,
+                        "handle_code": receipt_handle_code,
+                        "operator_id": operator_id_val,
+                        "operator_wechat_id": operator_wechat_id_val,
+                        "binding_version": binding_ver,
+                        "relay_binding_version": relay_binding_ver,
+                        "takeover_version": takeover_ver,
+                        "outbound_id": outbound_id_val,
+                        "receipt_id": r_id,
+                        "receipt_delivery_status": r_status,
+                        "receipt_error_code": r_err,
+                        "delivered_to_wechat_ui": r_ui,
+                        "retry_allowed": r_retry,
+                        "idempotent_takeover": idempotent_takeover,
+                    },
+                )
+            await r_session.commit()
+        return updated_cmd_dict
+
     if post_commit_result is not None:
         if ack_callback is not None:
             await ack_callback(post_commit_result)
@@ -4137,8 +4473,34 @@ async def handle_operator_message_event(
             ws_hub,
             **post_commit_receipt_kwargs,
         )
+        cmd_dict = post_commit_result.get("command") if isinstance(post_commit_result.get("command"), dict) else {}
+        cmd_kind_val = str(post_commit_result.get("command_kind") or "")
+        biz_status_val = str(post_commit_result.get("status") or "")
+        cmd_meta_dict = cmd_dict.get("meta") if isinstance(cmd_dict.get("meta"), dict) else {}
+        updated_cmd = await _persist_command_receipt_outcome(
+            target_sub_id=sub_id,
+            cmd_id=str(cmd_dict.get("id") or ""),
+            command_kind=cmd_kind_val,
+            business_status=biz_status_val,
+            receipt_handle_code=str(post_commit_receipt_kwargs.get("handle_code") or ""),
+            customer_id=str(cmd_dict.get("customer_id") or ""),
+            customer_name=str(cmd_dict.get("customer_name") or ""),
+            operator_id_val=str(post_commit_receipt_kwargs.get("operator_id") or ""),
+            operator_wechat_id_val=(stable_contact_id or sender_wechat_id or "").strip(),
+            binding_ver=int(post_commit_receipt_kwargs.get("expected_binding_version") or 1),
+            relay_binding_ver=int(post_commit_receipt_kwargs.get("expected_relay_binding_version") or 1),
+            takeover_ver=int(cmd_dict.get("takeover_version") or 0),
+            outbound_id_val=str(cmd_dict.get("outbound_id") or ""),
+            receipt_payload=receipt,
+            idempotent_takeover=bool(cmd_meta_dict.get("idempotent_takeover", False)),
+        )
         return {
             **post_commit_result,
+            **({"command": updated_cmd} if updated_cmd is not None else {}),
+            "business_status": biz_status_val,
+            "notification_status": receipt["delivery_status"],
+            "notification_error_code": receipt["error_code"],
+            "notification_delivered": bool(receipt.get("delivered_to_wechat_ui", receipt["delivery_status"] == "ui_displayed")),
             "receipt": receipt,
         }
 
@@ -4430,16 +4792,37 @@ async def handle_operator_message_event(
         expected_relay_binding_version=int(relay_auth["relay_binding_version"]),
         expected_device_id=(target_sub.bound_device_id or "").strip(),
     )
+    updated_reply_cmd = await _persist_command_receipt_outcome(
+        target_sub_id=target_sub.id,
+        cmd_id=str((serialized_cmd or {}).get("id") or ""),
+        command_kind="reply",
+        business_status=cmd_status,
+        receipt_handle_code=handle_code,
+        customer_id=target_cust_id,
+        customer_name=target_cust_name,
+        operator_id_val=str(relay_auth["operator_id"]),
+        operator_wechat_id_val=str(relay_auth.get("stable_contact_id") or sender_wechat_id or "").strip(),
+        binding_ver=exp_bv,
+        relay_binding_ver=int(relay_auth["relay_binding_version"]),
+        takeover_ver=exp_tv,
+        outbound_id_val=out_id,
+        receipt_payload=receipt,
+        idempotent_takeover=False,
+    )
     return {
         "ok": bool(send_res.get("ok")),
         "status": cmd_status,
+        "business_status": cmd_status,
         "command_kind": "reply",
         "error_code": err_code,
         "detail": send_res.get("error_detail") or "",
         "response_text": resp,
         "outbound": out,
+        "notification_status": receipt["delivery_status"],
+        "notification_error_code": receipt["error_code"],
+        "notification_delivered": bool(receipt.get("delivered_to_wechat_ui", receipt["delivery_status"] == "ui_displayed")),
         "receipt": receipt,
-        "command": serialized_cmd,
+        "command": updated_reply_cmd or serialized_cmd,
     }
 
 
@@ -4550,3 +4933,151 @@ async def record_device_operator_command_event(
         dispatcher=dispatcher,
         webhooks=webhooks,
     )
+
+
+async def resolve_device_operator_reply_handle(
+    db,
+    ws_hub,
+    *,
+    device_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    from app.services.wechat_cs_channel import is_simulated_device, is_valid_wechat_id
+
+    def _reject(code: str, detail: str) -> dict[str, Any]:
+        logger.warning("WECHAT_OPERATOR_RESOLVE_HANDLE rejected device=%s error_code=%s", device_id, code)
+        return {
+            "ok": False,
+            "accepted": False,
+            "error_code": code,
+            "error_detail": detail,
+        }
+
+    slot_val = str(payload.get("wechat_clone_slot") or payload.get("clone_slot") or "").strip().lower()
+    raw_uid = payload.get("android_user_id")
+    is_clone = bool(payload.get("is_clone", False))
+    if slot_val != "primary" or type(raw_uid) is not int or raw_uid != 0 or is_clone:
+        return _reject("CLONE_SLOT_FORBIDDEN", "分身或非主用户槽位(u999)严禁解析经理代回短号")
+
+    sub_id = str(payload.get("subscription_id") or "").strip()
+    raw_bv = payload.get("binding_version")
+    verified_wxid = str(payload.get("verified_wechat_id") or "").strip()
+    stable_id = str(payload.get("stable_contact_id") or "").strip()
+    ctv_id = str(payload.get("contact_verification_id") or "").strip()
+    clean_hc = str(payload.get("handle_code") or "").strip()
+    if not sub_id or type(raw_bv) is not int or raw_bv <= 0:
+        return _reject("BINDING_VERSION_REQUIRED", "缺少有效订阅号或绑定版本号")
+    if not verified_wxid:
+        return _reject("WECHAT_PRIMARY_UNVERIFIED", "缺少主微信核验微信号")
+    if not is_valid_wechat_id(stable_id):
+        return _reject("STABLE_CONTACT_EVIDENCE_MISSING", "缺少合法的经理稳定微信号")
+    if not ctv_id:
+        return _reject("CONTACT_VERIFICATION_REQUIRED", "缺少经理联系人核验凭证")
+    if not re.fullmatch(r"\d{1,6}", clean_hc):
+        return _reject("INVALID_HANDLE_CODE", "短号格式无效")
+
+    sess = ws_hub.get_session(device_id) if ws_hub is not None else None
+    if sess is None or not sess.registered:
+        return _reject("DEVICE_OFFLINE", "设备未完成已认证 WebSocket 注册")
+
+    cv = ws_hub.get_wechat_contact_verification(device_id, ctv_id, allow_superseded=False)
+    if cv is None or cv.get("ws_session_id") != sess.ws_session_id or cv.get("device_id") != device_id:
+        return _reject("CONTACT_VERIFICATION_INVALID", "经理联系人核验会话不存在或已失效，请重新核验经理资料页")
+    if cv.get("verified_wechat_id") != verified_wxid:
+        ws_hub.clear_wechat_verifications(device_id, subscription_id=sub_id)
+        return _reject("IN_APP_ACCOUNT_SWITCHED", "检测到主微信账号已切换，请重新核验")
+    if int(cv.get("binding_version") or 0) != raw_bv:
+        return _reject("BINDING_VERSION_MISMATCH", "绑定版本与经理核验凭证不匹配")
+    if (
+        cv.get("subscription_id") != sub_id
+        or cv.get("wechat_clone_slot") != "primary"
+        or cv.get("stable_contact_id") != stable_id
+        or cv.get("live_role") != "operator"
+    ):
+        return _reject("CONTACT_VERIFICATION_MISMATCH", "当前核验联系人不是已核实的经理会话")
+
+    async with db.session_factory() as session:
+        dev_row = await session.get(Device, device_id)
+        if is_simulated_device(dev_row, ws_hub, device_id):
+            return _reject("SIMULATED_IDENTITY_FORBIDDEN", "模拟设备禁止解析真机经理代回短号")
+        sub = await session.get(ServiceSubscription, sub_id)
+        now = utcnow()
+        sub_exp = _as_utc(sub.expires_at) if sub is not None else None
+        if (
+            sub is None
+            or sub.service_code != "wechat_cs"
+            or sub.status != "active"
+            or (sub_exp is not None and sub_exp < now)
+            or (sub.channel_type or "device_wechat") != "device_wechat"
+            or (sub.bound_device_id or "").strip() != device_id
+            or (sub.wechat_clone_slot or "primary") != "primary"
+        ):
+            return _reject("DEVICE_SUBSCRIPTION_NOT_FOUND", "当前绑定设备或订阅已变更")
+        if (sub.wechat_id or "").strip() != verified_wxid:
+            return _reject("IN_APP_ACCOUNT_SWITCHED", "当前主微信号与绑定客服微信号不符")
+        if int(sub.binding_version or 1) != raw_bv:
+            return _reject("BINDING_VERSION_MISMATCH", "客服实例绑定版本已变更")
+
+        id_ok, id_err, id_detail, _ = verify_operator_identity(
+            sub,
+            sender_display_name=str(cv.get("contact_display_name") or ""),
+            sender_wechat_id=stable_id,
+            device_id=device_id,
+            clone_slot="primary",
+            identity_confidence="verified_device",
+            stable_contact_id=stable_id,
+            stable_contact_id_verified=True,
+            from_authenticated_device_ws=True,
+        )
+        if not id_ok:
+            return _reject(id_err, id_detail)
+
+        cfg = get_operator_relay_config(sub)
+        handle = (
+            await session.execute(
+                select(WeChatCsRelaySession)
+                .where(
+                    WeChatCsRelaySession.subscription_id == sub.id,
+                    WeChatCsRelaySession.handle_code == clean_hc,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if handle is None:
+            return _reject("STALE_HANDLE", f"短号 {clean_hc} 不存在或已失效")
+        h_exp = _as_utc(handle.expires_at)
+        if h_exp is not None and h_exp < now:
+            return _reject("STALE_HANDLE", f"短号 {clean_hc} 已过期，禁止代回")
+        if int(handle.binding_version or 1) != int(sub.binding_version or 1) or int(handle.relay_binding_version or 1) != int(cfg["relay_binding_version"]):
+            return _reject("BINDING_VERSION_MISMATCH", f"短号 {clean_hc} 绑定版本已失效")
+        if handle.operator_id and handle.operator_id != cfg["operator_id"]:
+            return _reject("HANDLE_OPERATOR_MISMATCH", f"短号 {clean_hc} 归属其他操作员")
+        if handle.status == "pending_takeover":
+            return _reject("NOT_IN_TAKEOVER", f"短号 {clean_hc} 尚未接管，请先执行「接管 {clean_hc}」")
+        if handle.status != "active_takeover":
+            return _reject("STALE_HANDLE", f"短号 {clean_hc} 已交还或作废，禁止继续代回")
+
+        cust = await session.get(WeChatCsCustomer, handle.customer_id)
+        if cust is None or not cust.human_takeover:
+            return _reject("NOT_IN_TAKEOVER", f"短号 {clean_hc} 当前未处于人工接管状态")
+        if int(handle.takeover_version or 0) != int(cust.takeover_version or 0):
+            return _reject("TAKEOVER_VERSION_MISMATCH", f"短号 {clean_hc} 接管版本已变更，旧指令作废")
+
+        cust_stable = (cust.stable_contact_id or "").strip()
+        if not (
+            cust.stable_contact_verified
+            and cust_stable
+            and int(cust.stable_contact_binding_version or 0) == int(sub.binding_version or 1)
+        ):
+            return _reject("CUSTOMER_STABLE_ID_UNVERIFIED", f"短号 {clean_hc} 对应客户缺少已核验微信号，无法跨会话代回")
+
+        return {
+            "ok": True,
+            "accepted": True,
+            "handle_code": clean_hc,
+            "customer_id": cust.id,
+            "customer_display_name": cust.customer_name,
+            "customer_stable_contact_id": cust_stable,
+            "takeover_version": int(cust.takeover_version or 0),
+            "relay_binding_version": int(cfg["relay_binding_version"]),
+        }

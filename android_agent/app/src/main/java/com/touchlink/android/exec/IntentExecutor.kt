@@ -75,6 +75,9 @@ private class DefaultIntentBridge(private val context: Context) : IntentBridge {
                 launcherApps.startMainActivity(primaryAct.componentName, myUser, null, null)
                 return true
             }
+            if (com.touchlink.android.wechat.WeChatIsolationController.engine.getConfig().sameDeviceDualMode) {
+                throw IllegalStateException("DUAL_WECHAT_LAUNCH_BLOCKED: primary WeChat user-handle launch unavailable in dual-WeChat mode")
+            }
         }
         val pm = context.packageManager
         val intent = if (activity.isNotEmpty()) {
@@ -191,10 +194,21 @@ class IntentExecutor internal constructor(
                 findPackageByLabel(rawPkg) ?: rawPkg
             }
             verifyGuard()?.let { return it }
+            val isWeChatPrimary = WeChatInAppAccountDetector.isWeChatPackage(resolvedPkg)
+            if (isWeChatPrimary && activity.isEmpty() && cloneSlot != "clone" && guard.isVerifiedPrimaryWeChatForeground()) {
+                AgentRuntime.log("L1", "open_app($resolvedPkg, reused_verified_primary_foreground)")
+                return ExecResult(
+                    ok = true,
+                    executorActual = "intent",
+                    detail = "reused verified primary WeChat foreground window",
+                    latencyMs = System.currentTimeMillis() - t0,
+                    data = JSONObject().put("package", resolvedPkg).put("clone_slot", "primary").put("reused_foreground", true),
+                )
+            }
             val launchedPrimary = bridge.launchApp(
                 resolvedPkg = resolvedPkg,
                 activity = activity,
-                isWeChatPrimary = WeChatInAppAccountDetector.isWeChatPackage(resolvedPkg),
+                isWeChatPrimary = isWeChatPrimary,
             )
             if (launchedPrimary) {
                 AgentRuntime.log("L1", "open_app($resolvedPkg, user=primary)")
@@ -216,11 +230,18 @@ class IntentExecutor internal constructor(
                 )
             }
         }.getOrElse { err ->
-            AgentRuntime.log("L1", "open_app($rawPkg) 失败: ${err.message}")
+            val msg = err.message ?: "open_app failed"
+            val explicitCode = when {
+                msg.startsWith("DUAL_WECHAT_LAUNCH_BLOCKED:") -> "DUAL_WECHAT_LAUNCH_BLOCKED"
+                WeChatInAppAccountDetector.isWeChatPackage(rawPkg) -> "WECHAT_OPEN_APP_FAILED"
+                else -> "OPEN_APP_FAILED"
+            }
+            AgentRuntime.log("L1", "open_app($rawPkg) 失败 [$explicitCode]: $msg")
             ExecResult(
                 ok = false,
                 executorActual = "intent",
-                detail = err.message ?: "open_app failed",
+                errorCode = explicitCode,
+                detail = msg,
                 latencyMs = System.currentTimeMillis() - t0,
             )
         }

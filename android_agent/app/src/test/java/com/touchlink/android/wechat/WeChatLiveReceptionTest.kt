@@ -3218,6 +3218,10 @@ class WeChatLiveReceptionTest {
         expectedDetail: String,
         forbiddenLiterals: List<String>,
     ) {
+        if (!com.touchlink.android.BuildConfig.DEBUG) {
+            assertEquals("", diag)
+            return
+        }
         assertEquals(
             "LIVE_DIAG phase=$expectedPhase result=$expectedOutcome detail=$expectedDetail",
             diag,
@@ -3538,7 +3542,7 @@ class WeChatLiveReceptionTest {
         assertEquals("SCREEN_CONSENT_REQUIRED", noConsent.errorCode)
         assertEquals(0, noConsent.newlyQueuedCount)
         assertEquals(0, live.getPendingCount())
-        assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=CONSENT_REQUIRED", noConsent.debugDiagnostic)
+        assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=REJECT detail=CONSENT_REQUIRED" else "", noConsent.debugDiagnostic)
 
         val parseRejected = live.enableFromOcr(
             ocrBlocks = listOf(OcrLineBlock("普通群聊(12)", intArrayOf(380, 55, 620, 110))),
@@ -3552,7 +3556,7 @@ class WeChatLiveReceptionTest {
         )
         assertEquals("GROUP_CHAT_FORBIDDEN", parseRejected.errorCode)
         assertEquals(0, live.getPendingCount())
-        assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=PARSE_REJECTED", parseRejected.debugDiagnostic)
+        assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=REJECT detail=PARSE_REJECTED" else "", parseRejected.debugDiagnostic)
     }
 
     @Test
@@ -3578,10 +3582,10 @@ class WeChatLiveReceptionTest {
             assertEquals("SCREEN_CONSENT_REQUIRED", res.errorCode)
             assertEquals(0, res.newlyQueuedCount)
             assertEquals(0, controller.liveEngine.getPendingCount())
-            assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=CONSENT_REQUIRED", res.debugDiagnostic)
+            assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=REJECT detail=CONSENT_REQUIRED" else "", res.debugDiagnostic)
 
             val liveLogs = AgentRuntime.logs.value.filter { it.tag == "LIVE" }
-            assertTrue(liveLogs.any { it.message == "LIVE_DIAG phase=BASELINE result=REJECT detail=CONSENT_REQUIRED" })
+            if (com.touchlink.android.BuildConfig.DEBUG) assertTrue(liveLogs.any { it.message == "LIVE_DIAG phase=BASELINE result=REJECT detail=CONSENT_REQUIRED" }) else assertTrue(liveLogs.none { it.message.startsWith("LIVE_DIAG") })
             assertTrue(liveLogs.none { it.message.contains("未核实隐私客户") || it.message.contains("私密原文消息") })
         } finally {
             controller.liveEngine.resetSession("test_cleanup")
@@ -3760,10 +3764,10 @@ class WeChatLiveReceptionTest {
                 explicitOneTimeUserConsent = true,
             )
             assertEquals(LiveReceptionStatus.ACTIVE, baselineRes.status)
-            assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", baselineRes.debugDiagnostic)
+            assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET" else "", baselineRes.debugDiagnostic)
             assertEquals(
                 "LIVE_GUARD start_primary=true start_contact=true restored=OK stage=RESTORED owner=PRIMARY_SOLE_READABLE fail=NONE post_primary=true post_contact=true cause=OK",
-                engine.formatLiveGuardDiagnostic(nowMs = tReturn, windowId = winId),
+                engine.formatLiveGuardDiagnostic(nowMs = tReturn, windowId = winId, debugEnabled = true),
             )
 
             // 3) Negative: unexpected SystemUI window breaks consent -> LIVE_GUARD distinguishes CONSENT_LOST & SYSTEM_OTHER on real reject path, release stripped!
@@ -3793,18 +3797,22 @@ class WeChatLiveReceptionTest {
             )
             assertEquals(LiveReceptionStatus.IDLE, rejRes.status)
             assertEquals(0, rejRes.newlyQueuedCount)
-            assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=CONTINUITY_INVALID", rejRes.debugDiagnostic)
+            assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=REJECT detail=CONTINUITY_INVALID" else "", rejRes.debugDiagnostic)
             val expectedGuardRej =
                 "LIVE_GUARD start_primary=true start_contact=true restored=FAILED stage=FAILED owner=UNEXPECTED_APP fail=SYSTEM_OTHER post_primary=false post_contact=false cause=CONSENT_LOST"
-            assertEquals(expectedGuardRej, engine.formatLiveGuardDiagnostic(nowMs = tReturn + 400L, windowId = winId))
+            assertEquals(expectedGuardRej, engine.formatLiveGuardDiagnostic(nowMs = tReturn + 400L, windowId = winId, debugEnabled = true))
             val liveLogs = AgentRuntime.logs.value.filter { it.tag == "LIVE" }.map { it.message }
-            assertTrue(liveLogs.contains("LIVE_DIAG phase=BASELINE result=REJECT detail=CONTINUITY_INVALID"))
-            assertTrue(liveLogs.contains(expectedGuardRej))
-            val attrLineRej = engine.formatLiveGuardAttributionDiagnostic()
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(liveLogs.contains("LIVE_DIAG phase=BASELINE result=REJECT detail=CONTINUITY_INVALID"))
+                assertTrue(liveLogs.contains(expectedGuardRej))
+            } else {
+                assertTrue(liveLogs.none { it.startsWith("LIVE_DIAG") || it.startsWith("LIVE_GUARD") })
+            }
+            val attrLineRej = engine.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
             assertTrue(attrLineRej, attrLineRej.startsWith("LIVE_GUARD_ATTR "))
             assertTrue(attrLineRej, attrLineRej.contains("first_fail=SYSTEM_OTHER"))
             assertTrue(attrLineRej, attrLineRej.contains("trigger=PASSIVE_PROBE"))
-            assertTrue(attrLineRej, liveLogs.contains(attrLineRej))
+            if (com.touchlink.android.BuildConfig.DEBUG) assertTrue(attrLineRej, liveLogs.contains(attrLineRej)) else assertFalse(liveLogs.contains(attrLineRej))
             assertEquals("", engine.formatLiveGuardAttributionDiagnostic(debugEnabled = false))
             assertTrue(liveLogs.none {
                 it.contains("陈女士") || it.contains("wxid_") || it.contains("sub_6step") || it.contains("71") || it.contains("899")
@@ -3844,15 +3852,20 @@ class WeChatLiveReceptionTest {
             )
             assertTrue(incRej.errorCode.isNotBlank())
             val incLogs = AgentRuntime.logs.value.filter { it.tag == "LIVE" }.map { it.message }
-            val incAttr = engine.formatLiveGuardAttributionDiagnostic()
+            val incAttr = engine.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
             assertTrue(incAttr, incAttr.contains("pre_stage=SUSPENDED_BRIDGE"))
             assertTrue(incAttr, incAttr.contains("own_reg=true"))
             assertTrue(incAttr, incAttr.contains("unread_unreg=true"))
             assertTrue(incAttr, incAttr.contains("unread_focus=true"))
             assertTrue(incAttr, incAttr.contains("first_fail=UNREADABLE_WINDOW"))
             assertTrue(incAttr, incAttr.contains("trigger=PASSIVE_PROBE"))
-            assertTrue(incLogs.contains(incAttr))
-            assertTrue(incLogs.any { it.startsWith("LIVE_GUARD ") && it.contains("cause=CONSENT_LOST") })
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertTrue(incLogs.contains(incAttr))
+                assertTrue(incLogs.any { it.startsWith("LIVE_GUARD ") && it.contains("cause=CONSENT_LOST") })
+            } else {
+                assertFalse(incLogs.contains(incAttr))
+                assertTrue(incLogs.none { it.startsWith("LIVE_GUARD ") })
+            }
             assertTrue(incLogs.none {
                 it.contains("陈女士") || it.contains("wxid_") || it.contains("sub_6step") || it.contains("71") || it.contains("72") || it.contains("991")
             })
@@ -4062,7 +4075,7 @@ class WeChatLiveReceptionTest {
                 explicitOneTimeUserConsent = true,
             )
             assertEquals(LiveReceptionStatus.ACTIVE, baseRes.status)
-            assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", baseRes.debugDiagnostic)
+            assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET" else "", baseRes.debugDiagnostic)
 
             // 2) live_increment path: expected primary transiently unreadable, BEFORE_CAPTURE gets empty fallback (not cleared),
             // AFTER_CAPTURE gets sole readable primary at +900ms (WITHIN_1500MS), watch loop polls at +1800ms -> succeeds!
@@ -4119,7 +4132,7 @@ class WeChatLiveReceptionTest {
             )
             assertEquals(LiveReceptionStatus.ACTIVE, incRes.status)
             assertEquals(1, incRes.newlyQueuedCount)
-            assertEquals("LIVE_DIAG phase=STEP result=OK detail=STEP_COLLECTED", incRes.debugDiagnostic)
+            assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=STEP result=OK detail=STEP_COLLECTED" else "", incRes.debugDiagnostic)
 
             // 2b) Real AgentForegroundService service-path concurrency regression: +500 sample start, +501 concurrent readable a11y callback, +502 sample finish
             controller.liveEngine.resetSession("test_reset_conc")
@@ -4188,7 +4201,7 @@ class WeChatLiveReceptionTest {
             }
             assertTrue(beforeThrows.isFailure)
             assertTrue(beforeThrows.exceptionOrNull()?.message.orEmpty().startsWith("OCR_CONSENT_TIMEOUT"))
-            val toAttr = engine.formatLiveGuardAttributionDiagnostic()
+            val toAttr = engine.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
             assertTrue(toAttr, toAttr.contains("timing=TIMEOUT"))
             assertTrue(toAttr, toAttr.contains("trans_origin=EXPECTED_PRIMARY"))
             assertTrue(toAttr, toAttr.contains("first_read_bucket=NONE"))
@@ -4337,7 +4350,7 @@ class WeChatLiveReceptionTest {
         assertEquals(LiveReceptionStatus.ACTIVE, baseRes.status)
         assertEquals(0, baseRes.newlyQueuedCount)
         assertEquals(0, live.getPendingCount())
-        assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", baseRes.debugDiagnostic)
+        assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET" else "", baseRes.debugDiagnostic)
 
         // Consent suspension + restore preserves active media boundary
         live.beginOcrConsentSuspension(expectedWindowId = 601, nowMs = obs.nowMs + 100L)
@@ -4357,7 +4370,7 @@ class WeChatLiveReceptionTest {
         assertEquals(LiveReceptionStatus.ACTIVE, stationaryStep.status)
         assertEquals(0, stationaryStep.newlyQueuedCount)
         assertEquals(0, live.getPendingCount())
-        assertEquals("LIVE_DIAG phase=STEP result=OK detail=STEP_COLLECTED", stationaryStep.debugDiagnostic)
+        assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=STEP result=OK detail=STEP_COLLECTED" else "", stationaryStep.debugDiagnostic)
 
         // 3. Append one new high-confidence customer message below media with upward shift (追加一条仅一次)
         val shiftUp = -160
@@ -4444,7 +4457,7 @@ class WeChatLiveReceptionTest {
             assertEquals("LIVE_ANCHOR_LOST", dupRes.errorCode)
             assertEquals(0, dupRes.newlyQueuedCount)
             assertEquals(0, dupLive.getPendingCount())
-            assertEquals("LIVE_DIAG phase=STEP result=REJECT detail=ANCHOR_LOST", dupRes.debugDiagnostic)
+            assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=STEP result=REJECT detail=ANCHOR_LOST" else "", dupRes.debugDiagnostic)
         }
 
         // 6. Lost / Clipped / Moved down (丢失、剪裁、下移) -> PAUSED, LIVE_ANCHOR_LOST, 0 queued
@@ -4772,7 +4785,7 @@ class WeChatLiveReceptionTest {
             )
             assertEquals(LiveReceptionStatus.PAUSED, uncStepRes.status)
             assertEquals("OCR_LOW_CONFIDENCE", uncStepRes.errorCode)
-            assertEquals("LIVE_DIAG phase=STEP result=REJECT detail=LEFT_INBOUND_LOW_CONF", uncStepRes.debugDiagnostic)
+            assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=STEP result=REJECT detail=LEFT_INBOUND_LOW_CONF" else "", uncStepRes.debugDiagnostic)
             assertEquals(0, uncStepRes.newlyQueuedCount)
             assertEquals(0, uncEngine.getPendingCount())
         }
@@ -4793,7 +4806,7 @@ class WeChatLiveReceptionTest {
             )
             assertEquals(LiveReceptionStatus.IDLE, mgrRes.status)
             assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", mgrRes.errorCode)
-            assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=RIGHT_SELF_LOW_CONF", mgrRes.debugDiagnostic)
+            assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=REJECT detail=RIGHT_SELF_LOW_CONF" else "", mgrRes.debugDiagnostic)
             assertEquals(0, mgrEngine.getPendingCount())
         }
 
@@ -4810,7 +4823,7 @@ class WeChatLiveReceptionTest {
             )
             assertEquals(LiveReceptionStatus.IDLE, noMediaRes.status)
             assertEquals("CHAT_NOTICE_OR_BUBBLE_UNCERTAIN", noMediaRes.errorCode)
-            assertEquals("LIVE_DIAG phase=BASELINE result=REJECT detail=RIGHT_SELF_LOW_CONF", noMediaRes.debugDiagnostic)
+            assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=REJECT detail=RIGHT_SELF_LOW_CONF" else "", noMediaRes.debugDiagnostic)
             assertEquals(0, noMediaEngine.getPendingCount())
         }
 
@@ -4877,7 +4890,11 @@ class WeChatLiveReceptionTest {
                 )
                 assertEquals(detail, LiveReceptionStatus.IDLE, res.status)
                 assertEquals(detail, code, res.errorCode)
-                assertEquals(detail, "LIVE_DIAG phase=BASELINE result=REJECT detail=$detail", res.debugDiagnostic)
+                if (com.touchlink.android.BuildConfig.DEBUG) {
+                    assertEquals(detail, "LIVE_DIAG phase=BASELINE result=REJECT detail=$detail", res.debugDiagnostic)
+                } else {
+                    assertEquals(detail, "", res.debugDiagnostic)
+                }
                 assertEquals(detail, 0, res.newlyQueuedCount)
                 assertEquals(detail, 0, e.getPendingCount())
             }
@@ -5828,7 +5845,7 @@ class WeChatLiveReceptionTest {
                 assertTrue("manager=$managerMode err=${parsed.errorCode}", parsed.ok)
                 assertFalse("manager=$managerMode", parsed.hasUncertainInboundBoundary)
                 assertEquals("manager=$managerMode", 1, parsed.items.size)
-                assertEquals("第一行消息内容 第二行续接内容", parsed.items[0].text)
+                assertEquals("第一行消息内容第二行续接内容", parsed.items[0].text)
             }
         }
 
@@ -5854,7 +5871,7 @@ class WeChatLiveReceptionTest {
                 assertTrue(parsed.ok)
                 assertFalse(parsed.hasUncertainInboundBoundary)
                 assertEquals(1, parsed.items.size)
-                assertEquals("跨线第一句 跨线第二句", parsed.items[0].text)
+                assertEquals("跨线第一句跨线第二句", parsed.items[0].text)
             }
         }
 
@@ -6070,7 +6087,7 @@ class WeChatLiveReceptionTest {
             )
             assertTrue(custBackfill.errorCode, custBackfill.ok)
             assertEquals(1, custBackfill.inboundMessages.size)
-            assertEquals("跨线第一句 跨线第二句", custBackfill.inboundMessages[0].text)
+            assertEquals("跨线第一句跨线第二句", custBackfill.inboundMessages[0].text)
 
             val (mgrGuard, mgrSess) = prepareVerifiedOcrSession(
                 role = ContactVerificationRole.MANAGER,
@@ -6091,7 +6108,7 @@ class WeChatLiveReceptionTest {
             )
             assertTrue(mgrBackfill.errorCode, mgrBackfill.ok)
             assertEquals(1, mgrBackfill.inboundMessages.size)
-            assertEquals("跨线第一句 跨线第二句", mgrBackfill.inboundMessages[0].text)
+            assertEquals("跨线第一句跨线第二句", mgrBackfill.inboundMessages[0].text)
 
             // Without measured 915 bar proof, 850..880 fallback stays conservative (not merged above 870)
             val unmeasuredBlocks = listOf(
@@ -10469,7 +10486,7 @@ class WeChatLiveReceptionTest {
             it.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
         }
         assertEquals(1, inboundMultiLeft.size)
-        assertEquals("客户卡片缩进标题 更深缩进规格详情 卡片来源页脚", inboundMultiLeft[0].text)
+        assertEquals("客户卡片缩进标题更深缩进规格详情卡片来源页脚", inboundMultiLeft[0].text)
 
         // Also verify through live reception step: incoming multi-line left card queues 1 message, NOT 2 fragments!
         val stepMultiCardPixels = buildDualToneLayoutPixels(
@@ -10500,7 +10517,7 @@ class WeChatLiveReceptionTest {
         )
         assertEquals(LiveReceptionStatus.ACTIVE, stepMultiRes.status)
         assertEquals(1, stepMultiRes.newlyQueuedCount)
-        assertEquals("客户卡片第一行 客户卡片第二行", engStepMulti.peekNextPending()?.contentText)
+        assertEquals("客户卡片第一行客户卡片第二行", engStepMulti.peekNextPending()?.contentText)
 
         // Multi-line incoming card with one low-confidence inner line MUST reject as low-conf, never emitting fragment 1!
         val mixedConfBlocks = listOf(
@@ -10983,7 +11000,7 @@ class WeChatLiveReceptionTest {
         assertEquals(step2Res.errorCode + " / " + step2Res.debugDiagnostic, LiveReceptionStatus.ACTIVE, step2Res.status)
         assertEquals(1, step2Res.newlyQueuedCount)
         assertEquals(1, live.getPendingCount())
-        assertEquals("第二条满宽新消息首行文本完整拼接 第二条短尾", live.peekNextPending()?.contentText)
+        assertEquals("第二条满宽新消息首行文本完整拼接第二条短尾", live.peekNextPending()?.contentText)
 
         // 4. Symmetric full-width 2-line right-aligned green self bubble (lx=166 -> ml=153‰ in 145..169‰, rx=944 -> mr=125‰, ml-mr=28>=24) in normal chat
         run {

@@ -1587,7 +1587,7 @@ class WeChatConsentProgressTest {
         assertEquals(WeChatWindowSource.PRIMARY_VERIFIED, decAfter.source)
         assertNotNull(contactAfter)
         assertEquals("cv_srv_overlap_1", contactAfter!!.serverVerificationId)
-        val liveGuardDiag = guard.formatLiveGuardDiagnostic(nowMs = 57_400L, windowId = 23)
+        val liveGuardDiag = guard.formatLiveGuardDiagnostic(nowMs = 57_400L, windowId = 23, debugEnabled = true)
         assertEquals(
             "LIVE_GUARD start_primary=true start_contact=true restored=OK stage=RESTORED owner=PRIMARY_SOLE_READABLE fail=NONE post_primary=true post_contact=true cause=OK",
             liveGuardDiag,
@@ -1691,7 +1691,7 @@ class WeChatConsentProgressTest {
         assertTrue(attrA.hasReadablePrimaryWechat)
         assertTrue(attrA.primaryWechatFocusedOrActive)
 
-        val liveAttrLog = guard.formatLiveGuardAttributionDiagnostic()
+        val liveAttrLog = guard.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
         assertTrue(liveAttrLog, liveAttrLog.contains("LIVE_GUARD_ATTR "))
         assertTrue(liveAttrLog, liveAttrLog.contains("pre_stage=SUSPENDED_SYSTEM_PICKER"))
         assertTrue(liveAttrLog, liveAttrLog.contains("confirmed_win=true"))
@@ -1794,7 +1794,7 @@ class WeChatConsentProgressTest {
         assertFalse(posA.checkScreenshotAllowed(11_350L).allowed)
         assertFalse(posA.checkActionAllowed(org.json.JSONObject().put("type", "click"), 11_350L).allowed)
         assertFalse(posA.checkActionAllowed(org.json.JSONObject().put("type", "send_message"), 11_350L).allowed)
-        val duringOcrAttr = posA.formatLiveGuardAttributionDiagnostic()
+        val duringOcrAttr = posA.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
         assertTrue(duringOcrAttr, duringOcrAttr.contains("trans_origin=EXPECTED_PRIMARY"))
         assertTrue(duringOcrAttr, duringOcrAttr.contains("first_read_bucket=WITHIN_500MS"))
         assertTrue(duringOcrAttr, duringOcrAttr.contains("first_read_trigger=BEFORE_CAPTURE"))
@@ -1813,7 +1813,7 @@ class WeChatConsentProgressTest {
         assertTrue(posA.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 13_210L, visibleWindows = listOf(wechatFocused)))
         assertTrue(posA.isOcrPrimaryVerified())
         assertEquals("LIVE_GUARD start_primary=true start_contact=false restored=OK stage=RESTORED owner=PRIMARY_SOLE_READABLE fail=NONE post_primary=true post_contact=false cause=CONTACT_MISSING",
-            posA.formatLiveGuardDiagnostic(nowMs = 13_210L, windowId = 23))
+            posA.formatLiveGuardDiagnostic(nowMs = 13_210L, windowId = 23, debugEnabled = true))
 
         // 2) Positive B: empty visibleWindows fallback at BEFORE_CAPTURE does NOT end timer; AFTER_CAPTURE within 1500ms does.
         val posB = setupTransientExpectedPrimary(baseMs = 20_000L, asPickerStage = true)
@@ -1840,7 +1840,7 @@ class WeChatConsentProgressTest {
         )
         assertTrue(afterCap.ok)
         assertTrue(afterCap.clearedTransientTimer)
-        val midOcrAttrB = posB.formatLiveGuardAttributionDiagnostic()
+        val midOcrAttrB = posB.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
         assertTrue(midOcrAttrB, midOcrAttrB.contains("first_read_bucket=WITHIN_1500MS"))
         assertTrue(midOcrAttrB, midOcrAttrB.contains("first_read_trigger=AFTER_CAPTURE"))
         assertTrue(posB.hasActiveOcrConsentSuspension(23_200L))
@@ -1849,7 +1849,7 @@ class WeChatConsentProgressTest {
         // 3) Negative A: timeout BEFORE any readable evidence arrives -> SUSPENSION_CHECK fails with TIMEOUT & NONE bucket.
         val timeoutBefore = setupTransientExpectedPrimary(baseMs = 30_000L)
         assertFalse(timeoutBefore.hasActiveOcrConsentSuspension(32_600L))
-        val timeoutAttr = timeoutBefore.formatLiveGuardAttributionDiagnostic()
+        val timeoutAttr = timeoutBefore.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
         assertTrue(timeoutAttr, timeoutAttr.contains("timing=TIMEOUT"))
         assertTrue(timeoutAttr, timeoutAttr.contains("trans_origin=EXPECTED_PRIMARY"))
         assertTrue(timeoutAttr, timeoutAttr.contains("first_read_bucket=NONE"))
@@ -1874,7 +1874,7 @@ class WeChatConsentProgressTest {
         )
         assertFalse(latePreRes.ok)
         assertEquals("OCR_CONSENT_TIMEOUT", latePreRes.errorCode)
-        val latePreAttr = latePre.formatLiveGuardAttributionDiagnostic()
+        val latePreAttr = latePre.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
         assertTrue(latePreAttr, latePreAttr.contains("timing=TIMEOUT"))
         assertTrue(latePreAttr, latePreAttr.contains("trans_origin=EXPECTED_PRIMARY"))
         assertTrue(latePreAttr, latePreAttr.contains("first_read_bucket=AFTER_1500MS"))
@@ -1893,7 +1893,7 @@ class WeChatConsentProgressTest {
         )
         assertFalse(rbSampleRes.ok)
         assertEquals("CLOCK_ROLLBACK", rbSampleRes.errorCode)
-        assertTrue(rbSample.formatLiveGuardAttributionDiagnostic().contains("timing=CLOCK_ROLLBACK"))
+        assertTrue(rbSample.formatLiveGuardAttributionDiagnostic(debugEnabled = true).contains("timing=CLOCK_ROLLBACK"))
 
         val rbBeforeStart = setupTransientExpectedPrimary(baseMs = 60_000L)
         val rbBeforeRes = rbBeforeStart.confirmTransientPrimaryWechatReadableIfMatching(
@@ -1907,7 +1907,7 @@ class WeChatConsentProgressTest {
         )
         assertFalse(rbBeforeRes.ok)
         assertEquals("CLOCK_ROLLBACK", rbBeforeRes.errorCode)
-        val rbBeforeAttr = rbBeforeStart.formatLiveGuardAttributionDiagnostic()
+        val rbBeforeAttr = rbBeforeStart.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
         assertTrue(rbBeforeAttr, rbBeforeAttr.contains("timing=CLOCK_ROLLBACK"))
         assertTrue(rbBeforeAttr, rbBeforeAttr.contains("first_read_bucket=BEFORE_START"))
 
@@ -1925,7 +1925,7 @@ class WeChatConsentProgressTest {
         )
         // Wall clock rolls back between pre-capture recovery and restore
         assertFalse(rbAfterRecovery.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 71_250L, visibleWindows = listOf(wechatFocused)))
-        val rbAfterAttr = rbAfterRecovery.formatLiveGuardAttributionDiagnostic()
+        val rbAfterAttr = rbAfterRecovery.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
         assertTrue(rbAfterAttr, rbAfterAttr.contains("timing=CLOCK_ROLLBACK"))
         assertTrue(rbAfterAttr, rbAfterAttr.contains("first_fail=CLOCK_ROLLBACK"))
 
@@ -1943,7 +1943,7 @@ class WeChatConsentProgressTest {
         )
         assertFalse(ttlRes.ok)
         assertEquals("OCR_CONSENT_TIMEOUT", ttlRes.errorCode)
-        assertTrue(ttlGuard.formatLiveGuardAttributionDiagnostic().contains("timing=TIMEOUT"))
+        assertTrue(ttlGuard.formatLiveGuardAttributionDiagnostic(debugEnabled = true).contains("timing=TIMEOUT"))
 
         // 7) Negative E: wrong ID, clone, multi-window unknown overlay, system window, config change, and wrong flow/epoch all reject.
         val wrongFlowGuard = setupTransientExpectedPrimary(baseMs = 80_000L)
@@ -2131,7 +2131,7 @@ class WeChatConsentProgressTest {
                 picker.copy(windowId = 27, nowMs = tFadeStart, visibleWindows = listOf(fadingSysSole))
             )
             assertEquals("OCR_CONSENT_SUSPENDED", fadeDec.errorCode)
-            val diagDuringFade = gFade.formatLiveGuardAttributionDiagnostic()
+            val diagDuringFade = gFade.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
             assertTrue("expected CONFIRMED_SYSTEM during 2nd interval, got $diagDuringFade", diagDuringFade.contains("trans_origin=CONFIRMED_SYSTEM"))
             assertTrue(diagDuringFade.contains("first_read_bucket=WITHIN_500MS"))
             assertTrue(diagDuringFade.contains("first_read_trigger=BEFORE_CAPTURE"))
@@ -2171,7 +2171,7 @@ class WeChatConsentProgressTest {
         val tLateStart = 61_500L
         gFadeLate.onWindowObservation(picker.copy(windowId = 27, nowMs = tLateStart, visibleWindows = listOf(fadingSysSole)))
         assertFalse(gFadeLate.hasActiveOcrConsentSuspension(tLateStart + 1_501L))
-        val lateDiag = gFadeLate.formatLiveGuardAttributionDiagnostic()
+        val lateDiag = gFadeLate.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
         assertTrue(lateDiag, lateDiag.contains("timing=TIMEOUT"))
         assertTrue(lateDiag, lateDiag.contains("first_fail=UNREADABLE_OVERLAY"))
         assertTrue(lateDiag, lateDiag.contains("trans_origin=CONFIRMED_SYSTEM"))
@@ -2395,7 +2395,7 @@ class WeChatConsentProgressTest {
                 assertTrue(g.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = now + 10L, visibleWindows = listOf(wechatFocused)))
                 assertTrue(g.isOcrPrimaryVerified())
 
-                val timingDiag = g.formatLiveTimingDiagnostic()
+                val timingDiag = g.formatLiveTimingDiagnostic(debugEnabled = true)
                 assertTrue(timingDiag, timingDiag.startsWith("LIVE_TIMING "))
                 assertTrue(timingDiag, timingDiag.contains("mode=LIVE_BASELINE"))
                 assertTrue(timingDiag, timingDiag.contains("transient_vs_result=BEFORE_RESULT"))
@@ -2495,7 +2495,7 @@ class WeChatConsentProgressTest {
                 assertEquals("INC_OK", out)
                 assertTrue(g.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = now + 20L, visibleWindows = listOf(wechatFocused)))
                 assertEquals(customerSess.role, ContactVerificationRole.CUSTOMER)
-                val timingDiag = g.formatLiveTimingDiagnostic()
+                val timingDiag = g.formatLiveTimingDiagnostic(debugEnabled = true)
                 assertTrue(timingDiag, timingDiag.contains("mode=LIVE_INCREMENT"))
                 assertTrue(timingDiag, timingDiag.contains("transient_vs_result=AFTER_RESULT"))
                 assertTrue(timingDiag, timingDiag.contains("probe_outcome=CLEARED_READABLE"))
@@ -2621,7 +2621,7 @@ class WeChatConsentProgressTest {
             assertTrue(unfocusedStep.ok)
             assertFalse(unfocusedStep.clearedTransientTimer)
             assertTrue(unfocusedStep.shouldContinue)
-            assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("probe_outcome=UNFOCUSED"))
+            assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("probe_outcome=UNFOCUSED"))
             val unfocusedExpired = AgentForegroundService.probeLiveTransientPrimaryMetadataOnce(
                 controller = WeChatIsolationController,
                 isUnlocked = { true },
@@ -2637,7 +2637,7 @@ class WeChatConsentProgressTest {
             )
             assertFalse(unfocusedExpired.ok)
             assertEquals("OCR_CONSENT_TIMEOUT", unfocusedExpired.errorCode)
-            val timeoutTiming = WeChatIsolationController.engine.formatLiveTimingDiagnostic()
+            val timeoutTiming = WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true)
             assertTrue(timeoutTiming, timeoutTiming.contains("timeout_site=LIVE_PROBE"))
             assertTrue(timeoutTiming, timeoutTiming.contains("readable_proof=false"))
 
@@ -2842,7 +2842,7 @@ class WeChatConsentProgressTest {
                 assertEquals(1, sliceProbeCount)
                 assertTrue(WeChatIsolationController.engine.hasActiveOcrConsentSuspension(105_800L))
                 assertTrue(WeChatIsolationController.engine.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 105_850L, visibleWindows = listOf(wechatFocused)))
-                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("mode=LIVE_BASELINE"))
+                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("mode=LIVE_BASELINE"))
             }
 
             // 8. Wrong mode consent result ("live_increment" when started as "live_baseline") MUST return -1L, keep unconfirmed, and preserve original round
@@ -2867,7 +2867,7 @@ class WeChatConsentProgressTest {
                         ocrMode = "live_increment",
                     ).eligible
                 )
-                assertTrue(g.formatLiveTimingDiagnostic().contains("mode=LIVE_BASELINE"))
+                assertTrue(g.formatLiveTimingDiagnostic(debugEnabled = true).contains("mode=LIVE_BASELINE"))
                 // Original live_baseline confirmation STILL succeeds cleanly!
                 val validSid = WeChatIsolationController.noteLiveOcrSystemConsentResult(
                     ocrMode = "live_baseline",
@@ -2925,7 +2925,7 @@ class WeChatConsentProgressTest {
                 assertFalse(staleLockRes.ok)
                 assertEquals("OCR_CONSENT_MISMATCH", staleLockRes.errorCode)
                 assertTrue("new session must survive stale lock", g.hasActiveOcrConsentSuspension(121_200L))
-                val diagAfterStale = g.formatLiveTimingDiagnostic()
+                val diagAfterStale = g.formatLiveTimingDiagnostic(debugEnabled = true)
                 assertTrue(diagAfterStale, diagAfterStale.contains("mode=LIVE_BASELINE"))
                 assertTrue(diagAfterStale, diagAfterStale.contains("timeout_site=NONE"))
 
@@ -3349,7 +3349,7 @@ class WeChatConsentProgressTest {
                 assertFalse("no longer eligible after switch to CONFIRMED_SYSTEM", midStep.eligible)
                 assertFalse(midStep.shouldContinue)
                 assertTrue("CONFIRMED_SYSTEM must remain suspended", g.hasActiveOcrConsentSuspension(40_700L))
-                val diag = g.formatLiveGuardAttributionDiagnostic()
+                val diag = g.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
                 assertTrue(diag, diag.contains("first_fail=NONE"))
                 assertTrue(diag, diag.contains("trans_origin=CONFIRMED_SYSTEM"))
             }
@@ -3490,7 +3490,7 @@ class WeChatConsentProgressTest {
                 assertEquals(1, probeReads.get())
                 assertTrue(g.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = 10_950L, visibleWindows = listOf(wechatFocused)))
                 assertTrue(g.isOcrPrimaryVerified())
-                val timingDiag = g.formatLiveTimingDiagnostic()
+                val timingDiag = g.formatLiveTimingDiagnostic(debugEnabled = true)
                 assertTrue(timingDiag, timingDiag.contains("timeout_site=NONE"))
                 assertTrue(timingDiag, timingDiag.contains("readable_site=AFTER_CAPTURE"))
             }
@@ -3927,7 +3927,7 @@ class WeChatConsentProgressTest {
                 }
                 assertTrue(g.restoreOcrConsentIfMatching(WECHAT_PACKAGE, "微信", 23, nowMs = baseMs + 8_400L, visibleWindows = listOf(wechatFocused)))
                 assertTrue(g.isOcrPrimaryVerified())
-                val timingDiag = g.formatLiveTimingDiagnostic()
+                val timingDiag = g.formatLiveTimingDiagnostic(debugEnabled = true)
                 assertTrue(timingDiag, timingDiag.contains("result_cb=RESULT_OK"))
                 assertTrue(timingDiag, timingDiag.contains("reg_fail=NONE"))
                 assertTrue(timingDiag, timingDiag.contains("timeout_phase=NONE"))
@@ -3960,7 +3960,7 @@ class WeChatConsentProgressTest {
                 // Total snapshot deadline was (base + 100L) + 25_000L = base + 25_100L. At base + 25_101L it MUST expire!
                 assertFalse(g.hasActiveOcrConsentSuspension(base + 25_101L))
                 assertEquals(-1L, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = base + 25_102L))
-                val diag = g.formatLiveTimingDiagnostic()
+                val diag = g.formatLiveTimingDiagnostic(debugEnabled = true)
                 assertTrue(diag, diag.contains("result_cb=RESULT_OK"))
                 assertTrue(diag, diag.contains("reg_fail=NO_SNAPSHOT"))
                 assertTrue(diag, diag.contains("timeout_phase=BEFORE_RESULT_CALLBACK"))
@@ -3986,7 +3986,7 @@ class WeChatConsentProgressTest {
                 assertTrue(res.ok && res.clearedToPrimaryReturn)
                 assertFalse("must NOT restore identity before RESULT_OK", g.isOcrPrimaryVerified())
                 assertTrue("must keep waiting for user consent", g.hasActiveOcrConsentSuspension(base + 2_500L))
-                assertTrue(g.formatLiveTimingDiagnostic().contains("pre_recheck=CLEARED_PRIMARY_READABLE"))
+                assertTrue(g.formatLiveTimingDiagnostic(debugEnabled = true).contains("pre_recheck=CLEARED_PRIMARY_READABLE"))
             }
 
             // 4. Without fresh proof (unreadable window / empty windows without confirmed system selector) -> NEVER clears 1500ms; expires strictly!
@@ -4007,12 +4007,12 @@ class WeChatConsentProgressTest {
                     expectedConsentSessionId = sidNoProof,
                 )
                 assertTrue(unreadableRes.ok && unreadableRes.shouldContinue)
-                assertTrue(g.formatLiveTimingDiagnostic().contains("pre_recheck=STILL_UNREADABLE"))
+                assertTrue(g.formatLiveTimingDiagnostic(debugEnabled = true).contains("pre_recheck=STILL_UNREADABLE"))
                 // Still expires at transientStart(base+400) + 1501 = base + 1901L!
                 assertFalse(g.hasActiveOcrConsentSuspension(base + 1_901L))
                 // Late RESULT_OK arrives after SUSPENSION_CHECK expiry -> logs NO_SNAPSHOT & BEFORE_RESULT_CALLBACK!
                 assertEquals(-1L, WeChatIsolationController.noteLiveOcrSystemConsentResult("live_baseline", ownWindowId = 24, nowMs = base + 8_000L))
-                val diag = g.formatLiveTimingDiagnostic()
+                val diag = g.formatLiveTimingDiagnostic(debugEnabled = true)
                 assertTrue(diag, diag.contains("timeout_site=SUSPENSION_CHECK"))
                 assertTrue(diag, diag.contains("timeout_phase=BEFORE_RESULT_CALLBACK"))
                 assertTrue(diag, diag.contains("result_cb=RESULT_OK"))
@@ -4136,7 +4136,7 @@ class WeChatConsentProgressTest {
                     )
                     assertFalse("$label must reject", out.ok)
                     assertFalse("$label must invalidate suspension", WeChatIsolationController.engine.hasActiveOcrConsentSuspension(base + 750L))
-                    assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("pre_recheck=REJECTED"))
+                    assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("pre_recheck=REJECTED"))
                 }
 
                 // 6c. Unbind/config change during wait invalidates suspension immediately; epoch/session mismatch rejects cleanly & does NOT touch newer round
@@ -4177,7 +4177,7 @@ class WeChatConsentProgressTest {
                 assertFalse(epochOut.ok)
                 assertEquals("OCR_CONSENT_MISMATCH", epochOut.errorCode)
                 assertFalse(WeChatIsolationController.engine.hasActiveOcrConsentSuspension(460_750L))
-                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("pre_recheck=REJECTED"))
+                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("pre_recheck=REJECTED"))
 
                 // Concurrent session replacement while probing MUST NOT clear or abort the newer round!
                 val sidOld = startPreResultLiveTransient(465_000L)
@@ -4200,7 +4200,7 @@ class WeChatConsentProgressTest {
                 val baseCan = 470_000L
                 startPreResultLiveTransient(baseCan)
                 WeChatIsolationController.noteLiveOcrSystemConsentCancelledOrEmpty("live_baseline")
-                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("result_cb=CANCELLED_OR_EMPTY"))
+                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("result_cb=CANCELLED_OR_EMPTY"))
 
                 // 6e. Midway screen lock during probeLivePreResultWaitingWindowOnce MUST reject and NEVER clear or recover 8s later!
                 val baseLockMid = 480_000L
@@ -4223,7 +4223,7 @@ class WeChatConsentProgressTest {
                 assertFalse("midway screen lock must reject", lockMidRes.ok)
                 assertEquals("SCREEN_LOCKED", lockMidRes.errorCode)
                 assertFalse(WeChatIsolationController.engine.hasActiveOcrConsentSuspension(baseLockMid + 750L))
-                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("pre_recheck=REJECTED"))
+                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("pre_recheck=REJECTED"))
                 // 8 seconds later RESULT_OK MUST fail cleanly with NO_SNAPSHOT
                 assertEquals(
                     -1L,
@@ -4234,7 +4234,7 @@ class WeChatConsentProgressTest {
                         expectedConsentSessionId = sidLockMid,
                     ),
                 )
-                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("reg_fail=NO_SNAPSHOT"))
+                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("reg_fail=NO_SNAPSHOT"))
 
                 // Midway lock on old round after newer session replaced it MUST NOT invalidate the newer round!
                 val sidOldLock = startPreResultLiveTransient(490_000L)
@@ -4287,7 +4287,7 @@ class WeChatConsentProgressTest {
                 )
                 assertFalse(conflictRes1.ok)
                 assertFalse(WeChatIsolationController.engine.hasActiveOcrConsentSuspension(500_750L))
-                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("pre_recheck=REJECTED"))
+                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("pre_recheck=REJECTED"))
 
                 // Read1=empty vs Read2=settings#90 MUST reject immediately (NOT STILL_UNREADABLE)!
                 val sidConflict2 = startPreResultLiveTransient(510_000L)
@@ -4383,7 +4383,7 @@ class WeChatConsentProgressTest {
                         expectedConsentSessionId = sidFirst,
                     ),
                 )
-                val diagAfterStaleOk = WeChatIsolationController.engine.formatLiveTimingDiagnostic()
+                val diagAfterStaleOk = WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true)
                 assertTrue(diagAfterStaleOk, diagAfterStaleOk.contains("result_cb=NONE"))
                 assertTrue(diagAfterStaleOk, diagAfterStaleOk.contains("reg_fail=NONE"))
                 // Old CANCELLED_OR_EMPTY arrives late against sidFirst -> does NOT touch sidSecond!
@@ -4391,7 +4391,7 @@ class WeChatConsentProgressTest {
                     ocrMode = "live_baseline",
                     expectedConsentSessionId = sidFirst,
                 )
-                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("result_cb=NONE"))
+                assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("result_cb=NONE"))
                 // Old or untagged cancelOcrConsentSuspensionIfMatching -> does NOT discard sidSecond!
                 assertFalse(
                     WeChatIsolationController.cancelOcrConsentSuspensionIfMatching(
@@ -4707,7 +4707,7 @@ class WeChatConsentProgressTest {
                     )
                     assertFalse("$label overlap must reject", out.ok)
                     assertFalse("$label must invalidate suspension", WeChatIsolationController.engine.hasActiveOcrConsentSuspension(base + 500L))
-                    assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic().contains("pre_recheck=REJECTED"))
+                    assertTrue(WeChatIsolationController.engine.formatLiveTimingDiagnostic(debugEnabled = true).contains("pre_recheck=REJECTED"))
                 }
             }
         } finally {
@@ -5081,9 +5081,9 @@ class WeChatConsentProgressTest {
                         explicitOneTimeUserConsent = true,
                     )
                     assertEquals(LiveReceptionStatus.ACTIVE, baselineRes.status)
-                    assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", baselineRes.debugDiagnostic)
+                    assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET" else "", baselineRes.debugDiagnostic)
                 }
-                val timingDiag = g.formatLiveTimingDiagnostic()
+                val timingDiag = g.formatLiveTimingDiagnostic(debugEnabled = true)
                 assertTrue(timingDiag, timingDiag.contains("result_cb=RESULT_OK"))
                 assertTrue(timingDiag, timingDiag.contains("reg_fail=NONE"))
                 assertTrue(timingDiag, timingDiag.contains("timeout_phase=NONE"))
@@ -5918,7 +5918,7 @@ class WeChatConsentProgressTest {
                 assertNull(g.getActiveVerifiedContact(baseMs + 280L))
                 assertFalse(g.checkScreenshotAllowed(baseMs + 280L).allowed)
                 assertFalse(g.checkActionAllowed(org.json.JSONObject().put("type", "click"), baseMs + 280L).allowed)
-                val attrDiag = g.formatLiveGuardAttributionDiagnostic()
+                val attrDiag = g.formatLiveGuardAttributionDiagnostic(debugEnabled = true)
                 assertTrue(attrDiag, attrDiag.contains("trans_origin=BRIDGE_TO_SYSTEM_PENDING"))
                 assertFalse(attrDiag.contains("林女士"))
                 assertFalse(attrDiag.contains("wxid_"))
@@ -6039,7 +6039,7 @@ class WeChatConsentProgressTest {
                     explicitOneTimeUserConsent = true,
                 )
                 assertEquals(LiveReceptionStatus.ACTIVE, baselineRes.status)
-                assertEquals("LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET", baselineRes.debugDiagnostic)
+                assertEquals(if (com.touchlink.android.BuildConfig.DEBUG) "LIVE_DIAG phase=BASELINE result=OK detail=BASELINE_SET" else "", baselineRes.debugDiagnostic)
             }
 
             // Case 3: Direct passive confirmation via projectionControlsPresent on same windowId=26 (AppSelector) also recovers cleanly
@@ -6675,7 +6675,7 @@ class WeChatConsentProgressTest {
         assertFalse(g.checkScreenshotAllowed(5_000_205L).allowed)
         assertFalse(g.checkActionAllowed(org.json.JSONObject().put("type", "click"), 5_000_205L).allowed)
         assertNull(g.getActiveVerifiedContact(5_000_205L))
-        assertTrue(g.formatLiveGuardAttributionDiagnostic().contains("trans_origin=EXPECTED_PRIMARY"))
+        assertTrue(g.formatLiveGuardAttributionDiagnostic(debugEnabled = true).contains("trans_origin=EXPECTED_PRIMARY"))
 
         val plan2 = AgentAccessibilityService.buildPassiveProbeObservationPlan(
             visibleMetas = listOf(unregSysCandidate),
@@ -6734,7 +6734,7 @@ class WeChatConsentProgressTest {
         val decision = g.checkScreenshotAllowed(5_010_250L)
         val res = live.enableFromOcr(chatAnchor, liveInput, decision, contact, true, true, explicitOneTimeUserConsent = true)
         assertEquals(LiveReceptionStatus.ACTIVE, res.status)
-        assertTrue(res.debugDiagnostic.contains("BASELINE_SET"))
+        if (com.touchlink.android.BuildConfig.DEBUG) assertTrue(res.debugDiagnostic.contains("BASELINE_SET")) else assertEquals("", res.debugDiagnostic)
         assertEquals(0, res.newlyQueuedCount)
         repeat(2) { idx ->
             val step = live.stepFromOcr(chatAnchor, liveInput.copy(nowMs = 5_010_400L + idx * 500L), decision, contact, true, true, explicitOneTimeUserConsent = true)
@@ -7269,7 +7269,7 @@ class WeChatConsentProgressTest {
             val decision = g.checkScreenshotAllowed(restoreAtMs + 100L)
             val res = live.enableFromOcr(chatAnchor, input, decision, contact, true, true, explicitOneTimeUserConsent = true)
             assertEquals(LiveReceptionStatus.ACTIVE, res.status)
-            assertTrue(res.debugDiagnostic.contains("BASELINE_SET"))
+            if (com.touchlink.android.BuildConfig.DEBUG) assertTrue(res.debugDiagnostic.contains("BASELINE_SET")) else assertEquals("", res.debugDiagnostic)
             assertEquals(0, res.newlyQueuedCount)
             repeat(2) {
                 val step = live.stepFromOcr(chatAnchor, input.copy(nowMs = restoreAtMs + 300L + it * 500L), decision, contact, true, true, explicitOneTimeUserConsent = true)
@@ -7286,7 +7286,7 @@ class WeChatConsentProgressTest {
             val dSys = runPlanProbe(g, baseMs + 300L, listOf(sys26UnreadBlank))
             assertFalse(dSys.allowed)
             assertEquals("OCR_CONSENT_SUSPENDED", dSys.errorCode)
-            assertTrue(g.formatLiveGuardAttributionDiagnostic().contains("trans_origin=CONFIRMED_SYSTEM"))
+            assertTrue(g.formatLiveGuardAttributionDiagnostic(debugEnabled = true).contains("trans_origin=CONFIRMED_SYSTEM"))
             assertTrue(g.hasActiveOcrConsentSuspension(baseMs + 310L))
             assertFalse(g.checkScreenshotAllowed(baseMs + 310L).allowed)
             assertFalse(g.checkActionAllowed(org.json.JSONObject().put("type", "click"), baseMs + 310L).allowed)
@@ -7305,7 +7305,7 @@ class WeChatConsentProgressTest {
             assertTrue(gDirect.onWindowObservation(WindowObservationInput(pkg = "com.android.systemui", windowTitle = "选择要共享的应用", windowId = 27, nowMs = baseMs + 700L, visibleWindows = listOf(sys27Readable.copy(windowTitle = "选择要共享的应用"), wechatFocused))).allowed)
             val dPick = runPlanProbe(gDirect, baseMs + 800L, listOf(sys27UnreadBlank))
             assertEquals("OCR_CONSENT_SUSPENDED", dPick.errorCode)
-            assertTrue(gDirect.formatLiveGuardAttributionDiagnostic().contains("trans_origin=CONFIRMED_SYSTEM"))
+            assertTrue(gDirect.formatLiveGuardAttributionDiagnostic(debugEnabled = true).contains("trans_origin=CONFIRMED_SYSTEM"))
             assertFalse(gDirect.checkScreenshotAllowed(baseMs + 810L).allowed)
             assertFalse(gDirect.checkActionAllowed(org.json.JSONObject().put("type", "click"), baseMs + 810L).allowed)
             assertNull(gDirect.getActiveVerifiedContact(baseMs + 810L))
@@ -7511,7 +7511,7 @@ class WeChatConsentProgressTest {
                 screenUnlocked = true,
             )
             assertTrue(g.hasActiveOcrConsentSuspension())
-            assertFalse(g.formatLiveGuardAttributionDiagnostic().contains("CLOCK_ROLLBACK"))
+            assertFalse(g.formatLiveGuardAttributionDiagnostic(debugEnabled = true).contains("CLOCK_ROLLBACK"))
 
             // Conversely, a genuine OS wall-clock rollback (nowMs < createdAtMs) MUST still fail closed with CLOCK_ROLLBACK!
             val rolledBackDec = g.checkScreenshotAllowed(nowMs = preTapNowMs - 100L)

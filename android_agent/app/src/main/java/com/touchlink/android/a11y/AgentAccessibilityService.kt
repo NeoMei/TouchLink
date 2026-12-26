@@ -1350,17 +1350,37 @@ class AgentAccessibilityService : AccessibilityService() {
                     activeImePkgs = activeInputMethodWindowPkgs(),
                     visibleMetas = visibleMetas,
                 )
-                val eventPkg = if (imeHostWin != null) {
-                    if (WeChatIsolationController.isPrepareFlowActive()) {
+                val popupHostWin = if (imeHostWin == null &&
+                    pkg == WECHAT_PACKAGE &&
+                    !WeChatIsolationController.engine.hasPendingOcrConsentSnapshotReadOnly() &&
+                    !WeChatIsolationController.hasActiveScopedCaptureOrContinuity() &&
+                    visibleMetas.size == 1
+                ) {
+                    visibleMetas.single().takeIf { m ->
+                        m.pkg == WECHAT_PACKAGE &&
+                            m.rootReadable &&
+                            m.isFocused &&
+                            !m.isDialog &&
+                            !WeChatInAppAccountDetector.hasCloneTitleMarker(m.windowTitle) &&
+                            event.windowId > 0 &&
+                            event.windowId != m.windowId &&
+                            (cls.contains("PopupWindow") || !cls.contains(".ui."))
+                    }
+                } else {
+                    null
+                }
+                val normalizedHostWin = imeHostWin ?: popupHostWin
+                val eventPkg = if (normalizedHostWin != null) {
+                    if (imeHostWin != null && WeChatIsolationController.isPrepareFlowActive()) {
                         AgentRuntime.log("ISO", "IME 键盘浮层事件归一化到主微信窗口 (imePkg=$pkg -> host=${imeHostWin.pkg})")
                     }
-                    imeHostWin.pkg
+                    normalizedHostWin.pkg
                 } else {
                     pkg
                 }
-                val eventWinId = if (imeHostWin != null) imeHostWin.windowId else event.windowId
-                val imeActivityKeep: String? = if (imeHostWin != null) {
-                    val trackedAct = getObservedWeChatActivityForWindow(imeHostWin.windowId)
+                val eventWinId = if (normalizedHostWin != null) normalizedHostWin.windowId else event.windowId
+                val imeActivityKeep: String? = if (normalizedHostWin != null) {
+                    val trackedAct = getObservedWeChatActivityForWindow(normalizedHostWin.windowId)
                     trackedAct.ifBlank {
                         val curAct = _currentActivity.value
                         if (curAct.startsWith("com.tencent.mm") || curAct.startsWith(".ui.")) curAct else ""
@@ -1924,6 +1944,100 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Captures ONLY the currently visible TYPE_INPUT_METHOD window (`w.id`) for controlled
+     * hardware pinyin candidate-bar verification without ever taking a full-display screenshot.
+     */
+    internal suspend fun <T> withActiveImeWindowBitmap(
+        overlayGate: CaptureOverlayGate? = null,
+        beforeShotCheck: () -> Boolean,
+        block: suspend (Bitmap, IntArray) -> T,
+    ): T? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+        if (!hasWindowScreenshotCapability()) return null
+        val (sw, sh) = getScreenSize()
+        val imeWin = runCatching { windows }.getOrNull().orEmpty().firstOrNull { w ->
+            if (w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD || w.id <= 0) return@firstOrNull false
+            val r = Rect()
+            w.getBoundsInScreen(r)
+            // ColorOS InputMethod surface uses full-screen translucent bounds (e.g. 0,0 - 1080,2256)
+            // with the candidate strip drawn near the bottom; opaque-row detection crops the visible strip.
+            r.width() >= (sw * 0.45f).toInt() && r.height() >= 90
+        } ?: return null
+        val imeRect = Rect().also { imeWin.getBoundsInScreen(it) }
+        val imeBoundsNorm = intArrayOf(
+            (imeRect.left * 1000 / sw.coerceAtLeast(1)).coerceIn(0, 1000),
+            (imeRect.top * 1000 / sh.coerceAtLeast(1)).coerceIn(0, 1000),
+            (imeRect.right * 1000 / sw.coerceAtLeast(1)).coerceIn(0, 1000),
+            (imeRect.bottom * 1000 / sh.coerceAtLeast(1)).coerceIn(0, 1000),
+        )
+        val imeWindowId = imeWin.id
+        val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
+        if (elapsed in 0..1060L) delay(1060L - elapsed)
+
+        suspend fun runOnce(): T? {
+            if (!beforeShotCheck()) return null
+            lastScreenshotTimeMs = System.currentTimeMillis()
+            val bmp: Bitmap? = suspendCancellableCoroutine { cont ->
+                takeScreenshotOfWindow(
+                    imeWindowId,
+                    screenshotExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            lastScreenshotTimeMs = System.currentTimeMillis()
+                            var hwBitmap: Bitmap? = null
+                            var softBitmap: Bitmap? = null
+                            try {
+                                hwBitmap = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                                runCatching { screenshot.hardwareBuffer.close() }
+                                val hw = hwBitmap
+                                if (hw == null) {
+                                    if (cont.isActive) cont.resume(null) {}
+                                    return
+                                }
+                                softBitmap = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                runCatching { hw.recycle() }
+                                hwBitmap = null
+                                val soft = softBitmap
+                                if (soft == null) {
+                                    if (cont.isActive) cont.resume(null) {}
+                                    return
+                                }
+                                softBitmap = null
+                                if (cont.isActive) {
+                                    cont.resume(soft) {}
+                                } else {
+                                    soft.recycle()
+                                }
+                            } catch (_: Throwable) {
+                                if (cont.isActive) cont.resume(null) {}
+                            } finally {
+                                runCatching { hwBitmap?.let { if (!it.isRecycled) it.recycle() } }
+                                runCatching { softBitmap?.let { if (!it.isRecycled) it.recycle() } }
+                            }
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) cont.resume(null) {}
+                        }
+                    },
+                )
+            }
+            if (bmp == null) return null
+            return try {
+                if (!beforeShotCheck()) null else block(bmp, imeBoundsNorm)
+            } finally {
+                runCatching { if (!bmp.isRecycled) bmp.recycle() }
+            }
+        }
+
+        return if (overlayGate != null) {
+            overlayGate.withOverlayTemporarilyHidden { runOnce() }
+        } else {
+            runOnce()
+        }
+    }
+
     internal fun hasUnexpectedOverlayForOcrReconcile(screenW: Int, screenH: Int): Boolean {
         val winList = runCatching { windows }.getOrNull().orEmpty()
         for (w in winList) {
@@ -1987,6 +2101,7 @@ class AgentAccessibilityService : AccessibilityService() {
             val title: String,
             val winId: Int,
             val rootReadable: Boolean,
+            val parentWinId: Int = -1,
         )
 
         val rawApps = ArrayList<RawWin>()
@@ -2148,6 +2263,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 runCatching { r?.recycle() }
                 continue
             }
+            val parentWinId = runCatching { w.parent?.id ?: -1 }.getOrDefault(-1)
             if (r == null || rPkg.isEmpty()) {
                 @Suppress("DEPRECATION")
                 runCatching { r?.recycle() }
@@ -2162,6 +2278,7 @@ class AgentAccessibilityService : AccessibilityService() {
                         title = title,
                         winId = winId,
                         rootReadable = false,
+                        parentWinId = parentWinId,
                     )
                 )
                 continue
@@ -2176,6 +2293,7 @@ class AgentAccessibilityService : AccessibilityService() {
                 title = title,
                 winId = winId,
                 rootReadable = true,
+                parentWinId = parentWinId,
             )
             if (!retainRoots) {
                 @Suppress("DEPRECATION")
@@ -2187,6 +2305,36 @@ class AgentAccessibilityService : AccessibilityService() {
         }
 
         if (rawMetas.isNotEmpty() || rawApps.isNotEmpty()) {
+            if (!hasPendingConsent && !WeChatIsolationController.hasActiveScopedCaptureOrContinuity() && rawMetas.size > 1) {
+                val fullFocusedPrimaryHost = rawMetas.firstOrNull { rm ->
+                    val area = rm.bounds.width().toLong() * rm.bounds.height().toLong()
+                    rm.pkg == WECHAT_PACKAGE &&
+                        rm.rootReadable &&
+                        rm.focused &&
+                        area >= (screenArea * 82L) / 100L &&
+                        !WeChatInAppAccountDetector.hasCloneTitleMarker(rm.title)
+                }
+                if (fullFocusedPrimaryHost != null) {
+                    fun isTinyUnfocusedWeChatPopup(rm: RawWin): Boolean {
+                        if (rm.winId == fullFocusedPrimaryHost.winId) return false
+                        val area = rm.bounds.width().toLong().coerceAtLeast(0L) * rm.bounds.height().toLong().coerceAtLeast(0L)
+                        val samePrimaryTokenOrReadable =
+                            rm.parentWinId == fullFocusedPrimaryHost.winId ||
+                                (rm.pkg == WECHAT_PACKAGE && rm.rootReadable)
+                        return samePrimaryTokenOrReadable &&
+                            !rm.focused &&
+                            !WeChatInAppAccountDetector.hasCloneTitleMarker(rm.title) &&
+                            area in 0L..((screenArea * 18L) / 100L)
+                    }
+                    val removedApps = rawApps.filter { isTinyUnfocusedWeChatPopup(it) }
+                    for (rem in removedApps) {
+                        @Suppress("DEPRECATION")
+                        runCatching { rem.root?.recycle() }
+                    }
+                    rawApps.removeAll { isTinyUnfocusedWeChatPopup(it) }
+                    rawMetas.removeAll { isTinyUnfocusedWeChatPopup(it) }
+                }
+            }
             val orderComparator = compareByDescending<RawWin> { it.layer }
                 .thenByDescending { (if (it.focused) 2 else 0) + (if (it.active) 1 else 0) }
             rawMetas.sortWith(orderComparator)

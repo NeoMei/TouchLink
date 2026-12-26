@@ -23,6 +23,7 @@ from app.gateway.ws_hub import RpcCallError
 from app.services.wechat_cs_engine import is_valid_wechat_id
 from app.services.wechat_ui_locator import (
     device_exec_lock,
+    is_system_dual_app_chooser,
     unwrap_observation,
     verify_chat_title,
 )
@@ -191,8 +192,20 @@ def _is_simulated_device(dev: Device | None, ws_hub, device_id: str) -> bool:
     return "simulated_test_device" in sess_caps or "simulated_test_device" in dev_caps
 
 
+def _session_supported_methods(ws_hub, device_id: str) -> set[str]:
+    sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
+    if sess is None or not getattr(sess, "registered", False) or getattr(sess, "closed", False):
+        return set()
+    raw = list(getattr(sess, "supported_methods", None) or [])
+    return {str(m).strip() for m in raw if str(m).strip()}
+
+
 def device_has_verified_chat_prepare_capability(dev: Device | None, ws_hub, device_id: str) -> bool:
-    return VERIFIED_CHAT_PREPARE_CAPABILITY in _session_or_device_caps(dev, ws_hub, device_id)
+    if VERIFIED_CHAT_PREPARE_CAPABILITY in _session_or_device_caps(dev, ws_hub, device_id):
+        return True
+    if _is_simulated_device(dev, ws_hub, device_id):
+        return False
+    return "wechat.preparePrivateChat" in _session_supported_methods(ws_hub, device_id)
 
 
 def _is_primary_sub_ready(sub: ServiceSubscription | None, device_id: str, now: datetime | None = None) -> bool:
@@ -473,7 +486,33 @@ def verify_prepared_chat_snapshot(
             expected_session=expected_session,
         )
 
-    if not isinstance(obs_dict, dict) or not isinstance(obs_dict.get("nodes"), list) or not obs_dict.get("nodes"):
+    if not isinstance(obs_dict, dict):
+        return False, "TITLE_MISSING", "切窗后未获取到有效界面节点，已阻断发送"
+
+    win_source = str(obs_dict.get("wechat_window_source") or "").strip().lower()
+    block_code = str(obs_dict.get("block_error_code") or "").strip()
+    if (
+        win_source == "dual_app_chooser"
+        or block_code in {"DUAL_APP_CHOOSER_ACTIVE", "DUAL_APP_CHOOSER_VISIBLE", "DUAL_WECHAT_CHOOSER_BLOCKED"}
+        or is_system_dual_app_chooser(obs_dict, clone_slot="primary")
+    ):
+        _invalidate_contact()
+        return False, "DUAL_APP_CHOOSER_VISIBLE", "切窗后检测到系统分身应用选择器，禁止推断分身身份，已阻断发送"
+
+    if win_source == "clone_b" or block_code in {
+        "CLONE_SLOT_MISMATCH",
+        "CLONE_WINDOW_FORBIDDEN",
+        "CLONE_WECHAT_BLOCKED",
+        "WECHAT_CLONE_BLOCKED",
+    }:
+        _clear_bound()
+        return False, "CLONE_SLOT_MISMATCH", "切窗后检测到分身微信窗口，已阻断发送"
+
+    if block_code == "IN_APP_ACCOUNT_SWITCHED":
+        _clear_bound()
+        return False, "IN_APP_ACCOUNT_SWITCHED", "切窗后检测到主微信号已切换，已阻断发送"
+
+    if not isinstance(obs_dict.get("nodes"), list) or not obs_dict.get("nodes"):
         return False, "TITLE_MISSING", "切窗后未获取到有效界面节点，已阻断发送"
 
     obs_pkg = str(obs_dict.get("pkg") or obs_dict.get("package") or "").strip()
@@ -612,9 +651,10 @@ async def prepare_verified_private_chat(
             return False, "DEVICE_PAUSED", "绑定设备已暂停，无法执行通知唤醒", {}
 
         caps = {str(c).strip() for c in (getattr(sess, "capabilities", None) or []) if str(c).strip()}
+        methods = {str(m).strip() for m in (getattr(sess, "supported_methods", None) or []) if str(m).strip()}
         if "simulated_test_device" in caps:
             return False, "SIMULATED_IDENTITY_FORBIDDEN", "模拟测试设备禁止执行真机私聊核验切换", {}
-        if VERIFIED_CHAT_PREPARE_CAPABILITY not in caps:
+        if VERIFIED_CHAT_PREPARE_CAPABILITY not in caps and "wechat.preparePrivateChat" not in methods:
             return False, "DEVICE_CAPABILITY_UNSUPPORTED", "设备未声明私聊切换核验能力", {}
         if resume_only and VERIFIED_CHAT_FOLLOW_CAPABILITY not in caps:
             return False, "DEVICE_CAPABILITY_UNSUPPORTED", "设备未声明已核验私聊通知唤醒能力", {}
@@ -659,6 +699,8 @@ async def prepare_verified_private_chat(
         if prep_res.get("ok") is not True:
             raw_code = str(prep_res.get("error_code") or "").strip()
             err_code = raw_code if _SAFE_ERROR_CODE_RE.match(raw_code) else "PREPARE_PRIVATE_CHAT_FAILED"
+            if err_code in {"DUAL_APP_CHOOSER_ACTIVE", "DUAL_WECHAT_CHOOSER_BLOCKED"}:
+                err_code = "DUAL_APP_CHOOSER_VISIBLE"
             if _prep_response_invalidates_identity(
                 prep_res,
                 err_code,
@@ -709,7 +751,8 @@ async def prepare_verified_private_chat(
             snap_raw = await ws_hub.call_rpc(
                 device_id,
                 "observe.snapshot",
-                {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120},
+                {"include_tree": True, "include_screenshot": False, "som_overlay": False, "max_nodes": 120,
+                 "purpose": "verified_send_chat"},
                 timeout=rpc_timeout,
                 session=sess,
             )

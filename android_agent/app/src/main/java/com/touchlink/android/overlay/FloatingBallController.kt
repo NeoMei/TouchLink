@@ -54,6 +54,8 @@ class FloatingBallController(
     private val onTapCheckUnreadHint: (() -> Unit)? = null,
     private val onOverlayHiddenOrExited: (() -> Unit)? = null,
     private val onTapConfirmLatestBottom: (() -> Unit)? = null,
+    private val onTapConfirmOperatorAction: (() -> Unit)? = null,
+    private val onTapCancelOperatorAction: (() -> Unit)? = null,
 ) : CaptureOverlayGate {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -68,6 +70,10 @@ class FloatingBallController(
     private var unreadHintRow: LinearLayout? = null
     private var unreadHintBtn: TextView? = null
     private var unreadHintInfo: TextView? = null
+    private var operatorActionRow: LinearLayout? = null
+    private var operatorActionInfo: TextView? = null
+    private var operatorConfirmBtn: TextView? = null
+    private var operatorCancelBtn: TextView? = null
     private var backfillEnabled: Boolean = false
     private var liveActiveState: Boolean = false
     private var unreadHintVisible: Boolean = false
@@ -75,6 +81,10 @@ class FloatingBallController(
     private var unreadHintDisclosureText: String = "仅在本机识别主微信顶栏和底栏，不上传"
     private var unreadHintResultText: String = ""
     private var lastUnreadHintSeq: Long = 0L
+    private var operatorActionVisible: Boolean = false
+    private var operatorActionBusy: Boolean = false
+    private var operatorActionSummaryText: String = ""
+    private var operatorActionConfirmText: String = "确认执行"
     private var awaitingBottomConfirmState: Boolean = false
     private var titleView: TextView? = null
     private var subtitleView: TextView? = null
@@ -161,12 +171,38 @@ class FloatingBallController(
     private val expandedWidthPx get() = if (backfillEnabled) dp(352) else dp(258)
     private val baseCardHeightPx get() = dp(56)
     private val unreadHintRowHeightPx get() = dp(44)
-    private val cardHeightPx
-        get() = if (isExpanded && !isRunningState && unreadHintVisible) {
-            baseCardHeightPx + unreadHintRowHeightPx
-        } else {
-            baseCardHeightPx
+    private val operatorActionRowHeightPx get() = dp(44)
+    private val cardHeightPx: Int
+        get() {
+            var h = baseCardHeightPx
+            if (isExpanded && !isRunningState && unreadHintVisible) {
+                h += unreadHintRowHeightPx
+            }
+            if (isExpanded && !isRunningState && operatorActionVisible) {
+                h += operatorActionRowHeightPx
+            }
+            return h
         }
+
+    fun updateOperatorActionPrompt(
+        visible: Boolean,
+        summaryText: String = "",
+        confirmLabel: String = "确认执行",
+        busy: Boolean = false,
+    ) {
+        mainHandler.post {
+            if (isShutdown) return@post
+            operatorActionVisible = visible
+            operatorActionBusy = busy
+            operatorActionSummaryText = summaryText
+            operatorActionConfirmText = confirmLabel.ifBlank { "确认执行" }
+            applyOperatorActionUiInternal()
+        }
+    }
+
+    fun clearOperatorActionPrompt() {
+        updateOperatorActionPrompt(visible = false)
+    }
 
     fun updateUnreadHint(
         visible: Boolean,
@@ -246,6 +282,9 @@ class FloatingBallController(
 
     fun shutdown() {
         isShutdown = true
+        operatorActionVisible = false
+        operatorActionBusy = false
+        operatorActionSummaryText = ""
         onOverlayHiddenOrExited?.invoke()
         visibilityController.onServiceShutdown()
         runOnMainSyncOrPost {
@@ -271,6 +310,10 @@ class FloatingBallController(
         unreadHintRow = null
         unreadHintBtn = null
         unreadHintInfo = null
+        operatorActionRow = null
+        operatorActionInfo = null
+        operatorConfirmBtn = null
+        operatorCancelBtn = null
         unreadHintVisible = false
         unreadHintChecking = false
         unreadHintResultText = ""
@@ -484,8 +527,57 @@ class FloatingBallController(
         hintRow.addView(hintBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         hintRow.addView(hintInfo, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
+        // Productized operator short-code command & cross-chat reply confirmation row
+        val opRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(2), dp(10), dp(6))
+            visibility = if (isExpanded && !isRunningState && operatorActionVisible) View.VISIBLE else View.GONE
+        }
+        val opInfo = TextView(context).apply {
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false
+            setPadding(0, 0, dp(6), 0)
+        }
+        val opConfirm = TextView(context).apply {
+            text = operatorActionConfirmText
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#059669"))
+            }
+        }
+        val opCancel = TextView(context).apply {
+            text = "取消"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#475569"))
+            }
+        }
+        opRow.addView(opInfo, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        opRow.addView(opConfirm, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            rightMargin = dp(6)
+        })
+        opRow.addView(opCancel, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
         card.addView(topRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, baseCardHeightPx))
         card.addView(hintRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, unreadHintRowHeightPx))
+        card.addView(opRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, operatorActionRowHeightPx))
 
         val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -499,7 +591,7 @@ class FloatingBallController(
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             x = dp(10)
-            y = (screenHeight() * 0.36f).toInt()
+            y = (screenHeight() * 0.16f).toInt()
             if (visibilityController.isSuppressed()) {
                 alpha = 0f
             }
@@ -535,6 +627,16 @@ class FloatingBallController(
                 onTapCheckUnreadHint?.invoke()
             }
         }
+        attachDragAndTap(opConfirm, card, lp) {
+            if (!operatorActionBusy) {
+                onTapConfirmOperatorAction?.invoke()
+            }
+        }
+        attachDragAndTap(opCancel, card, lp) {
+            if (!operatorActionBusy) {
+                onTapCancelOperatorAction?.invoke()
+            }
+        }
 
         runCatching {
             wm.addView(card, lp)
@@ -548,11 +650,16 @@ class FloatingBallController(
             unreadHintRow = hintRow
             unreadHintBtn = hintBtn
             unreadHintInfo = hintInfo
+            operatorActionRow = opRow
+            operatorActionInfo = opInfo
+            operatorConfirmBtn = opConfirm
+            operatorCancelBtn = opCancel
             titleView = title
             subtitleView = subtitle
             iconBadge = badge
             params = lp
             applyUnreadHintUiInternal()
+            applyOperatorActionUiInternal()
         }
     }
 
@@ -612,8 +719,10 @@ class FloatingBallController(
             content.visibility = View.VISIBLE
             content.alpha = 0f
             unreadHintRow?.visibility = if (!isRunningState && unreadHintVisible) View.VISIBLE else View.GONE
+            operatorActionRow?.visibility = if (!isRunningState && operatorActionVisible) View.VISIBLE else View.GONE
         } else {
             unreadHintRow?.visibility = View.GONE
+            operatorActionRow?.visibility = View.GONE
         }
 
         widthAnim?.cancel()
@@ -634,9 +743,11 @@ class FloatingBallController(
                     if (!isExpanded) {
                         content.visibility = View.GONE
                         unreadHintRow?.visibility = View.GONE
+                        operatorActionRow?.visibility = View.GONE
                     } else {
                         content.alpha = 1f
                         applyUnreadHintUiInternal()
+                        applyOperatorActionUiInternal()
                     }
                 }
             })
@@ -710,7 +821,29 @@ class FloatingBallController(
             }
         }
         applyUnreadHintUiInternal()
+        applyOperatorActionUiInternal()
         iconBadge?.setRunning(running)
+    }
+
+    private fun applyOperatorActionUiInternal() {
+        val showRow = isExpanded && !isRunningState && operatorActionVisible
+        operatorActionRow?.visibility = if (showRow) View.VISIBLE else View.GONE
+        operatorActionInfo?.text = operatorActionSummaryText
+        operatorConfirmBtn?.apply {
+            text = if (operatorActionBusy) "处理中…" else operatorActionConfirmText
+            alpha = if (operatorActionBusy) 0.65f else 1f
+            isEnabled = !operatorActionBusy
+        }
+        operatorCancelBtn?.apply {
+            alpha = if (operatorActionBusy) 0.55f else 1f
+            isEnabled = !operatorActionBusy
+        }
+        val lp = params
+        val card = rootCard
+        if (lp != null && card != null && lp.height != cardHeightPx) {
+            lp.height = cardHeightPx
+            runCatching { wm.updateViewLayout(card, lp) }
+        }
     }
 
     private fun applyUnreadHintUiInternal() {

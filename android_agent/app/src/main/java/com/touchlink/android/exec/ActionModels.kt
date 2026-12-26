@@ -190,7 +190,7 @@ internal fun formatUnreadCacheRereadDiagnostic(
     diag: UnreadCacheRereadDiag?,
     debugEnabled: Boolean = BuildConfig.DEBUG,
 ): String {
-    if (!BuildConfig.DEBUG || !debugEnabled || diag == null) return ""
+    if (!debugEnabled || diag == null) return ""
     return "OBS_CACHE purpose_reconcile=${diag.purposeReconcile} attempted=${diag.attempted} " +
         "skip=${diag.skipReason.name} outcome=${diag.outcome.name} " +
         "clear_calls=${diag.clearSubtreeCalls} clear_ok=${diag.clearSubtreeSucceeded} " +
@@ -230,7 +230,7 @@ internal fun formatObserveTreeDiagnostic(
     rpcNodeCount: Int,
     debugEnabled: Boolean = BuildConfig.DEBUG,
 ): String {
-    if (!BuildConfig.DEBUG || !debugEnabled) return ""
+    if (!debugEnabled) return ""
     val eff = (stats ?: UiTreeExtractDiagStats()).copy(
         guardAllowed = guardAllowed,
         postGuardAllowed = postGuardAllowed,
@@ -546,6 +546,35 @@ internal class ActionIsolationGuard(
         errorCode = errorCode,
         detail = detail,
     )
+
+    fun currentEngine(): WeChatGuardEngine = engineProvider()
+
+    fun currentNowMs(): Long = nowMsProvider()
+
+    fun isVerifiedPrimaryWeChatForeground(): Boolean {
+        if (screenLockedProvider()) return false
+        val livePkg = currentPkgProvider().trim()
+        if (!WeChatInAppAccountDetector.isWeChatPackage(livePkg)) return false
+        val liveWinTitle = currentWindowTitleProvider().trim()
+        if (WeChatInAppAccountDetector.hasCloneTitleMarker(liveWinTitle)) return false
+        val nowMs = nowMsProvider()
+        val engine = engineProvider()
+        val decision = engine.checkScreenshotAllowed(nowMs)
+        if (!decision.allowed || decision.source != WeChatWindowSource.PRIMARY_VERIFIED || !decision.inAppAccountVerified) {
+            return false
+        }
+        val visibleWindows = visibleWindowsProvider()
+        if (visibleWindows.isNotEmpty()) {
+            val only = visibleWindows.singleOrNull() ?: return false
+            if (!WeChatInAppAccountDetector.isWeChatPackage(only.pkg) ||
+                only.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(only.windowTitle)
+            ) {
+                return false
+            }
+        }
+        return true
+    }
 
     companion object {
         private val LOCK_EXEMPT_TYPES = setOf(

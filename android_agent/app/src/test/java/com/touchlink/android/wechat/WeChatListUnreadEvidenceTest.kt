@@ -515,7 +515,11 @@ class WeChatListUnreadEvidenceTest {
                 // Immediate second tap while in flight -> ignored!
                 assertFalse(coord.triggerFromUserClick(tapToken))
                 shotGate.complete(Unit)
-                delay(40L)
+                kotlinx.coroutines.withTimeout(1_000L) {
+                    while (releasedCount.get() < 1) {
+                        delay(10L)
+                    }
+                }
                 // Rapid tap within 1500ms cooldown -> ignored!
                 assertFalse(coord.triggerFromUserClick(tapToken))
                 assertEquals(1, shotCalls.get())

@@ -216,7 +216,11 @@ class WeChatLiveTimeBarAndAvatarNoiseTest {
         )
         assertEquals(baseRes.messageZh, LiveReceptionStatus.ACTIVE, baseRes.status)
         assertEquals(0, baseRes.newlyQueuedCount)
-        assertTrue(baseRes.debugDiagnostic.contains("BASELINE_SET"))
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            assertTrue(baseRes.debugDiagnostic.contains("BASELINE_SET"))
+        } else {
+            assertEquals("", baseRes.debugDiagnostic)
+        }
 
         // New message arrives: message area shifts up; hint and top titles remain, old bubbles shift up.
         // Keep shift <= 105 so the right-card Q block (top=259) stays inside the chat band (top >= 148) instead of being parsed as header.
