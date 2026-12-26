@@ -584,4 +584,35 @@ async def resolve_device_managed_profile(
     }
     if known_tails:
         result["known_contact_tails"] = known_tails
+    raw_cfg = sub.channel_config_json if isinstance(sub.channel_config_json, dict) else {}
+    perm_ver = raw_cfg.get("permanent_verifications")
+    if (
+        isinstance(perm_ver, dict)
+        and int(perm_ver.get("binding_version") or 0) == int(getattr(sub, "binding_version", 1) or 1)
+        and str(perm_ver.get("device_id") or "").strip() == dev.id
+        and str(perm_ver.get("verified_wechat_id") or "").strip() == (sub.wechat_id or "").strip()
+    ):
+        raw_contacts = perm_ver.get("contacts")
+        if isinstance(raw_contacts, dict) and raw_contacts:
+            verified_list: list[dict[str, str]] = []
+            for item in raw_contacts.values():
+                if not isinstance(item, dict):
+                    continue
+                ctv_id = str(item.get("contact_verification_id") or "").strip()
+                sid = str(item.get("stable_contact_id") or "").strip()
+                dname = str(item.get("contact_display_name") or "").strip()
+                lrole = str(item.get("live_role") or "").strip()
+                if ctv_id and sid and dname and lrole in ("customer", "operator"):
+                    verified_list.append(
+                        {
+                            "contact_verification_id": ctv_id,
+                            "stable_contact_id": sid,
+                            "contact_display_name": dname,
+                            "live_role": lrole,
+                            "source_proof": str(item.get("source_proof") or "media_projection_contact_profile").strip(),
+                            "dedupe_key": str(item.get("dedupe_key") or "").strip(),
+                        }
+                    )
+            if verified_list:
+                result["permanent_verified_contacts"] = verified_list
     return result

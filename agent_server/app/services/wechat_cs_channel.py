@@ -667,7 +667,7 @@ async def record_device_home_patrol_clean(
     payload: dict[str, Any] | None = None,
 ) -> bool:
     raw = payload or {}
-    if raw.get("top_header_clean") is not True:
+    if raw.get("top_header_clean") is not True and raw.get("verified_contacts_clean") is not True:
         return False
     if str(raw.get("wechat_clone_slot") or "").strip().lower() != "primary" or raw.get("android_user_id") != 0:
         return False

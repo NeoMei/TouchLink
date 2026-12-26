@@ -2522,6 +2522,7 @@ object WeChatIsolationController {
                 AgentRuntime.bumpLoginEpoch()
             }
             engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+            mergeServerPermanentContactsIntoVaultLocked(normalized)
             hydratePermanentVaultLocked()
             refreshSensitiveContextLocked(effectiveSettings)
             continuityStateEpoch++
@@ -2614,6 +2615,72 @@ object WeChatIsolationController {
         runCatching { saver.invoke(engine.exportPermanentVerificationVault()) }
     }
 
+    private fun mergeServerPermanentContactsIntoVaultLocked(profile: WeChatManagedProfileState) {
+        if (!profile.active || profile.wechatId.isBlank() || profile.subscriptionId.isBlank() || profile.bindingVersion <= 0) {
+            return
+        }
+        if (profile.permanentVerifiedContacts.isEmpty()) return
+        val saver = permanentVaultSaveHook ?: return
+        val existing = loadStoredPermanentVaultLocked()?.takeIf { v ->
+            v.primaryWechatId == profile.wechatId &&
+                v.subscriptionId == profile.subscriptionId &&
+                v.bindingVersion == profile.bindingVersion &&
+                v.managedProfileActive
+        }
+        val nowMs = System.currentTimeMillis()
+        val mergedByKey = LinkedHashMap<String, VerifiedContactSession>()
+        existing?.contacts?.forEach { c ->
+            mergedByKey["${c.role.wire}:${c.stableContactId}"] = c
+        }
+        var addedAny = false
+        for (seed in profile.permanentVerifiedContacts) {
+            val role = if (seed.liveRole == "operator") ContactVerificationRole.MANAGER else ContactVerificationRole.CUSTOMER
+            val key = "${role.wire}:${seed.stableContactId}"
+            if (!mergedByKey.containsKey(key)) {
+                mergedByKey[key] = VerifiedContactSession(
+                    verificationId = seed.contactVerificationId,
+                    role = role,
+                    stableContactId = seed.stableContactId,
+                    displayTitle = seed.displayName,
+                    profileNickname = seed.displayName,
+                    primaryWechatId = profile.wechatId,
+                    androidUserId = 0,
+                    cloneSlot = "primary",
+                    windowId = -1,
+                    chatWindowTitle = seed.displayName,
+                    inboundConfirmed = true,
+                    pairingCode = "",
+                    sourceProof = seed.sourceProof,
+                    verifiedAtMs = nowMs,
+                    expiresAtMs = Long.MAX_VALUE,
+                    dedupeKey = seed.dedupeKey,
+                    serverVerificationId = seed.contactVerificationId,
+                    subscriptionId = profile.subscriptionId,
+                    bindingVersion = profile.bindingVersion,
+                    chatEntered = true,
+                    captureConsentMode = "explicit_one_time_user_consent",
+                    serverVerifiedAtMs = nowMs,
+                    serverExpiresAtMs = Long.MAX_VALUE,
+                    managedProfileActive = true,
+                )
+                addedAny = true
+            }
+        }
+        if (existing == null || addedAny || !existing.primaryByOcr) {
+            val updatedVault = PermanentVerificationVaultSnapshot(
+                primaryWechatId = profile.wechatId,
+                primaryWechatName = profile.wechatAccountName.ifBlank { existing?.primaryWechatName.orEmpty() },
+                primaryByOcr = true,
+                primaryVerifiedAtMs = existing?.primaryVerifiedAtMs?.takeIf { it > 0L } ?: nowMs,
+                subscriptionId = profile.subscriptionId,
+                bindingVersion = profile.bindingVersion,
+                managedProfileActive = true,
+                contacts = mergedByKey.values.toList(),
+            )
+            runCatching { saver.invoke(updatedVault) }
+        }
+    }
+
     private fun hydratePermanentVaultLocked() {
         val loader = permanentVaultLoadHook ?: return
         val vault = runCatching { loader.invoke() }.getOrNull() ?: return
@@ -2621,6 +2688,16 @@ object WeChatIsolationController {
             val wxId = vault.primaryWechatId.trim()
             if (wxId.isNotEmpty()) {
                 AgentRuntime.setWechatVerification(true, wxId)
+            }
+            val firstContact = vault.contacts.firstOrNull()
+            if (firstContact != null) {
+                AgentRuntime.setWechatContactVerification(
+                    true,
+                    firstContact.stableContactId,
+                    firstContact.displayTitle,
+                    firstContact.serverVerificationId.isNotBlank(),
+                    firstContact.serverVerificationId,
+                )
             }
         }
     }
@@ -2688,7 +2765,9 @@ object WeChatIsolationController {
             )
             lastManualSettings = res
             AgentRuntime.bumpLoginEpoch()
-            if (!hasValidManagedProfileLocked(res)) {
+            val storedManagedVault = loadStoredPermanentVaultLocked()?.managedProfileActive == true ||
+                previous.wechatCsSubscriptionId.isNotBlank()
+            if (!hasValidManagedProfileLocked(res) && !storedManagedVault) {
                 invalidateIssuedPersonalIdentityLocked(reasonZh, errorCode)
                 notice = buildContinuityInvalidationNoticeLocked(errorCode, reasonZh)
             }
