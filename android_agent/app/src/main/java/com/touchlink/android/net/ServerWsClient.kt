@@ -810,6 +810,7 @@ class ServerWsClient(
                                 val hasManagedNow = WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)
                                 if (hasManagedNow && !hadManagedBefore) {
                                     sendHeartbeatFrame(webSocket, connId, includeAppUsage = false)
+                                    com.touchlink.android.agent.AgentForegroundService.activeInstance?.refreshManagedStandbyOverlayIfNeeded()
                                 }
                                 if (hasManagedNow) {
                                     AgentRuntime.log("WS", "设备注册成功，已同步受管主微信配置（待核实）")
@@ -826,6 +827,9 @@ class ServerWsClient(
                             val hasManagedNow = WeChatIsolationController.hasActiveManagedProfile(latestDeviceId)
                             if (hasManagedNow != hadManagedBefore) {
                                 sendHeartbeatFrame(webSocket, connId, includeAppUsage = false)
+                                if (hasManagedNow) {
+                                    com.touchlink.android.agent.AgentForegroundService.activeInstance?.refreshManagedStandbyOverlayIfNeeded()
+                                }
                             }
                             if (hbRes.applied) {
                                 AgentRuntime.log("WS", "已通过心跳通道同步受管主微信配置")

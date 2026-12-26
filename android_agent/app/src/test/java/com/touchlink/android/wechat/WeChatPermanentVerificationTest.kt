@@ -268,6 +268,31 @@ class WeChatPermanentVerificationTest {
             PermanentVerificationVaultSnapshot.fromJsonString(persistedJson)!!
         )
         assertTrue(hydrated)
+        val coldPassiveObs = coldEngine.onWindowObservation(
+            WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowId = 301,
+                nowMs = thirtyDaysLater + 9_500L,
+                nodes = emptyList(),
+                osWindowUserMatchPrimary = null,
+                visibleWindows = listOf(
+                    VisibleWindowMeta(
+                        pkg = WECHAT_PACKAGE,
+                        windowTitle = "微信",
+                        windowId = 301,
+                        isFocused = true,
+                        isActive = true,
+                        isDialog = false,
+                        osWindowUserMatchPrimary = null,
+                        rootReadable = true,
+                    )
+                ),
+            )
+        )
+        assertTrue(coldPassiveObs.allowed)
+        assertEquals(WeChatWindowSource.PRIMARY_VERIFIED, coldPassiveObs.source)
+        assertEquals("neomei", coldPassiveObs.observedWechatId)
+        assertTrue(coldPassiveObs.inAppAccountVerified)
         val coldActivated = coldEngine.activatePermanentContactByChatTitleOnSoleWindow(
             chatTitle = "酷客",
             windowId = 301,
