@@ -322,6 +322,136 @@ internal object WeChatOcrChatNavigator {
             .replace(Regex("""\s+"""), "")
             .trimEnd('.', '…')
 
+    internal fun normalizeBubbleKey(raw: String): String =
+        raw.replace(Regex("""\s+"""), "").trim()
+
+    internal fun bubblesMatchFuzzy(a: String, b: String): Boolean {
+        val na = normalizePreviewKey(a)
+        val nb = normalizePreviewKey(b)
+        if (na.isEmpty() || nb.isEmpty()) return false
+        if (na == nb) return true
+        val pLen = minOf(na.length, nb.length, 10)
+        if (pLen >= 4 && (na.startsWith(nb.take(pLen)) || nb.startsWith(na.take(pLen)))) return true
+        val sLen = minOf(na.length, nb.length, 10)
+        if (sLen >= 4 && (na.endsWith(nb.takeLast(sLen)) || nb.endsWith(na.takeLast(sLen)))) return true
+        return false
+    }
+
+    data class InboundBubbleCandidate(
+        val text: String,
+        val normKey: String,
+        val rightSelfAnchorKey: String,
+        val occurrenceAfterRightSelf: Int,
+    )
+
+    internal fun collectNewInboundBubblesFromPrivateChat(
+        visibleBubbles: List<WeChatChatBackfillVerifier.ParsedChatItem>,
+        knownAnchors: List<String>,
+        deliveredNormKeys: Set<String>,
+        lastDeliveredRightSelfPair: Pair<String, Int>?,
+        hasExplicitUnreadTrigger: Boolean,
+        unreadCountHint: Int,
+    ): List<InboundBubbleCandidate> {
+        val clean = visibleBubbles.filter { item ->
+            !item.isSystemNotice &&
+                item.text.trim().isNotEmpty() &&
+                (item.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND ||
+                    item.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF)
+        }
+        if (clean.isEmpty()) return emptyList()
+        if (clean.last().side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) {
+            return emptyList()
+        }
+
+        val validAnchors = knownAnchors.map { it.trim() }.filter { it.isNotEmpty() }
+        val lastRightSelfIdx = clean.indexOfLast { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }
+
+        if (lastRightSelfIdx >= 0) {
+            val rightSelfKey = normalizeBubbleKey(clean[lastRightSelfIdx].text).take(48)
+            val afterSelf = clean.subList(lastRightSelfIdx + 1, clean.size)
+            if (afterSelf.isEmpty()) return emptyList()
+
+            val trackedCount = if (lastDeliveredRightSelfPair != null &&
+                bubblesMatchFuzzy(lastDeliveredRightSelfPair.first, rightSelfKey)
+            ) {
+                lastDeliveredRightSelfPair.second
+            } else {
+                0
+            }
+
+            val startIdxInAfter = when {
+                trackedCount in 1 until afterSelf.size -> trackedCount
+                trackedCount >= afterSelf.size && afterSelf.all { b ->
+                    val nk = normalizeBubbleKey(b.text)
+                    nk in deliveredNormKeys || validAnchors.any { bubblesMatchFuzzy(b.text, it) }
+                } -> return emptyList()
+                else -> {
+                    val lastKnownInAfter = afterSelf.indexOfLast { b ->
+                        val nk = normalizeBubbleKey(b.text)
+                        nk in deliveredNormKeys || validAnchors.any { bubblesMatchFuzzy(b.text, it) }
+                    }
+                    lastKnownInAfter + 1
+                }
+            }
+
+            val out = ArrayList<InboundBubbleCandidate>()
+            for (idx in startIdxInAfter until afterSelf.size) {
+                val txt = afterSelf[idx].text.trim()
+                val nk = normalizeBubbleKey(txt)
+                if (nk.isNotEmpty()) {
+                    out.add(
+                        InboundBubbleCandidate(
+                            text = txt,
+                            normKey = nk,
+                            rightSelfAnchorKey = rightSelfKey,
+                            occurrenceAfterRightSelf = idx + 1,
+                        )
+                    )
+                }
+            }
+            return out
+        }
+
+        // No RIGHT_SELF bubble visible on screen: anchor against deliveredNormKeys / knownAnchors
+        val anchorIdx = clean.indexOfLast { b ->
+            val nk = normalizeBubbleKey(b.text)
+            nk in deliveredNormKeys || validAnchors.any { bubblesMatchFuzzy(b.text, it) }
+        }
+        val slice: List<WeChatChatBackfillVerifier.ParsedChatItem> = when {
+            anchorIdx >= 0 -> clean.subList(anchorIdx + 1, clean.size)
+            hasExplicitUnreadTrigger -> {
+                var trailingLeft = 0
+                for (i in clean.indices.reversed()) {
+                    if (clean[i].side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
+                        trailingLeft++
+                    } else {
+                        break
+                    }
+                }
+                val countToTake = if (validAnchors.isNotEmpty()) {
+                    trailingLeft
+                } else {
+                    minOf(maxOf(1, unreadCountHint), trailingLeft)
+                }
+                if (countToTake > 0) clean.takeLast(countToTake) else emptyList()
+            }
+            else -> emptyList()
+        }
+
+        return slice.mapIndexedNotNull { idx, item ->
+            if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) return@mapIndexedNotNull null
+            val txt = item.text.trim()
+            val nk = normalizeBubbleKey(txt)
+            if (nk.isEmpty() || nk in deliveredNormKeys) return@mapIndexedNotNull null
+            InboundBubbleCandidate(
+                text = txt,
+                normKey = nk,
+                rightSelfAnchorKey = "",
+                occurrenceAfterRightSelf = idx + 1,
+            )
+        }
+    }
+
     internal fun homePreviewMatchesTail(homePreview: String, knownTail: String): Boolean {
         val cleanPreview = normalizePreviewKey(homePreview)
         val cleanTail = normalizePreviewKey(knownTail)

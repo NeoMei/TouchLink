@@ -122,4 +122,73 @@ class WeChatOcrChatNavigatorTest {
         assertFalse(WeChatOcrChatNavigator.isFreshClockRowTimeAdvance("23:58", "昨天"))
         assertFalse(WeChatOcrChatNavigator.isFreshClockRowTimeAdvance(null, "00:35"))
     }
+
+    @Test
+    fun collectNewInboundBubblesCapturesMultiBubbleBurstAndRepeatTextAfterSelfReply() {
+        fun left(txt: String, top: Int) = WeChatChatBackfillVerifier.ParsedChatItem(
+            text = txt,
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND,
+            msgType = "text",
+            sectionTimeHint = "",
+            bounds = intArrayOf(60, top, 520, top + 40),
+            isSystemNotice = false,
+        )
+        fun right(txt: String, top: Int) = WeChatChatBackfillVerifier.ParsedChatItem(
+            text = txt,
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF,
+            msgType = "text",
+            sectionTimeHint = "",
+            bounds = intArrayOf(220, top, 820, top + 40),
+            isSystemNotice = false,
+        )
+
+        val bubbles = listOf(
+            left("怎么没回音呢？人在吗？", 100),
+            right("在的，酷客！我能看到你的消息，有什么想咨询的随时发我。", 220),
+            left("你终于回来了", 360),
+            left("在吗", 450),
+            left("怎么又没反应了？你到底是人？", 540),
+        )
+
+        // 1. Even while already sitting inside PrivateChat (hasExplicitUnreadTrigger = false),
+        // ALL 3 inbound bubbles below our green RIGHT_SELF reply are collected in order!
+        val firstBatch = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = bubbles,
+            knownAnchors = listOf("在的，酷客！我能看到你的消息，有什么想咨询的随时发我。"),
+            deliveredNormKeys = emptySet(),
+            lastDeliveredRightSelfPair = null,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+        )
+        assertEquals(
+            listOf("你终于回来了", "在吗", "怎么又没反应了？你到底是人？"),
+            firstBatch.map { it.text },
+        )
+
+        // 2. Once those 3 are ACKed (trackedCount = 3), re-polling the exact same screen emits 0 duplicates.
+        val deliveredSet = firstBatch.map { it.normKey }.toSet()
+        val trackedPair = firstBatch.last().rightSelfAnchorKey to firstBatch.last().occurrenceAfterRightSelf
+        val duplicatePoll = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = bubbles,
+            knownAnchors = listOf(firstBatch.last().text),
+            deliveredNormKeys = deliveredSet,
+            lastDeliveredRightSelfPair = trackedPair,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+        )
+        assertTrue(duplicatePoll.isEmpty())
+
+        // 3. Customer sends a 4th message with identical short text "在吗" -> trackedCount=3 < 4 catches it!
+        val withRepeat = bubbles + left("在吗", 630)
+        val repeatBatch = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = withRepeat,
+            knownAnchors = listOf(firstBatch.last().text),
+            deliveredNormKeys = deliveredSet,
+            lastDeliveredRightSelfPair = trackedPair,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+        )
+        assertEquals(listOf("在吗"), repeatBatch.map { it.text })
+        assertEquals(4, repeatBatch.single().occurrenceAfterRightSelf)
+    }
 }
