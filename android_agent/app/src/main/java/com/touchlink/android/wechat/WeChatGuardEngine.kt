@@ -8796,6 +8796,53 @@ class WeChatGuardEngine(
         cand
     }
 
+    fun countPermanentContactsByDisplayTitle(
+        displayTitle: String,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): Int = synchronized(lock) {
+        val clean = displayTitle.trim()
+        if (clean.isEmpty()) return@synchronized 0
+        val resolvedNow = resolveWallNow(nowMs)
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        if (boundId.isBlank() || inAppAccountSwitched ||
+            permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)
+        ) {
+            return@synchronized 0
+        }
+        permanentContactsByKey.values.count { cand ->
+            cand.serverVerificationId.isNotBlank() &&
+                cand.primaryWechatId == boundId &&
+                cand.matchesBindingSnapshot(cfgSnap) &&
+                !cand.isServerReceiptExpired(resolvedNow) &&
+                WeChatInAppAccountDetector.titlesMatch(cand.displayTitle, clean)
+        }
+    }
+
+    fun findUniquePermanentContactByDisplayTitle(
+        displayTitle: String,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): VerifiedContactSession? = synchronized(lock) {
+        val clean = displayTitle.trim()
+        if (clean.isEmpty()) return@synchronized null
+        val resolvedNow = resolveWallNow(nowMs)
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        if (boundId.isBlank() || inAppAccountSwitched ||
+            permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)
+        ) {
+            return@synchronized null
+        }
+        val matches = permanentContactsByKey.values.filter { cand ->
+            cand.serverVerificationId.isNotBlank() &&
+                cand.primaryWechatId == boundId &&
+                cand.matchesBindingSnapshot(cfgSnap) &&
+                !cand.isServerReceiptExpired(resolvedNow) &&
+                WeChatInAppAccountDetector.titlesMatch(cand.displayTitle, clean)
+        }
+        matches.singleOrNull()
+    }
+
     fun restorePermanentPrimaryOnSoleWindow(
         windowId: Int,
         osWindowUserMatchPrimary: Boolean?,

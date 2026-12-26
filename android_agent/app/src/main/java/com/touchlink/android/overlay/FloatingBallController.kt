@@ -63,6 +63,7 @@ class FloatingBallController(
     private var rootCard: LinearLayout? = null
     private var contentWrap: LinearLayout? = null
     private var stopPill: TextView? = null
+    private var guidanceActionPill: TextView? = null
     private var backfillPill: TextView? = null
     private var ocrPill: TextView? = null
     private var verifyPill: TextView? = null
@@ -76,6 +77,10 @@ class FloatingBallController(
     private var operatorCancelBtn: TextView? = null
     private var backfillEnabled: Boolean = false
     private var liveActiveState: Boolean = false
+    private var guidanceActionVisible: Boolean = false
+    private var guidanceActionLabel: String = ""
+    private var guidanceActionColorHex: String = "#2563EB"
+    private var onTapGuidanceAction: (() -> Unit)? = null
     private var unreadHintVisible: Boolean = false
     private var unreadHintChecking: Boolean = false
     private var unreadHintDisclosureText: String = "仅在本机识别主微信顶栏和底栏，不上传"
@@ -168,7 +173,7 @@ class FloatingBallController(
     private fun screenHeight(): Int = context.resources.displayMetrics.heightPixels
 
     private val collapsedSizePx get() = dp(56)
-    private val expandedWidthPx get() = if (backfillEnabled) dp(352) else dp(258)
+    private val expandedWidthPx get() = if (guidanceActionVisible) dp(312) else dp(268)
     private val baseCardHeightPx get() = dp(56)
     private val unreadHintRowHeightPx get() = dp(44)
     private val operatorActionRowHeightPx get() = dp(44)
@@ -202,6 +207,40 @@ class FloatingBallController(
 
     fun clearOperatorActionPrompt() {
         updateOperatorActionPrompt(visible = false)
+    }
+
+    fun updateGuidanceAction(
+        visible: Boolean,
+        label: String = "",
+        colorHex: String = "#2563EB",
+        onTap: (() -> Unit)? = null,
+    ) {
+        mainHandler.post {
+            if (isShutdown) return@post
+            val effectiveVisible = visible && label.isNotBlank() && onTap != null
+            guidanceActionVisible = effectiveVisible
+            guidanceActionLabel = if (effectiveVisible) label.trim() else ""
+            guidanceActionColorHex = colorHex.ifBlank { "#2563EB" }
+            onTapGuidanceAction = if (effectiveVisible) onTap else null
+            guidanceActionPill?.apply {
+                visibility = if (!isRunningState && effectiveVisible) View.VISIBLE else View.GONE
+                text = guidanceActionLabel
+                (background as? GradientDrawable)?.setColor(
+                    runCatching { Color.parseColor(guidanceActionColorHex) }.getOrDefault(Color.parseColor("#2563EB"))
+                )
+            }
+            val lp = params
+            val card = rootCard
+            val targetW = if (isExpanded) expandedWidthPx else collapsedSizePx
+            if (lp != null && card != null && isExpanded && lp.width != targetW) {
+                lp.width = targetW
+                runCatching { wm.updateViewLayout(card, lp) }
+            }
+        }
+    }
+
+    fun clearGuidanceAction() {
+        updateGuidanceAction(visible = false)
     }
 
     fun updateUnreadHint(
@@ -364,89 +403,47 @@ class FloatingBallController(
             rightMargin = dp(8)
         }
 
-        val bPill = TextView(context).apply {
-            text = "补收"
+        val gPill = TextView(context).apply {
+            text = guidanceActionLabel
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
+            setPadding(dp(10), 0, dp(10), 0)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#10B981"))
+                setColor(runCatching { Color.parseColor(guidanceActionColorHex) }.getOrDefault(Color.parseColor("#2563EB")))
             }
-            visibility = if (backfillEnabled && onTapA11yBackfill != null) View.VISIBLE else View.GONE
+            visibility = if (!isRunningState && guidanceActionVisible && guidanceActionLabel.isNotBlank()) View.VISIBLE else View.GONE
         }
-        val bPillLp = LinearLayout.LayoutParams(dp(36), dp(28)).apply {
-            rightMargin = dp(4)
+        val gPillLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)).apply {
+            rightMargin = dp(8)
         }
+
+        val bPill = TextView(context).apply {
+            text = "补收"
+            visibility = View.GONE
+        }
+        val bPillLp = LinearLayout.LayoutParams(0, 0)
 
         val oPill = TextView(context).apply {
             text = "识字"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#F59E0B"))
-            }
-            visibility = if (backfillEnabled && onTapOcrBackfill != null) View.VISIBLE else View.GONE
+            visibility = View.GONE
         }
-        val oPillLp = LinearLayout.LayoutParams(dp(36), dp(28)).apply {
-            rightMargin = dp(4)
-        }
+        val oPillLp = LinearLayout.LayoutParams(0, 0)
 
         val vPill = TextView(context).apply {
             text = "核验"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor("#2563EB"))
-            }
-            visibility = if (backfillEnabled && onTapContactVerify != null) View.VISIBLE else View.GONE
+            visibility = View.GONE
         }
-        val vPillLp = LinearLayout.LayoutParams(dp(36), dp(28)).apply {
-            rightMargin = dp(4)
-        }
+        val vPillLp = LinearLayout.LayoutParams(0, 0)
 
         val lPill = TextView(context).apply {
-            text = when {
-                liveActiveState -> "停接"
-                awaitingBottomConfirmState -> "已到底"
-                else -> "接待"
-            }
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(14).toFloat()
-                setColor(
-                    Color.parseColor(
-                        when {
-                            liveActiveState -> "#DC2626"
-                            awaitingBottomConfirmState -> "#D97706"
-                            else -> "#0D9488"
-                        }
-                    )
-                )
-            }
-            visibility = if (backfillEnabled && (onTapToggleLiveReception != null || onTapConfirmLatestBottom != null)) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
+            text = "接待"
+            visibility = View.GONE
         }
-        val lPillLp = LinearLayout.LayoutParams(dp(42), dp(28)).apply {
-            rightMargin = dp(4)
-        }
+        val lPillLp = LinearLayout.LayoutParams(0, 0)
 
         val textCol = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).let {
             LinearLayout(context).apply {
@@ -479,6 +476,7 @@ class FloatingBallController(
         textCol.addView(subtitle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         content.addView(stop, stopLp)
+        content.addView(gPill, gPillLp)
         content.addView(lPill, lPillLp)
         content.addView(vPill, vPillLp)
         content.addView(bPill, bPillLp)
@@ -602,6 +600,7 @@ class FloatingBallController(
 
         // Dedicated Stop button (only visible when expanded + running)
         attachDragAndTap(stop, card, lp) { onTapStop() }
+        attachDragAndTap(gPill, card, lp) { onTapGuidanceAction?.invoke() }
         // User-initiated WeChat single-chat A11y backfill & One-time consent OCR triggers
         attachDragAndTap(lPill, card, lp) {
             val isExplicitBottomConfirmTap = !isRunningState &&
@@ -643,6 +642,7 @@ class FloatingBallController(
             rootCard = card
             contentWrap = content
             stopPill = stop
+            guidanceActionPill = gPill
             backfillPill = bPill
             ocrPill = oPill
             verifyPill = vPill
@@ -769,30 +769,18 @@ class FloatingBallController(
         titleView?.text = title
         subtitleView?.text = subtitle
         stopPill?.visibility = if (running) View.VISIBLE else View.GONE
-        livePill?.apply {
-            visibility = if (!running && backfillEnabled && (onTapToggleLiveReception != null || onTapConfirmLatestBottom != null)) {
-                View.VISIBLE
-            } else {
-                View.GONE
-            }
-            text = when {
-                liveActiveState -> "停接"
-                awaitingBottomConfirmState -> "已到底"
-                else -> "接待"
-            }
+        guidanceActionPill?.apply {
+            val showGuidance = !running && guidanceActionVisible && guidanceActionLabel.isNotBlank() && onTapGuidanceAction != null
+            visibility = if (showGuidance) View.VISIBLE else View.GONE
+            text = guidanceActionLabel
             (background as? GradientDrawable)?.setColor(
-                Color.parseColor(
-                    when {
-                        liveActiveState -> "#DC2626"
-                        awaitingBottomConfirmState -> "#D97706"
-                        else -> "#0D9488"
-                    }
-                )
+                runCatching { Color.parseColor(guidanceActionColorHex) }.getOrDefault(Color.parseColor("#2563EB"))
             )
         }
-        backfillPill?.visibility = if (!running && backfillEnabled && onTapA11yBackfill != null) View.VISIBLE else View.GONE
-        ocrPill?.visibility = if (!running && backfillEnabled && onTapOcrBackfill != null) View.VISIBLE else View.GONE
-        verifyPill?.visibility = if (!running && backfillEnabled && onTapContactVerify != null) View.VISIBLE else View.GONE
+        livePill?.visibility = View.GONE
+        backfillPill?.visibility = View.GONE
+        ocrPill?.visibility = View.GONE
+        verifyPill?.visibility = View.GONE
         val targetW = if (isExpanded) expandedWidthPx else collapsedSizePx
         val targetH = cardHeightPx
         val lp = params

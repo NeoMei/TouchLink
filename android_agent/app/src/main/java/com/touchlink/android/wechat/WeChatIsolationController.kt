@@ -2937,6 +2937,14 @@ object WeChatIsolationController {
         }
         val payload = res.eventPayload ?: return
         eventForwarder?.invoke("NOTIFICATION_RECEIVED", payload)
+        primaryNotificationWakeListener?.invoke(signal)
+    }
+
+    @Volatile
+    private var primaryNotificationWakeListener: ((WeChatNotificationSignal) -> Unit)? = null
+
+    fun setPrimaryNotificationWakeListener(listener: ((WeChatNotificationSignal) -> Unit)?) {
+        primaryNotificationWakeListener = listener
     }
 
     fun onA11yNotificationDropped(nowMs: Long) {

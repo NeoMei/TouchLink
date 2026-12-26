@@ -484,12 +484,78 @@ class WeChatPrivateChatPreparer internal constructor(
         ) {
             return fail("WECHAT_SOURCE_UNKNOWN")
         }
-        val winId = singleWin.windowId
+        var winId = singleWin.windowId
         if (winId <= 0 || current.windowId != winId) {
             return fail("CONTROLLED_CHAT_REQUIRED")
         }
 
-        val saved = current.copy()
+        // Step 0: Automatically ensure WeChat is open on the target 1:1 private chat via silent window OCR
+        // (even if currently sitting on WeChat Home List or on another verified contact's chat!).
+        var saved = current.copy()
+        if (WeChatOcrChatNavigator.canUseSilentWindowOcr(svc)) {
+            val navRes: WeChatOcrChatNavigator.NavigationOutcome
+            try {
+                controller.setPrepareFlowActive(true)
+                navRes = WeChatOcrChatNavigator.ensureInTargetPrivateChat(
+                    svc = svc,
+                    targetDisplayName = req.displayName,
+                    targetStableContactId = req.stableContactId,
+                    checkStop = { checkIdentityAndStopFlags(req, startStopSeq) },
+                )
+            } finally {
+                controller.setPrepareFlowActive(false)
+                WeChatIsolationController.engine.revokePrepareWindowTransition()
+            }
+            if (!navRes.ok || navRes.windowId <= 0) {
+                AgentRuntime.log("PREP", "OCR 自动定位目标私聊未通过 target=${req.displayName} code=${navRes.errorCode}")
+                return fail("CONTROLLED_CHAT_REQUIRED")
+            }
+            winId = navRes.windowId
+            val freshMetas = svc.getVisibleAppWindowMetas()
+            val freshSingle = freshMetas.singleOrNull()
+            val activated = controller.engine.activatePermanentContactForSoleWindow(
+                session = saved,
+                windowId = winId,
+                osWindowUserMatchPrimary = freshSingle?.osWindowUserMatchPrimary ?: singleWin.osWindowUserMatchPrimary,
+                visibleWindows = freshMetas.ifEmpty { metas },
+                nowMs = System.currentTimeMillis(),
+            )
+            if (activated != null) {
+                saved = activated.copy()
+            } else {
+                saved = saved.copy(windowId = winId)
+            }
+
+            // Fast permanent reuse: only drill into ⋯ -> 头像 -> ContactInfoUI if multiple verified contacts
+            // share the same display title! Otherwise permanent verification stays permanently effective.
+            val hasSameNameAmbiguity = controller.engine.countPermanentContactsByDisplayTitle(req.displayName) > 1
+            if (!hasSameNameAmbiguity) {
+                val restoreNow = System.currentTimeMillis()
+                val restored = controller.engine.restoreOcrContactSessionAfterProfileRecheck(
+                    saved = saved,
+                    windowId = winId,
+                    nowMs = restoreNow,
+                ) && controller.engine.refreshOcrVerifiedSendContinuity(restoreNow)
+                val after = controller.engine.getActiveVerifiedContact(restoreNow)
+                if (restored && after != null &&
+                    after.serverVerificationId == saved.serverVerificationId &&
+                    after.stableContactId == req.stableContactId &&
+                    after.primaryWechatId == req.verifiedWechatId &&
+                    after.windowId == winId &&
+                    !after.isServerReceiptExpired(restoreNow)
+                ) {
+                    AgentRuntime.log(
+                        "PREP",
+                        "OCR 自动切入并直接复用永久核验私聊 role=${req.role.liveWire()} stable=${req.stableContactId} win=$winId",
+                    )
+                    return PreparePrivateChatResult(
+                        ok = true,
+                        contactVerificationId = saved.serverVerificationId,
+                    )
+                }
+            }
+        }
+
         WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
         var outcome: ProfileRecheckOutcome = ProfileRecheckOutcome(false, reasonCode = "NOT_RUN")
         var postStopCode: String? = null
