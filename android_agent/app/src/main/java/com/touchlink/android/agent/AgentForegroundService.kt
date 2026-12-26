@@ -3815,6 +3815,8 @@ class AgentForegroundService : Service() {
     @Volatile
     private var showingPermissionGuidanceBanner: Boolean = false
     @Volatile
+    private var showingPrimaryLoginGuidanceBanner: Boolean = false
+    @Volatile
     private var lastAutoMeTabAttemptAtMs: Long = 0L
     @Volatile
     private var lastPrivateChatAutoOcrAtMs: Long = 0L
@@ -4253,12 +4255,24 @@ class AgentForegroundService : Service() {
             )
             val gd = WeChatIsolationController.engine.checkScreenshotAllowed()
             val nowMs = System.currentTimeMillis()
-            if ((!gd.allowed || !gd.inAppAccountVerified) && nowMs - lastAutoMeTabAttemptAtMs >= 12_000L) {
+            if (gd.allowed && gd.inAppAccountVerified && showingPrimaryLoginGuidanceBanner) {
+                showingPrimaryLoginGuidanceBanner = false
+                val render = overlayCoordinator.onReceptionUpdate(
+                    title = "灵指 · 自动值守中",
+                    subtitle = "新来信与经理指令均自动识别处理",
+                    showBackfillActions = false,
+                    liveActive = true,
+                    isShow = true,
+                )
+                if (render != null) mainHandler.post { applyOverlayRenderState(render) }
+            } else if ((!gd.allowed || !gd.inAppAccountVerified) && nowMs - lastAutoMeTabAttemptAtMs >= 12_000L) {
                 lastAutoMeTabAttemptAtMs = nowMs
                 val (okMe, _) = WeChatOcrChatNavigator.autoVerifyPrimaryMeTab(svc, boundWechatId)
                 if (okMe) {
+                    showingPrimaryLoginGuidanceBanner = false
                     AgentRuntime.log("AUTO_DUTY", "主微信「我」页已自动静默核验通过 wxid=$boundWechatId")
                 } else {
+                    showingPrimaryLoginGuidanceBanner = true
                     val render = overlayCoordinator.onReceptionUpdate(
                         title = "请登录或切回主微信首页",
                         subtitle = "请确认已登录主微信「$boundWechatId」，进入首页后自动核验",
@@ -4333,11 +4347,11 @@ class AgentForegroundService : Service() {
 
         // 4a. When sitting on WeChat HomeList (e.g. foreground WeChat or Mac已登录 suppressing status-bar notifications),
         // automatically detect red unread badges or changed previews on permanently verified Customer / Manager rows!
-        val pushHomeCleanIfApplicable: suspend (WeChatOcrChatNavigator.WindowOcrFrame, Boolean) -> Unit = { hFrame, forceNow ->
+        val pushHomeCleanIfApplicable: suspend (WeChatOcrChatNavigator.WindowOcrFrame, Boolean, Boolean) -> Unit = { hFrame, forceNow, verifiedClean ->
             val curTs = System.currentTimeMillis()
             val bindSnap = WeChatIsolationController.captureBindingSnapshot(settings)
             val bv = bindSnap.bindingVersion ?: 0
-            if (hFrame.topHeaderCleanZeroUnread &&
+            if ((hFrame.topHeaderCleanZeroUnread || verifiedClean) &&
                 boundWechatId.isNotBlank() &&
                 bindSnap.subscriptionId.isNotBlank() &&
                 bv > 0 &&
@@ -4350,7 +4364,8 @@ class AgentForegroundService : Service() {
                     .put("verified_wechat_id", boundWechatId)
                     .put("wechat_clone_slot", "primary")
                     .put("android_user_id", 0)
-                    .put("top_header_clean", true)
+                    .put("top_header_clean", hFrame.topHeaderCleanZeroUnread)
+                    .put("verified_contacts_clean", verifiedClean)
                 runCatching {
                     val ack = wsClient.pushEventWithAck("WECHAT_PATROL_HOME_CLEAN", cleanPayload, timeoutMs = 4_000L)
                     if (ack?.optJSONObject("result")?.optBoolean("ok", false) == true) {
@@ -4363,7 +4378,7 @@ class AgentForegroundService : Service() {
         if (screen is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList) {
             nonHomeIdleSinceAtMs = 0L
             if (frame.topHeaderCleanZeroUnread) {
-                pushHomeCleanIfApplicable(frame, false)
+                pushHomeCleanIfApplicable(frame, false, true)
             }
             val serverTails = WeChatIsolationController.knownManagedContactTails()
             val allowClockAdvance = (System.currentTimeMillis() - lastRpcBusyAtMs) >= 35_000L
@@ -4409,6 +4424,7 @@ class AgentForegroundService : Service() {
                     autoEnteredFromPatrol = true
                 }
             } else {
+                pushHomeCleanIfApplicable(frame, false, true)
                 return
             }
         }
@@ -4559,10 +4575,9 @@ class AgentForegroundService : Service() {
                 if (!rpcDispatcher.isBusy()) {
                     val homeAfter = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc)
                     if (homeAfter != null &&
-                        WeChatOcrChatNavigator.classifyScreen(homeAfter) is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList &&
-                        homeAfter.topHeaderCleanZeroUnread
+                        WeChatOcrChatNavigator.classifyScreen(homeAfter) is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList
                     ) {
-                        pushHomeCleanIfApplicable(homeAfter, true)
+                        pushHomeCleanIfApplicable(homeAfter, true, true)
                     }
                 }
             }

@@ -647,6 +647,15 @@ enum class ManagedProfileSyncStatus(val labelZh: String) {
     SYNCED_PENDING_VERIFY("已同步待核实"),
 }
 
+data class ManagedPermanentContactSeed(
+    val contactVerificationId: String,
+    val stableContactId: String,
+    val displayName: String,
+    val liveRole: String,
+    val sourceProof: String = SOURCE_PROOF_OCR_CONTACT_PROFILE,
+    val dedupeKey: String = "",
+)
+
 data class WeChatManagedProfileState(
     val active: Boolean = false,
     val syncStatus: ManagedProfileSyncStatus = ManagedProfileSyncStatus.NONE,
@@ -659,6 +668,7 @@ data class WeChatManagedProfileState(
     val syncedAtMs: Long = 0L,
     val noticeZh: String = "",
     val knownContactTails: Map<String, String> = emptyMap(),
+    val permanentVerifiedContacts: List<ManagedPermanentContactSeed> = emptyList(),
 )
 
 data class WeChatCapabilityReport(

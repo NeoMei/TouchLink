@@ -20,6 +20,7 @@ import com.touchlink.android.data.SettingsStore
 import com.touchlink.android.model.AgentSettings
 import com.touchlink.android.model.BleConnState
 import com.touchlink.android.model.WsConnState
+import com.touchlink.android.wechat.ManagedPermanentContactSeed
 import com.touchlink.android.wechat.ManagedProfileSyncStatus
 import com.touchlink.android.wechat.WECHAT_MAX_EVENT_FRAME_BYTES
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
@@ -255,6 +256,31 @@ object WsManagedProfileProtocol {
             }
         }
 
+        val rawPermContacts = rawValue.optJSONArray("permanent_verified_contacts")
+        val permContacts = mutableListOf<ManagedPermanentContactSeed>()
+        if (rawPermContacts != null) {
+            for (i in 0 until rawPermContacts.length()) {
+                val item = rawPermContacts.optJSONObject(i) ?: continue
+                val ctvId = item.optString("contact_verification_id", "").trim()
+                val sid = item.optString("stable_contact_id", "").trim()
+                val dname = item.optString("contact_display_name", "").trim()
+                val lrole = item.optString("live_role", "").trim()
+                if (ctvId.isNotEmpty() && sid.isNotEmpty() && dname.isNotEmpty() && (lrole == "customer" || lrole == "operator")) {
+                    permContacts.add(
+                        ManagedPermanentContactSeed(
+                            contactVerificationId = ctvId,
+                            stableContactId = sid,
+                            displayName = dname,
+                            liveRole = lrole,
+                            sourceProof = item.optString("source_proof", "media_projection_contact_profile").trim()
+                                .ifBlank { "media_projection_contact_profile" },
+                            dedupeKey = item.optString("dedupe_key", "").trim(),
+                        )
+                    )
+                }
+            }
+        }
+
         if (currentActiveProfile != null &&
             currentActiveProfile.active &&
             currentActiveProfile.deviceId == expectedDeviceId &&
@@ -282,6 +308,7 @@ object WsManagedProfileProtocol {
                 wechatAccountName = accountName,
                 syncedAtMs = nowMs,
                 knownContactTails = tailsMap,
+                permanentVerifiedContacts = permContacts,
             )
         )
     }
