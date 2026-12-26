@@ -359,7 +359,7 @@ async def device_ws_endpoint(
                             payload=evt.payload,
                         ):
                             await _safe_send_error(ws_hub, session_obj, req_id, -32010, "Session disconnected")
-                    elif evt.type in ("NOTIFICATION_RECEIVED", "WECHAT_OPERATOR_COMMAND"):
+                    elif evt.type in ("NOTIFICATION_RECEIVED", "WECHAT_OPERATOR_COMMAND", "WECHAT_PATROL_HOME_CLEAN"):
                         if _enqueue_queued_event(
                             ws_hub=ws_hub,
                             dispatcher=dispatcher,

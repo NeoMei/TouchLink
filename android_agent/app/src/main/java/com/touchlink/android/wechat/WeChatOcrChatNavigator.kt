@@ -3,6 +3,7 @@ package com.touchlink.android.wechat
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.os.Build
 import android.os.Process
 import android.os.UserManager
@@ -32,6 +33,16 @@ internal object WeChatOcrChatNavigator {
         val osWindowUserMatchPrimary: Boolean?,
         val visibleWindows: List<VisibleWindowMeta>,
         val blocks: List<OcrLineBlock>,
+        val redBadgeTitles: Set<String> = emptySet(),
+        val homePreviewByTitle: Map<String, String> = emptyMap(),
+        val topHeaderCleanZeroUnread: Boolean = false,
+    )
+
+    data class UnreadHomeRowHit(
+        val contact: VerifiedContactSession,
+        val rowBoundsNorm: IntArray,
+        val preview: String,
+        val unreadCountHint: Int,
     )
 
     sealed interface PrimaryScreenKind {
@@ -124,7 +135,7 @@ internal object WeChatOcrChatNavigator {
                 true
             }
         }
-        val blocks = svc.withSingleWeChatWindowBitmap(
+        val captured = svc.withSingleWeChatWindowBitmap(
             expectedWindowId = expectedWinId,
             overlayGate = null,
             beforeShotCheck = beforeShot,
@@ -132,7 +143,7 @@ internal object WeChatOcrChatNavigator {
             if (WeChatVerifiedSendOcr.isNearBlackFrame(bmp)) {
                 null
             } else {
-                withTimeoutOrNull(ocrTimeoutMs) {
+                val ocrBlocks = withTimeoutOrNull(ocrTimeoutMs) {
                     LocalScreenOcrCapture.recognizeOnDevice(
                         bitmap = bmp,
                         widthPx = bmp.width,
@@ -141,16 +152,152 @@ internal object WeChatOcrChatNavigator {
                         recheckMeId = recheckMeId,
                     )
                 }
+                if (ocrBlocks == null) {
+                    null
+                } else {
+                    val signals = analyzeHomeListUnreadSignals(bmp, ocrBlocks)
+                    Pair(ocrBlocks, signals)
+                }
             }
         } ?: return null
         currentCoroutineContext().ensureActive()
+        val (blocks, homeSignals) = captured
         return WindowOcrFrame(
             windowId = expectedWinId,
             windowTitle = single.windowTitle,
             osWindowUserMatchPrimary = single.osWindowUserMatchPrimary,
             visibleWindows = metas,
             blocks = blocks,
+            redBadgeTitles = homeSignals.redBadgeTitles,
+            homePreviewByTitle = homeSignals.previewByTitle,
+            topHeaderCleanZeroUnread = homeSignals.topHeaderCleanZeroUnread,
         )
+    }
+
+    private data class HomeUnreadSignals(
+        val redBadgeTitles: Set<String>,
+        val previewByTitle: Map<String, String>,
+        val topHeaderCleanZeroUnread: Boolean,
+    )
+
+    private fun analyzeHomeListUnreadSignals(
+        bmp: Bitmap,
+        blocks: List<OcrLineBlock>,
+    ): HomeUnreadSignals {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= 0 || h <= 0 || blocks.isEmpty()) {
+            return HomeUnreadSignals(emptySet(), emptyMap(), false)
+        }
+        val topHeaderTexts = blocks.filter { b ->
+            b.boundsNorm.size == 4 && ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) in 30..135
+        }.map { it.text.trim() }
+        val hasCleanWeChatTop = topHeaderTexts.any { it == "微信" || it.equals("WeChat", ignoreCase = true) }
+        val hasParenTopUnread = topHeaderTexts.any {
+            (it.startsWith("微信") || it.startsWith("WeChat", ignoreCase = true)) &&
+                (it.contains("(") || it.contains("（"))
+        }
+        val topClean = hasCleanWeChatTop && !hasParenTopUnread
+
+        val redTitles = LinkedHashSet<String>()
+        val previews = LinkedHashMap<String, String>()
+        val rowTitleCandidates = blocks.filter { b ->
+            if (b.boundsNorm.size != 4) return@filter false
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            val txt = b.text.trim()
+            cy in 125..880 && b.boundsNorm[0] in 110..500 && txt.isNotEmpty() && !GROUP_SUFFIX_RE.matches(txt)
+        }.sortedBy { it.boundsNorm[1] }
+
+        val xStart = (w * 0.100f).toInt().coerceIn(0, w - 1)
+        val xEnd = (w * 0.186f).toInt().coerceIn(xStart + 1, w)
+        for (row in rowTitleCandidates) {
+            val title = row.text.trim()
+            val yStartNorm = (row.boundsNorm[1] - 32).coerceIn(80, 920)
+            val yEndNorm = (row.boundsNorm[3] + 12).coerceIn(yStartNorm + 1, 930)
+            val yStart = (yStartNorm / 1000f * h).toInt().coerceIn(0, h - 1)
+            val yEnd = (yEndNorm / 1000f * h).toInt().coerceIn(yStart + 1, h)
+            var redPixels = 0
+            var y = yStart
+            while (y < yEnd && redPixels < 18) {
+                var x = xStart
+                while (x < xEnd) {
+                    val c = bmp.getPixel(x, y)
+                    val r = Color.red(c)
+                    val g = Color.green(c)
+                    val bVal = Color.blue(c)
+                    if (r >= 200 && g <= 102 && bVal <= 102 && (r - g) >= 105 && (r - bVal) >= 105) {
+                        redPixels++
+                        if (redPixels >= 18) break
+                    }
+                    x += 2
+                }
+                y += 2
+            }
+            if (redPixels >= 18) {
+                redTitles.add(title)
+            }
+            val subLine = blocks.firstOrNull { sub ->
+                sub !== row &&
+                    sub.boundsNorm.size == 4 &&
+                    sub.boundsNorm[0] in 130..520 &&
+                    sub.boundsNorm[1] in (row.boundsNorm[3] - 8)..(row.boundsNorm[3] + 56) &&
+                    sub.text.trim().isNotEmpty()
+            }?.text?.trim().orEmpty()
+            if (subLine.isNotEmpty()) {
+                previews[title] = subLine
+            }
+        }
+        return HomeUnreadSignals(
+            redBadgeTitles = redTitles,
+            previewByTitle = previews,
+            topHeaderCleanZeroUnread = topClean,
+        )
+    }
+
+    fun findFirstUnreadPermanentContactOnHomeList(
+        frame: WindowOcrFrame,
+        lastSeenPreviews: MutableMap<String, String>,
+        nowMs: Long = System.currentTimeMillis(),
+    ): UnreadHomeRowHit? {
+        val engine = WeChatIsolationController.engine
+        val rowBlocks = frame.blocks.filter { b ->
+            if (b.boundsNorm.size != 4) return@filter false
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
+            val txt = b.text.trim()
+            cy in 125..880 &&
+                b.boundsNorm[0] in 110..500 &&
+                cx in 140..680 &&
+                txt.isNotEmpty() &&
+                !GROUP_SUFFIX_RE.matches(txt)
+        }.sortedBy { it.boundsNorm[1] }
+
+        for (row in rowBlocks) {
+            val title = row.text.trim()
+            val matched = engine.findUniquePermanentContactByDisplayTitle(title, nowMs) ?: continue
+            val hasRedBadge = frame.redBadgeTitles.any { WeChatInAppAccountDetector.titlesMatch(it, title) }
+            val preview = frame.homePreviewByTitle.entries
+                .firstOrNull { WeChatInAppAccountDetector.titlesMatch(it.key, title) }
+                ?.value
+                .orEmpty()
+            val prevPreview = lastSeenPreviews[matched.stableContactId]
+            val previewChanged = prevPreview != null && preview.isNotBlank() && preview != prevPreview
+            if (hasRedBadge || previewChanged) {
+                if (preview.isNotBlank()) {
+                    lastSeenPreviews[matched.stableContactId] = preview
+                }
+                val countHint = Regex("""^\[(\d+)条\]""").find(preview)?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(1, 10) ?: 1
+                return UnreadHomeRowHit(
+                    contact = matched,
+                    rowBoundsNorm = row.boundsNorm,
+                    preview = preview,
+                    unreadCountHint = countHint,
+                )
+            } else if (prevPreview == null && preview.isNotBlank()) {
+                lastSeenPreviews[matched.stableContactId] = preview
+            }
+        }
+        return null
     }
 
     fun classifyScreen(frame: WindowOcrFrame): PrimaryScreenKind {

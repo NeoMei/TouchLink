@@ -239,6 +239,22 @@ class TaskDispatcher:
                     device_id,
                     type(exc).__name__,
                 )
+        elif event_type == "WECHAT_PATROL_HOME_CLEAN":
+            try:
+                from app.services.wechat_cs_channel import record_device_home_patrol_clean
+
+                await record_device_home_patrol_clean(
+                    self.db,
+                    self.ws_hub,
+                    device_id=device_id,
+                    payload=payload,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to process WECHAT_PATROL_HOME_CLEAN for device %s (exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
         elif event_type == "WECHAT_CHAT_BACKFILL":
             try:
                 from app.services.wechat_cs_channel import record_device_chat_backfill_event
