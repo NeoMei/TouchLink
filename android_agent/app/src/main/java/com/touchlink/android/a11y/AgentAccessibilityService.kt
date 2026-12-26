@@ -3155,15 +3155,32 @@ class AgentAccessibilityService : AccessibilityService() {
 
     fun getLastSnapshot(): UiTreeSnapshot? = lastSnapshot
 
-    fun getCachedNodeSummary(nodeId: Int, snapshotId: String? = null): UiNodeSummary? =
-        getCachedNodeSummaryWithMode(nodeId, snapshotId)?.first
-
-    private fun getCachedNodeSummaryWithMode(nodeId: Int, snapshotId: String? = null): Pair<UiNodeSummary, Boolean>? {
-        val snap = if (!snapshotId.isNullOrBlank()) {
+    fun getCachedSnapshot(snapshotId: String? = null): UiTreeSnapshot? {
+        return if (!snapshotId.isNullOrBlank()) {
             synchronized(snapshotCacheLock) { snapshotCache[snapshotId] } ?: lastSnapshot
         } else {
             lastSnapshot
         }
+    }
+
+    fun updateCachedSnapshot(snapshot: UiTreeSnapshot) {
+        lastSnapshot = snapshot
+        if (snapshot.snapshotId.isNotBlank()) {
+            synchronized(snapshotCacheLock) {
+                snapshotCache[snapshot.snapshotId] = snapshot
+                while (snapshotCache.size > 4) {
+                    val oldest = snapshotCache.keys.firstOrNull() ?: break
+                    snapshotCache.remove(oldest)
+                }
+            }
+        }
+    }
+
+    fun getCachedNodeSummary(nodeId: Int, snapshotId: String? = null): UiNodeSummary? =
+        getCachedNodeSummaryWithMode(nodeId, snapshotId)?.first
+
+    private fun getCachedNodeSummaryWithMode(nodeId: Int, snapshotId: String? = null): Pair<UiNodeSummary, Boolean>? {
+        val snap = getCachedSnapshot(snapshotId)
         val summary = snap?.nodes?.firstOrNull { it.id == nodeId } ?: return null
         return summary to snap.preserveFullText
     }
@@ -3234,7 +3251,17 @@ class AgentAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (matches.isEmpty()) return null to targetSummary
+        if (matches.isEmpty()) {
+            if (targetSummary != null) return null to targetSummary
+            val cachedMatches = getCachedSnapshot(snapshotId)?.nodes?.filter { n ->
+                (n.src == "ocr" || n.src == "a11y+ocr") && OcrTreeFuser.matchesSelectorOnSummary(n, selector)
+            }.orEmpty()
+            if (cachedMatches.isNotEmpty()) {
+                val idx = selector.index.coerceIn(0, cachedMatches.size - 1)
+                return null to cachedMatches[idx]
+            }
+            return null to null
+        }
         val pickedIdx = selector.index.coerceIn(0, matches.size - 1)
         val picked = matches[pickedIdx]
         for (i in matches.indices) {

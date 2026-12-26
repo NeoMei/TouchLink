@@ -134,4 +134,42 @@ object SomAnnotator {
             marked.recycle()
         }
     }
+
+    /**
+     * Crops a normalized [0..1000] sub-region `[x1, y1, x2, y2]` from [jpegBase64] for high-precision
+     * regional visual grounding (`inspect_region`), enabling standard VLMs to resolve tiny controls.
+     */
+    fun cropNormalizedJpegBase64(
+        jpegBase64: String,
+        cropBox: IntArray,
+        quality: Int = 88,
+    ): String {
+        if (cropBox.size != 4 || jpegBase64.isBlank()) return jpegBase64
+        val nx1 = cropBox[0].coerceIn(0, 990)
+        val ny1 = cropBox[1].coerceIn(0, 990)
+        val nx2 = cropBox[2].coerceIn(nx1 + 10, 1000)
+        val ny2 = cropBox[3].coerceIn(ny1 + 10, 1000)
+        if (nx1 == 0 && ny1 == 0 && nx2 == 1000 && ny2 == 1000) return jpegBase64
+
+        val rawBytes = runCatching { Base64.decode(jpegBase64, Base64.DEFAULT) }.getOrNull() ?: return jpegBase64
+        val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return jpegBase64
+        return try {
+            val w = bmp.width
+            val h = bmp.height
+            val left = ((nx1 * w) / 1000).coerceIn(0, max(0, w - 2))
+            val top = ((ny1 * h) / 1000).coerceIn(0, max(0, h - 2))
+            val right = ((nx2 * w) / 1000).coerceIn(left + 1, w)
+            val bottom = ((ny2 * h) / 1000).coerceIn(top + 1, h)
+            val cropped = Bitmap.createBitmap(bmp, left, top, max(1, right - left), max(1, bottom - top))
+            try {
+                val baos = ByteArrayOutputStream()
+                cropped.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(50, 95), baos)
+                Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+            } finally {
+                if (cropped !== bmp) cropped.recycle()
+            }
+        } finally {
+            bmp.recycle()
+        }
+    }
 }

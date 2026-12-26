@@ -16,11 +16,25 @@ class BatchRunner(
         val t0 = System.currentTimeMillis()
         val stepsArr = params.optJSONArray("steps") ?: JSONArray()
         val stopOnError = params.optBoolean("stop_on_error", true)
+        val burst = params.optBoolean("burst", false)
         val returnFinalObserve = params.optBoolean("return_final_observe", true)
         val includeScreenshot = params.optBoolean("include_screenshot", false)
         val somOverlay = params.optBoolean("som_overlay", false)
+        val fuseOcr = params.optBoolean("fuse_ocr", false)
         val maxNodes = params.optInt("max_nodes", 140)
-        val defaultPolicy = ExecPolicy.fromJson(params.optJSONObject("policy"))
+        val basePolicy = ExecPolicy.fromJson(params.optJSONObject("policy"))
+        val defaultPolicy = if (burst) {
+            // Fast-action burst for transient UI controls: skip per-step safety-net dumps & verification waits
+            basePolicy.copy(
+                safetyNet = false,
+                verifyChange = false,
+                settleWaitMs = 200L,
+                jitterMinMs = 80L,
+                jitterMaxMs = 140L,
+            )
+        } else {
+            basePolicy
+        }
 
         val stepResults = JSONArray()
         var allOk = true
@@ -79,6 +93,7 @@ class BatchRunner(
                 includeScreenshot = includeScreenshot,
                 maxNodes = maxNodes,
                 somOverlay = somOverlay,
+                fuseOcr = fuseOcr,
             )
         } else {
             null
