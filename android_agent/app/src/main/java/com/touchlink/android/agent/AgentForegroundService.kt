@@ -929,6 +929,23 @@ class AgentForegroundService : Service() {
                     unreadEvidenceCoordinator.onBindingOrRoundInvalidated()
                 }
                 stopLiveWatchLoop()
+            } else if (intent?.action == Intent.ACTION_USER_PRESENT) {
+                val svc = AgentAccessibilityService.instance
+                if (svc != null && svc.isDeviceInteractiveAndUnlocked()) {
+                    val pre = svc.evaluateOcrWindowPrecondition()
+                    if (pre.ok && WeChatInAppAccountDetector.isWeChatPackage(pre.pkg) && pre.windowId > 0) {
+                        if (WeChatIsolationController.engine.restorePermanentPrimaryOnSoleWindow(
+                                windowId = pre.windowId,
+                                osWindowUserMatchPrimary = pre.osWindowUserMatchPrimary,
+                                visibleWindows = pre.visibleWindows,
+                            )
+                        ) {
+                            WeChatIsolationController.updateRuntimeVerification(
+                                WeChatIsolationController.engine.checkScreenshotAllowed()
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -1368,6 +1385,12 @@ class AgentForegroundService : Service() {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_USER_PRESENT)
             }
+        )
+        val bootStore = SettingsStore(applicationContext)
+        WeChatIsolationController.syncSettings(bootStore.load())
+        WeChatIsolationController.installPermanentVaultStore(
+            load = { bootStore.loadPermanentVerificationVault() },
+            save = { vault -> bootStore.savePermanentVerificationVault(vault) },
         )
 
         AgentAccessibilityService.eventListener = { eventType, payload ->
@@ -2184,6 +2207,20 @@ class AgentForegroundService : Service() {
                 }
 
                 if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume" || ocrMode == "operator_command") {
+                    val detectedChat = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(blocks)
+                    if (detectedChat.isPrivateChat && !detectedChat.isGroup && detectedChat.chatTitle.isNotBlank()) {
+                        val preferredRole = if (ocrMode == "operator_command") ContactVerificationRole.MANAGER else ContactVerificationRole.CUSTOMER
+                        WeChatIsolationController.engine.activatePermanentContactByChatTitleOnSoleWindow(
+                            chatTitle = detectedChat.chatTitle,
+                            windowId = winId,
+                            osWindowUserMatchPrimary = postCheck.osWindowUserMatchPrimary,
+                            visibleWindows = postCheck.visibleWindows,
+                            preferredRole = preferredRole,
+                        )
+                        WeChatIsolationController.updateRuntimeVerification(
+                            WeChatIsolationController.engine.checkScreenshotAllowed()
+                        )
+                    }
                     val windowInput = com.touchlink.android.wechat.WindowObservationInput(
                         pkg = fgPkg,
                         windowTitle = winTitle,
@@ -2280,6 +2317,39 @@ class AgentForegroundService : Service() {
                     return@launch
                 }
 
+                val detectedChatForBackfill = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(blocks)
+                if (detectedChatForBackfill.isPrivateChat && !detectedChatForBackfill.isGroup && detectedChatForBackfill.chatTitle.isNotBlank()) {
+                    val matchedPermanent = WeChatIsolationController.engine.activatePermanentContactByChatTitleOnSoleWindow(
+                        chatTitle = detectedChatForBackfill.chatTitle,
+                        windowId = winId,
+                        osWindowUserMatchPrimary = postCheck.osWindowUserMatchPrimary,
+                        visibleWindows = postCheck.visibleWindows,
+                    )
+                    WeChatIsolationController.updateRuntimeVerification(
+                        WeChatIsolationController.engine.checkScreenshotAllowed()
+                    )
+                    if (matchedPermanent?.role == ContactVerificationRole.MANAGER &&
+                        !WeChatIsolationController.liveEngine.isActive()
+                    ) {
+                        val opWindowInput = com.touchlink.android.wechat.WindowObservationInput(
+                            pkg = fgPkg,
+                            windowTitle = winTitle,
+                            windowId = winId,
+                            nodeCount = 0,
+                            nodes = emptyList(),
+                            visibleWindows = postCheck.visibleWindows,
+                            sampleGuardNowInsideLock = true,
+                        )
+                        stageOperatorCommandFromOcr(
+                            blocks,
+                            opWindowInput,
+                            WeChatIsolationController.engine.checkScreenshotAllowed(),
+                            AgentRuntime.wsState.value == WsConnState.REGISTERED,
+                            svc.isDeviceInteractiveAndUnlocked(),
+                        )
+                        return@launch
+                    }
+                }
                 val decision = WeChatIsolationController.engine.checkScreenshotAllowed()
                 val latestSettings = SettingsStore(this@AgentForegroundService).load()
                 val bindingSnapshot = WeChatIsolationController.captureBindingSnapshot(latestSettings)
@@ -2541,11 +2611,19 @@ class AgentForegroundService : Service() {
                 } else {
                     val savedRenewal = lastContactVerifyLaunchSpec.get()
                     val curBinding = WeChatIsolationController.engine.currentBindingSnapshot()
-                    if (savedRenewal != null &&
-                        savedRenewal.second == curBinding &&
-                        WeChatIsolationController.engine.getActiveVerifiedContact(nowAutoMs) == null
-                    ) {
-                        val renewSpec = savedRenewal.first
+                    val activeNow = WeChatIsolationController.engine.getActiveVerifiedContact(nowAutoMs)
+                    val renewSpec = if (savedRenewal != null && savedRenewal.second == curBinding) {
+                        savedRenewal.first
+                    } else if (activeNow != null) {
+                        WeChatContactVerifyTargetHelper.buildLaunchSpec(
+                            roleWire = activeNow.role.wire,
+                            customerWechatId = "",
+                            pairingCode = "",
+                        )
+                    } else {
+                        null
+                    }
+                    if (renewSpec != null) {
                         val renewRes = WeChatIsolationController.engine.startContactVerificationFlow(
                             role = renewSpec.role,
                             targetDisplayName = renewSpec.targetDisplayName,
@@ -2555,7 +2633,7 @@ class AgentForegroundService : Service() {
                         if (renewRes.ok) {
                             WeChatIsolationController.updateContactRuntimeState(renewRes)
                             pendingMeta = WeChatIsolationController.engine.currentPendingVerificationFlowMeta()
-                            AgentRuntime.log("VFY", "已自动续起上次核验目标 role=${renewSpec.role.wire}")
+                            AgentRuntime.log("VFY", "已主动重新发起联系人核验 role=${renewSpec.role.wire}")
                         }
                     }
                 }
@@ -2789,7 +2867,19 @@ class AgentForegroundService : Service() {
                 reportLiveOverlay(res)
                 return@launch
             }
+            val pre = svc.evaluateOcrWindowPrecondition()
+            if (pre.ok && WeChatInAppAccountDetector.isWeChatPackage(pre.pkg) && pre.windowId > 0) {
+                WeChatIsolationController.engine.restorePermanentPrimaryOnSoleWindow(
+                    windowId = pre.windowId,
+                    osWindowUserMatchPrimary = pre.osWindowUserMatchPrimary,
+                    visibleWindows = pre.visibleWindows,
+                    nowMs = windowInput.nowMs,
+                )
+            }
+            val effectiveDecision = WeChatIsolationController.engine.checkScreenshotAllowed(windowInput.nowMs)
+            WeChatIsolationController.updateRuntimeVerification(effectiveDecision)
             val contact = WeChatIsolationController.engine.getActiveVerifiedContact(windowInput.nowMs)
+            val hasPermanentContacts = WeChatIsolationController.engine.hasAnyPermanentVerifiedContacts(windowInput.nowMs)
             val preCheckRes = when {
                 !unlocked -> com.touchlink.android.wechat.LiveReceptionStepResult(
                     status = LiveReceptionStatus.IDLE,
@@ -2801,13 +2891,13 @@ class AgentForegroundService : Service() {
                     errorCode = "WS_OFFLINE",
                     messageZh = "当前未连接服务端，请先上线后再点「接待」",
                 )
-                !decision.allowed || decision.source != com.touchlink.android.wechat.WeChatWindowSource.PRIMARY_VERIFIED || !decision.inAppAccountVerified ->
+                !effectiveDecision.allowed || effectiveDecision.source != com.touchlink.android.wechat.WeChatWindowSource.PRIMARY_VERIFIED || !effectiveDecision.inAppAccountVerified ->
                     com.touchlink.android.wechat.LiveReceptionStepResult(
                         status = LiveReceptionStatus.IDLE,
-                        errorCode = decision.errorCode.ifBlank { "WECHAT_PRIMARY_UNVERIFIED" },
+                        errorCode = effectiveDecision.errorCode.ifBlank { "WECHAT_PRIMARY_UNVERIFIED" },
                         messageZh = "主微信尚未核验，下一步请打开主微信「我」页并点「核验」",
                     )
-                contact == null || contact.stableContactId.isBlank() || contact.serverVerificationId.isBlank() ->
+                (contact == null || contact.stableContactId.isBlank() || contact.serverVerificationId.isBlank()) && !hasPermanentContacts ->
                     com.touchlink.android.wechat.LiveReceptionStepResult(
                         status = LiveReceptionStatus.IDLE,
                         errorCode = "CONTACT_UNVERIFIED",
@@ -2859,6 +2949,11 @@ class AgentForegroundService : Service() {
     ): Pair<AgentAccessibilityService.OcrWindowPrecondition, com.touchlink.android.wechat.GuardDecision> {
         val pre = svc.evaluateOcrWindowPrecondition()
         if (pre.ok && pre.pkg == WECHAT_PACKAGE && pre.windowId > 0) {
+            WeChatIsolationController.engine.restorePermanentPrimaryOnSoleWindow(
+                windowId = pre.windowId,
+                osWindowUserMatchPrimary = pre.osWindowUserMatchPrimary,
+                visibleWindows = pre.visibleWindows,
+            )
             val winIn = com.touchlink.android.wechat.WindowObservationInput(
                 pkg = pre.pkg,
                 windowTitle = pre.windowTitle,

@@ -313,8 +313,38 @@ class WeChatPrivateChatPreparer internal constructor(
         }
         val startStopSeq = controller.currentManualStopSeq()
 
-        val existingOcrContact = controller.engine.getActiveVerifiedContact(System.currentTimeMillis())
-            ?.takeIf { it.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE }
+        val nowAtStart = System.currentTimeMillis()
+        var existingOcrContact = controller.engine.getActiveVerifiedContact(nowAtStart)
+            ?.takeIf {
+                it.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
+                    it.role == req.role &&
+                    it.stableContactId == req.stableContactId
+            }
+        if (existingOcrContact == null) {
+            val cachedOcr = controller.engine.findPermanentVerifiedContact(req.role, req.stableContactId, nowAtStart)
+                ?.takeIf {
+                    it.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE &&
+                        it.subscriptionId == req.subscriptionId &&
+                        it.bindingVersion == req.bindingVersion &&
+                        it.primaryWechatId == req.verifiedWechatId
+                }
+            val svc = AgentAccessibilityService.instance
+            val metas = svc?.getVisibleAppWindowMetas().orEmpty()
+            val singleWin = metas.singleOrNull()
+            if (cachedOcr != null && metas.size == 1 && singleWin != null &&
+                singleWin.pkg == WECHAT_PACKAGE && singleWin.isFocused && singleWin.isActive &&
+                !singleWin.isDialog && singleWin.rootReadable && singleWin.osWindowUserMatchPrimary != false &&
+                !WeChatInAppAccountDetector.hasCloneTitleMarker(singleWin.windowTitle) && singleWin.windowId > 0
+            ) {
+                existingOcrContact = controller.engine.activatePermanentContactForSoleWindow(
+                    session = cachedOcr,
+                    windowId = singleWin.windowId,
+                    osWindowUserMatchPrimary = singleWin.osWindowUserMatchPrimary,
+                    visibleWindows = metas,
+                    nowMs = nowAtStart,
+                )
+            }
+        }
         if (existingOcrContact != null) {
             return prepareFromVerifiedOcrSession(req, existingOcrContact, startStopSeq)
         }
@@ -484,6 +514,9 @@ class WeChatPrivateChatPreparer internal constructor(
         val oc = outcome
         if (!oc.ok || oc.windowId <= 0) {
             val code = oc.reasonCode.orEmpty()
+            if (oc.hardIdentityMismatch == true) {
+                controller.removePermanentVerifiedContact(req.role, req.stableContactId)
+            }
             if (oc.hardIdentityMismatch == true ||
                 code.startsWith("RETURN_") ||
                 code.startsWith("ORIGIN_PRIVATE_CHAT_MISMATCH") ||

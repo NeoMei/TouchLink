@@ -172,8 +172,19 @@ async def device_ws_endpoint(
                         cmd_max_us=reg.cmd_max_us,
                         supports_wechat_managed_profile=supports_managed,
                         session=session_obj,
+                        wake_waiters=False,
                     ):
                         break
+                    try:
+                        from app.services.wechat_cs_channel import rehydrate_device_permanent_verifications
+
+                        await rehydrate_device_permanent_verifications(
+                            db,
+                            ws_hub,
+                            device_id=device_id,
+                        )
+                    except Exception:
+                        logger.warning("Failed to rehydrate permanent WeChat verifications for device %s", device_id)
                     if req_id:
                         reg_result: dict[str, object] = {
                             "ok": True,
@@ -200,6 +211,7 @@ async def device_ws_endpoint(
                         )
                         if not sent:
                             break
+                    ws_hub.notify_reconnected(device_id, session=session_obj)
                     # Non-blocking wake-up so WS receive loop never stalls waiting on DB/scheduler
                     dispatcher.request_dispatch()
 

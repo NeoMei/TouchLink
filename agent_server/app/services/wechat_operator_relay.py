@@ -644,6 +644,17 @@ async def update_operator_relay_config(
 
     channel_cfg = dict(sub.channel_config_json or {})
     channel_cfg["operator_relay"] = updated
+    if binding_changed:
+        prev_perm = channel_cfg.get("permanent_verifications")
+        if isinstance(prev_perm, dict):
+            contacts_map = {
+                k: v
+                for k, v in dict(prev_perm.get("contacts") or {}).items()
+                if not (isinstance(v, dict) and v.get("live_role") == "operator")
+            }
+            updated_perm = dict(prev_perm)
+            updated_perm["contacts"] = contacts_map
+            channel_cfg["permanent_verifications"] = updated_perm
     sub.channel_config_json = channel_cfg
     sub.updated_at = utcnow()
     await session.flush()
@@ -2331,6 +2342,16 @@ async def confirm_operator_pairing(
     )
     channel_cfg = dict(sub.channel_config_json or {})
     channel_cfg["operator_relay"] = updated
+    prev_perm = channel_cfg.get("permanent_verifications")
+    if isinstance(prev_perm, dict):
+        contacts_map = {
+            k: v
+            for k, v in dict(prev_perm.get("contacts") or {}).items()
+            if not (isinstance(v, dict) and v.get("live_role") == "operator")
+        }
+        updated_perm = dict(prev_perm)
+        updated_perm["contacts"] = contacts_map
+        channel_cfg["permanent_verifications"] = updated_perm
     sub.channel_config_json = channel_cfg
     sub.updated_at = now
     await session.flush()
@@ -2353,10 +2374,11 @@ def _active_pairing_contact_proofs(
     now_utc = utcnow()
     out: set[str] = set()
     for item in (getattr(sess, "wechat_contact_verifications", None) or {}).values():
-        exp_at = _as_utc(item.get("expires_at")) if isinstance(item.get("expires_at"), datetime) else None
+        raw_exp = item.get("expires_at")
+        exp_at = _as_utc(raw_exp) if isinstance(raw_exp, datetime) else None
+        unexpired = raw_exp is None or (exp_at is not None and exp_at > now_utc)
         if (
-            item.get("ws_session_id") == getattr(sess, "ws_session_id", "")
-            and item.get("device_id") == device_id
+            item.get("device_id") == device_id
             and item.get("subscription_id") == subscription_id
             and int(item.get("binding_version") or 0) == int(binding_version)
             and item.get("verified_wechat_id") == verified_wechat_id
@@ -2364,8 +2386,7 @@ def _active_pairing_contact_proofs(
             and item.get("live_role") == "operator"
             and item.get("stable_contact_id") == stable_contact_id
             and item.get("contact_display_name") == contact_display_name
-            and exp_at is not None
-            and exp_at > now_utc
+            and unexpired
         ):
             proof = str(item.get("source_proof") or "").strip()
             if proof:
@@ -2435,6 +2456,8 @@ async def resolve_pairing_test_notice_mode(
             return "fail_closed"
 
         has_prepare_cap = device_has_verified_chat_prepare_capability(dev, ws_hub, device_id)
+        sess = ws_hub.get_session(device_id) if ws_hub is not None else None
+        supports_managed_profile = bool(getattr(sess, "supports_wechat_managed_profile", False))
         proofs = _active_pairing_contact_proofs(
             ws_hub,
             device_id,
@@ -2445,7 +2468,9 @@ async def resolve_pairing_test_notice_mode(
             contact_display_name=sender_name,
         )
         if "media_projection_contact_profile" in proofs:
-            return "prepare" if has_prepare_cap else "fail_closed"
+            if has_prepare_cap:
+                return "prepare"
+            return "fail_closed" if supports_managed_profile else "legacy_open"
         if "a11y_contact_profile" in proofs:
             return "legacy_open"
         return "fail_closed" if has_prepare_cap else "legacy_open"
@@ -4981,7 +5006,7 @@ async def resolve_device_operator_reply_handle(
         return _reject("DEVICE_OFFLINE", "设备未完成已认证 WebSocket 注册")
 
     cv = ws_hub.get_wechat_contact_verification(device_id, ctv_id, allow_superseded=False)
-    if cv is None or cv.get("ws_session_id") != sess.ws_session_id or cv.get("device_id") != device_id:
+    if cv is None or cv.get("device_id") != device_id:
         return _reject("CONTACT_VERIFICATION_INVALID", "经理联系人核验会话不存在或已失效，请重新核验经理资料页")
     if cv.get("verified_wechat_id") != verified_wxid:
         ws_hub.clear_wechat_verifications(device_id, subscription_id=sub_id)

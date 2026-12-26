@@ -887,6 +887,11 @@ async def update_wechat_cs_config(
             reason="binding_changed" if binding_changed else "mode_changed",
         )
 
+    if binding_changed or sub.status != "active":
+        from app.services.wechat_cs_channel import clear_persisted_permanent_verifications_on_sub
+
+        clear_persisted_permanent_verifications_on_sub(sub)
+
     sub.updated_at = utcnow()
     await session.commit()
 
@@ -972,6 +977,9 @@ async def bind_wechat_cs_account_from_app(
             },
         )
         await invalidate_superbots_grants_for_sub(session, sub, reason="binding_changed")
+        from app.services.wechat_cs_channel import clear_persisted_permanent_verifications_on_sub
+
+        clear_persisted_permanent_verifications_on_sub(sub)
     sub.updated_at = utcnow()
     await session.commit()
 

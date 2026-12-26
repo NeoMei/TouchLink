@@ -332,18 +332,19 @@ class WsManagedProfileSessionManager(
 
     fun openConnection(deviceId: String, hasDeviceAuth: Boolean): String = synchronized(lock) {
         val cleanDev = deviceId.trim()
+        val validAuth = hasDeviceAuth && cleanDev.isNotEmpty()
         val prev = activeConnection
         if (prev != null) {
             activeConnection = null
-            if (prev.activeProfile?.active == true) {
-                sink.clear("连接切换，已丢弃旧受管配置并停止旧核验")
+            if (prev.activeProfile?.active == true && (!validAuth || prev.expectedDeviceId != cleanDev)) {
+                sink.clear("连接切换且设备或凭据变更，已丢弃旧受管配置并停止旧核验")
             }
         }
         val connId = "ws_" + UUID.randomUUID().toString().take(12)
         activeConnection = ConnectionState(
             connectionId = connId,
             expectedDeviceId = cleanDev,
-            hasDeviceAuth = hasDeviceAuth && cleanDev.isNotEmpty(),
+            hasDeviceAuth = validAuth,
         )
         connId
     }
@@ -374,12 +375,19 @@ class WsManagedProfileSessionManager(
         false
     }
 
-    fun onDisconnected(connectionId: String?, reasonZh: String = "设备连接已断开"): Boolean = synchronized(lock) {
+    fun onDisconnected(
+        connectionId: String?,
+        reasonZh: String = "设备连接已断开",
+        preserveForReconnect: Boolean = false,
+    ): Boolean = synchronized(lock) {
         val conn = activeConnection
         if (connectionId != null && conn != null && conn.connectionId != connectionId) {
             return@synchronized false
         }
         activeConnection = null
+        if (preserveForReconnect) {
+            return@synchronized false
+        }
         sink.clear(reasonZh)
     }
 
@@ -922,7 +930,12 @@ class ServerWsClient(
             }
         }
         dispatcher.cancelActiveWork("连接断开，中止本地动作")
-        managedSessionManager.onDisconnected(connId, "连接已断开，已丢弃受管配置并停止旧核验")
+        val keepManagedAcrossReconnect = shouldReconnect && !authRejected
+        managedSessionManager.onDisconnected(
+            connId,
+            "连接已断开，已丢弃受管配置并停止旧核验",
+            preserveForReconnect = keepManagedAcrossReconnect,
+        )
         WeChatIsolationController.onConnectionStateChanged(false)
         AgentRuntime.log("WS", "连接断开: $cleanReason")
         if (authRejected) {

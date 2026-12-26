@@ -1675,6 +1675,7 @@ object WeChatIsolationController {
             serverConfirmed = true,
             roleWire = updated.role.liveWire(),
         )
+        persistPermanentVaultLocked()
         eval
     }
         dispatchContinuityInvalidation(invalidationNotice)
@@ -1806,7 +1807,8 @@ object WeChatIsolationController {
         if (primaryVerified && liveReceptionEngine.canResumeOcrIncrement(guardDecision = guardDecision, contactSession = contactSession)) {
             return "live_increment"
         }
-        if (!primaryVerified || !guardDecision.allowed || !guardDecision.inAppAccountVerified) {
+        val hasPermanentPrimary = guardEngine.hasPermanentPrimaryProof(nowMs)
+        if ((!primaryVerified || !guardDecision.allowed || !guardDecision.inAppAccountVerified) && !hasPermanentPrimary) {
             return "me_tab"
         }
         if (guardEngine.hasPendingContactVerification()) {
@@ -2482,6 +2484,7 @@ object WeChatIsolationController {
                 prev.wechatAccountName == profile.wechatAccountName
             ) {
                 engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+                hydratePermanentVaultLocked()
                 syncRuntimeBindingEpochLocked(effectiveSettings)
                 refreshSensitiveContextLocked(effectiveSettings)
                 return@synchronized ManagedApplyOutcome(
@@ -2493,7 +2496,17 @@ object WeChatIsolationController {
 
             val hadContinuityOrPrompt = prev.active &&
                 (engine.hasActiveContinuityVerification() || scopedConsentManager.hasAnyPendingPrompt())
-            stopAndClearVerificationLocked("受管主微信配置已同步更新，请打开主微信「我」页完成核验")
+            val prevWasSameIdentity = !prev.active &&
+                engine.hasPermanentPrimaryProof() &&
+                engine.exportPermanentVerificationVault()?.let { v ->
+                    v.primaryWechatId == profile.wechatId &&
+                        v.subscriptionId == profile.subscriptionId &&
+                        v.bindingVersion == profile.bindingVersion &&
+                        v.managedProfileActive
+                } == true
+            if (!prevWasSameIdentity) {
+                stopAndClearVerificationLocked("受管主微信配置已同步更新，请打开主微信「我」页完成核验")
+            }
             val normalized = profile.copy(
                 active = true,
                 syncStatus = ManagedProfileSyncStatus.SYNCED_PENDING_VERIFY,
@@ -2501,8 +2514,11 @@ object WeChatIsolationController {
             activeManagedProfile = normalized
             AgentRuntime.setWechatManagedProfile(normalized)
             syncRuntimeBindingEpochLocked(effectiveSettings)
-            AgentRuntime.bumpLoginEpoch()
+            if (!prevWasSameIdentity) {
+                AgentRuntime.bumpLoginEpoch()
+            }
             engine.updateConfig(effectiveConfigLocked(effectiveSettings))
+            hydratePermanentVaultLocked()
             refreshSensitiveContextLocked(effectiveSettings)
             continuityStateEpoch++
             if (hadContinuityOrPrompt) {
@@ -2514,7 +2530,7 @@ object WeChatIsolationController {
             ManagedApplyOutcome(
                 accepted = true,
                 changed = true,
-                verificationReset = true,
+                verificationReset = !prevWasSameIdentity,
             )
         }
         dispatchContinuityInvalidation(notice)
@@ -2557,10 +2573,45 @@ object WeChatIsolationController {
         return wasActive
     }
 
+    @Volatile
+    private var permanentVaultLoadHook: (() -> PermanentVerificationVaultSnapshot?)? = null
+    @Volatile
+    private var permanentVaultSaveHook: ((PermanentVerificationVaultSnapshot?) -> Unit)? = null
+
+    fun installPermanentVaultStore(
+        load: () -> PermanentVerificationVaultSnapshot?,
+        save: (PermanentVerificationVaultSnapshot?) -> Unit,
+    ) = synchronized(managedLock) {
+        permanentVaultLoadHook = load
+        permanentVaultSaveHook = save
+        hydratePermanentVaultLocked()
+    }
+
+    fun removePermanentVerifiedContact(
+        role: ContactVerificationRole,
+        stableContactId: String,
+    ) = synchronized(managedLock) {
+        if (engine.removePermanentVerifiedContact(role, stableContactId)) {
+            persistPermanentVaultLocked()
+        }
+    }
+
+    private fun persistPermanentVaultLocked() {
+        val saver = permanentVaultSaveHook ?: return
+        runCatching { saver.invoke(engine.exportPermanentVerificationVault()) }
+    }
+
+    private fun hydratePermanentVaultLocked() {
+        val loader = permanentVaultLoadHook ?: return
+        val vault = runCatching { loader.invoke() }.getOrNull() ?: return
+        engine.hydratePermanentVerificationVault(vault)
+    }
+
     private fun stopAndClearVerificationLocked(reasonZh: String) {
         liveSessionEpoch++
         scopedConsentManager.invalidateAll()
         engine.resetAllVerificationForManagedChange()
+        persistPermanentVaultLocked()
         val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE
         liveEngine.resetSession(reasonZh)
         AgentRuntime.setWechatVerification(false, "")
@@ -2783,9 +2834,11 @@ object WeChatIsolationController {
             }
         }
         val invalidated = engine.updateConfig(effectiveConfigLocked(settings))
+        hydratePermanentVaultLocked()
         syncRuntimeBindingEpochLocked(settings)
         refreshSensitiveContextLocked(settings)
         if (invalidated) {
+            persistPermanentVaultLocked()
             AgentRuntime.bumpLoginEpoch()
             scopedConsentManager.invalidateAll()
             val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE

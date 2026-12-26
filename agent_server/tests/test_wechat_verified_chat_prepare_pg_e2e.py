@@ -2017,16 +2017,64 @@ async def test_superseded_contact_verification_keeps_original_ttl_bounds_and_sco
     await hub.detach(dev_id, sess)
     assert hub.get_wechat_contact_verification(dev_id, chain_ids[-2], allow_superseded=True) is None
     assert hub.get_wechat_contact_verification(dev_id, chain_ids[-1]) is None
-    assert len(sess.superseded_contact_verifications) == 0
 
-    sess2 = await hub.attach(dev_id, _DummyWs())
+    # Same authenticated device reconnecting preserves permanent/unexpired verifications across WS reconnects.
+    sess2 = await hub.attach(dev_id, _DummyWs(), auth_token_hash="tok_hash_1")
     hub.mark_registered(dev_id, capabilities=[VERIFIED_CHAT_PREPARE_CAPABILITY])
-    r_pre1 = _rec(contact_id="wxid_cust_reconn", display_name="重连客", dedupe="rc1")["contact_verification_id"]
-    r_pre2 = _rec(contact_id="wxid_cust_reconn", display_name="重连客", dedupe="rc2")["contact_verification_id"]
-    assert hub.get_wechat_contact_verification(dev_id, r_pre1, allow_superseded=True) is not None
-    sess3 = await hub.attach(dev_id, _DummyWs())
+    assert hub.get_wechat_contact_verification(dev_id, chain_ids[-1]) is not None
+    r_pre1 = hub.record_wechat_contact_verification(
+        dev_id,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        wechat_clone_slot="primary",
+        stable_contact_id="wxid_cust_reconn",
+        contact_display_name="重连客",
+        live_role="customer",
+        source_proof="a11y_contact_profile",
+        dedupe_key="rc1",
+    )
+    assert r_pre1 is not None and r_pre1["expires_at"] is None
+    r_pre1_id = r_pre1["contact_verification_id"]
+    r_pre2 = hub.record_wechat_contact_verification(
+        dev_id,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        wechat_clone_slot="primary",
+        stable_contact_id="wxid_cust_reconn",
+        contact_display_name="重连客",
+        live_role="customer",
+        source_proof="a11y_contact_profile",
+        dedupe_key="rc2",
+    )
+    assert r_pre2 is not None and r_pre2["expires_at"] is None
+    r_pre2_id = r_pre2["contact_verification_id"]
+    assert hub.get_wechat_contact_verification(dev_id, r_pre1_id, allow_superseded=True) is not None
+
+    # Advance simulated clock by 7 days: default permanent verifications must NOT expire!
+    clock["now"] += timedelta(days=7)
+    sess3 = await hub.attach(dev_id, _DummyWs(), auth_token_hash="tok_hash_1")
     hub.mark_registered(dev_id, capabilities=[VERIFIED_CHAT_PREPARE_CAPABILITY])
-    assert hub.get_wechat_contact_verification(dev_id, r_pre1, allow_superseded=True) is None
-    assert hub.get_wechat_contact_verification(dev_id, r_pre2) is None
-    assert len(sess2.superseded_contact_verifications) == 0
-    await hub.detach(dev_id, sess3)
+    assert hub.get_wechat_contact_verification(dev_id, r_pre1_id, allow_superseded=True) is not None
+    assert hub.get_wechat_contact_verification(dev_id, r_pre2_id) is not None
+    perm_ok, perm_code, _, _ = verify_hub_contact_credential(
+        hub,
+        device_id=dev_id,
+        expected_ws_session_id=sess3.ws_session_id,
+        contact_verification_id=r_pre2_id,
+        subscription_id="sub_1",
+        binding_version=1,
+        verified_wechat_id="wxid_main",
+        stable_contact_id="wxid_cust_reconn",
+        display_name="重连客",
+        role="customer",
+    )
+    assert perm_ok is True and perm_code == ""
+
+    # Token rotation / credential change MUST immediately wipe prior verifications.
+    sess4 = await hub.attach(dev_id, _DummyWs(), auth_token_hash="tok_hash_rotated_2")
+    hub.mark_registered(dev_id, capabilities=[VERIFIED_CHAT_PREPARE_CAPABILITY])
+    assert hub.get_wechat_contact_verification(dev_id, r_pre1_id, allow_superseded=True) is None
+    assert hub.get_wechat_contact_verification(dev_id, r_pre2_id) is None
+    await hub.detach(dev_id, sess4)

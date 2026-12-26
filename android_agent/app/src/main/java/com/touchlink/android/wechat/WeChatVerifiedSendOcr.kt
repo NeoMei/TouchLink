@@ -1317,6 +1317,24 @@ internal object WeChatVerifiedSendOcr {
                 if (liveWinId > 0 && isPrimaryWindowEnvOk(svc, liveWinId, allowIme = true)) {
                     val pre = svc.evaluateOcrWindowPrecondition()
                     if (pre.ok && WeChatInAppAccountDetector.isWeChatPackage(pre.pkg) && pre.windowId == liveWinId) {
+                        val cachedCustomer = if (expectedStableContactId.isNotBlank()) {
+                            WeChatIsolationController.engine.findPermanentVerifiedContact(
+                                role = ContactVerificationRole.CUSTOMER,
+                                stableContactId = expectedStableContactId.trim(),
+                                nowMs = now,
+                            )
+                        } else {
+                            null
+                        }
+                        if (cachedCustomer != null) {
+                            WeChatIsolationController.engine.activatePermanentContactForSoleWindow(
+                                session = cachedCustomer,
+                                windowId = pre.windowId,
+                                osWindowUserMatchPrimary = pre.osWindowUserMatchPrimary,
+                                visibleWindows = pre.visibleWindows,
+                                nowMs = now,
+                            )
+                        }
                         WeChatIsolationController.engine.onWindowObservation(
                             WindowObservationInput(
                                 pkg = pre.pkg,

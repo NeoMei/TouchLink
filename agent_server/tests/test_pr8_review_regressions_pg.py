@@ -1322,7 +1322,11 @@ async def test_ws_disconnect_cancels_inflight_send_persists_unknown_and_blocks_n
         hold_open = asyncio.Event()
 
         async def _pause_on_open(frame):
-            if frame.get("method") == "action.exec" and ((frame.get("params") or {}).get("action") or {}).get("type") == "open_app":
+            if (
+                not open_reached.is_set()
+                and frame.get("method") == "action.exec"
+                and ((frame.get("params") or {}).get("action") or {}).get("type") in ("open_app", "set_text")
+            ):
                 open_reached.set()
                 await hold_open.wait()
 

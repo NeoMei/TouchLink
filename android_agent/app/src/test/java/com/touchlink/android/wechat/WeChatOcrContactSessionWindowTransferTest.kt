@@ -72,7 +72,11 @@ class WeChatOcrContactSessionWindowTransferTest {
         OcrLineBlock("发消息", intArrayOf(440, 860, 640, 920)),
     )
 
-    private fun reachServerConfirmedProfileSession(guard: WeChatGuardEngine, baseMs: Long = 10_000L): VerifiedContactSession {
+    private fun reachServerConfirmedProfileSession(
+        guard: WeChatGuardEngine,
+        baseMs: Long = 10_000L,
+        serverTtlMsOverride: Long? = null,
+    ): VerifiedContactSession {
         guard.onWindowObservation(emptyObs(100, "微信", "com.tencent.mm.ui.LauncherUI", baseMs - 100))
         val start = guard.startContactVerificationFlow(
             role = ContactVerificationRole.MANAGER,
@@ -119,6 +123,7 @@ class WeChatOcrContactSessionWindowTransferTest {
             subscriptionId = "svc_eeaf4b8a67914d64",
             bindingVersion = 2,
             nowMs = baseMs + 2_500,
+            serverTtlMsOverride = serverTtlMsOverride,
         )
         assertNotNull(confirmed)
         assertEquals("ctv_hub_test_01", confirmed!!.serverVerificationId)
@@ -223,10 +228,21 @@ class WeChatOcrContactSessionWindowTransferTest {
             )
             assertNull(guard.getActiveVerifiedContact(14_500L))
         }
-        // Expired server receipt
+        // Default permanent server receipt survives far into the future across primary window transfer
         run {
             val guard = newGuard()
             reachServerConfirmedProfileSession(guard)
+            val farFuture = 1_000_000_000_000L
+            val d = guard.onWindowObservation(
+                emptyObs(700, "", "com.tencent.mm.ui.LauncherUI", farFuture)
+            )
+            assertTrue(d.allowed)
+            assertNotNull(guard.getActiveVerifiedContact(farFuture + 100L))
+        }
+        // Explicitly finite expired server receipt does NOT transfer
+        run {
+            val guard = newGuard()
+            reachServerConfirmedProfileSession(guard, serverTtlMsOverride = 900_000L)
             val farFuture = 1_000_000_000_000L
             guard.onWindowObservation(
                 emptyObs(700, "", "com.tencent.mm.ui.LauncherUI", farFuture)
