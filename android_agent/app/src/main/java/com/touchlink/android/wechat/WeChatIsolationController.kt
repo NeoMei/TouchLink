@@ -2496,9 +2496,9 @@ object WeChatIsolationController {
 
             val hadContinuityOrPrompt = prev.active &&
                 (engine.hasActiveContinuityVerification() || scopedConsentManager.hasAnyPendingPrompt())
+            val candidateVault = engine.exportPermanentVerificationVault() ?: loadStoredPermanentVaultLocked()
             val prevWasSameIdentity = !prev.active &&
-                engine.hasPermanentPrimaryProof() &&
-                engine.exportPermanentVerificationVault()?.let { v ->
+                candidateVault?.let { v ->
                     v.primaryWechatId == profile.wechatId &&
                         v.subscriptionId == profile.subscriptionId &&
                         v.bindingVersion == profile.bindingVersion &&
@@ -2594,6 +2594,11 @@ object WeChatIsolationController {
         if (engine.removePermanentVerifiedContact(role, stableContactId)) {
             persistPermanentVaultLocked()
         }
+    }
+
+    private fun loadStoredPermanentVaultLocked(): PermanentVerificationVaultSnapshot? {
+        val loader = permanentVaultLoadHook ?: return null
+        return runCatching { loader.invoke() }.getOrNull()
     }
 
     private fun persistPermanentVaultLocked() {
@@ -2837,8 +2842,13 @@ object WeChatIsolationController {
         hydratePermanentVaultLocked()
         syncRuntimeBindingEpochLocked(settings)
         refreshSensitiveContextLocked(settings)
+        val preservePendingManagedVault = !activeManagedProfile.active &&
+            settings.wechatCsBoundId.trim().isEmpty() &&
+            loadStoredPermanentVaultLocked()?.managedProfileActive == true
         if (invalidated) {
-            persistPermanentVaultLocked()
+            if (!preservePendingManagedVault) {
+                persistPermanentVaultLocked()
+            }
             AgentRuntime.bumpLoginEpoch()
             scopedConsentManager.invalidateAll()
             val wasLiveIdle = liveEngine.getStatus() == LiveReceptionStatus.IDLE

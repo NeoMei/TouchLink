@@ -397,4 +397,56 @@ class WeChatPermanentVerificationTest {
         assertEquals("ctv_mgr_rot_ok", outcome.session!!.serverVerificationId)
         assertNotNull(engine.findPermanentVerifiedContact(ContactVerificationRole.MANAGER, "DianDianMusic", 221_250L + 86_400_000L))
     }
+
+    @Test
+    fun coldControllerBootWithEmptyManualSettingsPreservesManagedPermanentVaultUntilWsSync() {
+        var persistedJson = ""
+        WeChatIsolationController.installPermanentVaultStore(
+            load = { PermanentVerificationVaultSnapshot.fromJsonString(persistedJson) },
+            save = { snap -> persistedJson = snap?.toJsonString().orEmpty() },
+        )
+        val engine = WeChatIsolationController.engine
+        verifyOcrTarget(
+            engine = engine,
+            role = ContactVerificationRole.CUSTOMER,
+            displayTitle = "酷客",
+            stableContactId = "quukk2026",
+            serverId = "ctv_cold_boot_1",
+            windowId = 101,
+            nowMs = 20_000L,
+        )
+        persistedJson = engine.exportPermanentVerificationVault()!!.toJsonString()
+        assertTrue(persistedJson.contains("quukk2026"))
+
+        // Simulate cold process restart: managed profile is not yet synced, manual wechatCsBoundId is empty!
+        val coldManualSettings = AgentSettings(
+            deviceId = "dev_perm_01",
+            deviceToken = "tok_perm_secret_01",
+            wechatDualModeSameDevice = true,
+            wechatCsCloneSlot = "primary",
+            wechatCsBoundName = "",
+            wechatCsBoundId = "",
+            wechatCsSubscriptionId = "",
+            wechatCsBindingVersion = 0,
+        )
+        // Detach store before clearing previous process memory so persistedJson represents SharedPreferences on disk
+        val savedDiskJson = persistedJson
+        WeChatIsolationController.installPermanentVaultStore({ null }, {})
+        WeChatIsolationController.clearManagedProfile(settings = coldManualSettings)
+        persistedJson = savedDiskJson
+
+        // OnCreate() installs store and calls syncSettings(coldManualSettings) BEFORE WS connects!
+        WeChatIsolationController.installPermanentVaultStore(
+            load = { PermanentVerificationVaultSnapshot.fromJsonString(persistedJson) },
+            save = { snap -> persistedJson = snap?.toJsonString().orEmpty() },
+        )
+        WeChatIsolationController.syncSettings(coldManualSettings)
+        assertTrue("Pre-WS cold syncSettings must not wipe stored managed vault", persistedJson.contains("quukk2026"))
+
+        // 400ms later WS device.register arrives with matching wechat_managed_profile -> must hydrate cleanly!
+        val applyOut = WeChatIsolationController.applyManagedProfile(managedProfile, coldManualSettings)
+        assertTrue(applyOut.accepted)
+        assertFalse("Matching persisted vault must not reset verification", applyOut.verificationReset)
+        assertNotNull(engine.findPermanentVerifiedContact(ContactVerificationRole.CUSTOMER, "quukk2026", 90_000_000L))
+    }
 }
