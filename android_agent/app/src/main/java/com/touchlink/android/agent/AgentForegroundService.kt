@@ -1116,8 +1116,16 @@ class AgentForegroundService : Service() {
             wsClient.pushEvent(eventType, payload)
         }
         WeChatIsolationController.setPrimaryNotificationWakeListener { signal ->
-            if (signal.matchesPrimaryUserHandle == true && signal.isGroupConversation != true && signal.title.isNotBlank()) {
-                pendingPrimaryNotifications.offer(signal)
+            if (signal.matchesPrimaryUserHandle == true &&
+                signal.isGroupConversation != true &&
+                (signal.title.isNotBlank() || signal.fullText.isNotBlank() || signal.text.isNotBlank())
+            ) {
+                pendingPrimaryNotifications.offer(
+                    PendingNotificationWake(
+                        signal = signal,
+                        receivedAtMs = System.currentTimeMillis(),
+                    )
+                )
                 while (pendingPrimaryNotifications.size > 16) {
                     pendingPrimaryNotifications.poll()
                 }
@@ -3784,11 +3792,18 @@ class AgentForegroundService : Service() {
         liveFlushCoordinator.cancelActiveFlushes()
     }
 
+    private data class PendingNotificationWake(
+        val signal: WeChatNotificationSignal,
+        val receivedAtMs: Long,
+    )
+
     private var autoDutyLoopJob: Job? = null
     private val autoDutyWakeChannel = Channel<Unit>(Channel.CONFLATED)
-    private val pendingPrimaryNotifications = ConcurrentLinkedQueue<WeChatNotificationSignal>()
+    private val pendingPrimaryNotifications = ConcurrentLinkedQueue<PendingNotificationWake>()
     private val lastCustomerTailAnchor = ConcurrentHashMap<String, String>()
     private val lastSeenHomePreviewByContact = ConcurrentHashMap<String, String>()
+    private val checkedServerTailPairByContact = ConcurrentHashMap<String, String>()
+    private val lastSeenHomeRowTimeByContact = ConcurrentHashMap<String, String>()
     private val unreadHomeTriggerCountByContact = ConcurrentHashMap<String, Int>()
     private val autoColdBootDeliveredKeys = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
     private val recentNotifTextByContact = ConcurrentHashMap<String, Pair<String, Long>>()
@@ -3799,6 +3814,10 @@ class AgentForegroundService : Service() {
     private var lastPrivateChatAutoOcrAtMs: Long = 0L
     @Volatile
     private var lastHomeCleanReportAtMs: Long = 0L
+    @Volatile
+    private var lastRpcBusyAtMs: Long = 0L
+    @Volatile
+    private var nonHomeIdleSinceAtMs: Long = 0L
 
     private fun openSystemPermissionSettings(action: String) {
         runCatching {
@@ -4090,6 +4109,9 @@ class AgentForegroundService : Service() {
             floatingBall.clearGuidanceAction()
         }
 
+        if (rpcDispatcher.isBusy()) {
+            lastRpcBusyAtMs = System.currentTimeMillis()
+        }
         if (AgentRuntime.devicePaused.value ||
             !svc.isDeviceInteractiveAndUnlocked() ||
             rpcDispatcher.isBusy() ||
@@ -4199,15 +4221,21 @@ class AgentForegroundService : Service() {
             }
         }
 
-        // 3. Process any fresh primary u0 notification for permanently verified Customer or Manager!
+        // 3. Process any fresh primary u0 notification (posted OR removed after cross-client read!)
+        // for permanently verified Customer or Manager, supporting both direct title and bundled "昵称: 内容" text.
         val nowMs = System.currentTimeMillis()
         var targetToOpen: com.touchlink.android.wechat.VerifiedContactSession? = null
         while (true) {
-            val sig = pendingPrimaryNotifications.poll() ?: break
-            if (nowMs - sig.postTimeMs > 45_000L) continue
-            val matched = WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(sig.title, nowMs)
+            val wake = pendingPrimaryNotifications.poll() ?: break
+            if (nowMs - wake.receivedAtMs > 60_000L) continue
+            val sig = wake.signal
+            val bodyText = sig.fullText.ifBlank { sig.text }
+            val candidates = WeChatOcrChatNavigator.extractNotificationSenderCandidates(sig.title, bodyText)
+            val matched = candidates.firstNotNullOfOrNull { cand ->
+                WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(cand, nowMs)
+            }
             if (matched != null) {
-                recentNotifTextByContact[matched.stableContactId] = sig.fullText.ifBlank { sig.text } to nowMs
+                recentNotifTextByContact[matched.stableContactId] = bodyText to nowMs
                 targetToOpen = matched
             }
         }
@@ -4277,14 +4305,19 @@ class AgentForegroundService : Service() {
         }
 
         if (screen is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList) {
+            nonHomeIdleSinceAtMs = 0L
             if (frame.topHeaderCleanZeroUnread) {
                 pushHomeCleanIfApplicable(frame, false)
             }
             val serverTails = WeChatIsolationController.knownManagedContactTails()
+            val allowClockAdvance = (System.currentTimeMillis() - lastRpcBusyAtMs) >= 35_000L
             val hit = WeChatOcrChatNavigator.findFirstUnreadPermanentContactOnHomeList(
                 frame = frame,
                 lastSeenPreviews = lastSeenHomePreviewByContact,
                 knownServerTails = serverTails,
+                checkedServerTailPairs = checkedServerTailPairByContact,
+                lastSeenRowTimes = lastSeenHomeRowTimeByContact,
+                allowClockTimeAdvance = allowClockAdvance,
                 nowMs = System.currentTimeMillis(),
             )
             if (hit != null && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
@@ -4321,6 +4354,21 @@ class AgentForegroundService : Service() {
             } else {
                 return
             }
+        }
+
+        if (screen is WeChatOcrChatNavigator.PrimaryScreenKind.OtherMainTab) {
+            val idleAt = nonHomeIdleSinceAtMs
+            val cur = System.currentTimeMillis()
+            if (idleAt <= 0L) {
+                nonHomeIdleSinceAtMs = cur
+            } else if (cur - idleAt >= 15_000L && !rpcDispatcher.isBusy()) {
+                nonHomeIdleSinceAtMs = 0L
+                WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
+                svc.dispatchNormTap(125, 952, durationMs = 70L)
+                delay(650L)
+                WeChatIsolationController.engine.revokePrepareWindowTransition()
+            }
+            return
         }
 
         if (screen !is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat) {
@@ -4531,7 +4579,26 @@ class AgentForegroundService : Service() {
                 liveFlushCoordinator.flushSession(stepRes.sessionToken)
             }
             if (autoEnteredFromPatrol) {
+                nonHomeIdleSinceAtMs = 0L
                 WeChatIsolationController.disableLiveReception("已自动收信并返回首页巡检")
+            } else if (stepRes.newlyQueuedCount > 0) {
+                nonHomeIdleSinceAtMs = System.currentTimeMillis()
+            } else {
+                val idleAt = nonHomeIdleSinceAtMs
+                val cur = System.currentTimeMillis()
+                if (idleAt <= 0L) {
+                    nonHomeIdleSinceAtMs = cur
+                } else if (cur - idleAt >= 22_000L && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+                    // Return idle PrivateChat to HomeList so cross-client-read messages (zero notification / zero red dot)
+                    // across all verified contacts can be patrolled on HomeList.
+                    nonHomeIdleSinceAtMs = 0L
+                    WeChatIsolationController.disableLiveReception("单聊空闲自动返回首页巡检")
+                    WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
+                    svc.performGlobalNamedAction("back")
+                    delay(650L)
+                    WeChatIsolationController.engine.revokePrepareWindowTransition()
+                    lastPrivateChatAutoOcrAtMs = 0L
+                }
             }
         }
     }

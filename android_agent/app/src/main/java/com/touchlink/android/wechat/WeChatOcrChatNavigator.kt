@@ -35,6 +35,7 @@ internal object WeChatOcrChatNavigator {
         val blocks: List<OcrLineBlock>,
         val redBadgeTitles: Set<String> = emptySet(),
         val homePreviewByTitle: Map<String, String> = emptyMap(),
+        val homeTimeByTitle: Map<String, String> = emptyMap(),
         val topHeaderCleanZeroUnread: Boolean = false,
     )
 
@@ -160,7 +161,7 @@ internal object WeChatOcrChatNavigator {
                         val signals = if (!bmp.isRecycled) {
                             analyzeHomeListUnreadSignals(bmp, ocrBlocks)
                         } else {
-                            HomeUnreadSignals(emptySet(), emptyMap(), false)
+                            HomeUnreadSignals(emptySet(), emptyMap(), emptyMap(), false)
                         }
                         Pair(ocrBlocks, signals)
                     }
@@ -181,6 +182,7 @@ internal object WeChatOcrChatNavigator {
             blocks = blocks,
             redBadgeTitles = homeSignals.redBadgeTitles,
             homePreviewByTitle = homeSignals.previewByTitle,
+            homeTimeByTitle = homeSignals.timeByTitle,
             topHeaderCleanZeroUnread = homeSignals.topHeaderCleanZeroUnread,
         )
     }
@@ -188,6 +190,7 @@ internal object WeChatOcrChatNavigator {
     private data class HomeUnreadSignals(
         val redBadgeTitles: Set<String>,
         val previewByTitle: Map<String, String>,
+        val timeByTitle: Map<String, String>,
         val topHeaderCleanZeroUnread: Boolean,
     )
 
@@ -198,7 +201,7 @@ internal object WeChatOcrChatNavigator {
         val w = bmp.width
         val h = bmp.height
         if (w <= 0 || h <= 0 || blocks.isEmpty()) {
-            return HomeUnreadSignals(emptySet(), emptyMap(), false)
+            return HomeUnreadSignals(emptySet(), emptyMap(), emptyMap(), false)
         }
         val topHeaderTexts = blocks.filter { b ->
             b.boundsNorm.size == 4 && ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) in 30..135
@@ -212,6 +215,7 @@ internal object WeChatOcrChatNavigator {
 
         val redTitles = LinkedHashSet<String>()
         val previews = LinkedHashMap<String, String>()
+        val rowTimes = LinkedHashMap<String, String>()
         val rowTitleCandidates = blocks.filter { b ->
             if (b.boundsNorm.size != 4) return@filter false
             val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
@@ -259,22 +263,68 @@ internal object WeChatOcrChatNavigator {
             if (subLine.isNotEmpty()) {
                 previews[title] = subLine
             }
+            val rightTime = blocks.firstOrNull { tb ->
+                tb !== row &&
+                    tb.boundsNorm.size == 4 &&
+                    tb.boundsNorm[0] >= 750 &&
+                    tb.boundsNorm[1] in (row.boundsNorm[1] - 18)..(row.boundsNorm[3] + 18) &&
+                    tb.text.trim().isNotEmpty()
+            }?.text?.trim().orEmpty()
+            if (rightTime.isNotEmpty()) {
+                rowTimes[title] = rightTime
+            }
         }
         return HomeUnreadSignals(
             redBadgeTitles = redTitles,
             previewByTitle = previews,
+            timeByTitle = rowTimes,
             topHeaderCleanZeroUnread = topClean,
         )
     }
 
+    private val NOTIF_COUNT_PREFIX_RE = Regex("""^\[\d+条\]\s*""")
+    private val NOTIF_BUNDLED_SENDER_RE = Regex("""^(?:\[\d+条\]\s*)?([^:：\n]{1,32})[:：]\s*.+$""")
+    private val CLOCK_TIME_HOME_RE = Regex("""^(?:凌晨|早上|上午|中午|下午|晚上)?\s*\d{1,2}:\d{2}$""")
+
+    internal fun extractNotificationSenderCandidates(title: String, fullText: String): List<String> {
+        val cleanTitle = title.trim().replace(NOTIF_COUNT_PREFIX_RE, "").trim()
+        if (GROUP_SUFFIX_RE.matches(cleanTitle)) return emptyList()
+        val out = LinkedHashSet<String>()
+        if (cleanTitle.isNotEmpty() &&
+            !cleanTitle.equals("微信", ignoreCase = true) &&
+            !cleanTitle.equals("WeChat", ignoreCase = true)
+        ) {
+            out.add(cleanTitle)
+        }
+        for (line in fullText.lines()) {
+            val m = NOTIF_BUNDLED_SENDER_RE.find(line.trim()) ?: continue
+            val sender = m.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (sender.isNotEmpty() &&
+                !sender.equals("微信", ignoreCase = true) &&
+                !sender.equals("WeChat", ignoreCase = true) &&
+                !GROUP_SUFFIX_RE.matches(sender)
+            ) {
+                out.add(sender)
+            }
+        }
+        return out.toList()
+    }
+
+    internal fun isFreshClockRowTimeAdvance(prevTime: String?, curTime: String): Boolean {
+        val prev = prevTime?.replace(Regex("""\s+"""), "")?.trim().orEmpty()
+        val cur = curTime.replace(Regex("""\s+"""), "").trim()
+        if (prev.isEmpty() || cur.isEmpty() || prev == cur) return false
+        return CLOCK_TIME_HOME_RE.matches(cur)
+    }
+
+    private fun normalizePreviewKey(raw: String): String =
+        raw.replace(NOTIF_COUNT_PREFIX_RE, "")
+            .replace(Regex("""\s+"""), "")
+            .trimEnd('.', '…')
+
     internal fun homePreviewMatchesTail(homePreview: String, knownTail: String): Boolean {
-        val cleanPreview = homePreview
-            .replace(Regex("""^\[\d+条\]\s*"""), "")
-            .replace(Regex("""\s+"""), "")
-            .trimEnd('.', '…')
-        val cleanTail = knownTail
-            .replace(Regex("""\s+"""), "")
-            .trimEnd('.', '…')
+        val cleanPreview = normalizePreviewKey(homePreview)
+        val cleanTail = normalizePreviewKey(knownTail)
         if (cleanPreview.isEmpty() || cleanTail.isEmpty()) return false
         val prefixLen = minOf(cleanPreview.length, cleanTail.length, 10)
         if (prefixLen <= 0) return false
@@ -289,6 +339,9 @@ internal object WeChatOcrChatNavigator {
         frame: WindowOcrFrame,
         lastSeenPreviews: MutableMap<String, String>,
         knownServerTails: Map<String, String> = emptyMap(),
+        checkedServerTailPairs: MutableMap<String, String> = LinkedHashMap(),
+        lastSeenRowTimes: MutableMap<String, String> = LinkedHashMap(),
+        allowClockTimeAdvance: Boolean = true,
         nowMs: Long = System.currentTimeMillis(),
     ): UnreadHomeRowHit? {
         val engine = WeChatIsolationController.engine
@@ -307,30 +360,51 @@ internal object WeChatOcrChatNavigator {
         for (row in rowBlocks) {
             val title = row.text.trim()
             val matched = engine.findUniquePermanentContactByDisplayTitle(title, nowMs) ?: continue
+            val sid = matched.stableContactId
             val hasRedBadge = frame.redBadgeTitles.any { WeChatInAppAccountDetector.titlesMatch(it, title) }
             val preview = frame.homePreviewByTitle.entries
                 .firstOrNull { WeChatInAppAccountDetector.titlesMatch(it.key, title) }
                 ?.value
                 .orEmpty()
-            val prevPreview = lastSeenPreviews[matched.stableContactId]
-            val serverTail = knownServerTails[matched.stableContactId].orEmpty().trim()
+            val rowTime = frame.homeTimeByTitle.entries
+                .firstOrNull { WeChatInAppAccountDetector.titlesMatch(it.key, title) }
+                ?.value
+                .orEmpty()
+            val prevPreview = lastSeenPreviews[sid]
+            val prevRowTime = lastSeenRowTimes[sid]
+            if (rowTime.isNotBlank()) {
+                lastSeenRowTimes[sid] = rowTime
+            }
+            val serverTail = knownServerTails[sid].orEmpty().trim()
+            val pairKey = "${normalizePreviewKey(serverTail)}|${normalizePreviewKey(preview)}"
+
             val previewChangedWhileWatching =
                 prevPreview != null &&
                     preview.isNotBlank() &&
                     !homePreviewMatchesTail(preview, prevPreview) &&
                     (serverTail.isBlank() || !homePreviewMatchesTail(preview, serverTail))
-            val unsyncedFromServerTailOnColdStart =
-                prevPreview == null &&
-                    preview.isNotBlank() &&
+
+            val unsyncedFromServerTail =
+                preview.isNotBlank() &&
                     when (matched.role) {
                         ContactVerificationRole.CUSTOMER ->
-                            serverTail.isNotBlank() && !homePreviewMatchesTail(preview, serverTail)
+                            serverTail.isNotBlank() &&
+                                !homePreviewMatchesTail(preview, serverTail) &&
+                                checkedServerTailPairs[sid] != pairKey
                         ContactVerificationRole.MANAGER ->
-                            MANAGER_CMD_HOME_PREVIEW_RE.containsMatchIn(preview)
+                            prevPreview == null && MANAGER_CMD_HOME_PREVIEW_RE.containsMatchIn(preview)
                     }
-            if (hasRedBadge || previewChangedWhileWatching || unsyncedFromServerTailOnColdStart) {
+
+            val rowClockTimeAdvanced =
+                allowClockTimeAdvance &&
+                    isFreshClockRowTimeAdvance(prevRowTime, rowTime)
+
+            if (hasRedBadge || previewChangedWhileWatching || unsyncedFromServerTail || rowClockTimeAdvanced) {
                 if (preview.isNotBlank()) {
-                    lastSeenPreviews[matched.stableContactId] = preview
+                    lastSeenPreviews[sid] = preview
+                }
+                if (serverTail.isNotBlank() && preview.isNotBlank()) {
+                    checkedServerTailPairs[sid] = pairKey
                 }
                 val countHint = Regex("""^\[(\d+)条\]""").find(preview)?.groupValues?.getOrNull(1)?.toIntOrNull()?.coerceIn(1, 10) ?: 1
                 return UnreadHomeRowHit(
@@ -340,7 +414,7 @@ internal object WeChatOcrChatNavigator {
                     unreadCountHint = countHint,
                 )
             } else if (prevPreview == null && preview.isNotBlank()) {
-                lastSeenPreviews[matched.stableContactId] = preview
+                lastSeenPreviews[sid] = preview
             }
         }
         return null
