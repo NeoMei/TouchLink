@@ -163,6 +163,13 @@ async def device_ws_endpoint(
                         firmware_version=reg.firmware_version,
                         reset_reason=reg.reset_reason,
                         min_free_heap=reg.min_free_heap,
+                        largest_dma_block=reg.largest_dma_block,
+                        psram_free=reg.psram_free,
+                        wifi_channel=reg.wifi_channel,
+                        wifi_disconnects=reg.wifi_disconnects,
+                        cmd_executed=reg.cmd_executed,
+                        cmd_errors=reg.cmd_errors,
+                        cmd_max_us=reg.cmd_max_us,
                         supports_wechat_managed_profile=supports_managed,
                         session=session_obj,
                     ):
@@ -220,6 +227,13 @@ async def device_ws_endpoint(
                     session_obj.paused = hb.paused
                     session_obj.uptime_s = hb.uptime_s
                     session_obj.min_free_heap = hb.min_free_heap
+                    session_obj.largest_dma_block = hb.largest_dma_block
+                    session_obj.psram_free = hb.psram_free
+                    session_obj.wifi_channel = hb.wifi_channel
+                    session_obj.wifi_disconnects = hb.wifi_disconnects
+                    session_obj.cmd_executed = hb.cmd_executed
+                    session_obj.cmd_errors = hb.cmd_errors
+                    session_obj.cmd_max_us = hb.cmd_max_us
                     session_obj.rssi = hb.rssi
                     if hb.capabilities:
                         session_obj.capabilities = list(hb.capabilities)

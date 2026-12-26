@@ -46,6 +46,13 @@ class DeviceSession:
     firmware_version: str = ""
     reset_reason: str = ""
     min_free_heap: int = -1
+    largest_dma_block: int = -1
+    psram_free: int = -1
+    wifi_channel: int = 0
+    wifi_disconnects: int = 0
+    cmd_executed: int = -1
+    cmd_errors: int = -1
+    cmd_max_us: int = -1
     uptime_s: int = -1
     rssi: int = 0
     last_db_flush_mono: float = 0.0
@@ -181,6 +188,13 @@ class DeviceWsHub:
         firmware_version: str = "",
         reset_reason: str = "",
         min_free_heap: int = -1,
+        largest_dma_block: int = -1,
+        psram_free: int = -1,
+        wifi_channel: int = 0,
+        wifi_disconnects: int = 0,
+        cmd_executed: int = -1,
+        cmd_errors: int = -1,
+        cmd_max_us: int = -1,
         supports_wechat_managed_profile: bool | None = None,
         session: DeviceSession | None = None,
     ) -> bool:
@@ -198,6 +212,13 @@ class DeviceWsHub:
         sess.firmware_version = firmware_version
         sess.reset_reason = reset_reason
         sess.min_free_heap = min_free_heap
+        sess.largest_dma_block = largest_dma_block
+        sess.psram_free = psram_free
+        sess.wifi_channel = wifi_channel
+        sess.wifi_disconnects = wifi_disconnects
+        sess.cmd_executed = cmd_executed
+        sess.cmd_errors = cmd_errors
+        sess.cmd_max_us = cmd_max_us
         sess.last_seen = datetime.now(timezone.utc)
         sess.last_db_flush_mono = time.monotonic()
         ev = self._reconnect_events.get(device_id)

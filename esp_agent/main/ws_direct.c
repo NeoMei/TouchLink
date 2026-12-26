@@ -2,6 +2,7 @@
 #include "ble_agent.h"
 #include "board_hw.h"
 #include "cmd_engine.h"
+#include "tl_core.h"
 #include "ui_app.h"
 #include "wifi_mgr.h"
 
@@ -24,11 +25,12 @@
 
 static const char *TAG = "ws_direct";
 
-#define WS_RX_BUF_SIZE     4096
+#define WS_MAX_FRAME_BYTES TL_MAX_JSON_BYTES
 #define WS_RPC_QUEUE_DEPTH 8
 
 typedef struct {
     char *json_text;
+    size_t json_len;
     uint32_t session_gen;
 } ws_rpc_msg_t;
 
@@ -44,13 +46,62 @@ static volatile uint32_t s_reg_seq = 0;
 static SemaphoreHandle_t s_ws_mux = NULL;
 static esp_websocket_client_handle_t s_client = NULL;
 static QueueHandle_t s_rpc_queue = NULL;
-static char s_rx_buf[WS_RX_BUF_SIZE];
+static char *s_rx_dyn_buf = NULL;
+static size_t s_rx_expected_len = 0;
 static size_t s_rx_len = 0;
+static bool s_rx_oversize = false;
+static char s_rx_oversize_id[48] = "";
+static volatile uint32_t s_stat_rx_frames = 0;
+static volatile uint32_t s_stat_rx_parse_errors = 0;
+static volatile uint32_t s_stat_rx_oversize_drops = 0;
+static volatile uint32_t s_stat_tx_frames = 0;
+static volatile uint32_t s_stat_disconnects = 0;
 static char s_reg_req_id[24] = "reg_esp_01";
 static int64_t s_last_hb_us = 0;
 static int64_t s_reg_ok_us = 0;
 static int64_t s_next_reconnect_us = 0;
 static uint8_t s_close_streak = 0;
+
+static void reset_rx_assembly(void)
+{
+    if (s_rx_dyn_buf) {
+        free(s_rx_dyn_buf);
+        s_rx_dyn_buf = NULL;
+    }
+    s_rx_expected_len = 0;
+    s_rx_len = 0;
+    s_rx_oversize = false;
+    s_rx_oversize_id[0] = '\0';
+}
+
+static void extract_best_effort_id(const char *chunk, size_t len, char *out_id, size_t out_cap)
+{
+    if (!out_id || out_cap == 0) return;
+    out_id[0] = '\0';
+    if (!chunk || len < 8) return;
+    char tmp[192];
+    size_t n = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
+    memcpy(tmp, chunk, n);
+    tmp[n] = '\0';
+    const char *p = strstr(tmp, "\"id\"");
+    if (!p) return;
+    p += 4;
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    if (*p != ':') return;
+    p++;
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    if (*p != '"') return;
+    p++;
+    size_t w = 0;
+    while (*p && *p != '"' && *p != '\\' && (unsigned char)*p >= 0x20U && w + 1 < out_cap) {
+        out_id[w++] = *p++;
+    }
+    if (*p == '"') {
+        out_id[w] = '\0';
+    } else {
+        out_id[0] = '\0';
+    }
+}
 
 static const int s_close_backoff_ms[] = { 2000, 4000, 8000, 15000, 30000 };
 
@@ -76,10 +127,33 @@ static void ws_send_str(const char *str)
     if (!str || !s_ws_mux) return;
     if (xSemaphoreTake(s_ws_mux, pdMS_TO_TICKS(1500)) == pdTRUE) {
         if (s_client && esp_websocket_client_is_connected(s_client)) {
-            esp_websocket_client_send_text(s_client, str, (int)strlen(str), pdMS_TO_TICKS(2000));
+            if (esp_websocket_client_send_text(s_client, str, (int)strlen(str), pdMS_TO_TICKS(2000)) >= 0) {
+                s_stat_tx_frames++;
+            }
         }
         xSemaphoreGive(s_ws_mux);
     }
+}
+
+static void ws_send_rpc_error(const char *id_str, int code, const char *message)
+{
+    cJSON *reply = cJSON_CreateObject();
+    if (!reply) return;
+    cJSON_AddStringToObject(reply, "jsonrpc", "2.0");
+    if (id_str && id_str[0]) {
+        cJSON_AddStringToObject(reply, "id", id_str);
+    } else {
+        cJSON_AddNullToObject(reply, "id");
+    }
+    cJSON *err = cJSON_AddObjectToObject(reply, "error");
+    cJSON_AddNumberToObject(err, "code", code);
+    cJSON_AddStringToObject(err, "message", message ? message : "RPC error");
+    char *s = cJSON_PrintUnformatted(reply);
+    if (s) {
+        ws_send_str(s);
+        free(s);
+    }
+    cJSON_Delete(reply);
 }
 
 static void ws_send_json(cJSON *obj)
@@ -116,12 +190,50 @@ static const char *reset_reason_name(esp_reset_reason_t r)
     }
 }
 
+static void add_supported_methods_array(cJSON *params)
+{
+    static const char *const k_methods[] = {
+        "action.exec",
+        "action.batch",
+        "observe.snapshot",
+        "device.capabilities",
+        "env.reset",
+        "task.cancel",
+        "emergency.stop",
+    };
+    cJSON *arr = cJSON_AddArrayToObject(params, "supported_methods");
+    if (!arr) return;
+    for (size_t i = 0; i < sizeof(k_methods) / sizeof(k_methods[0]); i++) {
+        cJSON_AddItemToArray(arr, cJSON_CreateString(k_methods[i]));
+    }
+}
+
+static void add_hw_health_fields(cJSON *params, const wifi_mgr_status_t *wst)
+{
+    cmd_engine_stats_t cs = {0};
+    cmd_engine_get_stats(&cs);
+    cJSON_AddNumberToObject(params, "min_free_heap",
+                            (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    cJSON_AddNumberToObject(params, "largest_dma_block",
+                            (double)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+    cJSON_AddNumberToObject(params, "psram_free",
+                            (double)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    if (wst) {
+        cJSON_AddNumberToObject(params, "wifi_channel", (int)wst->channel);
+        cJSON_AddNumberToObject(params, "wifi_disconnects", (double)wst->disconnect_count);
+    }
+    cJSON_AddNumberToObject(params, "cmd_executed", (double)cs.executed_ok);
+    cJSON_AddNumberToObject(params, "cmd_errors", (double)cs.executed_err);
+    cJSON_AddNumberToObject(params, "cmd_max_us", (double)cs.max_exec_us);
+}
+
 static void send_device_register(void)
 {
     uint32_t seq = ++s_reg_seq;
     snprintf(s_reg_req_id, sizeof(s_reg_req_id), "reg_esp_%lu", (unsigned long)seq);
 
     touchlink_server_cfg_t cfg = wifi_mgr_get_server_cfg();
+    wifi_mgr_status_t wst = wifi_mgr_get_status();
     board_battery_t bat = board_get_battery();
     const esp_app_desc_t *app = esp_app_get_description();
     bool touch_ok = ble_agent_is_touch_ready();
@@ -155,11 +267,12 @@ static void send_device_register(void)
     cJSON_AddBoolToObject(params, "esp32_touch_ready", touch_ok);
     cJSON_AddNumberToObject(params, "esp32_battery", bat.percent);
     cJSON_AddNumberToObject(params, "phone_battery", -1);
-    cJSON_AddStringToObject(params, "app_version", app ? app->version : "0.4.0-esp");
+    cJSON_AddStringToObject(params, "app_version", app ? app->version : "0.5.6");
     cJSON_AddStringToObject(params, "protocol_version", "1.1");
-    cJSON_AddStringToObject(params, "firmware_version", app ? app->version : "0.4.0-esp");
+    add_supported_methods_array(params);
+    cJSON_AddStringToObject(params, "firmware_version", app ? app->version : "0.5.6");
     cJSON_AddStringToObject(params, "reset_reason", reset_reason_name(esp_reset_reason()));
-    cJSON_AddNumberToObject(params, "min_free_heap", (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+    add_hw_health_fields(params, &wst);
 
     ws_send_json(root);
     cJSON_Delete(root);
@@ -196,9 +309,9 @@ static void send_device_heartbeat(void)
     cJSON_AddNumberToObject(params, "phone_battery", -1);
     cJSON_AddBoolToObject(params, "screen_on", true);
     cJSON_AddNumberToObject(params, "uptime_s", (double)(esp_timer_get_time() / 1000000LL));
-    cJSON_AddNumberToObject(params, "min_free_heap", (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     cJSON_AddNumberToObject(params, "rssi", (int)wst.rssi);
-    cJSON_AddStringToObject(params, "firmware_version", app ? app->version : "0.4.0-esp");
+    cJSON_AddStringToObject(params, "firmware_version", app ? app->version : "0.5.6");
+    add_hw_health_fields(params, &wst);
 
     ws_send_json(root);
     cJSON_Delete(root);
@@ -341,18 +454,39 @@ static cJSON *build_minimal_obs(void)
     return obs;
 }
 
-static void handle_rpc_frame(const char *json_str, uint32_t msg_gen)
+static void handle_rpc_frame(const char *json_str, size_t json_len, uint32_t msg_gen)
 {
     if (msg_gen != s_session_gen || s_stopped || !s_ws_connected) return;
-    cJSON *root = cJSON_Parse(json_str);
-    if (!root) return;
+    cJSON *root = NULL;
+    tl_json_err_t jerr = tl_json_parse_bounded(json_str, json_len, WS_MAX_FRAME_BYTES, &root);
+    if (jerr != TL_JSON_OK || !root) {
+        s_stat_rx_parse_errors++;
+        char err_id[48] = "";
+        extract_best_effort_id(json_str, json_len, err_id, sizeof(err_id));
+        if (msg_gen == s_session_gen && s_ws_connected && !s_stopped) {
+            ws_send_rpc_error(err_id[0] ? err_id : NULL,
+                              jerr == TL_JSON_ERR_LIMIT ? -32600 : -32700,
+                              jerr == TL_JSON_ERR_LIMIT ? "JSON depth/size limit exceeded" : "Parse error");
+        }
+        return;
+    }
 
-    const cJSON *jid = cJSON_GetObjectItemCaseSensitive(root, "id");
-    const cJSON *jmethod = cJSON_GetObjectItemCaseSensitive(root, "method");
+    const cJSON *raw_id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    const cJSON *jid = tl_json_unique_field(root, "id");
+    const cJSON *raw_method = cJSON_GetObjectItemCaseSensitive(root, "method");
+    const char *method = tl_json_unique_string(root, "method");
+    if ((raw_id && !jid) || (raw_method && !method)) {
+        s_stat_rx_parse_errors++;
+        if (msg_gen == s_session_gen && s_ws_connected && !s_stopped) {
+            ws_send_rpc_error(NULL, -32600, "Invalid Request: ambiguous or non-string id/method");
+        }
+        cJSON_Delete(root);
+        return;
+    }
     const char *id_str = (cJSON_IsString(jid) && jid->valuestring) ? jid->valuestring : NULL;
 
     /* Registration response from Server */
-    if (!cJSON_IsString(jmethod)) {
+    if (!method) {
         if (id_str && strcmp(id_str, s_reg_req_id) == 0) {
             if (!cJSON_GetObjectItemCaseSensitive(root, "error")) {
                 if (msg_gen == s_session_gen && s_ws_connected && !s_stopped) {
@@ -372,8 +506,7 @@ static void handle_rpc_frame(const char *json_str, uint32_t msg_gen)
         return;
     }
 
-    const char *method = jmethod->valuestring;
-    const cJSON *params = cJSON_GetObjectItemCaseSensitive(root, "params");
+    const cJSON *params = tl_json_unique_field(root, "params");
     int64_t t0_ms = esp_timer_get_time() / 1000LL;
     uint32_t gen = cmd_engine_get_abort_gen();
 
@@ -486,7 +619,7 @@ static void ws_rpc_worker_task(void *arg)
             if (msg.json_text) {
                 if (msg.session_gen == s_session_gen && !s_stopped && s_ws_connected &&
                     !ble_agent_is_app_connected()) {
-                    handle_rpc_frame(msg.json_text, msg.session_gen);
+                    handle_rpc_frame(msg.json_text, msg.json_len, msg.session_gen);
                 }
                 free(msg.json_text);
             }
@@ -508,7 +641,7 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
         s_ws_connected = true;
         s_registered = false;
         s_client_closed = false;
-        s_rx_len = 0;
+        reset_rx_assembly();
         if (!s_stopped && s_mode != WS_DIRECT_YIELDED_APP) {
             s_mode = WS_DIRECT_CONNECTING;
         }
@@ -521,13 +654,14 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
         bool was_connected = s_ws_connected;
         s_ws_connected = false;
         s_registered = false;
-        s_rx_len = 0;
+        reset_rx_assembly();
         s_session_gen++;
         if (event_id == WEBSOCKET_EVENT_CLOSED) {
             s_client_closed = true;
         }
         /* Dead-man safety: abort any in-flight HID action only if an active WS session dropped */
         if (was_connected) {
+            s_stat_disconnects++;
             cmd_engine_emergency_stop();
         }
         if (s_stopped) {
@@ -539,27 +673,71 @@ static void ws_event_handler(void *arg, esp_event_base_t base, int32_t event_id,
     }
 
     case WEBSOCKET_EVENT_DATA:
-        if (!data || data->op_code != 0x01 || data->data_len <= 0) break;
+        if (!data || data->op_code != 0x01 || data->data_len <= 0 || data->payload_len <= 0) break;
         if (data->payload_offset == 0) {
-            s_rx_len = 0;
+            reset_rx_assembly();
+            size_t total_len = (size_t)data->payload_len;
+            s_rx_expected_len = total_len;
+            if (total_len > WS_MAX_FRAME_BYTES) {
+                s_rx_oversize = true;
+                extract_best_effort_id(data->data_ptr, (size_t)data->data_len,
+                                       s_rx_oversize_id, sizeof(s_rx_oversize_id));
+                s_stat_rx_oversize_drops++;
+                ESP_LOGW(TAG, "Rejecting oversized WS frame (%u bytes > %u)",
+                         (unsigned)total_len, (unsigned)WS_MAX_FRAME_BYTES);
+            } else {
+                s_rx_dyn_buf = (char *)heap_caps_malloc_prefer(
+                    total_len + 1U, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+                if (!s_rx_dyn_buf) {
+                    s_rx_oversize = true;
+                    extract_best_effort_id(data->data_ptr, (size_t)data->data_len,
+                                           s_rx_oversize_id, sizeof(s_rx_oversize_id));
+                }
+            }
         }
-        if (s_rx_len + (size_t)data->data_len < WS_RX_BUF_SIZE - 1) {
-            memcpy(s_rx_buf + s_rx_len, data->data_ptr, (size_t)data->data_len);
+
+        if (s_rx_oversize) {
+            if ((size_t)data->payload_offset + (size_t)data->data_len >= s_rx_expected_len) {
+                if (s_rx_oversize_id[0]) {
+                    ws_send_rpc_error(s_rx_oversize_id, -32600, "Frame exceeds 16KB device limit");
+                }
+                reset_rx_assembly();
+            }
+            break;
+        }
+
+        if (s_rx_dyn_buf &&
+            (size_t)data->payload_offset == s_rx_len &&
+            s_rx_len + (size_t)data->data_len <= s_rx_expected_len) {
+            memcpy(s_rx_dyn_buf + s_rx_len, data->data_ptr, (size_t)data->data_len);
             s_rx_len += (size_t)data->data_len;
-            s_rx_buf[s_rx_len] = '\0';
+            s_rx_dyn_buf[s_rx_len] = '\0';
+        } else {
+            reset_rx_assembly();
+            break;
         }
-        if (data->payload_offset + data->data_len >= data->payload_len && s_rx_len > 0) {
-            /* Fast-path emergency stop (<5ms): never wait behind a running action.batch! */
-            if (strstr(s_rx_buf, "\"task.cancel\"") != NULL || strstr(s_rx_buf, "\"emergency.stop\"") != NULL) {
+
+        if (s_rx_len == s_rx_expected_len && s_rx_len > 0) {
+            s_stat_rx_frames++;
+            /* Zero-false-positive fast-path emergency stop (<5ms): never wait behind action.batch! */
+            if (tl_is_stop_command(s_rx_dyn_buf, s_rx_len)) {
                 cmd_engine_emergency_stop();
             }
-            char *copy = strdup(s_rx_buf);
+            ws_rpc_msg_t msg = {
+                .json_text = s_rx_dyn_buf,
+                .json_len = s_rx_len,
+                .session_gen = s_session_gen,
+            };
+            s_rx_dyn_buf = NULL;
             s_rx_len = 0;
-            if (copy) {
-                ws_rpc_msg_t msg = {.json_text = copy, .session_gen = s_session_gen};
-                if (xQueueSend(s_rpc_queue, &msg, 0) != pdTRUE) {
-                    ESP_LOGW(TAG, "WS RPC queue full, dropping frame");
-                    free(copy);
+            s_rx_expected_len = 0;
+            if (xQueueSend(s_rpc_queue, &msg, 0) != pdTRUE) {
+                ESP_LOGW(TAG, "WS RPC queue full, dropping frame");
+                char err_id[48] = "";
+                extract_best_effort_id(msg.json_text, msg.json_len, err_id, sizeof(err_id));
+                free(msg.json_text);
+                if (err_id[0]) {
+                    ws_send_rpc_error(err_id, -32005, "Device RPC queue busy");
                 }
             }
         }
@@ -584,7 +762,7 @@ static void stop_ws_client(void)
         s_client_closed = false;
         s_ws_connected = false;
         s_registered = false;
-        s_rx_len = 0;
+        reset_rx_assembly();
         s_session_gen++;
         xSemaphoreGive(s_ws_mux);
     }
@@ -639,7 +817,7 @@ static void start_ws_client(void)
             s_client_closed = false;
             s_ws_connected = false;
             s_registered = false;
-            s_rx_len = 0;
+            reset_rx_assembly();
             s_session_gen++;
             armed = true;
         }
@@ -787,4 +965,14 @@ ws_direct_mode_t ws_direct_get_mode(void)
 void ws_direct_notify_config_changed(void)
 {
     s_cfg_dirty = true;
+}
+
+void ws_direct_get_stats(ws_direct_stats_t *out)
+{
+    if (!out) return;
+    out->rx_frames = s_stat_rx_frames;
+    out->rx_parse_errors = s_stat_rx_parse_errors;
+    out->rx_oversize_drops = s_stat_rx_oversize_drops;
+    out->tx_frames = s_stat_tx_frames;
+    out->disconnects = s_stat_disconnects;
 }

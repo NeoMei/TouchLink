@@ -146,6 +146,21 @@ uint32_t cmd_engine_get_abort_gen(void)
     return g;
 }
 
+bool cmd_engine_is_busy(void)
+{
+    return false;
+}
+
+void cmd_engine_get_stats(cmd_engine_stats_t *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    pthread_mutex_lock(&s_mux);
+    out->executed_ok = (uint32_t)s_action_exec_count;
+    out->aborted_count = (uint32_t)s_emergency_stop_count;
+    pthread_mutex_unlock(&s_mux);
+}
+
 void cmd_engine_emergency_stop(void)
 {
     pthread_mutex_lock(&s_mux);

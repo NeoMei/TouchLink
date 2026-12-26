@@ -40,6 +40,14 @@ class Settings(BaseSettings):
     llm_max_retries: int = 3
     llm_max_concurrency: int = 8
 
+    # Optional Live Voice WebRTC signaling proxy (keeps Live/OpenAI API keys off ESP32 firmware)
+    voice_live_base_url: str = "https://api.openai.com"
+    voice_live_api_key: str = ""
+    voice_live_model: str = "gpt-live-1.2"
+    voice_live_responses_model: str = "gpt-6-luna"
+    voice_live_service_tier: str = "priority"
+    voice_live_timeout_sec: float = 15.0
+
     smtp_host: str = ""
     smtp_port: int = 465
     smtp_use_tls: bool = True

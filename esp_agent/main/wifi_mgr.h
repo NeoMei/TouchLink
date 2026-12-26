@@ -30,6 +30,9 @@ typedef struct {
     bool auth_failed;
     char last_fail_ssid[33];
     uint8_t last_fail_reason;
+    uint8_t channel;
+    bool dhcp_waiting;
+    uint32_t disconnect_count;
 } wifi_mgr_status_t;
 
 typedef struct {
@@ -73,6 +76,9 @@ esp_err_t wifi_mgr_save_credential(const char *ssid, const char *password);
 
 /** Reconnect to a previously saved SSID using stored credentials (no password needed) */
 esp_err_t wifi_mgr_connect_saved(const char *ssid);
+
+/** Cool down the current/pending AP for 30s and trigger auto-selection of the next best saved AP */
+esp_err_t wifi_mgr_cycle_next(void);
 
 /** Remove a single SSID from saved history (disconnects if it is the active Wi-Fi) */
 esp_err_t wifi_mgr_forget_ssid(const char *ssid);

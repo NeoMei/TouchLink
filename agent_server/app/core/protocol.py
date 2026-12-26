@@ -75,6 +75,13 @@ class DeviceRegisterParams(BaseModel):
     firmware_version: str = ""
     reset_reason: str = ""
     min_free_heap: int = -1
+    largest_dma_block: int = -1
+    psram_free: int = -1
+    wifi_channel: int = 0
+    wifi_disconnects: int = 0
+    cmd_executed: int = -1
+    cmd_errors: int = -1
+    cmd_max_us: int = -1
 
 
 class DeviceHeartbeatParams(BaseModel):
@@ -90,6 +97,13 @@ class DeviceHeartbeatParams(BaseModel):
     active_task_id: str | None = None
     uptime_s: int = -1
     min_free_heap: int = -1
+    largest_dma_block: int = -1
+    psram_free: int = -1
+    wifi_channel: int = 0
+    wifi_disconnects: int = 0
+    cmd_executed: int = -1
+    cmd_errors: int = -1
+    cmd_max_us: int = -1
     rssi: int = 0
     firmware_version: str = ""
 

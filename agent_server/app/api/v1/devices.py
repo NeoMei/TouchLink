@@ -82,6 +82,7 @@ async def list_devices(
                 "paused": ws_hub.is_paused(d.id),
                 "protocol_version": sess.protocol_version if sess else "",
                 "firmware_version": sess.firmware_version if sess else "",
+                "supported_methods": list(sess.supported_methods) if sess else [],
                 "capabilities": d.capabilities,
                 "installed_packages": [] if hide_shared_details else d.installed_packages,
                 "foreground_pkg": "" if hide_shared_details else d.foreground_pkg,
@@ -89,6 +90,23 @@ async def list_devices(
                 "esp32_ready": d.esp32_ready,
                 "esp32_touch_ready": d.esp32_touch_ready,
                 "esp32_battery": d.esp32_battery,
+                "runtime_health": (
+                    {
+                        "uptime_s": sess.uptime_s,
+                        "rssi": sess.rssi,
+                        "wifi_channel": sess.wifi_channel,
+                        "wifi_disconnects": sess.wifi_disconnects,
+                        "min_free_heap": sess.min_free_heap,
+                        "largest_dma_block": sess.largest_dma_block,
+                        "psram_free": sess.psram_free,
+                        "cmd_executed": sess.cmd_executed,
+                        "cmd_errors": sess.cmd_errors,
+                        "cmd_max_us": sess.cmd_max_us,
+                        "reset_reason": sess.reset_reason,
+                    }
+                    if sess and not hide_shared_details
+                    else None
+                ),
                 "last_heartbeat_at": d.last_heartbeat_at.isoformat() if d.last_heartbeat_at else None,
             }
         )

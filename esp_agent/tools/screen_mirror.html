@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TouchLink · 灵指 USB 屏幕实时镜像</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, -apple-system, sans-serif; background: #09111e; color: #f1f5f9; }
+  body { margin: 0; display: grid; place-items: center; min-height: 100vh; }
+  main { text-align: center; padding: 24px; }
+  h1 { font-size: 17px; font-weight: 600; margin: 0 0 14px; letter-spacing: 0.02em; }
+  #stage { display: inline-grid; place-items: center; background: #000; padding: 14px; border-radius: 26px; border: 1px solid #1e293b; box-shadow: 0 20px 50px rgba(0,0,0,0.45); }
+  #stage:fullscreen { width: 100vw; height: 100vh; border-radius: 0; border: 0; padding: 0; }
+  canvas { display: block; height: min(62vh, 568px); width: auto; max-width: 88vw; object-fit: contain; border-radius: 16px; image-rendering: pixelated; }
+  #stage:fullscreen canvas { height: 100vh; max-width: 100vw; border-radius: 0; }
+  #state, #note { font-size: 13px; color: #94a3b8; }
+  #state { min-height: 1.4em; margin: 12px 0; }
+  nav { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  button { border: 1px solid #334155; border-radius: 10px; background: #132035; color: #f8fafc; padding: 9px 15px; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; transition: background .15s; }
+  button:hover:not(:disabled) { background: #1e293b; }
+  button:disabled { opacity: .45; cursor: default; }
+  button.recording { background: #be123c; border-color: #fb7185; }
+  button.stop-btn { border-color: #be123c; color: #fda4af; }
+  #note { max-width: 440px; margin: 8px auto 0; line-height: 1.5; }
+</style>
+<main>
+  <h1>TouchLink · 灵指 ESP32-S3 实时镜像</h1>
+  <div id="stage"><canvas id="screen" width="240" height="284" aria-label="TouchLink live screen"></canvas></div>
+  <p id="state" role="status">正在连接本地镜像服务…</p>
+  <nav>
+    <button id="snap" disabled>保存 PNG</button>
+    <button id="record" disabled>录制视频</button>
+    <button id="fullscreen">全屏</button>
+    <button id="mirror">暂停镜像</button>
+    <button id="emerg" class="stop-btn">急停 HID</button>
+  </nav>
+  <p id="note">零重绘 PSRAM 脏条带流 · 关闭或暂停后 5 秒内自动释放设备端全部镜像内存，不影响 L3 触控实时性。</p>
+</main>
+<script>
+const canvas = document.querySelector('#screen'), ctx = canvas.getContext('2d');
+const state = document.querySelector('#state'), record = document.querySelector('#record');
+const snap = document.querySelector('#snap'), mirror = document.querySelector('#mirror');
+const emerg = document.querySelector('#emerg');
+let etag = '', enabled = true, recording = null, stream = null, chunks = [], image;
+let hasFrame = false;
+
+let accessToken = new URLSearchParams(location.hash.slice(1)).get('token');
+if (location.hash) history.replaceState(null, '', location.pathname);
+try {
+  if (accessToken) sessionStorage.setItem('tl-screen-mirror-token', accessToken);
+  else accessToken = sessionStorage.getItem('tl-screen-mirror-token');
+} catch (_) {}
+
+function lockViewer() {
+  state.textContent = '请通过终端打印的本地私有链接打开镜像窗口';
+  mirror.disabled = true;
+  snap.disabled = true;
+  emerg.disabled = true;
+  record.disabled = !recording;
+}
+
+async function viewerFetch(path, options = {}) {
+  const response = await fetch(path, {...options, headers: {
+    ...options.headers, Authorization: `Bearer ${accessToken}`,
+  }});
+  if (response.status === 401) {
+    accessToken = null;
+    try { sessionStorage.removeItem('tl-screen-mirror-token'); } catch (_) {}
+  }
+  return response;
+}
+
+async function poll() {
+  if (!accessToken) { lockViewer(); return; }
+  try {
+    const response = await viewerFetch('/frame', {headers: {'If-None-Match': etag}});
+    if (response.status === 401) { lockViewer(); return; }
+    if (response.status !== 200 && response.status !== 204) throw Error('Frame request failed');
+    const connected = response.headers.get('X-Connected') === '1';
+    const ready = response.headers.get('X-Ready') === '1';
+    enabled = response.headers.get('X-Enabled') === '1';
+    mirror.textContent = enabled ? '暂停镜像' : '恢复镜像';
+    state.textContent = !connected ? 'USB 已断开 — 等待设备重连' :
+      !enabled ? '镜像已暂停（设备缓冲将在 5 秒内释放）' :
+      !ready ? 'USB 已连接 · 等待首帧刷新' : 'USB 已连接 · 实时镜像中';
+    if (response.status === 200) {
+      const w = Number(response.headers.get('X-Width')), h = Number(response.headers.get('X-Height'));
+      const raw = new Uint8Array(await response.arrayBuffer());
+      if (raw.length !== w * h * 2) throw Error('Incomplete frame');
+      if (!image || image.width !== w || image.height !== h) {
+        canvas.width = w; canvas.height = h; image = ctx.createImageData(w, h);
+      }
+      for (let p = 0, q = 0; p < raw.length; p += 2, q += 4) {
+        const v = raw[p] | (raw[p + 1] << 8), r = v >> 11, g = (v >> 5) & 63, b = v & 31;
+        image.data[q] = (r << 3) | (r >> 2);
+        image.data[q + 1] = (g << 2) | (g >> 4);
+        image.data[q + 2] = (b << 3) | (b >> 2);
+        image.data[q + 3] = 255;
+      }
+      ctx.putImageData(image, 0, 0);
+      etag = response.headers.get('ETag');
+      hasFrame = true;
+    }
+    snap.disabled = !hasFrame;
+    emerg.disabled = !connected;
+    record.disabled = !recording && (!hasFrame || !connected || !enabled || !window.MediaRecorder);
+  } catch (_) {
+    state.textContent = '本地镜像服务已停止 — 请重新运行 screen_mirror.py';
+  }
+  setTimeout(poll, 40);
+}
+
+snap.onclick = async () => {
+  try {
+    const res = await viewerFetch('/screenshot.png');
+    if (!res.ok) throw Error('PNG export failed');
+    const blob = await res.blob(), url = URL.createObjectURL(blob), a = document.createElement('a');
+    a.href = url;
+    a.download = 'touchlink-screen-' + new Date().toISOString().replace(/[:.]/g, '-') + '.png';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch (_) {}
+};
+
+mirror.onclick = async () => {
+  try {
+    const response = await viewerFetch(enabled ? '/mirror/off' : '/mirror/on', {method: 'POST'});
+    if (response.status === 401) lockViewer();
+  } catch (_) {}
+};
+
+emerg.onclick = async () => {
+  try { await viewerFetch('/device/stop', {method: 'POST'}); } catch (_) {}
+};
+
+document.querySelector('#fullscreen').onclick = () => document.querySelector('#stage').requestFullscreen();
+
+record.onclick = () => {
+  if (recording) { recording.stop(); return; }
+  try {
+    const mimeType = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm', 'video/mp4']
+      .find(t => MediaRecorder.isTypeSupported(t));
+    if (!mimeType) throw Error('请使用支持 MediaRecorder 的浏览器（如 Chrome）');
+    stream = canvas.captureStream(30);
+    chunks = [];
+    recording = new MediaRecorder(stream, {mimeType, videoBitsPerSecond: 4000000});
+    recording.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+    recording.onstop = () => {
+      const blob = new Blob(chunks, {type: mimeType}), url = URL.createObjectURL(blob), a = document.createElement('a');
+      a.href = url;
+      a.download = 'touchlink-demo-' + new Date().toISOString().replace(/[:.]/g, '-') + (mimeType.includes('mp4') ? '.mp4' : '.webm');
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      stream.getTracks().forEach(t => t.stop());
+      recording = stream = null; chunks = [];
+      record.textContent = '录制视频';
+      record.classList.remove('recording');
+    };
+    recording.start(1000);
+    record.textContent = '停止并保存';
+    record.classList.add('recording');
+  } catch (e) {
+    state.textContent = e.message;
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    recording = stream = null;
+  }
+};
+
+setInterval(() => { if (recording && image) ctx.putImageData(image, 0, 0); }, 1000 / 30);
+window.addEventListener('beforeunload', e => { if (recording) { e.preventDefault(); e.returnValue = ''; } });
+poll();
+</script>
+</html>

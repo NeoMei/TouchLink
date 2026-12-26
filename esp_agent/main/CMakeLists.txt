@@ -1,6 +1,8 @@
 idf_component_register(
     SRCS
         "main.c"
+        "tl_core.c"
+        "screen_mirror.c"
         "ble_agent.c"
         "board_hw.c"
         "cmd_engine.c"
@@ -24,6 +26,8 @@ idf_component_register(
         esp_timer
         esp_driver_i2c
         esp_driver_spi
+        esp_driver_usb_serial_jtag
+        vfs
         esp_lcd
         espressif__esp_lcd_touch
         espressif__esp_lvgl_port
