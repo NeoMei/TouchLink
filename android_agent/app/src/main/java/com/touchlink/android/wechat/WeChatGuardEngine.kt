@@ -5424,6 +5424,14 @@ class WeChatGuardEngine(
                     inAppAccountVerified = true,
                 )
             }
+            if (!inAppAccountSwitched && !hasFreshMeTabProofLocked(input.nowMs, effectiveWindowId)) {
+                restorePermanentPrimaryOnSoleWindow(
+                    windowId = effectiveWindowId,
+                    osWindowUserMatchPrimary = effectiveOsMatch,
+                    visibleWindows = input.visibleWindows,
+                    nowMs = input.nowMs,
+                )
+            }
             if (verifiedPrimaryByOcr && hasFreshMeTabProofLocked(input.nowMs, effectiveWindowId) && !inAppAccountSwitched) {
                 currentSource = WeChatWindowSource.PRIMARY_VERIFIED
                 validateActiveContactContinuityLocked(input.nodes, input.nowMs)
@@ -5463,6 +5471,14 @@ class WeChatGuardEngine(
                     observedWechatId = switchedObservedWechatId,
                 )
             }
+            if (!hasFreshMeTabProofLocked(input.nowMs, effectiveWindowId)) {
+                restorePermanentPrimaryOnSoleWindow(
+                    windowId = effectiveWindowId,
+                    osWindowUserMatchPrimary = effectiveOsMatch,
+                    visibleWindows = input.visibleWindows,
+                    nowMs = input.nowMs,
+                )
+            }
             currentSource = WeChatWindowSource.PRIMARY_VERIFIED
             validateActiveContactContinuityLocked(input.nodes, input.nowMs)
             return GuardDecision(
@@ -5475,6 +5491,14 @@ class WeChatGuardEngine(
             )
         }
 
+        if (!inAppAccountSwitched && !hasFreshMeTabProofLocked(input.nowMs, effectiveWindowId)) {
+            restorePermanentPrimaryOnSoleWindow(
+                windowId = effectiveWindowId,
+                osWindowUserMatchPrimary = effectiveOsMatch,
+                visibleWindows = input.visibleWindows,
+                nowMs = input.nowMs,
+            )
+        }
         if (hasFreshMeTabProofLocked(input.nowMs, effectiveWindowId) && !inAppAccountSwitched) {
             currentSource = WeChatWindowSource.PRIMARY_VERIFIED
             validateActiveContactContinuityLocked(input.nodes, input.nowMs)

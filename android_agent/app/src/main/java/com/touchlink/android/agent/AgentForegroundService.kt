@@ -1578,6 +1578,27 @@ class AgentForegroundService : Service() {
         wsClient.start(settings)
     }
 
+    internal fun refreshManagedStandbyOverlayIfNeeded() {
+        if (!AgentRuntime.remoteActive.value || WeChatIsolationController.liveEngine.isActive()) return
+        val settings = SettingsStore(this).load()
+        val hasTarget = settings.wechatBackfillTargetCustomer.isNotBlank() ||
+            WeChatIsolationController.effectiveBoundWechatId(settings).isNotBlank()
+        if (!hasTarget) return
+        val render = overlayCoordinator.onStandbyShow(
+            title = "TouchLink · 灵指 · 托管",
+            subtitle = if (settings.wechatBackfillTargetCustomer.isNotBlank()) {
+                "实时接待与补收就绪"
+            } else {
+                "点击急停 / 打开面板"
+            },
+            showBackfillActions = true,
+            liveActive = false,
+        )
+        if (render != null) {
+            mainHandler.post { applyOverlayRenderState(render) }
+        }
+    }
+
     private fun showBackfillFloatingBar() {
         val settings = SettingsStore(this).load()
         WeChatIsolationController.syncSettings(settings)
