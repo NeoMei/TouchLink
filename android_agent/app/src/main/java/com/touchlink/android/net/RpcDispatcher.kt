@@ -78,6 +78,8 @@ class RpcDispatcher(
         esp32PinyinHandler = handler
     }
 
+    fun isBusy(): Boolean = activeExecJob?.isActive == true
+
     fun cancelActiveWork(reason: String, onlyForTaskId: String? = null) {
         val currentTid = activeExecTaskId
         if (!onlyForTaskId.isNullOrBlank() && currentTid != null && currentTid != onlyForTaskId) {

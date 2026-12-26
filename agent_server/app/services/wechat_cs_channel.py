@@ -88,6 +88,7 @@ LIVE_PROOF_TO_SOURCE_MODE: dict[str, str] = {
 EXPLICIT_SCREEN_CONSENT_MODES: set[str] = {
     "explicit_one_time_user_consent",
     "user_consented_one_shot",
+    "a11y_window_screenshot_consent",
 }
 DENIED_SCREEN_CONSENT_VALUES: set[str] = {
     "false",
@@ -111,6 +112,7 @@ GRANTED_SCREEN_CONSENT_VALUES: set[str] = {
     "consented",
     "explicit_one_time_user_consent",
     "user_consented_one_shot",
+    "a11y_window_screenshot_consent",
 }
 
 

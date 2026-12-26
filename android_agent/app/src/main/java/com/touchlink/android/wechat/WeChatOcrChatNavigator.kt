@@ -1,0 +1,507 @@
+package com.touchlink.android.wechat
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.Process
+import android.os.UserManager
+import com.touchlink.android.a11y.AgentAccessibilityService
+import com.touchlink.android.agent.AgentRuntime
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Zero-popup single-window OCR navigator and silent auto-verifier for Primary WeChat (Android 14+).
+ *
+ * Uses official `AccessibilityService.takeScreenshotOfWindow(windowId)` so NO `MediaProjection`
+ * system recording dialog is ever shown and NO floating-bar button taps are needed.
+ */
+internal object WeChatOcrChatNavigator {
+    private const val WECHAT_PKG = "com.tencent.mm"
+    private val MAIN_TAB_NAMES = setOf("微信", "通讯录", "发现", "我")
+    private val GROUP_SUFFIX_RE = Regex(""".*[\(（]\d+[\)）]$""")
+    private val WEB_SEARCH_ROW_MARKERS = listOf("搜一搜", "网络查找", "查找微信号", "查找手机", "文章", "公众号", "小程序")
+
+    data class WindowOcrFrame(
+        val windowId: Int,
+        val windowTitle: String,
+        val osWindowUserMatchPrimary: Boolean?,
+        val visibleWindows: List<VisibleWindowMeta>,
+        val blocks: List<OcrLineBlock>,
+    )
+
+    sealed interface PrimaryScreenKind {
+        data class PrivateChat(val chatTitle: String, val frame: WindowOcrFrame) : PrimaryScreenKind
+        data class GroupChat(val chatTitle: String, val frame: WindowOcrFrame) : PrimaryScreenKind
+        data class HomeList(val frame: WindowOcrFrame) : PrimaryScreenKind
+        data class OtherMainTab(val frame: WindowOcrFrame) : PrimaryScreenKind
+        data class SearchPage(val frame: WindowOcrFrame) : PrimaryScreenKind
+        data class SubPage(val frame: WindowOcrFrame) : PrimaryScreenKind
+    }
+
+    data class NavigationOutcome(
+        val ok: Boolean,
+        val windowId: Int = -1,
+        val frame: WindowOcrFrame? = null,
+        val errorCode: String = "",
+    )
+
+    fun canUseSilentWindowOcr(svc: AgentAccessibilityService?): Boolean {
+        return svc != null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+            svc.hasWindowScreenshotCapability()
+    }
+
+    fun launchPrimaryWeChatHome(context: Context): Boolean {
+        return runCatching {
+            val launcherApps = context.getSystemService(android.content.pm.LauncherApps::class.java)
+            val myUser = Process.myUserHandle()
+            val acts = launcherApps?.getActivityList(WECHAT_PKG, myUser).orEmpty()
+            if (acts.isNotEmpty()) {
+                launcherApps.startMainActivity(acts.first().componentName, myUser, null, null)
+                true
+            } else {
+                val intent = context.packageManager.getLaunchIntentForPackage(WECHAT_PKG)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                } ?: return false
+                context.startActivity(intent)
+                true
+            }
+        }.getOrDefault(false)
+    }
+
+    fun findSolePrimaryWeChatMeta(svc: AgentAccessibilityService): Pair<VisibleWindowMeta, List<VisibleWindowMeta>>? {
+        if (!svc.isDeviceInteractiveAndUnlocked()) return null
+        val metas = svc.getVisibleAppWindowMetas()
+        val single = metas.singleOrNull() ?: return null
+        if (single.pkg != WECHAT_PKG || !single.isFocused || !single.isActive || single.isDialog || !single.rootReadable) {
+            return null
+        }
+        if (single.osWindowUserMatchPrimary == false ||
+            WeChatInAppAccountDetector.hasCloneTitleMarker(single.windowTitle) ||
+            WeChatInAppAccountDetector.hasBlockedSystemConsentMarker(single.windowTitle) ||
+            single.windowId <= 0
+        ) {
+            return null
+        }
+        return single to metas
+    }
+
+    suspend fun captureSilentPrimaryWindowOcr(
+        svc: AgentAccessibilityService,
+        recheckMeId: Boolean = false,
+        requirePrimaryVerified: Boolean = true,
+        ocrTimeoutMs: Long = 5_500L,
+    ): WindowOcrFrame? {
+        if (!canUseSilentWindowOcr(svc)) return null
+        val (single, metas) = findSolePrimaryWeChatMeta(svc) ?: return null
+        val expectedWinId = single.windowId
+        val engine = WeChatIsolationController.engine
+        if (requirePrimaryVerified) {
+            engine.restorePermanentPrimaryOnSoleWindow(
+                windowId = expectedWinId,
+                osWindowUserMatchPrimary = single.osWindowUserMatchPrimary,
+                visibleWindows = metas,
+            )
+            val guard = engine.checkScreenshotAllowed()
+            if (!guard.allowed || guard.source != WeChatWindowSource.PRIMARY_VERIFIED || !guard.inAppAccountVerified) {
+                return null
+            }
+        }
+        val beforeShot = shot@{
+            val (cur, _) = findSolePrimaryWeChatMeta(svc) ?: return@shot false
+            if (cur.windowId != expectedWinId) return@shot false
+            val st = engine.snapshotUnreadEvidenceEngineState()
+            if (st.inAppAccountSwitched || st.cloneOrChooserActive) return@shot false
+            if (requirePrimaryVerified) {
+                val gd = engine.checkScreenshotAllowed()
+                gd.allowed && gd.source == WeChatWindowSource.PRIMARY_VERIFIED
+            } else {
+                true
+            }
+        }
+        val blocks = svc.withSingleWeChatWindowBitmap(
+            expectedWindowId = expectedWinId,
+            overlayGate = null,
+            beforeShotCheck = beforeShot,
+        ) { bmp: Bitmap ->
+            if (WeChatVerifiedSendOcr.isNearBlackFrame(bmp)) {
+                null
+            } else {
+                withTimeoutOrNull(ocrTimeoutMs) {
+                    LocalScreenOcrCapture.recognizeOnDevice(
+                        bitmap = bmp,
+                        widthPx = bmp.width,
+                        heightPx = bmp.height,
+                        appContext = svc.applicationContext,
+                        recheckMeId = recheckMeId,
+                    )
+                }
+            }
+        } ?: return null
+        currentCoroutineContext().ensureActive()
+        return WindowOcrFrame(
+            windowId = expectedWinId,
+            windowTitle = single.windowTitle,
+            osWindowUserMatchPrimary = single.osWindowUserMatchPrimary,
+            visibleWindows = metas,
+            blocks = blocks,
+        )
+    }
+
+    fun classifyScreen(frame: WindowOcrFrame): PrimaryScreenKind {
+        val blocks = frame.blocks
+        val hasCancelTopRight = blocks.any { b ->
+            b.boundsNorm.size == 4 &&
+                ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) <= 135 &&
+                ((b.boundsNorm[0] + b.boundsNorm[2]) / 2) >= 800 &&
+                b.text.trim() == "取消"
+        }
+        if (hasCancelTopRight) {
+            return PrimaryScreenKind.SearchPage(frame)
+        }
+        val bottomTabHits = blocks.count { b ->
+            b.boundsNorm.size == 4 &&
+                ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) >= 885 &&
+                MAIN_TAB_NAMES.any { tab -> b.text.trim() == tab }
+        }
+        if (bottomTabHits >= 2) {
+            val hasWeChatTopHeader = blocks.any { b ->
+                if (b.boundsNorm.size != 4) return@any false
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                val txt = b.text.trim()
+                cy in 30..135 && (txt == "微信" || txt.startsWith("微信(") || txt.startsWith("微信（") || txt.equals("WeChat", ignoreCase = true))
+            }
+            val hasNonHomeLandmark = blocks.any { b ->
+                val txt = b.text.trim()
+                txt == "新的朋友" || txt == "朋友圈" || txt == "扫一扫" || txt.startsWith("微信号")
+            }
+            return if (hasWeChatTopHeader && !hasNonHomeLandmark) {
+                PrimaryScreenKind.HomeList(frame)
+            } else {
+                PrimaryScreenKind.OtherMainTab(frame)
+            }
+        }
+        val chat = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(blocks)
+        if (chat.isPrivateChat && !chat.isGroup && chat.chatTitle.isNotBlank()) {
+            return PrimaryScreenKind.PrivateChat(chat.chatTitle.trim(), frame)
+        }
+        if (chat.isGroup) {
+            return PrimaryScreenKind.GroupChat(chat.chatTitle.trim(), frame)
+        }
+        return PrimaryScreenKind.SubPage(frame)
+    }
+
+    suspend fun ensureInTargetPrivateChat(
+        svc: AgentAccessibilityService,
+        targetDisplayName: String,
+        targetStableContactId: String,
+        checkStop: suspend () -> String? = { null },
+    ): NavigationOutcome {
+        val cleanName = targetDisplayName.trim()
+        val cleanStableId = targetStableContactId.trim()
+        if (cleanName.isEmpty()) return NavigationOutcome(false, errorCode = "MISSING_DISPLAY_NAME")
+        if (!canUseSilentWindowOcr(svc)) return NavigationOutcome(false, errorCode = "WINDOW_OCR_UNSUPPORTED")
+
+        val engine = WeChatIsolationController.engine
+        if (svc.inspectImeVisibleForReconcile()) {
+            svc.performGlobalNamedAction("back")
+            delay(650L)
+        }
+        checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+
+        // 0. Fast path: already inside target 1:1 private chat!
+        captureSilentPrimaryWindowOcr(svc)?.let { initialFrame ->
+            val kind = classifyScreen(initialFrame)
+            if (kind is PrimaryScreenKind.PrivateChat &&
+                WeChatInAppAccountDetector.titlesMatch(kind.chatTitle, cleanName)
+            ) {
+                return NavigationOutcome(true, windowId = initialFrame.windowId, frame = initialFrame)
+            }
+        }
+
+        // 1. If a fresh primary StatusBarNotification PendingIntent exists for this contact, fire it!
+        if (WeChatNotificationListenerService.tryOpenRecentPrimaryChatIntent(cleanName, maxAgeMs = 45_000L)) {
+            findSolePrimaryWeChatMeta(svc)?.first?.windowId?.let { engine.authorizePrepareWindowTransition(it) }
+            delay(750L)
+            checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+            captureSilentPrimaryWindowOcr(svc)?.let { afterIntentFrame ->
+                val kind = classifyScreen(afterIntentFrame)
+                if (kind is PrimaryScreenKind.PrivateChat &&
+                    WeChatInAppAccountDetector.titlesMatch(kind.chatTitle, cleanName)
+                ) {
+                    return NavigationOutcome(true, windowId = afterIntentFrame.windowId, frame = afterIntentFrame)
+                }
+            }
+        }
+
+        // 2. Navigate back to WeChat Home List (up to 4 bounded steps).
+        var homeFrame: WindowOcrFrame? = null
+        for (step in 0 until 4) {
+            checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+            val frame = captureSilentPrimaryWindowOcr(svc)
+            if (frame == null) {
+                delay(450L)
+                continue
+            }
+            when (classifyScreen(frame)) {
+                is PrimaryScreenKind.HomeList -> {
+                    homeFrame = frame
+                    break
+                }
+                is PrimaryScreenKind.OtherMainTab -> {
+                    engine.authorizePrepareWindowTransition(frame.windowId)
+                    svc.dispatchNormTap(125, 952, durationMs = 70L)
+                    delay(650L)
+                }
+                else -> {
+                    engine.authorizePrepareWindowTransition(frame.windowId)
+                    svc.performGlobalNamedAction("back")
+                    delay(700L)
+                }
+            }
+        }
+        if (homeFrame == null) {
+            captureSilentPrimaryWindowOcr(svc)?.let { f ->
+                if (classifyScreen(f) is PrimaryScreenKind.HomeList) {
+                    homeFrame = f
+                }
+            }
+        }
+        val activeHome = homeFrame ?: return NavigationOutcome(false, errorCode = "HOME_LIST_NOT_REACHED")
+
+        // 3. Direct unique row match on Home List (fast 1-tap entry when no duplicate displayName exists on screen & in vault).
+        val duplicatePermanentName = engine.countPermanentContactsByDisplayTitle(cleanName) > 1
+        if (!duplicatePermanentName) {
+            val matchingRows = activeHome.blocks.filter { b ->
+                if (b.boundsNorm.size != 4) return@filter false
+                val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                val txt = b.text.trim()
+                cy in 125..875 &&
+                    b.boundsNorm[0] in 110..520 &&
+                    cx in 140..680 &&
+                    !GROUP_SUFFIX_RE.matches(txt) &&
+                    WeChatInAppAccountDetector.titlesMatch(txt, cleanName)
+            }
+            if (matchingRows.size == 1) {
+                val row = matchingRows.single()
+                val tapX = ((row.boundsNorm[0] + row.boundsNorm[2]) / 2).coerceIn(200, 620)
+                val tapY = ((row.boundsNorm[1] + row.boundsNorm[3]) / 2).coerceIn(135, 870)
+                engine.authorizePrepareWindowTransition(activeHome.windowId)
+                if (svc.dispatchNormTap(tapX, tapY, durationMs = 75L)) {
+                    delay(750L)
+                    checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+                    captureSilentPrimaryWindowOcr(svc)?.let { opened ->
+                        val kind = classifyScreen(opened)
+                        if (kind is PrimaryScreenKind.PrivateChat &&
+                            WeChatInAppAccountDetector.titlesMatch(kind.chatTitle, cleanName)
+                        ) {
+                            return NavigationOutcome(true, windowId = opened.windowId, frame = opened)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Universal search by immutable stable WeChat ID (handles scrolled-off chats & duplicate display names!).
+        if (cleanStableId.isEmpty()) {
+            return NavigationOutcome(false, errorCode = "TARGET_ROW_NOT_VISIBLE")
+        }
+        val preSearchFrame = captureSilentPrimaryWindowOcr(svc) ?: activeHome
+        if (classifyScreen(preSearchFrame) !is PrimaryScreenKind.HomeList) {
+            engine.authorizePrepareWindowTransition(preSearchFrame.windowId)
+            svc.performGlobalNamedAction("back")
+            delay(650L)
+        }
+        val searchEntryXCandidates = intArrayOf(840, 862)
+        var inSearch = false
+        for (sx in searchEntryXCandidates) {
+            val curWin = findSolePrimaryWeChatMeta(svc)?.first?.windowId ?: preSearchFrame.windowId
+            engine.authorizePrepareWindowTransition(curWin)
+            svc.dispatchNormTap(sx, 78, durationMs = 75L)
+            delay(700L)
+            val sf = captureSilentPrimaryWindowOcr(svc)
+            if (sf != null && (classifyScreen(sf) is PrimaryScreenKind.SearchPage || svc.inspectImeVisibleForReconcile())) {
+                inSearch = true
+                break
+            }
+        }
+        if (!inSearch) {
+            return NavigationOutcome(false, errorCode = "SEARCH_OPEN_FAILED")
+        }
+        checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+        val committed = svc.commitTextToFocusedInput(cleanStableId, clearExisting = true)
+        if (!committed.optBoolean("ok", false)) {
+            svc.performGlobalNamedAction("back")
+            return NavigationOutcome(false, errorCode = "SEARCH_INPUT_COMMIT_FAILED")
+        }
+        delay(900L)
+        if (svc.inspectImeVisibleForReconcile()) {
+            svc.performGlobalNamedAction("back")
+            delay(550L)
+        }
+        val searchFrame = captureSilentPrimaryWindowOcr(svc) ?: return NavigationOutcome(false, errorCode = "SEARCH_OCR_EMPTY")
+        val contactCandidates = searchFrame.blocks.filter { b ->
+            if (b.boundsNorm.size != 4) return@filter false
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            val txt = b.text.trim()
+            cy in 165..780 &&
+                txt.isNotEmpty() &&
+                !GROUP_SUFFIX_RE.matches(txt) &&
+                WEB_SEARCH_ROW_MARKERS.none { kw -> txt.contains(kw) } &&
+                (WeChatInAppAccountDetector.titlesMatch(txt, cleanName) ||
+                    txt.contains(cleanStableId, ignoreCase = true))
+        }.sortedBy { it.boundsNorm[1] }
+
+        val targetResult = contactCandidates.firstOrNull()
+        if (targetResult == null) {
+            engine.authorizePrepareWindowTransition(searchFrame.windowId)
+            svc.performGlobalNamedAction("back")
+            return NavigationOutcome(false, errorCode = "SEARCH_CONTACT_NOT_FOUND")
+        }
+        val rx = ((targetResult.boundsNorm[0] + targetResult.boundsNorm[2]) / 2).coerceIn(200, 620)
+        val ry = ((targetResult.boundsNorm[1] + targetResult.boundsNorm[3]) / 2).coerceIn(170, 775)
+        engine.authorizePrepareWindowTransition(searchFrame.windowId)
+        svc.dispatchNormTap(rx, ry, durationMs = 75L)
+        delay(800L)
+        checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
+        val finalFrame = captureSilentPrimaryWindowOcr(svc) ?: return NavigationOutcome(false, errorCode = "POST_SEARCH_OCR_EMPTY")
+        val finalKind = classifyScreen(finalFrame)
+        return if (finalKind is PrimaryScreenKind.PrivateChat &&
+            WeChatInAppAccountDetector.titlesMatch(finalKind.chatTitle, cleanName)
+        ) {
+            NavigationOutcome(true, windowId = finalFrame.windowId, frame = finalFrame)
+        } else {
+            NavigationOutcome(false, errorCode = "POST_SEARCH_CHAT_MISMATCH")
+        }
+    }
+
+    /**
+     * Automatically navigates to primary WeChat's `我` tab via silent window OCR, verifies `expectedWechatId`,
+     * and taps back to `微信` Home List without any human interaction or system popup.
+     */
+    suspend fun autoVerifyPrimaryMeTab(
+        svc: AgentAccessibilityService,
+        expectedWechatId: String,
+    ): Pair<Boolean, String> {
+        val cleanExpected = expectedWechatId.trim()
+        if (cleanExpected.isEmpty() || !canUseSilentWindowOcr(svc)) return false to "PRECONDITION_UNMET"
+        val firstFrame = captureSilentPrimaryWindowOcr(
+            svc = svc,
+            recheckMeId = true,
+            requirePrimaryVerified = false,
+        ) ?: return false to "OCR_UNAVAILABLE"
+
+        // Already on Me tab?
+        val directMe = WeChatChatBackfillVerifier.verifyMeTabFromOcr(firstFrame.blocks, cleanExpected)
+        if (directMe.ok) {
+            val dec = WeChatIsolationController.engine.verifyPrimaryFromLocalOcr(
+                observedWechatId = directMe.observedWechatId,
+                windowId = firstFrame.windowId,
+            )
+            WeChatIsolationController.updateRuntimeVerification(dec)
+            if (dec.allowed) {
+                svc.dispatchNormTap(125, 952, durationMs = 70L)
+                return true to directMe.observedWechatId
+            }
+        }
+
+        // Only auto-tap bottom-right `我` tab when sitting safely on main tab bar (HomeList or OtherMainTab)
+        val kind = classifyScreen(firstFrame)
+        if (kind !is PrimaryScreenKind.HomeList && kind !is PrimaryScreenKind.OtherMainTab) {
+            return false to "NOT_ON_MAIN_TABS"
+        }
+        svc.dispatchNormTap(875, 952, durationMs = 70L)
+        delay(750L)
+        val meFrame = captureSilentPrimaryWindowOcr(
+            svc = svc,
+            recheckMeId = true,
+            requirePrimaryVerified = false,
+            ocrTimeoutMs = 6_500L,
+        ) ?: return false to "ME_TAB_OCR_EMPTY"
+        val meRes = WeChatChatBackfillVerifier.verifyMeTabFromOcr(meFrame.blocks, cleanExpected)
+        if (!meRes.ok) {
+            return false to meRes.errorCode
+        }
+        val dec = WeChatIsolationController.engine.verifyPrimaryFromLocalOcr(
+            observedWechatId = meRes.observedWechatId,
+            windowId = meFrame.windowId,
+        )
+        WeChatIsolationController.updateRuntimeVerification(dec)
+        // Tap `微信` tab to return cleanly to Home List
+        svc.dispatchNormTap(125, 952, durationMs = 70L)
+        delay(350L)
+        return dec.allowed to (if (dec.allowed) meRes.observedWechatId else dec.errorCode)
+    }
+
+    /**
+     * When a contact verification flow is at `need_contact_profile` inside a private chat,
+     * automatically opens `⋯ -> 头像 (ContactInfoUI)`, silently OCRs `微信号`, completes verification,
+     * and presses Back twice to return to the private chat!
+     */
+    suspend fun autoCompleteProfileStepFromPrivateChat(
+        svc: AgentAccessibilityService,
+        chatFrame: WindowOcrFrame,
+        expectedFlowId: String,
+        expectedEpoch: Long,
+    ): ContactVerificationResult? {
+        if (!canUseSilentWindowOcr(svc)) return null
+        val engine = WeChatIsolationController.engine
+        if (svc.inspectImeVisibleForReconcile()) {
+            svc.performGlobalNamedAction("back")
+            delay(650L)
+        }
+        var enteredSubPages = 0
+        return try {
+            WeChatIsolationController.setPrepareFlowActive(true)
+            engine.authorizePrepareWindowTransition(chatFrame.windowId)
+            if (!svc.dispatchNormTap(929, 78, durationMs = 80L)) return null
+            enteredSubPages = 1
+            delay(900L)
+            val infoMeta = findSolePrimaryWeChatMeta(svc)?.first ?: return null
+            engine.authorizePrepareWindowTransition(infoMeta.windowId)
+            if (!svc.dispatchNormTap(109, 167, durationMs = 80L)) return null
+            enteredSubPages = 2
+            delay(1000L)
+            val profileFrame = captureSilentPrimaryWindowOcr(
+                svc = svc,
+                recheckMeId = true,
+                requirePrimaryVerified = true,
+                ocrTimeoutMs = 6_500L,
+            ) ?: return null
+            val windowInput = WindowObservationInput(
+                pkg = WECHAT_PKG,
+                windowTitle = profileFrame.windowTitle,
+                windowId = profileFrame.windowId,
+                nodeCount = 0,
+                nodes = emptyList(),
+                visibleWindows = profileFrame.visibleWindows,
+                sampleGuardNowInsideLock = true,
+            )
+            WeChatIsolationController.onOcrContactVerificationStep(
+                ocrBlocks = profileFrame.blocks,
+                windowInput = windowInput,
+                explicitOneTimeUserConsent = true,
+                expectedFlowId = expectedFlowId,
+                expectedVerificationEpoch = expectedEpoch,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        } finally {
+            repeat(enteredSubPages) {
+                findSolePrimaryWeChatMeta(svc)?.first?.windowId?.let { engine.authorizePrepareWindowTransition(it) }
+                runCatching { svc.performGlobalNamedAction("back") }
+                delay(650L)
+            }
+            WeChatIsolationController.setPrepareFlowActive(false)
+            engine.revokePrepareWindowTransition()
+        }
+    }
+}

@@ -1,6 +1,8 @@
 package com.touchlink.android.wechat
 
+import android.app.ActivityOptions
 import android.app.Notification
+import android.app.PendingIntent
 import android.os.Build
 import android.os.Process
 import android.service.notification.NotificationListenerService
@@ -8,6 +10,7 @@ import android.service.notification.StatusBarNotification
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Public-API notification isolation listener.
@@ -16,9 +19,39 @@ import kotlinx.coroutines.flow.asStateFlow
  * Clone notifications are dropped immediately without reading or logging content.
  */
 class WeChatNotificationListenerService : NotificationListenerService() {
+    private data class CachedChatIntent(
+        val pendingIntent: PendingIntent,
+        val postTimeMs: Long,
+        val recordedAtMs: Long,
+    )
+
     companion object {
         private val _connected = MutableStateFlow(false)
         val connected: StateFlow<Boolean> = _connected.asStateFlow()
+        private val recentPrimaryChatIntents = ConcurrentHashMap<String, CachedChatIntent>()
+
+        fun tryOpenRecentPrimaryChatIntent(title: String, maxAgeMs: Long = 45_000L): Boolean {
+            val cleanTitle = title.trim()
+            if (cleanTitle.isEmpty()) return false
+            val now = System.currentTimeMillis()
+            val entry = recentPrimaryChatIntents[cleanTitle] ?: return false
+            if (now - entry.recordedAtMs > maxAgeMs) {
+                recentPrimaryChatIntents.remove(cleanTitle, entry)
+                return false
+            }
+            return runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    val opts = ActivityOptions.makeBasic().apply {
+                        pendingIntentBackgroundActivityStartMode =
+                            ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    }
+                    entry.pendingIntent.send(null, 0, null, null, null, null, opts.toBundle())
+                } else {
+                    entry.pendingIntent.send()
+                }
+                true
+            }.getOrDefault(false)
+        }
     }
 
     override fun onListenerConnected() {
@@ -29,6 +62,7 @@ class WeChatNotificationListenerService : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         _connected.value = false
+        recentPrimaryChatIntents.clear()
         WeChatIsolationController.onNotificationListenerStateChanged(false)
         super.onListenerDisconnected()
     }
@@ -70,6 +104,20 @@ class WeChatNotificationListenerService : NotificationListenerService() {
         val fullText = bigText.ifBlank { text }
 
         if (title.isEmpty() && fullText.isEmpty()) return
+
+        val contentIntent = notif?.contentIntent
+        if (title.isNotEmpty() && isGroup != true && contentIntent != null) {
+            val now = System.currentTimeMillis()
+            recentPrimaryChatIntents[title] = CachedChatIntent(
+                pendingIntent = contentIntent,
+                postTimeMs = sbn.postTime,
+                recordedAtMs = now,
+            )
+            if (recentPrimaryChatIntents.size > 24) {
+                val cutoff = now - 60_000L
+                recentPrimaryChatIntents.entries.removeIf { it.value.recordedAtMs < cutoff }
+            }
+        }
 
         WeChatIsolationController.onStatusBarWeChatNotification(
             WeChatNotificationSignal(
