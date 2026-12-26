@@ -30,8 +30,13 @@ class WeChatNotificationListenerService : NotificationListenerService() {
         val connected: StateFlow<Boolean> = _connected.asStateFlow()
         private val recentPrimaryChatIntents = ConcurrentHashMap<String, CachedChatIntent>()
 
+        private val TITLE_COUNT_PREFIX_RE = Regex("""^\[\d+条\]\s*""")
+
+        private fun normalizeTitleKey(raw: String): String =
+            raw.trim().replace(TITLE_COUNT_PREFIX_RE, "").trim()
+
         fun tryOpenRecentPrimaryChatIntent(title: String, maxAgeMs: Long = 45_000L): Boolean {
-            val cleanTitle = title.trim()
+            val cleanTitle = normalizeTitleKey(title)
             if (cleanTitle.isEmpty()) return false
             val now = System.currentTimeMillis()
             val entry = recentPrimaryChatIntents[cleanTitle] ?: return false
@@ -68,9 +73,27 @@ class WeChatNotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
-        if (sbn == null) return
+        val parsed = parseWeChatStatusBarNotification(sbn, cacheContentIntent = true) ?: return
+        WeChatIsolationController.onStatusBarWeChatNotification(parsed)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification?) {
+        // When a customer message is read on another logged-in client (Mac / PC / iPad WeChat),
+        // WeChat cancels the status-bar notification on Android and clears the HomeList red dot.
+        // Waking AutoDutyWatcher here ensures cross-client-read messages are still checked immediately.
+        val parsed = parseWeChatStatusBarNotification(sbn, cacheContentIntent = false) ?: return
+        if (parsed.matchesPrimaryUserHandle == true) {
+            WeChatIsolationController.onPrimaryNotificationWakeOnly(parsed)
+        }
+    }
+
+    private fun parseWeChatStatusBarNotification(
+        sbn: StatusBarNotification?,
+        cacheContentIntent: Boolean,
+    ): WeChatNotificationSignal? {
+        if (sbn == null) return null
         val pkg = sbn.packageName?.trim().orEmpty()
-        if (!WeChatInAppAccountDetector.isWeChatPackage(pkg)) return
+        if (!WeChatInAppAccountDetector.isWeChatPackage(pkg)) return null
 
         val sbnUser = sbn.user
         val myUser = Process.myUserHandle()
@@ -79,16 +102,13 @@ class WeChatNotificationListenerService : NotificationListenerService() {
 
         // Fail closed before reading any notification extras if not from Primary UserHandle!
         if (!matchesPrimary) {
-            WeChatIsolationController.onStatusBarWeChatNotification(
-                WeChatNotificationSignal(
-                    pkg = pkg,
-                    fromNotificationListener = true,
-                    matchesPrimaryUserHandle = false,
-                    androidUserId = androidUserId,
-                    postTimeMs = sbn.postTime,
-                )
+            return WeChatNotificationSignal(
+                pkg = pkg,
+                fromNotificationListener = true,
+                matchesPrimaryUserHandle = false,
+                androidUserId = androidUserId,
+                postTimeMs = sbn.postTime,
             )
-            return
         }
 
         val notif = sbn.notification
@@ -103,12 +123,13 @@ class WeChatNotificationListenerService : NotificationListenerService() {
         }
         val fullText = bigText.ifBlank { text }
 
-        if (title.isEmpty() && fullText.isEmpty()) return
+        if (title.isEmpty() && fullText.isEmpty()) return null
 
         val contentIntent = notif?.contentIntent
-        if (title.isNotEmpty() && isGroup != true && contentIntent != null) {
+        val normalizedKey = normalizeTitleKey(title)
+        if (cacheContentIntent && normalizedKey.isNotEmpty() && isGroup != true && contentIntent != null) {
             val now = System.currentTimeMillis()
-            recentPrimaryChatIntents[title] = CachedChatIntent(
+            recentPrimaryChatIntents[normalizedKey] = CachedChatIntent(
                 pendingIntent = contentIntent,
                 postTimeMs = sbn.postTime,
                 recordedAtMs = now,
@@ -119,21 +140,19 @@ class WeChatNotificationListenerService : NotificationListenerService() {
             }
         }
 
-        WeChatIsolationController.onStatusBarWeChatNotification(
-            WeChatNotificationSignal(
-                pkg = pkg,
-                fromNotificationListener = true,
-                matchesPrimaryUserHandle = true,
-                androidUserId = androidUserId,
-                title = title,
-                text = text.take(160),
-                fullText = fullText,
-                isGroupConversation = isGroup,
-                postTimeMs = sbn.postTime,
-                // Public StatusBarNotification does not provide immutable WeChat wxid.
-                stableContactId = "",
-                sourceMsgId = sbn.key.orEmpty(),
-            )
+        return WeChatNotificationSignal(
+            pkg = pkg,
+            fromNotificationListener = true,
+            matchesPrimaryUserHandle = true,
+            androidUserId = androidUserId,
+            title = title,
+            text = text.take(160),
+            fullText = fullText,
+            isGroupConversation = isGroup,
+            postTimeMs = sbn.postTime,
+            // Public StatusBarNotification does not provide immutable WeChat wxid.
+            stableContactId = "",
+            sourceMsgId = sbn.key.orEmpty(),
         )
     }
 }

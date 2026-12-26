@@ -2948,6 +2948,12 @@ object WeChatIsolationController {
         primaryNotificationWakeListener?.invoke(signal)
     }
 
+    fun onPrimaryNotificationWakeOnly(signal: WeChatNotificationSignal) {
+        if (!signal.fromNotificationListener || signal.matchesPrimaryUserHandle != true) return
+        if (engine.snapshotUnreadEvidenceEngineState().inAppAccountSwitched) return
+        primaryNotificationWakeListener?.invoke(signal)
+    }
+
     @Volatile
     private var primaryNotificationWakeListener: ((WeChatNotificationSignal) -> Unit)? = null
 

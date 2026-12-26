@@ -97,4 +97,29 @@ class WeChatOcrChatNavigatorTest {
             )
         )
     }
+
+    @Test
+    fun extractNotificationSenderCandidatesHandlesCountPrefixAndBundledWeChatText() {
+        assertEquals(
+            listOf("酷客"),
+            WeChatOcrChatNavigator.extractNotificationSenderCandidates("[2条] 酷客", "怎么没回音呢？"),
+        )
+        assertEquals(
+            listOf("酷客"),
+            WeChatOcrChatNavigator.extractNotificationSenderCandidates("微信", "[2条] 酷客: 怎么没回音呢？人在吗？"),
+        )
+        assertTrue(
+            WeChatOcrChatNavigator.extractNotificationSenderCandidates("酷客服务群(8)", "张三: 你好").isEmpty()
+        )
+    }
+
+    @Test
+    fun isFreshClockRowTimeAdvanceDetectsSameTextNewMessageTimestampJump() {
+        assertTrue(WeChatOcrChatNavigator.isFreshClockRowTimeAdvance("昨天", "00:35"))
+        assertTrue(WeChatOcrChatNavigator.isFreshClockRowTimeAdvance("00:21", "00:35"))
+        assertTrue(WeChatOcrChatNavigator.isFreshClockRowTimeAdvance("上午 10:12", "下午 2:05"))
+        assertFalse(WeChatOcrChatNavigator.isFreshClockRowTimeAdvance("00:35", "00:35"))
+        assertFalse(WeChatOcrChatNavigator.isFreshClockRowTimeAdvance("23:58", "昨天"))
+        assertFalse(WeChatOcrChatNavigator.isFreshClockRowTimeAdvance(null, "00:35"))
+    }
 }
