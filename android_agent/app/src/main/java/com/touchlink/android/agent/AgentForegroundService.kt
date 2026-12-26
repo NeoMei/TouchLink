@@ -3804,14 +3804,18 @@ class AgentForegroundService : Service() {
     private val lastSeenHomePreviewByContact = ConcurrentHashMap<String, String>()
     private val checkedServerTailPairByContact = ConcurrentHashMap<String, String>()
     private val lastSeenHomeRowTimeByContact = ConcurrentHashMap<String, String>()
+    private val deliveredBubbleNormsByContact = ConcurrentHashMap<String, LinkedHashSet<String>>()
+    private val deliveredAfterSelfPairByContact = ConcurrentHashMap<String, Pair<String, Int>>()
     private val unreadHomeTriggerCountByContact = ConcurrentHashMap<String, Int>()
-    private val autoColdBootDeliveredKeys = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
     private val recentNotifTextByContact = ConcurrentHashMap<String, Pair<String, Long>>()
     private val lastAutoGuidedFlowId = AtomicReference<String>("")
+    private val hasReportedCleanSinceConnect = AtomicBoolean(false)
     @Volatile
     private var lastAutoMeTabAttemptAtMs: Long = 0L
     @Volatile
     private var lastPrivateChatAutoOcrAtMs: Long = 0L
+    @Volatile
+    private var lastObservedPrivateChatScreen: Boolean = false
     @Volatile
     private var lastHomeCleanReportAtMs: Long = 0L
     @Volatile
@@ -4066,7 +4070,7 @@ class AgentForegroundService : Service() {
         autoDutyLoopJob = scope.launch {
             while (isActive && AgentRuntime.remoteActive.value) {
                 runCatching { autoDutyTick() }
-                withTimeoutOrNull(2200L) { autoDutyWakeChannel.receive() }
+                withTimeoutOrNull(1500L) { autoDutyWakeChannel.receive() }
             }
         }
     }
@@ -4185,7 +4189,11 @@ class AgentForegroundService : Service() {
             return
         }
 
-        if (AgentRuntime.wsState.value != WsConnState.REGISTERED || !WeChatOcrChatNavigator.canUseSilentWindowOcr(svc)) {
+        if (AgentRuntime.wsState.value != WsConnState.REGISTERED) {
+            hasReportedCleanSinceConnect.set(false)
+            return
+        }
+        if (!WeChatOcrChatNavigator.canUseSilentWindowOcr(svc)) {
             return
         }
 
@@ -4269,7 +4277,8 @@ class AgentForegroundService : Service() {
         if (curWinId <= 0) {
             return
         }
-        if (targetToOpen == null && System.currentTimeMillis() - lastPrivateChatAutoOcrAtMs < 4_200L) {
+        val minOcrIntervalMs = if (lastObservedPrivateChatScreen) 2_000L else 3_200L
+        if (targetToOpen == null && System.currentTimeMillis() - lastPrivateChatAutoOcrAtMs < minOcrIntervalMs) {
             return
         }
 
@@ -4277,6 +4286,7 @@ class AgentForegroundService : Service() {
         var frame = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc) ?: return
         lastPrivateChatAutoOcrAtMs = System.currentTimeMillis()
         var screen = WeChatOcrChatNavigator.classifyScreen(frame)
+        lastObservedPrivateChatScreen = screen is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat
 
         // 4a. When sitting on WeChat HomeList (e.g. foreground WeChat or Mac已登录 suppressing status-bar notifications),
         // automatically detect red unread badges or changed previews on permanently verified Customer / Manager rows!
@@ -4299,7 +4309,10 @@ class AgentForegroundService : Service() {
                     .put("android_user_id", 0)
                     .put("top_header_clean", true)
                 runCatching {
-                    wsClient.pushEventWithAck("WECHAT_PATROL_HOME_CLEAN", cleanPayload, timeoutMs = 4_000L)
+                    val ack = wsClient.pushEventWithAck("WECHAT_PATROL_HOME_CLEAN", cleanPayload, timeoutMs = 4_000L)
+                    if (ack?.optJSONObject("result")?.optBoolean("ok", false) == true) {
+                        hasReportedCleanSinceConnect.set(true)
+                    }
                 }
             }
         }
@@ -4349,6 +4362,7 @@ class AgentForegroundService : Service() {
                 if (openedFrame != null) {
                     frame = openedFrame
                     screen = WeChatOcrChatNavigator.classifyScreen(frame)
+                    lastObservedPrivateChatScreen = screen is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat
                     autoEnteredFromPatrol = true
                 }
             } else {
@@ -4418,12 +4432,14 @@ class AgentForegroundService : Service() {
         }
 
         if (activeContact.role == ContactVerificationRole.CUSTOMER) {
-            val unreadHomeCount = unreadHomeTriggerCountByContact.remove(activeContact.stableContactId) ?: 0
-            val liveId = WeChatIsolationController.liveEngine.snapshotIdentity()
-            val alreadyLiveOnThisWindow = liveId.status == LiveReceptionStatus.ACTIVE &&
-                liveId.sessionToken > 0L &&
-                liveId.serverVerificationId == activeContact.serverVerificationId &&
-                liveId.stableContactId == activeContact.stableContactId
+            val sid = activeContact.stableContactId
+            val unreadHomeCount = unreadHomeTriggerCountByContact.remove(sid) ?: 0
+            val recentNotif = recentNotifTextByContact[sid]
+            val hasFreshNotif = recentNotif != null && (System.currentTimeMillis() - recentNotif.second) <= 60_000L
+            if (hasFreshNotif) {
+                recentNotifTextByContact.remove(sid)
+            }
+            val hasExplicitTrigger = autoEnteredFromPatrol || unreadHomeCount >= 1 || hasFreshNotif
 
             val parsedBubbles = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(frame.blocks)
             val visibleBubbles = if (parsedBubbles.ok && !parsedBubbles.isGroupDetected) {
@@ -4437,128 +4453,66 @@ class AgentForegroundService : Service() {
                 emptyList()
             }
 
-            val pendingDirectPayloads = ArrayList<JSONObject>()
-            val stepRes = if (alreadyLiveOnThisWindow) {
-                WeChatIsolationController.stepLiveReceptionFromOcr(
-                    ocrBlocks = frame.blocks,
-                    windowInput = winIn,
-                    guardDecision = guardDec,
-                    wsOnline = true,
-                    screenUnlocked = true,
-                    explicitOneTimeUserConsent = true,
-                )
-            } else {
-                val priorTail = lastCustomerTailAnchor[activeContact.stableContactId].orEmpty().trim()
-                val recentNotif = recentNotifTextByContact[activeContact.stableContactId]
-                val hasFreshNotif = recentNotif != null && (System.currentTimeMillis() - recentNotif.second) <= 45_000L
-                if (hasFreshNotif) {
-                    recentNotifTextByContact.remove(activeContact.stableContactId)
+            if (visibleBubbles.isEmpty() || activeContact.bindingVersion == null) {
+                return
+            }
+
+            // When the latest bubble on screen is our own sent reply (RIGHT_SELF), record it as the latest anchor
+            // and reset the post-self inbound counter so any follow-up customer reply is caught in 2s!
+            if (visibleBubbles.last().side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) {
+                val selfTail = visibleBubbles.last().text.trim()
+                if (selfTail.isNotEmpty()) {
+                    lastCustomerTailAnchor[sid] = selfTail
+                    val selfKey = WeChatOcrChatNavigator.normalizeBubbleKey(selfTail).take(48)
+                    deliveredAfterSelfPairByContact[sid] = selfKey to 0
                 }
-                val triggerUnreadCount = when {
-                    unreadHomeCount >= 1 -> unreadHomeCount
-                    hasFreshNotif -> 1
-                    autoEnteredFromPatrol -> 1
-                    else -> 0
+                val idleAt = nonHomeIdleSinceAtMs
+                val cur = System.currentTimeMillis()
+                if (idleAt <= 0L) {
+                    nonHomeIdleSinceAtMs = cur
+                } else if (cur - idleAt >= 18_000L && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+                    nonHomeIdleSinceAtMs = 0L
+                    WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
+                    svc.performGlobalNamedAction("back")
+                    delay(650L)
+                    WeChatIsolationController.engine.revokePrepareWindowTransition()
+                    lastPrivateChatAutoOcrAtMs = 0L
+                    lastObservedPrivateChatScreen = false
                 }
-                var trailingLeftCount = 0
-                for (i in visibleBubbles.indices.reversed()) {
-                    if (visibleBubbles[i].side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
-                        trailingLeftCount++
-                    } else {
-                        break
-                    }
-                }
-                val stepBack = if (triggerUnreadCount > 0 && trailingLeftCount > 0) {
-                    minOf(triggerUnreadCount, trailingLeftCount)
-                } else {
-                    0
-                }
-                val resumeAnchor = when {
-                    priorTail.isNotEmpty() -> priorTail
-                    stepBack > 0 && visibleBubbles.size > stepBack ->
-                        visibleBubbles[visibleBubbles.size - 1 - stepBack].text.trim()
-                    else -> ""
-                }
-                val resumed = if (resumeAnchor.isNotEmpty()) {
-                    WeChatIsolationController.resumeInterruptedLiveFromOcr(
-                        ocrBlocks = frame.blocks,
-                        windowInput = winIn,
-                        guardDecision = guardDec,
-                        wsOnline = true,
-                        screenUnlocked = true,
-                        priorTailAnchorText = resumeAnchor,
-                    )
-                } else {
-                    null
-                }
-                if (resumed != null && resumed.status == LiveReceptionStatus.ACTIVE) {
-                    resumed
-                } else {
-                    val baseRes = WeChatIsolationController.enableLiveReceptionFromOcr(
-                        ocrBlocks = frame.blocks,
-                        windowInput = winIn,
-                        guardDecision = guardDec,
-                        wsOnline = true,
-                        screenUnlocked = true,
-                        explicitOneTimeUserConsent = true,
-                    )
-                    // Cold-boot fallback when ALL visible bubbles in the viewport are the newly arrived unread message(s)
-                    if (stepBack > 0 && visibleBubbles.isNotEmpty() && activeContact.bindingVersion != null) {
-                        val toEmit = visibleBubbles.takeLast(stepBack).filter {
-                            it.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
-                                it.text.trim().isNotEmpty()
-                        }
-                        for (item in toEmit) {
-                            val cleanTxt = item.text.trim()
-                            val digest = VerifiedOperatorCommand.digest(
-                                "${activeContact.subscriptionId}|${activeContact.bindingVersion}|${activeContact.stableContactId}|$cleanTxt"
-                            )
-                            val dKey = "auto_unread:$digest"
-                            if (autoColdBootDeliveredKeys.add(dKey)) {
-                                val nowIso = java.time.Instant.now().toString()
-                                val directMsg = com.touchlink.android.wechat.LiveInboundMessage(
-                                    sourceMsgId = "wcin_auto_$digest",
-                                    dedupeKey = dKey,
-                                    contentText = cleanTxt,
-                                    occurredAtIso = nowIso,
-                                    occurredAtMs = System.currentTimeMillis(),
-                                    observedHeaderTitle = screen.chatTitle,
-                                    verifiedWechatId = activeContact.primaryWechatId,
-                                    stableContactId = activeContact.stableContactId,
-                                    roleWire = "customer",
-                                    subscriptionId = activeContact.subscriptionId,
-                                    bindingVersion = activeContact.bindingVersion,
-                                    contactVerificationId = activeContact.serverVerificationId,
-                                    delivered = false,
-                                    sourceProof = "media_projection_verified_live_chat",
-                                    captureConsentMode = "explicit_one_time_user_consent",
-                                )
-                                pendingDirectPayloads.add(directMsg.toWirePayload())
-                            }
-                        }
-                    }
-                    baseRes
+                return
+            }
+
+            val serverTail = WeChatIsolationController.knownManagedContactTails()[sid].orEmpty().trim()
+            val localAnchor = lastCustomerTailAnchor[sid].orEmpty().trim()
+            val deliveredSet = deliveredBubbleNormsByContact.computeIfAbsent(sid) { LinkedHashSet() }
+            val deliveredSnapshot = synchronized(deliveredSet) { deliveredSet.toSet() }
+            val trackedPair = deliveredAfterSelfPairByContact[sid]
+
+            val candidates = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+                visibleBubbles = visibleBubbles,
+                knownAnchors = listOf(localAnchor, serverTail),
+                deliveredNormKeys = deliveredSnapshot,
+                lastDeliveredRightSelfPair = trackedPair,
+                hasExplicitUnreadTrigger = hasExplicitTrigger,
+                unreadCountHint = maxOf(1, unreadHomeCount),
+            )
+
+            // Passive cold baseline inside an already-open chat when no trigger & no prior anchor existed
+            if (candidates.isEmpty() && !hasExplicitTrigger && localAnchor.isEmpty() && serverTail.isEmpty()) {
+                val passiveTail = visibleBubbles.last().text.trim()
+                if (passiveTail.isNotEmpty()) {
+                    lastCustomerTailAnchor[sid] = passiveTail
                 }
             }
 
-            if (visibleBubbles.isNotEmpty()) {
-                val tailText = visibleBubbles.last().text.trim()
-                if (tailText.isNotEmpty()) {
-                    lastCustomerTailAnchor[activeContact.stableContactId] = tailText
-                    if (!autoEnteredFromPatrol || lastSeenHomePreviewByContact[activeContact.stableContactId].isNullOrBlank()) {
-                        lastSeenHomePreviewByContact[activeContact.stableContactId] = tailText
-                    }
-                }
-            }
-
-            // Return cleanly to HomeList first when auto-opened from HomeList unread patrol so WECHAT_PATROL_HOME_CLEAN
-            // clears needs_unread_reconcile BEFORE WECHAT_CHAT_LIVE is flushed to the server!
-            if (autoEnteredFromPatrol && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+            val needInitialCleanBeforeFlush = !hasReportedCleanSinceConnect.get() && autoEnteredFromPatrol
+            if (needInitialCleanBeforeFlush && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
                 WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
                 svc.performGlobalNamedAction("back")
                 delay(650L)
                 WeChatIsolationController.engine.revokePrepareWindowTransition()
                 lastPrivateChatAutoOcrAtMs = 0L
+                lastObservedPrivateChatScreen = false
                 if (!rpcDispatcher.isBusy()) {
                     val homeAfter = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc)
                     if (homeAfter != null &&
@@ -4570,34 +4524,83 @@ class AgentForegroundService : Service() {
                 }
             }
 
-            for (payload in pendingDirectPayloads) {
-                runCatching {
-                    wsClient.pushEventWithAck("WECHAT_CHAT_LIVE", payload, timeoutMs = 10_000L)
+            var newlyDeliveredCount = 0
+            for (cand in candidates) {
+                val occSuffix = if (cand.rightSelfAnchorKey.isNotEmpty()) {
+                    "|${cand.rightSelfAnchorKey}#${cand.occurrenceAfterRightSelf}"
+                } else {
+                    ""
+                }
+                val digest = VerifiedOperatorCommand.digest(
+                    "${activeContact.subscriptionId}|${activeContact.bindingVersion}|$sid|${cand.text}$occSuffix"
+                )
+                val dKey = "auto_live:$digest"
+                val nowIso = java.time.Instant.now().toString()
+                val directMsg = com.touchlink.android.wechat.LiveInboundMessage(
+                    sourceMsgId = "wcin_live_$digest",
+                    dedupeKey = dKey,
+                    contentText = cand.text,
+                    occurredAtIso = nowIso,
+                    occurredAtMs = System.currentTimeMillis(),
+                    observedHeaderTitle = screen.chatTitle,
+                    verifiedWechatId = activeContact.primaryWechatId,
+                    stableContactId = sid,
+                    roleWire = "customer",
+                    subscriptionId = activeContact.subscriptionId,
+                    bindingVersion = activeContact.bindingVersion,
+                    contactVerificationId = activeContact.serverVerificationId,
+                    delivered = false,
+                    sourceProof = "media_projection_verified_live_chat",
+                    captureConsentMode = "explicit_one_time_user_consent",
+                )
+                val ack = runCatching {
+                    wsClient.pushEventWithAck("WECHAT_CHAT_LIVE", directMsg.toWirePayload(), timeoutMs = 10_000L)
+                }.getOrNull()
+                val ackRes = ack?.optJSONObject("result")
+                val accepted = ackRes?.optBoolean("ok", false) == true || ackRes?.optBoolean("accepted", false) == true
+                if (accepted) {
+                    newlyDeliveredCount++
+                    synchronized(deliveredSet) {
+                        deliveredSet.add(cand.normKey)
+                        while (deliveredSet.size > 32) {
+                            val it = deliveredSet.iterator()
+                            if (it.hasNext()) {
+                                it.next()
+                                it.remove()
+                            } else {
+                                break
+                            }
+                        }
+                    }
+                    if (cand.rightSelfAnchorKey.isNotEmpty()) {
+                        deliveredAfterSelfPairByContact[sid] = cand.rightSelfAnchorKey to cand.occurrenceAfterRightSelf
+                    }
+                    lastCustomerTailAnchor[sid] = cand.text
+                    AgentRuntime.log(
+                        "AUTO_DUTY",
+                        "已实时上报客户新消息 target=${activeContact.displayTitle} occ=${cand.occurrenceAfterRightSelf} len=${cand.text.length}",
+                    )
                 }
             }
-            if (stepRes.status == LiveReceptionStatus.ACTIVE && stepRes.sessionToken > 0L && stepRes.pendingCount > 0) {
-                liveFlushCoordinator.flushSession(stepRes.sessionToken)
-            }
-            if (autoEnteredFromPatrol) {
+
+            if (needInitialCleanBeforeFlush) {
                 nonHomeIdleSinceAtMs = 0L
-                WeChatIsolationController.disableLiveReception("已自动收信并返回首页巡检")
-            } else if (stepRes.newlyQueuedCount > 0) {
+            } else if (newlyDeliveredCount > 0) {
+                // Keep PrivateChat open during active back-and-forth so AI auto-reply sends in-place within seconds!
                 nonHomeIdleSinceAtMs = System.currentTimeMillis()
             } else {
                 val idleAt = nonHomeIdleSinceAtMs
                 val cur = System.currentTimeMillis()
                 if (idleAt <= 0L) {
                     nonHomeIdleSinceAtMs = cur
-                } else if (cur - idleAt >= 22_000L && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
-                    // Return idle PrivateChat to HomeList so cross-client-read messages (zero notification / zero red dot)
-                    // across all verified contacts can be patrolled on HomeList.
+                } else if (cur - idleAt >= 18_000L && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
                     nonHomeIdleSinceAtMs = 0L
-                    WeChatIsolationController.disableLiveReception("单聊空闲自动返回首页巡检")
                     WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
                     svc.performGlobalNamedAction("back")
                     delay(650L)
                     WeChatIsolationController.engine.revokePrepareWindowTransition()
                     lastPrivateChatAutoOcrAtMs = 0L
+                    lastObservedPrivateChatScreen = false
                 }
             }
         }
