@@ -3792,6 +3792,10 @@ class AgentForegroundService : Service() {
     private val lastAutoGuidedFlowId = AtomicReference<String>("")
     @Volatile
     private var lastAutoMeTabAttemptAtMs: Long = 0L
+    @Volatile
+    private var lastIdleNonChatWindowId: Int = -1
+    @Volatile
+    private var lastPrivateChatAutoOcrAtMs: Long = 0L
 
     private fun openSystemPermissionSettings(action: String) {
         runCatching {
@@ -4202,9 +4206,11 @@ class AgentForegroundService : Service() {
             if (matched != null) {
                 recentNotifTextByContact[matched.stableContactId] = sig.fullText.ifBlank { sig.text } to nowMs
                 targetToOpen = matched
+                lastIdleNonChatWindowId = -1
             }
         }
         if (targetToOpen != null && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+            lastIdleNonChatWindowId = -1
             if (soleMeta == null) {
                 WeChatOcrChatNavigator.launchPrimaryWeChatHome(this)
                 delay(750L)
@@ -4229,12 +4235,29 @@ class AgentForegroundService : Service() {
             return
         }
 
-        // 4. Silent single-window OCR on current primary WeChat screen: auto-read customer messages & auto-exec manager commands!
-        val frame = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc) ?: return
-        val screen = WeChatOcrChatNavigator.classifyScreen(frame)
-        if (screen !is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat) {
+        // Event-driven idle gate: when sitting on WeChat Home List (same windowId) with zero new notifications,
+        // do NOT fire continuous background window screenshots — zero battery drain and zero screenshot rate-limit contention!
+        val curWinId = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId ?: -1
+        if (curWinId <= 0) {
+            lastIdleNonChatWindowId = -1
             return
         }
+        if (targetToOpen == null && lastIdleNonChatWindowId == curWinId) {
+            return
+        }
+        if (targetToOpen == null && System.currentTimeMillis() - lastPrivateChatAutoOcrAtMs < 4_200L) {
+            return
+        }
+
+        // 4. Silent single-window OCR on current primary WeChat screen: auto-read customer messages & auto-exec manager commands!
+        val frame = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc) ?: return
+        lastPrivateChatAutoOcrAtMs = System.currentTimeMillis()
+        val screen = WeChatOcrChatNavigator.classifyScreen(frame)
+        if (screen !is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat) {
+            lastIdleNonChatWindowId = frame.windowId
+            return
+        }
+        lastIdleNonChatWindowId = -1
         val activeContact = WeChatIsolationController.engine.activatePermanentContactByChatTitleOnSoleWindow(
             chatTitle = screen.chatTitle,
             windowId = frame.windowId,
