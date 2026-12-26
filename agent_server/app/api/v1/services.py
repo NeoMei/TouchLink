@@ -3730,14 +3730,43 @@ async def control_wechat_cs_esp32_pinyin_draft(
         if req.action == "draft"
         else ("wechat.esp32PinyinApproveSend" if req.action == "approve" else "wechat.esp32PinyinCancel")
     )
+    planned_segments = req.segments
+    if req.action == "draft" and not planned_segments:
+        from app.services.wechat_esp32_pinyin import PinyinPlanError, plan_esp32_pinyin_segments
+
+        try:
+            planned_segments = plan_esp32_pinyin_segments(req.target_text)
+        except PinyinPlanError as exc:
+            async with request.app.state.db.session_factory() as session:
+                record_audit_log(
+                    session,
+                    sub=sub,
+                    actor="controlled_hardware_pinyin",
+                    action_taken="esp32_pinyin.draft",
+                    action_detail=redact_sensitive_text(f"action=draft ok=False status=aborted code={exc.code}"),
+                    status="aborted",
+                    device_id=dev_id,
+                )
+                await session.commit()
+            return {
+                "ok": False,
+                "status": "aborted",
+                "error_code": exc.code,
+                "error_detail": exc.reason_zh,
+                "reason_zh": exc.reason_zh,
+                "partial_typed": False,
+                "input_cleared": True,
+                "send_dispatched": False,
+            }
+
     rpc_params: dict[str, Any] = {
         "stable_contact_id": req.stable_contact_id.strip(),
         "target_text": req.target_text,
         "draft_id": req.draft_id.strip(),
         "clear_on_abort": req.clear_on_abort,
     }
-    if req.segments is not None:
-        rpc_params["segments"] = req.segments
+    if planned_segments is not None:
+        rpc_params["segments"] = planned_segments
 
     try:
         res = await ws_hub.call_rpc(dev_id, rpc_method, rpc_params, timeout=75.0)
