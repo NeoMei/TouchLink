@@ -659,6 +659,45 @@ def _resolve_notification_source_slot(
     return (implied_slots[0] if implied_slots else ""), resolved_uid, ""
 
 
+async def record_device_home_patrol_clean(
+    db,
+    ws_hub,
+    *,
+    device_id: str,
+    payload: dict[str, Any] | None = None,
+) -> bool:
+    raw = payload or {}
+    if raw.get("top_header_clean") is not True:
+        return False
+    if str(raw.get("wechat_clone_slot") or "").strip().lower() != "primary" or raw.get("android_user_id") != 0:
+        return False
+    sub_id = str(raw.get("subscription_id") or "").strip()
+    verified_wxid = str(raw.get("verified_wechat_id") or "").strip()
+    raw_bv = raw.get("binding_version")
+    if not sub_id or not verified_wxid or type(raw_bv) is not int or raw_bv <= 0:
+        return False
+    sess = ws_hub.get_session(device_id) if (ws_hub is not None and device_id) else None
+    if sess is None or not getattr(sess, "registered", False):
+        return False
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        if sub is None or sub.status != "active":
+            return False
+        if (sub.bound_device_id or "").strip() != device_id:
+            return False
+        if (sub.wechat_clone_slot or "primary") != "primary":
+            return False
+        if int(sub.binding_version or 1) != raw_bv:
+            return False
+        if (sub.wechat_id or "").strip() != verified_wxid:
+            return False
+        if sub.needs_unread_reconcile:
+            sub.needs_unread_reconcile = False
+            await session.commit()
+            return True
+    return False
+
+
 async def record_device_notification_event(
     db,
     *,
