@@ -334,11 +334,39 @@ class EspAgentBleClient(private val context: Context) {
         mainHandler.postDelayed({ sendCommand("""{"cmd":"wifi_status"}""") }, 1100L)
     }
 
+    @SuppressLint("MissingPermission")
+    private fun refreshGattCacheAndRediscover(g: BluetoothGatt, reason: String): Boolean {
+        if (cacheRefreshAttempted) return false
+        cacheRefreshAttempted = true
+        readyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        readyFallbackRunnable = null
+        rxChar = null
+        txChar = null
+        if (_state.value == BleConnState.READY) {
+            _state.value = BleConnState.CONNECTING
+        }
+        val refreshed = runCatching {
+            val m = g.javaClass.getMethod("refresh")
+            (m.invoke(g) as? Boolean) ?: false
+        }.getOrDefault(false)
+        AgentRuntime.log("BLE", "检测到蓝牙 GATT 句柄变更 ($reason, refresh=$refreshed)，正在自动重新发现服务...")
+        mainHandler.postDelayed({
+            if (gatt === g) {
+                runCatching { g.discoverServices() }
+            }
+        }, 160L)
+        return true
+    }
+
+    @Volatile
+    private var cacheRefreshAttempted = false
+
     private val gattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 negotiatedMtu = 23
+                cacheRefreshAttempted = false
                 AgentRuntime.log("BLE", "GATT 已连接，请求 MTU 247 并发现服务...")
                 if (!g.requestMtu(247)) {
                     g.discoverServices()
@@ -347,6 +375,7 @@ class EspAgentBleClient(private val context: Context) {
                 AgentRuntime.log("BLE", "GATT 已断开 (status=$status)")
                 readyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
                 readyFallbackRunnable = null
+                cacheRefreshAttempted = false
                 rxChar = null
                 txChar = null
                 pendingAck?.cancel()
@@ -370,37 +399,55 @@ class EspAgentBleClient(private val context: Context) {
         }
 
         @SuppressLint("MissingPermission")
+        override fun onServiceChanged(g: BluetoothGatt) {
+            readyFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            readyFallbackRunnable = null
+            rxChar = null
+            txChar = null
+            if (_state.value == BleConnState.READY) {
+                _state.value = BleConnState.CONNECTING
+            }
+            AgentRuntime.log("BLE", "收到固件 Service Changed (0x2A05) 通知，自动刷新 GATT 句柄...")
+            mainHandler.postDelayed({
+                if (gatt === g) {
+                    runCatching { g.discoverServices() }
+                }
+            }, 120L)
+        }
+
+        @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 AgentRuntime.log("BLE", "服务发现失败: $status")
                 return
             }
             val svc = g.getService(UUID_NUS_SVC)
-            if (svc == null) {
-                AgentRuntime.log("BLE", "未找到 NUS 指令服务（请清除手机蓝牙缓存后重新配对 TouchLink）")
+            val rx = svc?.getCharacteristic(UUID_NUS_RX)
+            val tx = svc?.getCharacteristic(UUID_NUS_TX)
+            if (svc == null || rx == null || tx == null) {
+                if (!refreshGattCacheAndRediscover(g, "missing_nus_characteristics")) {
+                    AgentRuntime.log("BLE", "未找到 NUS 指令服务（请关闭再打开手机蓝牙后重试）")
+                }
                 return
             }
-            rxChar = svc.getCharacteristic(UUID_NUS_RX)
-            txChar = svc.getCharacteristic(UUID_NUS_TX)
-            val tx = txChar
-            if (tx != null) {
-                g.setCharacteristicNotification(tx, true)
-                val cccd = tx.getDescriptor(UUID_CCCD)
-                if (cccd != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        @Suppress("DEPRECATION")
-                        g.writeDescriptor(cccd)
-                    }
-                    // Wait for onDescriptorWrite, with 800ms safety fallback
-                    val fallback = Runnable { markReadyAndInit() }
-                    readyFallbackRunnable = fallback
-                    mainHandler.postDelayed(fallback, 800L)
-                    return
+            rxChar = rx
+            txChar = tx
+            g.setCharacteristicNotification(tx, true)
+            val cccd = tx.getDescriptor(UUID_CCCD)
+            if (cccd != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    @Suppress("DEPRECATION")
+                    g.writeDescriptor(cccd)
                 }
+                // Wait for onDescriptorWrite, with 800ms safety fallback
+                val fallback = Runnable { markReadyAndInit() }
+                readyFallbackRunnable = fallback
+                mainHandler.postDelayed(fallback, 800L)
+                return
             }
             markReadyAndInit()
         }
@@ -411,7 +458,22 @@ class EspAgentBleClient(private val context: Context) {
             status: Int,
         ) {
             if (descriptor.uuid == UUID_CCCD) {
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    if (refreshGattCacheAndRediscover(g, "cccd_write_status=$status")) {
+                        return
+                    }
+                }
                 markReadyAndInit()
+            }
+        }
+
+        override fun onCharacteristicWrite(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            if (characteristic.uuid == UUID_NUS_RX && status != BluetoothGatt.GATT_SUCCESS) {
+                refreshGattCacheAndRediscover(g, "rx_write_status=$status")
             }
         }
 
