@@ -1986,38 +1986,50 @@ private fun MainScreen(
 
     if (showLoginDialog) {
         UniHubLoginDialog(
+            apiClient = apiClient,
             authConfig = authConfig,
             defaultOrigin = currentSettings.unihubOrigin,
             defaultAppId = currentSettings.unihubAppId,
             busy = loginBusy,
             errorText = loginErr,
-            onDismiss = { showLoginDialog = false },
-            onUniHubPasswordLogin = { origin, appId, idType, identifier, password ->
+            onDismiss = {
+                showLoginDialog = false
+                loginErr = ""
+            },
+            onAuthCompleted = { origin, appId, res ->
                 scope.launch {
-                    loginBusy = true
+                    val prev = settingsStore.load()
+                    val managedSubId = wechatManagedProfile.subscriptionId
+                        .ifBlank { prev.wechatCsSubscriptionId }
+                        .trim()
+                    val keepManagedDevicePairing =
+                        prev.deviceId.isNotBlank() &&
+                            prev.deviceToken.isNotBlank() &&
+                            managedSubId.isNotBlank() &&
+                            res.deviceId != prev.deviceId
+                    val effectiveDevId = if (keepManagedDevicePairing) prev.deviceId else res.deviceId
+                    val effectiveDevTok = if (keepManagedDevicePairing) prev.deviceToken else res.deviceToken
+                    val updated = prev.copy(
+                        sessionJwt = res.sessionJwt,
+                        unihubAccessToken = res.unihubAccessToken,
+                        unihubOrigin = origin,
+                        unihubAppId = appId,
+                        userDisplayName = res.displayName,
+                        userRole = res.role,
+                        deviceId = effectiveDevId,
+                        deviceToken = effectiveDevTok,
+                    )
+                    savePairedDevice(updated)
+                    AgentRuntime.setPersonalJwtExpired(false)
+                    wallet = res.wallet
+                    showLoginDialog = false
                     loginErr = ""
-                    runCatching {
-                        val res = apiClient.loginWithUniHubPassword(origin, appId, idType, identifier, password)
-                        val updated = settingsStore.load().copy(
-                            sessionJwt = res.sessionJwt,
-                            unihubAccessToken = res.unihubAccessToken,
-                            unihubOrigin = origin,
-                            unihubAppId = appId,
-                            userDisplayName = res.displayName,
-                            userRole = res.role,
-                            deviceId = res.deviceId,
-                            deviceToken = res.deviceToken,
-                        )
-                        savePairedDevice(updated)
-                        AgentRuntime.setPersonalJwtExpired(false)
-                        wallet = res.wallet
-                        showLoginDialog = false
-                        bannerMsg = "灵指登录成功！已自动绑定本机 (${res.deviceId})"
-                        refreshPlatform()
-                    }.onFailure { err ->
-                        loginErr = sanitizePlatformErrorMessage(err.message).ifBlank { "灵指登录失败，请检查账号或密码" }
+                    bannerMsg = if (keepManagedDevicePairing) {
+                        "灵指登录成功（${res.displayName}），已保留本机受管客服通道 ($effectiveDevId)"
+                    } else {
+                        "灵指登录成功（${res.displayName}），已绑定本机 ($effectiveDevId)"
                     }
-                    loginBusy = false
+                    refreshPlatform()
                 }
             },
             onDevLogin = { username ->

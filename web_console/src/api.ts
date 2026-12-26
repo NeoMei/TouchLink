@@ -565,20 +565,31 @@ export const api = {
     request<{ login_url: string; state: string }>(
       `/api/v1/auth/unihub/login-url?intent=${encodeURIComponent(intent)}&return_to=${encodeURIComponent(returnTo)}`,
     ),
+  unihubNativeMethods: () =>
+    request<{
+      signIn?: { methods?: Array<{ identifier: string; password: boolean; verificationCode: boolean }> }
+      signUp?: { enabled?: boolean; identifiers?: string[]; password?: boolean; verify?: boolean }
+      passwordPolicy?: { minLength?: number }
+    }>('/api/v1/auth/unihub/native-methods'),
   unihubNativeLogin: (identifier_type: string, identifier: string, password: string) =>
     request<{ access_token: string; unihub_access_token: string; user: UserInfo; wallet: WalletInfo }>(
       '/api/v1/auth/unihub/native-login',
       { method: 'POST', body: JSON.stringify({ identifier_type, identifier, password }) },
     ),
-  unihubSendCode: (identifier_type: string, identifier: string) =>
-    request<{ verificationId: string }>('/api/v1/auth/unihub/native-code/send', {
+  unihubSendCode: (identifier_type: string, identifier: string, intent: 'login' | 'register' = 'login') =>
+    request<{ verificationId: string; resendAfter?: number; requirePassword?: boolean }>('/api/v1/auth/unihub/native-code/send', {
       method: 'POST',
-      body: JSON.stringify({ intent: 'login', identifier_type, identifier }),
+      body: JSON.stringify({ intent, identifier_type, identifier }),
     }),
-  unihubVerifyCode: (verification_id: string, code: string) =>
+  unihubResendCode: (verification_id: string) =>
+    request<{ verificationId?: string; resendAfter?: number }>('/api/v1/auth/unihub/native-code/resend', {
+      method: 'POST',
+      body: JSON.stringify({ verification_id }),
+    }),
+  unihubVerifyCode: (verification_id: string, code: string, password = '') =>
     request<{ access_token: string; unihub_access_token: string; user: UserInfo; wallet: WalletInfo }>(
       '/api/v1/auth/unihub/native-code/verify',
-      { method: 'POST', body: JSON.stringify({ verification_id, code }) },
+      { method: 'POST', body: JSON.stringify(password ? { verification_id, code, password } : { verification_id, code }) },
     ),
   devLogin: (username = 'demo_admin', role = 'admin') =>
     request<{ access_token: string; user: UserInfo; wallet: WalletInfo }>('/api/v1/auth/dev-login', {
