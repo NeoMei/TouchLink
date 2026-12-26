@@ -993,8 +993,11 @@ static void execute_shorthand(const char *s, uint32_t gen, bool send_ble_ack, cm
         cmd_name = "text";
         rc = do_text(s + 5, gen);
         emit_log("Text (%u chars)", (unsigned)strlen(s + 5));
+    } else if (s[0] == '\0') {
+        if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
+        return;
     } else {
-        emit_log("Err: %.18s", s);
+        emit_log("Cmd Err: %.16s", s);
         if (out_res) { out_res->ok = false; snprintf(out_res->err, sizeof(out_res->err), "syntax"); }
         send_simple_ack(NULL, NULL, false, "syntax", send_ble_ack);
         return;
@@ -1095,13 +1098,19 @@ esp_err_t cmd_engine_enqueue(const char *cmd_str, size_t len)
         cmd_engine_emergency_stop();
         return ESP_OK;
     }
-    if (len >= CMD_MAX_LEN) {
+    bool is_noise = false;
+    const char *clean = tl_cmd_sanitize_payload(cmd_str, len, &is_noise);
+    if (!clean || is_noise) {
+        return ESP_OK;
+    }
+    size_t clean_len = len - (size_t)(clean - cmd_str);
+    if (clean_len >= CMD_MAX_LEN) {
         ble_agent_tx_notify("{\"ok\":false,\"err\":\"cmd_too_long\"}");
         return ESP_ERR_INVALID_SIZE;
     }
     cmd_msg_t msg = {0};
-    memcpy(msg.payload, cmd_str, len);
-    msg.payload[len] = '\0';
+    memcpy(msg.payload, clean, clean_len);
+    msg.payload[clean_len] = '\0';
     msg.send_ble_ack = true;
     if (xQueueSend(s_cmd_queue, &msg, 0) != pdTRUE) {
         ble_agent_tx_notify("{\"ok\":false,\"err\":\"queue_full\"}");

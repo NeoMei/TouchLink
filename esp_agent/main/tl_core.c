@@ -440,3 +440,47 @@ size_t tl_mirror_frame_chunk(uint32_t seq_id,
     out_wire[1 + cobs_len] = 0x00;
     return cobs_len + 2U;
 }
+
+bool tl_ble_is_stale_cccd_payload(const uint8_t *data, size_t len)
+{
+    if (!data || len != 2U) {
+        return false;
+    }
+    return (data[1] == 0x00U && data[0] <= 0x03U);
+}
+
+const char *tl_cmd_sanitize_payload(const char *raw, size_t len, bool *out_is_noise)
+{
+    if (out_is_noise) {
+        *out_is_noise = false;
+    }
+    if (!raw || len == 0U) {
+        if (out_is_noise) *out_is_noise = true;
+        return NULL;
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = (uint8_t)raw[i];
+        if (c == 0x00U || c == 0x7FU ||
+            (c < 0x20U && c != (uint8_t)'\t' && c != (uint8_t)'\n' && c != (uint8_t)'\r')) {
+            if (out_is_noise) *out_is_noise = true;
+            return NULL;
+        }
+    }
+
+    size_t start = 0;
+    while (start < len) {
+        uint8_t c = (uint8_t)raw[start];
+        if (c == (uint8_t)' ' || c == (uint8_t)'\t' || c == (uint8_t)'\r' || c == (uint8_t)'\n') {
+            start++;
+        } else {
+            break;
+        }
+    }
+
+    if (start >= len) {
+        if (out_is_noise) *out_is_noise = true;
+        return NULL;
+    }
+    return raw + start;
+}

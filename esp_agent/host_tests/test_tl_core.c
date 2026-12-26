@@ -211,6 +211,37 @@ static void test_mirror_wire_codec(void)
     assert(expected_crc == wire_crc);
 }
 
+static void test_ble_cccd_and_cmd_sanitizer(void)
+{
+    const uint8_t cccd_notify[2] = {0x01, 0x00};
+    const uint8_t cccd_indicate[2] = {0x02, 0x00};
+    const uint8_t cccd_off[2] = {0x00, 0x00};
+    const uint8_t not_cccd[2] = {'o', 'k'};
+    assert(tl_ble_is_stale_cccd_payload(cccd_notify, 2));
+    assert(tl_ble_is_stale_cccd_payload(cccd_indicate, 2));
+    assert(tl_ble_is_stale_cccd_payload(cccd_off, 2));
+    assert(!tl_ble_is_stale_cccd_payload(not_cccd, 2));
+    assert(!tl_ble_is_stale_cccd_payload(cccd_notify, 1));
+
+    bool noise = false;
+    /* 2-byte stale CCCD {0x01, 0x00} is flagged as control noise, never passed to cmd_engine */
+    assert(tl_cmd_sanitize_payload((const char *)cccd_notify, 2, &noise) == NULL && noise);
+    /* Empty / whitespace-only frames are silently dropped as noise */
+    assert(tl_cmd_sanitize_payload("  \r\n\t ", 6, &noise) == NULL && noise);
+    /* Control chars (0x07 BEL, 0x7F DEL) are rejected */
+    assert(tl_cmd_sanitize_payload("\x07ping", 5, &noise) == NULL && noise);
+    assert(tl_cmd_sanitize_payload("ping\x7f", 5, &noise) == NULL && noise);
+
+    /* Valid JSON, shorthand, and UTF-8 text pass cleanly */
+    const char *j = "  {\"cmd\":\"ping\"}\r\n";
+    const char *clean_j = tl_cmd_sanitize_payload(j, strlen(j), &noise);
+    assert(clean_j != NULL && !noise && strncmp(clean_j, "{\"cmd\":\"ping\"}", 14) == 0);
+
+    const char *utf8_cmd = "{\"cmd\":\"text\",\"text\":\"你好灵指\"}";
+    const char *clean_u = tl_cmd_sanitize_payload(utf8_cmd, strlen(utf8_cmd), &noise);
+    assert(clean_u == utf8_cmd && !noise);
+}
+
 int main(void)
 {
     test_bounded_json_parser();
@@ -218,6 +249,7 @@ int main(void)
     test_wifi_selection_and_dhcp_grace();
     test_trajectory_and_coords();
     test_mirror_wire_codec();
+    test_ble_cccd_and_cmd_sanitizer();
     printf("TL_CORE_HOST_TESTS_PASS\n");
     return 0;
 }
