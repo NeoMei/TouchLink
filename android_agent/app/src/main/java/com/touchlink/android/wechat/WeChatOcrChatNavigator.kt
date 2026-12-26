@@ -143,20 +143,31 @@ internal object WeChatOcrChatNavigator {
             if (WeChatVerifiedSendOcr.isNearBlackFrame(bmp)) {
                 null
             } else {
-                val ocrBlocks = withTimeoutOrNull(ocrTimeoutMs) {
-                    LocalScreenOcrCapture.recognizeOnDevice(
-                        bitmap = bmp,
-                        widthPx = bmp.width,
-                        heightPx = bmp.height,
-                        appContext = svc.applicationContext,
-                        recheckMeId = recheckMeId,
-                    )
-                }
-                if (ocrBlocks == null) {
-                    null
-                } else {
-                    val signals = analyzeHomeListUnreadSignals(bmp, ocrBlocks)
-                    Pair(ocrBlocks, signals)
+                try {
+                    val ocrBlocks = withTimeoutOrNull(ocrTimeoutMs) {
+                        LocalScreenOcrCapture.recognizeOnDevice(
+                            bitmap = bmp,
+                            widthPx = bmp.width,
+                            heightPx = bmp.height,
+                            appContext = svc.applicationContext,
+                            recheckMeId = recheckMeId,
+                            recycleBitmapOnExit = false,
+                        )
+                    }
+                    if (ocrBlocks == null) {
+                        null
+                    } else {
+                        val signals = if (!bmp.isRecycled) {
+                            analyzeHomeListUnreadSignals(bmp, ocrBlocks)
+                        } else {
+                            HomeUnreadSignals(emptySet(), emptyMap(), false)
+                        }
+                        Pair(ocrBlocks, signals)
+                    }
+                } finally {
+                    if (!bmp.isRecycled) {
+                        bmp.recycle()
+                    }
                 }
             }
         } ?: return null
@@ -208,7 +219,7 @@ internal object WeChatOcrChatNavigator {
             cy in 125..880 && b.boundsNorm[0] in 110..500 && txt.isNotEmpty() && !GROUP_SUFFIX_RE.matches(txt)
         }.sortedBy { it.boundsNorm[1] }
 
-        val xStart = (w * 0.100f).toInt().coerceIn(0, w - 1)
+        val xStart = (w * 0.128f).toInt().coerceIn(0, w - 1)
         val xEnd = (w * 0.186f).toInt().coerceIn(xStart + 1, w)
         for (row in rowTitleCandidates) {
             val title = row.text.trim()
@@ -218,31 +229,33 @@ internal object WeChatOcrChatNavigator {
             val yEnd = (yEndNorm / 1000f * h).toInt().coerceIn(yStart + 1, h)
             var redPixels = 0
             var y = yStart
-            while (y < yEnd && redPixels < 18) {
+            while (y < yEnd && redPixels < 24) {
                 var x = xStart
                 while (x < xEnd) {
                     val c = bmp.getPixel(x, y)
                     val r = Color.red(c)
                     val g = Color.green(c)
                     val bVal = Color.blue(c)
-                    if (r >= 200 && g <= 102 && bVal <= 102 && (r - g) >= 105 && (r - bVal) >= 105) {
+                    if (r >= 215 && g <= 98 && bVal <= 98 && (r - g) >= 125 && (r - bVal) >= 125) {
                         redPixels++
-                        if (redPixels >= 18) break
+                        if (redPixels >= 24) break
                     }
                     x += 2
                 }
                 y += 2
             }
-            if (redPixels >= 18) {
+            if (redPixels >= 24) {
                 redTitles.add(title)
             }
-            val subLine = blocks.firstOrNull { sub ->
+            val subParts = blocks.filter { sub ->
                 sub !== row &&
                     sub.boundsNorm.size == 4 &&
-                    sub.boundsNorm[0] in 130..520 &&
-                    sub.boundsNorm[1] in (row.boundsNorm[3] - 8)..(row.boundsNorm[3] + 56) &&
+                    sub.boundsNorm[0] in 130..780 &&
+                    sub.boundsNorm[2] < 845 &&
+                    sub.boundsNorm[1] in (row.boundsNorm[3] - 8)..(row.boundsNorm[3] + 58) &&
                     sub.text.trim().isNotEmpty()
-            }?.text?.trim().orEmpty()
+            }.sortedBy { it.boundsNorm[0] }
+            val subLine = subParts.joinToString(" ") { it.text.trim() }.trim()
             if (subLine.isNotEmpty()) {
                 previews[title] = subLine
             }
@@ -254,9 +267,28 @@ internal object WeChatOcrChatNavigator {
         )
     }
 
+    internal fun homePreviewMatchesTail(homePreview: String, knownTail: String): Boolean {
+        val cleanPreview = homePreview
+            .replace(Regex("""^\[\d+条\]\s*"""), "")
+            .replace(Regex("""\s+"""), "")
+            .trimEnd('.', '…')
+        val cleanTail = knownTail
+            .replace(Regex("""\s+"""), "")
+            .trimEnd('.', '…')
+        if (cleanPreview.isEmpty() || cleanTail.isEmpty()) return false
+        val prefixLen = minOf(cleanPreview.length, cleanTail.length, 10)
+        if (prefixLen <= 0) return false
+        return cleanTail.startsWith(cleanPreview.take(prefixLen)) ||
+            cleanPreview.startsWith(cleanTail.take(prefixLen))
+    }
+
+    private val MANAGER_CMD_HOME_PREVIEW_RE =
+        Regex("""^(?:\[\d+条\]\s*)?(?:接管|回|回复|交还|记录)\s*[Hh]\d+""")
+
     fun findFirstUnreadPermanentContactOnHomeList(
         frame: WindowOcrFrame,
         lastSeenPreviews: MutableMap<String, String>,
+        knownServerTails: Map<String, String> = emptyMap(),
         nowMs: Long = System.currentTimeMillis(),
     ): UnreadHomeRowHit? {
         val engine = WeChatIsolationController.engine
@@ -281,8 +313,22 @@ internal object WeChatOcrChatNavigator {
                 ?.value
                 .orEmpty()
             val prevPreview = lastSeenPreviews[matched.stableContactId]
-            val previewChanged = prevPreview != null && preview.isNotBlank() && preview != prevPreview
-            if (hasRedBadge || previewChanged) {
+            val serverTail = knownServerTails[matched.stableContactId].orEmpty().trim()
+            val previewChangedWhileWatching =
+                prevPreview != null &&
+                    preview.isNotBlank() &&
+                    !homePreviewMatchesTail(preview, prevPreview) &&
+                    (serverTail.isBlank() || !homePreviewMatchesTail(preview, serverTail))
+            val unsyncedFromServerTailOnColdStart =
+                prevPreview == null &&
+                    preview.isNotBlank() &&
+                    when (matched.role) {
+                        ContactVerificationRole.CUSTOMER ->
+                            serverTail.isNotBlank() && !homePreviewMatchesTail(preview, serverTail)
+                        ContactVerificationRole.MANAGER ->
+                            MANAGER_CMD_HOME_PREVIEW_RE.containsMatchIn(preview)
+                    }
+            if (hasRedBadge || previewChangedWhileWatching || unsyncedFromServerTailOnColdStart) {
                 if (preview.isNotBlank()) {
                     lastSeenPreviews[matched.stableContactId] = preview
                 }

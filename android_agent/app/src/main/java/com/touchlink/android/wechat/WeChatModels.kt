@@ -658,6 +658,7 @@ data class WeChatManagedProfileState(
     val wechatAccountName: String = "",
     val syncedAtMs: Long = 0L,
     val noticeZh: String = "",
+    val knownContactTails: Map<String, String> = emptyMap(),
 )
 
 data class WeChatCapabilityReport(

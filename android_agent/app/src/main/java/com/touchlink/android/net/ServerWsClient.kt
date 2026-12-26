@@ -242,6 +242,18 @@ object WsManagedProfileProtocol {
             return ValidationDecision.Reject("MISSING_WECHAT_ID", discardExisting = true)
         }
         val accountName = rawValue.optString("wechat_account_name", "").trim()
+        val tailsMap = LinkedHashMap<String, String>()
+        val rawTails = rawValue.optJSONObject("known_contact_tails")
+        if (rawTails != null) {
+            val keys = rawTails.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                val v = rawTails.optString(k, "").trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    tailsMap[k] = v
+                }
+            }
+        }
 
         if (currentActiveProfile != null &&
             currentActiveProfile.active &&
@@ -269,6 +281,7 @@ object WsManagedProfileProtocol {
                 wechatId = wechatId,
                 wechatAccountName = accountName,
                 syncedAtMs = nowMs,
+                knownContactTails = tailsMap,
             )
         )
     }

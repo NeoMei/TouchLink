@@ -1406,6 +1406,7 @@ object LocalScreenOcrCapture {
         recheckMeId: Boolean = false,
         preservePartialOnTimeout: Boolean = false,
         contrastConflictRecheck: Boolean = false,
+        recycleBitmapOnExit: Boolean = true,
     ): List<OcrLineBlock> {
         val cachedPixels = AtomicReference(extractBitmapPixelsOrNull(bitmap, widthPx, heightPx))
         try {
@@ -1501,7 +1502,7 @@ object LocalScreenOcrCapture {
         return corroborateWithMlKitCropFallback(contrastChecked, bitmap, appContext)
         } finally {
             cachedPixels.set(null)
-            if (!bitmap.isRecycled) bitmap.recycle()
+            if (recycleBitmapOnExit && !bitmap.isRecycled) bitmap.recycle()
         }
     }
 

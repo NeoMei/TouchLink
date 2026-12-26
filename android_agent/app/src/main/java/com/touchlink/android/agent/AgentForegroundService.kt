@@ -4252,13 +4252,46 @@ class AgentForegroundService : Service() {
 
         // 4a. When sitting on WeChat HomeList (e.g. foreground WeChat or Mac已登录 suppressing status-bar notifications),
         // automatically detect red unread badges or changed previews on permanently verified Customer / Manager rows!
+        val pushHomeCleanIfApplicable: suspend (WeChatOcrChatNavigator.WindowOcrFrame, Boolean) -> Unit = { hFrame, forceNow ->
+            val curTs = System.currentTimeMillis()
+            val bindSnap = WeChatIsolationController.captureBindingSnapshot(settings)
+            val bv = bindSnap.bindingVersion ?: 0
+            if (hFrame.topHeaderCleanZeroUnread &&
+                boundWechatId.isNotBlank() &&
+                bindSnap.subscriptionId.isNotBlank() &&
+                bv > 0 &&
+                (forceNow || curTs - lastHomeCleanReportAtMs >= 15_000L)
+            ) {
+                lastHomeCleanReportAtMs = curTs
+                val cleanPayload = JSONObject()
+                    .put("subscription_id", bindSnap.subscriptionId)
+                    .put("binding_version", bv)
+                    .put("verified_wechat_id", boundWechatId)
+                    .put("wechat_clone_slot", "primary")
+                    .put("android_user_id", 0)
+                    .put("top_header_clean", true)
+                runCatching {
+                    wsClient.pushEventWithAck("WECHAT_PATROL_HOME_CLEAN", cleanPayload, timeoutMs = 4_000L)
+                }
+            }
+        }
+
         if (screen is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList) {
+            if (frame.topHeaderCleanZeroUnread) {
+                pushHomeCleanIfApplicable(frame, false)
+            }
+            val serverTails = WeChatIsolationController.knownManagedContactTails()
             val hit = WeChatOcrChatNavigator.findFirstUnreadPermanentContactOnHomeList(
                 frame = frame,
                 lastSeenPreviews = lastSeenHomePreviewByContact,
+                knownServerTails = serverTails,
                 nowMs = System.currentTimeMillis(),
             )
             if (hit != null && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+                val knownTail = serverTails[hit.contact.stableContactId].orEmpty().trim()
+                if (knownTail.isNotEmpty() && lastCustomerTailAnchor[hit.contact.stableContactId].isNullOrBlank()) {
+                    lastCustomerTailAnchor[hit.contact.stableContactId] = knownTail
+                }
                 unreadHomeTriggerCountByContact[hit.contact.stableContactId] = hit.unreadCountHint
                 val tapX = ((hit.rowBoundsNorm[0] + hit.rowBoundsNorm[2]) / 2).coerceIn(200, 620)
                 val tapY = ((hit.rowBoundsNorm[1] + hit.rowBoundsNorm[3]) / 2).coerceIn(135, 875)
@@ -4286,28 +4319,6 @@ class AgentForegroundService : Service() {
                     autoEnteredFromPatrol = true
                 }
             } else {
-                // No unread permanently verified contacts on Home List -> report clean Home List if top header has 0 unread
-                val curTs = System.currentTimeMillis()
-                val bindSnap = WeChatIsolationController.captureBindingSnapshot(settings)
-                val bv = bindSnap.bindingVersion ?: 0
-                if (frame.topHeaderCleanZeroUnread &&
-                    boundWechatId.isNotBlank() &&
-                    bindSnap.subscriptionId.isNotBlank() &&
-                    bv > 0 &&
-                    curTs - lastHomeCleanReportAtMs >= 15_000L
-                ) {
-                    lastHomeCleanReportAtMs = curTs
-                    wsClient.pushEvent(
-                        "WECHAT_PATROL_HOME_CLEAN",
-                        JSONObject()
-                            .put("subscription_id", bindSnap.subscriptionId)
-                            .put("binding_version", bv)
-                            .put("verified_wechat_id", boundWechatId)
-                            .put("wechat_clone_slot", "primary")
-                            .put("android_user_id", 0)
-                            .put("top_header_clean", true),
-                    )
-                }
                 return
             }
         }
@@ -4378,6 +4389,7 @@ class AgentForegroundService : Service() {
                 emptyList()
             }
 
+            val pendingDirectPayloads = ArrayList<JSONObject>()
             val stepRes = if (alreadyLiveOnThisWindow) {
                 WeChatIsolationController.stepLiveReceptionFromOcr(
                     ocrBlocks = frame.blocks,
@@ -4397,6 +4409,7 @@ class AgentForegroundService : Service() {
                 val triggerUnreadCount = when {
                     unreadHomeCount >= 1 -> unreadHomeCount
                     hasFreshNotif -> 1
+                    autoEnteredFromPatrol -> 1
                     else -> 0
                 }
                 var trailingLeftCount = 0
@@ -4470,11 +4483,9 @@ class AgentForegroundService : Service() {
                                     contactVerificationId = activeContact.serverVerificationId,
                                     delivered = false,
                                     sourceProof = "media_projection_verified_live_chat",
-                                    captureConsentMode = "a11y_window_screenshot_consent",
+                                    captureConsentMode = "explicit_one_time_user_consent",
                                 )
-                                runCatching {
-                                    wsClient.pushEventWithAck("WECHAT_CHAT_LIVE", directMsg.toWirePayload(), timeoutMs = 10_000L)
-                                }
+                                pendingDirectPayloads.add(directMsg.toWirePayload())
                             }
                         }
                     }
@@ -4486,24 +4497,41 @@ class AgentForegroundService : Service() {
                 val tailText = visibleBubbles.last().text.trim()
                 if (tailText.isNotEmpty()) {
                     lastCustomerTailAnchor[activeContact.stableContactId] = tailText
-                    lastSeenHomePreviewByContact[activeContact.stableContactId] = tailText
+                    if (!autoEnteredFromPatrol || lastSeenHomePreviewByContact[activeContact.stableContactId].isNullOrBlank()) {
+                        lastSeenHomePreviewByContact[activeContact.stableContactId] = tailText
+                    }
                 }
             }
 
-            if (stepRes.status == LiveReceptionStatus.ACTIVE && stepRes.sessionToken > 0L) {
-                if (stepRes.pendingCount > 0) {
-                    liveFlushCoordinator.flushSession(stepRes.sessionToken)
-                }
-            }
-
-            // Return cleanly to HomeList when auto-opened from HomeList unread patrol so all verified contacts & manager remain watched!
+            // Return cleanly to HomeList first when auto-opened from HomeList unread patrol so WECHAT_PATROL_HOME_CLEAN
+            // clears needs_unread_reconcile BEFORE WECHAT_CHAT_LIVE is flushed to the server!
             if (autoEnteredFromPatrol && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
-                WeChatIsolationController.disableLiveReception("已自动收信并返回首页巡检")
                 WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
                 svc.performGlobalNamedAction("back")
                 delay(650L)
                 WeChatIsolationController.engine.revokePrepareWindowTransition()
                 lastPrivateChatAutoOcrAtMs = 0L
+                if (!rpcDispatcher.isBusy()) {
+                    val homeAfter = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(svc)
+                    if (homeAfter != null &&
+                        WeChatOcrChatNavigator.classifyScreen(homeAfter) is WeChatOcrChatNavigator.PrimaryScreenKind.HomeList &&
+                        homeAfter.topHeaderCleanZeroUnread
+                    ) {
+                        pushHomeCleanIfApplicable(homeAfter, true)
+                    }
+                }
+            }
+
+            for (payload in pendingDirectPayloads) {
+                runCatching {
+                    wsClient.pushEventWithAck("WECHAT_CHAT_LIVE", payload, timeoutMs = 10_000L)
+                }
+            }
+            if (stepRes.status == LiveReceptionStatus.ACTIVE && stepRes.sessionToken > 0L && stepRes.pendingCount > 0) {
+                liveFlushCoordinator.flushSession(stepRes.sessionToken)
+            }
+            if (autoEnteredFromPatrol) {
+                WeChatIsolationController.disableLiveReception("已自动收信并返回首页巡检")
             }
         }
     }

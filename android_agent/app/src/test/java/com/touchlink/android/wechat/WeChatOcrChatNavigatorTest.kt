@@ -1,6 +1,7 @@
 package com.touchlink.android.wechat
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -73,5 +74,27 @@ class WeChatOcrChatNavigatorTest {
         val chatKind = WeChatOcrChatNavigator.classifyScreen(chatFrame)
         assertTrue("Expected PrivateChat but got $chatKind", chatKind is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat)
         assertEquals("点点", (chatKind as WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat).chatTitle)
+    }
+
+    @Test
+    fun homePreviewMatchesTailHandlesUnreadCountSpacesAndTruncation() {
+        assertTrue(
+            WeChatOcrChatNavigator.homePreviewMatchesTail(
+                "[2条] 怎么没回音呢？ 人在吗？",
+                "怎么没回音呢？人在吗？",
+            )
+        )
+        assertTrue(
+            WeChatOcrChatNavigator.homePreviewMatchesTail(
+                "您好，我在的，请问有什么可以...",
+                "您好，我在的，请问有什么可以帮您处理？",
+            )
+        )
+        assertFalse(
+            WeChatOcrChatNavigator.homePreviewMatchesTail(
+                "怎么没回音呢？ 人在吗？",
+                "谢谢分享",
+            )
+        )
     }
 }
