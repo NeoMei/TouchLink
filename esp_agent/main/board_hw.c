@@ -4,13 +4,18 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/time.h>
 
 #include "bsp/esp-bsp.h"
 #include "driver/i2c_master.h"
+#include "driver/i2s_std.h"
+#include "esp_app_desc.h"
 #include "esp_codec_dev.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/portmacro.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
 
@@ -46,10 +51,15 @@ static const char *TAG = "board_hw";
 #define PWR_OFF_RELEASE_WAIT_MS  3000  // wait for key release (hardware cuts at 6s anyway)
 
 #define PCF_REG_SECONDS      0x04
+#define BOARD_AUDIO_SR_HZ    24000
+#define BOARD_AUDIO_CHUNK    480 /* 20ms @ 24kHz */
 
 static i2c_master_dev_handle_t s_axp_dev = NULL;
 static i2c_master_dev_handle_t s_rtc_dev = NULL;
 static esp_codec_dev_handle_t s_spk_dev = NULL;
+static esp_codec_dev_handle_t s_mic_dev = NULL;
+static bool s_audio_bus_inited = false;
+static SemaphoreHandle_t s_audio_mux = NULL;
 
 static portMUX_TYPE s_hw_mux = portMUX_INITIALIZER_UNLOCKED;
 static board_battery_t s_bat = { .percent = -1 };
@@ -131,8 +141,88 @@ static void rtc_poll(void)
     portEXIT_CRITICAL(&s_hw_mux);
 }
 
+/* Convert broken-down UTC calendar fields (tm_year since 1900, tm_mon 0..11) to Unix epoch seconds */
+static int64_t tm_to_utc_epoch(const struct tm *t)
+{
+    if (!t) return 0;
+    int y = t->tm_year + 1900;
+    int m = t->tm_mon + 1; /* 1..12 */
+    int d = t->tm_mday;
+    /* Howard Hinnant civil-from-days algorithm (exact, locale/TZ independent) */
+    y -= (m <= 2) ? 1 : 0;
+    int era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153U * (unsigned)(m + (m > 2 ? -3 : 9)) + 2U) / 5U + (unsigned)d - 1U;
+    unsigned doe = yoe * 365U + yoe / 4U - yoe / 100U + doy;
+    int64_t days = (int64_t)era * 146097LL + (int64_t)doe - 719468LL;
+    return days * 86400LL + (int64_t)t->tm_hour * 3600LL + (int64_t)t->tm_min * 60LL + (int64_t)t->tm_sec;
+}
+
+static int64_t parse_firmware_build_epoch(void)
+{
+    const esp_app_desc_t *desc = esp_app_get_description();
+    if (!desc) return 0;
+    static const char *const k_months[12] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    };
+    char mon_str[8] = "";
+    int day = 0, year = 0, hh = 0, mm = 0, ss = 0;
+    if (sscanf(desc->date, "%3s %d %d", mon_str, &day, &year) != 3) return 0;
+    if (sscanf(desc->time, "%d:%d:%d", &hh, &mm, &ss) != 3) return 0;
+    int mon_idx = -1;
+    for (int i = 0; i < 12; i++) {
+        if (strcmp(mon_str, k_months[i]) == 0) {
+            mon_idx = i;
+            break;
+        }
+    }
+    if (mon_idx < 0 || year < 2024 || day < 1 || day > 31) return 0;
+    struct tm bt = {
+        .tm_sec = ss,
+        .tm_min = mm,
+        .tm_hour = hh,
+        .tm_mday = day,
+        .tm_mon = mon_idx,
+        .tm_year = year - 1900,
+    };
+    /* Subtract 14h max timezone offset so local compiler wall-clock never overshoots UTC */
+    int64_t approx_utc = tm_to_utc_epoch(&bt) - (14LL * 3600LL);
+    return approx_utc > 1700000000LL ? approx_utc : 0;
+}
+
+/**
+ * Seed POSIX system clock conservatively at cold boot so wss:// X.509 certificate
+ * verification succeeds immediately before SNTP completes (or when UDP 123 is blocked).
+ */
+static void seed_system_clock_for_tls(void)
+{
+    int64_t floor_epoch = parse_firmware_build_epoch();
+    struct tm rtc_tm = {0};
+    if (board_rtc_get_time(&rtc_tm)) {
+        /* PCF85063 stores local wall-clock (default UTC+8 = +28800s) */
+        int64_t rtc_utc = tm_to_utc_epoch(&rtc_tm) - 28800LL;
+        if (rtc_utc > floor_epoch) {
+            floor_epoch = rtc_utc;
+        }
+    }
+    time_t cur = time(NULL);
+    if (floor_epoch > 1700000000LL && (int64_t)cur < floor_epoch) {
+        struct timeval tv = {
+            .tv_sec = (time_t)floor_epoch,
+            .tv_usec = 0,
+        };
+        settimeofday(&tv, NULL);
+        ESP_LOGI(TAG, "Seeded system clock for TLS (epoch=%lld)", (long long)floor_epoch);
+    }
+}
+
 esp_err_t board_rtc_set_unix(int64_t epoch_sec, int tz_offset_sec)
 {
+    if (epoch_sec > 1700000000LL && (int64_t)time(NULL) < 1700000000LL) {
+        struct timeval tv = { .tv_sec = (time_t)epoch_sec, .tv_usec = 0 };
+        settimeofday(&tv, NULL);
+    }
     if (!s_rtc_dev) return ESP_ERR_INVALID_STATE;
     time_t local_ts = (time_t)(epoch_sec + tz_offset_sec);
     struct tm t = {0};
@@ -207,33 +297,50 @@ static void alarm_save_nvs(bool en, uint8_t hr, uint8_t mn)
     }
 }
 
-/* ---------- ES8311 Synthesized Chime Speaker ---------- */
+/* ---------- 24kHz Full-Duplex ES8311 Speaker + ES7210 Dual-Mic Audio ---------- */
 
-static void ensure_speaker_open(void)
+static bool ensure_audio_bus_locked(bool need_mic)
 {
-    if (s_spk_dev) return;
-    s_spk_dev = bsp_audio_codec_speaker_init();
-    if (!s_spk_dev) {
-        ESP_LOGW(TAG, "Speaker init returned NULL");
-        return;
+    if (!s_audio_bus_inited) {
+        i2s_std_config_t i2s_24k_stereo = {
+            .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(BOARD_AUDIO_SR_HZ),
+            .slot_cfg = I2S_STD_PHILIP_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+            .gpio_cfg = {
+                .mclk = BSP_I2S_MCLK,
+                .bclk = BSP_I2S_SCLK,
+                .ws = BSP_I2S_LCLK,
+                .dout = BSP_I2S_DOUT,
+                .din = BSP_I2S_DSIN,
+                .invert_flags = {
+                    .mclk_inv = false,
+                    .bclk_inv = false,
+                    .ws_inv = false,
+                },
+            },
+        };
+        if (bsp_audio_init(&i2s_24k_stereo) == ESP_OK) {
+            s_audio_bus_inited = true;
+        } else {
+            ESP_LOGW(TAG, "bsp_audio_init(24kHz stereo) failed");
+            return false;
+        }
     }
-    esp_codec_dev_sample_info_t fs = {
-        .bits_per_sample = 16,
-        .channel = 2,
-        .sample_rate = 16000,
-    };
-    esp_codec_dev_open(s_spk_dev, &fs);
-    esp_codec_dev_set_out_vol(s_spk_dev, 75);
+    if (!s_spk_dev) {
+        s_spk_dev = bsp_audio_codec_speaker_init();
+    }
+    if (need_mic && !s_mic_dev) {
+        s_mic_dev = bsp_audio_codec_microphone_init();
+    }
+    return s_spk_dev != NULL && (!need_mic || s_mic_dev != NULL);
 }
 
-static void play_tone(float freq_hz, int duration_ms)
+static void play_tone_locked(float freq_hz, int duration_ms)
 {
-    ensure_speaker_open();
     if (!s_spk_dev) return;
 
-    const int sr = 16000;
+    const int sr = BOARD_AUDIO_SR_HZ;
     const int total_samples = (sr * duration_ms) / 1000;
-    int16_t buf[256 * 2]; // 256 stereo frames
+    int16_t buf[256 * 2]; /* 256 stereo frames */
     int idx = 0;
 
     while (idx < total_samples) {
@@ -242,8 +349,8 @@ static void play_tone(float freq_hz, int duration_ms)
         for (int i = 0; i < chunk; i++) {
             int n = idx + i;
             float env = 1.0f;
-            if (n < 160) env = (float)n / 160.0f;
-            else if (n > total_samples - 320) env = (float)(total_samples - n) / 320.0f;
+            if (n < 240) env = (float)n / 240.0f;
+            else if (n > total_samples - 480) env = (float)(total_samples - n) / 480.0f;
             if (env < 0.0f) env = 0.0f;
             float s = sinf(2.0f * 3.14159265f * freq_hz * ((float)n / (float)sr));
             int16_t sample = (int16_t)(s * env * 12000.0f);
@@ -257,10 +364,127 @@ static void play_tone(float freq_hz, int duration_ms)
 
 static void play_chime_phrase(void)
 {
-    play_tone(523.25f, 120); // C5
-    play_tone(659.25f, 120); // E5
-    play_tone(783.99f, 140); // G5
-    play_tone(1046.5f, 220); // C6
+    if (!s_audio_mux) return;
+    if (xSemaphoreTake(s_audio_mux, pdMS_TO_TICKS(1000)) != pdTRUE) return;
+    if (ensure_audio_bus_locked(false)) {
+        esp_codec_dev_sample_info_t fs = {
+            .bits_per_sample = 16,
+            .channel = 2,
+            .sample_rate = BOARD_AUDIO_SR_HZ,
+        };
+        if (esp_codec_dev_open(s_spk_dev, &fs) == ESP_CODEC_DEV_OK) {
+            esp_codec_dev_set_out_vol(s_spk_dev, 75);
+            play_tone_locked(523.25f, 120); /* C5 */
+            play_tone_locked(659.25f, 120); /* E5 */
+            play_tone_locked(783.99f, 140); /* G5 */
+            play_tone_locked(1046.5f, 220); /* C6 */
+            esp_codec_dev_close(s_spk_dev); /* Close cleanly so zero idle audio power runs */
+        }
+    }
+    xSemaphoreGive(s_audio_mux);
+}
+
+esp_err_t board_audio_run_diagnostic(board_audio_diag_t *out_diag)
+{
+    board_audio_diag_t diag = {
+        .speaker_ok = false,
+        .mic_ok = false,
+        .sample_rate_hz = BOARD_AUDIO_SR_HZ,
+        .frames_transferred = 0,
+        .mic1_peak = 0,
+        .mic2_peak = 0,
+        .mic_rms = 0,
+        .elapsed_ms = 0,
+    };
+    if (out_diag) *out_diag = diag;
+    if (!s_audio_mux) return ESP_ERR_INVALID_STATE;
+    if (xSemaphoreTake(s_audio_mux, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    int64_t t0_us = esp_timer_get_time();
+    if (!ensure_audio_bus_locked(true)) {
+        xSemaphoreGive(s_audio_mux);
+        return ESP_FAIL;
+    }
+
+    esp_codec_dev_sample_info_t fs = {
+        .bits_per_sample = 16,
+        .channel = 2,
+        .sample_rate = BOARD_AUDIO_SR_HZ,
+    };
+    bool spk_open = (esp_codec_dev_open(s_spk_dev, &fs) == ESP_CODEC_DEV_OK);
+    bool mic_open = spk_open && (esp_codec_dev_open(s_mic_dev, &fs) == ESP_CODEC_DEV_OK);
+    if (!spk_open || !mic_open) {
+        if (mic_open) esp_codec_dev_close(s_mic_dev);
+        if (spk_open) esp_codec_dev_close(s_spk_dev);
+        xSemaphoreGive(s_audio_mux);
+        return ESP_FAIL;
+    }
+
+    esp_codec_dev_set_out_vol(s_spk_dev, 78);
+    esp_codec_dev_set_in_gain(s_mic_dev, 24.0f);
+
+    /* 60 x 20ms frames (1.2s, 28,800 stereo samples) full-duplex loopback/level check */
+    int16_t tx_buf[BOARD_AUDIO_CHUNK * 2];
+    int16_t rx_buf[BOARD_AUDIO_CHUNK * 2];
+    const size_t frame_bytes = sizeof(tx_buf);
+    const int total_chunks = 60;
+    uint64_t sum_sq = 0;
+    uint32_t total_samples = 0;
+    bool io_ok = true;
+
+    for (int c = 0; c < total_chunks; c++) {
+        float freq = (c < 30) ? 659.25f : 880.0f;
+        for (int i = 0; i < BOARD_AUDIO_CHUNK; i++) {
+            int sample_idx = c * BOARD_AUDIO_CHUNK + i;
+            float env = 1.0f;
+            if (i < 48) env = (float)i / 48.0f;
+            else if (i > BOARD_AUDIO_CHUNK - 48) env = (float)(BOARD_AUDIO_CHUNK - i) / 48.0f;
+            float s = sinf(2.0f * 3.14159265f * freq * ((float)sample_idx / (float)BOARD_AUDIO_SR_HZ));
+            int16_t v = (int16_t)(s * env * 9000.0f);
+            tx_buf[i * 2] = v;
+            tx_buf[i * 2 + 1] = v;
+        }
+        if (esp_codec_dev_write(s_spk_dev, tx_buf, (int)frame_bytes) != ESP_CODEC_DEV_OK) {
+            io_ok = false;
+            break;
+        }
+        memset(rx_buf, 0, frame_bytes);
+        if (esp_codec_dev_read(s_mic_dev, rx_buf, (int)frame_bytes) != ESP_CODEC_DEV_OK) {
+            io_ok = false;
+            break;
+        }
+        for (int i = 0; i < BOARD_AUDIO_CHUNK; i++) {
+            int32_t m1 = rx_buf[i * 2];
+            int32_t m2 = rx_buf[i * 2 + 1];
+            int32_t a1 = m1 < 0 ? -m1 : m1;
+            int32_t a2 = m2 < 0 ? -m2 : m2;
+            if (a1 > diag.mic1_peak) diag.mic1_peak = (int16_t)(a1 > 32767 ? 32767 : a1);
+            if (a2 > diag.mic2_peak) diag.mic2_peak = (int16_t)(a2 > 32767 ? 32767 : a2);
+            sum_sq += (uint64_t)(m1 * m1);
+            total_samples++;
+        }
+        diag.frames_transferred += BOARD_AUDIO_CHUNK;
+    }
+
+    esp_codec_dev_close(s_mic_dev);
+    esp_codec_dev_close(s_spk_dev);
+    xSemaphoreGive(s_audio_mux);
+
+    diag.speaker_ok = io_ok;
+    diag.mic_ok = io_ok && (total_samples > 0);
+    if (total_samples > 0) {
+        diag.mic_rms = (uint16_t)sqrtf((float)sum_sq / (float)total_samples);
+    }
+    diag.elapsed_ms = (uint32_t)((esp_timer_get_time() - t0_us) / 1000LL);
+    if (out_diag) *out_diag = diag;
+
+    ESP_LOGI(TAG, "Audio 24kHz duplex diag: ok=%d samples=%lu mic1_peak=%d mic2_peak=%d rms=%u (%lums)",
+             io_ok ? 1 : 0, (unsigned long)diag.frames_transferred,
+             (int)diag.mic1_peak, (int)diag.mic2_peak, (unsigned)diag.mic_rms,
+             (unsigned long)diag.elapsed_ms);
+    return io_ok ? ESP_OK : ESP_FAIL;
 }
 
 static void board_hw_task(void *arg)
@@ -395,6 +619,10 @@ static void pwr_key_task(void *arg)
 
 esp_err_t board_hw_init(void)
 {
+    if (!s_audio_mux) {
+        s_audio_mux = xSemaphoreCreateMutex();
+        if (!s_audio_mux) return ESP_ERR_NO_MEM;
+    }
     i2c_master_bus_handle_t bus = bsp_i2c_get_handle();
     if (!bus) {
         ESP_LOGE(TAG, "Failed to get BSP I2C handle");
@@ -442,6 +670,7 @@ esp_err_t board_hw_init(void)
     }
 
     alarm_load_nvs();
+    seed_system_clock_for_tls();
     xTaskCreate(board_hw_task, "board_hw", 4096, NULL, 3, NULL);
     return ESP_OK;
 }

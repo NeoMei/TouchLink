@@ -1,5 +1,7 @@
 #include "wifi_mgr.h"
 #include "board_hw.h"
+#include "cmd_engine.h"
+#include "tl_core.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,6 +30,8 @@ static const char *TAG = "wifi_mgr";
 #define WIFI_SAVED_VERSION      1U
 #define WIFI_SCAN_RAW_MAX       32
 #define CONNECT_TIMEOUT_US      (12LL * 1000000LL)
+#define DHCP_GRACE_US           (18LL * 1000000LL)
+#define AP_FAIL_COOLDOWN_US     (30LL * 1000000LL)
 #define MANUAL_AUTH_PAUSE_US    (20LL * 1000000LL)
 
 #define DEFAULT_SRV_URL         "wss://touchlink.quukk.com/ws/v1/device"
@@ -107,6 +111,7 @@ static char s_pending_pass[65] = "";
 static bool s_pending_from_manual = false;
 static uint8_t s_manual_retry_left = 0;
 static int64_t s_connect_started_us = 0;
+static int64_t s_associated_at_us = 0;
 static int s_expect_disconnect_cnt = 0;
 
 /* Smart auto-connect state */
@@ -114,6 +119,7 @@ static bool s_auto_connect = true;
 static bool s_auto_scan_requested = false;
 static bool s_auto_connect_after_scan = false;
 static int64_t s_auto_pause_until_us = 0;
+static int64_t s_retry_after_us[WIFI_MGR_MAX_SAVED_APS] = {0};
 static auto_candidate_t s_auto_cands[WIFI_MGR_MAX_SAVED_APS];
 static size_t s_auto_cand_count = 0;
 static size_t s_auto_cand_idx = 0;
@@ -175,6 +181,7 @@ static bool upsert_saved_locked(const char *ssid, const char *pass)
     if (idx >= 0) {
         snprintf(s_saved_store.entries[idx].pass, sizeof(s_saved_store.entries[idx].pass), "%s", p);
         s_saved_store.entries[idx].last_used = s_saved_store.seq;
+        s_retry_after_us[idx] = 0;
     } else {
         uint16_t dst = s_saved_store.count;
         if (dst >= WIFI_MGR_MAX_SAVED_APS) {
@@ -191,6 +198,7 @@ static bool upsert_saved_locked(const char *ssid, const char *pass)
         snprintf(s_saved_store.entries[dst].ssid, sizeof(s_saved_store.entries[dst].ssid), "%s", ssid);
         snprintf(s_saved_store.entries[dst].pass, sizeof(s_saved_store.entries[dst].pass), "%s", p);
         s_saved_store.entries[dst].last_used = s_saved_store.seq;
+        s_retry_after_us[dst] = 0;
     }
 
     s_status.saved_count = (uint8_t)s_saved_store.count;
@@ -204,9 +212,11 @@ static bool remove_saved_locked(const char *ssid)
     if (idx < 0) return false;
     for (uint16_t i = (uint16_t)idx; i + 1 < s_saved_store.count; i++) {
         s_saved_store.entries[i] = s_saved_store.entries[i + 1];
+        s_retry_after_us[i] = s_retry_after_us[i + 1];
     }
     s_saved_store.count--;
     memset(&s_saved_store.entries[s_saved_store.count], 0, sizeof(wifi_saved_record_t));
+    s_retry_after_us[s_saved_store.count] = 0;
     s_status.saved_count = (uint8_t)s_saved_store.count;
     s_saved_ui_seq++;
     return true;
@@ -427,6 +437,8 @@ static void apply_sta_config_and_connect(const char *ssid, const char *pass)
     snprintf((char *)cfg.sta.ssid, sizeof(cfg.sta.ssid), "%s", ssid);
     snprintf((char *)cfg.sta.password, sizeof(cfg.sta.password), "%s", pass ? pass : "");
     cfg.sta.threshold.authmode = (pass && pass[0] != '\0') ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
+    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     cfg.sta.pmf_cfg.capable = true;
     cfg.sta.pmf_cfg.required = false;
 
@@ -448,7 +460,10 @@ static void apply_sta_config_and_connect(const char *ssid, const char *pass)
     snprintf(s_status.ssid, sizeof(s_status.ssid), "%s", ssid);
     s_status.ip[0] = '\0';
     s_status.rssi = 0;
+    s_status.channel = 0;
+    s_status.dhcp_waiting = false;
     s_connect_started_us = esp_timer_get_time();
+    s_associated_at_us = 0;
     unlock_state();
 
     if (was_scanning) {
@@ -483,23 +498,6 @@ static int cmp_scan_ap(const void *a, const void *b)
         return (pb->rssi > pa->rssi) ? 1 : -1;
     }
     return strcmp(pa->ssid, pb->ssid);
-}
-
-/* Sort auto-connect candidates: stronger RSSI wins, tie-break within 6dB by most recently used */
-static int cmp_auto_cand(const void *a, const void *b)
-{
-    const auto_candidate_t *ca = (const auto_candidate_t *)a;
-    const auto_candidate_t *cb = (const auto_candidate_t *)b;
-    int diff = (int)ca->rssi - (int)cb->rssi;
-    if (diff >= -6 && diff <= 6) {
-        if (ca->last_used != cb->last_used) {
-            return (cb->last_used > ca->last_used) ? 1 : -1;
-        }
-    }
-    if (ca->rssi != cb->rssi) {
-        return (cb->rssi > ca->rssi) ? 1 : -1;
-    }
-    return strcmp(ca->ssid, cb->ssid);
 }
 
 static void wifi_reconnect_worker(void *arg)
@@ -553,19 +551,36 @@ static void wifi_reconnect_worker(void *arg)
             if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
                 lock_state();
                 s_status.rssi = ap.rssi;
+                s_status.channel = ap.primary;
                 unlock_state();
             }
             continue;
         }
 
-        /* 2. Connecting timeout guard (never get stuck forever in CONNECTING) */
+        /* 2. Connecting timeout guard with dedicated DHCP grace window after 802.11 association */
         if (is_connecting) {
-            if (conn_elapsed_us > CONNECT_TIMEOUT_US) {
-                ESP_LOGW(TAG, "Wi-Fi connect timeout for '%s', cancelling...", s_status.ssid);
+            bool waiting_dhcp = false;
+            int64_t assoc_us = 0;
+            lock_state();
+            assoc_us = s_associated_at_us;
+            waiting_dhcp = tl_wifi_waiting_for_dhcp(now, assoc_us, DHCP_GRACE_US);
+            unlock_state();
+
+            bool assoc_timed_out = (assoc_us <= 0 && conn_elapsed_us > CONNECT_TIMEOUT_US);
+            bool dhcp_timed_out = (assoc_us > 0 && !waiting_dhcp);
+            if (assoc_timed_out || dhcp_timed_out) {
+                ESP_LOGW(TAG, "Wi-Fi %s timeout for '%s', cooling down & switching...",
+                         dhcp_timed_out ? "DHCP" : "connect", s_status.ssid);
                 lock_state();
                 s_expect_disconnect_cnt++;
                 s_status.state = WIFI_MGR_DISCONNECTED;
+                s_status.dhcp_waiting = false;
                 s_connect_started_us = 0;
+                s_associated_at_us = 0;
+                int sidx = find_saved_idx_locked(s_pending_ssid);
+                if (sidx >= 0 && !s_pending_from_manual) {
+                    s_retry_after_us[sidx] = now + AP_FAIL_COOLDOWN_US;
+                }
                 if (s_pending_from_manual) {
                     s_pending_from_manual = false;
                     s_manual_retry_left = 0;
@@ -628,6 +643,12 @@ static void wifi_reconnect_worker(void *arg)
             ESP_LOGI(TAG, "Connecting Wi-Fi: %s", target_ssid);
             apply_sta_config_and_connect(target_ssid, target_pass);
         } else if (do_auto_scan) {
+            /* Protect single 2.4GHz antenna: never start an all-channel scan while BLE HID
+             * gestures (touch_stream / swipe / pinch / text) are actively running! */
+            if (cmd_engine_is_busy()) {
+                next_scan_at_us = esp_timer_get_time() + 500000LL;
+                continue;
+            }
             ESP_LOGI(TAG, "Auto-scanning for %u saved Wi-Fi network(s)...", (unsigned)s_saved_store.count);
             esp_err_t rc = start_scan_internal(true, false);
             if (rc == ESP_OK) {
@@ -652,6 +673,29 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         }
         unlock_state();
         notify_worker();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        lock_state();
+        s_associated_at_us = esp_timer_get_time();
+        s_status.dhcp_waiting = true;
+        unlock_state();
+        ESP_LOGI(TAG, "802.11 associated with '%s', awaiting DHCP...", s_pending_ssid);
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP) {
+        bool wake = false;
+        lock_state();
+        s_associated_at_us = 0;
+        s_status.dhcp_waiting = false;
+        if (s_status.state == WIFI_MGR_CONNECTED) {
+            s_status.state = WIFI_MGR_DISCONNECTED;
+            s_status.ip[0] = '\0';
+            s_status.disconnect_count++;
+            if (s_auto_connect && s_saved_store.count > 0) {
+                s_auto_scan_requested = true;
+                wake = true;
+            }
+        }
+        unlock_state();
+        ESP_LOGW(TAG, "Wi-Fi lost DHCP IP lease");
+        if (wake) notify_worker();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *ev = (wifi_event_sta_disconnected_t *)data;
         uint8_t reason = ev ? ev->reason : 0;
@@ -679,10 +723,15 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
 
         bool was_connected = (s_status.state == WIFI_MGR_CONNECTED);
         bool auth_err = is_auth_fail_reason(reason);
+        int64_t now_disc = esp_timer_get_time();
         s_status.state = WIFI_MGR_DISCONNECTED;
         s_status.ip[0] = '\0';
         s_status.rssi = 0;
+        s_status.channel = 0;
+        s_status.dhcp_waiting = false;
+        s_status.disconnect_count++;
         s_connect_started_us = 0;
+        s_associated_at_us = 0;
 
         if (auth_err && s_pending_ssid[0] != '\0') {
             s_status.auth_failed = true;
@@ -703,24 +752,31 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
                 /* Wrong password: stop retrying immediately and pause auto-switch briefly so user sees error */
                 s_manual_retry_left = 0;
                 s_pending_from_manual = false;
-                s_auto_pause_until_us = esp_timer_get_time() + MANUAL_AUTH_PAUSE_US;
+                s_auto_pause_until_us = now_disc + MANUAL_AUTH_PAUSE_US;
             } else if (s_manual_retry_left > 0) {
                 wake = true;
             } else {
                 s_pending_from_manual = false;
                 if (s_auto_connect && s_saved_store.count > 0) {
-                    s_auto_pause_until_us = esp_timer_get_time() + (8LL * 1000000LL);
+                    s_auto_pause_until_us = now_disc + (8LL * 1000000LL);
                 }
             }
         } else {
-            /* Auto-connect candidate failure: advance to next saved AP */
+            /* Auto-connect candidate failure: cool down failed profile and advance to next saved AP */
             if (s_quick_retry_left == 0 && s_quick_retry_ssid[0] != '\0') {
-                /* Quick retry failed; trigger full scan for other available saved APs */
+                int sidx = find_saved_idx_locked(s_quick_retry_ssid);
+                if (sidx >= 0) {
+                    s_retry_after_us[sidx] = now_disc + AP_FAIL_COOLDOWN_US;
+                }
                 s_quick_retry_ssid[0] = '\0';
                 s_auto_scan_requested = true;
                 wake = true;
             } else if (s_auto_cand_idx < s_auto_cand_count) {
                 if (auth_err || s_cur_cand_attempts >= 2) {
+                    int sidx = find_saved_idx_locked(s_auto_cands[s_auto_cand_idx].ssid);
+                    if (sidx >= 0) {
+                        s_retry_after_us[sidx] = now_disc + AP_FAIL_COOLDOWN_US;
+                    }
                     s_auto_cand_idx++;
                     s_cur_cand_attempts = 0;
                 }
@@ -805,18 +861,31 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             s_auto_cand_count = 0;
             s_auto_cand_idx = 0;
             s_cur_cand_attempts = 0;
-            for (size_t i = 0; i < unique_cnt && s_auto_cand_count < WIFI_MGR_MAX_SAVED_APS; i++) {
-                if (!unique[i].saved) continue;
-                int sidx = find_saved_idx_locked(unique[i].ssid);
-                if (sidx < 0) continue;
-                auto_candidate_t *c = &s_auto_cands[s_auto_cand_count++];
-                snprintf(c->ssid, sizeof(c->ssid), "%s", s_saved_store.entries[sidx].ssid);
-                snprintf(c->pass, sizeof(c->pass), "%s", s_saved_store.entries[sidx].pass);
-                c->rssi = unique[i].rssi;
-                c->last_used = s_saved_store.entries[sidx].last_used;
+
+            tl_wifi_candidate_t pool[WIFI_MGR_MAX_SAVED_APS];
+            size_t pool_cnt = s_saved_store.count < WIFI_MGR_MAX_SAVED_APS ? s_saved_store.count : WIFI_MGR_MAX_SAVED_APS;
+            for (size_t sidx = 0; sidx < pool_cnt; sidx++) {
+                pool[sidx].rssi = -127;
+                pool[sidx].last_used = s_saved_store.entries[sidx].last_used;
+                pool[sidx].retry_after_us = s_retry_after_us[sidx];
+                for (size_t u = 0; u < unique_cnt; u++) {
+                    if (strcmp(unique[u].ssid, s_saved_store.entries[sidx].ssid) == 0) {
+                        pool[sidx].rssi = unique[u].rssi;
+                        break;
+                    }
+                }
             }
-            if (s_auto_cand_count > 1) {
-                qsort(s_auto_cands, s_auto_cand_count, sizeof(auto_candidate_t), cmp_auto_cand);
+
+            /* Iteratively pick eligible saved candidates in priority order (skipping cooling-down APs) */
+            for (size_t step = 0; step < pool_cnt; step++) {
+                int best = tl_wifi_select_candidate(pool, pool_cnt, now);
+                if (best < 0) break;
+                auto_candidate_t *c = &s_auto_cands[s_auto_cand_count++];
+                snprintf(c->ssid, sizeof(c->ssid), "%s", s_saved_store.entries[best].ssid);
+                snprintf(c->pass, sizeof(c->pass), "%s", s_saved_store.entries[best].pass);
+                c->rssi = pool[best].rssi;
+                c->last_used = pool[best].last_used;
+                pool[best].rssi = -127; /* mark consumed */
             }
             found_cands = s_auto_cand_count;
             if (s_auto_cand_count > 0) {
@@ -835,8 +904,10 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         wifi_ap_record_t ap = {0};
         int8_t rssi = 0;
+        uint8_t channel = 0;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
             rssi = ap.rssi;
+            channel = ap.primary;
         }
 
         bool should_persist = false;
@@ -844,10 +915,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         s_status.state = WIFI_MGR_CONNECTED;
         snprintf(s_status.ip, sizeof(s_status.ip), IPSTR, IP2STR(&ev->ip_info.ip));
         s_status.rssi = rssi;
+        s_status.channel = channel;
+        s_status.dhcp_waiting = false;
         s_status.auth_failed = false;
         s_status.last_fail_ssid[0] = '\0';
         s_status.last_fail_reason = 0;
         s_connect_started_us = 0;
+        s_associated_at_us = 0;
         s_pending_from_manual = false;
         s_manual_retry_left = 0;
         s_quick_retry_left = 0;
@@ -899,6 +973,7 @@ esp_err_t wifi_mgr_init(void)
 
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_LOST_IP, &wifi_event_handler, NULL));
 
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
@@ -1062,6 +1137,51 @@ esp_err_t wifi_mgr_connect_saved(const char *ssid)
     return ESP_OK;
 }
 
+esp_err_t wifi_mgr_cycle_next(void)
+{
+    if (!s_wifi_started) return ESP_ERR_INVALID_STATE;
+    bool need_disc = false;
+    lock_state();
+    if (s_saved_store.count == 0) {
+        unlock_state();
+        return ESP_ERR_NOT_FOUND;
+    }
+    const char *cur = s_status.ssid[0] ? s_status.ssid : s_pending_ssid;
+    int sidx = find_saved_idx_locked(cur);
+    if (sidx >= 0 && s_saved_store.count > 1) {
+        s_retry_after_us[sidx] = esp_timer_get_time() + AP_FAIL_COOLDOWN_US;
+    }
+    if (s_status.state != WIFI_MGR_DISCONNECTED) {
+        need_disc = true;
+        s_expect_disconnect_cnt++;
+        s_status.state = WIFI_MGR_DISCONNECTED;
+        s_status.ip[0] = '\0';
+        s_status.rssi = 0;
+        s_status.channel = 0;
+        s_status.dhcp_waiting = false;
+    }
+    s_connect_started_us = 0;
+    s_associated_at_us = 0;
+    s_pending_from_manual = false;
+    s_manual_retry_left = 0;
+    s_quick_retry_left = 0;
+    s_quick_retry_ssid[0] = '\0';
+    s_auto_cand_count = 0;
+    s_auto_cand_idx = 0;
+    s_auto_pause_until_us = 0;
+    s_auto_connect = true;
+    s_status.auto_connect = true;
+    s_auto_scan_requested = true;
+    unlock_state();
+
+    if (need_disc) {
+        esp_wifi_disconnect();
+        vTaskDelay(pdMS_TO_TICKS(80));
+    }
+    notify_worker();
+    return ESP_OK;
+}
+
 esp_err_t wifi_mgr_forget_ssid(const char *ssid)
 {
     if (!ssid || !ssid[0]) return ESP_ERR_INVALID_ARG;
@@ -1119,6 +1239,7 @@ esp_err_t wifi_mgr_forget(void)
     bool need_disconnect = false;
     lock_state();
     memset(&s_saved_store, 0, sizeof(s_saved_store));
+    memset(s_retry_after_us, 0, sizeof(s_retry_after_us));
     s_saved_store.magic = WIFI_SAVED_MAGIC;
     s_saved_store.version = WIFI_SAVED_VERSION;
     s_saved_ui_seq++;

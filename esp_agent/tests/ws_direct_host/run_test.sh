@@ -34,6 +34,7 @@ clang -g -O1 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-format -
     "$SCRIPT_DIR/test_ws_direct.c" \
     "$SCRIPT_DIR/test_stubs.c" \
     "$SCRIPT_DIR/shims/host_shims.c" \
+    "$ESP_AGENT_DIR/main/tl_core.c" \
     "$ESP_AGENT_DIR/main/ws_direct.c" \
     "$WS_CLIENT_DIR/esp_websocket_client.c" \
     "$IDF_PATH/components/tcp_transport/transport.c" \

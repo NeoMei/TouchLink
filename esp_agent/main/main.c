@@ -1,6 +1,8 @@
 #include "ble_agent.h"
 #include "board_hw.h"
 #include "cmd_engine.h"
+#include "screen_mirror.h"
+#include "tl_core.h"
 #include "ui_app.h"
 #include "wifi_mgr.h"
 #include "ws_direct.h"
@@ -212,11 +214,92 @@ static void handle_serial_json_line(const char *line)
     cJSON_Delete(root);
 }
 
+static void handle_serial_text_cmd(const char *raw_line)
+{
+    while (*raw_line == ' ' || *raw_line == '\t') raw_line++;
+    const char *sub = NULL;
+    if (strncmp(raw_line, "tl ", 3) == 0) {
+        sub = raw_line + 3;
+    } else if (strncmp(raw_line, "live ", 5) == 0) {
+        sub = raw_line + 5;
+    } else if (strcmp(raw_line, "stop") == 0) {
+        sub = "stop";
+    }
+    if (!sub) return;
+    while (*sub == ' ' || *sub == '\t') sub++;
+
+    if (strcmp(sub, "mirror-on") == 0) {
+        screen_mirror_enable(true);
+    } else if (strcmp(sub, "mirror-off") == 0) {
+        screen_mirror_enable(false);
+    } else if (strcmp(sub, "mirror-key") == 0) {
+        screen_mirror_request_keyframe();
+    } else if (strcmp(sub, "mirror-status") == 0) {
+        screen_mirror_log_status();
+    } else if (strcmp(sub, "screenshot") == 0) {
+        screen_mirror_capture_screenshot();
+    } else if (strcmp(sub, "stop") == 0) {
+        cmd_engine_emergency_stop();
+    } else if (strcmp(sub, "wifi-next") == 0) {
+        esp_err_t rc = wifi_mgr_cycle_next();
+        ESP_LOGI(TAG, "wifi-next -> %s", esp_err_to_name(rc));
+    } else if (strcmp(sub, "audio-test") == 0) {
+        board_audio_diag_t diag = {0};
+        esp_err_t rc = board_audio_run_diagnostic(&diag);
+        printf("TL_AUDIO_DIAG:{\"ok\":%s,\"sr\":%lu,\"samples\":%lu,\"mic1_peak\":%d,\"mic2_peak\":%d,\"rms\":%u,\"ms\":%lu}\n",
+               rc == ESP_OK ? "true" : "false",
+               (unsigned long)diag.sample_rate_hz,
+               (unsigned long)diag.frames_transferred,
+               (int)diag.mic1_peak,
+               (int)diag.mic2_peak,
+               (unsigned)diag.mic_rms,
+               (unsigned long)diag.elapsed_ms);
+        fflush(stdout);
+    } else if (strcmp(sub, "status") == 0 || strcmp(sub, "diagnostics") == 0) {
+        wifi_mgr_status_t ws = wifi_mgr_get_status();
+        board_battery_t bat = board_get_battery();
+        cmd_engine_stats_t cs = {0};
+        ws_direct_stats_t ds = {0};
+        screen_mirror_stats_t ms = {0};
+        cmd_engine_get_stats(&cs);
+        ws_direct_get_stats(&ds);
+        screen_mirror_get_stats(&ms);
+        ESP_LOGI(TAG,
+                 "ble=%d touch=%d ws_mode=%d wifi_st=%d ssid='%s' ip=%s ch=%u rssi=%d disc=%lu bat=%d%%(%dmV)",
+                 (int)ble_agent_get_state(),
+                 ble_agent_is_touch_ready() ? 1 : 0,
+                 (int)ws_direct_get_mode(),
+                 (int)ws.state,
+                 ws.ssid,
+                 ws.ip,
+                 (unsigned)ws.channel,
+                 (int)ws.rssi,
+                 (unsigned long)ws.disconnect_count,
+                 bat.percent,
+                 bat.voltage_mv);
+        ESP_LOGI(TAG,
+                 "heap_dma=%uB(largest=%uB) min_int=%uB psram=%uKB | cmd_ok=%lu err=%lu abort=%lu max_us=%lu | ws_rx=%lu parse_err=%lu oversize=%lu | mirror=%d",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA),
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024U),
+                 (unsigned long)cs.executed_ok,
+                 (unsigned long)cs.executed_err,
+                 (unsigned long)cs.aborted_count,
+                 (unsigned long)cs.max_exec_us,
+                 (unsigned long)ds.rx_frames,
+                 (unsigned long)ds.rx_parse_errors,
+                 (unsigned long)ds.rx_oversize_drops,
+                 ms.active ? 1 : 0);
+    }
+}
+
 static void serial_cli_task(void *arg)
 {
     (void)arg;
     char buf[256];
     size_t pos = 0;
+    bool discard = false;
     while (1) {
         int ch = fgetc(stdin);
         if (ch == EOF) {
@@ -225,15 +308,20 @@ static void serial_cli_task(void *arg)
             continue;
         }
         if (ch == '\r' || ch == '\n') {
-            if (pos > 0) {
+            if (!discard && pos > 0) {
                 buf[pos] = '\0';
                 if (buf[0] == '{') {
                     handle_serial_json_line(buf);
+                } else {
+                    handle_serial_text_cmd(buf);
                 }
-                pos = 0;
             }
-        } else if (pos + 1 < sizeof(buf)) {
+            pos = 0;
+            discard = false;
+        } else if (!discard && pos + 1 < sizeof(buf)) {
             buf[pos++] = (char)ch;
+        } else {
+            discard = true;
         }
     }
 }
@@ -249,7 +337,7 @@ static lv_display_t *start_fast_display(lv_indev_t **out_indev)
 {
     lvgl_port_cfg_t lvgl_cfg = ESP_LVGL_PORT_INIT_CONFIG();
     lvgl_cfg.task_priority = 5;
-    lvgl_cfg.task_stack = 6144;
+    lvgl_cfg.task_stack = 10240;
     lvgl_cfg.task_affinity = 1;
     lvgl_cfg.task_max_sleep_ms = 500;
     lvgl_cfg.timer_period_ms = 2;
@@ -359,7 +447,8 @@ void app_main(void)
     ESP_ERROR_CHECK(ble_agent_init(on_ble_rx, on_ble_state));
     ESP_ERROR_CHECK(wifi_mgr_init());
     ESP_ERROR_CHECK(ws_direct_init());
-    xTaskCreate(serial_cli_task, "serial_cli", 3072, NULL, 2, NULL);
+    screen_mirror_init();
+    xTaskCreate(serial_cli_task, "serial_cli", 4096, NULL, 2, NULL);
 
     /* Confirm firmware health for OTA rollback safety */
     esp_ota_mark_app_valid_cancel_rollback();

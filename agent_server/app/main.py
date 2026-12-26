@@ -23,6 +23,7 @@ from app.api.v1 import (
     store,
     tasks,
     tenants,
+    voice_live,
     wallet,
     wechat_cs_device_assignment,
     wechat_cs_superbots,
@@ -121,7 +122,7 @@ def create_app(
 
     app = FastAPI(
         title="TouchLink Server · 灵指中枢",
-        version="0.5.5",
+        version="0.5.6",
         description="TouchLink（灵指）多租户混合执行手机 Agent 控制面（L1 Intent + L2 Accessibility + L3 ESP32 BLE HID）",
         docs_url=None if settings.is_prod else "/docs",
         redoc_url=None if settings.is_prod else "/redoc",
@@ -163,6 +164,7 @@ def create_app(
     app.include_router(tasks.router)
     app.include_router(schedules.router)
     app.include_router(skills.router)
+    app.include_router(voice_live.router)
     app.include_router(mcp.router)
     app.include_router(ws_device.router)
 

@@ -1,6 +1,7 @@
 #include "cmd_engine.h"
 #include "ble_agent.h"
 #include "board_hw.h"
+#include "tl_core.h"
 #include "wifi_mgr.h"
 #include "ws_direct.h"
 
@@ -26,8 +27,9 @@
 
 static const char *TAG = "cmd_engine";
 
-#define CMD_QUEUE_DEPTH 16
-#define CMD_MAX_LEN     384
+#define CMD_QUEUE_DEPTH        16
+#define CMD_MAX_LEN            384
+#define CMD_RADIO_GUARD_US     400000LL /* 400ms post-gesture 2.4GHz scan suppression window */
 
 typedef struct {
     char payload[CMD_MAX_LEN];
@@ -39,6 +41,8 @@ typedef struct {
 static QueueHandle_t s_cmd_queue = NULL;
 static volatile uint32_t s_abort_gen = 1;
 static cmd_log_cb_t s_log_cb = NULL;
+static portMUX_TYPE s_stats_mux = portMUX_INITIALIZER_UNLOCKED;
+static cmd_engine_stats_t s_stats = {0};
 
 /* Session-consistent handedness arc direction (+1 or -1) initialized once at boot */
 static float s_session_arc_sign = 1.0f;
@@ -96,11 +100,9 @@ static bool wait_until_us(int64_t target_us, uint32_t gen)
     }
 }
 
-static int clamp_int(int v, int lo, int hi)
+static inline int clamp_int(int v, int lo, int hi)
 {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
+    return tl_clamp_int(v, lo, hi);
 }
 
 /* Smoothly move relative mouse by total (dx, dy) splitting into <=120 steps */
@@ -171,25 +173,19 @@ static int rand_range_int(int min_v, int max_v)
     return min_v + (int)(esp_random() % span);
 }
 
-static uint16_t clamp_abs(int32_t v)
+static inline uint16_t clamp_abs(int32_t v)
 {
-    if (v < 0) return 0;
-    if (v > 32767) return 32767;
-    return (uint16_t)v;
+    return tl_clamp_abs(v);
 }
 
-static uint16_t norm_to_abs(int n)
+static inline uint16_t norm_to_abs(int n)
 {
-    n = clamp_int(n, 0, 1000);
-    return (uint16_t)(((int32_t)n * 32767) / 1000);
+    return tl_norm_to_abs(n);
 }
 
-static float minimum_jerk(float u)
+static inline float minimum_jerk(float u)
 {
-    if (u <= 0.0f) return 0.0f;
-    if (u >= 1.0f) return 1.0f;
-    float u3 = u * u * u;
-    return u3 * (10.0f - 15.0f * u + 6.0f * u * u);
+    return tl_minimum_jerk(u);
 }
 
 static esp_err_t do_touch_tap(int nx, int ny, uint32_t gen)
@@ -604,14 +600,19 @@ static void send_ping_reply(const cJSON *jid, bool send_ble_ack)
 
 static void execute_json(cJSON *root, uint32_t gen, bool send_ble_ack, cmd_exec_result_t *out_res)
 {
-    const cJSON *jid = cJSON_GetObjectItemCaseSensitive(root, "id");
-    const cJSON *jcmd = cJSON_GetObjectItemCaseSensitive(root, "cmd");
-    if (!cJSON_IsString(jcmd) || !jcmd->valuestring) {
+    const cJSON *raw_id = cJSON_GetObjectItemCaseSensitive(root, "id");
+    const cJSON *jid = tl_json_unique_field(root, "id");
+    if (raw_id != NULL && jid == NULL) {
+        if (out_res) { out_res->ok = false; snprintf(out_res->err, sizeof(out_res->err), "dup_id"); }
+        send_simple_ack(NULL, NULL, false, "dup_id", send_ble_ack);
+        return;
+    }
+    const char *cmd = tl_json_unique_string(root, "cmd");
+    if (!cmd) {
         if (out_res) { out_res->ok = false; snprintf(out_res->err, sizeof(out_res->err), "missing_cmd"); }
         send_simple_ack(jid, NULL, false, "missing_cmd", send_ble_ack);
         return;
     }
-    const char *cmd = jcmd->valuestring;
     esp_err_t rc = ESP_OK;
 
     if (strcmp(cmd, "ping") == 0) {
@@ -1010,24 +1011,7 @@ static void execute_shorthand(const char *s, uint32_t gen, bool send_ble_ack, cm
 
 static bool is_stop_command_str(const char *s, size_t len)
 {
-    /* Trim leading whitespace */
-    while (len > 0 && isspace((unsigned char)*s)) { s++; len--; }
-    while (len > 0 && isspace((unsigned char)s[len - 1])) { len--; }
-    if (len == 4 && memcmp(s, "stop", 4) == 0) return true;
-    /* Match JSON {"cmd":"stop"...} without false-triggering on {"cmd":"text","s":"stop"} */
-    if (len >= 12 && s[0] == '{') {
-        char tmp[CMD_MAX_LEN];
-        size_t copy_len = len < sizeof(tmp) - 1 ? len : sizeof(tmp) - 1;
-        memcpy(tmp, s, copy_len);
-        tmp[copy_len] = '\0';
-        const char *p = strstr(tmp, "\"cmd\"");
-        if (p) {
-            p += 5;
-            while (*p && (isspace((unsigned char)*p) || *p == ':')) p++;
-            if (strncmp(p, "\"stop\"", 6) == 0) return true;
-        }
-    }
-    return false;
+    return tl_is_stop_command(s, len);
 }
 
 static void cmd_worker_task(void *arg)
@@ -1037,24 +1021,51 @@ static void cmd_worker_task(void *arg)
     while (1) {
         if (xQueueReceive(s_cmd_queue, &msg, portMAX_DELAY) == pdTRUE) {
             uint32_t my_gen = s_abort_gen;
+            int64_t t0_us = esp_timer_get_time();
+            cmd_exec_result_t tracked_res = { .ok = false, .err = "" };
+            cmd_exec_result_t *res_ptr = msg.out_res ? msg.out_res : &tracked_res;
+
+            portENTER_CRITICAL(&s_stats_mux);
+            s_stats.active = true;
+            s_stats.last_active_us = t0_us;
+            portEXIT_CRITICAL(&s_stats_mux);
+
             const char *p = msg.payload;
             while (*p && isspace((unsigned char)*p)) p++;
             if (*p == '{') {
-                cJSON *root = cJSON_Parse(p);
-                if (root) {
-                    execute_json(root, my_gen, msg.send_ble_ack, msg.out_res);
+                cJSON *root = NULL;
+                tl_json_err_t jerr = tl_json_parse_bounded(p, strlen(p), CMD_MAX_LEN, &root);
+                if (jerr == TL_JSON_OK && root) {
+                    execute_json(root, my_gen, msg.send_ble_ack, res_ptr);
                     cJSON_Delete(root);
                 } else {
                     emit_log("Invalid JSON");
-                    if (msg.out_res) {
-                        msg.out_res->ok = false;
-                        snprintf(msg.out_res->err, sizeof(msg.out_res->err), "bad_json");
-                    }
+                    res_ptr->ok = false;
+                    snprintf(res_ptr->err, sizeof(res_ptr->err), "bad_json");
                     send_simple_ack(NULL, NULL, false, "bad_json", msg.send_ble_ack);
                 }
             } else {
-                execute_shorthand(p, my_gen, msg.send_ble_ack, msg.out_res);
+                execute_shorthand(p, my_gen, msg.send_ble_ack, res_ptr);
             }
+
+            int64_t t1_us = esp_timer_get_time();
+            uint32_t dur_us = (t1_us > t0_us) ? (uint32_t)(t1_us - t0_us) : 0U;
+            bool was_aborted = is_aborted(my_gen);
+            portENTER_CRITICAL(&s_stats_mux);
+            s_stats.active = false;
+            s_stats.last_active_us = t1_us;
+            if (dur_us > s_stats.max_exec_us) {
+                s_stats.max_exec_us = dur_us;
+            }
+            if (was_aborted) {
+                s_stats.aborted_count++;
+            } else if (res_ptr->ok) {
+                s_stats.executed_ok++;
+            } else {
+                s_stats.executed_err++;
+            }
+            portEXIT_CRITICAL(&s_stats_mux);
+
             if (msg.done_sem) {
                 xSemaphoreGive(msg.done_sem);
             }
@@ -1162,6 +1173,31 @@ esp_err_t cmd_engine_exec_sync(const char *cmd_str, size_t len, uint32_t timeout
 uint32_t cmd_engine_get_abort_gen(void)
 {
     return s_abort_gen;
+}
+
+bool cmd_engine_is_busy(void)
+{
+    if (s_cmd_queue && uxQueueMessagesWaiting(s_cmd_queue) > 0) {
+        return true;
+    }
+    int64_t now_us = esp_timer_get_time();
+    bool active;
+    int64_t last_us;
+    portENTER_CRITICAL(&s_stats_mux);
+    active = s_stats.active;
+    last_us = s_stats.last_active_us;
+    portEXIT_CRITICAL(&s_stats_mux);
+
+    if (active) return true;
+    return (last_us > 0 && (now_us - last_us) >= 0 && (now_us - last_us) < CMD_RADIO_GUARD_US);
+}
+
+void cmd_engine_get_stats(cmd_engine_stats_t *out)
+{
+    if (!out) return;
+    portENTER_CRITICAL(&s_stats_mux);
+    *out = s_stats;
+    portEXIT_CRITICAL(&s_stats_mux);
 }
 
 void cmd_engine_emergency_stop(void)
