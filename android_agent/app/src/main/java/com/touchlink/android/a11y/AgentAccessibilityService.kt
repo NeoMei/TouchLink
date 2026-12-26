@@ -1222,6 +1222,12 @@ class AgentAccessibilityService : AccessibilityService() {
                 }
             }
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            // Keep on-screen soft keyboard visible even when ESP32-S3 BLE HID keyboard is paired & connected!
+            runCatching {
+                softKeyboardController.showMode = SHOW_MODE_IGNORE_HARD_KEYBOARD
+            }
+        }
         instance = this
         _connected.value = true
         AgentRuntime.onAccessibilityConnectedChanged(true)

@@ -3811,6 +3811,10 @@ class AgentForegroundService : Service() {
     private val lastAutoGuidedFlowId = AtomicReference<String>("")
     private val hasReportedCleanSinceConnect = AtomicBoolean(false)
     @Volatile
+    private var autoDutyStartedAtMs: Long = 0L
+    @Volatile
+    private var showingPermissionGuidanceBanner: Boolean = false
+    @Volatile
     private var lastAutoMeTabAttemptAtMs: Long = 0L
     @Volatile
     private var lastPrivateChatAutoOcrAtMs: Long = 0L
@@ -4065,8 +4069,16 @@ class AgentForegroundService : Service() {
         }
     }
 
+    private fun isAccessibilityEnabledInSystemSettings(): Boolean {
+        val enabled = runCatching {
+            Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        }.getOrNull().orEmpty()
+        return enabled.contains("$packageName/")
+    }
+
     private fun startAutoDutyWatcher() {
         if (autoDutyLoopJob?.isActive == true) return
+        autoDutyStartedAtMs = System.currentTimeMillis()
         autoDutyLoopJob = scope.launch {
             while (isActive && AgentRuntime.remoteActive.value) {
                 runCatching { autoDutyTick() }
@@ -4078,6 +4090,7 @@ class AgentForegroundService : Service() {
     private fun stopAutoDutyWatcher() {
         autoDutyLoopJob?.cancel()
         autoDutyLoopJob = null
+        showingPermissionGuidanceBanner = false
         pendingPrimaryNotifications.clear()
         floatingBall.clearGuidanceAction()
     }
@@ -4085,6 +4098,14 @@ class AgentForegroundService : Service() {
     private suspend fun autoDutyTick() {
         val svc = AgentAccessibilityService.instance
         if (svc == null) {
+            // Avoid flashing a false "需开启无障碍服务" banner during the first ~4s while Android binds
+            // AgentAccessibilityService if the service is already enabled in Settings.Secure!
+            if (isAccessibilityEnabledInSystemSettings() &&
+                System.currentTimeMillis() - autoDutyStartedAtMs < 4_500L
+            ) {
+                return
+            }
+            showingPermissionGuidanceBanner = true
             floatingBall.updateGuidanceAction(
                 visible = true,
                 label = "去开启",
@@ -4102,15 +4123,37 @@ class AgentForegroundService : Service() {
             return
         }
 
-        if (!WeChatNotificationListenerService.connected.value) {
+        if (!WeChatNotificationListenerService.connected.value &&
+            System.currentTimeMillis() - autoDutyStartedAtMs >= 4_500L
+        ) {
+            showingPermissionGuidanceBanner = true
             floatingBall.updateGuidanceAction(
                 visible = true,
                 label = "去开启",
                 colorHex = "#D97706",
                 onTap = { openSystemPermissionSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
             )
+            val render = overlayCoordinator.onReceptionUpdate(
+                title = "需开启通知读取权限",
+                subtitle = "点「去开启」授权后可捕获后台新消息通知",
+                showBackfillActions = false,
+                liveActive = false,
+                isShow = true,
+            )
+            if (render != null) mainHandler.post { applyOverlayRenderState(render) }
         } else if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
             floatingBall.clearGuidanceAction()
+            if (showingPermissionGuidanceBanner) {
+                showingPermissionGuidanceBanner = false
+                val render = overlayCoordinator.onReceptionUpdate(
+                    title = "灵指 · 自动值守中",
+                    subtitle = "新来信与经理指令均自动识别处理",
+                    showBackfillActions = false,
+                    liveActive = true,
+                    isShow = true,
+                )
+                if (render != null) mainHandler.post { applyOverlayRenderState(render) }
+            }
         }
 
         if (rpcDispatcher.isBusy()) {

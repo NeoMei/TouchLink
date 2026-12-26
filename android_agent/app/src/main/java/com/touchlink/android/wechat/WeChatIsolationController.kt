@@ -2617,7 +2617,12 @@ object WeChatIsolationController {
     private fun hydratePermanentVaultLocked() {
         val loader = permanentVaultLoadHook ?: return
         val vault = runCatching { loader.invoke() }.getOrNull() ?: return
-        engine.hydratePermanentVerificationVault(vault)
+        if (engine.hydratePermanentVerificationVault(vault) && engine.hasPermanentPrimaryProof()) {
+            val wxId = vault.primaryWechatId.trim()
+            if (wxId.isNotEmpty()) {
+                AgentRuntime.setWechatVerification(true, wxId)
+            }
+        }
     }
 
     private fun stopAndClearVerificationLocked(reasonZh: String) {
