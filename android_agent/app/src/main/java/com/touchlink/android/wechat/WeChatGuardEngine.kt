@@ -7376,6 +7376,10 @@ class WeChatGuardEngine(
         verifiedContactSession = session
         verifiedContactsByStableId[session.stableContactId] = session
         verifiedStableContactIdAvailable = true
+        if (windowId > 0) {
+            verifiedPrimaryWindowId = windowId
+        }
+        verifiedPrimaryAtMs = nowMs
         pendingVerificationFlow = null
         pendingVerificationFlowExpired = false
         contactVerificationEpoch++

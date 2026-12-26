@@ -302,4 +302,74 @@ class WeChatPermanentVerificationTest {
         assertNull(engine.findPermanentVerifiedContact(ContactVerificationRole.MANAGER, "DianDianMusic", thirtyDaysLater + 12_000L))
         assertEquals("", persistedJson)
     }
+
+    @Test
+    fun managerVerificationOverTwoMinutesWithColorOsWindowRotationConfirmsPermanently() {
+        val engine = WeChatGuardEngine(WeChatIsolationController.engine.getConfig())
+        engine.startContactVerificationFlow(role = ContactVerificationRole.MANAGER, nowMs = 1_000L)
+
+        // Step 1: Me tab on window 101 at t = 1_000ms
+        val step1 = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("梅雪峰", intArrayOf(220, 140, 620, 200)),
+                OcrLineBlock("微信号：neomei", intArrayOf(220, 220, 720, 270)),
+                OcrLineBlock("服务", intArrayOf(120, 420, 280, 470)),
+            ),
+            input = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowId = 101,
+                nowMs = 1_000L,
+                visibleWindows = soleWeChatWin(101),
+            ),
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals("need_private_chat", step1.step)
+
+        // Step 2: 150s later (>120s meTabProofTtlMs) on rotated ColorOS window 202
+        val step2 = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("点点", intArrayOf(380, 55, 620, 110)),
+                OcrLineBlock("[002]已交还客户「酷客」", intArrayOf(150, 240, 560, 295)),
+                OcrLineBlock("按住 说话", intArrayOf(220, 900, 720, 960)),
+            ),
+            input = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowId = 202,
+                nowMs = 151_000L,
+                visibleWindows = soleWeChatWin(202),
+            ),
+            explicitOneTimeUserConsent = true,
+        )
+        assertEquals("need_contact_profile", step2.step)
+
+        // Step 3: 220s after Step 1 on another rotated ColorOS window 303
+        val step3 = engine.stepContactVerificationFromOcr(
+            ocrBlocks = listOf(
+                OcrLineBlock("点点", intArrayOf(240, 150, 620, 205)),
+                OcrLineBlock("微信号：DianDianMusic", intArrayOf(240, 220, 760, 270)),
+                OcrLineBlock("发消息", intArrayOf(300, 620, 700, 680)),
+            ),
+            input = WindowObservationInput(
+                pkg = WECHAT_PACKAGE,
+                windowId = 303,
+                nowMs = 221_000L,
+                visibleWindows = soleWeChatWin(303),
+            ),
+            explicitOneTimeUserConsent = true,
+        )
+        assertTrue(step3.ok)
+        assertEquals("verified", step3.step)
+
+        // Server ACK 250ms later MUST confirm permanently (never fail with CONTACT_SESSION_EXPIRED)
+        val outcome = engine.confirmServerContactVerificationDetailed(
+            localVerificationId = step3.session!!.verificationId,
+            serverVerificationId = "ctv_mgr_rot_ok",
+            subscriptionId = "sub_perm_1",
+            bindingVersion = 3,
+            nowMs = 221_250L,
+        )
+        assertNotNull(outcome.session)
+        assertEquals("ctv_mgr_rot_ok", outcome.session!!.serverVerificationId)
+        assertNotNull(engine.findPermanentVerifiedContact(ContactVerificationRole.MANAGER, "DianDianMusic", 221_250L + 86_400_000L))
+    }
 }
