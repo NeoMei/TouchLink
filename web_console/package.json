@@ -1,7 +1,7 @@
 {
   "name": "touchlink-web-console",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.5.7",
   "type": "module",
   "scripts": {
     "dev": "vite",
