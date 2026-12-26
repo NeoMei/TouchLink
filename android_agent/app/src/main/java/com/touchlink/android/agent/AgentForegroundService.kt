@@ -2317,6 +2317,7 @@ class AgentForegroundService : Service() {
                     return@launch
                 }
 
+                var matchedPermanentCustomerTitle = ""
                 val detectedChatForBackfill = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(blocks)
                 if (detectedChatForBackfill.isPrivateChat && !detectedChatForBackfill.isGroup && detectedChatForBackfill.chatTitle.isNotBlank()) {
                     val matchedPermanent = WeChatIsolationController.engine.activatePermanentContactByChatTitleOnSoleWindow(
@@ -2325,6 +2326,9 @@ class AgentForegroundService : Service() {
                         osWindowUserMatchPrimary = postCheck.osWindowUserMatchPrimary,
                         visibleWindows = postCheck.visibleWindows,
                     )
+                    if (matchedPermanent?.role == ContactVerificationRole.CUSTOMER) {
+                        matchedPermanentCustomerTitle = matchedPermanent.displayTitle.trim()
+                    }
                     WeChatIsolationController.updateRuntimeVerification(
                         WeChatIsolationController.engine.checkScreenshotAllowed()
                     )
@@ -2357,11 +2361,12 @@ class AgentForegroundService : Service() {
                     reportBackfillOutcome("$code: $reason", isError = true)
                     return@launch
                 }
-                val rawVerifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(targetCustomer)
+                val effectiveTargetCustomer = targetCustomer.ifBlank { matchedPermanentCustomerTitle }
+                val rawVerifiedContact = WeChatIsolationController.engine.getVerifiedContactForCustomer(effectiveTargetCustomer)
                 val verifiedContact = rawVerifiedContact?.takeIf { it.matchesBindingSnapshot(bindingSnapshot) }
                 val extract = WeChatChatBackfillVerifier.verifyAndExtractFromOcr(
                     ocrBlocks = blocks,
-                    targetCustomerName = targetCustomer,
+                    targetCustomerName = effectiveTargetCustomer,
                     guardDecision = decision,
                     expectedWechatId = WeChatIsolationController.effectiveBoundWechatId(latestSettings),
                     pkgHint = fgPkg,
