@@ -1,0 +1,270 @@
+package com.touchlink.android.wechat
+
+import java.security.MessageDigest
+
+/**
+ * Productized operator short-code command parser, dual-OCR corroboration/rescue selector,
+ * and cross-session customer reply staging state.
+ */
+internal object VerifiedOperatorCommand {
+    enum class Kind(val wire: String) {
+        TAKEOVER("takeover"),
+        HISTORY("history"),
+        REPLY("reply"),
+        RELEASE("release"),
+    }
+
+    data class ParsedCommand(
+        val kind: Kind,
+        val handleCode: String,
+        val canonicalText: String,
+        val replyBody: String = "",
+        val page: Int = 1,
+    ) {
+        fun expectedDigitGroups(): List<String> = when {
+            kind == Kind.HISTORY && page > 1 -> listOf(handleCode, page.toString())
+            else -> listOf(handleCode)
+        }
+
+        fun redactedSummary(rescuedBySecondary: Boolean = false): String {
+            val suffix = if (rescuedBySecondary) "（副引擎纠错）" else ""
+            return when (kind) {
+                Kind.TAKEOVER -> "接管 $handleCode$suffix"
+                Kind.HISTORY -> if (page > 1) "记录 $handleCode 第${page}页$suffix" else "记录 $handleCode$suffix"
+                Kind.RELEASE -> "交还 $handleCode$suffix"
+                Kind.REPLY -> {
+                    val charCount = replyBody.codePointCount(0, replyBody.length)
+                    "代回 $handleCode（${charCount}字）"
+                }
+            }
+        }
+    }
+
+    sealed interface CandidateResult {
+        data class Ready(
+            val command: ParsedCommand,
+            val effectiveLine: OcrLineBlock,
+            val rescuedBySecondary: Boolean,
+        ) : CandidateResult
+
+        data class Conflict(
+            val errorCode: String,
+            val reasonZh: String,
+        ) : CandidateResult
+
+        data class Rejected(
+            val errorCode: String,
+            val reasonZh: String,
+        ) : CandidateResult
+    }
+
+    data class StagedManagerCommand(
+        val command: ParsedCommand,
+        val message: LiveInboundMessage,
+        val managerVerificationId: String,
+        val rescuedBySecondary: Boolean,
+        val stagedAtMs: Long,
+        val expiresAtMs: Long,
+    ) {
+        fun isAlive(nowMs: Long): Boolean = nowMs in stagedAtMs until expiresAtMs
+    }
+
+    fun digest(text: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+    // OCR may omit the spaces separating Chinese command words and the short code.
+    // Never guess digits, punctuation, or the reply body.
+    fun parse(text: String): ParsedCommand? {
+        val t = text.trim()
+        if (t.isEmpty() || t.any { it.isISOControl() }) return null
+        Regex("""(接管|交还) *(\d{1,6})""").matchEntire(t)?.let { m ->
+            val verb = m.groupValues[1]
+            val code = m.groupValues[2]
+            val kind = if (verb == "接管") Kind.TAKEOVER else Kind.RELEASE
+            return ParsedCommand(
+                kind = kind,
+                handleCode = code,
+                canonicalText = "$verb $code",
+            )
+        }
+        Regex("""记录 *(\d{1,6})(?: +(?:第)?(\d{1,4})页?)?""").matchEntire(t)?.let { m ->
+            val code = m.groupValues[1]
+            val rawPage = m.groupValues[2]
+            val pageNum = if (rawPage.isEmpty()) 1 else rawPage.toIntOrNull()?.takeIf { it >= 1 } ?: return null
+            val canonical = if (rawPage.isEmpty()) "记录 $code" else "记录 $code $pageNum"
+            return ParsedCommand(
+                kind = Kind.HISTORY,
+                handleCode = code,
+                canonicalText = canonical,
+                page = pageNum,
+            )
+        }
+        Regex("""回 *(\d{1,6})(?: +|(?=[一-鿿]))(.{1,160})""").matchEntire(t)?.let { m ->
+            val code = m.groupValues[1]
+            val body = m.groupValues[2]
+            return ParsedCommand(
+                kind = Kind.REPLY,
+                handleCode = code,
+                canonicalText = "回 $code $body",
+                replyBody = body,
+            )
+        }
+        return null
+    }
+
+    fun canonical(text: String): String? = parse(text)?.canonicalText
+
+    fun corroborated(line: OcrLineBlock): Boolean {
+        if (line.confidence !in 0.50f..1f || line.secondaryConfidence !in 0.95f..1f) return false
+        val primary = canonical(line.text) ?: return false
+        return primary == canonical(line.secondaryText)
+    }
+
+    /**
+     * Productized dual-OCR candidate extractor without host precomputed digests:
+     * - Corroborates matching primary ML Kit + secondary PP-OCRv4 readings.
+     * - Allows >=0.95 secondary PP-OCRv4 to rescue short command verb misreads (接管/记录/交还)
+     *   ONLY when primary confidence is below standalone high-confidence threshold AND digit groups match.
+     * - Never guesses or rescues a missing/conflicting `回 <短号> <正文>` reply body.
+     * - Fails closed with `Conflict` whenever primary and secondary disagree on digits, command, or reply body.
+     */
+    fun extractCandidate(line: OcrLineBlock): CandidateResult {
+        val primary = parse(line.text)
+        val hasSecondary = line.secondaryText.isNotBlank() && line.secondaryConfidence >= 0.80f
+        val secondary = if (hasSecondary) parse(line.secondaryText) else null
+
+        if (primary != null && secondary != null) {
+            if (primary.canonicalText != secondary.canonicalText) {
+                return CandidateResult.Conflict(
+                    errorCode = "OCR_DUAL_ENGINE_CONFLICT",
+                    reasonZh = "主副识字引擎结果不一致，已阻断自动执行，请重新点击「识字」核对",
+                )
+            }
+            if (line.confidence !in 0.50f..1.0f && !WeChatChatBackfillVerifier.hasValidHighConfidence(line.confidence)) {
+                return CandidateResult.Rejected(
+                    errorCode = "OCR_LOW_CONFIDENCE",
+                    reasonZh = "经理指令识字置信度不足，请重新点击「识字」",
+                )
+            }
+            return CandidateResult.Ready(
+                command = primary,
+                effectiveLine = line,
+                rescuedBySecondary = false,
+            )
+        }
+
+        if (primary != null && secondary == null) {
+            if (hasSecondary) {
+                val secDigits = Regex("[0-9]+").findAll(line.secondaryText).map { it.value }.toList()
+                if (secDigits.isNotEmpty() && secDigits != primary.expectedDigitGroups()) {
+                    return CandidateResult.Conflict(
+                        errorCode = "OCR_DIGIT_CONFLICT",
+                        reasonZh = "短号数字主副识字不一致，已阻断执行，请重新点击「识字」",
+                    )
+                }
+                if (primary.kind == Kind.REPLY && line.secondaryConfidence >= 0.90f) {
+                    return CandidateResult.Conflict(
+                        errorCode = "OCR_REPLY_BODY_CONFLICT",
+                        reasonZh = "代回正文主副识字不一致，为防错发已阻断，请重新点击「识字」",
+                    )
+                }
+            }
+            if (!WeChatChatBackfillVerifier.hasValidHighConfidence(line.confidence)) {
+                return CandidateResult.Rejected(
+                    errorCode = "OCR_LOW_CONFIDENCE",
+                    reasonZh = "经理指令识字置信度不足，请重新点击「识字」",
+                )
+            }
+            return CandidateResult.Ready(
+                command = primary,
+                effectiveLine = line,
+                rescuedBySecondary = false,
+            )
+        }
+
+        if (primary == null && secondary != null) {
+            if (secondary.kind == Kind.REPLY) {
+                return CandidateResult.Conflict(
+                    errorCode = "OCR_REPLY_PRIMARY_UNREADABLE",
+                    reasonZh = "代回指令主引擎未能完整识别，禁止猜测正文，请重新点击「识字」",
+                )
+            }
+            val priDigits = Regex("[0-9]+").findAll(line.text).map { it.value }.toList()
+            if (priDigits != secondary.expectedDigitGroups()) {
+                return CandidateResult.Conflict(
+                    errorCode = "OCR_DIGIT_CONFLICT",
+                    reasonZh = "短号数字主副识字不一致，已阻断执行，请重新点击「识字」",
+                )
+            }
+            if (line.secondaryConfidence !in 0.95f..1.0f ||
+                line.confidence !in 0.01f..1.0f ||
+                WeChatChatBackfillVerifier.hasValidHighConfidence(line.confidence)
+            ) {
+                return CandidateResult.Conflict(
+                    errorCode = "OCR_VERB_UNCORROBORATED",
+                    reasonZh = "指令动词主副识字不一致，请重新点击「识字」确认",
+                )
+            }
+            val swapped = line.copy(
+                text = line.secondaryText,
+                confidence = line.secondaryConfidence,
+                secondaryText = line.text,
+                secondaryConfidence = line.confidence,
+                anchorPrimaryText = line.secondaryText,
+            )
+            return CandidateResult.Ready(
+                command = secondary,
+                effectiveLine = swapped,
+                rescuedBySecondary = true,
+            )
+        }
+
+        return CandidateResult.Rejected(
+            errorCode = "NOT_OPERATOR_COMMAND",
+            reasonZh = "最新左气泡不是有效经理短号指令（支持：接管/记录/回/交还 + 短号）",
+        )
+    }
+
+    fun confirmed(raw: String, managerId: String, customerId: String, expected: String): String? {
+        val text = canonical(raw) ?: return null
+        if (managerId.isBlank() || customerId.isBlank() || managerId == customerId) return null
+        return text.takeIf { digest("$managerId|$customerId|$it") == expected }
+    }
+
+    // Compatibility helper kept for existing digest-bound tests; never fills a missing reply body.
+    fun selectReading(line: OcrLineBlock, manager: String, customer: String, expected: String): OcrLineBlock {
+        if (line.secondaryConfidence !in 0.95f..1f || line.confidence !in 0.01f..1f) return line
+        if (confirmed(line.text, manager, customer, expected) != null) return line
+        if (WeChatChatBackfillVerifier.hasValidHighConfidence(line.confidence)) return line
+        val secondary = confirmed(line.secondaryText, manager, customer, expected) ?: return line
+        val digits = Regex("[0-9]+").find(line.text)?.value ?: return line
+        if (digits != secondary.split(" ")[1]) return line
+        return line.copy(
+            text = line.secondaryText,
+            confidence = line.secondaryConfidence,
+            secondaryText = line.text,
+            secondaryConfidence = line.confidence,
+            anchorPrimaryText = line.secondaryText,
+        )
+    }
+
+    data class Pending(
+        val message: LiveInboundMessage,
+        val customerId: String,
+        val expires: Long,
+        val handleCode: String = "",
+        val customerDisplayName: String = "",
+        val takeoverVersion: Int = 0,
+        val replyCharCount: Int = 0,
+    ) {
+        fun isAlive(now: Long): Boolean = now in message.occurredAtMs until expires
+
+        fun matches(contact: VerifiedContactSession, now: Long): Boolean =
+            now in message.occurredAtMs until expires &&
+                !contact.isServerReceiptExpired(now) && contact.serverVerificationId.isNotBlank() &&
+                contact.primaryWechatId == message.verifiedWechatId && contact.cloneSlot == "primary" &&
+                contact.androidUserId == 0 && contact.subscriptionId == message.subscriptionId &&
+                contact.bindingVersion == message.bindingVersion && contact.role == ContactVerificationRole.CUSTOMER &&
+                contact.stableContactId == customerId && contact.verifiedAtMs >= message.occurredAtMs
+    }
+}

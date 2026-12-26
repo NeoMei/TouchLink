@@ -333,6 +333,28 @@ class TaskDispatcher:
                     "error_code": "OPERATOR_COMMAND_SERVER_ERROR",
                     "error_detail": "服务端处理经理指令异常，请稍后重试",
                 }
+        elif event_type == "WECHAT_OPERATOR_RESOLVE_HANDLE":
+            try:
+                from app.services.wechat_operator_relay import resolve_device_operator_reply_handle
+
+                return await resolve_device_operator_reply_handle(
+                    self.db,
+                    self.ws_hub,
+                    device_id=device_id,
+                    payload=payload,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to resolve WECHAT_OPERATOR_RESOLVE_HANDLE for device %s (error_code=RESOLVE_HANDLE_SERVER_ERROR, exc_type=%s)",
+                    device_id,
+                    type(exc).__name__,
+                )
+                return {
+                    "ok": False,
+                    "accepted": False,
+                    "error_code": "RESOLVE_HANDLE_SERVER_ERROR",
+                    "error_detail": "服务端解析经理代回短号异常，请稍后重试",
+                }
         return None
 
     async def _scheduler_loop(self) -> None:

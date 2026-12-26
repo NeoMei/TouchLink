@@ -248,6 +248,34 @@ class MainActivity : ComponentActivity() {
         captureForRemoteAttach = false
     }
 
+    private fun handleLaunchExtras(inIntent: Intent?) {
+        if (inIntent == null) return
+        if (inIntent.getBooleanExtra("auto_start_remote", false) && !AgentRuntime.remoteActive.value) {
+            val svc = Intent(this, AgentForegroundService::class.java).apply {
+                action = AgentForegroundService.ACTION_START_REMOTE
+            }
+            ContextCompat.startForegroundService(this, svc)
+        }
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            val verifyRole = inIntent.getStringExtra("auto_start_verify_role").orEmpty().trim()
+            if (verifyRole.isNotEmpty()) {
+                val spec = com.touchlink.android.wechat.WeChatContactVerifyTargetHelper.buildLaunchSpec(
+                    roleWire = verifyRole,
+                    customerWechatId = inIntent.getStringExtra("auto_start_verify_wechat_id").orEmpty(),
+                    pairingCode = inIntent.getStringExtra("auto_start_verify_pairing_code").orEmpty(),
+                )
+                val svc = Intent(this, AgentForegroundService::class.java).apply {
+                    action = AgentForegroundService.ACTION_START_CONTACT_VERIFY
+                    putExtra(AgentForegroundService.EXTRA_VERIFY_ROLE, spec.role.wire)
+                    putExtra(AgentForegroundService.EXTRA_VERIFY_TARGET, spec.targetDisplayName)
+                    putExtra(AgentForegroundService.EXTRA_VERIFY_EXPECTED_STABLE_ID, spec.expectedStableContactId)
+                    putExtra(AgentForegroundService.EXTRA_VERIFY_PAIRING_CODE, spec.pairingCode)
+                }
+                ContextCompat.startForegroundService(this, svc)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settingsStore = SettingsStore(this)
@@ -257,12 +285,7 @@ class MainActivity : ComponentActivity() {
             requestBlePermissionsAndConnect()
         }
         handleDeepLinkIntent(intent)
-        if (intent?.getBooleanExtra("auto_start_remote", false) == true && !AgentRuntime.remoteActive.value) {
-            val svc = Intent(this, AgentForegroundService::class.java).apply {
-                action = AgentForegroundService.ACTION_START_REMOTE
-            }
-            ContextCompat.startForegroundService(this, svc)
-        }
+        handleLaunchExtras(intent)
 
         @Suppress("DEPRECATION")
         window.statusBarColor = android.graphics.Color.WHITE
@@ -323,6 +346,7 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleDeepLinkIntent(intent)
+        handleLaunchExtras(intent)
     }
 
     private fun requestBlePermissionsAndConnect() {

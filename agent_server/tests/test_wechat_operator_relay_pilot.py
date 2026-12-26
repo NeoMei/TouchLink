@@ -2073,3 +2073,996 @@ async def test_sqlite_opposite_lock_order_notice_and_command_receipt_no_deadlock
         assert cmd_res["receipt"]["error_code"] == ""
     finally:
         await phone.detach()
+
+
+@pytest.mark.asyncio
+async def test_first_notice_empty_tree_title_missing_window_reuse_and_recorded_upgrade_isolated(relay_env):
+    """
+    Isolated reproduction & verification for Item 1A:
+    1) Empty A11y tree without OCR corroboration or missing header title -> fails closed with TITLE_MISSING, zero taps.
+    2) Already in verified target manager chat with purpose='verified_send_chat' OCR corroboration -> reuses window,
+       falls back to purpose='verified_send_chat' post-tap snapshot when inline return_observe is empty, and succeeds as ui_displayed.
+    3) Ledger-only 'recorded' notice reports delivered_to_wechat_ui=False (never treated as delivered), upgrades cleanly
+       to ui_displayed on explicit deliver_to_device=True retry with same client_request_id, while 'unknown' and 'ui_displayed'
+       never re-deliver on retry.
+    """
+    import app.services.wechat_operator_relay as relay
+    from app.services.wechat_verified_chat_prepare import verify_prepared_chat_snapshot
+
+    db: DatabaseManager = relay_env["db"]
+    hub = relay_env["ws_hub"]
+    sub_id = relay_env["sub_id"]
+    dev_id = "dev-cs-01"
+
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        assert sub is not None
+        sub.wechat_id = "wxid_cs_iso_main"
+        sub.wechat_account_name = "隔离客服主号"
+        sub.binding_version = 2
+        cfg = relay.get_operator_relay_config(sub)
+        cfg.update(
+            {
+                "enabled": True,
+                "operator_id": "op_iso_mgr",
+                "operator_display_name": "隔离经理",
+                "operator_wechat_id": "wxid_iso_mgr_01",
+                "binding_state": "bound",
+                "identity_confidence": "verified_device",
+                "stable_contact_id_verified": True,
+                "relay_binding_version": 3,
+            }
+        )
+        ch_cfg = dict(sub.channel_config_json or {})
+        ch_cfg["operator_relay"] = cfg
+        sub.channel_config_json = ch_cfg
+
+        cust = WeChatCsCustomer(
+            subscription_id=sub_id,
+            user_id=sub.user_id,
+            customer_name="隔离客户甲",
+            customer_key="wxid:wxid_iso_cust_01",
+            stable_contact_id="wxid_iso_cust_01",
+            stable_contact_verified=True,
+            stable_contact_binding_version=2,
+            human_takeover=False,
+        )
+        session.add(cust)
+        await session.flush()
+        handle = await issue_relay_handle(
+            session,
+            sub=sub,
+            customer_ref="stable:wxid_iso_cust_01",
+            round_seq_hint=41,
+        )
+        assert handle.handle_code == "041"
+        await session.commit()
+
+    class _IsolatedOcrManagerPhone:
+        def __init__(self) -> None:
+            self.mode = "empty_tree"
+            self.rpc_calls: list[tuple[str, dict[str, Any]]] = []
+            self.typed_text = ""
+            self.sent_texts: list[str] = []
+            self.tap_count = 0
+            self.session = None
+            self.ctv_id = ""
+
+        async def attach(self) -> None:
+            self.session = await hub.attach(dev_id, self)
+            hub.mark_registered(
+                dev_id,
+                protocol_version="1.1",
+                supported_methods=["action.exec", "observe.snapshot", "wechat.preparePrivateChat"],
+                capabilities=[
+                    "intent",
+                    "a11y",
+                    "dual_wechat_present",
+                    "wechat_clone_isolation",
+                    "wechat_in_app_account_check",
+                    "wechat_stable_contact_id",
+                    "wechat_contact_profile_verify",
+                    "wechat_verified_chat_prepare_v1",
+                ],
+            )
+            self.refresh_credential()
+
+        def refresh_credential(self) -> None:
+            rec = hub.record_wechat_contact_verification(
+                dev_id,
+                subscription_id=sub_id,
+                binding_version=2,
+                verified_wechat_id="wxid_cs_iso_main",
+                wechat_clone_slot="primary",
+                stable_contact_id="wxid_iso_mgr_01",
+                contact_display_name="隔离经理",
+                live_role="operator",
+                source_proof="media_projection_contact_profile",
+                dedupe_key=f"iso_mgr_ctv_{len(self.rpc_calls)}",
+            )
+            assert rec is not None
+            self.ctv_id = rec["contact_verification_id"]
+
+        async def detach(self) -> None:
+            if self.session is not None:
+                await hub.detach(dev_id, self.session)
+
+        def _verified_chat_obs(self, nodes: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "pkg": "com.tencent.mm",
+                "activity": ".ui.LauncherUI",
+                "active_clone_slot": "primary",
+                "wechat_clone_slot": "primary",
+                "clone_slot": "primary",
+                "wechat_login_state": "logged_in",
+                "logged_in": True,
+                "verified_wechat_id": "wxid_cs_iso_main",
+                "logged_in_wechat_id": "wxid_cs_iso_main",
+                "subscription_id": sub_id,
+                "binding_version": 2,
+                "contact_verification_id": self.ctv_id,
+                "stable_contact_id_verified": True,
+                "verified_stable_contact_id": "wxid_iso_mgr_01",
+                "stable_contact_id": "wxid_iso_mgr_01",
+                "role": "operator",
+                "live_role": "operator",
+                "is_group": False,
+                "wechat_window_source": "primary_verified",
+                "isolation_blocked": False,
+                "screen_w": 1080,
+                "screen_h": 2400,
+                "node_count": len(nodes),
+                "nodes": nodes,
+            }
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            req_id = payload.get("id")
+            method = payload.get("method", "")
+            params = payload.get("params") or {}
+            self.rpc_calls.append((method, params))
+
+            if method == "wechat.preparePrivateChat":
+                hub.resolve_response(
+                    dev_id,
+                    {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "contact_verification_id": self.ctv_id}},
+                )
+                return
+
+            if method == "observe.snapshot":
+                purpose = str(params.get("purpose") or "")
+                if self.mode == "empty_tree" or purpose != "verified_send_chat":
+                    obs = self._verified_chat_obs([])
+                elif self.mode == "title_missing":
+                    obs = self._verified_chat_obs(
+                        [
+                            _node(text="", hint="输入消息", cls="android.widget.EditText", bounds=[120, 880, 760, 960]),
+                        ]
+                    )
+                elif self.mode == "chooser_blocked_empty":
+                    obs = {
+                        "pkg": "com.oplus.resolver",
+                        "activity": ".OplusMultiAppResolver",
+                        "wechat_window_source": "dual_app_chooser",
+                        "isolation_blocked": True,
+                        "block_error_code": "DUAL_APP_CHOOSER_ACTIVE",
+                        "nodes": [],
+                    }
+                else:
+                    nodes = [
+                        _node(text="隔离经理", bounds=[180, 45, 420, 90]),
+                        _node(
+                            text=self.typed_text,
+                            hint="输入消息",
+                            cls="android.widget.EditText",
+                            bounds=[120, 880, 760, 960],
+                            flags=["editable"] if self.typed_text else ["editable", "showing_hint"],
+                        ),
+                    ]
+                    if self.typed_text:
+                        nodes.append(_node(text="发送", desc="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960], flags=["clickable"]))
+                    for idx, sent in enumerate(self.sent_texts):
+                        nodes.append(_node(text=sent, bounds=[400, 560 + idx * 80, 930, 620 + idx * 80]))
+                    obs = self._verified_chat_obs(nodes)
+                hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "observation": obs}})
+                return
+
+            if method == "action.exec":
+                act = params.get("action") or {}
+                atype = act.get("type")
+                if atype == "set_text":
+                    self.typed_text = str(act.get("text") or "")
+                    hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "ocr_verified"}})
+                    return
+                if atype == "tap":
+                    self.tap_count += 1
+                    if self.typed_text:
+                        self.sent_texts.append(self.typed_text)
+                        self.typed_text = ""
+                    # Simulate empty inline return_observe when ColorOS empty A11y tree requires purpose=verified_send_chat follow-up
+                    inline_obs = self._verified_chat_obs([])
+                    hub.resolve_response(
+                        dev_id,
+                        {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "ocr_verified", "observation": inline_obs}},
+                    )
+                    return
+                hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": False}})
+                return
+
+            hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
+
+    phone = _IsolatedOcrManagerPhone()
+    await phone.attach()
+    try:
+        # 1. Empty tree -> fails closed with TITLE_MISSING, zero text or taps
+        r_empty = await relay.send_restricted_operator_notice(
+            db,
+            hub,
+            sub_id=sub_id,
+            kind="handoff_notice",
+            handle_code="041",
+            text="[041] 客户隔离客户甲请求人工协助",
+            client_request_id="iso_notice_empty_1",
+            deliver_to_device=True,
+        )
+        assert r_empty["ok"] is False
+        assert r_empty["delivery_status"] == "failed"
+        assert r_empty["error_code"] == "TITLE_MISSING"
+        assert r_empty["delivered_to_wechat_ui"] is False
+        assert phone.tap_count == 0
+        assert phone.sent_texts == []
+
+        # 2. Title missing -> fails closed with TITLE_MISSING, zero text or taps
+        phone.refresh_credential()
+        phone.mode = "title_missing"
+        r_no_title = await relay.send_restricted_operator_notice(
+            db,
+            hub,
+            sub_id=sub_id,
+            kind="handoff_notice",
+            handle_code="041",
+            text="[041] 客户隔离客户甲请求人工协助",
+            client_request_id="iso_notice_notitle_1",
+            deliver_to_device=True,
+        )
+        assert r_no_title["ok"] is False
+        assert r_no_title["delivery_status"] == "failed"
+        assert r_no_title["error_code"] == "TITLE_MISSING"
+        assert phone.tap_count == 0
+
+        # 3. Dual-app chooser stripped empty snapshot must report DUAL_APP_CHOOSER_VISIBLE (never disguised as TITLE_MISSING!)
+        phone.refresh_credential()
+        snap_ok, snap_code, _ = verify_prepared_chat_snapshot(
+            {
+                "pkg": "com.oplus.resolver",
+                "activity": ".OplusMultiAppResolver",
+                "wechat_window_source": "dual_app_chooser",
+                "isolation_blocked": True,
+                "block_error_code": "DUAL_APP_CHOOSER_ACTIVE",
+                "nodes": [],
+            },
+            ws_hub=hub,
+            device_id=dev_id,
+            subscription_id=sub_id,
+            binding_version=2,
+            verified_wechat_id="wxid_cs_iso_main",
+            expected_wechat_account_name="隔离客服主号",
+            stable_contact_id="wxid_iso_mgr_01",
+            display_name="隔离经理",
+            role="operator",
+            contact_verification_id=phone.ctv_id,
+        )
+        assert snap_ok is False
+        assert snap_code == "DUAL_APP_CHOOSER_VISIBLE"
+
+        # 4. Ledger-only 'recorded' notice -> delivered_to_wechat_ui is False, then explicit deliver_to_device=True upgrades to ui_displayed!
+        phone.refresh_credential()
+        phone.mode = "verified_ocr_ready"
+        r_rec = await relay.send_restricted_operator_notice(
+            db,
+            hub,
+            sub_id=sub_id,
+            kind="handoff_notice",
+            handle_code="041",
+            text="[041] 客户隔离客户甲请求人工协助",
+            client_request_id="iso_notice_upgrade_1",
+            deliver_to_device=False,
+        )
+        assert r_rec["delivery_status"] == "recorded"
+        assert r_rec["delivered_to_wechat_ui"] is False
+        assert phone.tap_count == 0
+
+        r_upgraded = await relay.send_restricted_operator_notice(
+            db,
+            hub,
+            sub_id=sub_id,
+            kind="handoff_notice",
+            handle_code="041",
+            text="[041] 客户隔离客户甲请求人工协助",
+            client_request_id="iso_notice_upgrade_1",
+            deliver_to_device=True,
+        )
+        assert r_upgraded["ok"] is True
+        assert r_upgraded["id"] == r_rec["id"]
+        assert r_upgraded["delivery_status"] == "ui_displayed"
+        assert r_upgraded["delivered_to_wechat_ui"] is True
+        assert phone.tap_count == 1
+        assert phone.sent_texts == ["[041] 客户隔离客户甲请求人工协助"]
+        assert not any(m == "action.exec" and (p.get("action") or {}).get("type") == "open_app" for m, p in phone.rpc_calls)
+
+        # Repeated retry after ui_displayed never re-taps
+        r_replay = await relay.send_restricted_operator_notice(
+            db,
+            hub,
+            sub_id=sub_id,
+            kind="handoff_notice",
+            handle_code="041",
+            text="[041] 客户隔离客户甲请求人工协助",
+            client_request_id="iso_notice_upgrade_1",
+            deliver_to_device=True,
+        )
+        assert r_replay["idempotent_replay"] is True
+        assert r_replay["delivery_status"] == "ui_displayed"
+        assert phone.tap_count == 1
+    finally:
+        await phone.detach()
+
+
+@pytest.mark.asyncio
+async def test_takeover_receipt_stale_heartbeat_no_open_app_chooser_stop_and_separated_status_isolated(relay_env):
+    """
+    Isolated reproduction & verification for Item 1B & 1C (exact 11:12:11 real-device failure):
+    1) Device registered 'wechat.preparePrivateChat' in supported_methods and holds valid WECHAT_CONTACT_VERIFIED,
+       but transient 15s heartbeat omitted 'wechat_verified_chat_prepare_v1' from capabilities.
+       If send_operator_receipt fell back to smart_open_customer_chat -> open_app, dual-WeChat phone would fail with ACTION_FAILED / chooser.
+       Must route through prepare_verified_private_chat, reuse verified target window with ZERO open_app calls, and deliver receipt!
+    2) If Dual-App Chooser appears during takeover receipt, immediately stop with DUAL_APP_CHOOSER_VISIBLE (zero chooser taps,
+       never infer clone identity); takeover business state stays 'executed' (no duplicate takeover on repeat command),
+       while command metadata & operator_relay_status('receipt_status') separately report business='executed' and receipt='failed'.
+    3) Reply with deliver_receipt_to_device=False reports business='ui_displayed' and receipt='recorded' (delivered_to_wechat_ui=False);
+       Release with deliver_receipt_to_device=True reports business='executed' and receipt='ui_displayed'.
+    """
+    import app.services.wechat_operator_relay as relay
+    from app.services.wechat_cs_channel import smart_open_customer_chat
+
+    db: DatabaseManager = relay_env["db"]
+    hub = relay_env["ws_hub"]
+    sub_id = relay_env["sub_id"]
+    dev_id = "dev-cs-01"
+
+    async with db.session_factory() as session:
+        sub = await session.get(ServiceSubscription, sub_id)
+        assert sub is not None
+        sub.wechat_id = "wxid_cs_iso_02"
+        sub.wechat_account_name = "隔离主微信"
+        sub.binding_version = 2
+        cfg = relay.get_operator_relay_config(sub)
+        cfg.update(
+            {
+                "enabled": True,
+                "operator_id": "op_iso_mgr_02",
+                "operator_display_name": "隔离点点经理",
+                "operator_wechat_id": "wxid_iso_mgr_02",
+                "binding_state": "bound",
+                "identity_confidence": "verified_device",
+                "stable_contact_id_verified": True,
+                "relay_binding_version": 2,
+            }
+        )
+        ch_cfg = dict(sub.channel_config_json or {})
+        ch_cfg["operator_relay"] = cfg
+        sub.channel_config_json = ch_cfg
+
+        cust_a = WeChatCsCustomer(
+            subscription_id=sub_id,
+            user_id=sub.user_id,
+            customer_name="隔离酷客A",
+            customer_key="wxid:wxid_iso_kuke_a",
+            stable_contact_id="wxid_iso_kuke_a",
+            stable_contact_verified=True,
+            stable_contact_binding_version=2,
+            human_takeover=False,
+        )
+        cust_b = WeChatCsCustomer(
+            subscription_id=sub_id,
+            user_id=sub.user_id,
+            customer_name="隔离酷客B",
+            customer_key="wxid:wxid_iso_kuke_b",
+            stable_contact_id="wxid_iso_kuke_b",
+            stable_contact_verified=True,
+            stable_contact_binding_version=2,
+            human_takeover=False,
+        )
+        session.add_all([cust_a, cust_b])
+        await session.flush()
+        ha = await issue_relay_handle(session, sub=sub, customer_ref="stable:wxid_iso_kuke_a", round_seq_hint=51)
+        hb = await issue_relay_handle(session, sub=sub, customer_ref="stable:wxid_iso_kuke_b", round_seq_hint=52)
+        assert ha.handle_code == "051"
+        assert hb.handle_code == "052"
+        await session.commit()
+
+    class _StaleHeartbeatDualWeChatPhone:
+        def __init__(self) -> None:
+            self.session = None
+            self.op_ctv_id = ""
+            self.cust_b_ctv_id = ""
+            self.active_target = "operator"  # "operator" | "customer_b" | "chooser"
+            self.open_app_calls = 0
+            self.chooser_taps = 0
+            self.prepare_calls: list[dict[str, Any]] = []
+            self.typed_text = ""
+            self.sent_by_role: list[tuple[str, str]] = []
+
+        async def attach(self) -> None:
+            self.session = await hub.attach(dev_id, self)
+            # Notice: supported_methods includes wechat.preparePrivateChat (as Android v0.5.7 always registers),
+            # while capabilities deliberately OMITS wechat_verified_chat_prepare_v1 to reproduce the 15s heartbeat gap!
+            hub.mark_registered(
+                dev_id,
+                protocol_version="1.1",
+                supported_methods=["action.exec", "observe.snapshot", "wechat.preparePrivateChat"],
+                capabilities=[
+                    "intent",
+                    "a11y",
+                    "dual_wechat_present",
+                    "wechat_clone_isolation",
+                    "wechat_in_app_account_check",
+                    "wechat_stable_contact_id",
+                    "wechat_contact_profile_verify",
+                ],
+            )
+            self.refresh_credentials()
+
+        def refresh_credentials(self) -> None:
+            op_rec = hub.record_wechat_contact_verification(
+                dev_id,
+                subscription_id=sub_id,
+                binding_version=2,
+                verified_wechat_id="wxid_cs_iso_02",
+                wechat_clone_slot="primary",
+                stable_contact_id="wxid_iso_mgr_02",
+                contact_display_name="隔离点点经理",
+                live_role="operator",
+                source_proof="media_projection_contact_profile",
+                dedupe_key=f"op_ctv_{len(self.prepare_calls)}",
+            )
+            cust_rec = hub.record_wechat_contact_verification(
+                dev_id,
+                subscription_id=sub_id,
+                binding_version=2,
+                verified_wechat_id="wxid_cs_iso_02",
+                wechat_clone_slot="primary",
+                stable_contact_id="wxid_iso_kuke_b",
+                contact_display_name="隔离酷客B",
+                live_role="customer",
+                source_proof="media_projection_contact_profile",
+                dedupe_key=f"cust_b_ctv_{len(self.prepare_calls)}",
+            )
+            assert op_rec is not None and cust_rec is not None
+            self.op_ctv_id = op_rec["contact_verification_id"]
+            self.cust_b_ctv_id = cust_rec["contact_verification_id"]
+
+        async def detach(self) -> None:
+            if self.session is not None:
+                await hub.detach(dev_id, self.session)
+
+        def _chooser_obs(self) -> dict[str, Any]:
+            return {
+                "pkg": "com.oplus.resolver",
+                "activity": ".OplusMultiAppResolver",
+                "wechat_window_source": "dual_app_chooser",
+                "screen_w": 1080,
+                "screen_h": 2400,
+                "node_count": 3,
+                "nodes": [
+                    _node(text="请选择要打开的应用", bounds=[200, 520, 880, 590]),
+                    _node(text="微信", bounds=[180, 740, 460, 900]),
+                    _node(text="微信分身", bounds=[580, 740, 860, 900]),
+                ],
+            }
+
+        def _chat_obs(self, title: str, stable_id: str, role: str, ctv_id: str) -> dict[str, Any]:
+            nodes = [
+                _node(text=title, bounds=[180, 45, 480, 95]),
+                _node(
+                    text=self.typed_text,
+                    hint="输入消息",
+                    cls="android.widget.EditText",
+                    bounds=[120, 880, 760, 960],
+                    flags=["editable"] if self.typed_text else ["editable", "showing_hint"],
+                ),
+            ]
+            if self.typed_text:
+                nodes.append(_node(text="发送", desc="发送", cls="android.widget.Button", bounds=[800, 880, 960, 960], flags=["clickable"]))
+            for r_role, sent in self.sent_by_role:
+                if r_role == role:
+                    nodes.append(_node(text=sent, bounds=[420, 620, 930, 700]))
+            return {
+                "pkg": "com.tencent.mm",
+                "activity": ".ui.LauncherUI",
+                "active_clone_slot": "primary",
+                "wechat_clone_slot": "primary",
+                "clone_slot": "primary",
+                "wechat_login_state": "logged_in",
+                "logged_in": True,
+                "verified_wechat_id": "wxid_cs_iso_02",
+                "logged_in_wechat_id": "wxid_cs_iso_02",
+                "subscription_id": sub_id,
+                "binding_version": 2,
+                "contact_verification_id": ctv_id,
+                "stable_contact_id_verified": True,
+                "verified_stable_contact_id": stable_id,
+                "stable_contact_id": stable_id,
+                "role": role,
+                "live_role": role,
+                "is_group": False,
+                "wechat_window_source": "primary_verified",
+                "isolation_blocked": False,
+                "screen_w": 1080,
+                "screen_h": 2400,
+                "node_count": len(nodes),
+                "nodes": nodes,
+            }
+
+        async def send_json(self, payload: dict[str, Any]) -> None:
+            req_id = payload.get("id")
+            method = payload.get("method", "")
+            params = payload.get("params") or {}
+
+            if method == "wechat.preparePrivateChat":
+                self.prepare_calls.append(params)
+                if self.active_target == "chooser":
+                    hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "contact_verification_id": self.op_ctv_id}})
+                    return
+                role = str(params.get("role") or "")
+                self.active_target = "customer_b" if role == "customer" else "operator"
+                ctv = self.cust_b_ctv_id if role == "customer" else self.op_ctv_id
+                hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "contact_verification_id": ctv}})
+                return
+
+            if method == "observe.snapshot":
+                if self.active_target == "chooser":
+                    obs = self._chooser_obs()
+                elif self.active_target == "customer_b":
+                    obs = self._chat_obs("隔离酷客B", "wxid_iso_kuke_b", "customer", self.cust_b_ctv_id)
+                else:
+                    obs = self._chat_obs("隔离点点经理", "wxid_iso_mgr_02", "operator", self.op_ctv_id)
+                hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "observation": obs}})
+                return
+
+            if method == "action.exec":
+                act = params.get("action") or {}
+                atype = act.get("type")
+                if atype == "open_app":
+                    self.open_app_calls += 1
+                    self.active_target = "chooser"
+                    # Exact ColorOS dual-app failure mode: open_app fails without error_code (producing ACTION_FAILED) and pops chooser
+                    hub.resolve_response(
+                        dev_id,
+                        {"jsonrpc": "2.0", "id": req_id, "result": {"ok": False, "executor_actual": "intent", "detail": "open_app failed"}},
+                    )
+                    return
+                if atype == "set_text":
+                    self.typed_text = str(act.get("text") or "")
+                    hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "ocr_verified"}})
+                    return
+                if atype == "tap":
+                    if self.active_target == "chooser":
+                        self.chooser_taps += 1
+                        hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": False, "error_code": "DUAL_APP_CHOOSER_ACTIVE"}})
+                        return
+                    role = "customer" if self.active_target == "customer_b" else "operator"
+                    if self.typed_text:
+                        self.sent_by_role.append((role, self.typed_text))
+                        self.typed_text = ""
+                    obs = (
+                        self._chat_obs("隔离酷客B", "wxid_iso_kuke_b", "customer", self.cust_b_ctv_id)
+                        if role == "customer"
+                        else self._chat_obs("隔离点点经理", "wxid_iso_mgr_02", "operator", self.op_ctv_id)
+                    )
+                    hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "result": {"ok": True, "executor_actual": "ocr_verified", "observation": obs}})
+                    return
+
+            hub.resolve_response(dev_id, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": method}})
+
+    phone = _StaleHeartbeatDualWeChatPhone()
+    await phone.attach()
+    try:
+        # Case 1: Dual-app chooser present during takeover of 051 -> Takeover EXECUTES, receipt FAILS with DUAL_APP_CHOOSER_VISIBLE,
+        # zero chooser taps, no duplicate takeover on re-send, and operator_relay_status('receipt_status') is emitted!
+        phone.active_target = "chooser"
+        tk_chooser = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="接管 051",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_tk_051_chooser",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=True,
+        )
+        assert tk_chooser["ok"] is True
+        assert tk_chooser["status"] == "executed"
+        assert tk_chooser["business_status"] == "executed"
+        assert tk_chooser["receipt"]["delivery_status"] == "failed"
+        assert tk_chooser["receipt"]["error_code"] == "DUAL_APP_CHOOSER_VISIBLE"
+        assert tk_chooser["notification_delivered"] is False
+        assert phone.open_app_calls == 0
+        assert phone.chooser_taps == 0
+
+        # Also verify smart_open_customer_chat stops immediately on chooser without tapping chooser options
+        ok_smart_chooser, code_smart_chooser, _, _ = await smart_open_customer_chat(
+            hub,
+            dev_id,
+            "primary",
+            "隔离点点经理",
+            expected_wechat_id="wxid_cs_iso_02",
+            expected_wechat_account_name="隔离主微信",
+            expected_stable_contact_id="wxid_iso_mgr_02",
+            require_verified_stable_contact=True,
+        )
+        assert ok_smart_chooser is False
+        assert code_smart_chooser == "DUAL_APP_CHOOSER_VISIBLE"
+        assert phone.chooser_taps == 0
+        assert phone.open_app_calls == 0
+
+        # Manager did not receive takeover receipt and sends '接管 051' again once back in verified chat ->
+        # must NOT duplicate takeover or bump takeover_version, and receipt now succeeds via window reuse!
+        phone.refresh_credentials()
+        phone.active_target = "operator"
+        tk_051_ver_1 = int(tk_chooser["handle"]["takeover_version"])
+        tk_retry = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="接管 051",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_tk_051_retry_new_msg",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=True,
+        )
+        assert tk_retry["ok"] is True
+        assert tk_retry["status"] == "executed"
+        assert int(tk_retry["handle"]["takeover_version"]) == tk_051_ver_1
+        assert tk_retry["receipt"]["delivery_status"] == "ui_displayed"
+        assert phone.open_app_calls == 0
+
+        # Case 2: Stale heartbeat lifecycle on 052: takeover (ui_displayed) -> reply (deliver_receipt_to_device=False -> recorded) -> release (ui_displayed)
+        phone.refresh_credentials()
+        phone.active_target = "operator"
+        tk_052 = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="接管 052",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_tk_052_1",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=True,
+        )
+        assert tk_052["ok"] is True
+        assert tk_052["status"] == "executed"
+        assert tk_052["receipt"]["delivery_status"] == "ui_displayed"
+        assert phone.open_app_calls == 0
+
+        phone.active_target = "customer_b"
+        rep_052 = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="回 052 谢谢分享隔离测试",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_rep_052_1",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=False,
+        )
+        assert rep_052["ok"] is True
+        assert rep_052["status"] == "ui_displayed"
+        assert rep_052["business_status"] == "ui_displayed"
+        assert rep_052["receipt"]["delivery_status"] == "recorded"
+        assert rep_052["receipt"]["delivered_to_wechat_ui"] is False
+        assert rep_052["notification_delivered"] is False
+        assert ("customer", "谢谢分享隔离测试") in phone.sent_by_role
+
+        phone.refresh_credentials()
+        phone.active_target = "operator"
+        rel_052 = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="交还 052",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_rel_052_1",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=True,
+        )
+        assert rel_052["ok"] is True
+        assert rel_052["status"] == "executed"
+        assert rel_052["business_status"] == "executed"
+        assert rel_052["receipt"]["delivery_status"] == "ui_displayed"
+        assert rel_052["notification_delivered"] is True
+        assert phone.open_app_calls == 0
+
+        # Verify channel events include separated receipt_status events for SuperBots sync
+        async with db.session_factory() as session:
+            evs = list(
+                (
+                    await session.execute(
+                        select(WeChatCsInboundEvent)
+                        .where(
+                            WeChatCsInboundEvent.subscription_id == sub_id,
+                            WeChatCsInboundEvent.event_type == "operator_relay_status",
+                        )
+                        .order_by(WeChatCsInboundEvent.seq.asc())
+                    )
+                ).scalars().all()
+            )
+            rcpt_evs = [e for e in evs if (e.meta_json or {}).get("action") == "receipt_status"]
+            assert any(
+                (e.meta_json or {}).get("handle_code") == "051"
+                and (e.meta_json or {}).get("command_kind") == "takeover"
+                and (e.meta_json or {}).get("business_status") == "executed"
+                and (e.meta_json or {}).get("receipt_delivery_status") == "failed"
+                and (e.meta_json or {}).get("receipt_error_code") == "DUAL_APP_CHOOSER_VISIBLE"
+                for e in rcpt_evs
+            )
+            assert any(
+                (e.meta_json or {}).get("handle_code") == "052"
+                and (e.meta_json or {}).get("command_kind") == "reply"
+                and (e.meta_json or {}).get("business_status") == "ui_displayed"
+                and (e.meta_json or {}).get("receipt_delivery_status") == "recorded"
+                and (e.meta_json or {}).get("delivered_to_wechat_ui") is False
+                for e in rcpt_evs
+            )
+            assert any(
+                (e.meta_json or {}).get("handle_code") == "052"
+                and (e.meta_json or {}).get("command_kind") == "release"
+                and (e.meta_json or {}).get("business_status") == "executed"
+                and (e.meta_json or {}).get("receipt_delivery_status") == "ui_displayed"
+                and (e.meta_json or {}).get("delivered_to_wechat_ui") is True
+                for e in rcpt_evs
+            )
+
+        # Case 3: Productized manager lifecycle on 053:
+        # resolve before takeover (NOT_IN_TAKEOVER) -> history (ui_displayed + receipt_status) ->
+        # takeover + duplicate dedupe -> resolve handle (accepted -> cust_iso_b) -> customer_followup ->
+        # release -> post-release resolve & reply rejected as STALE_HANDLE!
+        async with db.session_factory() as session:
+            sub = await session.get(ServiceSubscription, sub_id)
+            h_053 = await issue_relay_handle(
+                session,
+                sub=sub,
+                customer_ref="stable:wxid_iso_kuke_b",
+                round_seq_hint=53,
+            )
+            await session.commit()
+            assert h_053.handle_code == "053"
+
+        phone.refresh_credentials()
+        phone.active_target = "operator"
+
+        pre_resolve = await relay.resolve_device_operator_reply_handle(
+            db,
+            hub,
+            device_id=dev_id,
+            payload={
+                "subscription_id": sub_id,
+                "binding_version": 2,
+                "verified_wechat_id": "wxid_cs_iso_02",
+                "stable_contact_id": "wxid_iso_mgr_02",
+                "contact_verification_id": phone.op_ctv_id,
+                "wechat_clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "handle_code": "053",
+            },
+        )
+        assert pre_resolve["accepted"] is False
+        assert pre_resolve["error_code"] == "NOT_IN_TAKEOVER"
+
+        hist_053 = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="记录 053",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_hist_053_1",
+            dedupe_key="op:iso_hist_053_1",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=True,
+        )
+        assert hist_053["ok"] is True
+        assert hist_053["command_kind"] == "history"
+        assert hist_053["business_status"] == "executed"
+        assert hist_053["receipt"]["delivery_status"] == "ui_displayed"
+
+        tk_053 = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="接管 053",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_tk_053_1",
+            dedupe_key="op:iso_tk_053_1",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=True,
+        )
+        assert tk_053["ok"] is True
+        assert tk_053["receipt"]["delivery_status"] == "ui_displayed"
+
+        # Duplicate submission with same dedupe_key is cleanly deduplicated
+        tk_053_dup = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="接管 053",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_tk_053_1",
+            dedupe_key="op:iso_tk_053_1",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=True,
+        )
+        assert tk_053_dup.get("deduplicated") is True
+
+        ok_resolve = await relay.resolve_device_operator_reply_handle(
+            db,
+            hub,
+            device_id=dev_id,
+            payload={
+                "subscription_id": sub_id,
+                "binding_version": 2,
+                "verified_wechat_id": "wxid_cs_iso_02",
+                "stable_contact_id": "wxid_iso_mgr_02",
+                "contact_verification_id": phone.op_ctv_id,
+                "wechat_clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "handle_code": "053",
+            },
+        )
+        assert ok_resolve["accepted"] is True
+        assert ok_resolve["customer_display_name"] == "隔离酷客B"
+        assert ok_resolve["customer_stable_contact_id"] == "wxid_iso_kuke_b"
+
+        fwd_053 = await relay.send_restricted_operator_notice(
+            db,
+            hub,
+            sub_id=sub_id,
+            kind="customer_followup",
+            text="[隔离主微信 · 053] 隔离酷客B 追问：请问今天能处理完吗？",
+            client_request_id="fwd_053_msg_1",
+            handle_code="053",
+            deliver_to_device=True,
+        )
+        assert fwd_053["delivery_status"] == "ui_displayed"
+        assert fwd_053["delivered_to_wechat_ui"] is True
+
+        rel_053 = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="交还 053",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_rel_053_1",
+            dedupe_key="op:iso_rel_053_1",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=True,
+        )
+        assert rel_053["ok"] is True
+        assert rel_053["receipt"]["delivery_status"] == "ui_displayed"
+
+        stale_resolve = await relay.resolve_device_operator_reply_handle(
+            db,
+            hub,
+            device_id=dev_id,
+            payload={
+                "subscription_id": sub_id,
+                "binding_version": 2,
+                "verified_wechat_id": "wxid_cs_iso_02",
+                "stable_contact_id": "wxid_iso_mgr_02",
+                "contact_verification_id": phone.op_ctv_id,
+                "wechat_clone_slot": "primary",
+                "android_user_id": 0,
+                "is_clone": False,
+                "handle_code": "053",
+            },
+        )
+        assert stale_resolve["accepted"] is False
+        assert stale_resolve["error_code"] == "STALE_HANDLE"
+
+        stale_reply = await relay.handle_operator_message_event(
+            db,
+            hub,
+            sub_id=sub_id,
+            text="回 053 交还后过期指令",
+            sender_display_name="隔离点点经理",
+            sender_wechat_id="wxid_iso_mgr_02",
+            device_id=dev_id,
+            clone_slot="primary",
+            source_msg_id="iso_rep_053_stale",
+            dedupe_key="op:iso_rep_053_stale",
+            stable_contact_id="wxid_iso_mgr_02",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+            deliver_receipt_to_device=False,
+        )
+        assert stale_reply["ok"] is False
+        assert stale_reply["error_code"] == "STALE_HANDLE"
+
+        async with db.session_factory() as session:
+            evs_053 = list(
+                (
+                    await session.execute(
+                        select(WeChatCsInboundEvent)
+                        .where(
+                            WeChatCsInboundEvent.subscription_id == sub_id,
+                            WeChatCsInboundEvent.event_type == "operator_relay_status",
+                        )
+                        .order_by(WeChatCsInboundEvent.seq.asc())
+                    )
+                ).scalars().all()
+            )
+            assert any(
+                (e.meta_json or {}).get("action") == "receipt_status"
+                and (e.meta_json or {}).get("handle_code") == "053"
+                and (e.meta_json or {}).get("command_kind") == "history"
+                and (e.meta_json or {}).get("business_status") == "executed"
+                and (e.meta_json or {}).get("receipt_delivery_status") == "ui_displayed"
+                for e in evs_053
+            )
+    finally:
+        await phone.detach()

@@ -264,6 +264,7 @@ class HybridActionRouterIsolationTest {
         var wakeCalls = 0
         var installedPackages = mutableSetOf(WECHAT_PACKAGE, "com.android.settings")
         var onBeforeClipboardWrite: (() -> Unit)? = null
+        var onLaunchApp: ((String, String, Boolean) -> Boolean)? = null
 
         fun totalMutatingCalls(): Int = launchAppCalls + openUriCalls + clipSetCalls
 
@@ -274,7 +275,7 @@ class HybridActionRouterIsolationTest {
 
         override fun launchApp(resolvedPkg: String, activity: String, isWeChatPrimary: Boolean): Boolean {
             launchAppCalls++
-            return isWeChatPrimary
+            return onLaunchApp?.invoke(resolvedPkg, activity, isWeChatPrimary) ?: isWeChatPrimary
         }
 
         override fun openUri(uriStr: String, pkg: String) {
@@ -1342,5 +1343,52 @@ class HybridActionRouterIsolationTest {
         assertFalse(VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(true, "esp32"))
         assertTrue(VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(false, "esp32"))
         assertFalse(VerifiedSendRoutingPolicy.canUseStealthEsp32(true, HumanizeMode.STEALTH, "auto"))
+    }
+
+    @Test
+    fun openAppReusesVerifiedPrimaryWeChatWithoutTriggeringChooserAndReportsExplicitErrorCodes() = runBlocking {
+        val policy = ExecPolicy(
+            executor = "auto",
+            fallback = "esp32",
+            humanize = HumanizeMode.OFF,
+            jitterMinMs = 0L,
+            jitterMaxMs = 0L,
+        )
+
+        // 1. Primary WeChat is already verified and in the foreground -> open_app reuses foreground window with zero launchApp calls!
+        val hForeground = createHarness(verifyPrimary = true, verifyContact = true)
+        val rReuse = hForeground.router.execute(
+            JSONObject().put("type", "open_app").put("package", WECHAT_PACKAGE).put("clone_slot", "primary"),
+            policy,
+        )
+        assertTrue(rReuse.ok)
+        assertEquals("intent", rReuse.executorActual)
+        assertEquals(0, hForeground.intentBridge.launchAppCalls)
+
+        // 2. When not in WeChat and primary launch fails in dual-WeChat mode -> returns explicit WECHAT_OPEN_APP_FAILED / DUAL_WECHAT_LAUNCH_BLOCKED (never null errorCode / ACTION_FAILED!)
+        val hFail = createHarness(verifyPrimary = false)
+        hFail.livePkg = "com.android.launcher"
+        hFail.liveWinTitle = "Launcher"
+        hFail.liveWinId = 12
+        hFail.engine.onForegroundOrWindowChanged("com.android.launcher", nowMs = hFail.nowMs)
+        hFail.intentBridge.onLaunchApp = { _, _, _ ->
+            throw IllegalStateException("DUAL_WECHAT_LAUNCH_BLOCKED: multi-app resolver blocked")
+        }
+        val rBlocked = hFail.router.execute(
+            JSONObject().put("type", "open_app").put("package", WECHAT_PACKAGE).put("clone_slot", "primary"),
+            policy,
+        )
+        assertFalse(rBlocked.ok)
+        assertEquals("DUAL_WECHAT_LAUNCH_BLOCKED", rBlocked.errorCode)
+
+        hFail.intentBridge.onLaunchApp = { _, _, _ ->
+            throw SecurityException("LauncherApps startMainActivity denied")
+        }
+        val rDenied = hFail.router.execute(
+            JSONObject().put("type", "open_app").put("package", WECHAT_PACKAGE).put("clone_slot", "primary"),
+            policy,
+        )
+        assertFalse(rDenied.ok)
+        assertEquals("WECHAT_OPEN_APP_FAILED", rDenied.errorCode)
     }
 }

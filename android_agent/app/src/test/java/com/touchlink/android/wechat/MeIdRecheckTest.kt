@@ -27,6 +27,41 @@ class MeIdRecheckTest {
     }
 
     @Test
+    fun liveIconGluedMenuLabelsAndShopCardLandmarkRejectRightPromoFalseChatBubble() {
+        val live = listOf(
+            OcrLineBlock("6服务", intArrayOf(46, 285, 219, 306), 0.51f),
+            OcrLineBlock("收藏", intArrayOf(142, 362, 223, 380), 0.69f),
+            OcrLineBlock("囚朋友圈", intArrayOf(44, 425, 263, 444), 0.48f),
+            OcrLineBlock("小店与卡包", intArrayOf(141, 554, 348, 572), 0.85f),
+            OcrLineBlock("發设置", intArrayOf(43, 688, 215, 709), 0.53f),
+            OcrLineBlock("微信号：neomei", intArrayOf(261, 159, 534, 178), 0.67f),
+            OcrLineBlock("跨店满480减60: NIKE", intArrayOf(452, 546, 799, 561), 0.65f),
+            OcrLineBlock("AVA EDGE休闲鞋", intArrayOf(535, 564, 800, 579), 0.82f),
+            OcrLineBlock("微信", intArrayOf(96, 957, 152, 970), 0.72f),
+            OcrLineBlock("发现", intArrayOf(596, 957, 652, 970), 0.75f),
+            OcrLineBlock("我", intArrayOf(862, 957, 887, 970), 0.78f),
+        )
+        val cleanCrop = OcrLineBlock(
+            "微信号：neomei", intArrayOf(261, 159, 534, 178), 0.96f,
+            secondaryText = "微信号：neomei", secondaryConfidence = 0.98f,
+        )
+        val checked = check(live, cleanCrop)
+        assertTrue(verifier.verifyMeTabFromOcr(checked, "neomei").ok)
+        assertFalse(verifier.verifyMeTabFromOcr(checked, "other_id").ok)
+
+        val highConfId = live.map {
+            if (it.text.startsWith("微信号")) it.copy(confidence = 0.96f) else it
+        }
+        assertTrue(verifier.verifyMeTabFromOcr(highConfId, "neomei").ok)
+
+        val promoOnly = listOf(
+            OcrLineBlock("微信号：neomei", intArrayOf(261, 159, 534, 178), 0.96f),
+            OcrLineBlock("AVA EDGE休闲鞋", intArrayOf(535, 564, 800, 579), 0.92f),
+        )
+        assertFalse(verifier.verifyMeTabFromOcr(promoOnly, "neomei").ok)
+    }
+
+    @Test
     fun separatorDifferenceNeedsIndependentCropEvidenceAndExactAccount() {
         assertEquals("OCR_LOW_CONFIDENCE", verifier.verifyMeTabFromOcr(page, expected).errorCode)
         for (crop in listOf(

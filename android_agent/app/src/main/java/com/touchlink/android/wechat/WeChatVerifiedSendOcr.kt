@@ -466,7 +466,7 @@ internal object WeChatVerifiedSendOcr {
         val titleCandidates = mergeSameLineBlocks(topCands)
         val expectedClean = expectedDisplayName.trim()
         val matchedTitle = titleCandidates.firstOrNull { b ->
-            val t = b.text.trim()
+            val t = b.text.trim().trimStart { ch -> ch in "|｜丨/•·-—_[]【】()（）" }.trim()
             !VerifiedSendOcrPolicy.hasGroupTitleMarker(t) &&
                 (t == expectedClean || WeChatInAppAccountDetector.titlesMatch(t, expectedClean))
         }
@@ -1284,6 +1284,256 @@ internal object WeChatVerifiedSendOcr {
         } finally {
             runCatching { if (scaled !== crop && !scaled.isRecycled) scaled.recycle() }
             runCatching { if (!crop.isRecycled) crop.recycle() }
+        }
+    }
+
+    internal fun createEsp32PinyinDraftEnvironment(
+        svc: AgentAccessibilityService,
+        overlayGate: CaptureOverlayGate?,
+        esp32Bridge: com.touchlink.android.exec.Esp32Bridge,
+        cancelledChecker: () -> Boolean = { false },
+    ): WeChatEsp32PinyinDraftController.DraftEnvironment {
+        return object : WeChatEsp32PinyinDraftController.DraftEnvironment {
+            override val esp32: com.touchlink.android.exec.Esp32Bridge = esp32Bridge
+
+            override fun isCancelled(): Boolean = cancelledChecker()
+
+            override fun setControlledHardwareInputActive(active: Boolean) {
+                WeChatIsolationController.setPrepareFlowActive(active)
+                if (!active) {
+                    WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+                }
+            }
+
+            override fun checkPreconditions(expectedStableContactId: String): Pair<VerifiedContactSession?, String> {
+                val now = System.currentTimeMillis()
+                if (AgentRuntime.devicePaused.value) {
+                    return null to "DEVICE_PAUSED: 设备已暂停"
+                }
+                if (!svc.isDeviceInteractiveAndUnlocked()) {
+                    return null to "SCREEN_LOCKED: 屏幕已锁定或熄屏"
+                }
+                val liveWinId = currentSinglePrimaryWinId(svc) ?: -1
+                if (liveWinId > 0 && isPrimaryWindowEnvOk(svc, liveWinId, allowIme = true)) {
+                    val pre = svc.evaluateOcrWindowPrecondition()
+                    if (pre.ok && WeChatInAppAccountDetector.isWeChatPackage(pre.pkg) && pre.windowId == liveWinId) {
+                        WeChatIsolationController.engine.onWindowObservation(
+                            WindowObservationInput(
+                                pkg = pre.pkg,
+                                activity = pre.observedActivity,
+                                windowTitle = pre.windowTitle,
+                                windowId = pre.windowId,
+                                osWindowUserMatchPrimary = pre.osWindowUserMatchPrimary,
+                                visibleWindows = pre.visibleWindows,
+                                sampleGuardNowInsideLock = true,
+                            ),
+                        )
+                    }
+                    WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+                }
+                val guard = WeChatIsolationController.engine.checkScreenshotAllowed()
+                if (!guard.allowed || guard.source != WeChatWindowSource.PRIMARY_VERIFIED || !guard.inAppAccountVerified) {
+                    return null to "${guard.errorCode.ifBlank { "WECHAT_PRIMARY_UNVERIFIED" }}: 主微信未核验"
+                }
+                val contact = WeChatIsolationController.engine.getActiveVerifiedContact(now)
+                    ?: return null to "CONTACT_UNVERIFIED: 客户联系人未核验"
+                if (contact.role != ContactVerificationRole.CUSTOMER ||
+                    contact.androidUserId != 0 ||
+                    contact.cloneSlot != "primary" ||
+                    contact.sourceProof != SOURCE_PROOF_OCR_CONTACT_PROFILE ||
+                    contact.serverVerificationId.isBlank() ||
+                    contact.isServerReceiptExpired(now)
+                ) {
+                    return null to "CUSTOMER_CONTACT_REQUIRED: 当前未处于已核验主微信客户单聊"
+                }
+                if (expectedStableContactId.isNotBlank() && contact.stableContactId != expectedStableContactId.trim()) {
+                    return null to "STABLE_CONTACT_MISMATCH: 目标客户微信号不匹配"
+                }
+                if (contact.windowId <= 0 || currentSinglePrimaryWinId(svc) != contact.windowId) {
+                    return null to "WINDOW_CONTEXT_CHANGED: 前台不是已核验客户窗口"
+                }
+                if (!isPrimaryWindowEnvOk(svc, contact.windowId, allowIme = true)) {
+                    return null to "WINDOW_ENV_BLOCKED: 存在异常覆盖窗或账号环境失配"
+                }
+                return contact to ""
+            }
+
+            override suspend fun inspectChatDraft(
+                contact: VerifiedContactSession,
+                hideImeFirst: Boolean,
+            ): WeChatEsp32PinyinDraftController.ChatDraftSnapshot {
+                val surroundingBeforeHide = svc.readFocusedLeftOfCaret().orEmpty()
+                fun isFullSoftwareKeyboardVisible(): Boolean {
+                    val info = svc.inspectImeWindowBounds()
+                    val b = info.boundsNorm ?: return false
+                    return info.visible && (b[3] - b[1]) > 220
+                }
+                if (hideImeFirst && isFullSoftwareKeyboardVisible()) {
+                    WeChatIsolationController.setPrepareFlowActive(true)
+                    try {
+                        var tries = 0
+                        while (tries < 2 && isFullSoftwareKeyboardVisible()) {
+                            val fg = svc.getVisibleAppWindowMetas().singleOrNull()
+                            if (fg == null || fg.pkg != WECHAT_PACKAGE || !fg.isFocused) break
+                            svc.performGlobalNamedAction("back")
+                            delay(750L)
+                            tries++
+                        }
+                    } finally {
+                        WeChatIsolationController.setPrepareFlowActive(false)
+                        WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+                    }
+                }
+                val scan = captureSingleWindow(svc, overlayGate, contact.windowId, allowIme = true) { bmp ->
+                    scanBitmap(bmp, contact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+                } ?: return WeChatEsp32PinyinDraftController.ChatDraftSnapshot(
+                    ok = false,
+                    reason = "CAPTURE_FAILED",
+                )
+                val surroundingAfter = svc.readFocusedLeftOfCaret().orEmpty().ifBlank { surroundingBeforeHide }
+                return WeChatEsp32PinyinDraftController.ChatDraftSnapshot(
+                    ok = scan.ok,
+                    reason = scan.reason,
+                    titleText = scan.titleText,
+                    inputBoxNorm = scan.inputGeometry?.boxNorm,
+                    inputText = scan.inputText,
+                    surroundingText = surroundingAfter,
+                    hasSendButton = scan.hasSendButton,
+                    sendBoundsNorm = scan.sendBoundsNorm,
+                    imeVisible = svc.inspectImeVisibleForReconcile(),
+                )
+            }
+
+            override suspend fun captureCandidateBlocks(contact: VerifiedContactSession): List<OcrLineBlock> {
+                return withTimeoutOrNull(8_000L) {
+                    svc.withActiveImeWindowBitmap(
+                        overlayGate = null,
+                        beforeShotCheck = { isPrimaryWindowEnvOk(svc, contact.windowId, allowIme = true) },
+                    ) { imeBmp, imeBoundsNorm ->
+                        val iw = imeBmp.width
+                        val ih = imeBmp.height
+                        if (iw <= 0 || ih <= 0) return@withActiveImeWindowBitmap emptyList()
+                        // Detect top of visible IME UI inside translucent full-height InputMethod surfaces (e.g. ColorOS 1080x2256).
+                        var firstVisibleY = -1
+                        val sampleXs = IntArray(8) { idx -> ((iw * (idx + 1)) / 9).coerceIn(0, iw - 1) }
+                        var scanY = 0
+                        while (scanY < ih && firstVisibleY < 0) {
+                            for (sx in sampleXs) {
+                                val alpha = (imeBmp.getPixel(sx, scanY) ushr 24) and 0xFF
+                                if (alpha > 24) {
+                                    firstVisibleY = (scanY - 8).coerceAtLeast(0)
+                                    break
+                                }
+                            }
+                            scanY += 8
+                        }
+                        if (firstVisibleY < 0) return@withActiveImeWindowBitmap emptyList()
+                        val visibleHeight = (ih - firstVisibleY).coerceAtLeast(1)
+                        if (visibleHeight < 48) return@withActiveImeWindowBitmap emptyList()
+                        val stripBottomPx = if (visibleHeight <= 520) {
+                            ih
+                        } else {
+                            (firstVisibleY + (visibleHeight * 0.40f).toInt()).coerceIn(firstVisibleY + 96, ih)
+                        }
+                        val rawBlocks = recognizeRegion(imeBmp, 0, firstVisibleY, iw, stripBottomPx, scale = 2)
+                        val gx1 = imeBoundsNorm[0]
+                        val gy1 = imeBoundsNorm[1]
+                        val gw = (imeBoundsNorm[2] - imeBoundsNorm[0]).coerceAtLeast(1)
+                        val gh = (imeBoundsNorm[3] - imeBoundsNorm[1]).coerceAtLeast(1)
+                        rawBlocks.map { b ->
+                            val mapped = intArrayOf(
+                                (gx1 + (b.boundsNorm[0] * gw / 1000)).coerceIn(0, 1000),
+                                (gy1 + (b.boundsNorm[1] * gh / 1000)).coerceIn(0, 1000),
+                                (gx1 + (b.boundsNorm[2] * gw / 1000)).coerceIn(0, 1000),
+                                (gy1 + (b.boundsNorm[3] * gh / 1000)).coerceIn(0, 1000),
+                            )
+                            b.copy(boundsNorm = mapped)
+                        }
+                    }
+                } ?: emptyList()
+            }
+
+            override suspend fun readSurroundingLeftText(): String = svc.readFocusedLeftOfCaret().orEmpty()
+
+            override suspend fun clearInputDraft(): Boolean {
+                return runCatching {
+                    var cleared = svc.clearFocusedInputAndVerify()
+                    if (!cleared) {
+                        delay(450L)
+                        cleared = svc.clearFocusedInputAndVerify()
+                    }
+                    if (svc.inspectImeVisibleForReconcile()) {
+                        svc.performGlobalNamedAction("back")
+                        delay(500L)
+                    }
+                    WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+                    cleared
+                }.getOrDefault(false)
+            }
+
+            override suspend fun tapSendAndConfirmBubble(
+                contact: VerifiedContactSession,
+                expectedText: String,
+                sendCenterNorm: Pair<Int, Int>,
+            ): Pair<Boolean, String> {
+                val winId = contact.windowId
+                val preScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+                    scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
+                } ?: return false to "PRE_TAP_CAPTURE_FAILED"
+
+                val baselineGroups = clusterRightBubbleGroups(preScan.bubbleBlocks)
+                    .map { VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds) }
+                    .filter { VerifiedSendOcrPolicy.isRightBubbleGroup(it.bounds) }
+                    .sortedBy { it.bounds[3] }
+                val baselineBottom = baselineGroups.lastOrNull()
+                val baselineMatchCount = baselineGroups.count { VerifiedSendOcrPolicy.rightBubbleMatchesText(it.text, expectedText) }
+
+                WeChatIsolationController.setPrepareFlowActive(true)
+                try {
+                    val tapCmd = JSONObject()
+                        .put("cmd", "tap_abs")
+                        .put("x", sendCenterNorm.first)
+                        .put("y", sendCenterNorm.second)
+                        .toString()
+                    val tapAck = esp32Bridge.sendCommandAndWait(tapCmd, timeoutMs = 3500L)
+                    val tapAckOk = !tapAck.isNullOrBlank() && !tapAck.contains("\"ok\":false")
+                    if (!tapAckOk) {
+                        return false to "ESP32_SEND_TAP_ACK_UNKNOWN"
+                    }
+                    delay(1200L)
+                    WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+
+                    val deadline = System.currentTimeMillis() + 8_500L
+                    var attempt = 0
+                    while (attempt < 3 && System.currentTimeMillis() < deadline) {
+                        attempt++
+                        val pollScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+                            scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
+                        }
+                        if (pollScan != null && pollScan.ok && pollScan.inputText.isEmpty()) {
+                            val groups = clusterRightBubbleGroups(pollScan.bubbleBlocks).map {
+                                VerifiedSendOcrPolicy.BubbleGroupView(it.text, it.bounds)
+                            }
+                            val found = VerifiedSendOcrPolicy.findConfirmedNewBottomBubble(
+                                baselineBottom?.bounds,
+                                baselineBottom?.text.orEmpty(),
+                                baselineMatchCount,
+                                groups,
+                                pollScan.inputText,
+                                expectedText,
+                            )
+                            if (found != null) {
+                                return true to "verified_ocr_send_tap_confirmed"
+                            }
+                        }
+                        delay(500L)
+                    }
+                    return false to "SEND_BUBBLE_UNCONFIRMED"
+                } finally {
+                    WeChatIsolationController.setPrepareFlowActive(false)
+                    WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
+                }
+            }
         }
     }
 }

@@ -496,7 +496,7 @@ class ObservationGuardHelperTest {
         assertEquals("primary_verified", okObs.envelope.getString("wechat_window_source"))
         assertFalse(okObs.envelope.getBoolean("isolation_blocked"))
         assertEquals(ObserveTreeDiagStage.OK, okObs.treeDiagStats?.resolveStage(true, false, okObs.envelope.getJSONArray("nodes").length(), okObs.envelope.getJSONArray("nodes").length()))
-        assertTrue(okObs.debugDiagnostic.startsWith("OBS_TREE_DIAG stage=OK "))
+        if (com.touchlink.android.BuildConfig.DEBUG) assertTrue(okObs.debugDiagnostic.startsWith("OBS_TREE_DIAG stage=OK ")) else assertEquals("", okObs.debugDiagnostic)
 
         // 2. Empty nodes while source verified via OCR fallback (simulated verifiedPrimaryByOcr -> empty tree):
         // verify each failure stage classification without leaking secrets or touching guards.
@@ -590,8 +590,12 @@ class ObservationGuardHelperTest {
         assertFalse(emptyLive.envelope.getBoolean("isolation_blocked"))
         assertEquals(0, emptyLive.envelope.getJSONArray("nodes").length())
         assertEquals(0, emptyLive.envelope.getInt("node_count"))
-        assertTrue(emptyLive.debugDiagnostic.contains("guard=true/true"))
-        assertTrue(emptyLive.debugDiagnostic.contains("stage="))
+        if (com.touchlink.android.BuildConfig.DEBUG) {
+            assertTrue(emptyLive.debugDiagnostic.contains("guard=true/true"))
+            assertTrue(emptyLive.debugDiagnostic.contains("stage="))
+        } else {
+            assertEquals("", emptyLive.debugDiagnostic)
+        }
         // Wire envelope MUST NOT contain debug diagnostic fields
         assertFalse(emptyLive.envelope.has("debugStats"))
         assertFalse(emptyLive.envelope.has("debug_tree_diag"))
@@ -633,7 +637,7 @@ class ObservationGuardHelperTest {
             assertNull(bridgeNullObs.snapshot)
             assertNotNull(bridgeNullObs.treeDiagStats)
             assertTrue(bridgeNullObs.bridgeNull)
-            assertTrue(bridgeNullObs.debugDiagnostic.contains("stage=BRIDGE_NULL"))
+            if (com.touchlink.android.BuildConfig.DEBUG) assertTrue(bridgeNullObs.debugDiagnostic.contains("stage=BRIDGE_NULL")) else assertEquals("", bridgeNullObs.debugDiagnostic)
 
             AgentRuntime.clearLogs()
             val bridgeNullRpc = dispatcher.buildObserveRpcResult(bridgeNullObs, includeTree = true, debugEnabled = true)
@@ -664,7 +668,7 @@ class ObservationGuardHelperTest {
             val emptyWinObs = runBlocking { collector.collectDetailed(includeTree = true, includeScreenshot = false) }
             assertNotNull(emptyWinObs.snapshot)
             assertFalse(emptyWinObs.bridgeNull)
-            assertTrue(emptyWinObs.debugDiagnostic.contains("stage=EMPTY_WINDOWS"))
+            if (com.touchlink.android.BuildConfig.DEBUG) assertTrue(emptyWinObs.debugDiagnostic.contains("stage=EMPTY_WINDOWS")) else assertEquals("", emptyWinObs.debugDiagnostic)
 
             AgentRuntime.clearLogs()
             val emptyWinRpc = dispatcher.buildObserveRpcResult(emptyWinObs, includeTree = true, debugEnabled = true)
@@ -686,7 +690,7 @@ class ObservationGuardHelperTest {
             assertFalse(blockedObs.bridgeNull)
             assertTrue(blockedObs.envelope.getBoolean("isolation_blocked"))
             assertEquals(0, blockedObs.envelope.getInt("node_count"))
-            assertTrue(blockedObs.debugDiagnostic.contains("stage=GUARD_BLOCKED"))
+            if (com.touchlink.android.BuildConfig.DEBUG) assertTrue(blockedObs.debugDiagnostic.contains("stage=GUARD_BLOCKED")) else assertEquals("", blockedObs.debugDiagnostic)
 
             AgentRuntime.clearLogs()
             val blockedRpc = dispatcher.buildObserveRpcResult(blockedObs, includeTree = true, debugEnabled = true)
@@ -2470,9 +2474,13 @@ class ObservationGuardHelperTest {
                 )
             }
             val scrLogs = AgentRuntime.logs.value.filter { it.tag == "OBS_CACHE" }
-            assertEquals(1, scrLogs.size)
-            assertTrue(scrLogs[0].message.contains("skip=SCREENSHOT_NOT_ALLOWED"))
-            assertTrue(scrLogs[0].message.contains("attempted=false"))
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertEquals(1, scrLogs.size)
+                assertTrue(scrLogs[0].message.contains("skip=SCREENSHOT_NOT_ALLOWED"))
+                assertTrue(scrLogs[0].message.contains("attempted=false"))
+            } else {
+                assertEquals(0, scrLogs.size)
+            }
 
             // unread_reconcile non-screenshot runs reread path and emits sanitized OBS_CACHE without wire leakage
             AgentRuntime.clearLogs()
@@ -2489,8 +2497,12 @@ class ObservationGuardHelperTest {
             assertFalse(obsJson.has("cacheRereadDiag"))
             assertFalse(obsJson.has("cacheRereadDiagnostic"))
             val cacheLogs = AgentRuntime.logs.value.filter { it.tag == "OBS_CACHE" }
-            assertEquals(1, cacheLogs.size)
-            assertTrue(cacheLogs[0].message.contains("outcome=ADOPTED"))
+            if (com.touchlink.android.BuildConfig.DEBUG) {
+                assertEquals(1, cacheLogs.size)
+                assertTrue(cacheLogs[0].message.contains("outcome=ADOPTED"))
+            } else {
+                assertEquals(0, cacheLogs.size)
+            }
 
             // Release mode (debugEnabled = false) emits ZERO OBS_CACHE / OBS_DIAG logs
             AgentRuntime.clearLogs()
@@ -2759,9 +2771,13 @@ class ObservationGuardHelperTest {
                     }
                 )
                 val cacheLogs = AgentRuntime.logs.value.filter { it.tag == "OBS_CACHE" }
-                assertEquals(1, cacheLogs.size)
-                assertTrue(cacheLogs[0].message.contains("skip=NOT_ZERO_CHILD"))
-                assertTrue(cacheLogs[0].message.contains("clear_calls=0"))
+                if (com.touchlink.android.BuildConfig.DEBUG) {
+                    assertEquals(1, cacheLogs.size)
+                    assertTrue(cacheLogs[0].message.contains("skip=NOT_ZERO_CHILD"))
+                    assertTrue(cacheLogs[0].message.contains("clear_calls=0"))
+                } else {
+                    assertEquals(0, cacheLogs.size)
+                }
             }
 
             // 2. Desktop / NON_WECHAT app (API 32 & 36) MUST preserve desktop nodes & normal cache through final RPC so server can open WeChat

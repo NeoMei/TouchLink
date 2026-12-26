@@ -60,7 +60,10 @@ import com.touchlink.android.wechat.OneShotOcrConsentActivity
 import com.touchlink.android.wechat.VerificationReceipt
 import com.touchlink.android.wechat.WeChatChatBackfillVerifier
 import com.touchlink.android.wechat.WeChatContactVerifyTargetHelper
+import com.touchlink.android.wechat.VerifiedOperatorCommand
+import com.touchlink.android.wechat.WeChatEsp32PinyinDraftController
 import com.touchlink.android.wechat.WeChatGuardEngine
+import com.touchlink.android.wechat.WeChatVerifiedSendOcr
 import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatListUnreadEvidenceAnalyzer
@@ -175,7 +178,7 @@ class AgentForegroundService : Service() {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false, probeStopped = true)
             }
             val cleanMode = ocrMode.trim()
-            if (cleanMode != "live_baseline" && cleanMode != "live_increment" && cleanMode != "live_resume") {
+            if (cleanMode != "live_baseline" && cleanMode != "live_increment" && cleanMode != "live_resume" && cleanMode != "operator_command") {
                 return LiveTransientProbeStepResult(eligible = false, shouldContinue = false)
             }
             if (expectedConsentSessionId <= 0L) {
@@ -902,6 +905,8 @@ class AgentForegroundService : Service() {
     private val llm = VisionLlmClient()
     private val reportedContactVerificationIds = LinkedHashSet<String>()
     private val verificationReportLock = Any()
+    private val lastContactVerifyLaunchSpec =
+        java.util.concurrent.atomic.AtomicReference<Pair<com.touchlink.android.wechat.WeChatContactVerifyLaunchSpec, com.touchlink.android.wechat.WeChatBindingSnapshot>?>(null)
     private lateinit var scopedVerifyCoordinator: ScopedCustomerVerificationCoordinator
     private lateinit var unreadEvidenceCoordinator: WeChatListUnreadEvidenceCoordinator
     private lateinit var unreadExpiryScheduler: WeChatListUnreadEvidenceCoordinator.UnreadReconcileExpiryScheduler
@@ -914,6 +919,7 @@ class AgentForegroundService : Service() {
     private val screenLockReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                clearAllOperatorStagedState()
                 liveBottomConfirmSlot.clear()
                 preResultMonitorSlot.cancelAll()
                 AgentAccessibilityService.instance?.clearObservedWeChatActivityForLock()
@@ -946,19 +952,33 @@ class AgentForegroundService : Service() {
                 runA11ySingleChatBackfill(SettingsStore(this).load().wechatBackfillTargetCustomer)
             },
             onTapOcrBackfill = {
-                val cur = SettingsStore(this).load()
-                WeChatIsolationController.syncSettings(cur)
-                val mode = WeChatIsolationController.resolveOcrTapMode(
-                    primaryVerified = AgentRuntime.wechatPrimaryVerified.value,
-                )
-                launchUserConsentedOneShotOcr(
-                    ocrMode = mode,
-                    targetCustomer = WeChatContactVerifyTargetHelper.ocrTargetForMode(
-                        ocrMode = mode,
-                        explicitExtraTarget = "",
-                        persistedBackfillTarget = cur.wechatBackfillTargetCustomer,
-                    ),
-                )
+                scope.launch {
+                    val cur = SettingsStore(this@AgentForegroundService).load()
+                    WeChatIsolationController.syncSettings(cur)
+                    val svc = AgentAccessibilityService.instance
+                    val freshGuard = if (svc != null) {
+                        kotlinx.coroutines.withContext(Dispatchers.IO) {
+                            refreshPrimaryGuardFromLivePrecondition(svc).second
+                        }
+                    } else {
+                        val g = WeChatIsolationController.engine.checkScreenshotAllowed()
+                        WeChatIsolationController.updateRuntimeVerification(g)
+                        g
+                    }
+                    val mode = WeChatIsolationController.resolveOcrTapMode(
+                        primaryVerified = freshGuard.allowed && freshGuard.inAppAccountVerified,
+                    )
+                    mainHandler.post {
+                        launchUserConsentedOneShotOcr(
+                            ocrMode = mode,
+                            targetCustomer = WeChatContactVerifyTargetHelper.ocrTargetForMode(
+                                ocrMode = mode,
+                                explicitExtraTarget = "",
+                                persistedBackfillTarget = cur.wechatBackfillTargetCustomer,
+                            ),
+                        )
+                    }
+                }
             },
             onTapContactVerify = {
                 runContactVerificationStep()
@@ -983,6 +1003,12 @@ class AgentForegroundService : Service() {
             },
             onTapConfirmLatestBottom = {
                 enableLiveReceptionFromUser(explicitBottomConfirmTap = true)
+            },
+            onTapConfirmOperatorAction = {
+                confirmActiveOperatorAction()
+            },
+            onTapCancelOperatorAction = {
+                cancelActiveOperatorAction()
             },
         )
 
@@ -1041,6 +1067,9 @@ class AgentForegroundService : Service() {
             onLog = { tag, msg -> AgentRuntime.log(tag, msg) },
             nowMsProvider = { System.currentTimeMillis() },
         )
+        rpcDispatcher.setEsp32PinyinHandler { method, params ->
+            handleEsp32PinyinRpc(method, params)
+        }
         rpcDispatcher.setPrivateChatPreparer(
             WeChatPrivateChatPreparer(
                 controller = WeChatIsolationController,
@@ -1448,6 +1477,7 @@ class AgentForegroundService : Service() {
             ACTION_START_CONTACT_VERIFY -> startContactVerificationFromIntent(intent)
             ACTION_STEP_CONTACT_VERIFY -> runContactVerificationStep()
             ACTION_CANCEL_CONTACT_VERIFY -> {
+                lastContactVerifyLaunchSpec.set(null)
                 WeChatIsolationController.resetLiveForContactVerificationStart("已取消核验并停止旧实时接待会话")
                 scopedVerifyCoordinator.cancelOrInvalidate(
                     reasonCode = "CONTINUITY_CANCELLED",
@@ -1607,6 +1637,9 @@ class AgentForegroundService : Service() {
         explicitBottomConfirmTap: Boolean = false,
         expectedBottomConfirmContact: com.touchlink.android.wechat.VerifiedContactSession? = null,
     ) {
+        // Collapse the floating bar before starting user-consented screen capture so it never
+        // occludes WeChat bubbles or appears as an extra overlay window during authorization.
+        floatingBall.hide()
         liveBottomConfirmSlot.clear()
         val svc = AgentAccessibilityService.instance
         if (svc == null) {
@@ -1619,7 +1652,7 @@ class AgentForegroundService : Service() {
             reportOcrLaunchError(ocrMode, msg, "SCREEN_LOCKED")
             return
         }
-        val pre = svc.evaluateOcrWindowPrecondition()
+        val (pre, _) = refreshPrimaryGuardFromLivePrecondition(svc)
         if (!pre.ok) {
             reportOcrLaunchError(ocrMode, "${pre.errorCode}: ${pre.reasonZh}", pre.errorCode)
             return
@@ -1640,6 +1673,7 @@ class AgentForegroundService : Service() {
             expectedWindowId = pre.windowId,
             ocrMode = ocrMode,
         )
+        floatingBall.hide()
         val pendingSid = WeChatIsolationController.currentPendingConsentSessionId()
         if (ocrMode == "live_baseline" &&
             explicitBottomConfirmTap &&
@@ -1672,7 +1706,7 @@ class AgentForegroundService : Service() {
                 )
             }
         }
-        if ((ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") && pendingSid > 0L) {
+        if ((ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume" || ocrMode == "operator_command") && pendingSid > 0L) {
             preResultMonitorSlot.replaceAndTrack(pendingSid) {
                 scope.launch {
                     runBoundedLivePreResultConsentMonitor(
@@ -1694,7 +1728,7 @@ class AgentForegroundService : Service() {
                     )
                 }
             }
-        } else if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") {
+        } else if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume" || ocrMode == "operator_command") {
             preResultMonitorSlot.cancelAll()
         }
         try {
@@ -1737,7 +1771,7 @@ class AgentForegroundService : Service() {
             expectedVerificationEpoch = expectedVerificationEpoch,
             expectedConsentSessionId = expectedConsentSessionId,
         )
-        val isLive = ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume"
+        val isLive = ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume" || ocrMode == "operator_command"
         if (isLive) {
             preResultMonitorSlot.cancelIfMatches(
                 expectedConsentSessionId = expectedConsentSessionId,
@@ -1798,6 +1832,9 @@ class AgentForegroundService : Service() {
                 )
                 showVerificationReceipt("blocked", resolvedCode)
             }
+            "operator_command" -> {
+                reportOperatorOverlay("经理指令识字未完成", WeChatPrivacySanitizer.redactStrictWeChatMessage(formattedMsg))
+            }
             "live_baseline", "live_increment", "live_resume" -> {
                 if (expectedConsentSessionId > 0L) {
                     liveBottomConfirmSlot.clearIfMatches(expectedConsentSessionId)
@@ -1849,7 +1886,7 @@ class AgentForegroundService : Service() {
             -1L,
         )
         val callbackSessionId = if (expectedConsentSessionId > 0L) expectedConsentSessionId else launchedConsentSessionId
-        val isLiveOcrMode = ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume"
+        val isLiveOcrMode = ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume" || ocrMode == "operator_command"
         val supersededByNewerSession = WeChatIsolationController.engine.isOcrConsentSupersededByNewerSession(
             expectedFlowId = expectedFlowId,
             expectedVerificationEpoch = expectedEpoch,
@@ -1962,6 +1999,27 @@ class AgentForegroundService : Service() {
                                     }
                                     throw IllegalStateException("A11Y_DISABLED: 无障碍服务未开启，已中止本机识字")
                                 }
+                            if (ocrMode == "verify_step") {
+                                val tWait0 = System.currentTimeMillis()
+                                var attempts = 0
+                                while (System.currentTimeMillis() - tWait0 < 10_000L) {
+                                    attempts++
+                                    val probe = svc.evaluateOcrWindowPrecondition()
+                                    val expId = WeChatIsolationController.engine.currentPendingConsentExpectedWindowIdReadOnly()
+                                    val single = probe.visibleWindows.singleOrNull()
+                                    val sameExpectedUnreadable = !probe.ok && expId > 0 && (
+                                        (single != null && !single.rootReadable && single.windowId == expId &&
+                                            !WeChatInAppAccountDetector.hasCloneTitleMarker(single.windowTitle)) ||
+                                        (probe.visibleWindows.isEmpty() && probe.pkg.isBlank())
+                                    )
+                                    if (probe.ok) break
+                                    if (!sameExpectedUnreadable) break
+                                    Thread.sleep(300)
+                                }
+                                if (attempts > 1) {
+                                    AgentRuntime.log("VFY", "verify_step 截屏前等待微信窗口可读结束 attempts=$attempts costMs=${System.currentTimeMillis() - tWait0}")
+                                }
+                            }
                             val (pre, _) = evaluateAndConfirmOcrWindowPrecondition(
                                 preconditionProvider = { svc.evaluateOcrWindowPrecondition() },
                                 isUnlocked = { svc.isDeviceInteractiveAndUnlocked() },
@@ -2125,7 +2183,7 @@ class AgentForegroundService : Service() {
                     return@launch
                 }
 
-                if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") {
+                if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume" || ocrMode == "operator_command") {
                     val windowInput = com.touchlink.android.wechat.WindowObservationInput(
                         pkg = fgPkg,
                         windowTitle = winTitle,
@@ -2138,6 +2196,10 @@ class AgentForegroundService : Service() {
                     val guardDecision = WeChatIsolationController.engine.checkScreenshotAllowed()
                     val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
                     val unlocked = svc.isDeviceInteractiveAndUnlocked()
+                    if (ocrMode == "operator_command") {
+                        stageOperatorCommandFromOcr(blocks, windowInput, guardDecision, wsOnline, unlocked)
+                        return@launch
+                    }
                     val res = if (ocrMode == "live_baseline") {
                         val currentContact = WeChatIsolationController.engine.getActiveVerifiedContact()
                         val currentEpoch = WeChatIsolationController.engine.currentContactVerificationEpoch()
@@ -2364,6 +2426,7 @@ class AgentForegroundService : Service() {
             subtitle = safeMsg,
             showBackfillActions = true,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
+            isShow = true,
         ) ?: return
         mainHandler.post {
             applyOverlayRenderState(render)
@@ -2395,6 +2458,11 @@ class AgentForegroundService : Service() {
             pairingCode = launchSpec.pairingCode,
             expectedStableContactId = launchSpec.expectedStableContactId,
         )
+        if (res.ok) {
+            lastContactVerifyLaunchSpec.set(
+                launchSpec.copy(pairingCode = "") to WeChatIsolationController.engine.currentBindingSnapshot(),
+            )
+        }
         WeChatIsolationController.updateContactRuntimeState(res)
         startInForeground(
             content = if (AgentRuntime.remoteActive.value) "Server 托管 + 联系人核验就绪" else "微信联系人核验就绪",
@@ -2414,19 +2482,26 @@ class AgentForegroundService : Service() {
             isShow = true,
         )
         if (render != null) {
-            mainHandler.post { applyOverlayRenderState(render) }
+            mainHandler.post {
+                updateNotif("${render.title} · ${render.subtitle}".take(64))
+                applyOverlayRenderState(render)
+            }
+            Toast.makeText(applicationContext, subtitle, Toast.LENGTH_LONG).show()
         }
     }
 
     private fun runContactVerificationStep() {
         liveBottomConfirmSlot.clear()
         AgentRuntime.log("VFY", "核验点击")
-        reportVerifyOverlay("正在检查当前页面")
+        floatingBall.hide()
+        reportVerifyOverlay("正在检查当前页面", isShow = false)
         val settings = SettingsStore(this).load()
         WeChatIsolationController.syncSettings(settings)
         scope.launch {
+            AgentRuntime.log("VFY", "step_diag enter")
             val svc = AgentAccessibilityService.instance
             if (svc == null) {
+                AgentRuntime.log("VFY", "step_diag abort a11y_null")
                 if (scopedVerifyCoordinator.isScopedRoundActive()) {
                     scopedVerifyCoordinator.onControllerInvalidated("A11Y_DISABLED", "无障碍服务未开启")
                     return@launch
@@ -2437,6 +2512,7 @@ class AgentForegroundService : Service() {
                 return@launch
             }
             if (!svc.isDeviceInteractiveAndUnlocked()) {
+                AgentRuntime.log("VFY", "step_diag abort screen_locked")
                 if (scopedVerifyCoordinator.isScopedRoundActive()) {
                     scopedVerifyCoordinator.onControllerInvalidated("SCREEN_LOCKED", "屏幕已锁定或熄屏")
                     return@launch
@@ -2446,7 +2522,76 @@ class AgentForegroundService : Service() {
                 showVerificationReceipt("blocked", "SCREEN_LOCKED")
                 return@launch
             }
+            // Manager verification always uses OCR evidence; skip full A11Y tree traversal here
+            // because cross-process node queries on ColorOS can stall Binder and trigger ANR.
+            var pendingMeta = WeChatIsolationController.engine.currentPendingVerificationFlowMeta()
+            if (pendingMeta == null || pendingMeta.expired) {
+                val nowAutoMs = System.currentTimeMillis()
+                val pendingReply = pendingOperatorReply.get()?.takeIf { it.isAlive(nowAutoMs) }
+                if (pendingReply != null) {
+                    val autoRes = WeChatIsolationController.engine.startContactVerificationFlow(
+                        role = ContactVerificationRole.CUSTOMER,
+                        targetDisplayName = pendingReply.customerDisplayName,
+                        pairingCode = "",
+                        expectedStableContactId = pendingReply.customerId,
+                    )
+                    WeChatIsolationController.updateContactRuntimeState(autoRes)
+                    pendingMeta = WeChatIsolationController.engine.currentPendingVerificationFlowMeta()
+                    AgentRuntime.log("VFY", "已根据暂存代回自动初始化客户核验 handle=${pendingReply.handleCode}")
+                } else {
+                    val savedRenewal = lastContactVerifyLaunchSpec.get()
+                    val curBinding = WeChatIsolationController.engine.currentBindingSnapshot()
+                    if (savedRenewal != null &&
+                        savedRenewal.second == curBinding &&
+                        WeChatIsolationController.engine.getActiveVerifiedContact(nowAutoMs) == null
+                    ) {
+                        val renewSpec = savedRenewal.first
+                        val renewRes = WeChatIsolationController.engine.startContactVerificationFlow(
+                            role = renewSpec.role,
+                            targetDisplayName = renewSpec.targetDisplayName,
+                            pairingCode = "",
+                            expectedStableContactId = renewSpec.expectedStableContactId,
+                        )
+                        if (renewRes.ok) {
+                            WeChatIsolationController.updateContactRuntimeState(renewRes)
+                            pendingMeta = WeChatIsolationController.engine.currentPendingVerificationFlowMeta()
+                            AgentRuntime.log("VFY", "已自动续起上次核验目标 role=${renewSpec.role.wire}")
+                        }
+                    }
+                }
+            }
+            AgentRuntime.log("VFY", "step_diag role=${pendingMeta?.role} expired=${pendingMeta?.expired}")
+            if (pendingMeta != null && !pendingMeta.expired &&
+                pendingMeta.role == com.touchlink.android.wechat.ContactVerificationRole.MANAGER
+            ) {
+                val blocked = WeChatIsolationController.engine.expirePendingContactVerificationIfNeeded()
+                if (blocked != null) {
+                    AgentRuntime.log("VFY", "step_diag manager expired code=${blocked.errorCode}")
+                    WeChatIsolationController.updateContactRuntimeState(blocked)
+                    handleContactVerificationResult(blocked)
+                    showVerificationReceipt(blocked.step, blocked.errorCode)
+                    return@launch
+                }
+                val pre = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    kotlinx.coroutines.withTimeoutOrNull(4000L) { svc.evaluateOcrWindowPrecondition() }
+                }
+                AgentRuntime.log("VFY", "step_diag manager pre ok=${pre?.ok} code=${pre?.errorCode} win=${pre?.windowId}")
+                if (pre == null) {
+                    reportOcrLaunchError("verify_step", "检查当前微信窗口超时，请重试", "WECHAT_SOURCE_UNKNOWN")
+                    return@launch
+                }
+                if (!pre.ok) {
+                    reportOcrLaunchError("verify_step", "${pre.errorCode}: ${pre.reasonZh}", pre.errorCode)
+                    return@launch
+                }
+                AgentRuntime.log("VFY", "核验需要单次识字 role=manager primary=true")
+                AgentRuntime.setWechatContactVerifyStatus("请确认单次识别")
+                reportVerifyOverlay("请确认单次识别")
+                launchUserConsentedOneShotOcr("verify_step", "")
+                return@launch
+            }
             if (scopedVerifyCoordinator.isScopedRoundActive()) {
+                AgentRuntime.log("VFY", "step_diag scoped round active")
                 val snap = ScopedA11yVerifySnapshot(
                     a11yEnabled = true,
                     screenInteractive = true,
@@ -2457,7 +2602,16 @@ class AgentForegroundService : Service() {
                     return@launch
                 }
             }
-            val (windowInput, decision) = svc.captureRawWeChatTreeForUserBackfill()
+            AgentRuntime.log("VFY", "step_diag before captureRawWeChatTree")
+            val captured = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                kotlinx.coroutines.withTimeoutOrNull(5000L) { svc.captureRawWeChatTreeForUserBackfill() }
+            }
+            AgentRuntime.log("VFY", "step_diag after captureRawWeChatTree null=${captured == null}")
+            if (captured == null) {
+                reportOcrLaunchError("verify_step", "读取微信窗口结构超时，请重试", "WECHAT_SOURCE_UNKNOWN")
+                return@launch
+            }
+            val (windowInput, decision) = captured
             if (!com.touchlink.android.wechat.WeChatInAppAccountDetector.isWeChatPackage(windowInput.pkg)) {
                 val msg = "请先切到主微信窗口，再点击悬浮条「核验」"
                 AgentRuntime.setWechatContactVerifyStatus(msg)
@@ -2585,6 +2739,7 @@ class AgentForegroundService : Service() {
             AgentRuntime.setWechatContactVerifyStatus(okMsg)
             AgentRuntime.log("VFY", "联系人核验已确认 role=${sess.role.liveWire()}")
             showVerificationReceipt("confirmed", "")
+            refreshOperatorActionOverlayPrompt()
         }
     }
 
@@ -2692,12 +2847,731 @@ class AgentForegroundService : Service() {
         }
     }
 
+    private val stagedOperatorCommand = AtomicReference<VerifiedOperatorCommand.StagedManagerCommand?>(null)
+    private val pendingOperatorReply = AtomicReference<VerifiedOperatorCommand.Pending?>(null)
+    private val stagedHardwareDraft = AtomicReference<WeChatEsp32PinyinDraftController.StagedHardwareDraft?>(null)
+    private val hardwareDraftCancelled = AtomicBoolean(false)
+    private val submittedOperatorDedupeKeys = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+    private val operatorActionInFlight = AtomicBoolean(false)
+
+    private fun refreshPrimaryGuardFromLivePrecondition(
+        svc: AgentAccessibilityService,
+    ): Pair<AgentAccessibilityService.OcrWindowPrecondition, com.touchlink.android.wechat.GuardDecision> {
+        val pre = svc.evaluateOcrWindowPrecondition()
+        if (pre.ok && pre.pkg == WECHAT_PACKAGE && pre.windowId > 0) {
+            val winIn = com.touchlink.android.wechat.WindowObservationInput(
+                pkg = pre.pkg,
+                windowTitle = pre.windowTitle,
+                windowId = pre.windowId,
+                nodeCount = 0,
+                nodes = emptyList(),
+                visibleWindows = pre.visibleWindows,
+                sampleGuardNowInsideLock = true,
+            )
+            val evaluated = WeChatIsolationController.engine.onWindowObservation(winIn)
+            WeChatIsolationController.updateRuntimeVerification(evaluated)
+        }
+        val freshGuard = WeChatIsolationController.engine.checkScreenshotAllowed()
+        WeChatIsolationController.updateRuntimeVerification(freshGuard)
+        return pre to freshGuard
+    }
+
+    private fun clearAllOperatorStagedState() {
+        hardwareDraftCancelled.set(true)
+        stagedHardwareDraft.set(null)
+        stagedOperatorCommand.set(null)
+        pendingOperatorReply.set(null)
+        operatorActionInFlight.set(false)
+        if (::floatingBall.isInitialized) {
+            floatingBall.clearOperatorActionPrompt()
+        }
+    }
+
+    private fun rememberSubmittedOperatorDedupeKey(dedupeKey: String): Boolean {
+        val clean = dedupeKey.trim()
+        if (clean.isEmpty()) return false
+        synchronized(submittedOperatorDedupeKeys) {
+            if (clean in submittedOperatorDedupeKeys) {
+                return false
+            }
+            submittedOperatorDedupeKeys.add(clean)
+            while (submittedOperatorDedupeKeys.size > 64) {
+                val oldest = submittedOperatorDedupeKeys.firstOrNull() ?: break
+                submittedOperatorDedupeKeys.remove(oldest)
+            }
+            return true
+        }
+    }
+
+    private fun reportOperatorOverlay(title: String, subtitle: String) {
+        val safeSub = WeChatPrivacySanitizer.redactStrictWeChatMessage(subtitle)
+        val render = overlayCoordinator.onReceptionUpdate(
+            title = title,
+            subtitle = safeSub,
+            showBackfillActions = true,
+            liveActive = WeChatIsolationController.liveEngine.isActive(),
+            isShow = true,
+        ) ?: return
+        mainHandler.post {
+            applyOverlayRenderState(render)
+            updateNotif("${render.title} · ${render.subtitle}".take(64))
+        }
+    }
+
+    private fun refreshOperatorActionOverlayPrompt() {
+        val now = System.currentTimeMillis()
+        val staged = stagedOperatorCommand.get()
+        if (staged != null) {
+            if (!staged.isAlive(now)) {
+                stagedOperatorCommand.compareAndSet(staged, null)
+            } else {
+                val confirmLbl = if (staged.command.kind == VerifiedOperatorCommand.Kind.REPLY) "确认暂存" else "确认执行"
+                floatingBall.updateOperatorActionPrompt(
+                    visible = true,
+                    summaryText = "待确认：${staged.command.redactedSummary(staged.rescuedBySecondary)}",
+                    confirmLabel = confirmLbl,
+                    busy = operatorActionInFlight.get(),
+                )
+                return
+            }
+        }
+        val pending = pendingOperatorReply.get()
+        if (pending != null) {
+            if (!pending.isAlive(now)) {
+                pendingOperatorReply.compareAndSet(pending, null)
+                floatingBall.clearOperatorActionPrompt()
+                return
+            }
+            val contact = WeChatIsolationController.engine.getActiveVerifiedContact(now)
+            val custLabel = pending.customerDisplayName.ifBlank { "目标客户" }
+            if (contact != null && pending.matches(contact, now)) {
+                floatingBall.updateOperatorActionPrompt(
+                    visible = true,
+                    summaryText = "待发送：代回 ${pending.handleCode} → $custLabel（${pending.replyCharCount}字）",
+                    confirmLabel = "确认发送",
+                    busy = operatorActionInFlight.get(),
+                )
+                reportOperatorOverlay(
+                    title = "经理代回待确认",
+                    subtitle = "请在「$custLabel」私聊页点击「确认发送」",
+                )
+            } else {
+                floatingBall.updateOperatorActionPrompt(
+                    visible = true,
+                    summaryText = "已暂存代回 ${pending.handleCode} → $custLabel · 请先核验客户",
+                    confirmLabel = "去核验",
+                    busy = false,
+                )
+            }
+            return
+        }
+        val hwDraft = stagedHardwareDraft.get()
+        if (hwDraft != null) {
+            if (!hwDraft.isAlive(now)) {
+                stagedHardwareDraft.compareAndSet(hwDraft, null)
+                floatingBall.clearOperatorActionPrompt()
+                return
+            }
+            floatingBall.updateOperatorActionPrompt(
+                visible = true,
+                summaryText = "待发送：${hwDraft.redactedSummary()}",
+                confirmLabel = "确认发送",
+                busy = operatorActionInFlight.get(),
+            )
+            return
+        }
+        floatingBall.clearOperatorActionPrompt()
+    }
+
+    // Productized single-app OCR manager command capture: extracts short-code commands
+    // using dual-OCR corroboration/rescue without host precomputed digests, then presents
+    // an explicit in-product confirmation row on the floating bar before executing.
+    private fun stageOperatorCommandFromOcr(
+        blocks: List<OcrLineBlock>,
+        input: com.touchlink.android.wechat.WindowObservationInput,
+        decision: com.touchlink.android.wechat.GuardDecision,
+        online: Boolean,
+        unlocked: Boolean,
+    ) {
+        fun reject(code: String, reasonZh: String) {
+            AgentRuntime.log("RELAY", "capture rejected code=$code")
+            stagedOperatorCommand.set(null)
+            refreshOperatorActionOverlayPrompt()
+            reportOperatorOverlay("经理指令未就绪", reasonZh)
+        }
+
+        val now = System.currentTimeMillis()
+        val contact = WeChatIsolationController.engine.getActiveVerifiedContact(now)
+            ?: return reject("NO_CONTACT", "尚未完成经理联系人核验，请先点击「核验」")
+        if (contact.role != ContactVerificationRole.MANAGER ||
+            contact.androidUserId != 0 ||
+            contact.cloneSlot != "primary" ||
+            !contact.hasSufficientServerReceiptMargin(now) ||
+            !online ||
+            !unlocked ||
+            WeChatIsolationController.liveEngine.isActive()
+        ) {
+            return reject("MANAGER_REQUIRED", "当前不在已核验的主微信经理私聊，请先重新核验经理")
+        }
+
+        val pendingExisting = pendingOperatorReply.get()
+        if (pendingExisting != null && pendingExisting.isAlive(now)) {
+            return reject("REPLY_ALREADY_PENDING", "已有待发送的代回 ${pendingExisting.handleCode}，请先完成或取消后再识别新指令")
+        }
+
+        var rescuedVerbBlockText: String? = null
+        val conflictBlocks = ArrayList<Pair<IntArray, VerifiedOperatorCommand.CandidateResult.Conflict>>()
+        val readings = blocks.map { blk ->
+            when (val cand = VerifiedOperatorCommand.extractCandidate(blk)) {
+                is VerifiedOperatorCommand.CandidateResult.Ready -> {
+                    if (cand.rescuedBySecondary) {
+                        rescuedVerbBlockText = cand.effectiveLine.text.trim()
+                        cand.effectiveLine
+                    } else {
+                        blk
+                    }
+                }
+                is VerifiedOperatorCommand.CandidateResult.Conflict -> {
+                    conflictBlocks.add(blk.boundsNorm to cand)
+                    blk
+                }
+                is VerifiedOperatorCommand.CandidateResult.Rejected -> blk
+            }
+        }
+
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            readings,
+            conservativeManagerMode = true,
+        )
+        if (!parsed.ok || parsed.isGroupDetected) {
+            val code = parsed.errorCode.ifBlank { "NOT_PRIVATE" }
+            return reject(code, "当前界面不是有效经理单聊窗口（$code）")
+        }
+        val visible = parsed.items.filter {
+            !it.isSystemNotice && (
+                it.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND ||
+                    it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+                )
+        }
+        val last = visible.lastOrNull() ?: return reject("EMPTY", "未识别到经理聊天消息气泡")
+        if (visible.size < 2 || last.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
+            return reject("UNCONFIRMED_TAIL_" + last.side.name, "最新消息不是经理发来的新指令气泡")
+        }
+
+        // Fail closed if any constituent OCR line overlapping the latest inbound bubble had a dual-OCR conflict.
+        val overlappingConflict = conflictBlocks.firstOrNull { (bBounds, _) ->
+            bBounds.size == 4 && last.bounds.size == 4 &&
+                bBounds[3] >= last.bounds[1] - 12 && bBounds[1] <= last.bounds[3] + 12
+        }?.second
+        if (overlappingConflict != null) {
+            return reject(overlappingConflict.errorCode, overlappingConflict.reasonZh)
+        }
+
+        if (!last.hasCorroboratedConfidence && !WeChatChatBackfillVerifier.hasValidHighConfidence(last.confidence)) {
+            return reject("OCR_LOW_CONFIDENCE", "最新经理指令识字置信度不足，请重新点击「识字」")
+        }
+
+        val parsedCmd = VerifiedOperatorCommand.parse(last.text)
+            ?: return reject("NOT_OPERATOR_COMMAND", "最新左气泡不是有效短号指令（支持：记录/接管/回/交还 + 短号）")
+        val usedSecondaryRescue = rescuedVerbBlockText != null &&
+            VerifiedOperatorCommand.canonical(rescuedVerbBlockText!!) == parsedCmd.canonicalText
+
+        val priorAnchor = visible[visible.lastIndex - 1]
+        val reader = com.touchlink.android.wechat.WeChatLiveReceptionEngine()
+        val result = reader.resumeInterruptedOcrWithPriorTailAnchor(
+            ocrBlocks = readings,
+            input = input,
+            guardDecision = decision,
+            contactSession = contact,
+            wsOnline = online,
+            screenUnlocked = unlocked,
+            nowMs = now,
+            priorTailAnchorText = "",
+            resolvedOperatorAnchor = priorAnchor,
+            explicitOneTimeUserConsent = true,
+        )
+        if (result.status != LiveReceptionStatus.ACTIVE || result.pendingCount != 1) {
+            val code = result.errorCode.ifBlank { "NO_UNIQUE_NEW_COMMAND" }
+            return reject(code, "未能唯一锚定最新经理指令（$code），请确认聊天已滑到底部")
+        }
+        val msg = reader.peekAllPending().singleOrNull()
+            ?: return reject("QUEUE_CHANGED", "指令提取队列状态变化，请重新点击「识字」")
+        if (msg.contentText != last.text ||
+            msg.roleWire != "operator" ||
+            WeChatIsolationController.engine.getActiveVerifiedContact()?.serverVerificationId != msg.contactVerificationId
+        ) {
+            return reject("CONTACT_CHANGED", "识别期间经理核验状态已变化，请重新核验后重试")
+        }
+
+        val idHash = VerifiedOperatorCommand.digest(
+            "${msg.subscriptionId}|${msg.bindingVersion}|${priorAnchor.text.trim()}|${parsedCmd.canonicalText}"
+        )
+        val dedupeKey = "op:$idHash"
+        if (dedupeKey in submittedOperatorDedupeKeys) {
+            return reject("DUPLICATE_OPERATOR_COMMAND", "该条经理指令已提交过，请勿重复执行")
+        }
+        val verifiedMsg = msg.copy(
+            contentText = parsedCmd.canonicalText,
+            sourceMsgId = "op_$idHash",
+            dedupeKey = dedupeKey,
+        )
+        val expires = minOf(now + 180_000L, contact.effectiveServerExpiresAtMs())
+        val staged = VerifiedOperatorCommand.StagedManagerCommand(
+            command = parsedCmd,
+            message = verifiedMsg,
+            managerVerificationId = contact.serverVerificationId,
+            rescuedBySecondary = usedSecondaryRescue,
+            stagedAtMs = now,
+            expiresAtMs = expires,
+        )
+        stagedOperatorCommand.set(staged)
+        AgentRuntime.log(
+            "RELAY",
+            "staged manager command kind=${parsedCmd.kind.wire} handle=${parsedCmd.handleCode} rescued=$usedSecondaryRescue",
+        )
+        refreshOperatorActionOverlayPrompt()
+        val actionVerb = if (parsedCmd.kind == VerifiedOperatorCommand.Kind.REPLY) "确认暂存" else "确认执行"
+        reportOperatorOverlay(
+            title = "经理指令待确认",
+            subtitle = "已识别「${parsedCmd.redactedSummary(usedSecondaryRescue)}」，请点「$actionVerb」",
+        )
+    }
+
+    private fun cancelActiveOperatorAction() {
+        if (operatorActionInFlight.get()) return
+        hardwareDraftCancelled.set(true)
+        val hwDraft = stagedHardwareDraft.getAndSet(null)
+        val hadStaged = stagedOperatorCommand.getAndSet(null) != null
+        val hadPending = pendingOperatorReply.getAndSet(null) != null
+        floatingBall.clearOperatorActionPrompt()
+        if (hwDraft != null) {
+            scope.launch {
+                val svc = AgentAccessibilityService.instance
+                val cleared = if (svc != null) {
+                    WeChatVerifiedSendOcr.createEsp32PinyinDraftEnvironment(
+                        svc = svc,
+                        overlayGate = floatingBall,
+                        esp32Bridge = router.esp32Executor.internalBridge,
+                    ).clearInputDraft()
+                } else {
+                    false
+                }
+                AgentRuntime.log("ESP32_PY", "cancelled hardware draft id=${hwDraft.draftId} cleared=$cleared")
+                reportOperatorOverlay("硬件草稿已取消", if (cleared) "已清空输入框草稿，未发送任何消息" else "已取消发送，请手动核对输入框")
+            }
+            return
+        }
+        if (hadStaged || hadPending) {
+            AgentRuntime.log("RELAY", "operator action cancelled staged=$hadStaged pendingReply=$hadPending")
+            reportOperatorOverlay(
+                title = "经理指令已取消",
+                subtitle = if (hadPending) "已取消暂存代回，未向客户发送任何内容" else "已取消本次经理指令执行",
+            )
+        }
+    }
+
+    private fun confirmActiveOperatorAction() {
+        val now = System.currentTimeMillis()
+        val staged = stagedOperatorCommand.get()
+        if (staged != null) {
+            if (!staged.isAlive(now)) {
+                stagedOperatorCommand.compareAndSet(staged, null)
+                refreshOperatorActionOverlayPrompt()
+                reportOperatorOverlay("经理指令已过期", "待确认指令已超时失效，请重新点击「识字」")
+                return
+            }
+            val contact = WeChatIsolationController.engine.getActiveVerifiedContact(now)
+            val svc = AgentAccessibilityService.instance
+            val unlocked = svc?.isDeviceInteractiveAndUnlocked() == true
+            val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
+            if (contact == null ||
+                contact.role != ContactVerificationRole.MANAGER ||
+                contact.serverVerificationId != staged.managerVerificationId ||
+                !contact.hasSufficientServerReceiptMargin(now) ||
+                !unlocked ||
+                !wsOnline ||
+                !WeChatIsolationController.engine.checkScreenshotAllowed().allowed
+            ) {
+                stagedOperatorCommand.compareAndSet(staged, null)
+                refreshOperatorActionOverlayPrompt()
+                reportOperatorOverlay("经理会话已变更", "请留在已核验的经理私聊窗口重新点击「识字」")
+                return
+            }
+            if (!operatorActionInFlight.compareAndSet(false, true)) return
+            refreshOperatorActionOverlayPrompt()
+            scope.launch {
+                try {
+                    if (staged.command.kind == VerifiedOperatorCommand.Kind.REPLY) {
+                        val resolved = resolveOperatorReplyHandleOnServer(contact, staged.command.handleCode)
+                        if (!resolved.optBoolean("accepted", false)) {
+                            val code = resolved.optString("error_code", "HANDLE_INVALID")
+                            val detail = resolved.optString("error_detail", "短号未接管或已失效，无法代回")
+                            stagedOperatorCommand.compareAndSet(staged, null)
+                            AgentRuntime.log("RELAY", "resolve handle rejected code=$code")
+                            reportOperatorOverlay("代回暂存被拒绝", detail)
+                            return@launch
+                        }
+                        val customerStableId = resolved.optString("customer_stable_contact_id", "").trim()
+                        val customerDisplayName = resolved.optString("customer_display_name", "").trim()
+                        val takeoverVer = resolved.optInt("takeover_version", 0)
+                        if (customerStableId.isEmpty()) {
+                            stagedOperatorCommand.compareAndSet(staged, null)
+                            reportOperatorOverlay("客户身份未核实", "目标客户缺少已核验微信号，已阻断跨会话代回")
+                            return@launch
+                        }
+                        val expires = minOf(System.currentTimeMillis() + 300_000L, contact.effectiveServerExpiresAtMs())
+                        val pending = VerifiedOperatorCommand.Pending(
+                            message = staged.message,
+                            customerId = customerStableId,
+                            expires = expires,
+                            handleCode = staged.command.handleCode,
+                            customerDisplayName = customerDisplayName,
+                            takeoverVersion = takeoverVer,
+                            replyCharCount = staged.command.replyBody.codePointCount(0, staged.command.replyBody.length),
+                        )
+                        val prevPending = pendingOperatorReply.get()
+                        if (prevPending != null && prevPending.isAlive(System.currentTimeMillis())) {
+                            stagedOperatorCommand.compareAndSet(staged, null)
+                            reportOperatorOverlay("已有暂存代回", "请先处理或取消当前暂存代回")
+                            return@launch
+                        }
+                        pendingOperatorReply.set(pending)
+                        stagedOperatorCommand.compareAndSet(staged, null)
+                        AgentRuntime.log("RELAY", "staged verified reply handle=${pending.handleCode}, awaiting customer verification")
+                        reportOperatorOverlay(
+                            title = "已暂存代回 ${pending.handleCode}",
+                            subtitle = "请切到主微信「我」页并点「核验」核实客户「${customerDisplayName.ifBlank { customerStableId }}」",
+                        )
+                    } else {
+                        if (!stagedOperatorCommand.compareAndSet(staged, null)) return@launch
+                        if (!rememberSubmittedOperatorDedupeKey(staged.message.dedupeKey)) {
+                            reportOperatorOverlay("请勿重复提交", "该条经理指令已提交过")
+                            return@launch
+                        }
+                        val outcome = submitOperatorCommandResult(staged.message, notifyManager = true)
+                        reportOperatorOverlay(outcome.first, outcome.second)
+                    }
+                } finally {
+                    operatorActionInFlight.set(false)
+                    refreshOperatorActionOverlayPrompt()
+                }
+            }
+            return
+        }
+
+        val pending = pendingOperatorReply.get()
+        if (pending == null) {
+            val hwDraft = stagedHardwareDraft.get() ?: return
+            scope.launch { approveHardwareDraftFromUi(hwDraft) }
+            return
+        }
+        if (!pending.isAlive(now)) {
+            pendingOperatorReply.compareAndSet(pending, null)
+            refreshOperatorActionOverlayPrompt()
+            reportOperatorOverlay("暂存代回已过期", "暂存已超过有效期，未发送任何消息")
+            return
+        }
+        val customer = WeChatIsolationController.engine.getActiveVerifiedContact(now)
+        if (customer == null || !pending.matches(customer, now)) {
+            // Operator tapped "去核验" convenience button while customer is not yet verified
+            runContactVerificationStep()
+            return
+        }
+        val svc = AgentAccessibilityService.instance
+        val unlocked = svc?.isDeviceInteractiveAndUnlocked() == true
+        val wsOnline = AgentRuntime.wsState.value == WsConnState.REGISTERED
+        val singleWin = svc?.getVisibleAppWindowMetas()?.singleOrNull()
+        val inVerifiedCustomerWindow = singleWin != null &&
+            singleWin.pkg == WECHAT_PACKAGE &&
+            singleWin.isFocused &&
+            singleWin.isActive &&
+            !singleWin.isDialog &&
+            singleWin.rootReadable &&
+            customer.windowId > 0 &&
+            singleWin.windowId == customer.windowId
+        if (!unlocked || !wsOnline || !WeChatIsolationController.engine.checkScreenshotAllowed().allowed || !inVerifiedCustomerWindow) {
+            reportOperatorOverlay(
+                title = "请回到客户私聊",
+                subtitle = "请先切回已核验客户「${pending.customerDisplayName.ifBlank { customer.displayTitle }}」私聊窗口再点「确认发送」",
+            )
+            return
+        }
+        if (!operatorActionInFlight.compareAndSet(false, true)) return
+        if (!pendingOperatorReply.compareAndSet(pending, null)) {
+            operatorActionInFlight.set(false)
+            return
+        }
+        if (!rememberSubmittedOperatorDedupeKey(pending.message.dedupeKey)) {
+            operatorActionInFlight.set(false)
+            refreshOperatorActionOverlayPrompt()
+            reportOperatorOverlay("请勿重复发送", "该条经理代回已提交过，禁止重复发送")
+            return
+        }
+        floatingBall.updateOperatorActionPrompt(
+            visible = true,
+            summaryText = "正在向「${pending.customerDisplayName.ifBlank { customer.displayTitle }}」发送代回 ${pending.handleCode}…",
+            confirmLabel = "确认发送",
+            busy = true,
+        )
+        scope.launch {
+            try {
+                val outcome = submitOperatorCommandResult(pending.message, notifyManager = false)
+                reportOperatorOverlay(outcome.first, outcome.second)
+            } finally {
+                operatorActionInFlight.set(false)
+                refreshOperatorActionOverlayPrompt()
+            }
+        }
+    }
+
+    private suspend fun resolveOperatorReplyHandleOnServer(
+        managerContact: com.touchlink.android.wechat.VerifiedContactSession,
+        handleCode: String,
+    ): JSONObject {
+        return try {
+            val payload = JSONObject()
+                .put("subscription_id", managerContact.subscriptionId)
+                .put("binding_version", managerContact.bindingVersion ?: 0)
+                .put("verified_wechat_id", managerContact.primaryWechatId)
+                .put("stable_contact_id", managerContact.stableContactId)
+                .put("contact_verification_id", managerContact.serverVerificationId)
+                .put("wechat_clone_slot", "primary")
+                .put("clone_slot", "primary")
+                .put("android_user_id", 0)
+                .put("is_clone", false)
+                .put("handle_code", handleCode)
+            wsClient.pushEventWithAck("WECHAT_OPERATOR_RESOLVE_HANDLE", payload, timeoutMs = 10_000L)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            JSONObject()
+                .put("ok", false)
+                .put("accepted", false)
+                .put("error_code", "RESOLVE_HANDLE_TIMEOUT")
+                .put("error_detail", "查询短号状态超时或离线，请确认网络后重试")
+        }
+    }
+
+    private suspend fun submitOperatorCommandResult(
+        msg: com.touchlink.android.wechat.LiveInboundMessage,
+        notifyManager: Boolean,
+    ): Pair<String, String> {
+        return try {
+            val ack = wsClient.pushEventWithAck(
+                "WECHAT_CHAT_LIVE",
+                msg.toWirePayload().put("deliver_receipt_to_device", notifyManager),
+                timeoutMs = 25_000L,
+            )
+            val accepted = ack.optBoolean("accepted", ack.optBoolean("ok", false))
+            val errCode = ack.optString("error_code", "").trim()
+            val notifStatus = ack.optString("notification_status", "").trim()
+            AgentRuntime.log("RELAY", "ack accepted=$accepted code=${errCode.take(60)} notif=$notifStatus")
+            if (!accepted) {
+                val detail = ack.optString("error_detail", ack.optString("detail", errCode.ifBlank { "执行未通过" }))
+                "经理指令未生效" to detail
+            } else if (!notifyManager) {
+                "代回已提交" to "已向目标客户执行受控发送（禁止重复点击）"
+            } else if (notifStatus == "ui_displayed") {
+                "经理指令已生效" to "业务已执行，经理私聊回执已显示"
+            } else if (notifStatus.isNotEmpty()) {
+                "业务已生效 · 回执未显示" to "业务状态已更新，回执状态：$notifStatus${if (errCode.isNotEmpty()) " ($errCode)" else ""}"
+            } else {
+                "经理指令已提交" to "业务已受理，请在会话页或工作台核对回执"
+            }
+        } catch (e: Exception) {
+            AgentRuntime.log("RELAY", "command outcome unknown " + e.javaClass.simpleName)
+            if (e is CancellationException) throw e
+            "指令结果未知（禁重发）" to "等待服务端回执超时，请先核对工作台与微信界面，勿盲目重发"
+        }
+    }
+
+    private fun serializeAuditTrail(steps: List<WeChatEsp32PinyinDraftController.AuditStep>): org.json.JSONArray {
+        val arr = org.json.JSONArray()
+        for (s in steps) {
+            arr.put(
+                JSONObject()
+                    .put("seq", s.seq)
+                    .put("ts_ms", s.timestampMs)
+                    .put("action", s.action)
+                    .put("ok", s.ok)
+                    .put("detail", s.detail)
+            )
+        }
+        return arr
+    }
+
+    private suspend fun approveHardwareDraftFromUi(
+        hwDraft: WeChatEsp32PinyinDraftController.StagedHardwareDraft,
+    ): JSONObject {
+        val svc = AgentAccessibilityService.instance
+            ?: return JSONObject().put("ok", false).put("error_code", "A11Y_DISABLED")
+        if (!operatorActionInFlight.compareAndSet(false, true)) {
+            return JSONObject().put("ok", false).put("error_code", "BUSY")
+        }
+        if (!stagedHardwareDraft.compareAndSet(hwDraft, null)) {
+            operatorActionInFlight.set(false)
+            return JSONObject().put("ok", false).put("error_code", "DRAFT_ALREADY_CONSUMED")
+        }
+        floatingBall.updateOperatorActionPrompt(
+            visible = true,
+            summaryText = "正在发送：${hwDraft.redactedSummary()}…",
+            confirmLabel = "确认发送",
+            busy = true,
+        )
+        return try {
+            refreshPrimaryGuardFromLivePrecondition(svc)
+            val env = WeChatVerifiedSendOcr.createEsp32PinyinDraftEnvironment(
+                svc = svc,
+                overlayGate = floatingBall,
+                esp32Bridge = router.esp32Executor.internalBridge,
+            )
+            when (val res = WeChatEsp32PinyinDraftController.approveAndSendStagedDraft(env, hwDraft)) {
+                is WeChatEsp32PinyinDraftController.SendApprovalOutcome.UiDisplayed -> {
+                    AgentRuntime.log("ESP32_PY", "hardware pinyin send confirmed id=${res.draftId} steps=${res.auditTrail.size}")
+                    reportOperatorOverlay("硬件拼音已发送", "已在发送侧确认右侧新气泡且输入框清空")
+                    JSONObject()
+                        .put("ok", true)
+                        .put("draft_id", res.draftId)
+                        .put("delivery_status", "ui_displayed")
+                        .put("delivered_to_wechat_ui", true)
+                        .put("retry_allowed", false)
+                        .put("audit_steps", serializeAuditTrail(res.auditTrail))
+                }
+                is WeChatEsp32PinyinDraftController.SendApprovalOutcome.UnknownNoRetry -> {
+                    AgentRuntime.log("ESP32_PY", "hardware pinyin send outcome unknown id=${res.draftId} code=${res.errorCode}")
+                    reportOperatorOverlay("发送结果未知（禁重发）", res.reasonZh)
+                    JSONObject()
+                        .put("ok", false)
+                        .put("draft_id", res.draftId)
+                        .put("delivery_status", "unknown")
+                        .put("error_code", res.errorCode)
+                        .put("retry_allowed", false)
+                        .put("audit_steps", serializeAuditTrail(res.auditTrail))
+                }
+                is WeChatEsp32PinyinDraftController.SendApprovalOutcome.RejectedBeforeTap -> {
+                    AgentRuntime.log("ESP32_PY", "hardware pinyin send rejected before tap code=${res.errorCode}")
+                    reportOperatorOverlay("硬件发送前拦截", res.reasonZh)
+                    JSONObject()
+                        .put("ok", false)
+                        .put("delivery_status", "rejected")
+                        .put("error_code", res.errorCode)
+                        .put("error_detail", res.reasonZh)
+                        .put("retry_allowed", false)
+                }
+            }
+        } finally {
+            operatorActionInFlight.set(false)
+            refreshOperatorActionOverlayPrompt()
+        }
+    }
+
+    private suspend fun handleEsp32PinyinRpc(method: String, params: JSONObject): JSONObject {
+        val svc = AgentAccessibilityService.instance
+            ?: return JSONObject().put("ok", false).put("error_code", "A11Y_DISABLED")
+        return when (method) {
+            "wechat.esp32PinyinCancel" -> {
+                hardwareDraftCancelled.set(true)
+                val old = stagedHardwareDraft.getAndSet(null)
+                val env = WeChatVerifiedSendOcr.createEsp32PinyinDraftEnvironment(
+                    svc = svc,
+                    overlayGate = floatingBall,
+                    esp32Bridge = router.esp32Executor.internalBridge,
+                )
+                val cleared = env.clearInputDraft()
+                refreshOperatorActionOverlayPrompt()
+                reportOperatorOverlay("硬件草稿已取消", if (cleared) "已清空输入框草稿" else "已取消硬件草稿")
+                JSONObject()
+                    .put("ok", true)
+                    .put("cancelled_draft_id", old?.draftId.orEmpty())
+                    .put("input_cleared", cleared)
+            }
+            "wechat.esp32PinyinApproveSend" -> {
+                val reqDraftId = params.optString("draft_id", "").trim()
+                val cur = stagedHardwareDraft.get()
+                    ?: return JSONObject().put("ok", false).put("error_code", "NO_STAGED_DRAFT")
+                if (reqDraftId.isNotEmpty() && cur.draftId != reqDraftId) {
+                    return JSONObject().put("ok", false).put("error_code", "DRAFT_ID_MISMATCH")
+                }
+                approveHardwareDraftFromUi(cur)
+            }
+            "wechat.esp32PinyinDraft" -> {
+                if (stagedHardwareDraft.get()?.isAlive(System.currentTimeMillis()) == true) {
+                    return JSONObject().put("ok", false).put("error_code", "DRAFT_ALREADY_STAGED")
+                }
+                val expectedStableId = params.optString("stable_contact_id", "").trim()
+                val targetText = params.optString("target_text", "").trim()
+                val rawSegments = params.optJSONArray("segments")
+                val clearOnAbort = params.optBoolean("clear_on_abort", true)
+                hardwareDraftCancelled.set(false)
+                refreshPrimaryGuardFromLivePrecondition(svc)
+                val env = WeChatVerifiedSendOcr.createEsp32PinyinDraftEnvironment(
+                    svc = svc,
+                    overlayGate = floatingBall,
+                    esp32Bridge = router.esp32Executor.internalBridge,
+                    cancelledChecker = { hardwareDraftCancelled.get() },
+                )
+                when (
+                    val res = WeChatEsp32PinyinDraftController.stageControlledPinyinDraft(
+                        env = env,
+                        expectedStableContactId = expectedStableId,
+                        targetText = targetText,
+                        explicitSegments = rawSegments,
+                    )
+                ) {
+                    is WeChatEsp32PinyinDraftController.DraftOutcome.ReadyForApproval -> {
+                        stagedHardwareDraft.set(res.draft)
+                        AgentRuntime.log("ESP32_PY", "staged hardware pinyin draft id=${res.draft.draftId} steps=${res.draft.auditTrail.size}")
+                        refreshOperatorActionOverlayPrompt()
+                        reportOperatorOverlay(
+                            title = "硬件拼音草稿已核对",
+                            subtitle = "整句与标点已核实，请在手机点击「确认发送」或「取消」",
+                        )
+                        JSONObject()
+                            .put("ok", true)
+                            .put("status", "ready_for_approval")
+                            .put("draft_id", res.draft.draftId)
+                            .put("summary", res.draft.redactedSummary())
+                            .put("send_dispatched", false)
+                            .put("audit_steps", serializeAuditTrail(res.draft.auditTrail))
+                    }
+                    is WeChatEsp32PinyinDraftController.DraftOutcome.Aborted -> {
+                        val cleaned = if (res.partialTyped && clearOnAbort) env.clearInputDraft() else false
+                        AgentRuntime.log("ESP32_PY", "hardware pinyin draft aborted code=${res.errorCode} partial=${res.partialTyped} cleaned=$cleaned")
+                        refreshOperatorActionOverlayPrompt()
+                        reportOperatorOverlay("硬件拼音已中止", "${res.errorCode}: ${res.reasonZh}")
+                        JSONObject()
+                            .put("ok", false)
+                            .put("status", "aborted")
+                            .put("error_code", res.errorCode)
+                            .put("error_detail", res.reasonZh)
+                            .put("partial_typed", res.partialTyped)
+                            .put("input_cleared", cleaned)
+                            .put("send_dispatched", false)
+                            .put("audit_steps", serializeAuditTrail(res.auditTrail))
+                    }
+                }
+            }
+            else -> JSONObject().put("ok", false).put("error_code", "UNSUPPORTED_METHOD")
+        }
+    }
+
     private fun disableLiveReceptionFromUser() {
         liveBottomConfirmSlot.clear()
+        preResultMonitorSlot.cancelAll()
+        WeChatIsolationController.cancelOcrConsentSuspension()
         stopLiveWatchLoop()
         val res = WeChatIsolationController.disableLiveReception("已手动停止接待当前会话")
         if (WeChatIsolationController.isPrepareFlowActive()) {
             rpcDispatcher.cancelActiveWork("已手动停止接待当前会话")
+        }
+        if (!scopedVerifyCoordinator.isScopedRoundActive() && !AgentRuntime.isRunning.value) {
+            if (capture.isActive()) {
+                capture.stop()
+            }
+            startInForeground(
+                content = if (AgentRuntime.remoteActive.value) "Server 托管待命（实时接待已停止）" else "待命（实时接待已停止）",
+                withMediaProjection = hasActiveMediaProjection(),
+            )
         }
         reportLiveOverlay(res)
     }
@@ -2778,6 +3652,7 @@ class AgentForegroundService : Service() {
             subtitle = subtitleInput,
             showBackfillActions = true,
             liveActive = active,
+            isShow = true,
             awaitingBottomConfirm = res.awaitingBottomConfirm ||
                 res.errorCode == "HISTORY_BASELINE_SCROLL_REJECTED" ||
                 res.errorCode == "CHAT_NOT_AT_BOTTOM",
@@ -2798,14 +3673,18 @@ class AgentForegroundService : Service() {
         }
     }
 
-    private fun reportVerifyOverlay(msg: String, title: String = "联系人核验") {
+    private fun reportVerifyOverlay(msg: String, title: String = "联系人核验", isShow: Boolean = true) {
         val safeMsg = WeChatPrivacySanitizer.redactStrictWeChatMessage(msg)
         val render = overlayCoordinator.onReceptionUpdate(
             title = title,
             subtitle = safeMsg,
             showBackfillActions = true,
             liveActive = WeChatIsolationController.liveEngine.isActive(),
+            isShow = isShow,
         ) ?: return
+        if (!isShow) {
+            floatingBall.hide()
+        }
         mainHandler.post {
             applyOverlayRenderState(render)
             updateNotif("${render.title} · ${render.subtitle}".take(64))
@@ -3048,6 +3927,7 @@ class AgentForegroundService : Service() {
     }
 
     private fun handleEmergencyStop(reason: String) {
+        clearAllOperatorStagedState()
         liveBottomConfirmSlot.clear()
         loopJob?.cancel()
         loopJob = null
@@ -3478,6 +4358,7 @@ class AgentForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        clearAllOperatorStagedState()
         if (activeInstance === this) {
             activeInstance = null
         }

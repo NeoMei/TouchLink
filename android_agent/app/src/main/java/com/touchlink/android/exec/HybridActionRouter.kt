@@ -180,8 +180,8 @@ class HybridActionRouter internal constructor(
         }
 
         // Controlled OCR verified-send path (single focused primary WeChat window, empty a11y tree).
-        val engine = WeChatIsolationController.engine
-        val nowMs = System.currentTimeMillis()
+        val engine = guard.currentEngine()
+        val nowMs = guard.currentNowMs()
         val rawActiveContact = engine.getActiveVerifiedContact(nowMs)
         val isOcrPrimaryProof = engine.isOcrPrimaryVerified()
         val isOcrContactSession = rawActiveContact?.sourceProof == SOURCE_PROOF_OCR_CONTACT_PROFILE

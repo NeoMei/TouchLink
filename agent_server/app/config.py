@@ -91,7 +91,7 @@ class Settings(BaseSettings):
     android_apk_filename: str = "touchlink-latest.apk"
     android_apk_download_url: str = ""  # Optional external CDN/OSS URL override
     android_apk_store_url: str = ""  # Optional WeChat-friendly store URL (e.g. 应用宝)
-    android_app_version: str = "0.5.7"
+    android_app_version: str = "0.5.8"
     android_app_sha256_cert_fingerprints: str = ""  # Comma-separated SHA-256 fingerprints for Android App Links
 
     @property

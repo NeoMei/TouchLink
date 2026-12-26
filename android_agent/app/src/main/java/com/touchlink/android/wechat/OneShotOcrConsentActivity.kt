@@ -695,7 +695,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
         }
         val data = res.data
         if (res.resultCode == RESULT_OK && data != null) {
-            val consentSessionId = if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") {
+            val consentSessionId = if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume" || ocrMode == "operator_command") {
                 val sid = WeChatIsolationController.noteLiveOcrSystemConsentResult(
                     ocrMode = ocrMode,
                     expectedFlowId = expectedFlowId,
@@ -710,6 +710,16 @@ class OneShotOcrConsentActivity : ComponentActivity() {
                     }
                 }
                 sid
+            } else if (ocrMode == "verify_step") {
+                val confirmed = WeChatIsolationController.engine.noteVerifyStepOcrSystemConsentResult(
+                    ocrMode = ocrMode,
+                    expectedFlowId = expectedFlowId,
+                    expectedVerificationEpoch = expectedVerificationEpoch,
+                    ownWindowId = coordinator.registeredWindowId(),
+                    expectedConsentSessionId = expectedConsentSessionId,
+                )
+                AgentRuntime.log("VFY", "verify_step 系统授权结果确认 confirmed=$confirmed sid=$expectedConsentSessionId")
+                expectedConsentSessionId
             } else {
                 -1L
             }
@@ -726,7 +736,7 @@ class OneShotOcrConsentActivity : ComponentActivity() {
             }
             ContextCompat.startForegroundService(this, svc)
         } else {
-            if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume") {
+            if (ocrMode == "live_baseline" || ocrMode == "live_increment" || ocrMode == "live_resume" || ocrMode == "operator_command") {
                 WeChatIsolationController.noteLiveOcrSystemConsentCancelledOrEmpty(
                     ocrMode = ocrMode,
                     expectedFlowId = expectedFlowId,

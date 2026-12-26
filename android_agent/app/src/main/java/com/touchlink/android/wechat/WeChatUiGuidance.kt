@@ -88,7 +88,7 @@ internal object WeChatUiGuidance {
             }
         }
         if (stage != ContinuityProofStage.INVALIDATED && code == "NOT_ME_TAB_SCREEN") {
-            return VerificationReceipt("待核我页", "切到主微信「我」页点核验")
+            return VerificationReceipt("单应用已授权", "免重选 · 点右下角「我」再点核验")
         }
         return verificationReceipt(continuityStageStepName(stage), code)
     }
