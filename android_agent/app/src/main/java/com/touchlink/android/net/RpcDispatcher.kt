@@ -290,6 +290,18 @@ class RpcDispatcher(
         val includeTree = params.optBoolean("include_tree", true)
         val includeScreenshot = params.optBoolean("include_screenshot", false)
         val somOverlay = params.optBoolean("som_overlay", false)
+        val fuseOcr = params.optBoolean("fuse_ocr", false)
+        val cropArr = params.optJSONArray("crop_box")
+        val cropBox = if (cropArr != null && cropArr.length() == 4) {
+            intArrayOf(
+                cropArr.optInt(0, 0),
+                cropArr.optInt(1, 0),
+                cropArr.optInt(2, 1000),
+                cropArr.optInt(3, 1000),
+            )
+        } else {
+            null
+        }
         val quality = params.optInt("screenshot_quality", 84)
         val maxDim = params.optInt("screenshot_max_dim", 1440).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
@@ -318,6 +330,8 @@ class RpcDispatcher(
             somOverlay = somOverlay,
             purpose = purpose,
             expectedBindingEpoch = preCaptureEpoch,
+            fuseOcr = fuseOcr,
+            cropBox = cropBox,
         )
         recordUnreadReconcileIfRequested(params, obs, includeTree, expectedBindingEpoch = preCaptureEpoch)
         return buildObserveRpcResult(obs, includeTree, purpose = purpose)
@@ -402,6 +416,18 @@ class RpcDispatcher(
         val returnObserve = params.optBoolean("return_observe", true)
         val includeScreenshot = params.optBoolean("include_screenshot", false)
         val somOverlay = params.optBoolean("som_overlay", false)
+        val fuseOcr = params.optBoolean("fuse_ocr", false)
+        val cropArr = params.optJSONArray("crop_box")
+        val cropBox = if (cropArr != null && cropArr.length() == 4) {
+            intArrayOf(
+                cropArr.optInt(0, 0),
+                cropArr.optInt(1, 0),
+                cropArr.optInt(2, 1000),
+                cropArr.optInt(3, 1000),
+            )
+        } else {
+            null
+        }
         val quality = params.optInt("screenshot_quality", 78)
         val maxDim = params.optInt("screenshot_max_dim", 1080).coerceIn(480, 2400)
         val maxNodes = params.optInt("max_nodes", 140)
@@ -435,6 +461,7 @@ class RpcDispatcher(
                     maxNodes = maxNodes,
                     screenshotMaxDim = maxDim,
                     somOverlay = somOverlay,
+                    fuseOcr = fuseOcr,
                 )
                 out.put("observation", obs)
             }

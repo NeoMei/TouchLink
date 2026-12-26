@@ -16,6 +16,7 @@ internal interface RouterA11yBridge {
     fun currentPackage(): String
     suspend fun waitForUiSettled(minWaitMs: Long, quietMs: Long, maxWaitMs: Long)
     fun captureUiTree(maxNodes: Int, updateCache: Boolean): UiTreeSnapshot?
+    fun getCachedSnapshot(snapshotId: String?): UiTreeSnapshot? = null
     fun eventsSince(sinceMs: Long): List<String>
     fun resolveSelectorCenter(selObj: JSONObject, humanize: HumanizeMode, snapshotId: String?): Pair<Int, Int>?
 }
@@ -82,6 +83,9 @@ private object DefaultRouterA11yBridge : RouterA11yBridge {
 
     override fun captureUiTree(maxNodes: Int, updateCache: Boolean): UiTreeSnapshot? =
         AgentAccessibilityService.instance?.captureUiTree(maxNodes = maxNodes, updateCache = updateCache)
+
+    override fun getCachedSnapshot(snapshotId: String?): UiTreeSnapshot? =
+        AgentAccessibilityService.instance?.getCachedSnapshot(snapshotId)
 
     override fun eventsSince(sinceMs: Long): List<String> =
         AgentAccessibilityService.instance?.eventsSince(sinceMs).orEmpty()
@@ -260,49 +264,81 @@ class HybridActionRouter internal constructor(
 
         val currentPkg = bridge.currentPackage()
 
+        // Pre-execution Safety Net (target drift self-healing & unexpected dialog/disappearance interception)
+        var effectiveAction = action
+        var effectivePolicy = policy
+        var healedCenterOverride: Pair<Int, Int>? = null
+        var preValidatedLiveSnap: UiTreeSnapshot? = null
+        if (!requireVerifiedStable && bridge.hasService() && PreExecutionSafetyNet.shouldValidate(action, policy)) {
+            val refSnap = bridge.getCachedSnapshot(policy.snapshotId)
+            val liveSnap = bridge.captureUiTree(maxNodes = 120, updateCache = false)
+            preValidatedLiveSnap = liveSnap
+            when (val verdict = PreExecutionSafetyNet.evaluate(action, refSnap, liveSnap, humanize)) {
+                is SafetyNetVerdict.Intercepted -> {
+                    AgentRuntime.log("SAFE", "[${verdict.errorCode}] 执行前安全网拦截($type): ${verdict.detail}")
+                    return ExecResult(
+                        ok = false,
+                        executorActual = "safety_net",
+                        fallbackReason = "safety_net_${verdict.category}",
+                        errorCode = verdict.errorCode,
+                        detail = verdict.detail,
+                    )
+                }
+                is SafetyNetVerdict.Pass -> {
+                    effectiveAction = verdict.action
+                    healedCenterOverride = verdict.healedCenter
+                    if (verdict.wasShifted) {
+                        // Target shifted on live screen: drop stale snapshotId so executors bind against live coordinates/tree
+                        effectivePolicy = policy.copy(snapshotId = null)
+                        AgentRuntime.log("SAFE", "执行前安全网坐标自愈($type): ${verdict.note}")
+                    }
+                }
+            }
+        }
+
         // Step 0: Direct L3 ESP32 actions or forced hardware policy
         val isExplicitEspAction = type.startsWith("esp_")
-        val isPkgForcedEsp = currentPkg.isNotBlank() && currentPkg in policy.esp32OnlyPackages
-        if (!requireVerifiedStable && (isExplicitEspAction || policy.executor == "esp32")) {
-            val center = resolvePointIfA11yAvailable(action, humanize, policy.snapshotId)
+        val isPkgForcedEsp = currentPkg.isNotBlank() && currentPkg in effectivePolicy.esp32OnlyPackages
+        if (!requireVerifiedStable && (isExplicitEspAction || effectivePolicy.executor == "esp32")) {
+            val center = healedCenterOverride ?: resolvePointIfA11yAvailable(effectiveAction, humanize, effectivePolicy.snapshotId)
             verifyGuard()?.let { return it }
             val espRes = esp32Executor.executeWithGuard(
-                action = action,
+                action = effectiveAction,
                 overrideCenter = center,
                 fallbackReason = if (isPkgForcedEsp) "pkg_forced_esp32" else null,
                 humanize = humanize,
                 guardCheck = dispatchGuard,
             )
             if (!espRes.ok && ActionIsolationGuard.isBlockedResult(espRes)) return espRes
-            return attachExpectIfNeeded(espRes, policy, beforeHash = null)
+            return attachExpectIfNeeded(espRes, effectivePolicy, beforeHash = null)
         }
 
         // Step 1: L1 Native Intent / System API fast path
-        if (!requireVerifiedStable && (intentExecutor.canHandle(type) || policy.executor == "intent")) {
+        if (!requireVerifiedStable && (intentExecutor.canHandle(type) || effectivePolicy.executor == "intent")) {
             verifyGuard()?.let { return it }
-            val res = intentExecutor.executeWithGuard(action, dispatchGuard)
+            val res = intentExecutor.executeWithGuard(effectiveAction, dispatchGuard)
             if (!res.ok && ActionIsolationGuard.isBlockedResult(res)) return res
             if (res.ok && (type == "open_app" || type == "open_uri")) {
                 bridge.waitForUiSettled(
                     minWaitMs = if (humanize == HumanizeMode.STEALTH) 550L else 380L,
                     quietMs = 300L,
-                    maxWaitMs = policy.settleWaitMs.coerceAtLeast(1150L),
+                    maxWaitMs = effectivePolicy.settleWaitMs.coerceAtLeast(1150L),
                 )
             }
-            return attachExpectIfNeeded(res, policy, beforeHash = null)
+            return attachExpectIfNeeded(res, effectivePolicy, beforeHash = null)
         }
 
         // Stealth hardware-preferred mode: use ESP32 HID directly when ready
-        if (VerifiedSendRoutingPolicy.canUseStealthEsp32(requireVerifiedStable, humanize, policy.executor) &&
+        if (VerifiedSendRoutingPolicy.canUseStealthEsp32(requireVerifiedStable, humanize, effectivePolicy.executor) &&
             esp32Executor.isReady() && canFallbackToEsp32(type)
         ) {
-            val pt = resolvePointIfA11yAvailable(action, humanize, policy.snapshotId)
+            val pt = healedCenterOverride ?: resolvePointIfA11yAvailable(effectiveAction, humanize, effectivePolicy.snapshotId)
             val needsCoords = type in setOf("click_node", "long_click_node", "tap_coord", "double_tap")
             if (!needsCoords || pt != null) {
                 verifyGuard()?.let { return it }
                 AgentRuntime.log("RTR", "Stealth 模式: 直走 ESP32 物理输入 ($type)")
                 val res = esp32Executor.executeWithGuard(
-                    action = action,
+                    action = effectiveAction,
                     overrideCenter = pt,
                     fallbackReason = "stealth_hw_preferred",
                     humanize = humanize,
@@ -310,8 +346,8 @@ class HybridActionRouter internal constructor(
                 )
                 if (!res.ok && ActionIsolationGuard.isBlockedResult(res)) return res
                 if (res.ok) {
-                    bridge.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = policy.settleWaitMs)
-                    return attachExpectIfNeeded(res, policy, beforeHash = null)
+                    bridge.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = effectivePolicy.settleWaitMs)
+                    return attachExpectIfNeeded(res, effectivePolicy, beforeHash = null)
                 }
                 verifyGuard()?.let { return it }
             }
@@ -320,28 +356,29 @@ class HybridActionRouter internal constructor(
         // If current package is marked esp32-only for UI interactions, skip L2 A11y
         if (!requireVerifiedStable && isPkgForcedEsp) {
             AgentRuntime.log("RTR", "包名 $currentPkg 命中强制硬件策略，直走 ESP32")
-            val center = resolvePointIfA11yAvailable(action, humanize, policy.snapshotId)
+            val center = healedCenterOverride ?: resolvePointIfA11yAvailable(effectiveAction, humanize, effectivePolicy.snapshotId)
             verifyGuard()?.let { return it }
             val res = esp32Executor.executeWithGuard(
-                action = action,
+                action = effectiveAction,
                 overrideCenter = center,
                 fallbackReason = "pkg_forced_esp32",
                 humanize = humanize,
                 guardCheck = dispatchGuard,
             )
             if (!res.ok && ActionIsolationGuard.isBlockedResult(res)) return res
-            return attachExpectIfNeeded(res, policy, beforeHash = null)
+            return attachExpectIfNeeded(res, effectivePolicy, beforeHash = null)
         }
 
         // If A11y is disabled (e.g., Clean-OS phone pool), route directly to ESP32 if allowed
         if (!a11yExecutor.isAvailable()) {
-            return if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, policy.fallback) &&
+            return if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, effectivePolicy.fallback) &&
                 canFallbackToEsp32(type)
             ) {
                 verifyGuard()?.let { return it }
                 AgentRuntime.log("RTR", "无障碍未启用，降级至 ESP32 执行 $type")
                 esp32Executor.executeWithGuard(
-                    action = action,
+                    action = effectiveAction,
+                    overrideCenter = healedCenterOverride,
                     fallbackReason = "a11y_disabled",
                     humanize = humanize,
                     guardCheck = dispatchGuard,
@@ -362,24 +399,24 @@ class HybridActionRouter internal constructor(
         }
 
         // Step 2: L2 Accessibility execution + safe change/expect verification (never overwrites snapshot cache!)
-        val shouldVerify = policy.verifyChange && type in setOf("click_node", "long_click_node", "tap_coord", "double_tap")
+        val shouldVerify = effectivePolicy.verifyChange && type in setOf("click_node", "long_click_node", "tap_coord", "double_tap")
         val hasBridgeSvc = bridge.hasService()
-        val beforeSnap = if ((shouldVerify || policy.expect != null) && hasBridgeSvc) {
-            bridge.captureUiTree(maxNodes = 90, updateCache = false)
+        val beforeSnap = if ((shouldVerify || effectivePolicy.expect != null) && hasBridgeSvc) {
+            preValidatedLiveSnap ?: bridge.captureUiTree(maxNodes = 90, updateCache = false)
         } else null
         val beforeHash = if (beforeSnap != null && beforeSnap.nodes.isNotEmpty()) beforeSnap.treeHash else null
         val beforeActionTs = System.currentTimeMillis()
 
         verifyGuard()?.let { return it }
         val a11yAction = if (requireVerifiedStable && type == "tap") {
-            JSONObject(action.toString()).put("type", "tap_coord")
+            JSONObject(effectiveAction.toString()).put("type", "tap_coord")
         } else {
-            action
+            effectiveAction
         }
         val l2Result = a11yExecutor.executeWithGuard(
             action = a11yAction,
             humanize = humanize,
-            snapshotId = policy.snapshotId,
+            snapshotId = effectivePolicy.snapshotId,
             guardCheck = dispatchGuard,
         )
         if (!l2Result.ok && ActionIsolationGuard.isBlockedResult(l2Result)) return l2Result
@@ -394,10 +431,10 @@ class HybridActionRouter internal constructor(
 
         if (l2Result.ok) {
             // If caller specified an explicit post-condition (`expect`), verify it directly!
-            if (policy.expect != null && hasBridgeSvc) {
-                val met = a11yExecutor.verifyExpect(policy.expect, beforeHash)
-                if (met || !policy.idempotent ||
-                    !VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, policy.fallback) ||
+            if (effectivePolicy.expect != null && hasBridgeSvc) {
+                val met = a11yExecutor.verifyExpect(effectivePolicy.expect, beforeHash)
+                if (met || !effectivePolicy.idempotent ||
+                    !VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, effectivePolicy.fallback) ||
                     l2Result.resolvedCenterNorm == null
                 ) {
                     return l2Result.copy(expectMet = met)
@@ -405,27 +442,27 @@ class HybridActionRouter internal constructor(
                 verifyGuard()?.let { return it }
                 AgentRuntime.log("RTR", "动作未达成 expect 断言，安全降级 ESP32 重试")
                 val espRes = esp32Executor.executeWithGuard(
-                    action = action,
-                    overrideCenter = l2Result.resolvedCenterNorm,
+                    action = effectiveAction,
+                    overrideCenter = healedCenterOverride ?: l2Result.resolvedCenterNorm,
                     fallbackReason = "expect_not_met",
                     humanize = humanize,
                     guardCheck = dispatchGuard,
                 )
                 if (!espRes.ok && ActionIsolationGuard.isBlockedResult(espRes)) return espRes
-                val metAfter = a11yExecutor.verifyExpect(policy.expect, beforeHash)
+                val metAfter = a11yExecutor.verifyExpect(effectivePolicy.expect, beforeHash)
                 return espRes.copy(expectMet = metAfter)
             }
 
             if (!shouldVerify || beforeHash == null || !hasBridgeSvc) {
                 if (hasBridgeSvc && type in setOf("click_node", "tap_coord", "scroll_node", "swipe_coord", "drag", "global_action")) {
-                    bridge.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = policy.settleWaitMs)
+                    bridge.waitForUiSettled(minWaitMs = 260L, quietMs = 240L, maxWaitMs = effectivePolicy.settleWaitMs)
                 }
                 return l2Result
             }
             bridge.waitForUiSettled(
-                minWaitMs = policy.verifyWaitMs.coerceAtMost(350L),
+                minWaitMs = effectivePolicy.verifyWaitMs.coerceAtMost(350L),
                 quietMs = 260L,
-                maxWaitMs = policy.settleWaitMs,
+                maxWaitMs = effectivePolicy.settleWaitMs,
             )
 
             // Guard against accidental double-tap on non-idempotent buttons (send/submit/pay):
@@ -433,18 +470,18 @@ class HybridActionRouter internal constructor(
             // 2) If system delivered VIEW_CLICKED / VIEW_SCROLLED / VIEW_TEXT_CHANGED / WINDOW_STATE / TOAST -> action succeeded!
             val deliveredEvents = bridge.eventsSince(beforeActionTs)
             val afterHash = bridge.captureUiTree(maxNodes = 90, updateCache = false)?.treeHash ?: ""
-            if (!policy.idempotent || deliveredEvents.isNotEmpty() || afterHash != beforeHash) {
+            if (!effectivePolicy.idempotent || deliveredEvents.isNotEmpty() || afterHash != beforeHash) {
                 return l2Result
             }
             // Genuine zero-effect click on an idempotent target -> safe fallback to ESP32 hardware touch
-            if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, policy.fallback) &&
+            if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, effectivePolicy.fallback) &&
                 l2Result.resolvedCenterNorm != null
             ) {
                 verifyGuard()?.let { return it }
                 AgentRuntime.log("RTR", "无障碍点击后零事件且界面无变化，自动降级 ESP32 硬件点击 ${l2Result.resolvedCenterNorm}")
                 return esp32Executor.executeWithGuard(
-                    action = action,
-                    overrideCenter = l2Result.resolvedCenterNorm,
+                    action = effectiveAction,
+                    overrideCenter = healedCenterOverride ?: l2Result.resolvedCenterNorm,
                     fallbackReason = "a11y_no_ui_change",
                     humanize = humanize,
                     guardCheck = dispatchGuard,
@@ -454,11 +491,11 @@ class HybridActionRouter internal constructor(
         }
 
         // Step 3: L2 failed -> auto-fallback to ESP32 when permitted & coordinates exist
-        if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, policy.fallback) &&
+        if (VerifiedSendRoutingPolicy.canRouteToEsp32Fallback(requireVerifiedStable, effectivePolicy.fallback) &&
             canFallbackToEsp32(type)
         ) {
-            val center = l2Result.resolvedCenterNorm
-                ?: if (action.has("x") && action.has("y")) action.optInt("x") to action.optInt("y") else null
+            val center = healedCenterOverride ?: l2Result.resolvedCenterNorm
+                ?: if (effectiveAction.has("x") && effectiveAction.has("y")) effectiveAction.optInt("x") to effectiveAction.optInt("y") else null
             val needsCoords = type in setOf("click_node", "long_click_node", "tap_coord", "double_tap")
             if (!needsCoords || center != null) {
                 verifyGuard()?.let { return it }
@@ -472,7 +509,7 @@ class HybridActionRouter internal constructor(
                     guardCheck = dispatchGuard,
                 )
                 if (!espRes.ok && ActionIsolationGuard.isBlockedResult(espRes)) return espRes
-                return attachExpectIfNeeded(espRes, policy, beforeHash)
+                return attachExpectIfNeeded(espRes, effectivePolicy, beforeHash)
             }
         }
 

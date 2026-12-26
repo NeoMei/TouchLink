@@ -52,6 +52,7 @@ class ObservationEnvelope(BaseModel):
     screenshot_blocked: bool = False
     som_overlay: bool = False
     visual_hash: str = ""
+    crop_box: list[int] | None = None
 
 
 class DeviceRegisterParams(BaseModel):

@@ -121,7 +121,7 @@ def create_app(
 
     app = FastAPI(
         title="TouchLink Server · 灵指中枢",
-        version="0.5.0",
+        version="0.5.5",
         description="TouchLink（灵指）多租户混合执行手机 Agent 控制面（L1 Intent + L2 Accessibility + L3 ESP32 BLE HID）",
         docs_url=None if settings.is_prod else "/docs",
         redoc_url=None if settings.is_prod else "/redoc",

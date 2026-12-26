@@ -9,6 +9,8 @@ import android.view.WindowManager
 import com.touchlink.android.BuildConfig
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.a11y.ObserveTreeDiagStage
+import com.touchlink.android.a11y.OcrTextBox
+import com.touchlink.android.a11y.OcrTreeFuser
 import com.touchlink.android.a11y.ScreenshotCaptureResult
 import com.touchlink.android.a11y.SomAnnotator
 import com.touchlink.android.a11y.UiTreeExtractDiagStats
@@ -49,6 +51,7 @@ data class ExecPolicy(
     val idempotent: Boolean = true,
     val expect: JSONObject? = null,
     val deadlineMs: Long = 0L,
+    val safetyNet: Boolean = true,
 ) {
     companion object {
         fun fromJson(obj: JSONObject?): ExecPolicy {
@@ -79,6 +82,7 @@ data class ExecPolicy(
                 idempotent = obj.optBoolean("idempotent", true),
                 expect = obj.optJSONObject("expect"),
                 deadlineMs = obj.optLong("deadline_ms", 0L).coerceIn(0L, 180_000L),
+                safetyNet = obj.optBoolean("safety_net", true),
             )
         }
     }
@@ -642,6 +646,8 @@ internal interface ObservationBridge {
         quality: Int,
         minFrameTimeMs: Long,
     ): ScreenshotCaptureResult
+    suspend fun recognizeOfflineOcrBoxes(jpegBase64: String): List<OcrTextBox> = emptyList()
+    fun updateCachedSnapshot(snapshot: UiTreeSnapshot) {}
 }
 
 private class DefaultObservationBridge(
@@ -775,6 +781,13 @@ private class DefaultObservationBridge(
         }
         return raw
     }
+
+    override suspend fun recognizeOfflineOcrBoxes(jpegBase64: String): List<OcrTextBox> =
+        OcrTreeFuser.recognizeJpegBase64OnDevice(jpegBase64)
+
+    override fun updateCachedSnapshot(snapshot: UiTreeSnapshot) {
+        AgentAccessibilityService.instance?.updateCachedSnapshot(snapshot)
+    }
 }
 
 class ObservationCollector internal constructor(
@@ -806,6 +819,8 @@ class ObservationCollector internal constructor(
         maskPasswords: Boolean = true,
         screenshotMaxDim: Int = 1440,
         somOverlay: Boolean = false,
+        fuseOcr: Boolean = false,
+        cropBox: IntArray? = null,
     ): JSONObject {
         return collectDetailed(
             includeTree = includeTree,
@@ -815,6 +830,8 @@ class ObservationCollector internal constructor(
             maskPasswords = maskPasswords,
             screenshotMaxDim = screenshotMaxDim,
             somOverlay = somOverlay,
+            fuseOcr = fuseOcr,
+            cropBox = cropBox,
         ).envelope
     }
 
@@ -826,6 +843,8 @@ class ObservationCollector internal constructor(
         maskPasswords: Boolean = true,
         screenshotMaxDim: Int = 1440,
         somOverlay: Boolean = false,
+        fuseOcr: Boolean = false,
+        cropBox: IntArray? = null,
     ): CollectedObservation = collectDetailedForPurpose(
         includeTree = includeTree,
         includeScreenshot = includeScreenshot,
@@ -834,6 +853,8 @@ class ObservationCollector internal constructor(
         maskPasswords = maskPasswords,
         screenshotMaxDim = screenshotMaxDim,
         somOverlay = somOverlay,
+        fuseOcr = fuseOcr,
+        cropBox = cropBox,
     )
 
     internal suspend fun collectDetailedForPurpose(
@@ -846,6 +867,8 @@ class ObservationCollector internal constructor(
         somOverlay: Boolean = false,
         purpose: String = "",
         expectedBindingEpoch: UnreadReconcileBindingEpoch? = null,
+        fuseOcr: Boolean = false,
+        cropBox: IntArray? = null,
     ): CollectedObservation {
         val hasA11y = bridge.hasA11y()
         val screenUnlocked = bridge.isDeviceUnlocked()
@@ -986,12 +1009,22 @@ class ObservationCollector internal constructor(
 
         val prePkg = capturedForGuard?.pkg?.trim().orEmpty().ifBlank { bridge.currentPackage().trim() }
         val preWinId = bridge.currentActiveWindowId()
+        val isWeChatContext = WeChatInAppAccountDetector.isWeChatPackage(prePkg) ||
+            guardDecision.source != WeChatWindowSource.NON_WECHAT
+        val wantOcrFusion = includeTree &&
+            !isWeChatContext &&
+            (fuseOcr || (includeScreenshot && OcrTreeFuser.shouldAutoFuseOcr(snap)))
 
+        var activeSnap: UiTreeSnapshot? = snap
         var finalB64: String? = null
         var somApplied = false
 
-        if (includeScreenshot) {
-            val somNodes = if (somOverlay && snap != null && snap.nodes.isNotEmpty()) snap.nodes else null
+        if (includeScreenshot || wantOcrFusion) {
+            val somNodes = if (!wantOcrFusion && includeScreenshot && somOverlay && snap != null && snap.nodes.isNotEmpty()) {
+                snap.nodes
+            } else {
+                null
+            }
             val cap: ScreenshotCaptureResult = when {
                 hasA11y && bridge.supportsA11yScreenshot() -> {
                     val res = bridge.takeA11yScreenshot(
@@ -1080,17 +1113,65 @@ class ObservationCollector internal constructor(
                 return returnBlocked(postIsolationDecision, envelope)
             }
 
-            finalB64 = cap.jpegBase64
-            somApplied = cap.somApplied
-            if (cap.jpegBase64 != null) {
-                envelope.put("screenshot_b64", cap.jpegBase64)
+            if (wantOcrFusion && !cap.jpegBase64.isNullOrBlank()) {
+                val ocrBoxes = runCatching { bridge.recognizeOfflineOcrBoxes(cap.jpegBase64) }.getOrDefault(emptyList())
+                if (ocrBoxes.isNotEmpty()) {
+                    val (dispW, dispH) = bridge.getDisplaySize()
+                    val baseSnap = activeSnap ?: UiTreeSnapshot(
+                        tsMs = System.currentTimeMillis(),
+                        pkg = prePkg,
+                        activity = bridge.currentActivity(),
+                        screenW = dispW,
+                        screenH = dispH,
+                        treeHash = "",
+                        nodes = emptyList(),
+                        imeVisible = false,
+                        windowCount = 1,
+                        snapshotId = "ocr_${System.currentTimeMillis()}",
+                    )
+                    val fused = OcrTreeFuser.fuse(baseSnap, ocrBoxes, maxNodes = maxNodes)
+                    if (fused !== baseSnap) {
+                        activeSnap = fused
+                        bridge.updateCachedSnapshot(fused)
+                        val fusedJson = fused.toJson()
+                        if (fused.snapshotId.isNotEmpty()) envelope.put("snapshot_id", fused.snapshotId)
+                        envelope.put("tree_hash", fused.treeHash)
+                        envelope.put("node_count", fused.nodes.size)
+                        envelope.put("truncated_nodes", fused.truncatedNodes)
+                        envelope.put("nodes", fusedJson.optJSONArray("nodes") ?: JSONArray())
+                    }
+                }
+            }
+
+            if (includeScreenshot) {
+                var outJpeg = cap.jpegBase64
+                var outSom = cap.somApplied
+                if (wantOcrFusion && somOverlay && outJpeg != null && activeSnap != null && activeSnap.nodes.isNotEmpty()) {
+                    outJpeg = SomAnnotator.annotateJpegBase64(outJpeg, activeSnap.nodes, screenshotQuality)
+                    outSom = true
+                }
+                if (outJpeg != null && cropBox != null && cropBox.size == 4) {
+                    outJpeg = SomAnnotator.cropNormalizedJpegBase64(outJpeg, cropBox, max(screenshotQuality, 86))
+                    envelope.put("crop_box", JSONArray().apply { cropBox.forEach { put(it) } })
+                }
+                finalB64 = outJpeg
+                somApplied = outSom
+                if (outJpeg != null) {
+                    envelope.put("screenshot_b64", outJpeg)
+                } else {
+                    envelope.put("screenshot_b64", JSONObject.NULL)
+                }
+                envelope.put("screenshot_source", cap.source)
+                envelope.put("screenshot_blocked", cap.blocked)
+                envelope.put("som_overlay", outSom)
+                envelope.put("visual_hash", cap.visualHash)
             } else {
                 envelope.put("screenshot_b64", JSONObject.NULL)
+                envelope.put("screenshot_source", "none")
+                envelope.put("screenshot_blocked", cap.blocked)
+                envelope.put("som_overlay", false)
+                envelope.put("visual_hash", cap.visualHash)
             }
-            envelope.put("screenshot_source", cap.source)
-            envelope.put("screenshot_blocked", cap.blocked)
-            envelope.put("som_overlay", cap.somApplied)
-            envelope.put("visual_hash", cap.visualHash)
         } else {
             envelope.put("screenshot_b64", JSONObject.NULL)
             envelope.put("screenshot_source", "none")
@@ -1099,10 +1180,10 @@ class ObservationCollector internal constructor(
             envelope.put("visual_hash", "")
         }
 
-        if (snap != null) {
-            val diff = UiTreeExtractor.computeUiDiff(previousObservedSnapshot, snap)
+        if (activeSnap != null) {
+            val diff = UiTreeExtractor.computeUiDiff(previousObservedSnapshot, activeSnap)
             if (diff != null) envelope.put("ui_diff", diff)
-            previousObservedSnapshot = snap
+            previousObservedSnapshot = activeSnap
         }
 
         if (hasA11y) {
@@ -1237,7 +1318,7 @@ class ObservationCollector internal constructor(
 
         val activeWinId = bridge.currentActiveWindowId()
         return CollectedObservation(
-            snapshot = snap,
+            snapshot = activeSnap,
             envelope = annotated.envelope,
             screenshotB64 = annotated.screenshotB64,
             screenshotBlocked = annotated.screenshotBlocked,
