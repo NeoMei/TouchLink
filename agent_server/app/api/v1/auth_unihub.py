@@ -374,6 +374,15 @@ async def unihub_native_password_login(
     }
 
 
+@router.get("/unihub/native-methods")
+async def unihub_native_methods(request: Request):
+    client = _get_unihub_client(request)
+    try:
+        return await client.native_get_methods()
+    except UniHubError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
+
+
 class UniHubCodeSendRequest(BaseModel):
     intent: str = "login"  # login | register
     identifier_type: str = "phone"  # phone | email
@@ -389,6 +398,19 @@ async def unihub_native_code_send(req: UniHubCodeSendRequest, request: Request):
             identifier_type=req.identifier_type,
             identifier=req.identifier,
         )
+    except UniHubError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
+
+
+class UniHubCodeResendRequest(BaseModel):
+    verification_id: str = Field(..., min_length=6)
+
+
+@router.post("/unihub/native-code/resend")
+async def unihub_native_code_resend(req: UniHubCodeResendRequest, request: Request):
+    client = _get_unihub_client(request)
+    try:
+        return await client.native_resend_code(verification_id=req.verification_id)
     except UniHubError as exc:
         raise HTTPException(status_code=exc.status_code, detail=sanitize_upstream_message(exc.detail)) from exc
 

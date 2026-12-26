@@ -73,11 +73,13 @@ export default function App() {
   const [wallet, setWallet] = useState<WalletInfo | null>(null)
   const [booting, setBooting] = useState(true)
   const [loginErr, setLoginErr] = useState('')
-  const [uhMode, setUhMode] = useState<'password' | 'code'>('password')
+  const [uhMode, setUhMode] = useState<'code' | 'password' | 'register'>('code')
   const [uhIdType, setUhIdType] = useState<'email' | 'phone'>('email')
   const [uhIdentifier, setUhIdentifier] = useState('')
   const [uhPassword, setUhPassword] = useState('')
   const [uhVerifId, setUhVerifId] = useState('')
+  const [uhSentKey, setUhSentKey] = useState('')
+  const [uhCooldown, setUhCooldown] = useState(0)
   const [uhCode, setUhCode] = useState('')
   const [uhBusy, setUhBusy] = useState(false)
 
@@ -266,6 +268,12 @@ export default function App() {
     }
   }, [user?.id, section, bountyScope])
 
+  useEffect(() => {
+    if (uhCooldown <= 0) return
+    const timer = window.setTimeout(() => setUhCooldown((c) => Math.max(0, c - 1)), 1000)
+    return () => window.clearTimeout(timer)
+  }, [uhCooldown])
+
   const handleUniHubNativeLogin = async () => {
     setLoginErr('')
     setUhBusy(true)
@@ -273,7 +281,7 @@ export default function App() {
       const res =
         uhMode === 'password'
           ? await api.unihubNativeLogin(uhIdType, uhIdentifier, uhPassword)
-          : await api.unihubVerifyCode(uhVerifId, uhCode)
+          : await api.unihubVerifyCode(uhVerifId, uhCode, uhMode === 'register' ? uhPassword : '')
       setToken(res.access_token)
       setUniHubToken(res.unihub_access_token)
       setUser(res.user)
@@ -288,9 +296,18 @@ export default function App() {
   const handleUniHubSendCode = async () => {
     setLoginErr('')
     setUhBusy(true)
+    const intent = uhMode === 'register' ? 'register' : 'login'
+    const targetKey = `${intent}:${uhIdType}:${uhIdentifier.trim().toLowerCase()}`
     try {
-      const res = await api.unihubSendCode(uhIdType, uhIdentifier)
-      setUhVerifId(res.verificationId)
+      if (uhVerifId && uhSentKey === targetKey) {
+        const res = await api.unihubResendCode(uhVerifId)
+        setUhCooldown(Math.max(15, Number(res.resendAfter || 60)))
+      } else {
+        const res = await api.unihubSendCode(uhIdType, uhIdentifier, intent)
+        setUhVerifId(res.verificationId)
+        setUhSentKey(targetKey)
+        setUhCooldown(Math.max(15, Number(res.resendAfter || 60)))
+      }
       notify('验证码已发送，请查收')
     } catch (e: any) {
       setLoginErr(sanitizeUserMessage(e.message) || '发送验证码失败')
@@ -402,10 +419,16 @@ export default function App() {
                 <TlSegmentedTabs
                   fullWidth
                   value={uhMode}
-                  onChange={setUhMode}
+                  onChange={(m) => {
+                    setUhMode(m)
+                    setLoginErr('')
+                    setUhVerifId('')
+                    setUhCode('')
+                  }}
                   items={[
-                    { id: 'password', label: '密码登录' },
                     { id: 'code', label: '验证码登录' },
+                    { id: 'password', label: '密码登录' },
+                    { id: 'register', label: '注册账号' },
                   ]}
                 />
 
@@ -413,7 +436,11 @@ export default function App() {
                   {(['email', 'phone'] as const).map((t) => (
                     <button
                       key={t}
-                      onClick={() => setUhIdType(t)}
+                      onClick={() => {
+                        setUhIdType(t)
+                        setLoginErr('')
+                        setUhVerifId('')
+                      }}
                       className={`rounded-xl border px-3 py-1.5 font-semibold transition ${
                         uhIdType === t
                           ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
@@ -431,51 +458,89 @@ export default function App() {
                   </label>
                   <input
                     value={uhIdentifier}
-                    onChange={(e) => setUhIdentifier(e.target.value)}
+                    onChange={(e) => {
+                      const v = e.target.value
+                      setUhIdentifier(v)
+                      if (v.includes('@') && uhIdType === 'phone') setUhIdType('email')
+                    }}
                     placeholder={uhIdType === 'email' ? 'name@example.com' : '13800138000'}
                     className="tl-input"
                   />
                 </div>
 
-                {uhMode === 'password' ? (
-                  <div>
-                    <label className="tl-label">密码</label>
-                    <input
-                      type="password"
-                      value={uhPassword}
-                      onChange={(e) => setUhPassword(e.target.value)}
-                      placeholder="请输入登录密码"
-                      className="tl-input"
-                    />
-                  </div>
-                ) : (
+                {(uhMode === 'code' || uhMode === 'register') && (
                   <div>
                     <label className="tl-label">动态验证码</label>
                     <div className="flex gap-2">
                       <input
                         value={uhCode}
-                        onChange={(e) => setUhCode(e.target.value)}
+                        onChange={(e) => setUhCode(e.target.value.replace(/\D/g, '').slice(0, 8))}
                         placeholder="6 位验证码"
                         className="tl-input flex-1"
                       />
                       <button
-                        disabled={uhBusy || !uhIdentifier.trim()}
+                        disabled={uhBusy || !uhIdentifier.trim() || uhCooldown > 0}
                         onClick={handleUniHubSendCode}
                         className="tl-btn-soft shrink-0 rounded-xl px-3.5 text-xs disabled:opacity-40"
                       >
-                        获取验证码
+                        {uhCooldown > 0
+                          ? `${uhCooldown}s 后重发`
+                          : uhVerifId && uhSentKey === `${uhMode === 'register' ? 'register' : 'login'}:${uhIdType}:${uhIdentifier.trim().toLowerCase()}`
+                            ? '重新发送'
+                            : '获取验证码'}
                       </button>
                     </div>
                   </div>
                 )}
 
+                {(uhMode === 'password' || uhMode === 'register') && (
+                  <div>
+                    <div className="flex items-center justify-between">
+                      <label className="tl-label">{uhMode === 'register' ? '设置密码（至少 8 位）' : '密码'}</label>
+                      {uhMode === 'password' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setUhMode('code')
+                            setLoginErr('')
+                          }}
+                          className="text-[11px] font-semibold text-emerald-700 hover:underline"
+                        >
+                          忘记密码？改用验证码免密登录
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      type="password"
+                      value={uhPassword}
+                      onChange={(e) => setUhPassword(e.target.value)}
+                      placeholder={uhMode === 'register' ? '请设置至少 8 位登录密码' : '请输入登录密码'}
+                      className="tl-input"
+                    />
+                  </div>
+                )}
+
                 <button
-                  disabled={uhBusy || !uhIdentifier.trim() || (uhMode === 'password' ? !uhPassword : !uhCode || !uhVerifId)}
+                  disabled={
+                    uhBusy ||
+                    !uhIdentifier.trim() ||
+                    (uhMode === 'password'
+                      ? !uhPassword
+                      : uhMode === 'register'
+                        ? !uhCode || !uhVerifId || uhPassword.length < 8
+                        : !uhCode || !uhVerifId)
+                  }
                   onClick={handleUniHubNativeLogin}
                   className="tl-btn-brand flex w-full items-center justify-center gap-2 rounded-xl py-3 text-sm disabled:opacity-40"
                 >
                   <ShieldCheck className="h-4 w-4" />
-                  {uhBusy ? '正在验证身份...' : '登录灵指账号'}
+                  {uhBusy
+                    ? '正在验证身份...'
+                    : uhMode === 'register'
+                      ? '注册并登录灵指'
+                      : uhMode === 'code'
+                        ? '验证码登录灵指账号'
+                        : '登录灵指账号'}
                 </button>
               </div>
             )}

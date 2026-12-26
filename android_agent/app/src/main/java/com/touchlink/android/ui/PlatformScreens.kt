@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -35,10 +36,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -47,6 +50,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.touchlink.android.R
@@ -55,7 +62,15 @@ import com.touchlink.android.model.BlueprintItem
 import com.touchlink.android.model.BountyItem
 import com.touchlink.android.model.ExecutionItem
 import com.touchlink.android.model.WalletSummary
+import com.touchlink.android.model.sanitizePlatformErrorMessage
+import com.touchlink.android.net.AuthLoginResult
+import com.touchlink.android.net.PlatformApiClient
 import com.touchlink.android.net.PlatformAuthConfig
+import com.touchlink.android.net.UniHubAccountCandidate
+import com.touchlink.android.net.UniHubAuthStepResult
+import com.touchlink.android.net.UniHubNativeMethods
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 fun fmtYuan(cents: Int): String = String.format(Locale.US, "¥%.2f", cents / 100.0)
@@ -893,23 +908,128 @@ private fun SignInPromptCard(onOpenLogin: () -> Unit) {
 
 @Composable
 fun UniHubLoginDialog(
+    apiClient: PlatformApiClient,
     authConfig: PlatformAuthConfig?,
     defaultOrigin: String,
     defaultAppId: String,
+    initialIdentifier: String = "",
     busy: Boolean,
     errorText: String,
     onDismiss: () -> Unit,
-    onUniHubPasswordLogin: (origin: String, appId: String, idType: String, identifier: String, password: String) -> Unit,
+    onAuthCompleted: (origin: String, appId: String, result: AuthLoginResult) -> Unit,
     onDevLogin: (username: String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     val origin = authConfig?.unihubOrigin?.ifBlank { defaultOrigin } ?: defaultOrigin
     val appId = com.touchlink.android.model.appForAuthority(
         origin, authConfig?.unihubAppId?.ifBlank { defaultAppId } ?: defaultAppId,
     )
+
+    var methods by remember { mutableStateOf(UniHubNativeMethods()) }
+    // Primary mode: "code" (验证码登录 - UniHub recommended default), "password" (密码登录), "register" (验证码注册)
+    var authMode by remember { mutableStateOf("code") }
     var idType by remember { mutableStateOf("email") }
-    var identifier by remember { mutableStateOf("") }
+    var identifier by remember { mutableStateOf(initialIdentifier) }
     var password by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+
+    var verifyCode by remember { mutableStateOf("") }
+    var verificationId by remember { mutableStateOf("") }
+    var sentTargetKey by remember { mutableStateOf("") }
+    var codeRequirePassword by remember { mutableStateOf(false) }
+    var resendCountdown by remember { mutableStateOf(0) }
+    var statusNotice by remember { mutableStateOf("") }
+    var localErr by remember { mutableStateOf("") }
+    var localBusy by remember { mutableStateOf(false) }
+
+    // Post-verify challenges (MFA or Multi-Account picker)
+    var mfaAuthId by remember { mutableStateOf("") }
+    var mfaFactors by remember { mutableStateOf<List<String>>(emptyList()) }
+    var selectedMfaFactor by remember { mutableStateOf("Totp") }
+    var mfaCode by remember { mutableStateOf("") }
+
+    var accountAuthId by remember { mutableStateOf("") }
+    var accountCandidates by remember { mutableStateOf<List<UniHubAccountCandidate>>(emptyList()) }
+    var selectedAccountId by remember { mutableStateOf("") }
+
     var devUser by remember { mutableStateOf("demo_admin") }
+
+    val effectiveBusy = busy || localBusy
+    val effectiveError = localErr.ifBlank { errorText }
+
+    LaunchedEffect(origin, appId) {
+        if (origin.isNotBlank() && appId.isNotBlank()) {
+            runCatching { apiClient.fetchUniHubNativeMethods(origin, appId) }
+                .onSuccess { fetched ->
+                    methods = fetched
+                    val allowedIds = fetched.signInMethods.map { it.identifier }
+                    if (allowedIds.isNotEmpty() && idType !in allowedIds) {
+                        idType = allowedIds.first()
+                    }
+                    val curMethod = fetched.signInMethods.firstOrNull { it.identifier == idType }
+                    if (authMode == "code" && curMethod?.verificationCode == false && curMethod.password) {
+                        authMode = "password"
+                    }
+                }
+        }
+    }
+
+    LaunchedEffect(resendCountdown) {
+        if (resendCountdown > 0) {
+            delay(1_000L)
+            resendCountdown = (resendCountdown - 1).coerceAtLeast(0)
+        }
+    }
+
+    fun handleStepOutcome(step: UniHubAuthStepResult) {
+        when (step) {
+            is UniHubAuthStepResult.Completed -> {
+                mfaAuthId = ""
+                accountAuthId = ""
+                onAuthCompleted(origin, appId, step.auth)
+            }
+            is UniHubAuthStepResult.MfaRequired -> {
+                mfaAuthId = step.authorizationId
+                mfaFactors = step.factors
+                selectedMfaFactor = step.factors.firstOrNull() ?: "Totp"
+                mfaCode = ""
+                statusNotice = "请输入两步验证码完成身份核验"
+            }
+            is UniHubAuthStepResult.AccountSelectionRequired -> {
+                mfaAuthId = ""
+                accountAuthId = step.authorizationId
+                accountCandidates = step.accounts
+                selectedAccountId = step.accounts.firstOrNull { it.kind == "personal" }?.id
+                    ?: step.accounts.firstOrNull()?.id.orEmpty()
+                statusNotice = "请选择本次登录使用的账户主体"
+            }
+        }
+    }
+
+    val availableIdTypes: List<Pair<String, String>> = remember(methods, authMode) {
+        val rawIds = if (authMode == "register") {
+            methods.signUpIdentifiers
+        } else {
+            methods.signInMethods
+                .filter { m -> if (authMode == "code") m.verificationCode else m.password }
+                .map { it.identifier }
+                .ifEmpty { methods.signInMethods.map { it.identifier } }
+        }
+        rawIds.mapNotNull { id ->
+            when (id) {
+                "email" -> "email" to "邮箱账号"
+                "phone" -> "phone" to "手机号"
+                "username" -> "username" to "用户名"
+                else -> null
+            }
+        }.ifEmpty { listOf("email" to "邮箱账号", "phone" to "手机号") }
+    }
+
+    LaunchedEffect(availableIdTypes) {
+        if (availableIdTypes.none { it.first == idType }) {
+            idType = availableIdTypes.first().first
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -923,30 +1043,447 @@ fun UniHubLoginDialog(
                         .size(30.dp)
                         .clip(RoundedCornerShape(8.dp)),
                 )
-                Text("登录灵指账号", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                Column {
+                    Text(
+                        text = when {
+                            mfaAuthId.isNotBlank() -> "两步验证"
+                            accountAuthId.isNotBlank() -> "选择登录账户"
+                            authMode == "register" -> "注册灵指账号"
+                            else -> "登录灵指账号"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 17.sp,
+                    )
+                    Text(
+                        text = "统一账号 · 支持邮箱 / 手机验证码免密登录",
+                        fontSize = 11.sp,
+                        color = TouchLinkColors.InkSecondary,
+                    )
+                }
             }
         },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(9.dp),
             ) {
-                if (authConfig?.unihubEnabled == true || origin.isNotBlank()) {
-                    Text("灵指账号登录", fontWeight = FontWeight.SemiBold, fontSize = 12.sp, color = TouchLinkColors.BrandDark)
+                if (mfaAuthId.isNotBlank()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("email" to "邮箱", "phone" to "手机号", "username" to "用户名").forEach { (k, lbl) ->
-                            FilterChip(selected = idType == k, onClick = { idType = k }, label = { Text(lbl, fontSize = 11.sp) })
+                        mfaFactors.forEach { factor ->
+                            val label = if (factor.equals("BackupCode", ignoreCase = true)) "备用恢复码" else "动态口令 (TOTP)"
+                            FilterChip(
+                                selected = selectedMfaFactor == factor,
+                                onClick = { selectedMfaFactor = factor },
+                                label = { Text(label, fontSize = 11.sp) },
+                            )
                         }
                     }
-                    OutlinedTextField(value = identifier, onValueChange = { identifier = it }, label = { Text("账号") }, singleLine = true, shape = RoundedCornerShape(12.dp))
-                    OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("密码") }, singleLine = true, shape = RoundedCornerShape(12.dp))
+                    OutlinedTextField(
+                        value = mfaCode,
+                        onValueChange = { mfaCode = it; localErr = "" },
+                        label = { Text(if (selectedMfaFactor.equals("BackupCode", true)) "恢复码" else "6 位动态验证码") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = if (selectedMfaFactor.equals("BackupCode", true)) KeyboardType.Ascii else KeyboardType.Number,
+                            imeAction = ImeAction.Done,
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { mfaAuthId = ""; localErr = ""; statusNotice = "" },
+                            enabled = !effectiveBusy,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("返回")
+                        }
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    localBusy = true
+                                    localErr = ""
+                                    runCatching {
+                                        apiClient.submitUniHubMfaStep(origin, appId, mfaAuthId, selectedMfaFactor, mfaCode)
+                                    }.onSuccess { step ->
+                                        handleStepOutcome(step)
+                                    }.onFailure { err ->
+                                        localErr = sanitizePlatformErrorMessage(err.message).ifBlank { "两步验证失败，请重试" }
+                                    }
+                                    localBusy = false
+                                }
+                            },
+                            enabled = !effectiveBusy && mfaCode.trim().length >= 4,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text(if (effectiveBusy) "验证中..." else "确认验证")
+                        }
+                    }
+                } else if (accountAuthId.isNotBlank()) {
+                    accountCandidates.forEach { acc ->
+                        val selected = selectedAccountId == acc.id
+                        val kindLabel = if (acc.kind == "enterprise") "企业账户" else "个人账户"
+                        Surface(
+                            onClick = { selectedAccountId = acc.id },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) TouchLinkColors.MintSoftBg else TouchLinkColors.SubtleBg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) TouchLinkColors.BrandMint else TouchLinkColors.CardBorder,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(acc.name, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = TouchLinkColors.InkPrimary)
+                                Text(kindLabel, fontSize = 11.sp, color = TouchLinkColors.BrandDark)
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { accountAuthId = ""; localErr = ""; statusNotice = "" },
+                            enabled = !effectiveBusy,
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("返回")
+                        }
+                        Button(
+                            onClick = {
+                                scope.launch {
+                                    localBusy = true
+                                    localErr = ""
+                                    runCatching {
+                                        apiClient.authorizeUniHubAccount(origin, appId, accountAuthId, selectedAccountId)
+                                    }.onSuccess { auth ->
+                                        onAuthCompleted(origin, appId, auth)
+                                    }.onFailure { err ->
+                                        localErr = sanitizePlatformErrorMessage(err.message).ifBlank { "账户授权失败，请重试" }
+                                    }
+                                    localBusy = false
+                                }
+                            },
+                            enabled = !effectiveBusy && selectedAccountId.isNotBlank(),
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text(if (effectiveBusy) "授权中..." else "确认登录")
+                        }
+                    }
+                } else if (authConfig?.unihubEnabled == true || origin.isNotBlank()) {
+                    // Mode Switcher: 验证码登录 (default) | 密码登录 | 注册账号
+                    val modeTabs = buildList {
+                        add("code" to "验证码登录")
+                        add("password" to "密码登录")
+                        if (methods.signUpEnabled) add("register" to "注册账号")
+                    }
+                    Surface(
+                        color = TouchLinkColors.SubtleBg,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            modeTabs.forEach { (modeKey, modeLabel) ->
+                                val selected = authMode == modeKey
+                                Surface(
+                                    onClick = {
+                                        if (authMode != modeKey) {
+                                            authMode = modeKey
+                                            localErr = ""
+                                            statusNotice = ""
+                                            verificationId = ""
+                                            verifyCode = ""
+                                        }
+                                    },
+                                    color = if (selected) TouchLinkColors.CardBg else Color.Transparent,
+                                    shape = RoundedCornerShape(9.dp),
+                                    shadowElevation = if (selected) 1.dp else 0.dp,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(vertical = 7.dp),
+                                    ) {
+                                        Text(
+                                            text = modeLabel,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (selected) TouchLinkColors.BrandDark else TouchLinkColors.InkSecondary,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Identifier Type Chips (邮箱账号 | 手机号)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        availableIdTypes.forEach { (k, lbl) ->
+                            FilterChip(
+                                selected = idType == k,
+                                onClick = {
+                                    if (idType != k) {
+                                        idType = k
+                                        localErr = ""
+                                        verificationId = ""
+                                    }
+                                },
+                                label = { Text(lbl, fontSize = 11.5.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = TouchLinkColors.MintSoftBg,
+                                    selectedLabelColor = TouchLinkColors.BrandDark,
+                                ),
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = identifier,
+                        onValueChange = { next ->
+                            identifier = next
+                            localErr = ""
+                            if (next.contains("@") && idType == "phone" && availableIdTypes.any { it.first == "email" }) {
+                                idType = "email"
+                            }
+                        },
+                        label = {
+                            Text(
+                                when (idType) {
+                                    "phone" -> "手机号"
+                                    "username" -> "用户名"
+                                    else -> "邮箱账号"
+                                }
+                            )
+                        },
+                        placeholder = {
+                            Text(
+                                when (idType) {
+                                    "phone" -> "请输入手机号"
+                                    "username" -> "请输入用户名"
+                                    else -> "name@example.com"
+                                },
+                                fontSize = 12.sp,
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = when (idType) {
+                                "phone" -> KeyboardType.Phone
+                                "email" -> KeyboardType.Email
+                                else -> KeyboardType.Ascii
+                            },
+                            imeAction = ImeAction.Next,
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    if (authMode == "code" || authMode == "register") {
+                        val intent = if (authMode == "register") "register" else "login"
+                        val currentTargetKey = "$intent:$idType:${identifier.trim().lowercase(Locale.ROOT)}"
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            OutlinedTextField(
+                                value = verifyCode,
+                                onValueChange = { raw ->
+                                    verifyCode = raw.filter { it.isDigit() }.take(8)
+                                    localErr = ""
+                                },
+                                label = { Text("验证码") },
+                                placeholder = { Text("6 位验证码", fontSize = 12.sp) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Number,
+                                    imeAction = if (authMode == "register") ImeAction.Next else ImeAction.Done,
+                                ),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        localBusy = true
+                                        localErr = ""
+                                        statusNotice = ""
+                                        val cleanId = identifier.trim()
+                                        runCatching {
+                                            if (verificationId.isNotBlank() && sentTargetKey == currentTargetKey) {
+                                                val waitSec = apiClient.resendUniHubVerifyCode(origin, appId, verificationId)
+                                                resendCountdown = waitSec
+                                            } else {
+                                                val sent = apiClient.sendUniHubVerifyCodeEx(
+                                                    unihubOrigin = origin,
+                                                    unihubAppId = appId,
+                                                    identifierType = idType,
+                                                    identifier = cleanId,
+                                                    intent = intent,
+                                                )
+                                                verificationId = sent.verificationId
+                                                sentTargetKey = currentTargetKey
+                                                codeRequirePassword = sent.requirePassword
+                                                resendCountdown = sent.resendAfterSec
+                                            }
+                                        }.onSuccess {
+                                            val channelZh = if (idType == "phone") "手机短信" else "邮箱"
+                                            statusNotice = "验证码已发送至 $cleanId，请查收$channelZh"
+                                        }.onFailure { err ->
+                                            localErr = sanitizePlatformErrorMessage(err.message).ifBlank { "发送验证码失败，请检查账号格式" }
+                                        }
+                                        localBusy = false
+                                    }
+                                },
+                                enabled = !effectiveBusy && identifier.trim().length >= 3 && resendCountdown == 0,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.padding(top = 6.dp),
+                            ) {
+                                Text(
+                                    text = when {
+                                        resendCountdown > 0 -> "${resendCountdown}s 后重发"
+                                        verificationId.isNotBlank() && sentTargetKey == currentTargetKey -> "重新发送"
+                                        else -> "获取验证码"
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+                    }
+
+                    val needPasswordInput =
+                        authMode == "password" ||
+                            (authMode == "register" && (methods.signUpRequirePassword || codeRequirePassword)) ||
+                            (authMode == "code" && codeRequirePassword)
+
+                    if (needPasswordInput) {
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it; localErr = "" },
+                            label = {
+                                Text(
+                                    if (authMode == "register") "设置密码（至少 ${methods.passwordMinLength} 位）"
+                                    else "密码"
+                                )
+                            },
+                            singleLine = true,
+                            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done,
+                            ),
+                            trailingIcon = {
+                                TextButton(onClick = { showPassword = !showPassword }) {
+                                    Text(if (showPassword) "隐藏" else "显示", fontSize = 11.5.sp)
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    if (authMode == "password") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    authMode = "code"
+                                    localErr = ""
+                                    statusNotice = "无需记住密码，点击「获取验证码」即可直接登录"
+                                },
+                            ) {
+                                Text("忘记密码？改用验证码免密登录", fontSize = 11.5.sp, color = TouchLinkColors.BrandDark)
+                            }
+                        }
+                    }
+
+                    if (statusNotice.isNotBlank()) {
+                        Surface(
+                            color = TouchLinkColors.MintSoftBg,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = statusNotice,
+                                fontSize = 11.5.sp,
+                                color = TouchLinkColors.BrandDark,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+
+                    val canSubmit = !effectiveBusy &&
+                        origin.isNotBlank() &&
+                        appId.isNotBlank() &&
+                        identifier.trim().length >= 2 &&
+                        when (authMode) {
+                            "password" -> password.isNotBlank()
+                            "register" -> verificationId.isNotBlank() &&
+                                verifyCode.trim().length >= 4 &&
+                                (!needPasswordInput || password.length >= methods.passwordMinLength)
+                            else -> verificationId.isNotBlank() &&
+                                verifyCode.trim().length >= 4 &&
+                                (!needPasswordInput || password.isNotBlank())
+                        }
+
                     Button(
-                        onClick = { onUniHubPasswordLogin(origin, appId, idType, identifier, password) },
-                        enabled = !busy && origin.isNotBlank() && appId.isNotBlank() && identifier.isNotBlank() && password.isNotBlank(),
+                        onClick = {
+                            scope.launch {
+                                localBusy = true
+                                localErr = ""
+                                runCatching {
+                                    if (authMode == "password") {
+                                        apiClient.loginWithUniHubPasswordStep(
+                                            unihubOrigin = origin,
+                                            unihubAppId = appId,
+                                            identifierType = idType,
+                                            identifier = identifier.trim(),
+                                            password = password,
+                                        )
+                                    } else {
+                                        apiClient.verifyUniHubCodeStep(
+                                            unihubOrigin = origin,
+                                            unihubAppId = appId,
+                                            verificationId = verificationId,
+                                            code = verifyCode.trim(),
+                                            password = if (needPasswordInput) password else "",
+                                        )
+                                    }
+                                }.onSuccess { step ->
+                                    handleStepOutcome(step)
+                                }.onFailure { err ->
+                                    localErr = sanitizePlatformErrorMessage(err.message).ifBlank {
+                                        if (authMode == "password") "登录失败，请核对账号密码或改用验证码登录"
+                                        else "验证码核验失败，请检查验证码是否正确"
+                                    }
+                                }
+                                localBusy = false
+                            }
+                        },
+                        enabled = canSubmit,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                     ) {
-                        Text(if (busy) "登录中..." else "登录灵指并绑定本机")
+                        Text(
+                            when {
+                                effectiveBusy -> "正在验证身份..."
+                                authMode == "register" -> "注册并登录灵指"
+                                authMode == "code" -> "验证码登录并绑定本机"
+                                else -> "登录灵指并绑定本机"
+                            }
+                        )
                     }
                 }
 
@@ -956,7 +1493,7 @@ fun UniHubLoginDialog(
                     OutlinedTextField(value = devUser, onValueChange = { devUser = it }, label = { Text("体验用户名") }, singleLine = true, shape = RoundedCornerShape(12.dp))
                     OutlinedButton(
                         onClick = { onDevLogin(devUser.ifBlank { "demo_admin" }) },
-                        enabled = !busy,
+                        enabled = !effectiveBusy,
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp),
                     ) {
@@ -964,8 +1501,8 @@ fun UniHubLoginDialog(
                     }
                 }
 
-                if (errorText.isNotBlank()) {
-                    Text(errorText, fontSize = 12.sp, color = TouchLinkColors.RoseText)
+                if (effectiveError.isNotBlank()) {
+                    Text(effectiveError, fontSize = 12.sp, color = TouchLinkColors.RoseText)
                 }
             }
         },

@@ -47,6 +47,45 @@ data class AuthLoginResult(
     val wallet: WalletSummary,
 )
 
+data class UniHubSignInMethod(
+    val identifier: String,
+    val password: Boolean,
+    val verificationCode: Boolean,
+)
+
+data class UniHubNativeMethods(
+    val signInMethods: List<UniHubSignInMethod> = listOf(
+        UniHubSignInMethod("email", password = true, verificationCode = true),
+        UniHubSignInMethod("phone", password = true, verificationCode = true),
+    ),
+    val signUpEnabled: Boolean = true,
+    val signUpIdentifiers: List<String> = listOf("email", "phone"),
+    val signUpRequirePassword: Boolean = true,
+    val forgotPasswordUrl: String = "",
+    val passwordMinLength: Int = 8,
+)
+
+data class UniHubCodeSendResult(
+    val verificationId: String,
+    val resendAfterSec: Int = 60,
+    val requirePassword: Boolean = false,
+)
+
+data class UniHubAccountCandidate(
+    val id: String,
+    val name: String,
+    val kind: String,
+)
+
+sealed interface UniHubAuthStepResult {
+    data class Completed(val auth: AuthLoginResult) : UniHubAuthStepResult
+    data class MfaRequired(val authorizationId: String, val factors: List<String>) : UniHubAuthStepResult
+    data class AccountSelectionRequired(
+        val authorizationId: String,
+        val accounts: List<UniHubAccountCandidate>,
+    ) : UniHubAuthStepResult
+}
+
 data class UniHubTopupResult(
     val topupId: String,
     val provider: String,
@@ -148,6 +187,255 @@ class PlatformApiClient(private val settingsProvider: () -> AgentSettings) {
             unihubAppId = res.optString("unihub_app_id", ""),
             devLoginEnabled = res.optBoolean("dev_login_enabled", true),
         )
+    }
+
+    suspend fun fetchUniHubNativeMethods(
+        unihubOrigin: String,
+        unihubAppId: String,
+    ): UniHubNativeMethods {
+        val origin = unihubOrigin.trimEnd('/')
+        if (origin.isBlank() || unihubAppId.isBlank()) return UniHubNativeMethods()
+        val encodedApp = URLEncoder.encode(unihubAppId.trim(), StandardCharsets.UTF_8.name())
+        val res = callJson("$origin/api/device/native/methods?appId=$encodedApp")
+        val signInObj = res.optJSONObject("signIn")
+        val methodsArr = signInObj?.optJSONArray("methods")
+        val parsedMethods = mutableListOf<UniHubSignInMethod>()
+        if (methodsArr != null) {
+            for (i in 0 until methodsArr.length()) {
+                val m = methodsArr.optJSONObject(i) ?: continue
+                val id = m.optString("identifier").trim()
+                if (id.isNotBlank()) {
+                    parsedMethods.add(
+                        UniHubSignInMethod(
+                            identifier = id,
+                            password = m.optBoolean("password", true),
+                            verificationCode = m.optBoolean("verificationCode", id == "email" || id == "phone"),
+                        )
+                    )
+                }
+            }
+        }
+        val signUpObj = res.optJSONObject("signUp")
+        val signUpIdsArr = signUpObj?.optJSONArray("identifiers")
+        val signUpIds = mutableListOf<String>()
+        if (signUpIdsArr != null) {
+            for (i in 0 until signUpIdsArr.length()) {
+                val id = signUpIdsArr.optString(i).trim()
+                if (id.isNotBlank()) signUpIds.add(id)
+            }
+        }
+        val forgotObj = res.optJSONObject("forgotPassword")
+        val policyObj = res.optJSONObject("passwordPolicy")
+        return UniHubNativeMethods(
+            signInMethods = parsedMethods.ifEmpty {
+                listOf(
+                    UniHubSignInMethod("email", password = true, verificationCode = true),
+                    UniHubSignInMethod("phone", password = true, verificationCode = true),
+                )
+            },
+            signUpEnabled = signUpObj?.optBoolean("enabled", true) ?: true,
+            signUpIdentifiers = signUpIds.ifEmpty { listOf("email", "phone") },
+            signUpRequirePassword = signUpObj?.optBoolean("password", true) ?: true,
+            forgotPasswordUrl = forgotObj?.optString("url", "")?.trim().orEmpty(),
+            passwordMinLength = (policyObj?.optInt("minLength", 8) ?: 8).coerceAtLeast(6),
+        )
+    }
+
+    private suspend fun resolveUniHubNativeStep(
+        origin: String,
+        appId: String,
+        res: JSONObject,
+    ): UniHubAuthStepResult {
+        val status = res.optString("status")
+        val directToken = res.optString("accessToken")
+        if (directToken.isNotBlank() && (status.isBlank() || status == "issued")) {
+            return UniHubAuthStepResult.Completed(exchangeUniHubTokenWithServer(directToken))
+        }
+        return when (status) {
+            "issued" -> {
+                if (directToken.isBlank()) {
+                    throw IllegalStateException("登录凭证签发为空，请重试")
+                }
+                UniHubAuthStepResult.Completed(exchangeUniHubTokenWithServer(directToken))
+            }
+            "mfa_required" -> {
+                val authId = res.optString("authorizationId").trim()
+                val factorsArr = res.optJSONArray("factors")
+                val factors = mutableListOf<String>()
+                if (factorsArr != null) {
+                    for (i in 0 until factorsArr.length()) {
+                        val f = factorsArr.optString(i).trim()
+                        if (f.isNotBlank()) factors.add(f)
+                    }
+                }
+                UniHubAuthStepResult.MfaRequired(
+                    authorizationId = authId,
+                    factors = factors.ifEmpty { listOf("Totp", "BackupCode") },
+                )
+            }
+            "account_required" -> {
+                val authId = res.optString("authorizationId").trim()
+                val accountsArr = res.optJSONArray("accounts")
+                val candidates = mutableListOf<UniHubAccountCandidate>()
+                if (accountsArr != null) {
+                    for (i in 0 until accountsArr.length()) {
+                        val acc = accountsArr.optJSONObject(i) ?: continue
+                        val id = acc.optString("id").trim()
+                        if (id.isNotBlank()) {
+                            candidates.add(
+                                UniHubAccountCandidate(
+                                    id = id,
+                                    name = acc.optString("name", "灵指账户").trim().ifBlank { "灵指账户" },
+                                    kind = acc.optString("kind", "personal").trim(),
+                                )
+                            )
+                        }
+                    }
+                }
+                if (candidates.size <= 1) {
+                    val pickedId = candidates.firstOrNull()?.id.orEmpty()
+                    UniHubAuthStepResult.Completed(authorizeUniHubAccount(origin, appId, authId, pickedId))
+                } else {
+                    UniHubAuthStepResult.AccountSelectionRequired(
+                        authorizationId = authId,
+                        accounts = candidates,
+                    )
+                }
+            }
+            else -> throw IllegalStateException(formatAuthStatusError(status))
+        }
+    }
+
+    suspend fun authorizeUniHubAccount(
+        unihubOrigin: String,
+        unihubAppId: String,
+        authorizationId: String,
+        accountId: String,
+    ): AuthLoginResult {
+        val origin = unihubOrigin.trimEnd('/')
+        val authRes = callJson(
+            url = "$origin/api/device/native/authorize",
+            method = "POST",
+            body = JSONObject()
+                .put("appId", unihubAppId)
+                .put("authorizationId", authorizationId)
+                .put("accountId", accountId)
+                .put("shareProfile", true),
+        )
+        val uhToken = authRes.optString("accessToken").trim()
+        if (uhToken.isBlank()) {
+            throw IllegalStateException(formatAuthStatusError(authRes.optString("status")))
+        }
+        return exchangeUniHubTokenWithServer(uhToken)
+    }
+
+    suspend fun submitUniHubMfaStep(
+        unihubOrigin: String,
+        unihubAppId: String,
+        authorizationId: String,
+        factor: String,
+        code: String,
+    ): UniHubAuthStepResult {
+        val origin = unihubOrigin.trimEnd('/')
+        val res = callJson(
+            url = "$origin/api/device/native/mfa",
+            method = "POST",
+            body = JSONObject()
+                .put("appId", unihubAppId)
+                .put("authorizationId", authorizationId)
+                .put("factor", factor)
+                .put("code", code.trim()),
+        )
+        return resolveUniHubNativeStep(origin, unihubAppId, res)
+    }
+
+    suspend fun loginWithUniHubPasswordStep(
+        unihubOrigin: String,
+        unihubAppId: String,
+        identifierType: String,
+        identifier: String,
+        password: String,
+    ): UniHubAuthStepResult {
+        val origin = unihubOrigin.trimEnd('/')
+        val loginRes = callJson(
+            url = "$origin/api/device/native/login",
+            method = "POST",
+            body = JSONObject()
+                .put("appId", unihubAppId)
+                .put("identifierType", identifierType)
+                .put("identifier", identifier.trim())
+                .put("password", password),
+        )
+        return resolveUniHubNativeStep(origin, unihubAppId, loginRes)
+    }
+
+    suspend fun sendUniHubVerifyCodeEx(
+        unihubOrigin: String,
+        unihubAppId: String,
+        identifierType: String,
+        identifier: String,
+        intent: String = "login",
+    ): UniHubCodeSendResult {
+        val origin = unihubOrigin.trimEnd('/')
+        val res = callJson(
+            url = "$origin/api/device/native/code/send",
+            method = "POST",
+            body = JSONObject()
+                .put("appId", unihubAppId)
+                .put("intent", intent)
+                .put("identifierType", identifierType)
+                .put("identifier", identifier.trim()),
+        )
+        val verifId = res.optString("verificationId").trim()
+        if (verifId.isBlank()) {
+            throw IllegalStateException("验证码发送失败，未返回验证会话")
+        }
+        return UniHubCodeSendResult(
+            verificationId = verifId,
+            resendAfterSec = res.optInt("resendAfter", 60).coerceIn(15, 300),
+            requirePassword = res.optBoolean("requirePassword", intent == "register"),
+        )
+    }
+
+    suspend fun resendUniHubVerifyCode(
+        unihubOrigin: String,
+        unihubAppId: String,
+        verificationId: String,
+    ): Int {
+        val origin = unihubOrigin.trimEnd('/')
+        val res = callJson(
+            url = "$origin/api/device/native/code/resend",
+            method = "POST",
+            body = JSONObject()
+                .put("appId", unihubAppId)
+                .put("verificationId", verificationId.trim()),
+        )
+        return res.optInt("resendAfter", 60).coerceIn(15, 300)
+    }
+
+    suspend fun verifyUniHubCodeStep(
+        unihubOrigin: String,
+        unihubAppId: String,
+        verificationId: String,
+        code: String,
+        password: String = "",
+    ): UniHubAuthStepResult {
+        val origin = unihubOrigin.trimEnd('/')
+        val body = JSONObject()
+            .put("appId", unihubAppId)
+            .put("verificationId", verificationId.trim())
+        if (code.isNotBlank()) {
+            body.put("code", code.trim())
+        }
+        if (password.isNotBlank()) {
+            body.put("password", password)
+        }
+        val res = callJson(
+            url = "$origin/api/device/native/code/verify",
+            method = "POST",
+            body = body,
+        )
+        return resolveUniHubNativeStep(origin, unihubAppId, res)
     }
 
     private suspend fun extractOrAuthorizeDeviceToken(

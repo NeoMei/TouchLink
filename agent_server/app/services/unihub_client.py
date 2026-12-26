@@ -328,6 +328,16 @@ class UniHubClient:
                 return self._parse_json_response(auth_resp)
             return data
 
+    async def native_get_methods(self) -> dict[str, Any]:
+        if not self.is_configured:
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
+        async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+            resp = await client.get(
+                f"{self.origin}/api/device/native/methods",
+                params={"appId": self.app_id},
+            )
+        return self._parse_json_response(resp)
+
     async def native_send_code(
         self,
         *,
@@ -345,6 +355,23 @@ class UniHubClient:
                     "intent": intent,
                     "identifierType": identifier_type,
                     "identifier": identifier.strip(),
+                },
+            )
+        return self._parse_json_response(resp)
+
+    async def native_resend_code(
+        self,
+        *,
+        verification_id: str,
+    ) -> dict[str, Any]:
+        if not self.is_configured:
+            raise UniHubError(503, "unihub_not_configured", "灵指账号服务暂未就绪，请联系管理员")
+        async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+            resp = await client.post(
+                f"{self.origin}/api/device/native/code/resend",
+                json={
+                    "appId": self.app_id,
+                    "verificationId": verification_id.strip(),
                 },
             )
         return self._parse_json_response(resp)
