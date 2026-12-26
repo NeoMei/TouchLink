@@ -14,6 +14,7 @@ from app.db.models import (
     ServiceSubscription,
     User,
     WeChatCsChannelGrant,
+    WeChatCsCustomer,
     WeChatCsManagedDeviceAssignment,
     resolve_device_type,
     utcnow,
@@ -547,7 +548,32 @@ async def resolve_device_managed_profile(
     if row is None or not row.enabled:
         return {"enabled": False}
 
-    return {
+    cust_rows = (
+        await session.execute(
+            select(WeChatCsCustomer).where(
+                WeChatCsCustomer.subscription_id == sub.id,
+                WeChatCsCustomer.is_group.is_(False),
+                WeChatCsCustomer.stable_contact_verified.is_(True),
+            )
+        )
+    ).scalars().all()
+    known_tails: dict[str, str] = {}
+    for c in cust_rows:
+        sid = (c.stable_contact_id or "").strip()
+        if not sid:
+            continue
+        in_txt = (c.last_incoming_text or "").strip()
+        out_txt = (c.last_reply_text or "").strip()
+        in_at = _as_utc(getattr(c, "last_inbound_at", None))
+        msg_at = _as_utc(getattr(c, "last_message_at", None))
+        if out_txt and msg_at is not None and (in_at is None or msg_at > in_at):
+            tail = out_txt
+        else:
+            tail = in_txt or out_txt
+        if tail:
+            known_tails[sid] = tail[:160]
+
+    result: dict[str, Any] = {
         "enabled": True,
         "device_id": dev.id,
         "subscription_id": sub.id,
@@ -556,3 +582,6 @@ async def resolve_device_managed_profile(
         "wechat_id": sub.wechat_id,
         "wechat_account_name": sub.wechat_account_name or "",
     }
+    if known_tails:
+        result["known_contact_tails"] = known_tails
+    return result

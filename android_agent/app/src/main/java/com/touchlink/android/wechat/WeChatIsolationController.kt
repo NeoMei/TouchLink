@@ -2483,6 +2483,10 @@ object WeChatIsolationController {
                 prev.wechatId == profile.wechatId &&
                 prev.wechatAccountName == profile.wechatAccountName
             ) {
+                if (profile.knownContactTails.isNotEmpty() || prev.knownContactTails.isNotEmpty()) {
+                    activeManagedProfile = prev.copy(knownContactTails = profile.knownContactTails)
+                    AgentRuntime.setWechatManagedProfile(activeManagedProfile)
+                }
                 engine.updateConfig(effectiveConfigLocked(effectiveSettings))
                 hydratePermanentVaultLocked()
                 syncRuntimeBindingEpochLocked(effectiveSettings)
@@ -2535,6 +2539,10 @@ object WeChatIsolationController {
         }
         dispatchContinuityInvalidation(notice)
         return outcome
+    }
+
+    fun knownManagedContactTails(): Map<String, String> = synchronized(managedLock) {
+        if (activeManagedProfile.active) activeManagedProfile.knownContactTails else emptyMap()
     }
 
     fun clearManagedProfile(
