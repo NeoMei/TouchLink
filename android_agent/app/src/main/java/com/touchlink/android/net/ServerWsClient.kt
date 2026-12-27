@@ -1070,7 +1070,7 @@ class ServerWsClient(
                     val aliveAfterWait = synchronized(connectLock) { ws === webSocket }
                     if (!aliveAfterWait) break
                     val sinceInbound = System.currentTimeMillis() - lastInboundAtMs
-                    if (sinceInbound > 35_000L) {
+                    if (sinceInbound > 95_000L) {
                         AgentRuntime.log("WS", "超过 ${sinceInbound}ms 未收到服务端任何消息，主动重建连接")
                         handleDisconnected("application heartbeat watchdog timeout (${sinceInbound}ms)", deadSocket = webSocket)
                         break
