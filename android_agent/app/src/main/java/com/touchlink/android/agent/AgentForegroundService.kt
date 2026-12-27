@@ -4168,7 +4168,7 @@ class AgentForegroundService : Service() {
         }
         if (AgentRuntime.devicePaused.value ||
             !svc.isDeviceInteractiveAndUnlocked() ||
-            rpcDispatcher.isBusy() ||
+            rpcDispatcher.isBusyOrRecentlyActive(5_500L) ||
             WeChatIsolationController.isPrepareFlowActive() ||
             operatorActionInFlight.get() ||
             overlayCoordinator.isTaskRunning()
@@ -4332,7 +4332,7 @@ class AgentForegroundService : Service() {
             }
         }
 
-        if (rpcDispatcher.isBusy() || WeChatIsolationController.isPrepareFlowActive() || operatorActionInFlight.get()) {
+        if (rpcDispatcher.isBusyOrRecentlyActive(5_500L) || WeChatIsolationController.isPrepareFlowActive() || operatorActionInFlight.get()) {
             return
         }
         val curWinId = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)?.first?.windowId ?: -1
