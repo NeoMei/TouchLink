@@ -2461,7 +2461,11 @@ async def execute_idempotent_outbound_send(
                     err_detail = open_reason
                     outcome_verified = True
                     verification["chat_title_verified"] = False
-                    if open_code in ("AMBIGUOUS_CUSTOMER", "TITLE_MISSING", "TITLE_MISMATCH"):
+                    if (
+                        not use_prepare
+                        and not require_verified_contact
+                        and open_code in ("AMBIGUOUS_CUSTOMER", "TITLE_MISSING", "TITLE_MISMATCH")
+                    ):
                         safety_pause_needed = True
                 else:
                     verification["chat_title_verified"] = True
