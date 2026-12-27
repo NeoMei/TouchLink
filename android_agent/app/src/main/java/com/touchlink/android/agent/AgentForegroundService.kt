@@ -4392,6 +4392,9 @@ class AgentForegroundService : Service() {
                 nowMs = System.currentTimeMillis(),
             )
             if (hit != null && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+                if (!hasReportedCleanSinceConnect.get()) {
+                    pushHomeCleanIfApplicable(frame, true, true)
+                }
                 val knownTail = serverTails[hit.contact.stableContactId].orEmpty().trim()
                 if (knownTail.isNotEmpty() && lastCustomerTailAnchor[hit.contact.stableContactId].isNullOrBlank()) {
                     lastCustomerTailAnchor[hit.contact.stableContactId] = knownTail

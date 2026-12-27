@@ -458,9 +458,11 @@ internal object WeChatVerifiedSendOcr {
             val bNorm = b.boundsNorm
             val cy = (bNorm[1] + bNorm[3]) / 2
             val cx = (bNorm[0] + bNorm[2]) / 2
-            cy in 30..135 && cx in 100..860 && b.text.trim().isNotEmpty() &&
-                b.text.trim() !in setOf("返回", "更多", "Back", "返回聊天") &&
-                !Regex("^\\d{1,2}:\\d{2}$").matches(b.text.trim())
+            val t = b.text.trim()
+            cy in 30..135 && cx in 100..860 && t.isNotEmpty() &&
+                !WeChatChatBackfillVerifier.isTopLeftBackUnreadBadge(t, cx) &&
+                t !in setOf("返回", "更多", "Back", "返回聊天") &&
+                !Regex("^\\d{1,2}:\\d{2}$").matches(t)
         }
         // Merge adjacent fragments on same baseline in center area (e.g. 酷客 + (1))
         val titleCandidates = mergeSameLineBlocks(topCands)
