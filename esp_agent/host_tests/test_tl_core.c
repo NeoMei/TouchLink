@@ -242,6 +242,43 @@ static void test_ble_cccd_and_cmd_sanitizer(void)
     assert(clean_u == utf8_cmd && !noise);
 }
 
+static void test_cross_os_hid_and_swipe_braking(void)
+{
+    /* 1. OS profile parser */
+    assert(tl_parse_os_mode("ios", TL_OS_ANDROID) == TL_OS_IOS);
+    assert(tl_parse_os_mode("iPhone", TL_OS_ANDROID) == TL_OS_IOS);
+    assert(tl_parse_os_mode("android", TL_OS_IOS) == TL_OS_ANDROID);
+    assert(tl_parse_os_mode("unknown", TL_OS_IOS) == TL_OS_IOS);
+    assert(strcmp(tl_os_mode_name(TL_OS_IOS), "ios") == 0);
+    assert(strcmp(tl_os_mode_name(TL_OS_ANDROID), "android") == 0);
+
+    /* 2. Consumer Control Home button: Android AC Home (0x0223) vs iOS Consumer Menu (0x0040) */
+    assert(tl_consumer_usage_for_action("home", TL_OS_ANDROID) == 0x0223U);
+    assert(tl_consumer_usage_for_action("home", TL_OS_IOS) == 0x0040U);
+    assert(tl_consumer_usage_for_action("back", TL_OS_ANDROID) == 0x0224U);
+    assert(tl_consumer_usage_for_action("vol_up", TL_OS_IOS) == 0x00E9U);
+    assert(tl_consumer_usage_for_action("invalid_act", TL_OS_ANDROID) == 0U);
+
+    /* 3. Cross-OS keyboard shortcuts: iOS Cmd+V (mod=0x08, code=25) vs Android Ctrl+V (mod=0x01, code=25) */
+    uint8_t mod = 0, code = 0;
+    assert(tl_hid_shortcut_for_action("paste", TL_OS_IOS, &mod, &code));
+    assert(mod == 0x08U && code == 25U);
+    assert(tl_hid_shortcut_for_action("paste", TL_OS_ANDROID, &mod, &code));
+    assert(mod == 0x01U && code == 25U);
+    assert(tl_hid_shortcut_for_action("select_all", TL_OS_IOS, &mod, &code));
+    assert(mod == 0x08U && code == 4U);
+    assert(tl_hid_shortcut_for_action("spotlight", TL_OS_IOS, &mod, &code));
+    assert(mod == 0x08U && code == 44U);
+    assert(!tl_hid_shortcut_for_action("nonexistent", TL_OS_IOS, &mod, &code));
+
+    /* 4. Zero-inertia swipe braking dwell */
+    assert(tl_swipe_brake_hold_ms(false, 0) == 0);
+    assert(tl_swipe_brake_hold_ms(true, 0) == 185);
+    assert(tl_swipe_brake_hold_ms(true, 30) == 80);
+    assert(tl_swipe_brake_hold_ms(false, 220) == 220);
+    assert(tl_swipe_brake_hold_ms(true, 9999) == 600);
+}
+
 int main(void)
 {
     test_bounded_json_parser();
@@ -250,6 +287,7 @@ int main(void)
     test_trajectory_and_coords();
     test_mirror_wire_codec();
     test_ble_cccd_and_cmd_sanitizer();
+    test_cross_os_hid_and_swipe_braking();
     printf("TL_CORE_HOST_TESTS_PASS\n");
     return 0;
 }

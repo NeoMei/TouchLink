@@ -53,6 +53,7 @@ class ObservationEnvelope(BaseModel):
     som_overlay: bool = False
     visual_hash: str = ""
     crop_box: list[int] | None = None
+    safety_redacted: bool = False
 
 
 class DeviceRegisterParams(BaseModel):
@@ -124,4 +125,8 @@ class RpcExecutionResult(BaseModel):
     latency_ms: int = 0
     data: dict[str, Any] | None = None
     steps: list[dict[str, Any]] = Field(default_factory=list)
+    pages_visited: int = 0
+    item_count: int = 0
+    stop_reason: str = ""
+    items: list[dict[str, Any]] = Field(default_factory=list)
     observation: ObservationEnvelope | None = None

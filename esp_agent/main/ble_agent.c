@@ -1080,6 +1080,14 @@ esp_err_t ble_agent_send_multitouch(const ble_touch_contact_t *contacts, uint8_t
     } else if (!any_down) {
         /* Retry all-fingers-up release reports so touch never gets stuck on transient mbuf exhaustion */
         rc = send_notify_with_retry(s_hdl_hid_touch, s_last_touch_rpt, sizeof(s_last_touch_rpt), 3);
+        if (count > 0 && rc == ESP_OK) {
+            /* Emit trailing ContactCount=0 clear frame for iOS/iPadOS AssistiveTouch & strict HID digitizers */
+            memset(s_last_touch_rpt, 0, sizeof(s_last_touch_rpt));
+            uint16_t clear_scan = (uint16_t)(((esp_timer_get_time() / 100LL) + 1LL) & 0xFFFF);
+            s_last_touch_rpt[13] = (uint8_t)(clear_scan & 0xFF);
+            s_last_touch_rpt[14] = (uint8_t)((clear_scan >> 8) & 0xFF);
+            send_notify_with_retry(s_hdl_hid_touch, s_last_touch_rpt, sizeof(s_last_touch_rpt), 2);
+        }
     } else {
         rc = send_notify_handle(s_hdl_hid_touch, s_last_touch_rpt, sizeof(s_last_touch_rpt));
     }
@@ -1118,6 +1126,11 @@ void ble_agent_release_all(void)
         s_last_touch_rpt[13] = (uint8_t)(scan_time & 0xFF);
         s_last_touch_rpt[14] = (uint8_t)((scan_time >> 8) & 0xFF);
         send_notify_with_retry(s_hdl_hid_touch, s_last_touch_rpt, sizeof(s_last_touch_rpt), 3);
+        memset(s_last_touch_rpt, 0, sizeof(s_last_touch_rpt));
+        uint16_t clear_scan = (uint16_t)(((esp_timer_get_time() / 100LL) + 1LL) & 0xFFFF);
+        s_last_touch_rpt[13] = (uint8_t)(clear_scan & 0xFF);
+        s_last_touch_rpt[14] = (uint8_t)((clear_scan >> 8) & 0xFF);
+        send_notify_with_retry(s_hdl_hid_touch, s_last_touch_rpt, sizeof(s_last_touch_rpt), 2);
     }
     if (s_hid_mux) xSemaphoreGive(s_hid_mux);
 }

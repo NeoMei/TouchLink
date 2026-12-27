@@ -259,6 +259,7 @@ class Esp32Executor internal constructor(
                         .put("x2", mx2)
                         .put("y2", my2)
                         .put("ms", prof.durationMs.toInt().coerceIn(120, 1800))
+                        .put("precise", precise)
                         .toString()
                     ack = bridge.sendCommandAndWait(cmd, timeoutMs = prof.durationMs + 2200L)
                     ok = parseAckOk(ack)
@@ -428,6 +429,24 @@ class Esp32Executor internal constructor(
                 val ack = bridge.sendCommandAndWait(cmd)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_media($act)", System.currentTimeMillis() - t0)
+            }
+            "esp_shortcut" -> {
+                val act = action.optString("act", "paste")
+                val cmdObj = JSONObject().put("cmd", "shortcut").put("act", act)
+                val os = action.optString("os", "").trim()
+                if (os.isNotEmpty()) cmdObj.put("os", os)
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmdObj.toString())
+                val ok = parseAckOk(ack)
+                ExecResult(ok, "esp32", fallbackReason, "esp_shortcut($act)", System.currentTimeMillis() - t0)
+            }
+            "esp_set_os" -> {
+                val os = action.optString("os", "android")
+                val cmd = JSONObject().put("cmd", "set_os").put("os", os).toString()
+                verifyGuard()?.let { return it }
+                val ack = bridge.sendCommandAndWait(cmd)
+                val ok = parseAckOk(ack)
+                ExecResult(ok, "esp32", fallbackReason, "esp_set_os($os)", System.currentTimeMillis() - t0)
             }
             else -> ExecResult(
                 ok = false,

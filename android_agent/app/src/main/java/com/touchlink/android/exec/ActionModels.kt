@@ -52,6 +52,9 @@ data class ExecPolicy(
     val expect: JSONObject? = null,
     val deadlineMs: Long = 0L,
     val safetyNet: Boolean = true,
+    val safetyMode: SafetyGate.Mode = SafetyGate.Mode.PAYMENTS,
+    val blockedPackages: Set<String> = emptySet(),
+    val approvalTreeHash: String? = null,
 ) {
     companion object {
         fun fromJson(obj: JSONObject?): ExecPolicy {
@@ -62,6 +65,14 @@ data class ExecPolicy(
                 for (i in 0 until arr.length()) {
                     val p = arr.optString(i, "").trim()
                     if (p.isNotEmpty()) pkgSet.add(p)
+                }
+            }
+            val blockedSet = mutableSetOf<String>()
+            val blockedArr = obj.optJSONArray("blocked_packages")
+            if (blockedArr != null) {
+                for (i in 0 until blockedArr.length()) {
+                    val p = blockedArr.optString(i, "").trim()
+                    if (p.isNotEmpty()) blockedSet.add(p)
                 }
             }
             val jitter = obj.optJSONArray("human_jitter_ms")
@@ -83,6 +94,9 @@ data class ExecPolicy(
                 expect = obj.optJSONObject("expect"),
                 deadlineMs = obj.optLong("deadline_ms", 0L).coerceIn(0L, 180_000L),
                 safetyNet = obj.optBoolean("safety_net", true),
+                safetyMode = SafetyGate.Mode.fromString(obj.optString("safety_mode", "payments")),
+                blockedPackages = blockedSet,
+                approvalTreeHash = obj.optString("approval_tree_hash", "").ifBlank { null },
             )
         }
     }
@@ -1216,9 +1230,16 @@ class ObservationCollector internal constructor(
         }
 
         if (hasA11y) {
-            val toasts = bridge.getRecentToasts(8_000L)
-            if (toasts.isNotEmpty()) {
-                envelope.put("recent_toasts", JSONArray(toasts))
+            val rawToasts = bridge.getRecentToasts(8_000L)
+            if (rawToasts.isNotEmpty()) {
+                var redactedOtp = false
+                val safeToasts = rawToasts.map { t ->
+                    val (masked, didMask) = SafetyGate.maskSensitiveOtpText(t)
+                    if (didMask) redactedOtp = true
+                    masked
+                }
+                envelope.put("recent_toasts", JSONArray(safeToasts))
+                if (redactedOtp) envelope.put("safety_redacted", true)
             }
             val nowMs = System.currentTimeMillis()
             val evts = bridge.eventsSince(lastEventCursorMs)

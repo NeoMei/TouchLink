@@ -10,6 +10,7 @@ import com.touchlink.android.exec.BatchRunner
 import com.touchlink.android.exec.CollectedObservation
 import com.touchlink.android.exec.ExecPolicy
 import com.touchlink.android.exec.HybridActionRouter
+import com.touchlink.android.exec.ListReader
 import com.touchlink.android.exec.ObservationCollector
 import com.touchlink.android.exec.formatObserveTreeDiagnostic
 import com.touchlink.android.wechat.OBSERVE_PURPOSE_UNREAD_RECONCILE
@@ -51,6 +52,7 @@ class RpcDispatcher(
     }
 
     private val execMutex = Mutex()
+    private val listReader = ListReader(router, observer)
     private val cacheLock = Any()
     private val stepResultCache = object : LinkedHashMap<String, String>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
@@ -96,7 +98,7 @@ class RpcDispatcher(
     }
 
     private fun idempotencyKey(method: String, params: JSONObject): String? {
-        if (method != "action.exec" && method != "action.batch") return null
+        if (method != "action.exec" && method != "action.batch" && method != "action.read_list") return null
         val tid = params.optString("task_id", "").trim()
         val sid = params.optInt("step_id", -1)
         if (tid.isEmpty() || sid <= 0) return null
@@ -134,6 +136,7 @@ class RpcDispatcher(
 
         val isSerializedExec = method == "action.exec" ||
             method == "action.batch" ||
+            method == "action.read_list" ||
             method == "wechat.preparePrivateChat" ||
             method == "wechat.esp32PinyinDraft" ||
             method == "wechat.esp32PinyinApproveSend" ||
@@ -164,6 +167,7 @@ class RpcDispatcher(
                 "observe.snapshot",
                 "action.exec",
                 "action.batch",
+                "action.read_list",
                 "env.reset",
                 "wechat.preparePrivateChat",
                 "wechat.esp32PinyinDraft",
@@ -182,6 +186,7 @@ class RpcDispatcher(
                     "observe.snapshot" -> handleObserve(params)
                     "action.exec" -> handleExec(params)
                     "action.batch" -> handleBatch(params)
+                    "action.read_list" -> handleReadList(params)
                     "env.reset" -> handleEnvReset(params)
                     "wechat.preparePrivateChat" -> handlePreparePrivateChat(params)
                     "wechat.esp32PinyinDraft",
@@ -452,6 +457,9 @@ class RpcDispatcher(
         val maxNodes = params.optInt("max_nodes", 140)
 
         val actType = actionObj.optString("type", "unknown")
+        if (actType.equals("read_list", ignoreCase = true)) {
+            return handleReadList(actionObj)
+        }
         AgentRuntime.setStatus("远程执行: $actType")
         onTaskUiUpdate("远程任务执行中", "动作: $actType", true)
 
@@ -493,6 +501,13 @@ class RpcDispatcher(
         AgentRuntime.setStatus("执行端侧宏 ($count 步)")
         onTaskUiUpdate("远程宏执行中", "共 $count 步", true)
         return batchRunner.executeBatch(params)
+    }
+
+    private suspend fun handleReadList(params: JSONObject): JSONObject {
+        val maxScrolls = params.optInt("max_scrolls", 5)
+        AgentRuntime.setStatus("多页列表采集中 ($maxScrolls 页)")
+        onTaskUiUpdate("长列表自动翻页采集中", "上限 $maxScrolls 页", true)
+        return listReader.readList(params)
     }
 
     private suspend fun handleEnvReset(params: JSONObject): JSONObject {

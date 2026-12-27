@@ -330,7 +330,11 @@ def update_execution_incident(
         return current_incident
 
     err_code = str(last_step.error_code or "").strip()
-    is_safety_net_intercept = err_code.startswith("SAFETY_NET_") or last_step.executor_actual == "safety_net"
+    is_safety_net_intercept = (
+        err_code.startswith("SAFETY_NET_")
+        or err_code == "STALE_SNAPSHOT"
+        or last_step.executor_actual in ("safety_net", "fence")
+    )
     act_type = str((last_action or {}).get("type") or "")
     is_failure = (not last_step.ok) or is_safety_net_intercept or (
         not screen_changed and act_type not in ("", "wait", "list_packages")
@@ -349,7 +353,7 @@ def update_execution_incident(
 
     category = (
         "safety_net_occupied"
-        if err_code == "SAFETY_NET_OCCUPIED"
+        if err_code in ("SAFETY_NET_OCCUPIED", "STALE_SNAPSHOT")
         else (
             "safety_net_disappeared"
             if err_code == "SAFETY_NET_DISAPPEARED"

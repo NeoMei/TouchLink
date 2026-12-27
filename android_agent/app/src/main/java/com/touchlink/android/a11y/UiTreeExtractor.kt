@@ -451,9 +451,23 @@ object UiTreeExtractor {
 
                 val isPassword = node.isPassword
                 val rawText = extractNodeRawText(node.text, node.isEditable)
-                val text = boundNodeText(rawText, isPassword, maskPasswords, preserveFullText)
+                var text = boundNodeText(rawText, isPassword, maskPasswords, preserveFullText)
                 val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
                 val desc = boundNodeDesc(rawDesc, preserveFullText)
+                if (text.isEmpty() && desc.isEmpty() && !isPassword && validBounds &&
+                    (node.isClickable || node.isCheckable) &&
+                    !WeChatInAppAccountDetector.isWeChatPackage(nodePkg.ifBlank { entryPkg })
+                ) {
+                    val nbLookup = rectToNorm(rect, safeW, safeH)
+                    val cachedEvtLabel = AgentAccessibilityService.Companion.EventTextCache.lookup(
+                        nodePkg.ifBlank { entryPkg },
+                        nbLookup,
+                        now,
+                    )
+                    if (!cachedEvtLabel.isNullOrBlank()) {
+                        text = cachedEvtLabel
+                    }
+                }
                 val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     node.hintText?.toString()?.trim().orEmpty().take(64)
                 } else ""

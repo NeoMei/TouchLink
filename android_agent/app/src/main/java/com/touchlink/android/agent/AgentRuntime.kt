@@ -640,16 +640,23 @@ object AgentRuntime {
         val touchReady = ble.espTouchReady.value
         return buildList {
             add("intent")
+            add("safety_gate")
             if (a11yOn) {
                 add("a11y")
+                add("read_list")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     add("a11y_screenshot")
+                    add("ocr")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    add("a11y_ime")
                 }
             } else {
                 add("clean_os")
             }
             if (mediaProjectionActive) {
                 add("media_projection")
+                if (!contains("ocr")) add("ocr")
             }
             if (bleReady) {
                 add("esp32_hid")

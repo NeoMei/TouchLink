@@ -106,6 +106,97 @@ class AgentAccessibilityService : AccessibilityService() {
         internal const val OWN_PACKAGE = "com.touchlink.android"
 
         /**
+         * Bounded event-driven label cache for unlabeled third-party custom views (strictly skips WeChat & passwords).
+         * Inspired by Mika's AccessibilityEvent text cache: captures transient labels emitted on TYPE_VIEW_CLICKED / FOCUSED.
+         */
+        internal object EventTextCache {
+            private data class Entry(
+                val pkg: String,
+                val windowId: Int,
+                val bounds: IntArray,
+                val label: String,
+                val tsMs: Long,
+            )
+
+            private const val MAX_ENTRIES = 48
+            private const val TTL_MS = 25_000L
+            private val entries = ArrayDeque<Entry>(MAX_ENTRIES)
+
+            @Synchronized
+            fun record(pkg: String, windowId: Int, bounds: IntArray, label: String, nowMs: Long = System.currentTimeMillis()) {
+                val cleanPkg = pkg.trim()
+                val cleanLabel = label.trim().take(48)
+                if (cleanPkg.isEmpty() || cleanLabel.isEmpty() || bounds.size != 4) return
+                if (cleanPkg == OWN_PACKAGE || WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) return
+                pruneLocked(nowMs)
+                entries.removeAll { e ->
+                    e.pkg == cleanPkg && e.windowId == windowId &&
+                        abs(e.bounds[0] - bounds[0]) <= 12 &&
+                        abs(e.bounds[1] - bounds[1]) <= 12 &&
+                        abs(e.bounds[2] - bounds[2]) <= 12 &&
+                        abs(e.bounds[3] - bounds[3]) <= 12
+                }
+                while (entries.size >= MAX_ENTRIES) {
+                    entries.removeFirst()
+                }
+                entries.addLast(Entry(cleanPkg, windowId, bounds.clone(), cleanLabel, nowMs))
+            }
+
+            @Synchronized
+            fun lookup(pkg: String, bounds: IntArray, nowMs: Long = System.currentTimeMillis()): String? {
+                if (pkg.isBlank() || WeChatInAppAccountDetector.isWeChatPackage(pkg) || bounds.size != 4) return null
+                pruneLocked(nowMs)
+                return entries.lastOrNull { e ->
+                    e.pkg == pkg &&
+                        abs(e.bounds[0] - bounds[0]) <= 14 &&
+                        abs(e.bounds[1] - bounds[1]) <= 14 &&
+                        abs(e.bounds[2] - bounds[2]) <= 14 &&
+                        abs(e.bounds[3] - bounds[3]) <= 14
+                }?.label
+            }
+
+            @Synchronized
+            fun clear() {
+                entries.clear()
+            }
+
+            private fun pruneLocked(nowMs: Long) {
+                while (entries.isNotEmpty() && nowMs - entries.first().tsMs > TTL_MS) {
+                    entries.removeFirst()
+                }
+            }
+        }
+
+        /**
+         * Viewport-level 12x12 visual grid motion score (0.0..1.0) between two consecutive frames,
+         * enabling video/animation/loading stability detection on custom-drawn third-party apps.
+         */
+        fun computeViewportGridMotion(prevBmp: Bitmap?, currBmp: Bitmap?, gridCols: Int = 12, gridRows: Int = 12): Float {
+            if (prevBmp == null || currBmp == null) return 0f
+            if (prevBmp.width < gridCols || prevBmp.height < gridRows ||
+                currBmp.width < gridCols || currBmp.height < gridRows
+            ) {
+                return 0f
+            }
+            var movingCells = 0
+            val totalCells = gridCols * gridRows
+            for (gy in 0 until gridRows) {
+                val py0 = ((gy + 0.5f) * prevBmp.height / gridRows).toInt().coerceIn(0, prevBmp.height - 1)
+                val py1 = ((gy + 0.5f) * currBmp.height / gridRows).toInt().coerceIn(0, currBmp.height - 1)
+                for (gx in 0 until gridCols) {
+                    val px0 = ((gx + 0.5f) * prevBmp.width / gridCols).toInt().coerceIn(0, prevBmp.width - 1)
+                    val px1 = ((gx + 0.5f) * currBmp.width / gridCols).toInt().coerceIn(0, currBmp.width - 1)
+                    val c0 = prevBmp.getPixel(px0, py0)
+                    val c1 = currBmp.getPixel(px1, py1)
+                    val l0 = ((c0 shr 16 and 0xFF) * 77 + (c0 shr 8 and 0xFF) * 150 + (c0 and 0xFF) * 29) shr 8
+                    val l1 = ((c1 shr 16 and 0xFF) * 77 + (c1 shr 8 and 0xFF) * 150 + (c1 and 0xFF) * 29) shr 8
+                    if (abs(l0 - l1) >= 14) movingCells++
+                }
+            }
+            return movingCells.toFloat() / totalCells.toFloat()
+        }
+
+        /**
          * When an IME window emits accessibility events, event.packageName is the IME package
          * (e.g. com.tencent.wetype, com.sohu.inputmethod.sogou) rather than the underlying app.
          * If the only visible non-dialog application window is a single primary WeChat window
@@ -1543,6 +1634,30 @@ class AgentAccessibilityService : AccessibilityService() {
                 if (clickSafe) {
                     val label = event.text?.firstOrNull()?.toString()?.take(20).orEmpty()
                     recordActionEvent(now, if (label.isNotEmpty()) "VIEW_CLICKED:$label" else "VIEW_CLICKED")
+                    if (!hasWeChatOrClone && !event.isPassword && label.isNotEmpty()) {
+                        runCatching {
+                            val src = event.source
+                            if (src != null) {
+                                try {
+                                    val r = Rect()
+                                    src.getBoundsInScreen(r)
+                                    val (sw, sh) = getScreenSize()
+                                    if (r.width() > 0 && r.height() > 0 && sw > 0 && sh > 0) {
+                                        val nb = intArrayOf(
+                                            (r.left.coerceIn(0, sw) * 1000) / sw,
+                                            (r.top.coerceIn(0, sh) * 1000) / sh,
+                                            (r.right.coerceIn(0, sw) * 1000) / sw,
+                                            (r.bottom.coerceIn(0, sh) * 1000) / sh,
+                                        )
+                                        EventTextCache.record(pkg, event.windowId, nb, label, now)
+                                    }
+                                } finally {
+                                    @Suppress("DEPRECATION")
+                                    src.recycle()
+                                }
+                            }
+                        }
+                    }
                 } else {
                     recordActionEvent(now, "VIEW_CLICKED")
                 }
@@ -4712,6 +4827,131 @@ class AgentAccessibilityService : AccessibilityService() {
                 .put("clearInvoked", clearInvoked)
                 .put("reason", "exception:" + (t.message ?: t.javaClass.simpleName))
         }
+    }
+
+    /**
+     * General third-party app text injection via Android 13+ Accessibility InputMethod (FLAG_INPUT_METHOD_EDITOR).
+     * Never writes to WeChat (which uses dedicated verified WeChat input guards) or password managers.
+     */
+    suspend fun commitTextForGeneralApp(
+        text: String,
+        clearFirst: Boolean = true,
+        submit: Boolean = false,
+    ): Boolean = withContext(Dispatchers.Main) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return@withContext false
+        val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext false
+        if (!im.currentInputStarted) return@withContext false
+        val conn = im.currentInputConnection ?: return@withContext false
+        val editorInfo = im.currentInputEditorInfo
+        val pkg = editorInfo?.packageName?.trim().orEmpty()
+        if (WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
+            pkg in com.touchlink.android.exec.SafetyGate.PASSWORD_MANAGER_PACKAGES
+        ) {
+            return@withContext false
+        }
+        return@withContext try {
+            if (clearFirst) {
+                val slice = readFocusedSurroundingSliceOrNull(4096, 4096)
+                val beforeLen = slice?.leftOfCaret?.length ?: 0
+                val afterLen = slice?.rightOfCaret?.length ?: 0
+                if (beforeLen > 0 || afterLen > 0) {
+                    runCatching { conn.deleteSurroundingText(beforeLen.coerceAtLeast(1), afterLen.coerceAtLeast(0)) }
+                    delay(60L)
+                }
+            }
+            conn.commitText(text, 1, null)
+            delay(120L)
+            if (submit) {
+                val actionId = (editorInfo?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+                if (actionId != EditorInfo.IME_ACTION_NONE && actionId != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                    runCatching { conn.performEditorAction(actionId) }
+                } else {
+                    sendImeKeyToFocusedInput(android.view.KeyEvent.KEYCODE_ENTER)
+                }
+            }
+            true
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /** Submits the currently focused non-WeChat editor via Accessibility InputMethod performEditorAction / Enter. */
+    suspend fun submitViaInputMethod(): Boolean = withContext(Dispatchers.Main) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return@withContext false
+        val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext false
+        if (!im.currentInputStarted) return@withContext false
+        val conn = im.currentInputConnection ?: return@withContext false
+        val editorInfo = im.currentInputEditorInfo
+        val pkg = editorInfo?.packageName?.trim().orEmpty()
+        if (WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
+            pkg in com.touchlink.android.exec.SafetyGate.PASSWORD_MANAGER_PACKAGES
+        ) {
+            return@withContext false
+        }
+        return@withContext try {
+            val actionId = (editorInfo?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+            if (actionId != EditorInfo.IME_ACTION_NONE && actionId != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                conn.performEditorAction(actionId)
+            } else {
+                sendImeKeyToFocusedInput(android.view.KeyEvent.KEYCODE_ENTER)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Sensitive-clipboard ACTION_PASTE fallback for non-WeChat custom inputs that ignore ACTION_SET_TEXT:
+     * Marks clipboard `EXTRA_IS_SENSITIVE` on Android 13+ and scrubs clipboard 120ms after paste.
+     */
+    suspend fun pasteViaSensitiveClipboard(
+        node: AccessibilityNodeInfo,
+        text: String,
+        submit: Boolean = false,
+    ): Boolean {
+        val nodePkg = node.packageName?.toString().orEmpty()
+        if (WeChatInAppAccountDetector.isWeChatPackage(nodePkg) ||
+            WeChatInAppAccountDetector.isWeChatPackage(_currentPackage.value) ||
+            nodePkg in com.touchlink.android.exec.SafetyGate.PASSWORD_MANAGER_PACKAGES
+        ) {
+            return false
+        }
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager ?: return false
+        val clipOk = try {
+            withContext(Dispatchers.Main) {
+                val clip = android.content.ClipData.newPlainText("touchlink", text)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    clip.description.extras = android.os.PersistableBundle().apply {
+                        putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                }
+                cm.setPrimaryClip(clip)
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+        if (!clipOk) return false
+        delay(60L)
+        val pasted = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_PASTE) }.getOrDefault(false)
+        delay(120L)
+        runCatching {
+            withContext(Dispatchers.Main) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    cm.clearPrimaryClip()
+                } else {
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("touchlink", ""))
+                }
+            }
+        }
+        if (pasted && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            delay(80L)
+            runCatching { node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) }
+        }
+        return pasted
     }
 
     private fun scaleBitmap(src: Bitmap, maxDim: Int): Bitmap {

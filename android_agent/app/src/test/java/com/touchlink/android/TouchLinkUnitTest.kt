@@ -9,6 +9,8 @@ import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.exec.ExecPolicy
 import com.touchlink.android.exec.HumanizeMode
 import com.touchlink.android.exec.Humanizer
+import com.touchlink.android.exec.ListReader
+import com.touchlink.android.exec.SafetyGate
 import com.touchlink.android.wechat.GuardDecision
 import com.touchlink.android.wechat.WECHAT_PACKAGE
 import com.touchlink.android.wechat.WeChatGuardEngine
@@ -55,10 +57,10 @@ class TouchLinkUnitTest {
         assertEquals(11, pts.size)
         assertTrue(pts.first().down)
         assertFalse(pts.last().down)
-        // Precise dwell point repeats destination coordinates before lift
+        // Precise dwell point repeats destination coordinates (>=180ms zero-fling dwell) before lift
         assertEquals(pts[pts.size - 3].x, pts[pts.size - 2].x)
         assertEquals(pts[pts.size - 3].y, pts[pts.size - 2].y)
-        assertTrue(pts[pts.size - 2].tMs > pts[pts.size - 3].tMs)
+        assertTrue(pts[pts.size - 2].tMs - pts[pts.size - 3].tMs >= 180L)
 
         for (i in 1 until pts.size) {
             assertTrue(pts[i].tMs >= pts[i - 1].tMs)
@@ -261,5 +263,90 @@ class TouchLinkUnitTest {
         assertFalse(check(hasCloneOrUncertainIdentity = true))
         assertFalse(check(isOccluded = true))
         assertFalse(check(activeRootChildCount = 0))
+    }
+
+    @Test
+    fun safetyGateBlocksPasswordManagersPaymentsAndDisguisesWithToctou() {
+        // Password manager & dangerous URI schemes are hard-blocked even in OFF mode
+        assertFalse(
+            SafetyGate.evaluate(
+                JSONObject().put("type", "open_app").put("package", "com.x8bit.bitwarden"),
+                snapshot = null,
+                mode = SafetyGate.Mode.OFF,
+            ).allowed
+        )
+        assertFalse(
+            SafetyGate.evaluate(
+                JSONObject().put("type", "open_uri").put("uri", "javascript:alert(1)"),
+                snapshot = null,
+                mode = SafetyGate.Mode.OFF,
+            ).allowed
+        )
+
+        val cashierSnap = UiTreeSnapshot(
+            tsMs = 500L,
+            pkg = "com.taobao.taobao",
+            activity = "OrderConfirmActivity",
+            screenW = 1080,
+            screenH = 2400,
+            treeHash = "hash_pay_42",
+            nodes = listOf(
+                UiNodeSummary(1, "Button", "btn_pay", "立即免密支付 ¥59.9", "", intArrayOf(100, 820, 900, 920), listOf("clickable")),
+                UiNodeSummary(2, "TextView", "pay_method", "支付方式", "", intArrayOf(80, 420, 920, 500), listOf("clickable")),
+                UiNodeSummary(3, "Button", "ok_btn", "确认", "", intArrayOf(560, 700, 880, 780), listOf("clickable")),
+                UiNodeSummary(4, "TextView", "", "应付金额：$19.99", "", intArrayOf(80, 700, 420, 780), emptyList()),
+            ),
+            snapshotId = "snap_cashier",
+        )
+
+        assertFalse(SafetyGate.evaluate(JSONObject("""{"type":"click_node","selector":{"node_id":1}}"""), cashierSnap).allowed)
+        assertTrue(SafetyGate.evaluate(JSONObject("""{"type":"click_node","selector":{"node_id":2}}"""), cashierSnap).allowed)
+        assertFalse(SafetyGate.evaluate(JSONObject("""{"type":"click_node","selector":{"node_id":3}}"""), cashierSnap).allowed)
+        // Disguised short-swipe over payment button
+        assertFalse(SafetyGate.evaluate(JSONObject("""{"type":"swipe_coord","x1":490,"y1":860,"x2":505,"y2":870}"""), cashierSnap).allowed)
+        // TOCTOU approval hash check
+        assertFalse(
+            SafetyGate.evaluate(
+                JSONObject("""{"type":"click_node","selector":{"node_id":1}}"""),
+                cashierSnap,
+                approvalTreeHash = "wrong_hash",
+            ).allowed
+        )
+        assertTrue(
+            SafetyGate.evaluate(
+                JSONObject("""{"type":"click_node","selector":{"node_id":1}}"""),
+                cashierSnap,
+                approvalTreeHash = "hash_pay_42",
+            ).allowed
+        )
+
+        val (masked, didMask) = SafetyGate.maskSensitiveOtpText("【支付宝】您的验证码为 384920，5分钟内有效")
+        assertTrue(didMask)
+        assertFalse(masked.contains("384920"))
+    }
+
+    @Test
+    fun listReaderClustersRowsAndSkipsFixedHeaderFooterBars() {
+        val snap = UiTreeSnapshot(
+            tsMs = 1000L,
+            pkg = "com.sankuai.meituan",
+            activity = "ShopActivity",
+            screenW = 1080,
+            screenH = 2400,
+            treeHash = "hash_shop",
+            nodes = listOf(
+                UiNodeSummary(1, "TextView", "", "店铺顶部导航", "", intArrayOf(100, 30, 600, 80), emptyList()),
+                UiNodeSummary(2, "TextView", "", "生椰拿铁", "", intArrayOf(280, 240, 560, 280), listOf("clickable")),
+                UiNodeSummary(3, "TextView", "", "¥14.9", "", intArrayOf(720, 244, 880, 282), listOf("clickable"), src = "ocr"),
+                UiNodeSummary(4, "TextView", "", "丝绒美式", "", intArrayOf(280, 420, 560, 460), listOf("clickable")),
+                UiNodeSummary(5, "TextView", "", "去结算", "", intArrayOf(700, 930, 950, 980), listOf("clickable")),
+            ),
+            snapshotId = "snap_shop_1",
+        )
+        val rows = ListReader.extractRowsFromSnapshot(snap, minY = 95, maxY = 905)
+        assertEquals(2, rows.size)
+        assertEquals("生椰拿铁 | ¥14.9", rows[0].getString("text"))
+        assertEquals("ocr", rows[0].getString("src"))
+        assertEquals("丝绒美式", rows[1].getString("text"))
     }
 }

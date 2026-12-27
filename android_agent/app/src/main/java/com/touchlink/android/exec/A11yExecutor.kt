@@ -8,6 +8,7 @@ import com.touchlink.android.a11y.NodeSelector
 import com.touchlink.android.a11y.UiNodeSummary
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.agent.AgentRuntime
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import kotlinx.coroutines.delay
 import org.json.JSONObject
 
@@ -19,6 +20,8 @@ internal interface A11yNodeHandle {
     fun performAction(actionId: Int, arguments: Bundle? = null): Boolean
     fun performClickUpTree(actionId: Int): Boolean
     fun setNodeText(text: String): Boolean
+    fun verifyLiveTextMatches(expectedText: String): Boolean = true
+    suspend fun pasteViaSensitiveClipboard(text: String, submit: Boolean): Boolean = false
     fun performImeEnter(): Boolean
     fun recycle()
 }
@@ -36,6 +39,8 @@ internal interface A11yBridge {
     fun performGlobalNamedAction(act: String): Boolean
     fun captureUiTree(maxNodes: Int, updateCache: Boolean): UiTreeSnapshot?
     fun currentPackage(): String
+    suspend fun commitTextViaInputMethod(text: String, clearFirst: Boolean = true, submit: Boolean = false): Boolean = false
+    suspend fun submitViaInputMethod(): Boolean = false
 }
 
 private class ServiceA11yNodeHandle(
@@ -60,6 +65,21 @@ private class ServiceA11yNodeHandle(
         }
         return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
+
+    override fun verifyLiveTextMatches(expectedText: String): Boolean {
+        return runCatching {
+            node.refresh()
+            val hintShowing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+            if (expectedText.isEmpty()) {
+                hintShowing || node.text?.toString().isNullOrEmpty()
+            } else {
+                !hintShowing && node.text?.toString()?.contains(expectedText) == true
+            }
+        }.getOrDefault(false)
+    }
+
+    override suspend fun pasteViaSensitiveClipboard(text: String, submit: Boolean): Boolean =
+        AgentAccessibilityService.instance?.pasteViaSensitiveClipboard(node, text, submit) ?: false
 
     override fun performImeEnter(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
@@ -158,6 +178,12 @@ private object DefaultA11yBridge : A11yBridge {
         AgentAccessibilityService.instance?.captureUiTree(maxNodes = maxNodes, updateCache = updateCache)
 
     override fun currentPackage(): String = AgentAccessibilityService.currentPackage.value
+
+    override suspend fun commitTextViaInputMethod(text: String, clearFirst: Boolean, submit: Boolean): Boolean =
+        AgentAccessibilityService.instance?.commitTextForGeneralApp(text, clearFirst, submit) ?: false
+
+    override suspend fun submitViaInputMethod(): Boolean =
+        AgentAccessibilityService.instance?.submitViaInputMethod() ?: false
 }
 
 class A11yExecutor internal constructor(
@@ -348,7 +374,7 @@ class A11yExecutor internal constructor(
         )
     }
 
-    private fun pressKey(
+    private suspend fun pressKey(
         action: JSONObject,
         t0: Long,
         verifyGuard: () -> ExecResult?,
@@ -370,12 +396,12 @@ class A11yExecutor internal constructor(
             "enter", "search", "done" -> {
                 // WeChat MMAccessibilityDelegateWrap intercepts performAccessibilityAction (including
                 // ACTION_IME_ENTER) and returns fake true. Never send ACTION_IME_ENTER blindly on WeChat.
-                if (bridge.currentPackage() == "com.tencent.mm") {
+                if (WeChatInAppAccountDetector.isWeChatPackage(bridge.currentPackage())) {
                     false
                 } else {
                     val node = bridge.findFocusedEditableNode()
                         ?: bridge.findMatchingNode(NodeSelector(editableOnly = true)).first
-                    if (node != null) {
+                    val nodeOk = if (node != null) {
                         try {
                             verifyGuard()?.let { return it }
                             node.performImeEnter()
@@ -384,6 +410,12 @@ class A11yExecutor internal constructor(
                         }
                     } else {
                         false
+                    }
+                    if (nodeOk) {
+                        true
+                    } else {
+                        verifyGuard()?.let { return it }
+                        bridge.submitViaInputMethod()
                     }
                 }
             }
@@ -524,7 +556,31 @@ class A11yExecutor internal constructor(
                 null
             }
 
+        val isWeChat = WeChatInAppAccountDetector.isWeChatPackage(bridge.currentPackage())
+
         if (node == null) {
+            // Custom-drawn / Flutter / Compose / Canvas editors without A11y nodes (non-WeChat):
+            // Focus via gesture tap at (x, y) and commit via Android 13+ Accessibility InputMethod!
+            if (!isWeChat && center != null && text.isNotEmpty()) {
+                val (sx, sy) = Humanizer.tapMicroSlipPx(humanize)
+                verifyGuard()?.let { return it }
+                val tapped = bridge.dispatchNormTap(center.first, center.second, Humanizer.tapDwellMs(humanize), sx, sy)
+                if (tapped) {
+                    delay(Humanizer.focusToPasteDelayMs(humanize))
+                    verifyGuard()?.let { return it }
+                    val imeOk = bridge.commitTextViaInputMethod(text, clearFirst = clearFirst && !append, submit = submit)
+                    if (imeOk) {
+                        AgentRuntime.log("L2", "set_text empty-tree a11y_ime(len=${text.length}) ok=true")
+                        return ExecResult(
+                            ok = true,
+                            executorActual = "a11y",
+                            detail = "set_text(a11y_ime, len=${text.length})",
+                            latencyMs = System.currentTimeMillis() - t0,
+                            resolvedCenterNorm = center,
+                        )
+                    }
+                }
+            }
             return ExecResult(
                 ok = false,
                 executorActual = "a11y",
@@ -535,6 +591,7 @@ class A11yExecutor internal constructor(
             )
         }
 
+        var tierUsed = "set_text"
         val (ok, reason) = try {
             if (node.isPassword) {
                 false to "a11y_password_field"
@@ -563,25 +620,67 @@ class A11yExecutor internal constructor(
                     delay(Humanizer.keyCadenceDelayMs(humanize))
                 }
 
+                // Tier 1: ACTION_SET_TEXT + readback verification (catches custom views returning fake true)
                 verifyGuard()?.let { return it }
-                val setOk = node.setNodeText(finalText)
-                if (setOk && submit) {
-                    delay(Humanizer.keyCadenceDelayMs(humanize) + 80L)
-                    verifyGuard()?.let { return it }
-                    node.performImeEnter()
+                val rawSetOk = node.setNodeText(finalText)
+                val tier1Ok = if (!rawSetOk) {
+                    false
+                } else if (isWeChat) {
+                    true
+                } else {
+                    delay(70L)
+                    node.verifyLiveTextMatches(finalText)
                 }
-                setOk to if (setOk) null else "a11y_action_rejected"
+
+                if (tier1Ok) {
+                    if (submit && !isWeChat) {
+                        delay(Humanizer.keyCadenceDelayMs(humanize) + 80L)
+                        verifyGuard()?.let { return it }
+                        if (!node.performImeEnter()) {
+                            bridge.submitViaInputMethod()
+                        }
+                    } else if (submit) {
+                        delay(Humanizer.keyCadenceDelayMs(humanize) + 80L)
+                        verifyGuard()?.let { return it }
+                        node.performImeEnter()
+                    }
+                    true to null
+                } else if (!isWeChat) {
+                    // Tier 2: Android 13+ Accessibility InputMethod commitText (zero clipboard pollution)
+                    verifyGuard()?.let { return it }
+                    val tier2Ok = bridge.commitTextViaInputMethod(
+                        text = finalText,
+                        clearFirst = clearFirst && !append,
+                        submit = submit,
+                    )
+                    if (tier2Ok) {
+                        tierUsed = "a11y_ime"
+                        true to null
+                    } else {
+                        // Tier 3: Sensitive clipboard + ACTION_PASTE + auto-scrub
+                        verifyGuard()?.let { return it }
+                        val tier3Ok = node.pasteViaSensitiveClipboard(finalText, submit = submit)
+                        if (tier3Ok) {
+                            tierUsed = "a11y_paste"
+                            true to null
+                        } else {
+                            false to "a11y_action_rejected"
+                        }
+                    }
+                } else {
+                    false to "a11y_action_rejected"
+                }
             }
         } finally {
             node.recycle()
         }
 
-        AgentRuntime.log("L2", "set_text(len=${text.length}, clear=$clearFirst) ok=$ok reason=$reason")
+        AgentRuntime.log("L2", "set_text($tierUsed, len=${text.length}, clear=$clearFirst) ok=$ok reason=$reason")
         return ExecResult(
             ok = ok,
             executorActual = "a11y",
             fallbackReason = reason,
-            detail = "set_text(len=${text.length})",
+            detail = "set_text($tierUsed, len=${text.length})",
             latencyMs = System.currentTimeMillis() - t0,
             resolvedCenterNorm = center,
         )
@@ -595,7 +694,7 @@ class A11yExecutor internal constructor(
         verifyGuard: () -> ExecResult?,
     ): ExecResult {
         val dir = action.optString("direction", "down").lowercase()
-        val precise = action.optBoolean("precise", false)
+        val precise = action.optBoolean("precise", true)
         val selObj = action.optJSONObject("selector")
         val hasExplicitSel = selObj != null && selObj.length() > 0
         val selector = if (hasExplicitSel) {
