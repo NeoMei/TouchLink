@@ -607,7 +607,7 @@ static void send_ping_reply(const cJSON *jid, bool send_ble_ack)
     cJSON_AddNumberToObject(r, "bat", bat.percent);
     cJSON_AddBoolToObject(r, "chg", bat.charging);
     cJSON_AddStringToObject(r, "os", tl_os_mode_name(s_os_mode));
-    cJSON_AddStringToObject(r, "fw", app ? app->version : "0.6.14");
+    cJSON_AddStringToObject(r, "fw", app ? app->version : "0.6.17");
     cJSON_AddNumberToObject(r, "up_s", (double)(esp_timer_get_time() / 1000000LL));
     cJSON_AddNumberToObject(r, "rst", (int)esp_reset_reason());
     cJSON_AddNumberToObject(r, "sram_kb", (double)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
