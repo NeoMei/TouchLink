@@ -797,8 +797,12 @@ object WeChatInAppAccountDetector {
             val cy = (n.bounds[1] + n.bounds[3]) / 2
             val cx = (n.bounds[0] + n.bounds[2]) / 2
             txt.isNotEmpty() && cy in 25..148 && cx in 100..875 &&
+                !WeChatChatBackfillVerifier.isTopLeftBackUnreadBadge(txt, cx) &&
                 txt !in NON_CHAT_HEADER_LABELS && !TIME_HINT_REGEX.matches(txt)
-        }.sortedBy { it.bounds[1] }
+        }.sortedWith(
+            compareBy<UiNodeSummary> { kotlin.math.abs(((it.bounds[0] + it.bounds[2]) / 2) - 500) / 160 }
+                .thenBy { it.bounds[1] }
+        )
 
         if (headerCandidates.isEmpty()) {
             return PrivateChatAnchorResult(

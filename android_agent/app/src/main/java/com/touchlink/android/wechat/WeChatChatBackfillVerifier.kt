@@ -1651,6 +1651,7 @@ object WeChatChatBackfillVerifier {
             val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
             val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
             t.isNotEmpty() && cy in 25..148 && cx in 100..875 &&
+                !isTopLeftBackUnreadBadge(t, cx) &&
                 t !in NON_HEADER_LABELS &&
                 !TIME_BAR_REGEX.matches(t) &&
                 !STATUS_BAR_REGEX.matches(t)
@@ -6304,6 +6305,7 @@ object WeChatChatBackfillVerifier {
             val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
             val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
             t.isNotEmpty() && cy in 25..148 && cx in 100..875 &&
+                !isTopLeftBackUnreadBadge(t, cx) &&
                 t !in NON_HEADER_LABELS &&
                 !TIME_BAR_REGEX.matches(t) &&
                 !STATUS_BAR_REGEX.matches(t)
@@ -7406,6 +7408,11 @@ object WeChatChatBackfillVerifier {
         return ChatBubbleSide.AMBIGUOUS
     }
 
+    private val TOP_LEFT_BACK_UNREAD_BADGE_REGEX = Regex("""^[<＜«‹\[(（]?\s*\d{1,4}\+?\s*[\])）]?$""")
+
+    internal fun isTopLeftBackUnreadBadge(text: String, cxNorm: Int): Boolean =
+        cxNorm < 225 && TOP_LEFT_BACK_UNREAD_BADGE_REGEX.matches(text.trim())
+
     private fun parseVisiblePrivateChat(
         boxes: List<VisibleTextBox>,
         requiredTargetName: String?,
@@ -7418,11 +7425,15 @@ object WeChatChatBackfillVerifier {
                 val cy = (box.bounds[1] + box.bounds[3]) / 2
                 val cx = (box.bounds[0] + box.bounds[2]) / 2
                 cy in 25..148 && cx in 100..875 &&
+                    !isTopLeftBackUnreadBadge(box.text, cx) &&
                     box.text !in NON_HEADER_LABELS &&
                     !TIME_BAR_REGEX.matches(box.text) &&
                     !STATUS_BAR_REGEX.matches(box.text)
             }
-            .sortedBy { it.bounds[1] }
+            .sortedWith(
+                compareBy<VisibleTextBox> { abs(((it.bounds[0] + it.bounds[2]) / 2) - 500) / 160 }
+                    .thenBy { it.bounds[1] }
+            )
 
         if (headerCandidates.isEmpty()) {
             return ParsedPrivateChatScreen(
