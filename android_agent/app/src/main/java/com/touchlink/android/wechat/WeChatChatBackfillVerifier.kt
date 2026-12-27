@@ -7468,7 +7468,16 @@ object WeChatChatBackfillVerifier {
         val primaryHeader: String
         if (requiredTargetName != null) {
             val normTarget = normalizeTitle(requiredTargetName)
+            val isPermanentlyVerifiedTarget =
+                WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(requiredTargetName) != null
             val matchedHeader = reliableHeaders.firstOrNull { normalizeTitle(it.text) == normTarget }
+                ?: if (isPermanentlyVerifiedTarget) {
+                    headerCandidates.firstOrNull {
+                        it.confidence >= 0.28f && normalizeTitle(it.text) == normTarget
+                    }
+                } else {
+                    null
+                }
             if (matchedHeader == null) {
                 val uncertainTargetOrHeader = reliableHeaders.isEmpty() ||
                     headerCandidates.any { !it.isHighConfidenceText && normalizeTitle(it.text) == normTarget }

@@ -4503,7 +4503,10 @@ class AgentForegroundService : Service() {
             }
             val hasExplicitTrigger = autoEnteredFromPatrol || unreadHomeCount >= 1 || hasFreshNotif
 
-            val parsedBubbles = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(frame.blocks)
+            val parsedBubbles = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+                blocks = frame.blocks,
+                requiredTargetName = activeContact.displayTitle,
+            )
             val visibleBubbles = if (parsedBubbles.ok && !parsedBubbles.isGroupDetected) {
                 parsedBubbles.items.filter {
                     !it.isSystemNotice && (

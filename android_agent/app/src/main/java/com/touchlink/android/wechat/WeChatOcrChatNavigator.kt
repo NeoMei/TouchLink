@@ -550,7 +550,10 @@ internal object WeChatOcrChatNavigator {
         return null
     }
 
-    fun classifyScreen(frame: WindowOcrFrame): PrimaryScreenKind {
+    fun classifyScreen(
+        frame: WindowOcrFrame,
+        expectedTitleHint: String? = null,
+    ): PrimaryScreenKind {
         val blocks = frame.blocks
         val hasCancelTopRight = blocks.any { b ->
             b.boundsNorm.size == 4 &&
@@ -590,6 +593,30 @@ internal object WeChatOcrChatNavigator {
         if (chat.isGroup) {
             return PrimaryScreenKind.GroupChat(chat.chatTitle.trim(), frame)
         }
+        if (chat.errorCode == "OCR_LOW_CONFIDENCE") {
+            val hintClean = expectedTitleHint?.trim().orEmpty()
+            val permanentMatchedHeader = blocks
+                .filter { b ->
+                    if (b.boundsNorm.size != 4) return@filter false
+                    val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                    val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
+                    val t = b.text.trim()
+                    cy in 25..148 && cx in 200..800 && t.isNotEmpty() &&
+                        !WeChatChatBackfillVerifier.isTopLeftBackUnreadBadge(t, cx) &&
+                        !GROUP_SUFFIX_RE.matches(t)
+                }
+                .sortedBy { kotlin.math.abs(((it.boundsNorm[0] + it.boundsNorm[2]) / 2) - 500) }
+                .firstNotNullOfOrNull { b ->
+                    val candidates = listOf(b.text.trim(), b.secondaryText.trim()).filter { it.isNotEmpty() }
+                    candidates.firstOrNull { cand ->
+                        val perm = WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(cand)
+                        perm != null && (hintClean.isEmpty() || WeChatInAppAccountDetector.titlesMatch(cand, hintClean))
+                    }
+                }
+            if (!permanentMatchedHeader.isNullOrBlank()) {
+                return PrimaryScreenKind.PrivateChat(permanentMatchedHeader, frame)
+            }
+        }
         return PrimaryScreenKind.SubPage(frame)
     }
 
@@ -613,7 +640,7 @@ internal object WeChatOcrChatNavigator {
 
         // 0. Fast path: already inside target 1:1 private chat!
         captureSilentPrimaryWindowOcr(svc)?.let { initialFrame ->
-            val kind = classifyScreen(initialFrame)
+            val kind = classifyScreen(initialFrame, expectedTitleHint = cleanName)
             if (kind is PrimaryScreenKind.PrivateChat &&
                 WeChatInAppAccountDetector.titlesMatch(kind.chatTitle, cleanName)
             ) {
@@ -694,7 +721,7 @@ internal object WeChatOcrChatNavigator {
                     delay(750L)
                     checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
                     captureSilentPrimaryWindowOcr(svc)?.let { opened ->
-                        val kind = classifyScreen(opened)
+                        val kind = classifyScreen(opened, expectedTitleHint = cleanName)
                         if (kind is PrimaryScreenKind.PrivateChat &&
                             WeChatInAppAccountDetector.titlesMatch(kind.chatTitle, cleanName)
                         ) {
@@ -768,7 +795,7 @@ internal object WeChatOcrChatNavigator {
         delay(800L)
         checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
         val finalFrame = captureSilentPrimaryWindowOcr(svc) ?: return NavigationOutcome(false, errorCode = "POST_SEARCH_OCR_EMPTY")
-        val finalKind = classifyScreen(finalFrame)
+        val finalKind = classifyScreen(finalFrame, expectedTitleHint = cleanName)
         return if (finalKind is PrimaryScreenKind.PrivateChat &&
             WeChatInAppAccountDetector.titlesMatch(finalKind.chatTitle, cleanName)
         ) {
