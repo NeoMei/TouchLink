@@ -22,8 +22,8 @@ android {
         applicationId = "com.touchlink.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 28
-        versionName = "0.6.14"
+        versionCode = 29
+        versionName = "0.6.15"
     }
 
     if (enablePpOcrPilot) {

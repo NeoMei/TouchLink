@@ -63,6 +63,9 @@ class RpcDispatcher(
     @Volatile
     private var activeExecJob: Job? = null
 
+    private val inFlightMutatingCount = java.util.concurrent.atomic.AtomicInteger(0)
+    private val lastMutatingAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+
     @Volatile
     private var activeExecTaskId: String? = null
 
@@ -80,7 +83,13 @@ class RpcDispatcher(
         esp32PinyinHandler = handler
     }
 
-    fun isBusy(): Boolean = activeExecJob?.isActive == true
+    fun isBusy(): Boolean = activeExecJob?.isActive == true || inFlightMutatingCount.get() > 0
+
+    fun isBusyOrRecentlyActive(cooldownMs: Long = 5_500L): Boolean {
+        if (isBusy()) return true
+        val last = lastMutatingAtMs.get()
+        return last > 0L && (System.currentTimeMillis() - last) in 0 until cooldownMs
+    }
 
     fun cancelActiveWork(reason: String, onlyForTaskId: String? = null) {
         val currentTid = activeExecTaskId
@@ -174,6 +183,10 @@ class RpcDispatcher(
                 "wechat.esp32PinyinApproveSend",
                 "wechat.esp32PinyinCancel",
             )
+            if (isMutating) {
+                inFlightMutatingCount.incrementAndGet()
+                lastMutatingAtMs.set(System.currentTimeMillis())
+            }
 
             suspend fun runHandler(): JSONObject {
                 if (taskId != null) {
@@ -250,6 +263,10 @@ class RpcDispatcher(
                     }
                 }
             } finally {
+                if (isMutating) {
+                    lastMutatingAtMs.set(System.currentTimeMillis())
+                    inFlightMutatingCount.decrementAndGet()
+                }
                 if (isSerializedExec) {
                     val ownJob = coroutineContext[Job]
                     val stillOwn = activeExecJob === ownJob

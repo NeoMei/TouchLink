@@ -1234,6 +1234,8 @@ class AgentAccessibilityService : AccessibilityService() {
         Thread(r, "touchlink-screenshot").apply { isDaemon = true }
     }
 
+    private val windowScreenshotMutex = kotlinx.coroutines.sync.Mutex()
+
     @Volatile
     private var lastEventTimeMs: Long = 0L
 
@@ -1999,60 +2001,81 @@ class AgentAccessibilityService : AccessibilityService() {
     ): T? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
         if (!hasWindowScreenshotCapability() || expectedWindowId <= 0) return null
-        val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
-        if (elapsed in 0..1060L) delay(1060L - elapsed)
+        suspend fun takeShotLockedOnce(): Bitmap? {
+            return windowScreenshotMutex.lock().let {
+                try {
+                    val elapsed = System.currentTimeMillis() - lastScreenshotTimeMs
+                    if (elapsed in 0..1080L) delay(1080L - elapsed)
+                    if (!beforeShotCheck()) {
+                        delay(140L)
+                        if (!beforeShotCheck()) return null
+                    }
+                    lastScreenshotTimeMs = System.currentTimeMillis()
+                    suspendCancellableCoroutine<Bitmap?> { cont ->
+                        takeScreenshotOfWindow(
+                            expectedWindowId,
+                            screenshotExecutor,
+                            object : TakeScreenshotCallback {
+                                override fun onSuccess(screenshot: ScreenshotResult) {
+                                    lastScreenshotTimeMs = System.currentTimeMillis()
+                                    var hwBitmap: Bitmap? = null
+                                    var softBitmap: Bitmap? = null
+                                    try {
+                                        hwBitmap = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                                        runCatching { screenshot.hardwareBuffer.close() }
+                                        val hw = hwBitmap
+                                        if (hw == null) {
+                                            if (cont.isActive) cont.resume(null) {}
+                                            return
+                                        }
+                                        softBitmap = hw.copy(Bitmap.Config.ARGB_8888, false)
+                                        runCatching { hw.recycle() }
+                                        hwBitmap = null
+                                        val soft = softBitmap
+                                        if (soft == null) {
+                                            if (cont.isActive) cont.resume(null) {}
+                                            return
+                                        }
+                                        softBitmap = null
+                                        if (cont.isActive) {
+                                            cont.resume(soft) {}
+                                        } else {
+                                            soft.recycle()
+                                        }
+                                    } catch (t: Throwable) {
+                                        if (cont.isActive) cont.resume(null) {}
+                                    } finally {
+                                        runCatching { hwBitmap?.let { if (!it.isRecycled) it.recycle() } }
+                                        runCatching { softBitmap?.let { if (!it.isRecycled) it.recycle() } }
+                                    }
+                                }
+
+                                override fun onFailure(errorCode: Int) {
+                                    if (cont.isActive) cont.resume(null) {}
+                                }
+                            },
+                        )
+                    }
+                } finally {
+                    windowScreenshotMutex.unlock()
+                }
+            }
+        }
 
         suspend fun runOnce(): T? {
-            if (!beforeShotCheck()) return null
-            lastScreenshotTimeMs = System.currentTimeMillis()
-            val bmp: Bitmap? = suspendCancellableCoroutine { cont ->
-                takeScreenshotOfWindow(
-                    expectedWindowId,
-                    screenshotExecutor,
-                    object : TakeScreenshotCallback {
-                        override fun onSuccess(screenshot: ScreenshotResult) {
-                            lastScreenshotTimeMs = System.currentTimeMillis()
-                            var hwBitmap: Bitmap? = null
-                            var softBitmap: Bitmap? = null
-                            try {
-                                hwBitmap = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
-                                runCatching { screenshot.hardwareBuffer.close() }
-                                val hw = hwBitmap
-                                if (hw == null) {
-                                    if (cont.isActive) cont.resume(null) {}
-                                    return
-                                }
-                                softBitmap = hw.copy(Bitmap.Config.ARGB_8888, false)
-                                runCatching { hw.recycle() }
-                                hwBitmap = null
-                                val soft = softBitmap
-                                if (soft == null) {
-                                    if (cont.isActive) cont.resume(null) {}
-                                    return
-                                }
-                                softBitmap = null
-                                if (cont.isActive) {
-                                    cont.resume(soft) {}
-                                } else {
-                                    soft.recycle()
-                                }
-                            } catch (t: Throwable) {
-                                if (cont.isActive) cont.resume(null) {}
-                            } finally {
-                                runCatching { hwBitmap?.let { if (!it.isRecycled) it.recycle() } }
-                                runCatching { softBitmap?.let { if (!it.isRecycled) it.recycle() } }
-                            }
-                        }
-
-                        override fun onFailure(errorCode: Int) {
-                            if (cont.isActive) cont.resume(null) {}
-                        }
-                    },
-                )
+            var bmp = takeShotLockedOnce()
+            if (bmp == null) {
+                delay(1100L)
+                bmp = takeShotLockedOnce()
             }
             if (bmp == null) return null
             return try {
-                if (!beforeShotCheck()) null else block(bmp)
+                var postOk = beforeShotCheck()
+                if (!postOk) {
+                    delay(120L)
+                    postOk = beforeShotCheck()
+                }
+                if (!postOk) null else block(bmp)
             } finally {
                 runCatching { if (!bmp.isRecycled) bmp.recycle() }
             }
