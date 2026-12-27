@@ -445,7 +445,7 @@ internal object WeChatVerifiedSendOcr {
         // OCR top bar and bottom input region. Skip full message-list OCR unless bubble confirmation is requested.
         val topBottomPx = (h * 0.135f).toInt().coerceIn(80, h)
         val bottomStartPx = (h * 0.60f).toInt().coerceIn(topBottomPx + 10, h - 1)
-        val topLines = recognizeRegion(bmp, 0, 0, w, topBottomPx, scale = 2)
+        var topLines = recognizeRegion(bmp, 0, 0, w, topBottomPx, scale = 2)
         val bottomLines = recognizeRegion(bmp, 0, bottomStartPx, w, h, scale = 2)
         val allLines = topLines + bottomLines
 
@@ -453,25 +453,71 @@ internal object WeChatVerifiedSendOcr {
             return SnapshotScan(false, "blocked_keyword_on_screen")
         }
 
-        // 1. Header title candidates: TextView-like OCR blocks in top strip with norm cy in 35..130, cx in 110..860
-        val topCands = topLines.filter { b ->
-            val bNorm = b.boundsNorm
-            val cy = (bNorm[1] + bNorm[3]) / 2
-            val cx = (bNorm[0] + bNorm[2]) / 2
-            val t = b.text.trim()
-            cy in 30..135 && cx in 100..860 && t.isNotEmpty() &&
-                !WeChatChatBackfillVerifier.isTopLeftBackUnreadBadge(t, cx) &&
-                t !in setOf("返回", "更多", "Back", "返回聊天") &&
-                !Regex("^\\d{1,2}:\\d{2}$").matches(t)
-        }
-        // Merge adjacent fragments on same baseline in center area (e.g. 酷客 + (1))
-        val titleCandidates = mergeSameLineBlocks(topCands)
+        // 1. Header title candidates: TextView-like OCR blocks in top strip with norm cy in 30..135, cx in 100..860
         val expectedClean = expectedDisplayName.trim()
-        val matchedTitle = titleCandidates.firstOrNull { b ->
-            val t = b.text.trim().trimStart { ch -> ch in "|｜丨/•·-—_[]【】()（）" }.trim()
-            !VerifiedSendOcrPolicy.hasGroupTitleMarker(t) &&
+        fun extractHeaderCandidates(lines: List<OcrLineBlock>): List<OcrLineBlock> {
+            val raw = lines.filter { b ->
+                val bNorm = b.boundsNorm
+                val cy = (bNorm[1] + bNorm[3]) / 2
+                val cx = (bNorm[0] + bNorm[2]) / 2
+                val t = b.text.trim()
+                cy in 30..135 && cx in 100..860 && t.isNotEmpty() &&
+                    !WeChatChatBackfillVerifier.isTopLeftBackUnreadBadge(t, cx) &&
+                    t !in setOf("返回", "更多", "Back", "返回聊天") &&
+                    !Regex("^\\d{1,2}:\\d{2}$").matches(t)
+            }
+            return mergeSameLineBlocks(raw)
+        }
+        fun matchesExpectedTitle(rawTitle: String): Boolean {
+            val t = rawTitle.trim().trimStart { ch -> ch in "|｜丨/•·-—_[]【】()（）" }.trim()
+            return !VerifiedSendOcrPolicy.hasGroupTitleMarker(t) &&
                 (t == expectedClean || WeChatInAppAccountDetector.titlesMatch(t, expectedClean))
         }
+
+        var titleCandidates = extractHeaderCandidates(topLines)
+        var matchedTitle = titleCandidates.firstOrNull { b -> matchesExpectedTitle(b.text) }
+
+        // Fallback 1: Native 1x ML Kit on top strip (avoids 2x bilinear blur turning `酷` into `西`)
+        if (matchedTitle == null) {
+            val topLines1x = recognizeRegion(bmp, 0, 0, w, topBottomPx, scale = 1)
+            if (topLines1x.isNotEmpty()) {
+                val cands1x = extractHeaderCandidates(topLines1x)
+                val hit1x = cands1x.firstOrNull { b -> matchesExpectedTitle(b.text) }
+                if (hit1x != null) {
+                    topLines = topLines1x
+                    titleCandidates = cands1x
+                    matchedTitle = hit1x
+                    logDiag("header title matched via 1x native ML Kit fallback: '${hit1x.text.trim()}'")
+                } else if (titleCandidates.isEmpty()) {
+                    titleCandidates = cands1x
+                }
+            }
+        }
+
+        // Fallback 2: PP-OCR second-pass (`PpOcrV4LineVerifier`) on header candidate bounding boxes
+        if (matchedTitle == null && titleCandidates.isNotEmpty()) {
+            val ctx = AgentAccessibilityService.instance
+            val verifier = if (ctx != null) LocalScreenOcrCapture.openOptionalSecondPassVerifier(ctx) else null
+            if (verifier != null) {
+                try {
+                    val reader: (Int, Int) -> Int = { px, py ->
+                        bmp.getPixel(px.coerceIn(0, w - 1), py.coerceIn(0, h - 1))
+                    }
+                    for (cand in titleCandidates) {
+                        val sec = runCatching { verifier.recognizeLine(w, h, reader, cand.boundsNorm) }.getOrNull()
+                        val secTxt = sec?.text?.trim().orEmpty()
+                        if (secTxt.isNotEmpty() && matchesExpectedTitle(secTxt)) {
+                            matchedTitle = cand.copy(text = secTxt)
+                            logDiag("header title corroborated by PP-OCR second pass: '${cand.text.trim()}' -> '$secTxt'")
+                            break
+                        }
+                    }
+                } finally {
+                    runCatching { verifier.close() }
+                }
+            }
+        }
+
         if (matchedTitle == null) {
             logDiag("title mismatch expected=$expectedClean candidates=${titleCandidates.map { it.text.trim() }}")
             return SnapshotScan(false, "title_mismatch:${titleCandidates.joinToString("|") { it.text.trim() }}")
