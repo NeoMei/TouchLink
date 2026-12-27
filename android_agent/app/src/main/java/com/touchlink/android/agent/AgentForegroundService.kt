@@ -4445,12 +4445,34 @@ class AgentForegroundService : Service() {
             val cur = System.currentTimeMillis()
             if (idleAt <= 0L) {
                 nonHomeIdleSinceAtMs = cur
-            } else if (cur - idleAt >= 15_000L && !rpcDispatcher.isBusy()) {
+            } else if (cur - idleAt >= 15_000L && !rpcDispatcher.isBusyOrRecentlyActive(5_500L)) {
                 nonHomeIdleSinceAtMs = 0L
                 WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
                 svc.dispatchNormTap(125, 952, durationMs = 70L)
                 delay(650L)
                 WeChatIsolationController.engine.revokePrepareWindowTransition()
+            }
+            return
+        }
+
+        if (screen is WeChatOcrChatNavigator.PrimaryScreenKind.SearchPage ||
+            screen is WeChatOcrChatNavigator.PrimaryScreenKind.SubPage
+        ) {
+            val idleAt = nonHomeIdleSinceAtMs
+            val cur = System.currentTimeMillis()
+            if (idleAt <= 0L) {
+                nonHomeIdleSinceAtMs = cur
+            } else if (cur - idleAt >= 4_000L && !rpcDispatcher.isBusyOrRecentlyActive(5_500L)) {
+                nonHomeIdleSinceAtMs = 0L
+                if (svc.inspectImeVisibleForReconcile()) {
+                    svc.performGlobalNamedAction("back")
+                    delay(500L)
+                }
+                WeChatIsolationController.engine.authorizePrepareWindowTransition(frame.windowId)
+                svc.performGlobalNamedAction("back")
+                delay(650L)
+                WeChatIsolationController.engine.revokePrepareWindowTransition()
+                lastPrivateChatAutoOcrAtMs = 0L
             }
             return
         }
