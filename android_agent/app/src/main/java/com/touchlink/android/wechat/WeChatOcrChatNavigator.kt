@@ -587,35 +587,40 @@ internal object WeChatOcrChatNavigator {
             }
         }
         val chat = WeChatChatBackfillVerifier.detectPrivateChatFromOcr(blocks)
-        if (chat.isPrivateChat && !chat.isGroup && chat.chatTitle.isNotBlank()) {
-            return PrimaryScreenKind.PrivateChat(chat.chatTitle.trim(), frame)
-        }
         if (chat.isGroup) {
             return PrimaryScreenKind.GroupChat(chat.chatTitle.trim(), frame)
         }
-        if (chat.errorCode == "OCR_LOW_CONFIDENCE") {
-            val hintClean = expectedTitleHint?.trim().orEmpty()
-            val permanentMatchedHeader = blocks
-                .filter { b ->
-                    if (b.boundsNorm.size != 4) return@filter false
-                    val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                    val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
-                    val t = b.text.trim()
-                    cy in 25..148 && cx in 200..800 && t.isNotEmpty() &&
-                        !WeChatChatBackfillVerifier.isTopLeftBackUnreadBadge(t, cx) &&
-                        !GROUP_SUFFIX_RE.matches(t)
-                }
-                .sortedBy { kotlin.math.abs(((it.boundsNorm[0] + it.boundsNorm[2]) / 2) - 500) }
-                .firstNotNullOfOrNull { b ->
-                    val candidates = listOf(b.text.trim(), b.secondaryText.trim()).filter { it.isNotEmpty() }
-                    candidates.firstOrNull { cand ->
-                        val perm = WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(cand)
-                        perm != null && (hintClean.isEmpty() || WeChatInAppAccountDetector.titlesMatch(cand, hintClean))
-                    }
-                }
-            if (!permanentMatchedHeader.isNullOrBlank()) {
-                return PrimaryScreenKind.PrivateChat(permanentMatchedHeader, frame)
+        val hintClean = expectedTitleHint?.trim().orEmpty()
+        val topActionBarCandidates = blocks
+            .filter { b ->
+                if (b.boundsNorm.size != 4) return@filter false
+                val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+                val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
+                val t = b.text.trim()
+                cy in 30..114 && cx in 200..800 && t.isNotEmpty() &&
+                    !WeChatChatBackfillVerifier.isTopLeftBackUnreadBadge(t, cx) &&
+                    !GROUP_SUFFIX_RE.matches(t)
             }
+            .sortedBy { kotlin.math.abs(((it.boundsNorm[0] + it.boundsNorm[2]) / 2) - 500) }
+        val permanentMatchedHeader = topActionBarCandidates.firstNotNullOfOrNull { b ->
+            val candidates = listOf(b.text.trim(), b.secondaryText.trim()).filter { it.isNotEmpty() }
+            candidates.firstOrNull { cand ->
+                val perm = WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(cand)
+                perm != null && (hintClean.isEmpty() || WeChatInAppAccountDetector.titlesMatch(cand, hintClean))
+            }
+        }
+        if (chat.isPrivateChat && !chat.isGroup && chat.chatTitle.isNotBlank()) {
+            val resolvedTitle = if (!permanentMatchedHeader.isNullOrBlank() &&
+                !WeChatInAppAccountDetector.titlesMatch(chat.chatTitle, permanentMatchedHeader)
+            ) {
+                permanentMatchedHeader
+            } else {
+                chat.chatTitle.trim()
+            }
+            return PrimaryScreenKind.PrivateChat(resolvedTitle, frame)
+        }
+        if (chat.errorCode == "OCR_LOW_CONFIDENCE" && !permanentMatchedHeader.isNullOrBlank()) {
+            return PrimaryScreenKind.PrivateChat(permanentMatchedHeader, frame)
         }
         return PrimaryScreenKind.SubPage(frame)
     }

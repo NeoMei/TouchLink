@@ -7420,7 +7420,7 @@ object WeChatChatBackfillVerifier {
         rawNodes: List<UiNodeSummary> = emptyList(),
         measuredInputBarTopNorm: Int? = null,
     ): ParsedPrivateChatScreen {
-        val headerCandidates = boxes
+        val rawHeaderCandidates = boxes
             .filter { box ->
                 val cy = (box.bounds[1] + box.bounds[3]) / 2
                 val cx = (box.bounds[0] + box.bounds[2]) / 2
@@ -7430,6 +7430,14 @@ object WeChatChatBackfillVerifier {
                     !TIME_BAR_REGEX.matches(box.text) &&
                     !STATUS_BAR_REGEX.matches(box.text)
             }
+        val minActionBarCy = rawHeaderCandidates
+            .minOfOrNull { (it.bounds[1] + it.bounds[3]) / 2 }
+            ?: 25
+        // Prevent scrolled-up chat bubble lines near the top divider (cy ~ 115..148 on 20:9 screens,
+        // e.g. ASCII "github.com/" with higher ML Kit score than 2-char CJK title "酷客" at cy ~ 74)
+        // from entering headerCandidates alongside the real ActionBar title!
+        val headerCandidates = rawHeaderCandidates
+            .filter { ((it.bounds[1] + it.bounds[3]) / 2) <= minActionBarCy + 24 }
             .sortedWith(
                 compareBy<VisibleTextBox> { abs(((it.bounds[0] + it.bounds[2]) / 2) - 500) / 160 }
                     .thenBy { it.bounds[1] }

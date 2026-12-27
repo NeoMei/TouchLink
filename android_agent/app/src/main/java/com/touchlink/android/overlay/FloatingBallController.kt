@@ -589,7 +589,7 @@ class FloatingBallController(
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             x = dp(10)
-            y = (screenHeight() * 0.16f).toInt()
+            y = (screenHeight() * 0.72f).toInt()
             if (visibilityController.isSuppressed()) {
                 alpha = 0f
             }
