@@ -1040,6 +1040,7 @@ class ServerWsClient(
                         "observe.snapshot",
                         "action.exec",
                         "action.batch",
+                        "action.read_list",
                         "task.cancel",
                         "emergency.stop",
                         "env.reset",

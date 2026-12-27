@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.callbacks.webhook import WebhookDispatcher
 from app.config import settings
 from app.core.protocol import ObservationEnvelope, RpcExecutionResult
+from app.core.safety_gate import redact_observation
 from app.db.models import AppGroup, AppSkill, Device, Task, TaskBlueprint, TaskBounty, TaskStep, Tenant, utcnow
 from app.db.session import DatabaseManager
 from app.gateway.ws_hub import DeviceWsHub, RpcCallError
@@ -728,6 +729,7 @@ class TaskDispatcher:
                 rpc_method = {
                     "exec": "action.exec",
                     "batch": "action.batch",
+                    "read_list": "action.read_list",
                     "observe": "observe.snapshot",
                 }[decision.kind]
                 req_params = dict(decision.directive or {})
@@ -739,15 +741,27 @@ class TaskDispatcher:
                     batch_steps = req_params.get("steps")
                     n_steps = len(batch_steps) if isinstance(batch_steps, list) else 1
                     timeout_sec = min(180.0, max(base_timeout, n_steps * 12.0 + 10.0))
+                elif rpc_method == "action.read_list":
+                    timeout_sec = min(180.0, max(base_timeout, 75.0))
                 else:
                     timeout_sec = base_timeout
                 req_params.setdefault("deadline_ms", int(timeout_sec * 1000))
 
                 raw_res = await self._call_rpc_with_grace(device_id, ctx.task_id, rpc_method, req_params, timeout_sec)
                 parsed_res = RpcExecutionResult.model_validate(raw_res)
-                obs = parsed_res.observation or ObservationEnvelope()
+                obs = redact_observation(
+                    parsed_res.observation or ObservationEnvelope(),
+                    mask_otp=bool(eff_policy.get("mask_otp", True)),
+                )
 
-                next_decision = await handler.on_observation(ctx, grp_cfg, obs, parsed_res)
+                if parsed_res.error_code == "SAFETY_GATE_BLOCKED":
+                    next_decision = HandlerDecision(
+                        kind="human_intervention",
+                        reason=parsed_res.detail or "端侧安全门禁拦截高危操作，已暂停等待人工接管",
+                        context_patch={"_pending_safety_tree_hash": obs.tree_hash},
+                    )
+                else:
+                    next_decision = await handler.on_observation(ctx, grp_cfg, obs, parsed_res)
                 if next_decision.context_patch:
                     ctx.context_state.update(next_decision.context_patch)
 

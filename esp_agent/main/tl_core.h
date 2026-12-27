@@ -34,6 +34,11 @@ typedef enum {
     TL_JSON_ERR_SYNTAX,
 } tl_json_err_t;
 
+typedef enum {
+    TL_OS_ANDROID = 0,
+    TL_OS_IOS = 1,
+} tl_os_mode_t;
+
 typedef struct {
     int8_t rssi;            /* <= -127 means AP not visible */
     uint32_t last_used;     /* higher = more recently connected */
@@ -91,11 +96,36 @@ bool tl_wifi_waiting_for_dhcp(int64_t now_us, int64_t associated_at_us, int64_t 
  */
 int tl_wifi_select_candidate(const tl_wifi_candidate_t *cands, size_t count, int64_t now_us);
 
-/* ---------- Trajectory & HID Coordinate Math ---------- */
+/* ---------- Trajectory, Cross-OS HID & Coordinate Math ---------- */
 int tl_clamp_int(int v, int lo, int hi);
 uint16_t tl_clamp_abs(int32_t v);
 uint16_t tl_norm_to_abs(int norm_0_1000);
 float tl_minimum_jerk(float u);
+
+/**
+ * Compute finger end-dwell duration (in ms) before lifting at the end of a swipe
+ * so mobile list views (Android VelocityTracker / iOS UIScrollView) brake cleanly
+ * without inertial fling overshoot when `precise == true`.
+ */
+int tl_swipe_brake_hold_ms(bool precise, int requested_hold_ms);
+
+/** Parse target OS profile ("ios" / "iphone" / "ipad" -> TL_OS_IOS, "android" -> TL_OS_ANDROID). */
+tl_os_mode_t tl_parse_os_mode(const char *raw, tl_os_mode_t fallback);
+
+/** Return wire string ("ios" or "android") for `os_mode`. */
+const char *tl_os_mode_name(tl_os_mode_t os_mode);
+
+/**
+ * Map named system/media action to 16-bit HID Consumer Control usage (Page 0x0C).
+ * On iOS, "home" maps to Consumer Menu (0x0040), whereas on Android "home" maps to AC Home (0x0223).
+ */
+uint16_t tl_consumer_usage_for_action(const char *act, tl_os_mode_t os_mode);
+
+/**
+ * Map named cross-OS keyboard shortcut ("paste", "copy", "cut", "select_all", "spotlight", "app_switcher")
+ * to HID modifier mask + keycode (uses Left GUI / Command 0x08 on iOS vs Left Ctrl 0x01 on Android).
+ */
+bool tl_hid_shortcut_for_action(const char *act, tl_os_mode_t os_mode, uint8_t *out_mod, uint8_t *out_code);
 
 /* ---------- USB Screen Mirror Wire Codec (LVM1 + RLE + COBS + CRC32) ---------- */
 uint32_t tl_crc32_le(uint32_t init_crc, const uint8_t *data, size_t len);

@@ -47,6 +47,9 @@ static cmd_engine_stats_t s_stats = {0};
 /* Session-consistent handedness arc direction (+1 or -1) initialized once at boot */
 static float s_session_arc_sign = 1.0f;
 
+/* Active target OS HID profile (TL_OS_ANDROID default, switchable to TL_OS_IOS via set_os) */
+static volatile tl_os_mode_t s_os_mode = TL_OS_ANDROID;
+
 /* Calibrated total mouse units across phone screen (0..1000 normalized -> mouse delta) */
 static int s_cal_width = 600;
 static int s_cal_height = 1200;
@@ -219,8 +222,8 @@ static esp_err_t do_touch_long_press(int nx, int ny, int hold_ms, uint32_t gen)
     return ESP_OK;
 }
 
-/* Minimum-jerk Bezier thumb-arc swipe with smooth AR(1) correlated tremor and esp_timer pacing */
-static esp_err_t do_touch_swipe(int x1, int y1, int x2, int y2, int duration_ms, uint32_t gen)
+/* Minimum-jerk Bezier thumb-arc swipe with smooth AR(1) correlated tremor, optional zero-fling braking dwell, and esp_timer pacing */
+static esp_err_t do_touch_swipe_ex(int x1, int y1, int x2, int y2, int duration_ms, int brake_hold_ms, uint32_t gen)
 {
     duration_ms = clamp_int(duration_ms, 100, 2500);
     float ax1 = (float)norm_to_abs(x1), ay1 = (float)norm_to_abs(y1);
@@ -264,8 +267,17 @@ static esp_err_t do_touch_swipe(int x1, int y1, int x2, int y2, int duration_ms,
         }
         ble_agent_send_touch(true, clamp_abs((int32_t)bx), clamp_abs((int32_t)by));
     }
+    if (brake_hold_ms > 0 && !is_aborted(gen)) {
+        ble_agent_send_touch(true, clamp_abs((int32_t)ax2), clamp_abs((int32_t)ay2));
+        sleep_abortable_ms(brake_hold_ms, gen);
+    }
     ble_agent_send_touch(false, clamp_abs((int32_t)ax2), clamp_abs((int32_t)ay2));
     return ESP_OK;
+}
+
+static esp_err_t do_touch_swipe(int x1, int y1, int x2, int y2, int duration_ms, uint32_t gen)
+{
+    return do_touch_swipe_ex(x1, y1, x2, y2, duration_ms, 0, gen);
 }
 
 /* Low-level composable touch_stream:
@@ -526,22 +538,26 @@ static esp_err_t do_text(const char *s, uint32_t gen)
     return is_aborted(gen) ? ESP_ERR_INVALID_STATE : ESP_OK;
 }
 
-static esp_err_t do_media(const char *act, uint32_t gen)
+static esp_err_t do_media_for_os(const char *act, tl_os_mode_t os_mode, uint32_t gen)
 {
-    uint16_t usage = 0;
-    if (strcmp(act, "home") == 0) usage = 0x0223;
-    else if (strcmp(act, "back") == 0) usage = 0x0224;
-    else if (strcmp(act, "play") == 0) usage = 0x00CD;
-    else if (strcmp(act, "vol_up") == 0) usage = 0x00E9;
-    else if (strcmp(act, "vol_down") == 0) usage = 0x00EA;
-    else if (strcmp(act, "next") == 0) usage = 0x00B5;
-    else if (strcmp(act, "prev") == 0) usage = 0x00B6;
-    if (usage == 0) return ESP_ERR_INVALID_ARG;
+    uint16_t usage = tl_consumer_usage_for_action(act, os_mode);
+    if (usage == 0) {
+        uint8_t mod = 0, code = 0;
+        if (tl_hid_shortcut_for_action(act, os_mode, &mod, &code)) {
+            return do_key(mod, code, gen);
+        }
+        return ESP_ERR_INVALID_ARG;
+    }
     esp_err_t rc = ble_agent_send_consumer(usage);
     if (rc != ESP_OK) return rc;
     sleep_abortable_ms(20, gen);
     ble_agent_send_consumer(0);
     return ESP_OK;
+}
+
+static esp_err_t do_media(const char *act, uint32_t gen)
+{
+    return do_media_for_os(act, s_os_mode, gen);
 }
 
 static void attach_id_if_present(cJSON *reply, const cJSON *jid)
@@ -590,7 +606,8 @@ static void send_ping_reply(const cJSON *jid, bool send_ble_ack)
     cJSON_AddBoolToObject(r, "mt", ble_agent_is_touch_ready());
     cJSON_AddNumberToObject(r, "bat", bat.percent);
     cJSON_AddBoolToObject(r, "chg", bat.charging);
-    cJSON_AddStringToObject(r, "fw", app ? app->version : "0.4.0");
+    cJSON_AddStringToObject(r, "os", tl_os_mode_name(s_os_mode));
+    cJSON_AddStringToObject(r, "fw", app ? app->version : "0.6.14");
     cJSON_AddNumberToObject(r, "up_s", (double)(esp_timer_get_time() / 1000000LL));
     cJSON_AddNumberToObject(r, "rst", (int)esp_reset_reason());
     cJSON_AddNumberToObject(r, "sram_kb", (double)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
@@ -619,6 +636,21 @@ static void execute_json(cJSON *root, uint32_t gen, bool send_ble_ack, cmd_exec_
         emit_log("RX: ping");
         if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
         send_ping_reply(jid, send_ble_ack);
+        return;
+    }
+    if (strcmp(cmd, "set_os") == 0) {
+        const cJSON *jos = cJSON_GetObjectItemCaseSensitive(root, "os");
+        if (cJSON_IsString(jos) && jos->valuestring && jos->valuestring[0]) {
+            s_os_mode = tl_parse_os_mode(jos->valuestring, s_os_mode);
+            emit_log("OS mode: %s", tl_os_mode_name(s_os_mode));
+        }
+        cJSON *r = cJSON_CreateObject();
+        cJSON_AddBoolToObject(r, "ok", true);
+        attach_id_if_present(r, jid);
+        cJSON_AddStringToObject(r, "cmd", "set_os");
+        cJSON_AddStringToObject(r, "os", tl_os_mode_name(s_os_mode));
+        if (out_res) { out_res->ok = true; out_res->err[0] = '\0'; }
+        send_json_reply(r, send_ble_ack);
         return;
     }
     if (strcmp(cmd, "wifi_set") == 0) {
@@ -887,11 +919,16 @@ static void execute_json(cJSON *root, uint32_t gen, bool send_ble_ack, cmd_exec_
         int x2 = cJSON_IsNumber(cJSON_GetObjectItem(root, "x2")) ? cJSON_GetObjectItem(root, "x2")->valueint : 500;
         int y2 = cJSON_IsNumber(cJSON_GetObjectItem(root, "y2")) ? cJSON_GetObjectItem(root, "y2")->valueint : 250;
         int ms = cJSON_IsNumber(cJSON_GetObjectItem(root, "ms")) ? cJSON_GetObjectItem(root, "ms")->valueint : 260;
+        bool precise = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "precise"));
+        int hold_end_ms = cJSON_IsNumber(cJSON_GetObjectItemCaseSensitive(root, "hold_end_ms"))
+            ? cJSON_GetObjectItemCaseSensitive(root, "hold_end_ms")->valueint
+            : 0;
+        int brake_ms = tl_swipe_brake_hold_ms(precise, hold_end_ms);
         const cJSON *jmode = cJSON_GetObjectItemCaseSensitive(root, "mode");
         bool force_mouse = cJSON_IsString(jmode) && jmode->valuestring && strcmp(jmode->valuestring, "mouse") == 0;
         if (!force_mouse && ble_agent_is_touch_ready()) {
-            rc = do_touch_swipe(x1, y1, x2, y2, ms, gen);
-            emit_log("TSwipe %d,%d->%d,%d", x1, y1, x2, y2);
+            rc = do_touch_swipe_ex(x1, y1, x2, y2, ms, brake_ms, gen);
+            emit_log("TSwipe %d,%d->%d,%d (b=%d)", x1, y1, x2, y2, brake_ms);
         } else {
             rc = do_swipe(x1, y1, x2, y2, ms, gen);
             emit_log("Swipe %d,%d->%d,%d", x1, y1, x2, y2);
@@ -921,9 +958,27 @@ static void execute_json(cJSON *root, uint32_t gen, bool send_ble_ack, cmd_exec_
         }
     } else if (strcmp(cmd, "media") == 0) {
         const cJSON *ja = cJSON_GetObjectItemCaseSensitive(root, "act");
+        const cJSON *jos = cJSON_GetObjectItemCaseSensitive(root, "os");
+        tl_os_mode_t target_os = (cJSON_IsString(jos) && jos->valuestring)
+            ? tl_parse_os_mode(jos->valuestring, s_os_mode)
+            : s_os_mode;
         if (cJSON_IsString(ja) && ja->valuestring) {
-            rc = do_media(ja->valuestring, gen);
-            emit_log("Media: %.16s", ja->valuestring);
+            rc = do_media_for_os(ja->valuestring, target_os, gen);
+            emit_log("Media(%s): %.16s", tl_os_mode_name(target_os), ja->valuestring);
+        } else {
+            rc = ESP_ERR_INVALID_ARG;
+        }
+    } else if (strcmp(cmd, "shortcut") == 0) {
+        const cJSON *ja = cJSON_GetObjectItemCaseSensitive(root, "act");
+        const cJSON *jos = cJSON_GetObjectItemCaseSensitive(root, "os");
+        tl_os_mode_t target_os = (cJSON_IsString(jos) && jos->valuestring)
+            ? tl_parse_os_mode(jos->valuestring, s_os_mode)
+            : s_os_mode;
+        uint8_t mod = 0, code = 0;
+        if (cJSON_IsString(ja) && ja->valuestring &&
+            tl_hid_shortcut_for_action(ja->valuestring, target_os, &mod, &code)) {
+            rc = do_key(mod, code, gen);
+            emit_log("Shortcut(%s): %.16s", tl_os_mode_name(target_os), ja->valuestring);
         } else {
             rc = ESP_ERR_INVALID_ARG;
         }

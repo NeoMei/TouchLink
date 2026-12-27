@@ -57,8 +57,8 @@
 
 - **三层混合执行（L1 → L2 → L3）与硬件双指多点触控**：
   - **L1（Intent / 系统 API）**：全量可启动应用发现、直接拉起目标 App、跳转 Deep Link、点亮屏幕，跳过翻桌面找图标。
-  - **L2（多窗口语义感知 + 动作反馈 + 端侧 SoM）**：多窗口融合（置顶弹窗 `win=dialog`、输入法状态 `ime_visible`、加载态 `loading`、`can_scroll`、`depth`/`hint`、`snapshot_id` 缓存与步间 `ui_diff`）、系统动作反馈事件（`VIEW_CLICKED/SCROLLED/TEXT_CHANGED`）与 **Toast 实时捕获**、端侧 `expect` 后置断言与防误双击保护、Minimum-Jerk 分段变速手势、原生 `Canvas` SoM 编号框。
-  - **L3（ESP32-S3 BLE HID 2 指多点触控 + `touch_stream`）**：标准 2 指并行多点触控数字化仪（含 Contact ID / Contact Count / 100µs Scan Time / Contact Count Max Feature Report），支持硬件 `pinch` 双指缩放、`rotate` 双指旋转与微秒定速单/双指 `touch_stream` 轨迹回放；同时支持双槽 OTA 分区表（`ota_0`/`ota_1` + 回滚确认）、`wss://` 根证书包、实体电源键短按息屏/长按关机与 <5ms 急停释放。
+  - **L2（多窗口语义感知 + 端侧离线中文 OCR 融合 + 三阶中文直填 + `read_list`）**：多窗口融合（置顶弹窗 `win=dialog`、输入法状态 `ime_visible`、加载态 `loading`、`snapshot_id` 缓存与步间 `ui_diff`）、端侧 ML Kit 离线中文 OCR + A11y 几何融合树（`<a11y+ocr>` / `<ocr>`）与 `EventTextCache` 无标签控件回填、三阶已核验中文输入链路（`ACTION_SET_TEXT` 回读校验 → Android 13+ `FLAG_INPUT_METHOD_EDITOR` 零剪贴板 `InputConnection` 直填 → `EXTRA_IS_SENSITIVE` 隐私剪贴板粘贴自动擦除）、单次 RPC 多页零惯性刹停列表采集（`action.read_list`，185ms 尾端刹停消除 `VelocityTracker` 惯性滑过）、端侧执行前安全网（坐标漂移自愈 + 突发弹窗拦截）。
+  - **L3（ESP32-S3 跨平台 Android/iOS BLE HID 2 指多点触控 + `touch_stream`）**：标准 2 指并行多点触控数字化仪（含抬指尾随 `ContactCount=0` 清零帧兼容 iOS/iPadOS AssistiveTouch 状态机）、跨 OS 快捷键与媒体键映射（`set_os: android|ios`、`shortcut: paste|copy|select_all|spotlight|app_switcher`、iOS Home `0x0040` vs Android Home `0x0223`）、硬件级 `precise` 尾端驻留刹停滑动、双指 `pinch` 缩放与 `rotate` 旋转，以及 <5ms 物理急停释放。
 - **高可靠服务端调度、连接韧性与安全基线**：
   - 原子条件认领杜绝并发重复派发；步骤循环采用短 DB 事务释放连接池；断线宽限期内支持按 `(task_id, step_id)` 幂等续跑，启动自动孤儿任务回收；WS 单帧异常隔离、握手/发送超时与心跳写库节流。
   - MCP 接口强制 Lease 隔离、Webhook SSRF 防护 + V2 防重放签名、`APP_ENV=prod` 强密钥自检、`/healthz` / `/readyz` / `/metrics` 监控端点；LLM 客户端支持连接池复用、并发限流、指数退避重试与 JSON 自动修复。
@@ -66,8 +66,9 @@
   - 全部通过轻量 HTTP 云端 API 推理（兼容 GLM / Qwen-VL / 豆包 / Gemini，**零本地大模型内存开销**）；
   - Server 端 `AgenticMobileHandler` 与 Android 本机自主模式均具备动态子目标规划、跨 App 工作记忆（Working Memory）、完整动作轨迹与步后验证反思、三阶卡死自愈（SoM 视觉升级 → ESP32 物理点击 → 回退恢复）以及可沉淀的 **App 经验技巧库（`/api/v1/skills`）**；
   - Android 本机自主模式在开启无障碍（Android 11+）后支持**免 ESP32 硬件、免录屏弹窗**直接运行任意跨 App 任务，连上 ESP32 自动无缝开启 L3 兜底。
-- **标准 MCP Server 接口（`POST /mcp`）**：
-  - 内置标准 **MCP Streamable HTTP（JSON-RPC 2.0）** 端点（使用 `X-API-Key` 租户鉴权），直接向 Claude / Antigravity / Cursor 等外部 Agent 暴露 `mobile_list_devices`、`mobile_list_apps`、`mobile_observe`（含 SoM 标注图）、`mobile_act`、`mobile_batch`、`mobile_run_task` 工具。
+- **标准 MCP Server 接口（`POST /mcp`）与确定性安全门禁（SafetyGate）**：
+  - 内置标准 **MCP Streamable HTTP（JSON-RPC 2.0）** 端点（使用 `X-API-Key` 租户鉴权），向 Claude / Antigravity / Cursor 等外部 Agent 暴露 `mobile_list_devices`、`mobile_list_apps`、`mobile_observe`、`mobile_act`、`mobile_read_list`、`mobile_batch`、`mobile_run_task` 工具；
+  - 端云双端独立于 LLM 的**确定性安全门禁（SafetyGate）**：硬拦截密码库/2FA 验证器与高危 URI Scheme，识别中英文支付/转账/不可逆删除与短滑/回车伪装点击并强制转 `human_intervention`，配合绑定 `tree_hash` 的单次 TOCTOU 防篡改审批恢复（`POST /api/v1/tasks/{id}/resume?approve_pending_action=true`）及短信验证码 OTP 自动脱敏；内置 12 款高频三方 App 按需动态导航指南。
 - **多租户与双设备池风控隔离**：
   - 支持租户专属机与公共共享池隔离、设备级独占 Lease 锁、任务结束自动 `env.reset` 清理剪贴板与现场。
   - 标准池（`intent + a11y + esp32`）负责高效率日常应用；纯净硬件池（`clean_os + esp32_touch`，不开无障碍）专门承接强风控 App。

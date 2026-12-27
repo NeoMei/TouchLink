@@ -11,6 +11,7 @@ from sqlalchemy import or_, select
 
 from app.core.auth import get_current_tenant
 from app.core.protocol import ObservationEnvelope
+from app.core.safety_gate import evaluate_action_safety, redact_observation
 from app.db.models import AppGroup, Device, Task, Tenant, resolve_device_type
 from app.gateway.ws_hub import RpcCallError
 from app.handlers.agentic_brain import format_compact_ui_tree
@@ -71,11 +72,29 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "executor": {"type": "string", "enum": ["auto", "intent", "a11y", "esp32"], "default": "auto"},
                 "fallback": {"type": "string", "enum": ["esp32", "none"], "default": "esp32"},
                 "humanize": {"type": "string", "enum": ["stealth", "natural", "off"], "default": "stealth", "description": "Anti-risk-control humanization level (stealth uses ESP32 physical HID first)."},
+                "safety_mode": {"type": "string", "enum": ["payments", "commits", "off"], "default": "payments"},
+                "approval_tree_hash": {"type": "string", "description": "Optional one-time TOCTOU tree_hash approval for human-confirmed high-risk actions."},
                 "return_observe": {"type": "boolean", "default": True},
                 "include_screenshot": {"type": "boolean", "default": False},
                 "som_overlay": {"type": "boolean", "default": True},
             },
             "required": ["action"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "mobile_read_list",
+        "description": "Scroll and collect deduplicated rows across multiple pages of a mobile list in a single RPC with zero-fling braking and optional on-device Chinese OCR.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device_id": {"type": "string"},
+                "direction": {"type": "string", "enum": ["down", "up", "left", "right"], "default": "down"},
+                "max_scrolls": {"type": "integer", "default": 4},
+                "max_items": {"type": "integer", "default": 60},
+                "query": {"type": "string", "description": "Optional case-insensitive row text filter."},
+                "fuse_ocr": {"type": "boolean", "default": True},
+            },
             "additionalProperties": False,
         },
     },
@@ -88,6 +107,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "device_id": {"type": "string"},
                 "steps": {"type": "array", "items": {"type": "object"}},
                 "stop_on_error": {"type": "boolean", "default": True},
+                "safety_mode": {"type": "string", "enum": ["payments", "commits", "off"], "default": "payments"},
+                "approval_tree_hash": {"type": "string"},
                 "include_screenshot": {"type": "boolean", "default": False},
                 "som_overlay": {"type": "boolean", "default": True},
             },
@@ -211,7 +232,7 @@ async def mcp_streamable_http(
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "touchlink-mobile-mcp", "version": "0.3.0"},
+                "serverInfo": {"name": "touchlink-mobile-mcp", "version": "0.6.14"},
             },
         )
 
@@ -299,7 +320,7 @@ async def _dispatch_mcp_tool(
         except RpcCallError as exc:
             return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
 
-        obs = ObservationEnvelope.model_validate(rpc_res.get("observation") or {})
+        obs = redact_observation(ObservationEnvelope.model_validate(rpc_res.get("observation") or {}))
         summary_text = (
             f"device={dev.id} snapshot_id={obs.snapshot_id} pkg={obs.pkg} activity={obs.activity} "
             f"windows={obs.window_count} ime_visible={obs.ime_visible} "
@@ -314,33 +335,58 @@ async def _dispatch_mcp_tool(
         return _tool_result(content)
 
     if name == "mobile_act":
-        dev, err = await _resolve_device(request, tenant, args.get("device_id"))
-        if err or dev is None:
-            return _tool_result([{"type": "text", "text": err or "Device unavailable"}], is_error=True)
         action = args.get("action")
         if not isinstance(action, dict):
             return _tool_result([{"type": "text", "text": "Missing valid 'action' object"}], is_error=True)
+        safety_mode = str(args.get("safety_mode") or "payments")
+        approval_hash = str(args.get("approval_tree_hash") or "").strip() or None
+        static_check = evaluate_action_safety(action, None, mode=safety_mode, approval_tree_hash=approval_hash)
+        if not static_check.allowed:
+            return _tool_result(
+                [
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {"ok": False, "error_code": "SAFETY_GATE_BLOCKED", "safety": static_check.to_dict()},
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
+                    }
+                ],
+                is_error=True,
+            )
+        dev, err = await _resolve_device(request, tenant, args.get("device_id"))
+        if err or dev is None:
+            return _tool_result([{"type": "text", "text": err or "Device unavailable"}], is_error=True)
         try:
             async with _acquire_mcp_lease(request, dev.id, ttl_sec=35):
+                rpc_params: dict[str, Any] = {
+                    "executor": str(args.get("executor") or "auto"),
+                    "fallback": str(args.get("fallback") or "esp32"),
+                    "humanize": str(args.get("humanize") or "stealth"),
+                    "safety_mode": safety_mode,
+                    "return_observe": bool(args.get("return_observe", True)),
+                    "include_screenshot": bool(args.get("include_screenshot", False)),
+                    "som_overlay": bool(args.get("som_overlay", True)),
+                    "action": action,
+                }
+                if approval_hash:
+                    rpc_params["approval_tree_hash"] = approval_hash
                 rpc_res = await ws_hub.call_rpc(
                     dev.id,
                     "action.exec",
-                    {
-                        "executor": str(args.get("executor") or "auto"),
-                        "fallback": str(args.get("fallback") or "esp32"),
-                        "humanize": str(args.get("humanize") or "stealth"),
-                        "return_observe": bool(args.get("return_observe", True)),
-                        "include_screenshot": bool(args.get("include_screenshot", False)),
-                        "som_overlay": bool(args.get("som_overlay", True)),
-                        "action": action,
-                    },
+                    rpc_params,
                     timeout=30.0,
                 )
         except RpcCallError as exc:
             return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
 
         obs_raw = rpc_res.get("observation")
-        shot_b64 = obs_raw.pop("screenshot_b64", None) if isinstance(obs_raw, dict) else None
+        shot_b64 = None
+        if isinstance(obs_raw, dict):
+            redacted_obs = redact_observation(ObservationEnvelope.model_validate(obs_raw))
+            shot_b64 = redacted_obs.screenshot_b64
+            rpc_res["observation"] = redacted_obs.model_dump(exclude={"screenshot_b64"}, exclude_none=True)
         content = [{"type": "text", "text": json.dumps(rpc_res, ensure_ascii=False, indent=2)}]
         if shot_b64:
             content.append({"type": "image", "data": shot_b64, "mimeType": "image/jpeg"})
@@ -348,20 +394,70 @@ async def _dispatch_mcp_tool(
             ws_hub.record_feature(dev.id, "mobile_action_succeeded")
         return _tool_result(content, is_error=not bool(rpc_res.get("ok", False)))
 
-    if name == "mobile_batch":
+    if name == "mobile_read_list":
         dev, err = await _resolve_device(request, tenant, args.get("device_id"))
         if err or dev is None:
             return _tool_result([{"type": "text", "text": err or "Device unavailable"}], is_error=True)
+        try:
+            async with _acquire_mcp_lease(request, dev.id, ttl_sec=75):
+                rpc_res = await ws_hub.call_rpc(
+                    dev.id,
+                    "action.read_list",
+                    {
+                        "direction": str(args.get("direction") or "down"),
+                        "max_scrolls": int(args.get("max_scrolls") or 4),
+                        "max_items": int(args.get("max_items") or 60),
+                        "query": str(args.get("query") or ""),
+                        "fuse_ocr": bool(args.get("fuse_ocr", True)),
+                        "return_observe": False,
+                    },
+                    timeout=70.0,
+                )
+        except RpcCallError as exc:
+            return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
+        return _tool_result(
+            [{"type": "text", "text": json.dumps(rpc_res, ensure_ascii=False, indent=2)}],
+            is_error=not bool(rpc_res.get("ok", False)),
+        )
+
+    if name == "mobile_batch":
         steps = args.get("steps")
         if not isinstance(steps, list) or not steps:
             return _tool_result([{"type": "text", "text": "Missing non-empty 'steps' array"}], is_error=True)
+        safety_mode = str(args.get("safety_mode") or "payments")
+        approval_hash = str(args.get("approval_tree_hash") or "").strip() or None
+        for st in steps:
+            act_item = st.get("action") if isinstance(st, dict) and isinstance(st.get("action"), dict) else st
+            if isinstance(act_item, dict):
+                s_chk = evaluate_action_safety(act_item, None, mode=safety_mode, approval_tree_hash=approval_hash)
+                if not s_chk.allowed:
+                    return _tool_result(
+                        [
+                            {
+                                "type": "text",
+                                "text": json.dumps(
+                                    {"ok": False, "error_code": "SAFETY_GATE_BLOCKED", "safety": s_chk.to_dict()},
+                                    ensure_ascii=False,
+                                    indent=2,
+                                ),
+                            }
+                        ],
+                        is_error=True,
+                    )
+        dev, err = await _resolve_device(request, tenant, args.get("device_id"))
+        if err or dev is None:
+            return _tool_result([{"type": "text", "text": err or "Device unavailable"}], is_error=True)
         try:
             async with _acquire_mcp_lease(request, dev.id, ttl_sec=60):
+                batch_policy: dict[str, Any] = {"safety_mode": safety_mode}
+                if approval_hash:
+                    batch_policy["approval_tree_hash"] = approval_hash
                 rpc_res = await ws_hub.call_rpc(
                     dev.id,
                     "action.batch",
                     {
                         "steps": steps,
+                        "policy": batch_policy,
                         "stop_on_error": bool(args.get("stop_on_error", True)),
                         "return_final_observe": True,
                         "include_screenshot": bool(args.get("include_screenshot", False)),
@@ -373,7 +469,11 @@ async def _dispatch_mcp_tool(
             return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
 
         obs_raw = rpc_res.get("observation")
-        shot_b64 = obs_raw.pop("screenshot_b64", None) if isinstance(obs_raw, dict) else None
+        shot_b64 = None
+        if isinstance(obs_raw, dict):
+            redacted_obs = redact_observation(ObservationEnvelope.model_validate(obs_raw))
+            shot_b64 = redacted_obs.screenshot_b64
+            rpc_res["observation"] = redacted_obs.model_dump(exclude={"screenshot_b64"}, exclude_none=True)
         content = [{"type": "text", "text": json.dumps(rpc_res, ensure_ascii=False, indent=2)}]
         if shot_b64:
             content.append({"type": "image", "data": shot_b64, "mimeType": "image/jpeg"})

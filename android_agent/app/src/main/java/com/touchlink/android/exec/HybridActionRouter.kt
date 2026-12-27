@@ -296,6 +296,39 @@ class HybridActionRouter internal constructor(
             }
         }
 
+        // Deterministic Human-in-the-Loop Safety Gate (blocks password managers, dangerous URI schemes, and unapproved payments)
+        if (!requireVerifiedStable) {
+            val safetySnap: UiTreeSnapshot? = if (bridge.hasService() && type !in setOf("wait", "list_packages")) {
+                preValidatedLiveSnap
+                    ?: bridge.getCachedSnapshot(effectivePolicy.snapshotId)
+                    ?: if (effectivePolicy.safetyMode != SafetyGate.Mode.OFF || currentPkg in SafetyGate.PASSWORD_MANAGER_PACKAGES || currentPkg in effectivePolicy.blockedPackages) {
+                        bridge.captureUiTree(maxNodes = 120, updateCache = false).also { preValidatedLiveSnap = it }
+                    } else {
+                        null
+                    }
+            } else {
+                null
+            }
+            val safetyVerdict = SafetyGate.evaluate(
+                action = effectiveAction,
+                snapshot = safetySnap,
+                mode = effectivePolicy.safetyMode,
+                blockedPackages = effectivePolicy.blockedPackages,
+                approvalTreeHash = effectivePolicy.approvalTreeHash,
+            )
+            if (!safetyVerdict.allowed) {
+                AgentRuntime.log("SAFE", "[SAFETY_GATE_BLOCKED] 安全门禁拦截($type/${safetyVerdict.category}): ${safetyVerdict.reason}")
+                return ExecResult(
+                    ok = false,
+                    executorActual = "safety_gate",
+                    fallbackReason = "safety_${safetyVerdict.category}",
+                    errorCode = "SAFETY_GATE_BLOCKED",
+                    detail = safetyVerdict.reason,
+                    data = safetyVerdict.toJson(),
+                )
+            }
+        }
+
         // Step 0: Direct L3 ESP32 actions or forced hardware policy
         val isExplicitEspAction = type.startsWith("esp_")
         val isPkgForcedEsp = currentPkg.isNotBlank() && currentPkg in effectivePolicy.esp32OnlyPackages

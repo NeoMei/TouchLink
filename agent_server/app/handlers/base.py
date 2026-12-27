@@ -35,7 +35,7 @@ class AppGroupConfig:
 
 
 class HandlerDecision(BaseModel):
-    kind: Literal["exec", "batch", "observe", "complete", "fail", "human_intervention"]
+    kind: Literal["exec", "batch", "read_list", "observe", "complete", "fail", "human_intervention"]
     directive: dict[str, Any] | None = None
     context_patch: dict[str, Any] = Field(default_factory=dict)
     output_result: dict[str, Any] | None = None

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -143,6 +143,10 @@ async def cancel_task(
 async def resume_task(
     task_id: str,
     request: Request,
+    approve_pending_action: bool = Query(
+        default=False,
+        description="Approve the pending SafetyGate action once (TOCTOU-bound to the paused screen's tree_hash).",
+    ),
     tenant: Tenant = Depends(get_current_tenant),
     session: AsyncSession = Depends(get_db_session),
 ):
@@ -151,6 +155,14 @@ async def resume_task(
         raise HTTPException(status_code=404, detail="Task not found")
     if task.status != "human_intervention":
         raise HTTPException(status_code=409, detail=f"Task status is {task.status}, cannot resume")
+    ctx_state = dict(task.context_state or {})
+    if approve_pending_action:
+        pending_hash = str(ctx_state.pop("_pending_safety_tree_hash", "") or "").strip()
+        ctx_state["_approved_safety_tree_hash"] = pending_hash or "*"
+    else:
+        ctx_state.pop("_pending_safety_tree_hash", None)
+        ctx_state.pop("_approved_safety_tree_hash", None)
+    task.context_state = ctx_state
     task.status = "queued"
     task.assigned_device_id = None
     task.error_code = ""

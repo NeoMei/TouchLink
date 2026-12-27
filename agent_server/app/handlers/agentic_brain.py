@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from app.core.protocol import ObservationEnvelope, RpcExecutionResult, UiNode
+from app.core.safety_gate import evaluate_action_safety
 from app.handlers.agentic_memory import (
     EXIT_CHECKER_SYSTEM_PROMPT,
     compress_history_into_capsules,
@@ -18,6 +19,7 @@ from app.handlers.agentic_memory import (
 )
 from app.handlers.base import AppGroupConfig, BaseAppGroupHandler, HandlerDecision, TaskRuntimeContext
 from app.handlers.llm_client import ModelClient, extract_json_object
+from app.services.app_guides import get_dynamic_app_guide
 
 logger = logging.getLogger("agent_server.agentic_brain")
 
@@ -43,7 +45,7 @@ AGENTIC_SYSTEM_PROMPT = """你是 TouchLink · 灵指（软硬双驱 SOTA Androi
   "memory_patch": {"key": "需要跨步记住的关键信息（无新增则传 {}）"},
   "thought": "本步简洁中文推理",
   "expected_outcome": "执行本步后预期屏幕发生的变化",
-  "decision": "exec" | "batch" | "observe_vision" | "observe_ocr" | "inspect_region" | "complete" | "fail" | "human_intervention",
+  "decision": "exec" | "batch" | "read_list" | "observe_vision" | "observe_ocr" | "inspect_region" | "complete" | "fail" | "human_intervention",
   "executor": "auto" | "intent" | "a11y" | "esp32",
   "action": { ... },
   "batch_actions": [ ... ],
@@ -59,7 +61,8 @@ AGENTIC_SYSTEM_PROMPT = """你是 TouchLink · 灵指（软硬双驱 SOTA Androi
 - `long_click_node`: `{"type":"long_click_node","selector":{"node_id":12},"x":500,"y":500,"ms":650}`
 - `double_tap`: `{"type":"double_tap","selector":{"node_id":12},"x":500,"y":500}`
 - `set_text`: `{"type":"set_text","selector":{"node_id":12},"x":500,"y":930,"text":"内容","clear_first":true,"submit":false}`（若目标 App 如微信隐藏无障碍树导致 `node_count=0`，直接给出输入框中心 `(x,y)` 与 `text`，系统会自动精准聚焦并走 ESP32 粘贴中文；**注意：设备连着 ESP32 蓝牙硬件键盘时，Android 默认隐藏屏幕软键盘（`ime_visible=false`），输入框即使不弹软键盘也已获得焦点可直接粘贴！** 聊天类 App 输入后请点击「发送」按钮，不要只靠 `submit=true`）
-- `scroll_node`: `{"type":"scroll_node","direction":"down|up|left|right"}`
+- `scroll_node`: `{"type":"scroll_node","direction":"down|up|left|right","precise":true}`
+- `read_list`: `{"type":"read_list","direction":"down","max_scrolls":4,"max_items":60,"query":"可选过滤词"}`（长列表/商品比价/会话列表/账单明细一键零惯性翻页、跨页去重采集，免逐页往返推理）
 - `tap_coord`: `{"type":"tap_coord","x":500,"y":500}`
 - `swipe_coord`: `{"type":"swipe_coord","x1":500,"y1":780,"x2":500,"y2":260,"ms":300}`
 - `drag`: `{"type":"drag","x1":200,"y1":500,"x2":800,"y2":500,"ms":500}`
@@ -358,14 +361,21 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         has_a11y = "a11y" in task.device_capabilities or (obs.node_count > 0)
         has_esp32 = any(c in task.device_capabilities for c in ("esp32_touch", "esp32_hid"))
 
-        # Track whether screen actually changed since previous observation (never count pure observe turns as stuck!)
+        # Track whether screen actually changed since previous observation (never count pure observe turns or pre-execution safety fences as stuck!)
         last_decision_kind = str(state.get("last_decision_kind") or "")
         is_observe_only = (last_decision_kind == "observe") or (
             last_step.executor_actual in ("", "none") and not last_step.detail and not last_step.error_code
         )
+        is_fence_intercept = str(last_step.error_code or "") in (
+            "STALE_SNAPSHOT",
+            "SAFETY_NET_OCCUPIED",
+            "SAFETY_NET_DISAPPEARED",
+        )
         screen_changed = True
         if task.step_count > 1 and not is_observe_only:
-            if not last_step.ok:
+            if is_fence_intercept:
+                screen_changed = False
+            elif not last_step.ok:
                 screen_changed = False
                 stuck_count += 1
             elif not _effective_screen_state_changed(obs, last_hash, last_visual_hash, last_activity):
@@ -415,9 +425,9 @@ class AgenticMobileHandler(BaseAppGroupHandler):
 
         # Stage-1 self-recovery or sparse/icon-heavy screen: auto-escalate to SoM screenshot (+ offline OCR fusion)
         vision_disabled = bool(state.get("vision_disabled") or False)
-        sparse_tree = obs.node_count < 5
-        icon_heavy = _count_unlabeled_clickables(obs.nodes) >= 6
         has_fused_ocr = any(n.src in ("ocr", "a11y+ocr") for n in obs.nodes)
+        sparse_tree = obs.node_count < 5 and not (has_fused_ocr and obs.node_count >= 3)
+        icon_heavy = _count_unlabeled_clickables(obs.nodes) >= 6
         need_screenshot_now = (
             not vision_disabled
             and (
@@ -703,12 +713,16 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         )
         return_som = (not vision_disabled) and observe_mode in ("som_hybrid", "ui_tree_first") and has_a11y and return_shot
         requested_exec = str(parsed.get("executor", "auto")).lower()
+        safety_mode = str(task.input_payload.get("safety_mode") or policy.get("safety_mode") or "payments").lower()
+        blocked_pkgs = list(policy.get("blocked_packages") or [])
+        approved_safety_hash = str(state.get("_approved_safety_tree_hash") or "").strip() or None
 
         # Fast-Action Burst (`decision == "batch"` or `batch_actions` non-empty) for transient UI controls
         raw_batch = parsed.get("batch_actions")
         if dec == "batch" or (isinstance(raw_batch, list) and len(raw_batch) >= 2):
             batch_items = raw_batch if isinstance(raw_batch, list) else []
             norm_steps: list[dict[str, Any]] = []
+            consumed_approval = False
             for item in batch_items[:5]:
                 if not isinstance(item, dict):
                     continue
@@ -716,12 +730,32 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                 if not act_obj.get("type"):
                     continue
                 mapped_act = _remap_crop_coords_in_place(act_obj, active_crop_box)
+                s_dec = evaluate_action_safety(
+                    mapped_act,
+                    obs,
+                    mode=safety_mode,
+                    blocked_packages=blocked_pkgs,
+                    approval_tree_hash=approved_safety_hash,
+                )
+                if not s_dec.allowed:
+                    base_patch["_pending_safety_tree_hash"] = s_dec.tree_hash or obs.tree_hash
+                    base_patch["_approved_safety_tree_hash"] = ""
+                    return HandlerDecision(
+                        kind="human_intervention",
+                        context_patch=base_patch,
+                        output_result=extracted or ({"working_memory": working_memory} if working_memory else None),
+                        reason=s_dec.reason,
+                    )
+                if approved_safety_hash and s_dec.category != "safe":
+                    consumed_approval = True
                 step_spec: dict[str, Any] = {"action": mapped_act}
                 if "wait_after_ms" in item:
                     step_spec["wait_after_ms"] = int(item["wait_after_ms"])
                 norm_steps.append(step_spec)
 
             if norm_steps:
+                if consumed_approval:
+                    base_patch["_approved_safety_tree_hash"] = ""
                 chosen_batch_exec = "esp32" if (observe_mode == "vision_only" or not has_a11y) and has_esp32 else requested_exec
                 batch_record = {"type": "batch", "steps": norm_steps}
                 history.append(
@@ -742,8 +776,13 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                     "executor": chosen_batch_exec,
                     "fallback": "esp32" if has_esp32 and policy.get("auto_fallback_to_esp32", True) else "none",
                     "humanize": humanize_mode,
+                    "safety_mode": safety_mode,
                     "esp32_only_packages": policy.get("esp32_only_packages", []),
                 }
+                if blocked_pkgs:
+                    batch_policy["blocked_packages"] = blocked_pkgs
+                if consumed_approval and approved_safety_hash:
+                    batch_policy["approval_tree_hash"] = approved_safety_hash
                 if obs.snapshot_id:
                     batch_policy["snapshot_id"] = obs.snapshot_id
                 return HandlerDecision(
@@ -765,13 +804,69 @@ class AgenticMobileHandler(BaseAppGroupHandler):
 
         action = parsed.get("action")
         if not isinstance(action, dict) or not action.get("type"):
-            action = {"type": "wait", "ms": 1000}
+            if dec == "read_list":
+                action = {"type": "read_list", "direction": "down", "max_scrolls": 4}
+            else:
+                action = {"type": "wait", "ms": 1000}
         action = _remap_crop_coords_in_place(action, active_crop_box)
 
-        # Self-recovery Stage 2: if stuck >= 2 and repeating same action or software stuck (excluding Safety Net blocks!), escalate to ESP32 HID!
+        if dec == "read_list" or str(action.get("type") or "").lower() == "read_list":
+            list_directive: dict[str, Any] = {
+                "task_id": task.task_id,
+                "direction": str(action.get("direction") or "down"),
+                "max_scrolls": int(action.get("max_scrolls") or 4),
+                "max_items": int(action.get("max_items") or 60),
+                "query": str(action.get("query") or ""),
+                "fuse_ocr": obs.pkg != "com.tencent.mm" and bool(action.get("fuse_ocr", True)),
+                "return_observe": True,
+            }
+            if isinstance(action.get("selector"), dict):
+                list_directive["selector"] = action["selector"]
+            history.append(
+                {
+                    "step": task.step_count,
+                    "pkg": obs.pkg,
+                    "action": action,
+                    "executor_requested": "list_reader",
+                    "thought": thought[:120],
+                    "expected_outcome": expected_outcome[:100],
+                    "verified": False,
+                }
+            )
+            base_patch["history"] = history
+            base_patch["last_action_fp"] = _action_fingerprint(action)
+            base_patch["last_decision_kind"] = "read_list"
+            return HandlerDecision(
+                kind="read_list",  # type: ignore[arg-type]
+                directive=list_directive,
+                context_patch=base_patch,
+                reason=thought or "执行长列表多页去重采集",
+            )
+
+        # Deterministic Human-in-the-Loop Safety Gate ("Enforce, don't instruct")
+        safety_dec = evaluate_action_safety(
+            action,
+            obs,
+            mode=safety_mode,
+            blocked_packages=blocked_pkgs,
+            approval_tree_hash=approved_safety_hash,
+        )
+        if not safety_dec.allowed:
+            base_patch["_pending_safety_tree_hash"] = safety_dec.tree_hash or obs.tree_hash
+            base_patch["_approved_safety_tree_hash"] = ""
+            return HandlerDecision(
+                kind="human_intervention",
+                context_patch=base_patch,
+                output_result=extracted or ({"working_memory": working_memory} if working_memory else None),
+                reason=safety_dec.reason,
+            )
+
+        # Self-recovery Stage 2: if stuck >= 2 and repeating same action or software stuck (excluding Safety Net / Stale Snapshot blocks!), escalate to ESP32 HID!
         act_fp = _action_fingerprint(action)
         repeated_same = act_fp != "" and act_fp == str(state.get("last_action_fp") or "") and not screen_changed
-        safety_net_blocked_last = str(last_step.error_code or "").startswith("SAFETY_NET_")
+        safety_net_blocked_last = str(last_step.error_code or "").startswith("SAFETY_NET_") or (
+            last_step.error_code == "STALE_SNAPSHOT"
+        )
         if observe_mode == "vision_only" or not has_a11y:
             chosen_exec = "esp32" if has_esp32 else requested_exec
         elif (
@@ -800,6 +895,9 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         base_patch["last_action_fp"] = act_fp
         base_patch["last_decision_kind"] = "exec"
 
+        if approved_safety_hash:
+            base_patch["_approved_safety_tree_hash"] = ""
+
         directive_payload: dict[str, Any] = {
             "task_id": task.task_id,
             "executor": chosen_exec,
@@ -809,6 +907,7 @@ class AgenticMobileHandler(BaseAppGroupHandler):
             "verify_wait_ms": int(policy.get("verify_ui_change_ms", 360)),
             "settle_wait_ms": int(policy.get("settle_wait_ms", 950)),
             "safety_net": bool(policy.get("safety_net", True)),
+            "safety_mode": safety_mode,
             "esp32_only_packages": policy.get("esp32_only_packages", []),
             "return_observe": True,
             "include_screenshot": return_shot,
@@ -818,6 +917,10 @@ class AgenticMobileHandler(BaseAppGroupHandler):
             "max_nodes": int(policy.get("max_nodes", 130)),
             "action": action,
         }
+        if blocked_pkgs:
+            directive_payload["blocked_packages"] = blocked_pkgs
+        if approved_safety_hash:
+            directive_payload["approval_tree_hash"] = approved_safety_hash
         if obs.snapshot_id:
             directive_payload["snapshot_id"] = obs.snapshot_id
         if "idempotent" in parsed:
@@ -899,10 +1002,12 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         has_a11y: bool,
         has_esp32: bool,
     ) -> str:
+        ocr_cnt = sum(1 for n in obs.nodes if n.src in ("ocr", "a11y+ocr"))
         lines: list[str] = [
             f"【任务目标】{goal}",
             f"【执行进度】第 {task.step_count}/{task.max_steps} 步 | 能力：L1=可用, L2(A11y)={'可用' if has_a11y else '不可用'}, L3(ESP32)={'已就绪' if has_esp32 else '未连接'}",
             f"【当前页面】pkg={obs.pkg or 'unknown'} | activity={obs.activity or 'unknown'} | windows={obs.window_count} | ime_visible={obs.ime_visible} | rotation={obs.rotation}° | loading={obs.loading} | node_count={obs.node_count}"
+            + (f" (含端侧OCR补盲={ocr_cnt})" if ocr_cnt > 0 else "")
             + (f" (+{obs.truncated_nodes} truncated)" if obs.truncated_nodes > 0 else ""),
         ]
         if obs.screenshot_b64:
@@ -922,6 +1027,23 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         lines.append(
             f"【上一步回执】ok={last_step.ok}, executor={last_step.executor_actual}, fallback={last_step.fallback_reason or 'none'}{err_str}{expect_str}, detail={last_step.detail}"
         )
+        active_err = str((active_incident or {}).get("error_code") or "")
+        if last_step.error_code in ("STALE_SNAPSHOT", "SAFETY_NET_OCCUPIED", "SAFETY_NET_DISAPPEARED") or active_err in (
+            "STALE_SNAPSHOT",
+            "SAFETY_NET_OCCUPIED",
+            "SAFETY_NET_DISAPPEARED",
+        ):
+            lines.append("【陈旧快照保护已触发】落指前检测到新弹窗或页面跳变，端侧已安全拦截旧坐标误点并返回最新界面，请基于最新界面决策！")
+        if last_step.items:
+            sample_rows = [
+                f"[P{it.get('page', 1)}@({it.get('cx')},{it.get('cy')})] {str(it.get('text', ''))[:96]}"
+                for it in last_step.items[:30]
+                if isinstance(it, dict)
+            ]
+            lines.append(
+                f"【上一步 read_list 采集结果 (共 {last_step.item_count or len(last_step.items)} 条, {last_step.pages_visited} 页, stop={last_step.stop_reason})】\n"
+                + "\n".join(sample_rows)
+            )
         if obs.last_action_events:
             lines.append(f"【系统动作反馈事件】{', '.join(obs.last_action_events[:8])}")
         if obs.recent_toasts:
@@ -969,8 +1091,10 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                 hist_lines.append(f"Step {h.get('step')} [{h.get('pkg')}]: {act_str} -> {status}{rfl}")
             lines.append("【近期操作轨迹】\n" + "\n".join(hist_lines))
 
-        if task.skill_tips:
-            lines.append("【App 操作经验与避坑 Tips】\n" + "\n".join(f"- {tip}" for tip in task.skill_tips[:8]))
+        dynamic_guides = get_dynamic_app_guide(obs.pkg)
+        combined_tips = list(dict.fromkeys(dynamic_guides + list(task.skill_tips or [])))
+        if combined_tips:
+            lines.append("【App 操作经验与避坑 Tips】\n" + "\n".join(f"- {tip}" for tip in combined_tips[:10]))
 
         if task.installed_packages:
             sample_pkgs = ", ".join(task.installed_packages[:40])

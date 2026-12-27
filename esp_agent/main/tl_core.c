@@ -334,6 +334,106 @@ float tl_minimum_jerk(float u)
     return u3 * (10.0f - 15.0f * u + 6.0f * u * u);
 }
 
+int tl_swipe_brake_hold_ms(bool precise, int requested_hold_ms)
+{
+    if (!precise && requested_hold_ms <= 0) {
+        return 0;
+    }
+    int base = (requested_hold_ms > 0) ? requested_hold_ms : 185;
+    return tl_clamp_int(base, 80, 600);
+}
+
+static bool ascii_ieq(const char *a, const char *b)
+{
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+tl_os_mode_t tl_parse_os_mode(const char *raw, tl_os_mode_t fallback)
+{
+    if (!raw || !raw[0]) return fallback;
+    if (ascii_ieq(raw, "ios") || ascii_ieq(raw, "iphone") || ascii_ieq(raw, "ipad")) {
+        return TL_OS_IOS;
+    }
+    if (ascii_ieq(raw, "android")) {
+        return TL_OS_ANDROID;
+    }
+    return fallback;
+}
+
+const char *tl_os_mode_name(tl_os_mode_t os_mode)
+{
+    return (os_mode == TL_OS_IOS) ? "ios" : "android";
+}
+
+uint16_t tl_consumer_usage_for_action(const char *act, tl_os_mode_t os_mode)
+{
+    if (!act || !act[0]) return 0;
+    if (ascii_ieq(act, "home")) {
+        /* iOS maps Consumer Menu (0x0040) to physical Home button; Android uses AC Home (0x0223) */
+        return (os_mode == TL_OS_IOS) ? 0x0040U : 0x0223U;
+    }
+    if (ascii_ieq(act, "back")) return 0x0224U;
+    if (ascii_ieq(act, "search")) return 0x0221U;
+    if (ascii_ieq(act, "play") || ascii_ieq(act, "play_pause")) return 0x00CDU;
+    if (ascii_ieq(act, "vol_up")) return 0x00E9U;
+    if (ascii_ieq(act, "vol_down")) return 0x00EAU;
+    if (ascii_ieq(act, "next")) return 0x00B5U;
+    if (ascii_ieq(act, "prev")) return 0x00B6U;
+    if (ascii_ieq(act, "mute")) return 0x00E2U;
+    if (ascii_ieq(act, "power") || ascii_ieq(act, "lock")) return 0x0030U;
+    return 0;
+}
+
+bool tl_hid_shortcut_for_action(const char *act, tl_os_mode_t os_mode, uint8_t *out_mod, uint8_t *out_code)
+{
+    if (!act || !act[0] || !out_mod || !out_code) return false;
+    const uint8_t primary_mod = (os_mode == TL_OS_IOS) ? 0x08U : 0x01U; /* Left GUI (Cmd) vs Left Ctrl */
+    if (ascii_ieq(act, "paste")) {
+        *out_mod = primary_mod;
+        *out_code = 25U; /* 'v' */
+        return true;
+    }
+    if (ascii_ieq(act, "copy")) {
+        *out_mod = primary_mod;
+        *out_code = 6U; /* 'c' */
+        return true;
+    }
+    if (ascii_ieq(act, "cut")) {
+        *out_mod = primary_mod;
+        *out_code = 27U; /* 'x' */
+        return true;
+    }
+    if (ascii_ieq(act, "select_all")) {
+        *out_mod = primary_mod;
+        *out_code = 4U; /* 'a' */
+        return true;
+    }
+    if (ascii_ieq(act, "undo")) {
+        *out_mod = primary_mod;
+        *out_code = 29U; /* 'z' */
+        return true;
+    }
+    if (ascii_ieq(act, "spotlight")) {
+        *out_mod = 0x08U; /* GUI + Space opens Spotlight on iOS (and search on many Android ROMs) */
+        *out_code = 44U;
+        return true;
+    }
+    if (ascii_ieq(act, "app_switcher") || ascii_ieq(act, "recents")) {
+        *out_mod = (os_mode == TL_OS_IOS) ? 0x08U : 0x04U; /* Cmd+Tab on iOS, Alt+Tab on Android */
+        *out_code = 43U;
+        return true;
+    }
+    return false;
+}
+
 uint32_t tl_crc32_le(uint32_t init_crc, const uint8_t *data, size_t len)
 {
     uint32_t crc = ~init_crc;

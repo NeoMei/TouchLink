@@ -276,9 +276,9 @@ object Humanizer {
         }
 
         if (preciseEndStop) {
-            // Brief dwell at destination zeroes out Android VelocityTracker fling velocity
+            // 185ms stationary dwell at destination exceeds Android VelocityTracker's 100ms fling horizon -> zero inertia!
             val last = pts.last()
-            pts.add(TouchPoint(last.tMs + 95L, last.x, last.y, down = true))
+            pts.add(TouchPoint(last.tMs + 185L, last.x, last.y, down = true))
         }
         val finalPt = pts.last()
         pts.add(TouchPoint(finalPt.tMs + 15L, finalPt.x, finalPt.y, down = false))
