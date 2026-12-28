@@ -207,10 +207,7 @@ internal object WeChatVerifiedSendOcr {
         ) return false
         val boundId = WeChatIsolationController.engine.getConfig().boundWechatId.trim()
         if (boundId.isBlank() || guardDecision.observedWechatId.trim() != boundId) return false
-        if (expectedWindowId <= 0 || contact.windowId != expectedWindowId ||
-            currentSinglePrimaryWinId(svc) != expectedWindowId ||
-            WeChatIsolationController.isPrepareFlowActive()
-        ) {
+        if (expectedWindowId <= 0 || contact.windowId != expectedWindowId) {
             logDiag("reject window/prepare context mismatch win=" + expectedWindowId + " contactWin=" + contact.windowId)
             return false
         }
@@ -220,7 +217,26 @@ internal object WeChatVerifiedSendOcr {
             logDiag("reject contact proof incomplete")
             return false
         }
-        if (!isPrimaryWindowEnvOk(svc, expectedWindowId, allowIme = true)) return false
+        var envReady = false
+        for (attempt in 0..2) {
+            val checkNow = System.currentTimeMillis()
+            if (contact.isServerReceiptExpired(checkNow)) {
+                logDiag("reject contact receipt expired during pre-shot settle")
+                return false
+            }
+            val singleWin = currentSinglePrimaryWinId(svc)
+            val prepareBusy = WeChatIsolationController.isPrepareFlowActive()
+            if (singleWin == expectedWindowId && !prepareBusy && isPrimaryWindowEnvOk(svc, expectedWindowId, allowIme = true)) {
+                envReady = true
+                break
+            }
+            if (attempt < 2) {
+                delay(180L)
+            } else {
+                logDiag("reject transient env not ready win=$expectedWindowId curWin=$singleWin prepareBusy=$prepareBusy")
+            }
+        }
+        if (!envReady) return false
 
         WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
         if (svc.inspectImeVisibleForReconcile()) {

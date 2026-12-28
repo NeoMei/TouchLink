@@ -379,6 +379,8 @@ async def test_dual_accounts_same_name_isolation_and_offline_no_fallback(tmp_pat
             )
             assert send_ok2.json()["ok"] is True
             assert send_ok2.json()["outbound"]["status"] == "ui_displayed"
+            assert send_ok2.json()["outbound"]["receipt_scope"] == "sender_ui_only"
+            assert send_ok2.json()["outbound"]["recipient_delivery_status"] == "unknown"
             assert send_ok2.json()["outbound"]["delivery_confidence"] == "ui_verified"
 
             # Store purchase compatibility: pricing unchanged, default renews sub1, create_new_instance creates sub3
@@ -596,6 +598,8 @@ async def test_idempotent_send_unknown_failure_takeover_and_safety_guards(tmp_pa
             assert s_unk.json()["outbound"]["status"] == "unknown"
             assert s_unk.json()["outbound"]["delivery_confidence"] == "unknown"
             assert s_unk.json()["outbound"]["retry_allowed"] is False
+            assert s_unk.json()["outbound"]["receipt_scope"] == "sender_ui_only"
+            assert s_unk.json()["outbound"]["recipient_delivery_status"] == "unknown"
 
             calls_after_unk = len(sim_ws.rpc_calls)
             s_unk_replay = await client.post(

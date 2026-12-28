@@ -244,6 +244,33 @@ class WeChatPrivateChatPreparer internal constructor(
         private const val MAX_RETURN_CHAT_STEPS = 4
         private const val VERIFY_ACK_TIMEOUT_MS = 10_000L
 
+        internal fun isTransientOcrWindowJitter(metas: List<VisibleWindowMeta>): Boolean {
+            if (metas.isEmpty()) return true
+            if (metas.size != 1) return false
+            val w = metas.single()
+            if (w.pkg != WECHAT_PACKAGE || w.isDialog) return false
+            if (w.osWindowUserMatchPrimary == false ||
+                WeChatInAppAccountDetector.hasCloneTitleMarker(w.windowTitle)
+            ) return false
+            return !w.isFocused || !w.isActive || !w.rootReadable || w.windowId <= 0
+        }
+
+        internal fun classifyOcrSoleWindowFailure(metas: List<VisibleWindowMeta>): String? {
+            if (metas.any { it.isDialog }) return "DIALOG_ACTIVE"
+            if (metas.any {
+                    it.osWindowUserMatchPrimary == false ||
+                        WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
+                }
+            ) return "CLONE_WINDOW_FORBIDDEN"
+            if (metas.size != 1) return "WECHAT_SOURCE_UNKNOWN"
+            val w = metas.single()
+            if (w.pkg != WECHAT_PACKAGE) return "NOT_IN_WECHAT"
+            if (!w.isFocused || !w.isActive || !w.rootReadable || w.windowId <= 0) {
+                return "WECHAT_SOURCE_UNKNOWN"
+            }
+            return null
+        }
+
         fun parseRequest(params: JSONObject): Pair<PreparePrivateChatRequest?, String> {
             for (key in FORBIDDEN_BODY_KEYS) {
                 if (params.has(key) && !params.isNull(key)) {
@@ -328,21 +355,42 @@ class WeChatPrivateChatPreparer internal constructor(
                         it.bindingVersion == req.bindingVersion &&
                         it.primaryWechatId == req.verifiedWechatId
                 }
-            val svc = AgentAccessibilityService.instance
-            val metas = svc?.getVisibleAppWindowMetas().orEmpty()
-            val singleWin = metas.singleOrNull()
-            if (cachedOcr != null && metas.size == 1 && singleWin != null &&
-                singleWin.pkg == WECHAT_PACKAGE && singleWin.isFocused && singleWin.isActive &&
-                !singleWin.isDialog && singleWin.rootReadable && singleWin.osWindowUserMatchPrimary != false &&
-                !WeChatInAppAccountDetector.hasCloneTitleMarker(singleWin.windowTitle) && singleWin.windowId > 0
-            ) {
+            if (cachedOcr != null) {
+                val svc = AgentAccessibilityService.instance
+                if (svc == null) {
+                    checkIdentityAndStopFlags(req, startStopSeq)?.let { return fail(it) }
+                    return fail("A11Y_DISABLED")
+                }
+                var metas = svc.getVisibleAppWindowMetas()
+                if (isTransientOcrWindowJitter(metas)) {
+                    delay(240L)
+                    checkIdentityAndStopFlags(req, startStopSeq)?.let { return fail(it) }
+                    metas = svc.getVisibleAppWindowMetas()
+                }
+                val windowErr = classifyOcrSoleWindowFailure(metas)
+                if (windowErr != null) {
+                    checkIdentityAndStopFlags(req, startStopSeq)?.let { return fail(it) }
+                    AgentRuntime.log("PREP", "永久 OCR 核验联系人窗口未就绪 role=${req.role.liveWire()} code=$windowErr")
+                    return fail(windowErr)
+                }
+                val singleWin = metas.single()
                 existingOcrContact = controller.engine.activatePermanentContactForSoleWindow(
                     session = cachedOcr,
                     windowId = singleWin.windowId,
                     osWindowUserMatchPrimary = singleWin.osWindowUserMatchPrimary,
                     visibleWindows = metas,
-                    nowMs = nowAtStart,
+                    nowMs = System.currentTimeMillis(),
                 )
+                if (existingOcrContact == null) {
+                    checkIdentityAndStopFlags(req, startStopSeq)?.let { return fail(it) }
+                    val failCode = if (cachedOcr.isServerReceiptExpired(System.currentTimeMillis())) {
+                        "CONTACT_SESSION_EXPIRED"
+                    } else {
+                        "CONTROLLED_CHAT_REQUIRED"
+                    }
+                    AgentRuntime.log("PREP", "永久 OCR 核验联系人激活失败 role=${req.role.liveWire()} code=$failCode")
+                    return fail(failCode)
+                }
             }
         }
         if (existingOcrContact != null) {
