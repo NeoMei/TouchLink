@@ -322,18 +322,54 @@ internal object WeChatOcrChatNavigator {
             .replace(Regex("""\s+"""), "")
             .trimEnd('.', '…')
 
+    private fun stripLeadingOcrEdgeBar(raw: String): String =
+        raw.replace(Regex("""^[|｜](?=[\u4E00-\u9FFF])"""), "")
+
     internal fun normalizeBubbleKey(raw: String): String =
-        raw.replace(Regex("""\s+"""), "").trim()
+        stripLeadingOcrEdgeBar(raw.replace(Regex("""\s+"""), "").trim())
+
+    private fun trailingDigits(s: String): String {
+        var i = s.length
+        while (i > 0 && s[i - 1].isDigit()) i--
+        return s.substring(i)
+    }
+
+    private fun boundedEditDistance(a: String, b: String, maxDist: Int): Int {
+        if (kotlin.math.abs(a.length - b.length) > maxDist) return maxDist + 1
+        var prev = IntArray(b.length + 1) { it }
+        var cur = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            cur[0] = i
+            var rowMin = cur[0]
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                val v = minOf(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+                cur[j] = v
+                if (v < rowMin) rowMin = v
+            }
+            if (rowMin > maxDist) return maxDist + 1
+            val tmp = prev; prev = cur; cur = tmp
+        }
+        return prev[b.length]
+    }
 
     internal fun bubblesMatchFuzzy(a: String, b: String): Boolean {
-        val na = normalizePreviewKey(a)
-        val nb = normalizePreviewKey(b)
+        val na = stripLeadingOcrEdgeBar(normalizePreviewKey(a))
+        val nb = stripLeadingOcrEdgeBar(normalizePreviewKey(b))
         if (na.isEmpty() || nb.isEmpty()) return false
         if (na == nb) return true
+        val da = trailingDigits(na)
+        val db = trailingDigits(nb)
+        if (da.isNotEmpty() && db.isNotEmpty() && da != db) return false
         val pLen = minOf(na.length, nb.length, 10)
         if (pLen >= 4 && (na.startsWith(nb.take(pLen)) || nb.startsWith(na.take(pLen)))) return true
         val sLen = minOf(na.length, nb.length, 10)
         if (sLen >= 4 && (na.endsWith(nb.takeLast(sLen)) || nb.endsWith(na.takeLast(sLen)))) return true
+        val maxLen = maxOf(na.length, nb.length)
+        if (maxLen >= 6) {
+            val allowed = minOf(2, maxLen / 4)
+            if (allowed >= 1 && boundedEditDistance(na, nb, allowed) <= allowed) return true
+        }
         return false
     }
 
@@ -477,7 +513,9 @@ internal object WeChatOcrChatNavigator {
         // preventing any replay of older cold-start history.
         val lastKnownIdx = between.indexOfLast { b ->
             val nk = normalizeBubbleKey(b.text)
-            nk in deliveredNormKeys || validAnchors.any { bubblesMatchFuzzy(b.text, it) }
+            nk in deliveredNormKeys ||
+                validAnchors.any { bubblesMatchFuzzy(b.text, it) } ||
+                deliveredNormKeys.any { bubblesMatchFuzzy(nk, it) }
         }
         if (lastKnownIdx < 0 || lastKnownIdx >= between.lastIndex) return emptyList()
         val prevSelfKey = if (prevSelfIdx >= 0) {

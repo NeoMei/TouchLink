@@ -4585,9 +4585,29 @@ class AgentForegroundService : Service() {
                 return
             }
 
-            // When the latest bubble on screen is our own sent reply (RIGHT_SELF) and no rich-media trigger arrived,
-            // record it as the latest anchor so any follow-up customer reply is caught in 2s!
-            if (richMediaHint.isEmpty() && visibleBubbles.last().side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) {
+            val trailingSelf = visibleBubbles.lastOrNull()?.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+            val serverTail = WeChatIsolationController.knownManagedContactTails()[sid].orEmpty().trim()
+            val localAnchor = lastCustomerTailAnchor[sid].orEmpty().trim()
+            val deliveredSet = deliveredBubbleNormsByContact.computeIfAbsent(sid) { LinkedHashSet() }
+            val deliveredSnapshot = synchronized(deliveredSet) { deliveredSet.toSet() }
+            val trackedPair = deliveredAfterSelfPairByContact[sid]
+
+            val rawCandidates = if (visibleBubbles.isNotEmpty() && (richMediaHint.isNotEmpty() || !trailingSelf || deliveredSnapshot.isNotEmpty() || localAnchor.isNotEmpty() || serverTail.isNotEmpty())) {
+                WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+                    visibleBubbles = visibleBubbles,
+                    knownAnchors = listOf(localAnchor, serverTail),
+                    deliveredNormKeys = deliveredSnapshot,
+                    lastDeliveredRightSelfPair = trackedPair,
+                    hasExplicitUnreadTrigger = hasExplicitTrigger,
+                    unreadCountHint = maxOf(1, unreadHomeCount),
+                )
+            } else {
+                emptyList()
+            }
+
+            // When the latest bubble on screen is our own sent reply (RIGHT_SELF), no rich-media trigger arrived,
+            // and no sandwiched unseen customer bubbles sit above it, record it as the latest anchor so follow-ups are caught in 2s!
+            if (richMediaHint.isEmpty() && trailingSelf && rawCandidates.isEmpty()) {
                 val selfTail = visibleBubbles.last().text.trim()
                 if (selfTail.isNotEmpty()) {
                     lastCustomerTailAnchor[sid] = selfTail
@@ -4611,25 +4631,6 @@ class AgentForegroundService : Service() {
                     lastObservedPrivateChatScreen = false
                 }
                 return
-            }
-
-            val serverTail = WeChatIsolationController.knownManagedContactTails()[sid].orEmpty().trim()
-            val localAnchor = lastCustomerTailAnchor[sid].orEmpty().trim()
-            val deliveredSet = deliveredBubbleNormsByContact.computeIfAbsent(sid) { LinkedHashSet() }
-            val deliveredSnapshot = synchronized(deliveredSet) { deliveredSet.toSet() }
-            val trackedPair = deliveredAfterSelfPairByContact[sid]
-
-            val rawCandidates = if (visibleBubbles.isNotEmpty()) {
-                WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
-                    visibleBubbles = visibleBubbles,
-                    knownAnchors = listOf(localAnchor, serverTail),
-                    deliveredNormKeys = deliveredSnapshot,
-                    lastDeliveredRightSelfPair = trackedPair,
-                    hasExplicitUnreadTrigger = hasExplicitTrigger,
-                    unreadCountHint = maxOf(1, unreadHomeCount),
-                )
-            } else {
-                emptyList()
             }
 
             var extraNormKeysToMark: List<String> = emptyList()
@@ -4774,6 +4775,15 @@ class AgentForegroundService : Service() {
                         "AUTO_DUTY",
                         "已实时上报客户新消息 target=${activeContact.displayTitle} occ=${cand.occurrenceAfterRightSelf} len=${cand.text.length}",
                     )
+                }
+            }
+
+            if (trailingSelf && newlyDeliveredCount > 0) {
+                val selfTail = visibleBubbles.last().text.trim()
+                if (selfTail.isNotEmpty()) {
+                    lastCustomerTailAnchor[sid] = selfTail
+                    val selfKey = WeChatOcrChatNavigator.normalizeBubbleKey(selfTail).take(48)
+                    deliveredAfterSelfPairByContact[sid] = selfKey to 0
                 }
             }
 
