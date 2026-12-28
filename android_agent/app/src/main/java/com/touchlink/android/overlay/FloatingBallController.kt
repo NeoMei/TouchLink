@@ -5,14 +5,18 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.SweepGradient
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import com.touchlink.android.R
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -884,7 +888,11 @@ class FloatingBallController(
         private var spinAnim: ValueAnimator? = null
 
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val fgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        private val logoPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val logoBitmap: Bitmap? = runCatching {
+            BitmapFactory.decodeResource(context.resources, R.drawable.touchlink_logo)
+        }.getOrNull()
+        private val clipPath = Path()
         private val ringTrackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             color = Color.parseColor("#40FFFFFF")
@@ -944,8 +952,19 @@ class FloatingBallController(
             val strokeW = r * 0.14f
             val circleR = if (running) r - strokeW * 0.6f else r
 
-            bgPaint.color = if (running) Color.parseColor("#0284C7") else Color.parseColor("#22C55E")
+            bgPaint.color = Color.WHITE
             canvas.drawCircle(cx, cy, circleR, bgPaint)
+
+            val bmp = logoBitmap
+            if (bmp != null && !bmp.isRecycled) {
+                clipPath.reset()
+                clipPath.addCircle(cx, cy, circleR, Path.Direction.CW)
+                canvas.save()
+                canvas.clipPath(clipPath)
+                rect.set(cx - circleR, cy - circleR, cx + circleR, cy + circleR)
+                canvas.drawBitmap(bmp, null, rect, logoPaint)
+                canvas.restore()
+            }
 
             if (running) {
                 // Subtle outer track + smooth rotating bright orbital arc
@@ -962,8 +981,8 @@ class FloatingBallController(
                     cx, cy,
                     intArrayOf(
                         Color.TRANSPARENT,
-                        Color.parseColor("#66E0F2FE"),
-                        Color.WHITE,
+                        Color.parseColor("#660EA5E9"),
+                        Color.parseColor("#0EA5E9"),
                         Color.TRANSPARENT
                     ),
                     floatArrayOf(0f, 0.22f, 0.36f, 0.42f)
@@ -971,40 +990,6 @@ class FloatingBallController(
                 canvas.drawArc(arcRect, 0f, 145f, false, ringArcPaint)
                 canvas.restore()
             }
-
-            // 2x2 grid squares (clockwise phase wave when running!)
-            val baseCell = circleR * 0.34f
-            val gap = circleR * 0.13f
-            val corner = circleR * 0.08f
-            val halfOffset = gap / 2f + baseCell / 2f
-
-            // Clockwise order: TL(0), TR(1), BR(2), BL(3)
-            val centers = arrayOf(
-                Pair(cx - halfOffset, cy - halfOffset),
-                Pair(cx + halfOffset, cy - halfOffset),
-                Pair(cx + halfOffset, cy + halfOffset),
-                Pair(cx - halfOffset, cy + halfOffset),
-            )
-
-            for (i in 0..3) {
-                val (qx, qy) = centers[i]
-                val scale: Float
-                val alphaInt: Int
-                if (running) {
-                    val wave = sin(2.0 * PI * (phase - i * 0.25)).toFloat() // -1..1
-                    val norm = (wave + 1f) * 0.5f // 0..1
-                    scale = 0.74f + 0.30f * norm
-                    alphaInt = (120 + 135 * norm).toInt().coerceIn(0, 255)
-                } else {
-                    scale = 1f
-                    alphaInt = 255
-                }
-                val half = (baseCell * scale) / 2f
-                fgPaint.alpha = alphaInt
-                rect.set(qx - half, qy - half, qx + half, qy + half)
-                canvas.drawRoundRect(rect, corner, corner, fgPaint)
-            }
-            fgPaint.alpha = 255
         }
     }
 }
