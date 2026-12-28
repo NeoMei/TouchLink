@@ -4385,7 +4385,7 @@ class AgentForegroundService : Service() {
                     .put("verified_contacts_clean", verifiedClean)
                 runCatching {
                     val ack = wsClient.pushEventWithAck("WECHAT_PATROL_HOME_CLEAN", cleanPayload, timeoutMs = 4_000L)
-                    if (ack?.optJSONObject("result")?.optBoolean("ok", false) == true) {
+                    if (ack.optBoolean("ok", false)) {
                         hasReportedCleanSinceConnect.set(true)
                     }
                 }
@@ -4748,8 +4748,7 @@ class AgentForegroundService : Service() {
                 val ack = runCatching {
                     wsClient.pushEventWithAck("WECHAT_CHAT_LIVE", directMsg.toWirePayload(), timeoutMs = 10_000L)
                 }.getOrNull()
-                val ackRes = ack?.optJSONObject("result")
-                val accepted = ackRes?.optBoolean("ok", false) == true || ackRes?.optBoolean("accepted", false) == true
+                val accepted = ack != null && (ack.optBoolean("ok", false) || ack.optBoolean("accepted", false))
                 if (accepted) {
                     newlyDeliveredCount++
                     synchronized(deliveredSet) {

@@ -366,9 +366,9 @@ internal object WeChatOcrChatNavigator {
         val sLen = minOf(na.length, nb.length, 10)
         if (sLen >= 4 && (na.endsWith(nb.takeLast(sLen)) || nb.endsWith(na.takeLast(sLen)))) return true
         val maxLen = maxOf(na.length, nb.length)
-        if (maxLen >= 6) {
-            val allowed = minOf(2, maxLen / 4)
-            if (allowed >= 1 && boundedEditDistance(na, nb, allowed) <= allowed) return true
+        if (maxLen >= 4) {
+            val allowed = if (maxLen >= 8) 2 else 1
+            if (boundedEditDistance(na, nb, allowed) <= allowed) return true
         }
         return false
     }
