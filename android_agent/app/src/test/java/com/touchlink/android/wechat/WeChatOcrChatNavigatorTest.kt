@@ -257,5 +257,48 @@ class WeChatOcrChatNavigatorTest {
             unreadCountHint = 0,
         )
         assertTrue(cold.isEmpty())
+
+        // Even when prior anchor 6 had OCR noise ("快遠消息回复测试 6") and current screen reads clean 6,
+        // fuzzy matching must anchor at 6 and emit only 7 & 8 (no re-emission of 3..6).
+        val screenWith8 = listOf(
+            right("收到，我在线，回复正常～", 220),
+            left("快速消息回复测试 1", 340),
+            left("快速消息回复测试 2", 400),
+            left("快速消息回复测试 3", 460),
+            left("快速消息回复测试 4", 520),
+            left("快速消息回复测试 5", 580),
+            left("快速消息回复测试 6", 640),
+            left("快速消息回复测试 7", 700),
+            left("快速消息回复测试 8", 760),
+            right("您刚连发的快速消息回复测试 1～6 都收到了", 820),
+        )
+        val noisyDelivered1to6 = setOf(
+            WeChatOcrChatNavigator.normalizeBubbleKey("快速消息回复测试1"),
+            WeChatOcrChatNavigator.normalizeBubbleKey("快速消息回复测试 2"),
+            WeChatOcrChatNavigator.normalizeBubbleKey("快速消息回复測试 3"),
+            WeChatOcrChatNavigator.normalizeBubbleKey("快速遠消息回复测试 4"),
+            WeChatOcrChatNavigator.normalizeBubbleKey("|快速連消息回复测试5"),
+            WeChatOcrChatNavigator.normalizeBubbleKey("快遠消息回复测试 6"),
+        )
+        val caughtAfterNoisyAnchor = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = screenWith8,
+            knownAnchors = listOf("快遠消息回复测试 6"),
+            deliveredNormKeys = noisyDelivered1to6,
+            lastDeliveredRightSelfPair = null,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+        )
+        assertEquals(listOf("快速消息回复测试 7", "快速消息回复测试 8"), caughtAfterNoisyAnchor.map { it.text })
+    }
+
+    @Test
+    fun bubblesMatchFuzzyToleratesOcrTyposButRejectsDifferentNumbers() {
+        assertTrue(WeChatOcrChatNavigator.bubblesMatchFuzzy("快速消息回复測试 3", "快速消息回复测试 3"))
+        assertTrue(WeChatOcrChatNavigator.bubblesMatchFuzzy("快速遠消息回复测试 4", "快速消息回复测试 4"))
+        assertTrue(WeChatOcrChatNavigator.bubblesMatchFuzzy("|快速連消息回复测试5", "快速消息回复测试 5"))
+        assertTrue(WeChatOcrChatNavigator.bubblesMatchFuzzy("快遠消息回复测试 6", "快速消息回复测试 6"))
+        assertFalse(WeChatOcrChatNavigator.bubblesMatchFuzzy("快速消息回复测试 1", "快速消息回复测试 2"))
+        assertFalse(WeChatOcrChatNavigator.bubblesMatchFuzzy("快速消息回复测试 6", "快速消息回复测试 7"))
+        assertFalse(WeChatOcrChatNavigator.bubblesMatchFuzzy("你好", "在吗"))
     }
 }
