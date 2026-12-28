@@ -2537,8 +2537,11 @@ async def execute_idempotent_outbound_send(
                             sess_now = ws_hub.get_session(dev_id) if ws_hub is not None else None
                             sess_caps = set(getattr(sess_now, "capabilities", None) or [])
                             sess_methods = set(getattr(sess_now, "supported_methods", None) or [])
+                            from app.config import settings as _wc_settings
+
                             esp32_hw_available = (
-                                sess_now is not None
+                                not bool(getattr(_wc_settings, "wechat_cs_disable_esp32_pinyin", False))
+                                and sess_now is not None
                                 and bool(getattr(sess_now, "registered", False))
                                 and clone_slot == "primary"
                                 and require_verified_contact
@@ -2552,6 +2555,8 @@ async def execute_idempotent_outbound_send(
                                     "wechat.esp32PinyinCancel",
                                 }.issubset(sess_methods)
                             )
+                            if bool(getattr(_wc_settings, "wechat_cs_disable_esp32_pinyin", False)):
+                                verification["esp32_skipped_reason"] = "DISABLED_BY_CONFIG"
                             planned_esp32_segments: list[dict[str, Any]] | None = None
                             if esp32_hw_available:
                                 from app.services.wechat_esp32_pinyin import (
