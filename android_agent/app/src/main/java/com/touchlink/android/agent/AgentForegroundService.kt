@@ -4771,6 +4771,7 @@ class AgentForegroundService : Service() {
                     lastDeliveredRightSelfPair = trackedPair,
                     hasExplicitUnreadTrigger = hasExplicitTrigger,
                     unreadCountHint = maxOf(1, unreadHomeCount),
+                    recentSelfReplies = WeChatOcrChatNavigator.getRecentSelfReplies(sid),
                 )
             } else {
                 emptyList()

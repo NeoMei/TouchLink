@@ -549,11 +549,12 @@ internal object WeChatVerifiedSendOcr {
             return SnapshotScan(false, "WECHAT_FLAG_SECURE_BLOCKED")
         }
 
-        // OCR top bar and bottom input region. Skip full message-list OCR unless bubble confirmation is requested.
+        // OCR top bar (2x for crisp header title) and bottom input region (1x on crisp 1080p+, cropped tightly).
+        // Skip full message-list OCR unless bubble confirmation is requested.
         val topBottomPx = (h * 0.135f).toInt().coerceIn(80, h)
-        val bottomStartPx = (h * 0.60f).toInt().coerceIn(topBottomPx + 10, h - 1)
+        val bottomStartPx = (h * 0.72f).toInt().coerceIn(topBottomPx + 10, h - 1)
         var topLines = recognizeRegion(bmp, 0, 0, w, topBottomPx, scale = 2)
-        val bottomLines = recognizeRegion(bmp, 0, bottomStartPx, w, h, scale = 2)
+        val bottomLines = recognizeRegion(bmp, 0, bottomStartPx, w, h, scale = 1)
         val allLines = topLines + bottomLines
 
         if (allLines.any { b -> BLOCKED_SCREEN_KEYWORDS.any { kw -> b.text.contains(kw) } }) {
@@ -646,8 +647,10 @@ internal object WeChatVerifiedSendOcr {
         // 2. Input bar geometry. Caller hides IME before verified_send_chat snapshot so input bar is in bottom band.
         val inputBox = findWhiteInputBox(bmp) ?: return SnapshotScan(false, "input_box_not_found")
         val msgBottomPx = (inputBox[1] - (h * 0.006f).toInt()).coerceAtLeast(topBottomPx + 40)
+        // Post-send verification only checks the newly appended bottom bubble, so scanning the bottom 45% above the input bar is faster and accurate.
+        val msgTopPx = (msgBottomPx - (h * 0.45f).toInt()).coerceAtLeast(topBottomPx + 8)
         val midLines = if (includeBubbles && includeMessageBubbles) {
-            recognizeRegion(bmp, 0, topBottomPx + 8, w, msgBottomPx, scale = 1)
+            recognizeRegion(bmp, 0, msgTopPx, w, msgBottomPx, scale = 1)
         } else {
             emptyList()
         }
@@ -1149,6 +1152,7 @@ internal object WeChatVerifiedSendOcr {
                     )
                     if (found != null) {
                         confirmedSeen = true
+                        WeChatOcrChatNavigator.recordRecentSelfReply(contact.stableContactId, exactReply)
                         synchronized(sendStateLock) {
                             confirmedBubbleCredential = VerifiedSendOcrPolicy.ConfirmedBubbleCredential(
                                 stableContactId = contact.stableContactId,
