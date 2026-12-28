@@ -63,6 +63,17 @@ internal object WeChatVerifiedSendOcr {
         "登录密码", "验证码登录", "紧急联系人", "账号找回", "登录设备",
     )
 
+    private data class CachedSnapshotEntry(
+        val stableContactId: String,
+        val serverVerificationId: String,
+        val windowId: Int,
+        val scan: SnapshotScan,
+        val capturedAtMs: Long,
+    )
+
+    private const val PRE_INPUT_CACHE_TTL_MS = 3_500L
+    private const val PRE_TAP_CACHE_TTL_MS = 5_000L
+
     private val sendStateLock = Any()
 
     @Volatile
@@ -74,16 +85,32 @@ internal object WeChatVerifiedSendOcr {
     @Volatile
     private var confirmedBubbleCredential: VerifiedSendOcrPolicy.ConfirmedBubbleCredential? = null
 
+    @Volatile
+    private var lastPreInputScanCache: CachedSnapshotEntry? = null
+
+    @Volatile
+    private var lastPreTapScanCache: CachedSnapshotEntry? = null
+
     private fun clearSendInputAndBubbleState() = synchronized(sendStateLock) {
         lastVerifiedExactInput = null
         pendingPostSend = null
         confirmedBubbleCredential = null
+        lastPreInputScanCache = null
+        lastPreTapScanCache = null
     }
 
     private fun pruneExpiredSendState(nowMs: Long) = synchronized(sendStateLock) {
         val e = lastVerifiedExactInput
         if (e != null && (nowMs < e.verifiedAtMs || nowMs - e.verifiedAtMs > VerifiedSendOcrPolicy.EXACT_INPUT_TTL_MS)) {
             lastVerifiedExactInput = null
+        }
+        val pi = lastPreInputScanCache
+        if (pi != null && (nowMs < pi.capturedAtMs || nowMs - pi.capturedAtMs > PRE_INPUT_CACHE_TTL_MS)) {
+            lastPreInputScanCache = null
+        }
+        val pt = lastPreTapScanCache
+        if (pt != null && (nowMs < pt.capturedAtMs || nowMs - pt.capturedAtMs > PRE_TAP_CACHE_TTL_MS)) {
+            lastPreTapScanCache = null
         }
         val pend = pendingPostSend
         if (pend != null && (nowMs < pend.createdAtMs || nowMs - pend.createdAtMs > VerifiedSendOcrPolicy.POST_SEND_PENDING_TTL_MS)) {
@@ -256,15 +283,79 @@ internal object WeChatVerifiedSendOcr {
                 pendingPostSend, contact.stableContactId, contact.serverVerificationId, expectedWindowId, nowBeforeScan,
             )
         }
-        val scan = captureSingleWindow(svc, overlayGate, expectedWindowId, allowIme = true) { bmp ->
-            scanBitmap(
-                bmp, contact.displayTitle,
-                includeBubbles = activePending != null,
-                includeMessageBubbles = activePending != null,
-            )
-        } ?: run {
-            logDiag("capture failed or env not ok")
-            return false
+        val cachedConfirmedBubble = if (activePending != null) {
+            synchronized(sendStateLock) {
+                VerifiedSendOcrPolicy.validConfirmedBubbleFor(confirmedBubbleCredential, activePending, nowBeforeScan)
+            }
+        } else {
+            null
+        }
+        val cachedPreTapForEnvelope = if (activePending == null && !svc.inspectImeVisibleForReconcile()) {
+            synchronized(sendStateLock) {
+                val exact = VerifiedSendOcrPolicy.validExactInputFor(
+                    lastVerifiedExactInput, contact.stableContactId, contact.serverVerificationId, expectedWindowId, nowBeforeScan,
+                )
+                val pt = lastPreTapScanCache
+                if (exact != null && pt != null &&
+                    pt.stableContactId == contact.stableContactId &&
+                    pt.serverVerificationId == contact.serverVerificationId &&
+                    pt.windowId == expectedWindowId &&
+                    nowBeforeScan >= pt.capturedAtMs && nowBeforeScan - pt.capturedAtMs <= PRE_TAP_CACHE_TTL_MS &&
+                    pt.scan.ok && pt.scan.inputGeometry != null && pt.scan.hasSendButton && pt.scan.sendBoundsNorm != null
+                ) {
+                    pt.scan
+                } else {
+                    null
+                }
+            }
+        } else {
+            null
+        }
+        val scan = when {
+            cachedConfirmedBubble != null && activePending != null -> {
+                logDiag("envelope fast-path: reusing confirmed post-send bubble cache")
+                SnapshotScan(
+                    ok = true,
+                    titleText = contact.displayTitle.trim(),
+                    inputGeometry = InputGeometry(
+                        boxNorm = intArrayOf(170, 912, 790, 962),
+                        textBoundsNorm = intArrayOf(190, 920, 770, 954),
+                        imeVisible = false,
+                    ),
+                    inputText = "",
+                    hasSendButton = false,
+                    sendBoundsNorm = null,
+                )
+            }
+            cachedPreTapForEnvelope != null -> {
+                logDiag("envelope fast-path: reusing verified pre-tap scan cache")
+                cachedPreTapForEnvelope
+            }
+            else -> {
+                captureSingleWindow(svc, overlayGate, expectedWindowId, allowIme = true) { bmp ->
+                    scanBitmap(
+                        bmp, contact.displayTitle,
+                        includeBubbles = activePending != null,
+                        includeMessageBubbles = activePending != null,
+                    )
+                } ?: run {
+                    logDiag("capture failed or env not ok")
+                    return false
+                }
+            }
+        }
+        if (activePending == null && cachedPreTapForEnvelope == null &&
+            scan.ok && scan.inputGeometry != null && scan.inputText.isEmpty()
+        ) {
+            synchronized(sendStateLock) {
+                lastPreInputScanCache = CachedSnapshotEntry(
+                    stableContactId = contact.stableContactId,
+                    serverVerificationId = contact.serverVerificationId,
+                    windowId = expectedWindowId,
+                    scan = scan,
+                    capturedAtMs = System.currentTimeMillis(),
+                )
+            }
         }
 
         val nowMs = System.currentTimeMillis()
@@ -763,8 +854,29 @@ internal object WeChatVerifiedSendOcr {
             return ExecResult(false, "ocr_verified", errorCode = "WINDOW_CONTEXT_CHANGED", detail = "window mismatch or prepare flow active")
         }
 
-        val preScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
-            scanBitmap(bmp, preContact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+        val cachedPreInput = synchronized(sendStateLock) {
+            val nowPre = nowMsProvider()
+            val pi = lastPreInputScanCache
+            if (pi != null &&
+                pi.stableContactId == preContact.stableContactId &&
+                pi.serverVerificationId == preContact.serverVerificationId &&
+                pi.windowId == winId &&
+                nowPre >= pi.capturedAtMs && nowPre - pi.capturedAtMs <= PRE_INPUT_CACHE_TTL_MS &&
+                pi.scan.ok && pi.scan.inputGeometry != null && pi.scan.inputText.isEmpty()
+            ) {
+                lastPreInputScanCache = null
+                pi.scan
+            } else {
+                null
+            }
+        }
+        val preScan = if (cachedPreInput != null) {
+            logDiag("set_text fast-path: reusing fresh pre-input snapshot cache")
+            cachedPreInput
+        } else {
+            captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+                scanBitmap(bmp, preContact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+            }
         }
         if (preScan == null || !preScan.ok || preScan.inputGeometry == null) {
             return ExecResult(
@@ -791,8 +903,8 @@ internal object WeChatVerifiedSendOcr {
 
             val tapLeftX = box[0] + 70
             val tapMidY = (box[1] + box[3]) / 2
-            svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 80L)
-            delay(1400L)
+            svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 70L)
+            delay(650L)
             var imeRes = svc.commitTextToFocusedInput(text)
             if (!imeRes.optBoolean("verifiedBySurrounding", false) && ImeCommitPolicy.shouldRetryImeCommit(
                     imeRes.optBoolean("commitInvoked", false),
@@ -801,8 +913,8 @@ internal object WeChatVerifiedSendOcr {
                 ) && !imeRes.optBoolean("clearInvoked", false)
             ) {
                 logDiag("IME session not started yet (commitInvoked=false); re-tapping input once and retrying once")
-                svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 80L)
-                delay(1200L)
+                svc.dispatchNormTap(tapLeftX, tapMidY, durationMs = 70L)
+                delay(900L)
                 imeRes = svc.commitTextToFocusedInput(text)
             }
             val surroundVerified = imeRes.optBoolean("verifiedBySurrounding", false)
@@ -815,7 +927,7 @@ internal object WeChatVerifiedSendOcr {
                     logDiag("IME unverified after commitInvoked=true -> cleanup cleared=" + cleaned)
                     if (svc.inspectImeVisibleForReconcile()) {
                         svc.performGlobalNamedAction("back")
-                        delay(500L)
+                        delay(450L)
                     }
                 }
                 return ExecResult(
@@ -831,14 +943,14 @@ internal object WeChatVerifiedSendOcr {
                 val fg = svc.getVisibleAppWindowMetas().singleOrNull()
                 if (fg == null || fg.pkg != WECHAT_PACKAGE || !fg.isFocused) break
                 svc.performGlobalNamedAction("back")
-                delay(800L)
+                delay(450L)
                 hideTries++
             }
-            delay(300L)
+            delay(150L)
             WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
 
             val postScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
-                scanBitmap(bmp, preContact.displayTitle, includeBubbles = false, includeMessageBubbles = false)
+                scanBitmap(bmp, preContact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
             }
             val hasSend = postScan != null && postScan.ok && postScan.hasSendButton && postScan.sendBoundsNorm != null
             val textOk = postScan != null && postScan.inputText.isNotEmpty() && (
@@ -846,7 +958,10 @@ internal object WeChatVerifiedSendOcr {
             )
             logDiag("IME commit post-hide scan ok=${postScan?.ok} reason=${postScan?.reason} hasSend=$hasSend textOk=$textOk inputLen=${postScan?.inputText?.length}")
             if (!hasSend || !textOk) {
-                synchronized(sendStateLock) { lastVerifiedExactInput = null }
+                synchronized(sendStateLock) {
+                    lastVerifiedExactInput = null
+                    lastPreTapScanCache = null
+                }
                 runCatching { svc.clearFocusedInputAndVerify() }
                 return ExecResult(
                     false, "ocr_verified",
@@ -855,14 +970,22 @@ internal object WeChatVerifiedSendOcr {
                 )
             }
 
+            val verifiedNowMs = nowMsProvider()
             synchronized(sendStateLock) {
                 lastVerifiedExactInput = VerifiedSendOcrPolicy.ExactInputCache(
                     stableContactId = preContact.stableContactId,
                     serverVerificationId = preContact.serverVerificationId,
                     windowId = winId,
                     text = text,
-                    verifiedAtMs = nowMsProvider(),
+                    verifiedAtMs = verifiedNowMs,
                     surroundProven = surroundVerified,
+                )
+                lastPreTapScanCache = CachedSnapshotEntry(
+                    stableContactId = preContact.stableContactId,
+                    serverVerificationId = preContact.serverVerificationId,
+                    windowId = winId,
+                    scan = postScan,
+                    capturedAtMs = verifiedNowMs,
                 )
             }
             WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
@@ -903,8 +1026,29 @@ internal object WeChatVerifiedSendOcr {
 
         val reqX = action.optInt("x", -1)
         val reqY = action.optInt("y", -1)
-        val scan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
-            scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
+        val cachedPreTap = synchronized(sendStateLock) {
+            val nowTap = nowMsProvider()
+            val pt = lastPreTapScanCache
+            if (pt != null &&
+                pt.stableContactId == contact.stableContactId &&
+                pt.serverVerificationId == contact.serverVerificationId &&
+                pt.windowId == winId &&
+                nowTap >= pt.capturedAtMs && nowTap - pt.capturedAtMs <= PRE_TAP_CACHE_TTL_MS &&
+                pt.scan.ok && pt.scan.hasSendButton && pt.scan.sendBoundsNorm != null
+            ) {
+                lastPreTapScanCache = null
+                pt.scan
+            } else {
+                null
+            }
+        }
+        val scan = if (cachedPreTap != null && !svc.inspectImeVisibleForReconcile()) {
+            logDiag("pre-tap fast-path: reusing verified merged post-commit scan cache")
+            cachedPreTap
+        } else {
+            captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
+                scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
+            }
         }
         val cachedExact = synchronized(sendStateLock) {
             VerifiedSendOcrPolicy.validExactInputFor(
@@ -980,7 +1124,7 @@ internal object WeChatVerifiedSendOcr {
                     resolvedCenterNorm = scx to scy,
                 )
             }
-            delay(1200L)
+            delay(450L)
             WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
 
             val confirmDeadline = t0 + 9_000L

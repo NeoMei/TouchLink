@@ -4476,7 +4476,7 @@ class AgentForegroundService : Service() {
         if (curWinId <= 0) {
             return
         }
-        val minOcrIntervalMs = if (lastObservedPrivateChatScreen) 2_000L else 3_200L
+        val minOcrIntervalMs = if (lastObservedPrivateChatScreen) 1_000L else 3_200L
         if (targetToOpen == null && System.currentTimeMillis() - lastPrivateChatAutoOcrAtMs < minOcrIntervalMs) {
             return
         }
