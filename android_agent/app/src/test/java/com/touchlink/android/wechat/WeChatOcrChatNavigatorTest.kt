@@ -303,4 +303,48 @@ class WeChatOcrChatNavigatorTest {
         assertFalse(WeChatOcrChatNavigator.bubblesMatchFuzzy("快速消息回复测试 6", "快速消息回复测试 7"))
         assertFalse(WeChatOcrChatNavigator.bubblesMatchFuzzy("你好", "在吗"))
     }
+
+    @Test
+    fun homeListOffscreenHelpersParseUnreadCountAndDetectExpandedPinnedFold() {
+        assertEquals(
+            9,
+            WeChatOcrChatNavigator.parseTopWeChatUnreadCount(
+                listOf(blk("微信(9)", 380, 55, 620, 95)),
+            ),
+        )
+        assertEquals(
+            0,
+            WeChatOcrChatNavigator.parseTopWeChatUnreadCount(
+                listOf(blk("微信", 420, 55, 580, 95)),
+            ),
+        )
+        assertEquals(
+            null,
+            WeChatOcrChatNavigator.parseTopWeChatUnreadCount(
+                listOf(blk("酷客", 420, 55, 580, 95)),
+            ),
+        )
+        // Collapsed pinned fold near top (y=360) must NOT be treated as expanded.
+        val collapsedBlocks = listOf(
+            blk("Mac已登录", 180, 125, 420, 155),
+            blk("折叠置顶聊天", 180, 355, 460, 390),
+        )
+        assertEquals(null, WeChatOcrChatNavigator.findExpandedPinnedFoldRow(collapsedBlocks))
+        assertTrue(WeChatOcrChatNavigator.hasHomeListTopAnchor(collapsedBlocks))
+
+        // Expanded pinned fold pushed down to y=865 (as observed in really-top-2112.png) MUST be detected.
+        val expandedBlocks = listOf(
+            blk("Mac已登录", 180, 125, 420, 155),
+            blk("折叠置顶聊天", 180, 850, 460, 882),
+        )
+        val foldBounds = WeChatOcrChatNavigator.findExpandedPinnedFoldRow(expandedBlocks)
+        assertTrue(foldBounds != null && foldBounds[1] == 850)
+
+        // Scrolled-down list without Mac已登录 or 折叠置顶聊天 near top.
+        val scrolledBlocks = listOf(
+            blk("微信(9)", 380, 55, 620, 95),
+            blk("腾讯新闻", 180, 180, 420, 215),
+        )
+        assertFalse(WeChatOcrChatNavigator.hasHomeListTopAnchor(scrolledBlocks))
+    }
 }

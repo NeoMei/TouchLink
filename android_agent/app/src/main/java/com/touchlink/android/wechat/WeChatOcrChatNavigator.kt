@@ -554,6 +554,46 @@ internal object WeChatOcrChatNavigator {
 
     private val MANAGER_CMD_HOME_PREVIEW_RE =
         Regex("""^(?:\[\d+条\]\s*)?(?:接管|回|回复|交还|记录)\s*[Hh]\d+""")
+    private val TOP_WECHAT_UNREAD_RE = Regex("""^(?:微信|WeChat)\s*[（(]\s*(\d+)\s*[）)]$""", RegexOption.IGNORE_CASE)
+    private val TOP_WECHAT_CLEAN_RE = Regex("""^(?:微信|WeChat)$""", RegexOption.IGNORE_CASE)
+
+    internal fun parseTopWeChatUnreadCount(blocks: List<OcrLineBlock>): Int? {
+        val header = blocks.filter { b ->
+            b.boundsNorm.size == 4 && ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) in 30..135
+        }
+        for (b in header) {
+            val t = b.text.trim()
+            TOP_WECHAT_UNREAD_RE.find(t)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
+        }
+        if (header.any { TOP_WECHAT_CLEAN_RE.matches(it.text.trim()) }) return 0
+        return null
+    }
+
+    /**
+     * When WeChat's "折叠置顶聊天" row is pushed down to the lower half of the screen (y >= 500),
+     * many pinned chats are expanded and pushing active/new unpinned chats off the bottom edge.
+     */
+    internal fun findExpandedPinnedFoldRow(blocks: List<OcrLineBlock>): IntArray? {
+        val hit = blocks.firstOrNull { b ->
+            b.boundsNorm.size == 4 &&
+                ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) in 500..900 &&
+                b.text.trim().contains("折叠置顶聊天")
+        } ?: return null
+        return hit.boundsNorm.copyOf()
+    }
+
+    internal fun hasHomeListTopAnchor(blocks: List<OcrLineBlock>): Boolean =
+        blocks.any { b ->
+            if (b.boundsNorm.size != 4) return@any false
+            val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
+            val t = b.text.trim()
+            cy in 90..490 && (
+                t.contains("折叠置顶聊天") ||
+                    t.contains("Mac已登录") ||
+                    t.contains("Windows已登录") ||
+                    t.contains("iPad已登录")
+                )
+        }
 
     fun findFirstUnreadPermanentContactOnHomeList(
         frame: WindowOcrFrame,
