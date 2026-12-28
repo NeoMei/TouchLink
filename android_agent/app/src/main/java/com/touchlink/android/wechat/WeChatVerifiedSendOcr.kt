@@ -938,15 +938,19 @@ internal object WeChatVerifiedSendOcr {
                 )
             }
 
-            var hideTries = 0
-            while (hideTries < 2 && svc.inspectImeVisibleForReconcile()) {
+            // Send BACK at most ONCE to dismiss the soft keyboard, then poll until IME is actually gone.
+            // A blind second BACK during ColorOS's close animation exits the chat back to HomeList.
+            if (svc.inspectImeVisibleForReconcile()) {
                 val fg = svc.getVisibleAppWindowMetas().singleOrNull()
-                if (fg == null || fg.pkg != WECHAT_PACKAGE || !fg.isFocused) break
-                svc.performGlobalNamedAction("back")
-                delay(450L)
-                hideTries++
+                if (fg != null && fg.pkg == WECHAT_PACKAGE && fg.isFocused) {
+                    svc.performGlobalNamedAction("back")
+                    val waitDeadline = System.currentTimeMillis() + 1_200L
+                    while (svc.inspectImeVisibleForReconcile() && System.currentTimeMillis() < waitDeadline) {
+                        delay(120L)
+                    }
+                    delay(180L)
+                }
             }
-            delay(150L)
             WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
 
             val postScan = captureSingleWindow(svc, overlayGate, winId, allowIme = true) { bmp ->
