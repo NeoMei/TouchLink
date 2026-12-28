@@ -631,7 +631,7 @@ internal object WeChatVerifiedSendOcr {
         )
     }
 
-    private data class BubbleGroup(val text: String, val bounds: IntArray)
+    internal data class BubbleGroup(val text: String, val bounds: IntArray)
     private fun findOutgoingBubbleRectsNorm(bmp: Bitmap): List<IntArray> {
         val w = bmp.width
         val h = bmp.height
@@ -694,7 +694,7 @@ internal object WeChatVerifiedSendOcr {
         return out
     }
 
-    private fun clusterRightBubbleGroups(blocks: List<OcrLineBlock>): List<BubbleGroup> {
+    internal fun clusterRightBubbleGroups(blocks: List<OcrLineBlock>): List<BubbleGroup> {
         val candidates = blocks.filter { b ->
             val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
             cy in 135..955 && b.text.isNotBlank()
@@ -705,9 +705,14 @@ internal object WeChatVerifiedSendOcr {
             val last = lastG?.lastOrNull()
             if (last != null) {
                 val gapY = b.boundsNorm[1] - last.boundsNorm[3]
-                val overlapX = min(last.boundsNorm[2], b.boundsNorm[2]) - max(last.boundsNorm[0], b.boundsNorm[0])
+                val lastH = max(1, last.boundsNorm[3] - last.boundsNorm[1])
+                val curH = max(1, b.boundsNorm[3] - b.boundsNorm[1])
+                // Same-bubble wrapped lines sit ~7-12 norm units apart (line height ~17-22);
+                // separate chat bubbles sit ~35-45 norm units apart and MUST NOT be glued together.
+                val maxIntraBubbleGapY = max(20, ((lastH + curH) * 0.65f).toInt())
+                val leftAlignDiff = abs(last.boundsNorm[0] - b.boundsNorm[0])
                 val rightAlignDiff = abs(last.boundsNorm[2] - b.boundsNorm[2])
-                if (gapY in -10..65 && (overlapX > 40 || rightAlignDiff < 90)) {
+                if (gapY in -10..maxIntraBubbleGapY && (leftAlignDiff <= 55 || rightAlignDiff <= 55)) {
                     lastG.add(b)
                     continue
                 }
@@ -1008,7 +1013,9 @@ internal object WeChatVerifiedSendOcr {
                         }
                         logDiag("post-tap real OCR new bottom bubble confirmed bounds=" + found.bounds.joinToString(","))
                     } else {
-                        logDiag("post-tap poll $attempt no new bottom bubble yet")
+                        val rightCount = groups.count { VerifiedSendOcrPolicy.isRightBubbleGroup(it.bounds) }
+                        val maxLen = groups.maxOfOrNull { it.text.length } ?: 0
+                        logDiag("post-tap poll $attempt no new bottom bubble yet groups=${groups.size} right=$rightCount maxLen=$maxLen")
                     }
                 } else {
                     logDiag("post-tap poll $attempt state ok=${pollScan?.ok} inputLen=${pollScan?.inputText?.length}")
