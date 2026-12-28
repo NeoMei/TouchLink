@@ -347,4 +347,26 @@ class WeChatOcrChatNavigatorTest {
         )
         assertFalse(WeChatOcrChatNavigator.hasHomeListTopAnchor(scrolledBlocks))
     }
+
+    @Test
+    fun officialAccountsFeedClassifiesAsSubPageNotPrivateChat() {
+        val blocks = listOf(
+            blk("公众号", 420, 55, 580, 95),
+            blk("17条新通知", 400, 130, 620, 162),
+            blk("更多消息 >", 414, 433, 580, 448),
+            blk("直击上海海思首届开发者大会", 47, 577, 598, 598),
+            blk("智东西", 62, 727, 159, 742),
+            blk("体能赛道可能才刚刚开始", 541, 789, 612, 807),
+        )
+        val frame = WeChatOcrChatNavigator.WindowOcrFrame(
+            windowId = 77,
+            windowTitle = "微信",
+            osWindowUserMatchPrimary = true,
+            visibleWindows = emptyList(),
+            blocks = blocks,
+            topHeaderCleanZeroUnread = false,
+        )
+        val kind = WeChatOcrChatNavigator.classifyScreen(frame)
+        assertTrue("Expected SubPage for 公众号 feed, got $kind", kind is WeChatOcrChatNavigator.PrimaryScreenKind.SubPage)
+    }
 }
