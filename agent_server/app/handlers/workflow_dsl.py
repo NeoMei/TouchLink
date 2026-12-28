@@ -11,7 +11,7 @@ from app.handlers.base import (
     HandlerDecision,
     TaskRuntimeContext,
 )
-from app.handlers.llm_client import ModelClient, extract_json_object
+from app.handlers.llm_client import ModelClient, extract_json_object, llm_role_scope
 
 _TEMPLATE_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}")
 
@@ -114,12 +114,13 @@ class WorkflowDslHandler(BaseAppGroupHandler):
                     )
                 )
                 if obs.screenshot_b64 and self.llm.is_configured:
-                    raw = await self.llm.complete_vision(
-                        system_prompt="你是手机页面信息提取器，请严格输出合法 JSON 对象。",
-                        user_prompt=prompt,
-                        screenshot_b64=obs.screenshot_b64,
-                        expect_json=True,
-                    )
+                    with llm_role_scope("fast"):
+                        raw = await self.llm.complete_vision(
+                            system_prompt="你是手机页面信息提取器，请严格输出合法 JSON 对象。",
+                            user_prompt=prompt,
+                            screenshot_b64=obs.screenshot_b64,
+                            expect_json=True,
+                        )
                     collected[save_key or "vlm_result"] = extract_json_object(raw)
                 else:
                     collected[save_key or "vlm_result"] = {

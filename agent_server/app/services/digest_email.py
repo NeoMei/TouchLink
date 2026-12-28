@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.security import message_fingerprint
 from app.db.models import AppGroup, DigestBatch, ObservedMessage, Task, TaskStep, utcnow
-from app.handlers.llm_client import ModelClient, extract_json_object
+from app.handlers.llm_client import ModelClient, extract_json_object, llm_role_scope
 
 logger = logging.getLogger("agent_server.digest")
 
@@ -287,7 +287,8 @@ class DigestEmailService:
             )
             user_prompt = f"新消息 JSON：\n{json.dumps(items, ensure_ascii=False, indent=2)}"
             try:
-                raw = await self.llm.complete_text(sys_prompt, user_prompt, expect_json=True)
+                with llm_role_scope("fast"):
+                    raw = await self.llm.complete_text(sys_prompt, user_prompt, expect_json=True)
                 parsed = extract_json_object(raw)
                 headline = _strip_markdown(str(parsed.get("headline") or "").strip())
                 raw_hl = parsed.get("highlights") or []

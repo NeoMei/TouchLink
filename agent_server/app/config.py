@@ -35,7 +35,20 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_model: str = "deepseek-flash"  # DeepSeek-V4.1-Flash (1214), multimodal text+vision
     vlm_model: str = "deepseek-flash"
-    llm_reasoning_effort: str = "low"  # low | high | max | "" (empty = provider default)
+    # Optional role-based routing (falls back to vlm_model / llm_model when empty).
+    # Benchmarked optimal lineup on UniHub/LLMRouter:
+    #   fast     = deepseek-flash (thinking disabled, ~1.2-1.9s, ~¥0.55/100 steps)
+    #   planner  = doubao-seed-2-2-turbo-261215 (reasoning_effort=none, 8/8, ~2.3s serial, 1.0px)
+    #   grounder = doubao-seed-2-2-turbo-261215 (or gui-plus-2026-02-26 for pure-coord grounding)
+    #   fallback = qwen4-max,deepseek-flash,doubao-seed-2-1-lite-260915
+    llm_fast_model: str = ""
+    llm_planner_model: str = ""
+    llm_grounder_model: str = ""
+    llm_fallback_models: str = ""  # Comma-separated fallback IDs on 403/404 model_not_allowed
+    llm_fast_disable_thinking: bool = True  # Disable thinking on fast-tier calls (deepseek-flash / glm-5.*-flash)
+    llm_model_denial_ttl_sec: float = 300.0
+    llm_reasoning_effort: str = "low"  # low | high | max | none | "" (empty = provider default)
+    llm_max_tokens: int = 2048  # Avoid gateway 256-token default truncation on Ark/Doubao models
     llm_timeout_sec: float = 40.0
     llm_max_retries: int = 3
     llm_max_concurrency: int = 8

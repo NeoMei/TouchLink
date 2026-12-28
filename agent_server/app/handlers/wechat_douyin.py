@@ -5,7 +5,7 @@ from typing import Any
 
 from app.core.protocol import ObservationEnvelope, RpcExecutionResult, UiNode
 from app.handlers.base import AppGroupConfig, BaseAppGroupHandler, HandlerDecision, TaskRuntimeContext
-from app.handlers.llm_client import ModelClient, extract_json_object
+from app.handlers.llm_client import ModelClient, extract_json_object, llm_role_scope
 
 
 DEFAULT_WECHAT_IGNORE_CONVS = {
@@ -94,12 +94,13 @@ async def _extract_unread_via_vision(
         "请仔细放大阅读截图中每一个带未读红点或数字角标的聊天行，"
         "务必准确提取：1) 会话名称；2) 紧贴名称下方的灰色消息预览正文原文；3) 未读条数；4) 右侧时间；5) 该行中心坐标 (tap_x, tap_y, 0~1000)。"
     )
-    raw = await client.complete_vision(
-        system_prompt=VISION_MSG_EXTRACT_PROMPT,
-        user_prompt=user_prompt,
-        screenshot_b64=obs.screenshot_b64,
-        expect_json=True,
-    )
+    with llm_role_scope("fast"):
+        raw = await client.complete_vision(
+            system_prompt=VISION_MSG_EXTRACT_PROMPT,
+            user_prompt=user_prompt,
+            screenshot_b64=obs.screenshot_b64,
+            expect_json=True,
+        )
     parsed = extract_json_object(raw)
     raw_items = parsed.get("messages") or []
     out: list[dict[str, Any]] = []
@@ -150,12 +151,13 @@ async def _extract_chat_detail_via_vision(
         f"列表显示约有 {unread_hint} 条未读。请按时间从上到下提取截图中最新收到的实际消息内容（最多 {limit} 条），务必完整抄录消息全文："
     )
     try:
-        raw = await client.complete_vision(
-            system_prompt=VISION_CHAT_DETAIL_PROMPT,
-            user_prompt=user_prompt,
-            screenshot_b64=obs.screenshot_b64,
-            expect_json=True,
-        )
+        with llm_role_scope("fast"):
+            raw = await client.complete_vision(
+                system_prompt=VISION_CHAT_DETAIL_PROMPT,
+                user_prompt=user_prompt,
+                screenshot_b64=obs.screenshot_b64,
+                expect_json=True,
+            )
         parsed = extract_json_object(raw)
     except Exception:
         return []
