@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     scheduler_poll_sec: float = 1.0
     cron_poll_sec: float = 5.0
     wechat_cs_patrol_tick_sec: float = 5.0
+    wechat_cs_disable_esp32_pinyin: bool = False  # Route verified WeChat sends directly via controlled_a11y_ime
     public_base_url: str = ""  # Optional public origin override (e.g. https://touchlink.quukk.com)
 
     allow_private_webhooks: bool | None = None  # defaults: True in dev, False in prod
