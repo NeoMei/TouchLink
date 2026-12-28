@@ -191,4 +191,71 @@ class WeChatOcrChatNavigatorTest {
         assertEquals(listOf("在吗"), repeatBatch.map { it.text })
         assertEquals(4, repeatBatch.single().occurrenceAfterRightSelf)
     }
+
+    @Test
+    fun collectNewInboundBubblesCatchesSandwichedBurstAboveTrailingSelfReply() {
+        fun left(txt: String, top: Int) = WeChatChatBackfillVerifier.ParsedChatItem(
+            text = txt,
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND,
+            msgType = "text",
+            sectionTimeHint = "",
+            bounds = intArrayOf(60, top, 520, top + 36),
+            isSystemNotice = false,
+        )
+        fun right(txt: String, top: Int) = WeChatChatBackfillVerifier.ParsedChatItem(
+            text = txt,
+            side = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF,
+            msgType = "text",
+            sectionTimeHint = "",
+            bounds = intArrayOf(220, top, 820, top + 50),
+            isSystemNotice = false,
+        )
+
+        val screenAfterSend = listOf(
+            right("收到，我在线，回复正常～", 220),
+            left("快速消息回复测试 1", 400),
+            left("快速消息回复测试 2", 455),
+            left("快速消息回复测试 3", 515),
+            left("快速消息回复测试 4", 575),
+            left("快速消息回复测试 5", 635),
+            left("快速消息回复测试 6", 695),
+            left("快速消息回复测试 7", 755),
+            right("收到「快速消息回复测试 5」，回复正常～", 820),
+        )
+
+        // Messages 1..5 were already uploaded before our reply landed at y=820; 6 & 7 must still be caught!
+        val delivered1to5 = (1..5).map { WeChatOcrChatNavigator.normalizeBubbleKey("快速消息回复测试 $it") }.toSet()
+        val caught = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = screenAfterSend,
+            knownAnchors = listOf("快速消息回复测试 5"),
+            deliveredNormKeys = delivered1to5,
+            lastDeliveredRightSelfPair = null,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+        )
+        assertEquals(listOf("快速消息回复测试 6", "快速消息回复测试 7"), caught.map { it.text })
+
+        // Re-polling after 6 & 7 are ACKed must emit 0 duplicates.
+        val deliveredAll = delivered1to5 + caught.map { it.normKey }.toSet()
+        val repoll = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = screenAfterSend,
+            knownAnchors = listOf("快速消息回复测试 7"),
+            deliveredNormKeys = deliveredAll,
+            lastDeliveredRightSelfPair = null,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+        )
+        assertTrue(repoll.isEmpty())
+
+        // Cold-start screen with no matching anchor inside the slice must NOT replay history.
+        val cold = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = screenAfterSend,
+            knownAnchors = emptyList(),
+            deliveredNormKeys = emptySet(),
+            lastDeliveredRightSelfPair = null,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+        )
+        assertTrue(cold.isEmpty())
+    }
 }
