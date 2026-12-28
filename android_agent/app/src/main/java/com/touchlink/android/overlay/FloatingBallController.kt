@@ -96,7 +96,7 @@ class FloatingBallController(
     private var iconBadge: OrbIconView? = null
     private var params: WindowManager.LayoutParams? = null
 
-    private var isExpanded: Boolean = true
+    private var isExpanded: Boolean = false
     private var isRunningState: Boolean = false
     private var widthAnim: ValueAnimator? = null
     @Volatile
@@ -122,7 +122,7 @@ class FloatingBallController(
             val lp = params
             if (card != null && lp != null) {
                 card.visibility = if (visible) View.VISIBLE else View.INVISIBLE
-                lp.alpha = if (visible) 1f else 0f
+                lp.alpha = if (visible) desiredVisibleAlpha() else 0f
                 runCatching { wm.updateViewLayout(card, lp) }
             }
         },
@@ -172,9 +172,15 @@ class FloatingBallController(
 
     private fun screenHeight(): Int = context.resources.displayMetrics.heightPixels
 
-    private val collapsedSizePx get() = dp(56)
+    private fun desiredVisibleAlpha(): Float = when {
+        isExpanded || guidanceActionVisible || unreadHintVisible || operatorActionVisible -> 0.96f
+        isRunningState -> 0.45f
+        else -> 0.35f
+    }
+
+    private val collapsedSizePx get() = dp(48)
     private val expandedWidthPx get() = if (guidanceActionVisible) dp(312) else dp(268)
-    private val baseCardHeightPx get() = dp(56)
+    private val baseCardHeightPx get() = dp(48)
     private val unreadHintRowHeightPx get() = dp(44)
     private val operatorActionRowHeightPx get() = dp(44)
     private val cardHeightPx: Int
@@ -364,7 +370,7 @@ class FloatingBallController(
 
     @SuppressLint("ClickableViewAccessibility")
     private fun createWidget() {
-        isExpanded = true
+        isExpanded = false
 
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -483,13 +489,13 @@ class FloatingBallController(
         content.addView(oPill, oPillLp)
         content.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-        // Right: vibrant 40dp circular icon badge (always toggles expand/collapse)
+        // Right: vibrant 34dp circular icon badge inside 48dp touch target (always toggles expand/collapse)
         val badgeWrap = FrameLayout(context).apply {
-            val pad = dp(8)
+            val pad = dp(7)
             setPadding(pad, pad, pad, pad)
         }
         val badge = OrbIconView(context)
-        badgeWrap.addView(badge, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
+        badgeWrap.addView(badge, FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER))
 
         topRow.addView(content, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         topRow.addView(badgeWrap, LinearLayout.LayoutParams(collapsedSizePx, baseCardHeightPx))
@@ -581,18 +587,19 @@ class FloatingBallController(
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
 
         val lp = WindowManager.LayoutParams(
-            expandedWidthPx,
+            if (isExpanded) expandedWidthPx else collapsedSizePx,
             cardHeightPx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             flags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = dp(10)
+            x = dp(8)
             y = (screenHeight() * 0.72f).toInt()
-            if (visibilityController.isSuppressed()) {
-                alpha = 0f
-            }
+            alpha = if (visibilityController.isSuppressed()) 0f else desiredVisibleAlpha()
+        }
+        if (!isExpanded) {
+            content.visibility = View.GONE
         }
         if (visibilityController.isSuppressed()) {
             card.visibility = View.INVISIBLE
@@ -726,6 +733,8 @@ class FloatingBallController(
         }
 
         widthAnim?.cancel()
+        val fromAlpha = if (visibilityController.isSuppressed()) 0f else lp.alpha
+        val toAlpha = if (visibilityController.isSuppressed()) 0f else desiredVisibleAlpha()
         widthAnim = ValueAnimator.ofInt(fromW, toW).apply {
             duration = 210L
             interpolator = DecelerateInterpolator()
@@ -733,6 +742,9 @@ class FloatingBallController(
                 lp.width = anim.animatedValue as Int
                 lp.height = cardHeightPx
                 val frac = anim.animatedFraction
+                if (!visibilityController.isSuppressed()) {
+                    lp.alpha = fromAlpha + (toAlpha - fromAlpha) * frac
+                }
                 content.alpha = if (isExpanded) frac else (1f - frac)
                 if (rootCard === card) {
                     runCatching { wm.updateViewLayout(card, lp) }
@@ -758,7 +770,7 @@ class FloatingBallController(
     private fun buildGlassBackground(): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(28).toFloat()
+            cornerRadius = dp(24).toFloat()
             setColor(Color.parseColor("#D91E293B"))
             setStroke(dp(1), Color.parseColor("#55FFFFFF"))
         }
@@ -801,6 +813,12 @@ class FloatingBallController(
                 }
                 if (lp.alpha != 0f) {
                     lp.alpha = 0f
+                    changed = true
+                }
+            } else {
+                val targetAlpha = desiredVisibleAlpha()
+                if (kotlin.math.abs(lp.alpha - targetAlpha) > 0.01f) {
+                    lp.alpha = targetAlpha
                     changed = true
                 }
             }
