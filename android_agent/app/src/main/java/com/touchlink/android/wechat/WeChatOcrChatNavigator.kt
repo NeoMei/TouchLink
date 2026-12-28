@@ -380,6 +380,55 @@ internal object WeChatOcrChatNavigator {
         val occurrenceAfterRightSelf: Int,
     )
 
+    private val recentSelfRepliesByContact = java.util.concurrent.ConcurrentHashMap<String, java.util.ArrayDeque<String>>()
+
+    internal fun recordRecentSelfReply(stableContactId: String, replyText: String) {
+        val sid = stableContactId.trim()
+        val clean = replyText.trim()
+        if (sid.isEmpty() || clean.isEmpty()) return
+        val dq = recentSelfRepliesByContact.computeIfAbsent(sid) { java.util.ArrayDeque() }
+        synchronized(dq) {
+            dq.remove(clean)
+            dq.addLast(clean)
+            while (dq.size > 6) dq.removeFirst()
+        }
+    }
+
+    internal fun getRecentSelfReplies(stableContactId: String): List<String> {
+        val sid = stableContactId.trim()
+        if (sid.isEmpty()) return emptyList()
+        val dq = recentSelfRepliesByContact[sid] ?: return emptyList()
+        return synchronized(dq) { dq.toList() }
+    }
+
+    private fun stripForEchoCompare(raw: String): String =
+        stripLeadingOcrEdgeBar(raw)
+            .replace(Regex("""[\s|｜丨,，.。!！?？;；:：、~～·•\-—_()（）\[\]【】"“”'‘’]+"""), "")
+
+    internal fun isLikelyWrappedSelfReplyEcho(
+        candidateText: String,
+        recentSelfReplies: List<String>,
+    ): Boolean {
+        if (recentSelfReplies.isEmpty()) return false
+        val candNorm = stripForEchoCompare(candidateText)
+        if (candNorm.length < 6) return false
+        val candDigits = trailingDigits(candNorm)
+        for (selfRaw in recentSelfReplies) {
+            val selfNorm = stripForEchoCompare(selfRaw)
+            if (selfNorm.length < candNorm.length) continue
+            if (selfNorm.contains(candNorm)) return true
+            val maxDist = if (candNorm.length >= 10) 2 else 1
+            // Check trailing and sliding windows against OCR char noise (e.g. 着→看, 接→按)
+            val tailStart = (selfNorm.length - candNorm.length).coerceAtLeast(0)
+            for (start in tailStart downTo 0) {
+                val window = selfNorm.substring(start, start + candNorm.length)
+                if (trailingDigits(window) != candDigits) continue
+                if (boundedEditDistance(candNorm, window, maxDist) <= maxDist) return true
+            }
+        }
+        return false
+    }
+
     internal fun collectNewInboundBubblesFromPrivateChat(
         visibleBubbles: List<WeChatChatBackfillVerifier.ParsedChatItem>,
         knownAnchors: List<String>,
@@ -387,6 +436,7 @@ internal object WeChatOcrChatNavigator {
         lastDeliveredRightSelfPair: Pair<String, Int>?,
         hasExplicitUnreadTrigger: Boolean,
         unreadCountHint: Int,
+        recentSelfReplies: List<String> = emptyList(),
     ): List<InboundBubbleCandidate> {
         val clean = visibleBubbles.filter { item ->
             !item.isSystemNotice &&
@@ -438,7 +488,7 @@ internal object WeChatOcrChatNavigator {
             for (idx in startIdxInAfter until afterSelf.size) {
                 val txt = afterSelf[idx].text.trim()
                 val nk = normalizeBubbleKey(txt)
-                if (nk.isNotEmpty()) {
+                if (nk.isNotEmpty() && !isLikelyWrappedSelfReplyEcho(txt, recentSelfReplies)) {
                     out.add(
                         InboundBubbleCandidate(
                             text = txt,

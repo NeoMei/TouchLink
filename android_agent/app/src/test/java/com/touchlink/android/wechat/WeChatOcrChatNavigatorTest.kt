@@ -369,4 +369,19 @@ class WeChatOcrChatNavigatorTest {
         val kind = WeChatOcrChatNavigator.classifyScreen(frame)
         assertTrue("Expected SubPage for 公众号 feed, got $kind", kind is WeChatOcrChatNavigator.PrimaryScreenKind.SubPage)
     }
+
+    @Test
+    fun wrappedSelfReplyEchoFilterMatchesOcrNoisyTailsWithoutDroppingCustomerMessages() {
+        val recentSelf = listOf(
+            "收到，这条也马上接上了～反应正常，您继续发，我接着测！",
+            "明白，您主要想测我的连续对话和上下文衔接能力。刚才几条我都收到了，目前能正常承接前面的内容。您继续发，我接着测～",
+        )
+        assertTrue(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("|常,您继续发,我接看测!", recentSelf))
+        assertTrue(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("|常,您继续发,我接按着测!", recentSelf))
+        assertTrue(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("|容。您继续发,我接着测~", recentSelf))
+        assertFalse(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("再接一条", recentSelf))
+        assertFalse(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("看一下你的反应速度", recentSelf))
+        assertFalse(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("测试一下 2", recentSelf))
+        assertFalse(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("就是想看看你的连续对话的能力", recentSelf))
+    }
 }
