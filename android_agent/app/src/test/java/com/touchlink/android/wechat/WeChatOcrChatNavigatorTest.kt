@@ -297,7 +297,9 @@ class WeChatOcrChatNavigatorTest {
         assertTrue(WeChatOcrChatNavigator.bubblesMatchFuzzy("快速遠消息回复测试 4", "快速消息回复测试 4"))
         assertTrue(WeChatOcrChatNavigator.bubblesMatchFuzzy("|快速連消息回复测试5", "快速消息回复测试 5"))
         assertTrue(WeChatOcrChatNavigator.bubblesMatchFuzzy("快遠消息回复测试 6", "快速消息回复测试 6"))
+        assertTrue(WeChatOcrChatNavigator.bubblesMatchFuzzy("回复測试 2", "回复测试 2"))
         assertFalse(WeChatOcrChatNavigator.bubblesMatchFuzzy("快速消息回复测试 1", "快速消息回复测试 2"))
+        assertFalse(WeChatOcrChatNavigator.bubblesMatchFuzzy("回复测试 1", "回复测试 2"))
         assertFalse(WeChatOcrChatNavigator.bubblesMatchFuzzy("快速消息回复测试 6", "快速消息回复测试 7"))
         assertFalse(WeChatOcrChatNavigator.bubblesMatchFuzzy("你好", "在吗"))
     }
