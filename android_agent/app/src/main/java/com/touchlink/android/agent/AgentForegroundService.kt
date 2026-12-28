@@ -3800,7 +3800,18 @@ class AgentForegroundService : Service() {
     private var autoDutyLoopJob: Job? = null
     private val autoDutyWakeChannel = Channel<Unit>(Channel.CONFLATED)
     private val pendingPrimaryNotifications = ConcurrentLinkedQueue<PendingNotificationWake>()
+    private val pendingOpenContactQueue = LinkedHashMap<String, com.touchlink.android.wechat.VerifiedContactSession>()
     private val lastCustomerTailAnchor = ConcurrentHashMap<String, String>()
+    @Volatile
+    private var lastObservedHomeTopUnread: Int? = null
+    @Volatile
+    private var lastHomeFoldCollapseAtMs: Long = 0L
+    @Volatile
+    private var lastHomeScrollTopAtMs: Long = 0L
+    @Volatile
+    private var lastHomeUnreadJumpAtMs: Long = 0L
+    @Volatile
+    private var homeUnreadJumpHopsRemaining: Int = 0
     private val lastSeenHomePreviewByContact = ConcurrentHashMap<String, String>()
     private val checkedServerTailPairByContact = ConcurrentHashMap<String, String>()
     private val lastSeenHomeRowTimeByContact = ConcurrentHashMap<String, String>()
@@ -4101,6 +4112,7 @@ class AgentForegroundService : Service() {
         autoDutyLoopJob = null
         showingPermissionGuidanceBanner = false
         pendingPrimaryNotifications.clear()
+        synchronized(pendingOpenContactQueue) { pendingOpenContactQueue.clear() }
         floatingBall.clearGuidanceAction()
     }
 
@@ -4303,10 +4315,9 @@ class AgentForegroundService : Service() {
             }
         }
 
-        // 3. Process any fresh primary u0 notification (posted OR removed after cross-client read!)
-        // for permanently verified Customer or Manager, supporting both direct title and bundled "昵称: 内容" text.
+        // 3. Process ALL fresh primary u0 notifications into a deduped FIFO queue so concurrent
+        // messages from multiple customers never overwrite/drop each other.
         val nowMs = System.currentTimeMillis()
-        var targetToOpen: com.touchlink.android.wechat.VerifiedContactSession? = null
         while (true) {
             val wake = pendingPrimaryNotifications.poll() ?: break
             if (nowMs - wake.receivedAtMs > 60_000L) continue
@@ -4318,9 +4329,26 @@ class AgentForegroundService : Service() {
             }
             if (matched != null) {
                 recentNotifTextByContact[matched.stableContactId] = bodyText to nowMs
-                targetToOpen = matched
+                synchronized(pendingOpenContactQueue) {
+                    pendingOpenContactQueue.putIfAbsent(matched.stableContactId, matched)
+                }
             }
         }
+        val targetToOpen: com.touchlink.android.wechat.VerifiedContactSession? =
+            if (!rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+                synchronized(pendingOpenContactQueue) {
+                    val it = pendingOpenContactQueue.entries.iterator()
+                    if (it.hasNext()) {
+                        val next = it.next().value
+                        it.remove()
+                        next
+                    } else {
+                        null
+                    }
+                }
+            } else {
+                null
+            }
         var autoEnteredFromPatrol = false
         if (targetToOpen != null && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
             if (soleMeta == null) {
@@ -4409,6 +4437,7 @@ class AgentForegroundService : Service() {
                 nowMs = System.currentTimeMillis(),
             )
             if (hit != null && !rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+                homeUnreadJumpHopsRemaining = 0
                 if (!hasReportedCleanSinceConnect.get()) {
                     pushHomeCleanIfApplicable(frame, true, true)
                 }
@@ -4448,6 +4477,52 @@ class AgentForegroundService : Service() {
                 }
             } else {
                 pushHomeCleanIfApplicable(frame, false, true)
+                val patrolNow = System.currentTimeMillis()
+                val topUnread = WeChatOcrChatNavigator.parseTopWeChatUnreadCount(frame.blocks)
+                val prevTopUnread = lastObservedHomeTopUnread
+                if (topUnread != null) {
+                    lastObservedHomeTopUnread = topUnread
+                    if (topUnread > 0 && prevTopUnread != null && topUnread > prevTopUnread) {
+                        homeUnreadJumpHopsRemaining = maxOf(homeUnreadJumpHopsRemaining, 4)
+                    } else if (topUnread == 0) {
+                        homeUnreadJumpHopsRemaining = 0
+                    }
+                }
+                if (!rpcDispatcher.isBusy() && !WeChatIsolationController.isPrepareFlowActive()) {
+                    val expandedFoldBounds = WeChatOcrChatNavigator.findExpandedPinnedFoldRow(frame.blocks)
+                    val atTopAnchor = WeChatOcrChatNavigator.hasHomeListTopAnchor(frame.blocks)
+                    when {
+                        // 1. If pinned chats are expanded and pushing active chats off-screen, collapse them.
+                        expandedFoldBounds != null && patrolNow - lastHomeFoldCollapseAtMs >= 12_000L -> {
+                            lastHomeFoldCollapseAtMs = patrolNow
+                            val foldY = ((expandedFoldBounds[1] + expandedFoldBounds[3]) / 2).coerceIn(500, 900)
+                            AgentRuntime.log("AUTO_DUTY", "检测到「折叠置顶聊天」已展开遮挡列表，自动收起 y=$foldY")
+                            svc.dispatchNormTap(500, foldY, durationMs = 75L)
+                            lastPrivateChatAutoOcrAtMs = 0L
+                        }
+                        // 2. When unread count increased and no visible row matched, double-tap bottom-left 微信(N)
+                        // to cycle WeChat natively to the next off-screen unread row (never opens unrelated chats).
+                        homeUnreadJumpHopsRemaining > 0 && patrolNow - lastHomeUnreadJumpAtMs >= 4_000L -> {
+                            homeUnreadJumpHopsRemaining--
+                            lastHomeUnreadJumpAtMs = patrolNow
+                            AgentRuntime.log("AUTO_DUTY", "顶部未读上涨且当前屏无匹配联系人，双击微信页签跳下一条未读(剩余=$homeUnreadJumpHopsRemaining)")
+                            svc.dispatchNormTap(125, 943, durationMs = 60L)
+                            delay(120L)
+                            svc.dispatchNormTap(125, 943, durationMs = 60L)
+                            lastPrivateChatAutoOcrAtMs = 0L
+                        }
+                        // 3. When idle (no jump burst active) and scrolled away from top while unread exists, pull back to top.
+                        !atTopAnchor && homeUnreadJumpHopsRemaining == 0 && (topUnread != null && topUnread > 0) &&
+                            patrolNow - lastHomeScrollTopAtMs >= 15_000L -> {
+                            lastHomeScrollTopAtMs = patrolNow
+                            AgentRuntime.log("AUTO_DUTY", "首页列表不在顶部且存在未读($topUnread)，自动下拉回到顶部")
+                            svc.dispatchNormSwipe(500, 260, 500, 840, durationMs = 220L)
+                            delay(280L)
+                            svc.dispatchNormSwipe(500, 260, 500, 840, durationMs = 220L)
+                            lastPrivateChatAutoOcrAtMs = 0L
+                        }
+                    }
+                }
                 return
             }
         }
