@@ -3812,6 +3812,16 @@ class AgentForegroundService : Service() {
     private var lastHomeUnreadJumpAtMs: Long = 0L
     @Volatile
     private var homeUnreadJumpHopsRemaining: Int = 0
+    @Volatile
+    private var notifRebindConsecutiveAttempts: Int = 0
+    @Volatile
+    private var notifUnboundAlertLogged: Boolean = false
+    @Volatile
+    private var lastAutoVerifyFlowId: String = ""
+    @Volatile
+    private var autoVerifyAttemptCount: Int = 0
+    @Volatile
+    private var autoVerifyLastAttemptAtMs: Long = 0L
     private val lastSeenHomePreviewByContact = ConcurrentHashMap<String, String>()
     private val checkedServerTailPairByContact = ConcurrentHashMap<String, String>()
     private val lastSeenHomeRowTimeByContact = ConcurrentHashMap<String, String>()
@@ -4151,7 +4161,15 @@ class AgentForegroundService : Service() {
             val nowMs = System.currentTimeMillis()
             if (listenerEnabled && nowMs - lastNotifRebindAttemptAtMs >= 30_000L) {
                 lastNotifRebindAttemptAtMs = nowMs
+                notifRebindConsecutiveAttempts++
                 WeChatNotificationListenerService.requestRebindIfEnabled(this)
+                if (notifRebindConsecutiveAttempts >= 2 && !notifUnboundAlertLogged) {
+                    notifUnboundAlertLogged = true
+                    AgentRuntime.log(
+                        "ISO",
+                        "[ALERT] 微信通知监听已授权但连续 $notifRebindConsecutiveAttempts 次重绑未恢复（ColorOS 16 重启后常见），后台通知唤醒暂不可用，请重切「通知读取权限」开关",
+                    )
+                }
             }
             showingPermissionGuidanceBanner = true
             floatingBall.updateGuidanceAction(
@@ -4161,9 +4179,9 @@ class AgentForegroundService : Service() {
                 onTap = { openSystemPermissionSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
             )
             val render = overlayCoordinator.onReceptionUpdate(
-                title = if (listenerEnabled) "通知监听正在重连" else "需开启通知读取权限",
+                title = if (listenerEnabled && notifRebindConsecutiveAttempts >= 2) "通知监听重连失败" else if (listenerEnabled) "通知监听正在重连" else "需开启通知读取权限",
                 subtitle = if (listenerEnabled) {
-                    "已授权但系统未绑定，正在自动重连；久未恢复可点「去开启」重开开关"
+                    "已授权但系统未绑定，后台通知将漏接；请点「去开启」重开开关"
                 } else {
                     "点「去开启」授权后可捕获后台新消息通知"
                 },
@@ -4172,18 +4190,24 @@ class AgentForegroundService : Service() {
                 isShow = true,
             )
             if (render != null) mainHandler.post { applyOverlayRenderState(render) }
-        } else if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
-            floatingBall.clearGuidanceAction()
-            if (showingPermissionGuidanceBanner) {
-                showingPermissionGuidanceBanner = false
-                val render = overlayCoordinator.onReceptionUpdate(
-                    title = "灵指 · 自动值守中",
-                    subtitle = "新来信与经理指令均自动识别处理",
-                    showBackfillActions = false,
-                    liveActive = true,
-                    isShow = true,
-                )
-                if (render != null) mainHandler.post { applyOverlayRenderState(render) }
+        } else {
+            if (WeChatNotificationListenerService.connected.value && (notifRebindConsecutiveAttempts > 0 || notifUnboundAlertLogged)) {
+                notifRebindConsecutiveAttempts = 0
+                notifUnboundAlertLogged = false
+            }
+            if (!WeChatIsolationController.engine.hasPendingContactVerification()) {
+                floatingBall.clearGuidanceAction()
+                if (showingPermissionGuidanceBanner) {
+                    showingPermissionGuidanceBanner = false
+                    val render = overlayCoordinator.onReceptionUpdate(
+                        title = "灵指 · 自动值守中",
+                        subtitle = "新来信与经理指令均自动识别处理",
+                        showBackfillActions = false,
+                        liveActive = true,
+                        isShow = true,
+                    )
+                    if (render != null) mainHandler.post { applyOverlayRenderState(render) }
+                }
             }
         }
 
@@ -4200,67 +4224,140 @@ class AgentForegroundService : Service() {
             return
         }
 
-        // 1. If a first-time contact verification flow is pending, auto-jump to WeChat & auto-complete OCR!
+        // 1. If a first-time contact verification flow is pending, auto-clear if already expired or
+        // already permanently verified under the current binding; otherwise auto-complete with a
+        // bounded retry cap so a stuck verification can never starve AUTO_DUTY patrol forever.
         if (WeChatIsolationController.engine.hasPendingContactVerification()) {
-            val flowId = WeChatIsolationController.engine.currentPendingVerificationFlowId()
-            val epoch = WeChatIsolationController.engine.currentContactVerificationEpoch()
-            val soleWeChat = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)
-            if (soleWeChat == null) {
-                if (flowId.isNotBlank() && lastAutoGuidedFlowId.getAndSet(flowId) != flowId) {
-                    WeChatOcrChatNavigator.launchPrimaryWeChatHome(this@AgentForegroundService)
+            val expiredRes = WeChatIsolationController.engine.expirePendingContactVerificationIfNeeded()
+            val pendingMeta = WeChatIsolationController.engine.currentPendingVerificationFlowMeta()
+            if (expiredRes != null || pendingMeta == null || pendingMeta.expired) {
+                lastAutoVerifyFlowId = ""
+                autoVerifyAttemptCount = 0
+                WeChatIsolationController.engine.cancelContactVerificationFlow()
+                floatingBall.clearGuidanceAction()
+                val render = overlayCoordinator.onReceptionUpdate(
+                    title = "灵指 · 自动值守中",
+                    subtitle = "新来信与经理指令均自动识别处理",
+                    showBackfillActions = false,
+                    liveActive = true,
+                    isShow = true,
+                )
+                if (render != null) mainHandler.post { applyOverlayRenderState(render) }
+                AgentRuntime.log("VFY", "待核验流程已过期，已自动清理并恢复正常巡检")
+            } else if (pendingMeta.expectedStableContactId.isNotBlank() &&
+                WeChatIsolationController.engine.isContactAlreadyPermanentlyVerified(
+                    pendingMeta.role,
+                    pendingMeta.expectedStableContactId,
+                )
+            ) {
+                lastAutoVerifyFlowId = ""
+                autoVerifyAttemptCount = 0
+                WeChatIsolationController.engine.cancelContactVerificationFlow()
+                floatingBall.clearGuidanceAction()
+                val render = overlayCoordinator.onReceptionUpdate(
+                    title = "灵指 · 自动值守中",
+                    subtitle = "新来信与经理指令均自动识别处理",
+                    showBackfillActions = false,
+                    liveActive = true,
+                    isShow = true,
+                )
+                if (render != null) mainHandler.post { applyOverlayRenderState(render) }
+                AgentRuntime.log(
+                    "VFY",
+                    "目标联系人已存在有效永久核验凭证，自动清理冗余待核验流程 role=${pendingMeta.role.wire} stable=${pendingMeta.expectedStableContactId}",
+                )
+            } else {
+                val flowId = pendingMeta.flowId
+                val epoch = WeChatIsolationController.engine.currentContactVerificationEpoch()
+                if (flowId != lastAutoVerifyFlowId) {
+                    lastAutoVerifyFlowId = flowId
+                    autoVerifyAttemptCount = 0
+                    autoVerifyLastAttemptAtMs = 0L
                 }
-                floatingBall.updateGuidanceAction(
-                    visible = true,
-                    label = "去微信",
-                    colorHex = "#2563EB",
-                    onTap = { WeChatOcrChatNavigator.launchPrimaryWeChatHome(this@AgentForegroundService) },
-                )
-                reportVerifyOverlay("请打开目标私聊窗口，打开后自动完成永久核验", "等待打开目标私聊")
-                return
-            }
-            floatingBall.updateGuidanceAction(
-                visible = true,
-                label = "立即核验",
-                colorHex = "#2563EB",
-                onTap = { runContactVerificationStep() },
-            )
-            if (WeChatOcrChatNavigator.canUseSilentWindowOcr(svc)) {
-                val frame = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(
-                    svc = svc,
-                    recheckMeId = true,
-                    requirePrimaryVerified = false,
-                    ocrTimeoutMs = 5_500L,
-                )
-                if (frame != null) {
-                    val winIn = com.touchlink.android.wechat.WindowObservationInput(
-                        pkg = WECHAT_PACKAGE,
-                        windowTitle = frame.windowTitle,
-                        windowId = frame.windowId,
-                        nodeCount = 0,
-                        nodes = emptyList(),
-                        visibleWindows = frame.visibleWindows,
-                        sampleGuardNowInsideLock = true,
+                if (autoVerifyAttemptCount >= 3) {
+                    WeChatIsolationController.engine.cancelContactVerificationFlow()
+                    lastAutoVerifyFlowId = ""
+                    autoVerifyAttemptCount = 0
+                    floatingBall.clearGuidanceAction()
+                    val render = overlayCoordinator.onReceptionUpdate(
+                        title = "灵指 · 自动值守中",
+                        subtitle = "自动核验已暂停，正常巡检已恢复",
+                        showBackfillActions = false,
+                        liveActive = true,
+                        isShow = true,
                     )
-                    var res = WeChatIsolationController.onOcrContactVerificationStep(
-                        ocrBlocks = frame.blocks,
-                        windowInput = winIn,
-                        explicitOneTimeUserConsent = true,
-                        expectedFlowId = flowId,
-                        expectedVerificationEpoch = epoch,
+                    if (render != null) mainHandler.post { applyOverlayRenderState(render) }
+                    AgentRuntime.log(
+                        "VFY",
+                        "[ALERT] 自动联系人核验连续失败 3 次已停止后台循环，避免阻塞正常巡检 role=${pendingMeta.role.wire}",
                     )
-                    if (!res.ok && res.step == "need_contact_profile" &&
-                        WeChatOcrChatNavigator.classifyScreen(frame) is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat
-                    ) {
-                        WeChatOcrChatNavigator.autoCompleteProfileStepFromPrivateChat(
-                            svc = svc,
-                            chatFrame = frame,
-                            expectedFlowId = flowId,
-                            expectedEpoch = epoch,
-                        )?.let { res = it }
+                } else {
+                    val soleWeChat = WeChatOcrChatNavigator.findSolePrimaryWeChatMeta(svc)
+                    if (soleWeChat == null) {
+                        if (flowId.isNotBlank() && lastAutoGuidedFlowId.getAndSet(flowId) != flowId) {
+                            WeChatOcrChatNavigator.launchPrimaryWeChatHome(this@AgentForegroundService)
+                        }
+                        floatingBall.updateGuidanceAction(
+                            visible = true,
+                            label = "去微信",
+                            colorHex = "#2563EB",
+                            onTap = { WeChatOcrChatNavigator.launchPrimaryWeChatHome(this@AgentForegroundService) },
+                        )
+                        reportVerifyOverlay("请打开目标私聊窗口，打开后自动完成永久核验", "等待打开目标私聊")
+                        return
                     }
+                    floatingBall.updateGuidanceAction(
+                        visible = true,
+                        label = "立即核验",
+                        colorHex = "#2563EB",
+                        onTap = { runContactVerificationStep() },
+                    )
+                    val verifyNowMs = System.currentTimeMillis()
+                    if (WeChatOcrChatNavigator.canUseSilentWindowOcr(svc) && verifyNowMs - autoVerifyLastAttemptAtMs >= 4_000L) {
+                        autoVerifyLastAttemptAtMs = verifyNowMs
+                        autoVerifyAttemptCount++
+                        val frame = WeChatOcrChatNavigator.captureSilentPrimaryWindowOcr(
+                            svc = svc,
+                            recheckMeId = true,
+                            requirePrimaryVerified = false,
+                            ocrTimeoutMs = 5_500L,
+                        )
+                        if (frame != null) {
+                            val winIn = com.touchlink.android.wechat.WindowObservationInput(
+                                pkg = WECHAT_PACKAGE,
+                                windowTitle = frame.windowTitle,
+                                windowId = frame.windowId,
+                                nodeCount = 0,
+                                nodes = emptyList(),
+                                visibleWindows = frame.visibleWindows,
+                                sampleGuardNowInsideLock = true,
+                            )
+                            var res = WeChatIsolationController.onOcrContactVerificationStep(
+                                ocrBlocks = frame.blocks,
+                                windowInput = winIn,
+                                explicitOneTimeUserConsent = true,
+                                expectedFlowId = flowId,
+                                expectedVerificationEpoch = epoch,
+                            )
+                            if (!res.ok && res.step == "need_contact_profile" &&
+                                WeChatOcrChatNavigator.classifyScreen(frame) is WeChatOcrChatNavigator.PrimaryScreenKind.PrivateChat
+                            ) {
+                                WeChatOcrChatNavigator.autoCompleteProfileStepFromPrivateChat(
+                                    svc = svc,
+                                    chatFrame = frame,
+                                    expectedFlowId = flowId,
+                                    expectedEpoch = epoch,
+                                )?.let { res = it }
+                            }
+                            if (res.ok) {
+                                lastAutoVerifyFlowId = ""
+                                autoVerifyAttemptCount = 0
+                            }
+                        }
+                    }
+                    return
                 }
             }
-            return
         }
 
         if (AgentRuntime.wsState.value != WsConnState.REGISTERED) {
@@ -4512,13 +4609,12 @@ class AgentForegroundService : Service() {
                             lastPrivateChatAutoOcrAtMs = 0L
                         }
                         // 3. When idle (no jump burst active) and scrolled away from top while unread exists, pull back to top.
+                        // Start below y=450 and do a single controlled swipe so WeChat's Mini Program drawer is never pulled open.
                         !atTopAnchor && homeUnreadJumpHopsRemaining == 0 && (topUnread != null && topUnread > 0) &&
                             patrolNow - lastHomeScrollTopAtMs >= 15_000L -> {
                             lastHomeScrollTopAtMs = patrolNow
                             AgentRuntime.log("AUTO_DUTY", "首页列表不在顶部且存在未读($topUnread)，自动下拉回到顶部")
-                            svc.dispatchNormSwipe(500, 260, 500, 840, durationMs = 220L)
-                            delay(280L)
-                            svc.dispatchNormSwipe(500, 260, 500, 840, durationMs = 220L)
+                            svc.dispatchNormSwipe(500, 450, 500, 860, durationMs = 240L)
                             lastPrivateChatAutoOcrAtMs = 0L
                         }
                     }
