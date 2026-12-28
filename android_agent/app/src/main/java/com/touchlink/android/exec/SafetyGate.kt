@@ -157,6 +157,14 @@ object SafetyGate {
         val currentPkg = snapshot?.pkg?.ifBlank { null } ?: ""
         val allBlocked = PASSWORD_MANAGER_PACKAGES + blockedPackages
 
+        // Validate a supplied grant before any early return, even if the new page has no target.
+        if (!approvalTreeHash.isNullOrBlank() &&
+            (approvalTreeHash == "*" || snapshot?.treeHash != approvalTreeHash)
+        ) {
+            return SafetyVerdict(false, "stale_approval", "审批期间界面已变化或缺少有效快照，请重新确认",
+                treeHash = snapshot?.treeHash.orEmpty())
+        }
+
         // 1. Check L1 app launch / URI targets even when no UI snapshot exists
         if (type == "open_app") {
             val targetPkg = action.optString("package", "").trim()
@@ -315,7 +323,7 @@ object SafetyGate {
     ): SafetyVerdict {
         val currHash = snapshot?.treeHash.orEmpty()
         if (!approvalTreeHash.isNullOrBlank()) {
-            if (approvalTreeHash == "*" || (currHash.isNotEmpty() && approvalTreeHash == currHash)) {
+            if (currHash.isNotEmpty() && approvalTreeHash == currHash) {
                 return SafetyVerdict(allowed = true, category = category, targetLabel = label, treeHash = currHash)
             }
             return SafetyVerdict(

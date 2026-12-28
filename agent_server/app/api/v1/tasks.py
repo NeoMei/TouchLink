@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -156,17 +156,30 @@ async def resume_task(
     if task.status != "human_intervention":
         raise HTTPException(status_code=409, detail=f"Task status is {task.status}, cannot resume")
     ctx_state = dict(task.context_state or {})
+    pending_hash = str(ctx_state.pop("_pending_safety_tree_hash", "") or "").strip()
+    pending_action = ctx_state.pop("_pending_safety_action", None)
+    ctx_state.pop("_approved_safety_tree_hash", None)
+    ctx_state.pop("_approved_safety_action", None)
     if approve_pending_action:
-        pending_hash = str(ctx_state.pop("_pending_safety_tree_hash", "") or "").strip()
-        ctx_state["_approved_safety_tree_hash"] = pending_hash or "*"
-    else:
-        ctx_state.pop("_pending_safety_tree_hash", None)
-        ctx_state.pop("_approved_safety_tree_hash", None)
-    task.context_state = ctx_state
-    task.status = "queued"
-    task.assigned_device_id = None
-    task.error_code = ""
-    task.error_message = ""
+        if (
+            not pending_hash or pending_hash == "*" or not isinstance(pending_action, dict)
+            or not pending_action.get("type") or not ctx_state.get("_preferred_device_id")
+        ):
+            raise HTTPException(status_code=409, detail="No pending action with a valid screen and device")
+        ctx_state["_approved_safety_tree_hash"] = pending_hash
+        ctx_state["_approved_safety_action"] = pending_action
+
+    # A concurrent resume must not put an already-dispatched approval back into the queue.
+    result = await session.execute(
+        update(Task)
+        .where(
+            Task.id == task_id, Task.tenant_id == tenant.id,
+            Task.status == "human_intervention", Task.step_count == task.step_count,
+        )
+        .values(context_state=ctx_state, status="queued", assigned_device_id=None, error_code="", error_message="")
+    )
+    if result.rowcount != 1:
+        raise HTTPException(status_code=409, detail="Task is no longer paused at this step")
     await session.commit()
     await request.app.state.dispatcher.dispatch_once()
     return _serialize_task(task)

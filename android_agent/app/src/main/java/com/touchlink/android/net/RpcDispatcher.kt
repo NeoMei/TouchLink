@@ -475,7 +475,10 @@ class RpcDispatcher(
 
         val actType = actionObj.optString("type", "unknown")
         if (actType.equals("read_list", ignoreCase = true)) {
-            return handleReadList(actionObj)
+            val listParams = JSONObject(actionObj.toString())
+            listParams.put("policy", params.optJSONObject("policy") ?: params)
+            if (params.has("return_observe")) listParams.put("return_observe", returnObserve)
+            return handleReadList(listParams)
         }
         AgentRuntime.setStatus("远程执行: $actType")
         onTaskUiUpdate("远程任务执行中", "动作: $actType", true)

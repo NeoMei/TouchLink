@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.callbacks.webhook import WebhookDispatcher
 from app.config import settings
 from app.core.protocol import ObservationEnvelope, RpcExecutionResult
-from app.core.safety_gate import redact_observation
+from app.core.safety_gate import blocked_action_from_rpc, mask_sensitive_otp_text, redact_observation
 from app.db.models import AppGroup, AppSkill, Device, Task, TaskBlueprint, TaskBounty, TaskStep, Tenant, utcnow
 from app.db.session import DatabaseManager
 from app.gateway.ws_hub import DeviceWsHub, RpcCallError
@@ -24,6 +24,31 @@ from app.scheduler.backend import LeaseBackend
 from app.services.digest_email import DigestEmailService
 
 logger = logging.getLogger("agent_server.dispatcher")
+
+
+def _device_stop_decision(
+    result: RpcExecutionResult, request: dict[str, Any], response: dict[str, Any],
+) -> HandlerDecision | None:
+    """Stop before planning another step, including for a failed element of a batch."""
+    if result.error_code == "SAFETY_GATE_BLOCKED":
+        return HandlerDecision(
+            kind="human_intervention",
+            reason=result.detail or "端侧安全门禁拦截高危操作，已暂停等待人工接管",
+            context_patch=blocked_action_from_rpc(request, response),
+        )
+    if result.error_code in {"TEXT_DROP_STOPPED", "TEXT_EDIT_UNVERIFIED"}:
+        reason = "输入框不支持拖放，已停止自动输入" if result.fallback_reason == "a11y_drop_unsupported" else (
+            "无法确认输入结果，已停止后续操作，请核对当前输入框"
+        )
+        return HandlerDecision(
+            kind="human_intervention",
+            reason=reason,
+            context_patch={
+                "_pending_safety_tree_hash": "", "_pending_safety_action": None,
+                "_approved_safety_tree_hash": "", "_approved_safety_action": None,
+            },
+        )
+    return None
 
 
 class TaskDispatcher:
@@ -460,6 +485,8 @@ class TaskDispatcher:
                     strict_dev_id = (task.input_payload or {}).get("strict_device_id") or (
                         task.assigned_device_id if group.handler_type == "wechat_cs_agent" else None
                     )
+                    if (task.context_state or {}).get("_approved_safety_tree_hash"):
+                        strict_dev_id = preferred_dev_id
                     device = await self._select_eligible_device(
                         session,
                         tenant,
@@ -605,7 +632,7 @@ class TaskDispatcher:
                 raise
 
             grace = settings.disconnect_grace_sec
-            if exc.code == -32010 and grace > 0:
+            if exc.code == -32010 and grace > 0 and not req_params.get("approval_tree_hash"):
                 logger.warning(
                     "Task %s lost connection to device %s; waiting up to %.1fs for reconnect",
                     task_id,
@@ -754,13 +781,13 @@ class TaskDispatcher:
                     mask_otp=bool(eff_policy.get("mask_otp", True)),
                 )
 
-                if parsed_res.error_code == "SAFETY_GATE_BLOCKED":
-                    next_decision = HandlerDecision(
-                        kind="human_intervention",
-                        reason=parsed_res.detail or "端侧安全门禁拦截高危操作，已暂停等待人工接管",
-                        context_patch={"_pending_safety_tree_hash": obs.tree_hash},
-                    )
-                else:
+                if parsed_res.items and eff_policy.get("mask_otp", True):
+                    for item in parsed_res.items:
+                        if isinstance(item.get("text"), str):
+                            item["text"] = mask_sensitive_otp_text(item["text"])[0]
+
+                next_decision = _device_stop_decision(parsed_res, req_params, raw_res)
+                if next_decision is None:
                     next_decision = await handler.on_observation(ctx, grp_cfg, obs, parsed_res)
                 if next_decision.context_patch:
                     ctx.context_state.update(next_decision.context_patch)

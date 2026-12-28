@@ -210,6 +210,33 @@ class SafetyDecision:
         }
 
 
+def pending_safety_action(action: dict[str, Any], category: str, tree_hash: str) -> dict[str, Any]:
+    # Only explicit human-confirmable decisions may become resumable. Never elevate a hard block.
+    if category not in {"payment", "destructive", "send_message"} or not action or not tree_hash or tree_hash == "*":
+        return {"_pending_safety_tree_hash": "", "_pending_safety_action": None}
+    return {"_pending_safety_tree_hash": tree_hash, "_pending_safety_action": action}
+
+
+def blocked_action_from_rpc(
+    request: dict[str, Any], response: dict[str, Any],
+) -> dict[str, Any]:
+    """Only trust the gate's own target and hash. A later observation may show a different screen."""
+    details = response.get("data") or {}
+    action = request.get("action") or {}
+    if request.get("steps") and response.get("steps"):
+        failed = response["steps"][-1]
+        idx = failed.get("index")
+        steps = request["steps"]
+        if isinstance(idx, int) and 0 <= idx < len(steps):
+            action = steps[idx].get("action", steps[idx])
+            details = failed.get("data") or {}
+    screen = details.get("tree_hash", "")
+    obs = response.get("observation")
+    if obs is not None and (obs.get("tree_hash") != screen or obs.get("screenshot_blocked")):
+        screen = ""
+    return pending_safety_action(action, details.get("category", ""), screen)
+
+
 def mask_sensitive_otp_text(text: str) -> tuple[str, bool]:
     if not text:
         return text, False
@@ -245,12 +272,19 @@ def redact_observation(obs: ObservationEnvelope, *, mask_otp: bool = True) -> Ob
             did_redact = True
         new_toasts.append(tm)
 
+    new_events = []
+    for event in obs.last_action_events:
+        masked, changed = mask_sensitive_otp_text(event)
+        did_redact |= changed
+        new_events.append(masked)
+
     if not did_redact:
         return obs
     return obs.model_copy(
         update={
             "nodes": new_nodes,
             "recent_toasts": new_toasts,
+            "last_action_events": new_events,
             "safety_redacted": True,
         }
     )
@@ -285,6 +319,9 @@ def evaluate_action_safety(
     all_blocked = set(PASSWORD_MANAGER_PACKAGES) | extra_blocked
     curr_pkg = (obs.pkg if obs else "").strip()
     curr_hash = (obs.tree_hash if obs else "").strip()
+
+    if approval_tree_hash and (approval_tree_hash == "*" or not curr_hash or approval_tree_hash != curr_hash):
+        return SafetyDecision(False, "stale_approval", "审批期间界面已变化或缺少有效快照，请重新确认", tree_hash=curr_hash)
 
     # 1. L1 App Launch & URI Guard
     if act_type == "open_app":
@@ -412,7 +449,7 @@ def _check_approval(
     approval_tree_hash: str | None,
 ) -> SafetyDecision:
     if approval_tree_hash:
-        if approval_tree_hash == "*" or (curr_hash and approval_tree_hash == curr_hash):
+        if curr_hash and approval_tree_hash == curr_hash:
             return SafetyDecision(allowed=True, category=category, target_label=label, tree_hash=curr_hash)
         return SafetyDecision(
             allowed=False,

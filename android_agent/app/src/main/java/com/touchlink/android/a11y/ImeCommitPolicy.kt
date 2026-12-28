@@ -90,3 +90,16 @@ internal object ImeCommitPolicy {
         return slice.leftOfCaret == expected && slice.rightOfCaret.isEmpty()
     }
 }
+
+internal fun isPasswordInputType(inputType: Int): Boolean {
+    val variation = inputType and android.text.InputType.TYPE_MASK_VARIATION
+    return when (inputType and android.text.InputType.TYPE_MASK_CLASS) {
+        android.text.InputType.TYPE_CLASS_TEXT -> variation in setOf(
+            android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            android.text.InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        )
+        android.text.InputType.TYPE_CLASS_NUMBER -> variation == android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        else -> false
+    }
+}

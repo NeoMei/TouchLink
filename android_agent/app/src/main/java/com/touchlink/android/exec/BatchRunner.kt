@@ -47,11 +47,17 @@ class BatchRunner(
             currentCoroutineContext().ensureActive()
             val stepObj = stepsArr.optJSONObject(i) ?: continue
             val actionObj = stepObj.optJSONObject("action") ?: stepObj
-            val stepPolicy = if (stepObj.has("policy")) {
+            val requestedPolicy = if (stepObj.has("policy")) {
                 ExecPolicy.fromJson(stepObj.optJSONObject("policy"))
             } else {
                 defaultPolicy
             }
+            // An approval can only travel in a one-action RPC. Per-step options cannot grant one.
+            val stepPolicy = requestedPolicy.copy(
+                approvalTreeHash = defaultPolicy.approvalTreeHash?.takeIf { stepsArr.length() == 1 },
+                blockedPackages = requestedPolicy.blockedPackages + defaultPolicy.blockedPackages,
+                safetyMode = maxOf(requestedPolicy.safetyMode, defaultPolicy.safetyMode),
+            )
             val onFail = stepObj.optString("on_fail", if (stopOnError) "abort" else "continue").lowercase()
             val waitAfterMs = stepObj.optLong("wait_after_ms", 0L).coerceIn(0L, 10_000L)
 
@@ -81,7 +87,9 @@ class BatchRunner(
             if (!res.ok) {
                 allOk = false
                 AgentRuntime.log("BAT", "Batch 第 ${i + 1} 步失败: ${res.errorCode ?: "ERROR"}")
-                if (ActionIsolationGuard.isBlockedResult(res) || onFail == "abort") break
+                if (res.errorCode == "SAFETY_GATE_BLOCKED" || res.errorCode == "TEXT_DROP_STOPPED" ||
+                    res.errorCode == "TEXT_EDIT_UNVERIFIED" || ActionIsolationGuard.isBlockedResult(res) || onFail == "abort"
+                ) break
             } else if (waitAfterMs > 0) {
                 delay(waitAfterMs)
             }

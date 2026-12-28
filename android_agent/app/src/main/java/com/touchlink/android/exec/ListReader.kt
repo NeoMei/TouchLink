@@ -17,10 +17,24 @@ import org.json.JSONObject
  * Accessibility trees with on-device Chinese OCR (`fuseOcr`), clusters row text while ignoring fixed
  * top headers and bottom navigation bars, deduplicates across pages, and stops early at end-of-list.
  */
-class ListReader(
-    private val router: HybridActionRouter,
-    private val observer: ObservationCollector,
+class ListReader internal constructor(
+    private val collectPage: suspend (Boolean) -> CollectedObservation,
+    private val scroll: suspend (JSONObject, ExecPolicy) -> ExecResult,
+    private val waitForSettle: suspend () -> Unit,
+    private val foregroundPackage: () -> String = { "" },
 ) {
+    constructor(router: HybridActionRouter, observer: ObservationCollector) : this(
+        collectPage = { ocr ->
+            observer.collectDetailed(includeTree = true, includeScreenshot = false, fuseOcr = ocr, maxNodes = 150)
+        },
+        scroll = { action, policy -> router.execute(action, policy) },
+        foregroundPackage = { AgentAccessibilityService.currentPackage.value },
+        waitForSettle = {
+            AgentAccessibilityService.instance?.waitForUiSettled(minWaitMs = 260L, quietMs = 280L, maxWaitMs = 1100L)
+                ?: delay(420L)
+        },
+    )
+
     companion object {
         /** Groups visible nodes on one page into logical row entries, skipping fixed header/footer bars. */
         fun extractRowsFromSnapshot(
@@ -62,7 +76,7 @@ class ListReader(
                 row.sortBy { it.bounds[0] }
                 val parts = ArrayList<String>(row.size)
                 for (n in row) {
-                    val t = n.text.ifBlank { n.desc }.trim()
+                    val t = SafetyGate.maskSensitiveOtpText(n.text.ifBlank { n.desc }.trim()).first
                     if (t.isNotEmpty() && parts.none { it.contains(t) || (t.contains(it) && kotlin.math.abs(it.length - t.length) <= 2) }) {
                         parts.add(t)
                     }
@@ -96,7 +110,7 @@ class ListReader(
         val t0 = System.currentTimeMillis()
         val direction = params.optString("direction", "down").lowercase()
         val maxScrolls = params.optInt("max_scrolls", 5).coerceIn(0, 15)
-        val maxItems = params.optInt("max_items", 80).coerceIn(5, 250)
+        val maxItems = params.optInt("max_items", 80).coerceIn(1, 250)
         val minY = params.optInt("min_y", 95).coerceIn(0, 450)
         val maxY = params.optInt("max_y", 905).coerceIn(550, 1000)
         val filterQuery = params.optString("query", "").trim()
@@ -107,66 +121,76 @@ class ListReader(
         val basePolicy = ExecPolicy.fromJson(params.optJSONObject("policy") ?: params).copy(
             verifyChange = false,
             safetyNet = false,
-            safetyMode = SafetyGate.Mode.OFF,
+            approvalTreeHash = null,
         )
 
         val collectedItems = JSONArray()
         val seenFingerprints = LinkedHashSet<String>()
         var pagesVisited = 0
         var stopReason = "max_scrolls_reached"
-        var lastTreeHash = ""
-        var lastVisualHash = ""
+        var startPackage = params.optString("expected_package").ifBlank { null }
+        fun stopForPackage(pkg: String): String? = when {
+            pkg in SafetyGate.PASSWORD_MANAGER_PACKAGES || pkg in basePolicy.blockedPackages -> "blocked_package"
+            startPackage != null && pkg.isNotBlank() && pkg != startPackage -> "package_changed"
+            else -> null
+        }
+        var lastRows = emptyList<String>()
+        val seenRows = hashSetOf<String>()
         var stagnantPages = 0
         var lastObsEnvelope: JSONObject? = null
 
         for (page in 0..maxScrolls) {
             currentCoroutineContext().ensureActive()
-            val detailed = observer.collectDetailed(
-                includeTree = true,
-                includeScreenshot = false,
-                fuseOcr = fuseOcr,
-                maxNodes = 150,
-            )
-            lastObsEnvelope = detailed.envelope
+            val foreground = foregroundPackage()
+            val beforeCapture = stopForPackage(foreground)
+            if (beforeCapture != null) {
+                stopReason = beforeCapture
+                break
+            }
+            if (startPackage == null) startPackage = foreground.ifBlank { null }
+            val detailed = collectPage(fuseOcr)
             val snap = detailed.snapshot
+            if (snap == null || snap.pkg.isBlank() || detailed.screenshotBlocked) {
+                stopReason = "observation_unavailable"
+                break
+            }
+            if (snap.windowCount > 1) {
+                stopReason = "window_changed"
+                break
+            }
+            val afterCapture = stopForPackage(snap.pkg)
+            if (afterCapture != null) {
+                stopReason = afterCapture
+                break
+            }
+            startPackage = snap.pkg
+            lastObsEnvelope = detailed.envelope
             pagesVisited = page + 1
 
-            var newOnThisPage = 0
-            if (snap != null) {
-                val rows = extractRowsFromSnapshot(snap, minY = minY, maxY = maxY, filterQuery = filterQuery)
-                for (row in rows) {
-                    val fp = normalizeFingerprint(row.optString("text", ""))
-                    if (fp.isNotEmpty() && seenFingerprints.add(fp)) {
-                        row.put("page", page + 1)
-                        collectedItems.put(row)
-                        newOnThisPage++
-                        if (collectedItems.length() >= maxItems) break
-                    }
-                }
+            // Measure progress on the unfiltered viewport. Matches can be many pages apart,
+            // and a changing toolbar or a static A11y hash says little about OCR rows.
+            val rows = extractRowsFromSnapshot(snap, minY, maxY)
+            val fingerprints = rows.map { normalizeFingerprint(it.getString("text")) }
+            val progress = seenRows.addAll(fingerprints)
+            for ((index, row) in rows.withIndex()) {
+                if (!row.getString("text").contains(filterQuery, ignoreCase = true)) continue
+                if (!seenFingerprints.add(fingerprints[index])) continue
+                collectedItems.put(row.put("page", page + 1))
+                if (collectedItems.length() >= maxItems) break
             }
-
             if (collectedItems.length() >= maxItems) {
                 stopReason = "max_items_reached"
                 break
             }
 
-            val currTreeHash = snap?.treeHash.orEmpty()
-            val currVisHash = detailed.envelope.optString("visual_hash", "")
             if (page > 0) {
-                val sameHash = (currTreeHash.isNotEmpty() && currTreeHash == lastTreeHash) &&
-                    (currVisHash.isEmpty() || currVisHash == lastVisualHash)
-                if (newOnThisPage == 0 || sameHash) {
-                    stagnantPages++
-                    if ((stagnantPages >= 1 && sameHash) || stagnantPages >= 2) {
-                        stopReason = "end_of_list"
-                        break
-                    }
-                } else {
-                    stagnantPages = 0
+                stagnantPages = if (progress) 0 else stagnantPages + 1
+                if ((fingerprints.isNotEmpty() && fingerprints == lastRows) || stagnantPages >= 2) {
+                    stopReason = "end_of_list"
+                    break
                 }
             }
-            lastTreeHash = currTreeHash
-            lastVisualHash = currVisHash
+            lastRows = fingerprints
 
             if (page == maxScrolls) {
                 stopReason = "max_scrolls_reached"
@@ -181,25 +205,31 @@ class ListReader(
                 .put("ms", 460)
             if (selector != null) scrollAct.put("selector", selector)
 
-            val scrollRes = router.execute(scrollAct, basePolicy)
+            val beforeScroll = stopForPackage(foregroundPackage())
+            if (beforeScroll != null) {
+                stopReason = beforeScroll
+                break
+            }
+            val scrollRes = scroll(scrollAct, basePolicy)
             if (!scrollRes.ok) {
                 stopReason = "scroll_failed"
                 break
             }
-            AgentAccessibilityService.instance?.waitForUiSettled(minWaitMs = 260L, quietMs = 280L, maxWaitMs = 1100L)
-                ?: delay(420L)
+            waitForSettle()
         }
 
         AgentRuntime.log("LST", "read_list 完成: ${collectedItems.length()} 条 ($pagesVisited 页, $stopReason)")
         return JSONObject().apply {
-            put("ok", true)
+            val ok = stopReason in setOf("end_of_list", "max_items_reached", "max_scrolls_reached")
+            put("ok", ok)
+            if (!ok) put("error_code", if (stopReason == "blocked_package") "SAFETY_GATE_BLOCKED" else "LIST_" + stopReason.uppercase())
             put("executor_actual", "list_reader")
             put("pages_visited", pagesVisited)
             put("item_count", collectedItems.length())
             put("stop_reason", stopReason)
             put("items", collectedItems)
             put("latency_ms", System.currentTimeMillis() - t0)
-            if (returnFinalObserve && lastObsEnvelope != null) {
+            if (ok && returnFinalObserve && lastObsEnvelope != null) {
                 put("observation", lastObsEnvelope)
             }
         }

@@ -2,6 +2,7 @@ package com.touchlink.android.exec
 
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
+import com.touchlink.android.a11y.DropOutcome
 import com.touchlink.android.a11y.NodeSelector
 import com.touchlink.android.a11y.UiNodeSummary
 import com.touchlink.android.a11y.UiTreeSnapshot
@@ -31,6 +32,16 @@ class HybridActionRouterIsolationTest {
     ) : A11yNodeHandle {
         var performActionCalls = 0
         var clickUpTreeCalls = 0
+        var readback = true
+        val dropped = mutableListOf<String>()
+        var dropOutcome = DropOutcome.UNSUPPORTED
+        var liveText = if (isShowingHintText) "" else text
+        override fun verifyLiveTextMatches(expectedText: String) = readback || liveText == expectedText
+        override suspend fun dropText(text: String, target: UiTreeSnapshot, guard: () -> Boolean): DropOutcome {
+            if (!guard()) return DropOutcome.CHANGED
+            dropped.add(text)
+            return dropOutcome
+        }
         var setTextCalls = 0
         val setTexts = mutableListOf<String>()
         var imeEnterCalls = 0
@@ -82,6 +93,15 @@ class HybridActionRouterIsolationTest {
         )
         var focusedEditable: FakeA11yNode? = null
 
+        var imeResult: Boolean? = false
+        val imeTexts = mutableListOf<String>()
+        override suspend fun commitTextViaInputMethod(text: String, clearFirst: Boolean, submit: Boolean): Boolean? {
+            imeTexts.add(text)
+            return imeResult
+        }
+        var lastPoints = emptyList<TouchPoint>()
+        var cached: UiTreeSnapshot? = null
+        override fun getCachedSnapshot(snapshotId: String?) = cached
         var tapCalls = 0
         var doubleTapCalls = 0
         var swipeCalls = 0
@@ -150,6 +170,7 @@ class HybridActionRouterIsolationTest {
         }
 
         override suspend fun dispatchNormTrajectory(points: List<TouchPoint>): Boolean {
+            lastPoints = points
             trajectoryCalls++
             return onDispatchTrajectory?.invoke() ?: true
         }
@@ -205,6 +226,7 @@ class HybridActionRouterIsolationTest {
         var maxPayload = 512
         var displayRotation = 0
         var hasA11y = false
+        var hardwareTextBlockReason: String? = null
         val sentCommands = ArrayList<String>()
         var clipWriteCount = 0
         var clipClearCount = 0
@@ -235,6 +257,8 @@ class HybridActionRouterIsolationTest {
         override fun getDisplayRotationDegrees(): Int = displayRotation
 
         override fun hasA11yService(): Boolean = hasA11y
+        override fun checkHardwareTextTarget(requireInputConnection: Boolean): String? =
+            if (hasA11y) hardwareTextBlockReason else null
 
         override suspend fun dispatchA11yNormTap(
             normX: Int,
@@ -247,13 +271,22 @@ class HybridActionRouterIsolationTest {
             return true
         }
 
-        override suspend fun setPrimaryClip(text: String): Boolean {
-            clipWriteCount++
-            return true
-        }
-
-        override suspend fun clearPrimaryClip() {
-            clipClearCount++
+        var canReadClipboard = true
+        override val pasteClipboard = object : PasteClipboard {
+            private var owner: String? = null
+            override suspend fun canCheckOwnership(): Boolean = canReadClipboard
+            override suspend fun writeIfEmpty(label: String, text: String): Boolean {
+                owner = label
+                clipWriteCount++
+                return true
+            }
+            override suspend fun owns(label: String) = owner == label
+            override suspend fun clearIfOwned(label: String) {
+                if (owner == label) {
+                    owner = null
+                    clipClearCount++
+                }
+            }
         }
     }
 
@@ -1390,5 +1423,207 @@ class HybridActionRouterIsolationTest {
         )
         assertFalse(rDenied.ok)
         assertEquals("WECHAT_OPEN_APP_FAILED", rDenied.errorCode)
+    }
+
+    private fun sandbox(): Harness = createHarness(verifyPrimary = false).apply {
+        livePkg = "test.shop"
+        liveWinTitle = "Catalog"
+        a11yBridge.pkg = livePkg
+        engine.onWindowObservation(WindowObservationInput(
+            pkg = livePkg, activity = liveWinTitle, windowId = liveWinId, nodeCount = 1,
+            nodes = listOf(node(1, "测试列表")), nowMs = nowMs,
+        ))
+    }
+
+    @Test
+    fun thirdPartyChineseEditorUsesOnlyOneSuccessfulTier() = runBlocking {
+        val value = "茉莉花茶🍵"
+        val edit = JSONObject().put("type", "set_text").put("text", value)
+        for (tier in listOf("set_text", "a11y_ime", "a11y_drop", "unverified", "password")) {
+            val h = sandbox()
+            val field = FakeA11yNode(isPassword = tier == "password").apply {
+                readback = tier == "set_text"
+                dropOutcome = DropOutcome.VERIFIED
+            }
+            h.a11yBridge.matchedNode = field
+            h.a11yBridge.imeResult = when (tier) {
+                "a11y_ime" -> true
+                "unverified" -> null
+                else -> false
+            }
+            val result = h.router.execute(edit, ExecPolicy(humanize = HumanizeMode.OFF))
+            assertEquals(tier, tier !in listOf("unverified", "password"), result.ok)
+            if (result.ok) assertTrue(result.detail.contains(tier))
+            assertEquals(if (tier == "password") emptyList() else listOf(value), field.setTexts)
+            assertEquals(if (tier in listOf("set_text", "password")) emptyList() else listOf(value), h.a11yBridge.imeTexts)
+            assertEquals(if (tier == "a11y_drop") listOf(value) else emptyList(), field.dropped)
+            assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+            assertTrue(field.recycled)
+        }
+        val h = sandbox()
+        h.a11yBridge.matchedSummary = null
+        h.a11yBridge.imeResult = true
+        val focused = h.router.execute(edit.put("x", 300).put("y", 250), ExecPolicy(jitterMinMs = 1, jitterMaxMs = 1))
+        assertTrue(focused.ok)
+        assertEquals(1, h.a11yBridge.tapCalls)
+        assertEquals(listOf(value), h.a11yBridge.imeTexts)
+        assertEquals(0, h.esp32Bridge.clipWriteCount)
+        assertTrue(AgentRuntime.logs.value.none { it.message.contains(value) })
+    }
+
+    @Test
+    fun unsupportedEditorStopsTheBatchWithoutPasteOrHardware() = runBlocking {
+        val h = sandbox()
+        val field = FakeA11yNode().apply { readback = false }
+        h.a11yBridge.matchedNode = field
+        val batch = BatchRunner(h.router, ObservationCollector(android.app.Application(), null))
+        val result = batch.executeBatch(JSONObject()
+            .put("stop_on_error", false).put("return_final_observe", false)
+            .put("policy", JSONObject().put("humanize", "off"))
+            .put("steps", JSONArray()
+                .put(JSONObject().put("type", "set_text").put("text", "冷泡茶").put("on_fail", "continue"))
+                .put(JSONObject().put("type", "wait").put("ms", 60))))
+        assertFalse(result.getBoolean("ok"))
+        assertEquals(1, result.getInt("executed_steps"))
+        assertEquals("TEXT_DROP_STOPPED", result.getString("error_code"))
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+        assertEquals(0, h.esp32Bridge.clipWriteCount)
+    }
+
+    @Test
+    fun thirdPartyUnsupportedDropCannotEraseOrRetry() = runBlocking {
+        val h = sandbox()
+        val editor = FakeA11yNode().apply {
+            readback = false
+            dropOutcome = DropOutcome.UNSUPPORTED
+        }
+        h.a11yBridge.matchedNode = editor
+        h.a11yBridge.imeResult = false
+        val edit = JSONObject().put("type", "set_text").put("text", "茶").put("clear_first", true)
+        val result = h.router.execute(edit, ExecPolicy(humanize = HumanizeMode.OFF))
+        assertFalse(result.ok)
+        assertEquals("a11y_drop_unsupported", result.fallbackReason)
+        assertEquals("TEXT_DROP_STOPPED", result.errorCode)
+        assertEquals(listOf("茶"), editor.dropped)
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+
+        h.esp32Bridge.canReadClipboard = false
+        val hardware = h.esp32Executor.execute(edit, humanize = HumanizeMode.OFF)
+        assertFalse(hardware.ok)
+        assertEquals("clipboard_unavailable", hardware.fallbackReason)
+        assertEquals(0, h.esp32Bridge.clipWriteCount)
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+    }
+
+    @Test
+    fun dropNeverClearsDraftSubmitsOrRetriesAnAmbiguousEdit() = runBlocking {
+        for (scenario in listOf("draft", "append", "partial", "submit", "ime_unknown")) {
+            val h = sandbox()
+            val original = if (scenario == "draft" || scenario == "append") "原文" else ""
+            val field = FakeA11yNode(text = original).apply {
+                readback = false
+                dropOutcome = DropOutcome.VERIFIED
+                if (scenario == "partial") liveText = "半"
+            }
+            h.a11yBridge.matchedNode = field
+            if (scenario == "ime_unknown") h.a11yBridge.imeResult = null
+            val edit = JSONObject().put("type", "set_text").put("text", "冷泡茶")
+                .put("submit", scenario == "submit").put("append", scenario == "append")
+                .put("clear_first", scenario != "append")
+            val result = h.router.execute(edit, ExecPolicy(humanize = HumanizeMode.OFF))
+            assertFalse(scenario, result.ok)
+            assertTrue(field.dropped.isEmpty())
+            assertEquals(listOf(if (scenario == "append") "原文冷泡茶" else "冷泡茶"), field.setTexts)
+            assertEquals(0, field.imeEnterCalls)
+            if (scenario == "partial") assertTrue(h.a11yBridge.imeTexts.isEmpty())
+            assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+            assertEquals(0, h.esp32Bridge.clipWriteCount)
+        }
+    }
+
+    @Test
+    fun failedPostconditionNeverReplaysSuccessfulDropThroughHardware() = runBlocking {
+        val h = sandbox()
+        val field = FakeA11yNode().apply { readback = false; dropOutcome = DropOutcome.VERIFIED }
+        h.a11yBridge.matchedNode = field
+        val policy = ExecPolicy(humanize = HumanizeMode.OFF, idempotent = true,
+            expect = JSONObject().put("type", "pkg_is").put("package", "absent").put("timeout_ms", 200))
+        val result = h.router.execute(JSONObject().put("type", "set_text").put("text", "tea"), policy)
+        assertTrue(result.ok)
+        assertEquals(false, result.expectMet)
+        assertEquals(listOf("tea"), field.dropped)
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+    }
+
+    @Test
+    fun uncertainDropIsTerminalEvenForStealthAndAscii() = runBlocking {
+        for (outcome in listOf(DropOutcome.CHANGED, DropOutcome.BUSY, DropOutcome.UNVERIFIED, DropOutcome.INTERRUPTED)) {
+            val h = sandbox()
+            val field = FakeA11yNode().apply { readback = false; dropOutcome = outcome }
+            h.a11yBridge.matchedNode = field
+            val result = h.router.execute(JSONObject().put("type", "set_text").put("text", "tea"),
+                ExecPolicy(humanize = HumanizeMode.STEALTH, jitterMinMs = 1, jitterMaxMs = 1))
+            assertFalse(result.ok)
+            assertEquals(outcome.reason, result.fallbackReason)
+            assertEquals("TEXT_DROP_STOPPED", result.errorCode)
+            assertEquals(listOf("tea"), field.dropped)
+            assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+        }
+    }
+
+    @Test
+    fun thirdPartyScrollBrakingDefaultsAndExplicitOptOut() = runBlocking {
+        val h = sandbox()
+        val act = JSONObject().put("type", "scroll_node")
+        h.esp32Bridge.maxPayload = 20 // also exercise the firmware swipe fallback
+        for (precise in listOf(true, false)) {
+            if (!precise) act.put("precise", false)
+            assertTrue(h.a11yExecutor.execute(act, HumanizeMode.NATURAL).ok)
+            val pressed = h.a11yBridge.lastPoints.filter { it.down }
+            assertEquals(precise, pressed.last().tMs - pressed[pressed.lastIndex - 1].tMs == 185L)
+            assertTrue(h.esp32Executor.execute(act, humanize = HumanizeMode.OFF).ok)
+            assertEquals(precise, JSONObject(h.esp32Bridge.sentCommands.last()).getBoolean("precise"))
+        }
+        h.esp32Bridge.maxPayload = 512
+        act.remove("precise")
+        assertTrue(h.esp32Executor.execute(act, humanize = HumanizeMode.OFF).ok)
+        val pts = JSONObject(h.esp32Bridge.sentCommands.last()).getJSONArray("pts")
+        assertEquals(185, pts.getJSONArray(pts.length() - 2).getInt(0))
+    }
+
+    @Test
+    fun thirdPartyGateChecksLivePageAndNeverPassesOneApprovalDownABurst() = runBlocking {
+        val h = sandbox()
+        val snap = UiTreeSnapshot(0, h.livePkg, "checkout", 1080, 2400, "A",
+            listOf(node(1, "立即支付", flags = listOf("clickable"))))
+        h.a11yBridge.cached = snap
+        h.a11yBridge.onCaptureUiTree = { snap.copy(treeHash = "B", nodes = emptyList()) }
+        val click = JSONObject("""{"type":"click_node","selector":{"node_id":1}}""")
+        val policy = ExecPolicy(humanize = HumanizeMode.OFF, approvalTreeHash = "A", safetyNet = false)
+        val denied = h.router.execute(click, policy)
+        assertEquals("SAFETY_GATE_BLOCKED", denied.errorCode)
+        assertEquals("stale_approval", denied.data?.getString("category"))
+        assertEquals(0, h.a11yBridge.totalDispatches())
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+
+        h.a11yBridge.onCaptureUiTree = { snap }
+        val burst = JSONObject().put("burst", true).put("return_final_observe", false).put("stop_on_error", false)
+            .put("policy", JSONObject().put("approval_tree_hash", "A"))
+            .put("steps", JSONArray().put(click).put(click))
+        val runner = BatchRunner(h.router, ObservationCollector(android.app.Application(), null))
+        val result = runner.executeBatch(burst)
+        assertEquals("SAFETY_GATE_BLOCKED", result.getString("error_code"))
+        assertEquals(1, result.getInt("executed_steps"))
+        assertEquals(0, h.a11yBridge.totalDispatches())
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
+
+        val target = FakeA11yNode()
+        h.a11yBridge.matchedNode = target
+        h.a11yBridge.matchedSummary = snap.nodes.single()
+        h.a11yBridge.onDispatchTap = { false }
+        assertFalse(h.router.execute(click, policy).ok)
+        assertEquals(1, h.a11yBridge.tapCalls)
+        assertEquals(0, target.clickUpTreeCalls)
+        assertTrue(h.esp32Bridge.sentCommands.isEmpty())
     }
 }
