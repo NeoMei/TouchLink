@@ -449,4 +449,22 @@ class WeChatPermanentVerificationTest {
         assertFalse("Matching persisted vault must not reset verification", applyOut.verificationReset)
         assertNotNull(engine.findPermanentVerifiedContact(ContactVerificationRole.CUSTOMER, "quukk2026", 90_000_000L))
     }
+
+    @Test
+    fun isContactAlreadyPermanentlyVerifiedMatchesExactValidReceiptOnly() {
+        val engine = WeChatIsolationController.engine
+        verifyOcrTarget(
+            engine = engine,
+            role = ContactVerificationRole.CUSTOMER,
+            displayTitle = "酷客",
+            stableContactId = "quukk2026",
+            serverId = "ctv_exact_match_1",
+            windowId = 101,
+            nowMs = 20_000L,
+        )
+        assertTrue(engine.isContactAlreadyPermanentlyVerified(ContactVerificationRole.CUSTOMER, "quukk2026", 25_000L))
+        assertFalse(engine.isContactAlreadyPermanentlyVerified(ContactVerificationRole.MANAGER, "quukk2026", 25_000L))
+        assertFalse(engine.isContactAlreadyPermanentlyVerified(ContactVerificationRole.CUSTOMER, "other_id", 25_000L))
+        assertFalse(engine.isContactAlreadyPermanentlyVerified(ContactVerificationRole.CUSTOMER, "", 25_000L))
+    }
 }

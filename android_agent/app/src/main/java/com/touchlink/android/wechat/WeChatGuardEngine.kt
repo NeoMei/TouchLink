@@ -8819,6 +8819,31 @@ class WeChatGuardEngine(
         }
     }
 
+    fun isContactAlreadyPermanentlyVerified(
+        role: ContactVerificationRole,
+        expectedStableContactId: String,
+        nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
+    ): Boolean = synchronized(lock) {
+        val sid = expectedStableContactId.trim()
+        if (sid.isEmpty()) return@synchronized false
+        val resolvedNow = resolveWallNow(nowMs)
+        val boundId = config.boundWechatId.trim()
+        val cfgSnap = config.toBindingSnapshot()
+        if (boundId.isBlank() || inAppAccountSwitched ||
+            permanentPrimaryWechatId != boundId || !permanentBindingSnapshot.matches(cfgSnap)
+        ) {
+            return@synchronized false
+        }
+        permanentContactsByKey.values.any { cand ->
+            cand.role == role &&
+                cand.stableContactId == sid &&
+                cand.serverVerificationId.isNotBlank() &&
+                cand.primaryWechatId == boundId &&
+                cand.matchesBindingSnapshot(cfgSnap) &&
+                !cand.isServerReceiptExpired(resolvedNow)
+        }
+    }
+
     fun findUniquePermanentContactByDisplayTitle(
         displayTitle: String,
         nowMs: Long = AUTO_LOCK_WALL_CLOCK_MS,
