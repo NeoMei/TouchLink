@@ -276,7 +276,7 @@ object Humanizer {
         }
 
         if (preciseEndStop) {
-            // 185ms stationary dwell at destination exceeds Android VelocityTracker's 100ms fling horizon -> zero inertia!
+            // Mark the end hold. Each transport must deliver it to the destination's velocity tracker.
             val last = pts.last()
             pts.add(TouchPoint(last.tMs + 185L, last.x, last.y, down = true))
         }

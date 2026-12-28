@@ -31,8 +31,8 @@ class WeChatEsp32PinyinDraftControllerTest {
         override fun getDisplayRotationDegrees(): Int = 0
         override fun hasA11yService(): Boolean = true
         override suspend fun dispatchA11yNormTap(normX: Int, normY: Int, durationMs: Long, slipPxX: Float, slipPxY: Float): Boolean = true
-        override suspend fun setPrimaryClip(text: String): Boolean = false
-        override suspend fun clearPrimaryClip() {}
+        override val pasteClipboard: com.touchlink.android.exec.PasteClipboard
+            get() = error("Pinyin draft must not access the clipboard")
     }
 
     private class FakeDraftEnvironment(

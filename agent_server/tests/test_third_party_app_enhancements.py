@@ -190,7 +190,8 @@ def test_deterministic_safety_gate_and_otp_redaction():
 
 
 @pytest.mark.asyncio
-async def test_ocr_fast_path_dynamic_app_guides_safety_gate_and_mcp_read_list(live_server_enh, monkeypatch):
+@pytest.mark.parametrize("screen_changed", [False, True])
+async def test_ocr_fast_path_dynamic_app_guides_safety_gate_and_mcp_read_list(live_server_enh, monkeypatch, screen_changed):
     """
     End-to-end verification of:
     1. On-device Chinese OCR (<ocr> nodes) fast-path without wasted VLM round-trip
@@ -289,12 +290,15 @@ async def test_ocr_fast_path_dynamic_app_guides_safety_gate_and_mcp_read_list(li
         dev = (await client.post("/api/v1/devices/provision", headers=admin_hdr, json={"device_id": "enh-dev-01"})).json()
 
         exec_calls = 0
+        resume_hash = "hash_mt_pay"
 
         async def mock_phone(method: str, params: dict[str, Any]):
             nonlocal exec_calls
             if method == "env.reset":
                 return {"ok": True}
             if method == "action.read_list":
+                if params.get("max_scrolls") == 0:
+                    return {"ok": True, "pages_visited": 1, "items": [{"text": "验证码 123456"}]}
                 return {
                     "ok": True,
                     "executor_actual": "list_reader",
@@ -331,7 +335,7 @@ async def test_ocr_fast_path_dynamic_app_guides_safety_gate_and_mcp_read_list(li
                         "snapshot_id": "snap_mt_pay_1",
                         "pkg": "com.sankuai.meituan",
                         "activity": "CashierActivity",
-                        "tree_hash": "hash_mt_pay",
+                        "tree_hash": resume_hash,
                         "node_count": 4,
                         "nodes": [
                             {"id": 1, "cls": "TextView", "text": "双人套餐订单", "bounds": [80, 180, 620, 240], "flags": []},
@@ -418,6 +422,15 @@ async def test_ocr_fast_path_dynamic_app_guides_safety_gate_and_mcp_read_list(li
             assert parsed_list["item_count"] == 3
             assert parsed_list["stop_reason"] == "end_of_list"
 
+            single_page = (await client.post(
+                "/mcp", headers=hdr,
+                json={"jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                      "params": {"name": "mobile_read_list", "arguments": {"max_scrolls": 0}}},
+            )).json()["result"]
+            page_json = json.loads(single_page["content"][0]["text"])
+            assert page_json["pages_visited"] == 1
+            assert page_json["items"][0]["text"] == "验证码 ••••••"
+
             mcp_blocked = (
                 await client.post(
                     "/mcp",
@@ -450,12 +463,181 @@ async def test_ocr_fast_path_dynamic_app_guides_safety_gate_and_mcp_read_list(li
             assert paused["context_state"]["_pending_safety_tree_hash"] == "hash_mt_pay"
             assert vlm_calls == 0
 
-            resumed = await client.post(f"/api/v1/tasks/{task_id}/resume?approve_pending_action=true", headers=hdr)
-            assert resumed.status_code == 200
+            url = f"/api/v1/tasks/{task_id}/resume?approve_pending_action=true"
+            if screen_changed:
+                resume_hash = "new_screen"
+                assert (await client.post(url, headers=hdr)).status_code == 200
+            else:
+                responses = await asyncio.gather(client.post(url, headers=hdr), client.post(url, headers=hdr))
+                assert sorted(r.status_code for r in responses) == [200, 409]
 
             finished = await _wait_task(client, hdr, task_id)
+            if screen_changed:
+                assert finished["status"] == "human_intervention"
+                assert not finished["context_state"].get("_approved_safety_tree_hash")
+                assert "失效" in finished["error_message"] and exec_calls == 1
+                assert (await client.post(url, headers=hdr)).status_code == 409
+                return
             assert finished["status"] == "succeeded"
             assert finished["output_result"]["order_status"] == "paid_after_human_approval"
+            assert exec_calls == 2
+            assert not finished["context_state"].get("_approved_safety_tree_hash")
+            assert not finished["context_state"].get("_approved_safety_action")
+            again = await client.post(f"/api/v1/tasks/{task_id}/resume?approve_pending_action=true", headers=hdr)
+            assert again.status_code == 409
         finally:
             await ws.close()
             await ws_task
+
+
+@pytest.mark.parametrize("mismatch", ["screen", "empty", "device", "action", "wildcard", "repeat"])
+async def test_one_approved_action_only(mismatch):
+    from unittest.mock import AsyncMock
+
+    from app.core.protocol import RpcExecutionResult
+    from app.handlers.agentic_brain import AgenticMobileHandler
+    from app.handlers.base import AppGroupConfig, TaskRuntimeContext
+
+    action = {"type": "click_node", "selector": {"node_id": 1}}
+    obs = ObservationEnvelope(
+        pkg="test.shop", tree_hash="screen1", node_count=5,
+        nodes=[UiNode(id=n, text="立即支付" if n <= 2 else "菜单", flags=["clickable"]) for n in range(1, 6)],
+    )
+    model = AsyncMock()
+    model.is_configured = True
+    model.complete_text.return_value = json.dumps({"decision": "batch", "batch_actions": [action, action]})
+    group = AppGroupConfig("test", "test", [], {"observe_mode": "ui_tree_first"}, "agentic_mobile", {})
+    ctx = TaskRuntimeContext("t", "u", "test", {}, device_id="sandbox")
+    handler = AgenticMobileHandler(model)
+    step = RpcExecutionResult(ok=True)
+    paused = await handler.on_observation(ctx, group, obs, step)
+    assert paused.kind == "human_intervention"
+    assert paused.context_patch["_pending_safety_action"] == action
+    ctx.context_state.update(
+        _preferred_device_id="sandbox",
+        _approved_safety_action=action,
+        _approved_safety_tree_hash="*" if mismatch == "wildcard" else "screen1",
+    )
+    if mismatch in ("screen", "empty"):
+        obs.tree_hash = "screen2" if mismatch == "screen" else ""
+        obs.nodes = []
+    if mismatch == "device":
+        ctx.device_id = "other"
+    if mismatch == "action":
+        model.complete_text.return_value = json.dumps(
+            {"decision": "exec", "action": {"type": "click_node", "selector": {"node_id": 2}}}
+        )
+    result = await handler.on_observation(ctx, group, obs, step)
+    assert not result.context_patch["_approved_safety_tree_hash"]
+    assert not result.context_patch["_approved_safety_action"]
+    if mismatch == "repeat":
+        assert result.kind == "exec" and result.directive["action"] == action
+        assert result.directive["approval_tree_hash"] == "screen1"
+        assert result.directive["idempotent"] is False and result.directive["fallback"] == "none"
+        ctx.context_state.update(result.context_patch)
+        result = await handler.on_observation(ctx, group, obs, step)
+    assert result.kind == "human_intervention"
+    assert not result.directive
+
+
+async def test_disconnect_never_reissues_approved_action():
+    from unittest.mock import AsyncMock
+
+    from app.gateway.ws_hub import RpcCallError
+    from app.scheduler.dispatcher import TaskDispatcher
+
+    hub = AsyncMock()
+    hub.call_rpc.side_effect = RpcCallError("offline", -32010)
+    dispatcher = TaskDispatcher(None, hub, None, None, None, None)
+    with pytest.raises(RpcCallError):
+        await dispatcher._call_rpc_with_grace("sandbox", "t", "action.exec", {"approval_tree_hash": "h"}, 1.0)
+    hub.call_rpc.assert_awaited_once()
+    hub.wait_for_reconnect.assert_not_awaited()
+
+
+def test_event_redaction_and_approval_without_a_matching_tree():
+    obs = ObservationEnvelope(tree_hash="A", last_action_events=["TOAST:验证码 123456", "VIEW_CLICKED:菜单"])
+    assert redact_observation(obs).last_action_events == ["TOAST:验证码 ••••••", "VIEW_CLICKED:菜单"]
+    for approval in ("*", "B"):
+        assert not evaluate_action_safety({"type": "click_node"}, obs, approval_tree_hash=approval).allowed
+
+
+@pytest.mark.parametrize("case", ["single", "batch", "other_tenant", "different_action", "changed", "hard_block"])
+async def test_mcp_approval_consumed_once_for_the_blocked_device_action(case):
+    from unittest.mock import AsyncMock, Mock
+
+    from app.api.v1.mcp import _call_guarded_action
+    from app.gateway.ws_hub import DeviceSession
+
+    hub = Mock()
+    hub.get_session.return_value = DeviceSession("offline-test", Mock())
+    action = {"type": "click_node", "selector": {"node_id": 1}}
+    details = {"tree_hash": "H", "category": "password_manager" if case == "hard_block" else "payment"}
+    blocked = {
+        "ok": False, "error_code": "SAFETY_GATE_BLOCKED",
+        "observation": {"tree_hash": "B" if case == "changed" else "H"},
+        "data": details,
+    }
+    method = "action.exec"
+    first = {"action": action}
+    if case == "batch":
+        method = "action.batch"
+        first = {"steps": [{"type": "wait"}, {"action": action}]}
+        blocked["steps"] = [{"index": 1, "data": blocked.pop("data")}]
+    hub.call_rpc = AsyncMock(side_effect=[blocked, {"ok": True}])
+    await _call_guarded_action(hub, "offline-test", "t", method, first, 1)
+    approved = {"action": action, "approval_tree_hash": "H"}
+    if case == "different_action":
+        approved["action"] = {"type": "click_node", "selector": {"node_id": 2}}
+    tenant = "other" if case == "other_tenant" else "t"
+    result = await _call_guarded_action(hub, "offline-test", tenant, "action.exec", approved, 1)
+    assert result["ok"] == (case in {"single", "batch"})
+    repeated = await _call_guarded_action(hub, "offline-test", "t", "action.exec", approved, 1)
+    assert not repeated["ok"]
+    assert hub.call_rpc.await_count == (2 if result["ok"] else 1)
+
+
+@pytest.mark.parametrize("pending", ["", "*", None])
+async def test_resume_with_no_screen_bound_action_stays_paused(pending):
+    from unittest.mock import AsyncMock, Mock
+
+    from fastapi import HTTPException
+
+    from app.api.v1.tasks import resume_task
+
+    session = AsyncMock()
+    tenant = Mock(id="t")
+    session.get.return_value = Mock(
+        status="human_intervention", tenant_id="t",
+        context_state={"_pending_safety_tree_hash": pending, "_preferred_device_id": "sandbox",
+                       "_pending_safety_action": {"type": "click_node"}},
+    )
+    with pytest.raises(HTTPException) as failure:
+        await resume_task("sim", Mock(), True, tenant, session)
+    assert failure.value.status_code == 409
+    session.commit.assert_not_awaited()
+
+
+@pytest.mark.parametrize("code,reason", [
+    ("TEXT_DROP_STOPPED", "a11y_drop_unsupported"),
+    ("TEXT_DROP_STOPPED", "a11y_drop_unverified"),
+    ("TEXT_EDIT_UNVERIFIED", "a11y_edit_unverified"),
+])
+@pytest.mark.parametrize("batch", [False, True])
+def test_unverified_text_stops_without_approval_or_retry(code, reason, batch):
+    from app.core.protocol import RpcExecutionResult
+    from app.scheduler.dispatcher import _device_stop_decision
+
+    edit = {"type": "set_text", "text": "夏日冷泡"}
+    request = {"steps": [edit, {"type": "wait"}]} if batch else {"action": edit}
+    response = {"ok": False, "error_code": code, "fallback_reason": reason}
+    if batch:
+        response["steps"] = [dict(response, index=0)]
+    result = RpcExecutionResult.model_validate(response)
+    decision = _device_stop_decision(result, request, response)
+    assert decision.kind == "human_intervention"
+    assert all(not value for value in decision.context_patch.values())
+    assert decision.context_patch["_pending_safety_action"] is None
+    assert decision.context_patch["_approved_safety_action"] is None
+    assert "夏日冷泡" not in decision.reason
+    assert _device_stop_decision(RpcExecutionResult(ok=True), request, {"ok": True}) is None

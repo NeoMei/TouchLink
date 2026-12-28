@@ -1,18 +1,10 @@
 package com.touchlink.android.exec
 
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
 import android.content.Context
-import android.os.Build
-import android.os.PersistableBundle
 import com.touchlink.android.a11y.AgentAccessibilityService
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.model.BleConnState
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -25,9 +17,9 @@ internal interface Esp32Bridge {
     fun sendEmergencyStopWithRetry()
     fun getDisplayRotationDegrees(): Int
     fun hasA11yService(): Boolean
+    fun checkHardwareTextTarget(requireInputConnection: Boolean): String? = null
     suspend fun dispatchA11yNormTap(normX: Int, normY: Int, durationMs: Long, slipPxX: Float, slipPxY: Float): Boolean
-    suspend fun setPrimaryClip(text: String): Boolean
-    suspend fun clearPrimaryClip()
+    val pasteClipboard: PasteClipboard
 }
 
 private class DefaultEsp32Bridge(private val context: Context) : Esp32Bridge {
@@ -53,6 +45,9 @@ private class DefaultEsp32Bridge(private val context: Context) : Esp32Bridge {
 
     override fun hasA11yService(): Boolean = AgentAccessibilityService.instance != null
 
+    override fun checkHardwareTextTarget(requireInputConnection: Boolean): String? =
+        AgentAccessibilityService.instance?.checkHardwareTextTarget(requireInputConnection)
+
     override suspend fun dispatchA11yNormTap(
         normX: Int,
         normY: Int,
@@ -61,41 +56,7 @@ private class DefaultEsp32Bridge(private val context: Context) : Esp32Bridge {
         slipPxY: Float,
     ): Boolean = AgentAccessibilityService.instance?.dispatchNormTap(normX, normY, durationMs, slipPxX, slipPxY) ?: false
 
-    override suspend fun setPrimaryClip(text: String): Boolean {
-        return try {
-            withContext(Dispatchers.Main) {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                val clip = ClipData.newPlainText("touchlink", text)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    clip.description.extras = PersistableBundle().apply {
-                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                    }
-                }
-                cm.setPrimaryClip(clip)
-            }
-            true
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    override suspend fun clearPrimaryClip() {
-        try {
-            withContext(Dispatchers.Main) {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    cm.clearPrimaryClip()
-                } else {
-                    cm.setPrimaryClip(ClipData.newPlainText("touchlink", ""))
-                }
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (_: Throwable) {
-        }
-    }
+    override val pasteClipboard by lazy { AndroidPasteClipboard(context) }
 }
 
 class Esp32Executor internal constructor(
@@ -226,7 +187,7 @@ class Esp32Executor internal constructor(
                 }
                 val defaultMs = if (type == "drag") 650L else 380L
                 val reqMs = action.optLong("ms", defaultMs)
-                val precise = action.optBoolean("precise", false)
+                val precise = action.optBoolean("precise", type == "scroll_node")
 
                 val pts = Humanizer.synthesizeSwipeTrajectory(
                     rx1, ry1, rx2, ry2, reqMs, humanize, segments = 8, preciseEndStop = precise,
@@ -343,9 +304,40 @@ class Esp32Executor internal constructor(
                 val clearFirst = action.optBoolean("clear_first", false)
                 val submit = action.optBoolean("submit", false)
                 val isPureAscii = text.all { it.code in 32..126 }
+                val wantsDirectType = isPureAscii && text.length <= 48 &&
+                    (action.optBoolean("direct_type", false) || humanize == HumanizeMode.STEALTH)
 
+                fun checkTarget(requireConn: Boolean): ExecResult? {
+                    val blockReason = bridge.checkHardwareTextTarget(requireConn) ?: return null
+                    return ExecResult(
+                        ok = false,
+                        executorActual = "esp32",
+                        fallbackReason = blockReason,
+                        errorCode = if (blockReason == "window_context_changed") "WINDOW_CONTEXT_CHANGED" else "TEXT_EDIT_UNVERIFIED",
+                        detail = "Hardware text blocked before keystroke ($blockReason)",
+                        latencyMs = System.currentTimeMillis() - t0,
+                    )
+                }
+
+                // Refuse password, occluded, switched-window, or restricted no-connection editors before any clear/keystroke.
+                checkTarget(wantsDirectType)?.let { return it }
+
+                // Do not erase the editor if the only input route cannot safely use the clipboard or direct HID typing.
+                val canClipboard = bridge.pasteClipboard.canCheckOwnership()
+                if (!wantsDirectType && !canClipboard) {
+                    val canAsciiFallback = isPureAscii && text.length <= 64 &&
+                        bridge.checkHardwareTextTarget(requireInputConnection = true) == null
+                    if (!canAsciiFallback) {
+                        val fallbackTargetErr = if (isPureAscii && text.length <= 64) {
+                            checkTarget(true)
+                        } else null
+                        return fallbackTargetErr ?: ExecResult(false, "esp32", fallbackReason = "clipboard_unavailable",
+                            detail = "Clipboard ownership unavailable", latencyMs = System.currentTimeMillis() - t0)
+                    }
+                }
                 if (clearFirst) {
                     verifyGuard()?.let { return it }
+                    checkTarget(wantsDirectType)?.let { return it }
                     bridge.sendCommandAndWait(JSONObject().put("cmd", "key").put("mod", 1).put("code", 4).toString())
                     delay(Humanizer.keyCadenceDelayMs(humanize))
                     verifyGuard()?.let { return it }
@@ -354,33 +346,28 @@ class Esp32Executor internal constructor(
                     verifyGuard()?.let { return it }
                 }
 
-                val ack: String? = if (isPureAscii && text.length <= 48 && (action.optBoolean("direct_type", false) || humanize == HumanizeMode.STEALTH)) {
+                val ack: String? = if (wantsDirectType) {
                     verifyGuard()?.let { return it }
+                    checkTarget(true)?.let { return it }
                     bridge.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
                 } else {
                     verifyGuard()?.let { return it }
-                    val clipOk = bridge.setPrimaryClip(text)
-                    if (clipOk) {
-                        delay(Humanizer.keyCadenceDelayMs(humanize))
-                        val blockedBeforePaste = verifyGuard()
-                        if (blockedBeforePaste != null) {
-                            bridge.clearPrimaryClip()
-                            return blockedBeforePaste
-                        }
-                        val pasteCmd = JSONObject().put("cmd", "key").put("mod", 1).put("code", 25).toString()
-                        val pasteAck = bridge.sendCommandAndWait(pasteCmd)
-                        delay(80L)
-                        bridge.clearPrimaryClip()
-                        pasteAck
-                    } else if (isPureAscii && text.length <= 64) {
+                    var attempted = false
+                    val pasteAck = bridge.pasteClipboard.withTemporaryText(text, Humanizer.keyCadenceDelayMs(humanize)) {
                         verifyGuard()?.let { return it }
-                        bridge.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
-                    } else {
-                        null
+                        checkTarget(false)?.let { return it }
+                        attempted = true
+                        val pasteCmd = JSONObject().put("cmd", "key").put("mod", 1).put("code", 25).toString()
+                        bridge.sendCommandAndWait(pasteCmd)
                     }
+                    if (!attempted && isPureAscii && text.length <= 64) {
+                        verifyGuard()?.let { return it }
+                        checkTarget(true)?.let { return it }
+                        bridge.sendCommandAndWait(JSONObject().put("cmd", "text").put("s", text).toString(), timeoutMs = 6000L)
+                    } else pasteAck
                 }
 
-                if (submit) {
+                if (submit && parseAckOk(ack)) {
                     delay(Humanizer.keyCadenceDelayMs(humanize) + 90L)
                     verifyGuard()?.let { return it }
                     val enterCmd = JSONObject().put("cmd", "key").put("mod", 0).put("code", 40).toString()
@@ -394,6 +381,16 @@ class Esp32Executor internal constructor(
                 val s = action.optString("text", action.optString("s", ""))
                 val cmd = JSONObject().put("cmd", "text").put("s", s).toString()
                 verifyGuard()?.let { return it }
+                bridge.checkHardwareTextTarget(requireInputConnection = true)?.let { reason ->
+                    return ExecResult(
+                        ok = false,
+                        executorActual = "esp32",
+                        fallbackReason = reason,
+                        errorCode = if (reason == "window_context_changed") "WINDOW_CONTEXT_CHANGED" else "TEXT_EDIT_UNVERIFIED",
+                        detail = "Hardware text blocked before keystroke ($reason)",
+                        latencyMs = System.currentTimeMillis() - t0,
+                    )
+                }
                 val ack = bridge.sendCommandAndWait(cmd, timeoutMs = 6000L)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_text(len=${s.length})", System.currentTimeMillis() - t0)
@@ -403,6 +400,19 @@ class Esp32Executor internal constructor(
                 val code = action.optInt("code", 0)
                 val cmd = JSONObject().put("cmd", "key").put("mod", mod).put("code", code).toString()
                 verifyGuard()?.let { return it }
+                val isTextKey = (mod == 0 || mod == 2) && (code in 4..39 || code in 44..56 || code == 42)
+                if (isTextKey) {
+                    bridge.checkHardwareTextTarget(requireInputConnection = true)?.let { reason ->
+                        return ExecResult(
+                            ok = false,
+                            executorActual = "esp32",
+                            fallbackReason = reason,
+                            errorCode = if (reason == "window_context_changed") "WINDOW_CONTEXT_CHANGED" else "TEXT_EDIT_UNVERIFIED",
+                            detail = "Hardware key blocked before keystroke ($reason)",
+                            latencyMs = System.currentTimeMillis() - t0,
+                        )
+                    }
+                }
                 val ack = bridge.sendCommandAndWait(cmd)
                 val ok = ack != null && !ack.contains("\"ok\":false")
                 ExecResult(ok, "esp32", fallbackReason, "esp_key($mod,$code)", System.currentTimeMillis() - t0)

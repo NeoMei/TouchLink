@@ -11,9 +11,9 @@ from sqlalchemy import or_, select
 
 from app.core.auth import get_current_tenant
 from app.core.protocol import ObservationEnvelope
-from app.core.safety_gate import evaluate_action_safety, redact_observation
+from app.core.safety_gate import blocked_action_from_rpc, evaluate_action_safety, mask_sensitive_otp_text, redact_observation
 from app.db.models import AppGroup, Device, Task, Tenant, resolve_device_type
-from app.gateway.ws_hub import RpcCallError
+from app.gateway.ws_hub import DeviceWsHub, RpcCallError
 from app.handlers.agentic_brain import format_compact_ui_tree
 
 router = APIRouter(tags=["mcp"])
@@ -73,7 +73,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "fallback": {"type": "string", "enum": ["esp32", "none"], "default": "esp32"},
                 "humanize": {"type": "string", "enum": ["stealth", "natural", "off"], "default": "stealth", "description": "Anti-risk-control humanization level (stealth uses ESP32 physical HID first)."},
                 "safety_mode": {"type": "string", "enum": ["payments", "commits", "off"], "default": "payments"},
-                "approval_tree_hash": {"type": "string", "description": "Optional one-time TOCTOU tree_hash approval for human-confirmed high-risk actions."},
+                "approval_tree_hash": {"type": "string", "description": "Only after human confirmation of the last blocked action on this device. Re-submit that exact action once with the reported tree_hash."},
                 "return_observe": {"type": "boolean", "default": True},
                 "include_screenshot": {"type": "boolean", "default": False},
                 "som_overlay": {"type": "boolean", "default": True},
@@ -108,7 +108,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "steps": {"type": "array", "items": {"type": "object"}},
                 "stop_on_error": {"type": "boolean", "default": True},
                 "safety_mode": {"type": "string", "enum": ["payments", "commits", "off"], "default": "payments"},
-                "approval_tree_hash": {"type": "string"},
+                "approval_tree_hash": {"type": "string", "description": "Human confirmation for one previously blocked action. Send only that step."},
                 "include_screenshot": {"type": "boolean", "default": False},
                 "som_overlay": {"type": "boolean", "default": True},
             },
@@ -251,6 +251,31 @@ async def mcp_streamable_http(
     return _jsonrpc_err(req_id, -32601, f"Method not found: {method}")
 
 
+async def _call_guarded_action(
+    hub: DeviceWsHub, device_id: str, tenant_id: str, method: str, params: dict[str, Any], timeout: float,
+) -> dict[str, Any]:
+    """Under the device lease, consume the pending action before I/O, even if the reply is lost."""
+    session = hub.get_session(device_id)
+    if session is None:
+        raise RpcCallError("Device disconnected")
+    pending, session.pending_mcp_action = session.pending_mcp_action, None
+    policy = params.get("policy", params)
+    approval = policy.get("approval_tree_hash")
+    if approval:
+        action = params.get("action")
+        if method == "action.batch":
+            step = params["steps"][0]
+            action = step.get("action", step)
+        if pending != (tenant_id, approval, action):
+            return {"ok": False, "error_code": "SAFETY_GATE_BLOCKED", "detail": "No matching pending action"}
+    result = await hub.call_rpc(device_id, method, params, timeout=timeout)
+    if not approval and result.get("error_code") == "SAFETY_GATE_BLOCKED":
+        blocked = blocked_action_from_rpc(params, result)
+        if blocked["_pending_safety_action"]:
+            session.pending_mcp_action = (tenant_id, blocked["_pending_safety_tree_hash"], blocked["_pending_safety_action"])
+    return result
+
+
 async def _dispatch_mcp_tool(
     request: Request,
     tenant: Tenant,
@@ -317,6 +342,11 @@ async def _dispatch_mcp_tool(
                     },
                     timeout=20.0,
                 )
+                session = ws_hub.get_session(dev.id)
+                if session and session.pending_mcp_action:
+                    observed = rpc_res.get("observation") or {}
+                    if observed.get("tree_hash") != session.pending_mcp_action[1] or observed.get("screenshot_blocked"):
+                        session.pending_mcp_action = None
         except RpcCallError as exc:
             return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
 
@@ -340,7 +370,9 @@ async def _dispatch_mcp_tool(
             return _tool_result([{"type": "text", "text": "Missing valid 'action' object"}], is_error=True)
         safety_mode = str(args.get("safety_mode") or "payments")
         approval_hash = str(args.get("approval_tree_hash") or "").strip() or None
-        static_check = evaluate_action_safety(action, None, mode=safety_mode, approval_tree_hash=approval_hash)
+        if approval_hash == "*":
+            return _tool_result([{"type": "text", "text": "SAFETY_GATE_BLOCKED: invalid approval"}], is_error=True)
+        static_check = evaluate_action_safety(action, None, mode=safety_mode)
         if not static_check.allowed:
             return _tool_result(
                 [
@@ -371,10 +403,9 @@ async def _dispatch_mcp_tool(
                     "action": action,
                 }
                 if approval_hash:
-                    rpc_params["approval_tree_hash"] = approval_hash
-                rpc_res = await ws_hub.call_rpc(
-                    dev.id,
-                    "action.exec",
+                    rpc_params.update(approval_tree_hash=approval_hash, fallback="none", idempotent=False)
+                rpc_res = await _call_guarded_action(
+                    ws_hub, dev.id, tenant.id, "action.exec",
                     rpc_params,
                     timeout=30.0,
                 )
@@ -400,12 +431,15 @@ async def _dispatch_mcp_tool(
             return _tool_result([{"type": "text", "text": err or "Device unavailable"}], is_error=True)
         try:
             async with _acquire_mcp_lease(request, dev.id, ttl_sec=75):
+                session = ws_hub.get_session(dev.id)
+                if session:
+                    session.pending_mcp_action = None
                 rpc_res = await ws_hub.call_rpc(
                     dev.id,
                     "action.read_list",
                     {
                         "direction": str(args.get("direction") or "down"),
-                        "max_scrolls": int(args.get("max_scrolls") or 4),
+                        "max_scrolls": int(args["max_scrolls"]) if args.get("max_scrolls") is not None else 4,
                         "max_items": int(args.get("max_items") or 60),
                         "query": str(args.get("query") or ""),
                         "fuse_ocr": bool(args.get("fuse_ocr", True)),
@@ -415,6 +449,9 @@ async def _dispatch_mcp_tool(
                 )
         except RpcCallError as exc:
             return _tool_result([{"type": "text", "text": f"RPC error: {exc}"}], is_error=True)
+        for item in rpc_res.get("items") or []:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                item["text"] = mask_sensitive_otp_text(item["text"])[0]
         return _tool_result(
             [{"type": "text", "text": json.dumps(rpc_res, ensure_ascii=False, indent=2)}],
             is_error=not bool(rpc_res.get("ok", False)),
@@ -426,10 +463,15 @@ async def _dispatch_mcp_tool(
             return _tool_result([{"type": "text", "text": "Missing non-empty 'steps' array"}], is_error=True)
         safety_mode = str(args.get("safety_mode") or "payments")
         approval_hash = str(args.get("approval_tree_hash") or "").strip() or None
+        if approval_hash and (approval_hash == "*" or len(steps) != 1):
+            return _tool_result([{"type": "text", "text": "SAFETY_GATE_BLOCKED: approve only a single action"}], is_error=True)
         for st in steps:
-            act_item = st.get("action") if isinstance(st, dict) and isinstance(st.get("action"), dict) else st
+            options = st.get("policy", {}) if isinstance(st, dict) else None
+            if not isinstance(options, dict) or "approval_tree_hash" in options:
+                return _tool_result([{"type": "text", "text": "SAFETY_GATE_BLOCKED: invalid step policy"}], is_error=True)
+            act_item = st.get("action") if isinstance(st.get("action"), dict) else st
             if isinstance(act_item, dict):
-                s_chk = evaluate_action_safety(act_item, None, mode=safety_mode, approval_tree_hash=approval_hash)
+                s_chk = evaluate_action_safety(act_item, None, mode=safety_mode)
                 if not s_chk.allowed:
                     return _tool_result(
                         [
@@ -451,10 +493,9 @@ async def _dispatch_mcp_tool(
             async with _acquire_mcp_lease(request, dev.id, ttl_sec=60):
                 batch_policy: dict[str, Any] = {"safety_mode": safety_mode}
                 if approval_hash:
-                    batch_policy["approval_tree_hash"] = approval_hash
-                rpc_res = await ws_hub.call_rpc(
-                    dev.id,
-                    "action.batch",
+                    batch_policy.update(approval_tree_hash=approval_hash, fallback="none", idempotent=False)
+                rpc_res = await _call_guarded_action(
+                    ws_hub, dev.id, tenant.id, "action.batch",
                     {
                         "steps": steps,
                         "policy": batch_policy,

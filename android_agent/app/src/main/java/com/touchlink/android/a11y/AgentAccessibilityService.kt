@@ -1,5 +1,6 @@
 package com.touchlink.android.a11y
 
+import com.touchlink.android.exec.SafetyGate
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
 import android.accessibilityservice.AccessibilityServiceInfo
@@ -107,7 +108,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
         /**
          * Bounded event-driven label cache for unlabeled third-party custom views (strictly skips WeChat & passwords).
-         * Inspired by Mika's AccessibilityEvent text cache: captures transient labels emitted on TYPE_VIEW_CLICKED / FOCUSED.
+         * Inspired by Mika's AccessibilityEvent text cache: captures transient labels emitted on TYPE_VIEW_CLICKED.
          */
         internal object EventTextCache {
             private data class Entry(
@@ -125,8 +126,9 @@ class AgentAccessibilityService : AccessibilityService() {
             @Synchronized
             fun record(pkg: String, windowId: Int, bounds: IntArray, label: String, nowMs: Long = System.currentTimeMillis()) {
                 val cleanPkg = pkg.trim()
-                val cleanLabel = label.trim().take(48)
-                if (cleanPkg.isEmpty() || cleanLabel.isEmpty() || bounds.size != 4) return
+                val cleanLabel = SafetyGate.maskSensitiveOtpText(label.trim()).first.take(48)
+                if (windowId < 0 || cleanPkg.isEmpty() || cleanLabel.isEmpty() || bounds.size != 4) return
+                if (cleanPkg in SafetyGate.PASSWORD_MANAGER_PACKAGES) return
                 if (cleanPkg == OWN_PACKAGE || WeChatInAppAccountDetector.isWeChatPackage(cleanPkg)) return
                 pruneLocked(nowMs)
                 entries.removeAll { e ->
@@ -143,11 +145,11 @@ class AgentAccessibilityService : AccessibilityService() {
             }
 
             @Synchronized
-            fun lookup(pkg: String, bounds: IntArray, nowMs: Long = System.currentTimeMillis()): String? {
+            fun lookup(pkg: String, windowId: Int, bounds: IntArray, nowMs: Long = System.currentTimeMillis()): String? {
                 if (pkg.isBlank() || WeChatInAppAccountDetector.isWeChatPackage(pkg) || bounds.size != 4) return null
                 pruneLocked(nowMs)
                 return entries.lastOrNull { e ->
-                    e.pkg == pkg &&
+                    e.pkg == pkg && e.windowId == windowId &&
                         abs(e.bounds[0] - bounds[0]) <= 14 &&
                         abs(e.bounds[1] - bounds[1]) <= 14 &&
                         abs(e.bounds[2] - bounds[2]) <= 14 &&
@@ -1364,6 +1366,12 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }.getOrDefault(false)
 
+    // Read and advanced on the service main thread. Never retain text from focus changes.
+    internal var editorContextVersion: Long = 0
+        private set
+    internal var windowContextVersion: Long = 0
+        private set
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString().orEmpty()
@@ -1382,6 +1390,14 @@ class AgentAccessibilityService : AccessibilityService() {
                 )
             }
             return
+        }
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_FOCUSED, AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED ->
+                editorContextVersion++
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                editorContextVersion++
+                windowContextVersion++
+            }
         }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             lastEventTimeMs = now
@@ -1441,6 +1457,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                EventTextCache.clear()
                 lastEventTimeMs = now
                 val cls = event.className?.toString().orEmpty()
                 val visibleMetas = getVisibleAppWindowMetas()
@@ -1631,40 +1648,41 @@ class AgentAccessibilityService : AccessibilityService() {
                             it.pkg.isBlank() ||
                             WeChatInAppAccountDetector.hasCloneTitleMarker(it.windowTitle)
                     }
-                val clickSafe = !hasWeChatOrClone ||
-                    (visibleMetas.size <= 1 && WeChatIsolationController.engine.checkScreenshotAllowed().allowed)
-                if (clickSafe) {
-                    val label = event.text?.firstOrNull()?.toString()?.take(20).orEmpty()
-                    recordActionEvent(now, if (label.isNotEmpty()) "VIEW_CLICKED:$label" else "VIEW_CLICKED")
-                    if (!hasWeChatOrClone && !event.isPassword && label.isNotEmpty()) {
-                        runCatching {
-                            val src = event.source
-                            if (src != null) {
-                                try {
-                                    val r = Rect()
-                                    src.getBoundsInScreen(r)
-                                    val (sw, sh) = getScreenSize()
-                                    if (r.width() > 0 && r.height() > 0 && sw > 0 && sh > 0) {
-                                        val nb = intArrayOf(
-                                            (r.left.coerceIn(0, sw) * 1000) / sw,
-                                            (r.top.coerceIn(0, sh) * 1000) / sh,
-                                            (r.right.coerceIn(0, sw) * 1000) / sw,
-                                            (r.bottom.coerceIn(0, sh) * 1000) / sh,
-                                        )
-                                        EventTextCache.record(pkg, event.windowId, nb, label, now)
-                                    }
-                                } finally {
-                                    @Suppress("DEPRECATION")
-                                    src.recycle()
-                                }
+                val label = if (!hasWeChatOrClone && !event.isPassword && pkg != OWN_PACKAGE &&
+                    pkg !in SafetyGate.PASSWORD_MANAGER_PACKAGES
+                ) {
+                    runCatching {
+                        val src = event.source ?: return@runCatching ""
+                        try {
+                            if (src.isPassword || isPasswordInputType(src.inputType) || src.isEditable ||
+                                src.packageName?.toString() != pkg ||
+                                src.windowId != event.windowId
+                            ) return@runCatching ""
+                            val raw = event.text.firstOrNull()?.toString().orEmpty()
+                            val safe = SafetyGate.maskSensitiveOtpText(raw).first.take(48)
+                            val r = Rect()
+                            src.getBoundsInScreen(r)
+                            val (sw, sh) = getScreenSize()
+                            if (r.width() > 0 && r.height() > 0 && sw > 0 && sh > 0) {
+                                val bounds = intArrayOf(
+                                    (r.left.coerceIn(0, sw) * 1000) / sw,
+                                    (r.top.coerceIn(0, sh) * 1000) / sh,
+                                    (r.right.coerceIn(0, sw) * 1000) / sw,
+                                    (r.bottom.coerceIn(0, sh) * 1000) / sh,
+                                )
+                                EventTextCache.record(pkg, event.windowId, bounds, safe, now)
                             }
+                            safe
+                        } finally {
+                            @Suppress("DEPRECATION")
+                            src.recycle()
                         }
-                    }
-                } else {
-                    recordActionEvent(now, "VIEW_CLICKED")
-                }
+                    }.getOrDefault("")
+                } else ""
+                recordActionEvent(now, if (label.isNotEmpty()) "VIEW_CLICKED:${label.take(20)}" else "VIEW_CLICKED")
             }
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                EventTextCache.clear()
                 lastEventTimeMs = now
                 val delta = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     "(${event.scrollDeltaX},${event.scrollDeltaY})"
@@ -1733,7 +1751,7 @@ class AgentAccessibilityService : AccessibilityService() {
                                     while (recentToasts.size >= 8) recentToasts.removeFirst()
                                     recentToasts.addLast(now to joined)
                                 }
-                                recordActionEvent(now, "TOAST:${joined.take(40)}")
+                                recordActionEvent(now, "TOAST:${SafetyGate.maskSensitiveOtpText(joined).first.take(40)}")
                             }
                         }
                     } else if (WeChatInAppAccountDetector.isWeChatPackage(pkg)) {
@@ -1749,7 +1767,7 @@ class AgentAccessibilityService : AccessibilityService() {
                             while (recentToasts.size >= 8) recentToasts.removeFirst()
                             recentToasts.addLast(now to joined)
                         }
-                        recordActionEvent(now, "TOAST:${joined.take(40)}")
+                        recordActionEvent(now, "TOAST:${SafetyGate.maskSensitiveOtpText(joined).first.take(40)}")
                     } else {
                         eventListener?.invoke(
                             "NOTIFICATION_RECEIVED",
@@ -1807,11 +1825,13 @@ class AgentAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        EventTextCache.clear()
         WeChatIsolationController.onAccessibilityAuthorizationLost()
         AgentRuntime.log("A11Y", "无障碍服务被中断")
     }
 
     override fun onDestroy() {
+        EventTextCache.clear()
         WeChatIsolationController.onAccessibilityAuthorizationLost()
         if (instance === this) {
             instance = null
@@ -4047,29 +4067,18 @@ class AgentAccessibilityService : AccessibilityService() {
      * instead of Android's default constant-velocity Path interpolation.
      */
     suspend fun dispatchNormTrajectory(points: List<TouchPoint>): Boolean {
-        val activePts = points.filter { it.down }
-        if (activePts.size < 2) return false
         val (w, h) = getScreenSize()
-
-        fun toPx(pt: TouchPoint): Pair<Float, Float> {
-            val px = (pt.x.coerceIn(0, 1000) * w / 1000f).coerceIn(1f, (w - 1).toFloat())
-            val py = (pt.y.coerceIn(0, 1000) * h / 1000f).coerceIn(1f, (h - 1).toFloat())
-            return px to py
-        }
-
-        // Collapse into 4..8 velocity-shaped strokes so GestureDescription stays responsive
-        val segCount = activePts.size - 1
+        val path = gestureSamples(points, w, h)
+        if (path.size < 2) return false
         var prevStroke: GestureDescription.StrokeDescription? = null
-        for (i in 0 until segCount) {
-            val p0 = activePts[i]
-            val p1 = activePts[i + 1]
-            val (x0, y0) = toPx(p0)
-            val (x1, y1) = toPx(p1)
-            val segDur = (p1.tMs - p0.tMs).coerceIn(12L, 800L)
-            val isLast = (i == segCount - 1)
+        for (i in 1..path.lastIndex) {
+            val start = path[i - 1]
+            val end = path[i]
+            val segDur = (end.tMs - start.tMs).coerceIn(12L, 800L)
+            val isLast = i == path.lastIndex
             val segPath = Path().apply {
-                moveTo(x0, y0)
-                lineTo(x1, y1)
+                moveTo(start.x, start.y)
+                lineTo(end.x, end.y)
             }
             val stroke = if (prevStroke == null) {
                 GestureDescription.StrokeDescription(segPath, 0L, segDur, !isLast)
@@ -4469,7 +4478,7 @@ class AgentAccessibilityService : AccessibilityService() {
 
     private fun min(a: Int, b: Int): Int = if (a < b) a else b
 
-    private suspend fun dispatchGestureAsync(gesture: GestureDescription): Boolean =
+    internal suspend fun dispatchGestureAsync(gesture: GestureDescription): Boolean =
         suspendCancellableCoroutine { cont ->
             val dispatched = dispatchGesture(
                 gesture,
@@ -4852,6 +4861,170 @@ class AgentAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun isEditorConnectedForPackage(pkg: String): Boolean {
+        if (pkg.isBlank()) return false
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+        val im = inputMethod as? TouchLinkEditorInputMethod ?: return false
+        if (!im.currentInputStarted || im.currentInputConnection == null) return false
+        val info = im.currentInputEditorInfo ?: return false
+        val editorPkg = info.packageName?.trim().orEmpty()
+        return editorPkg == pkg && !isPasswordInputType(info.inputType)
+    }
+
+    /**
+     * Checks strict single-window ownership for third-party app operations:
+     * requires unlocked interactive screen, one focused & active TYPE_APPLICATION window
+     * on default display owned by [expectedPkg], and no other focused/active/overlay windows.
+     */
+    internal fun hasSingleFocusedAppWindow(expectedPkg: String, expectedWindowId: Int = -1): Boolean {
+        if (expectedPkg.isBlank() || !isDeviceInteractiveAndUnlocked()) return false
+        val winList = runCatching { windows }.getOrNull() ?: return false
+        try {
+            var target: AccessibilityWindowInfo? = null
+            for (w in winList) {
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    if (target != null) return false
+                    target = w
+                }
+            }
+            val appWin = target ?: return false
+            if (!appWin.isFocused || !appWin.isActive) return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && appWin.displayId != Display.DEFAULT_DISPLAY) return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && appWin.isInPictureInPictureMode) return false
+            if (expectedWindowId > 0 && appWin.id != expectedWindowId) return false
+            val root = runCatching { appWin.root }.getOrNull() ?: return false
+            val rootMatches = try {
+                root.packageName?.toString()?.trim() == expectedPkg && root.windowId == appWin.id
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { root.recycle() }
+            }
+            if (!rootMatches) return false
+            val appRect = Rect().also { appWin.getBoundsInScreen(it) }
+            val otherRect = Rect()
+            for (w in winList) {
+                if (w.id == appWin.id) continue
+                if (w.isFocused || w.isActive) return false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && w.isInPictureInPictureMode) return false
+                if (w.layer > appWin.layer && w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                    if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                        w.type == AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER ||
+                        w.type < 0
+                    ) {
+                        return false
+                    }
+                    w.getBoundsInScreen(otherRect)
+                    if (!appRect.isEmpty && Rect.intersects(otherRect, appRect)) return false
+                }
+            }
+            return true
+        } finally {
+            for (w in winList) {
+                @Suppress("DEPRECATION")
+                runCatching { w.recycle() }
+            }
+        }
+    }
+
+    /**
+     * Pre-flight guard before dispatching hardware HID text/key events.
+     * Prevents first-key writes into restricted boxes (no InputConnection), password/sensitive fields,
+     * occluded editors, or switched/multi-window states.
+     */
+    internal fun checkHardwareTextTarget(requireInputConnection: Boolean): String? {
+        if (!isDeviceInteractiveAndUnlocked()) return "screen_locked"
+        val livePkg = _currentPackage.value.trim()
+        if (livePkg in SafetyGate.PASSWORD_MANAGER_PACKAGES || livePkg == OWN_PACKAGE) {
+            return "protected_package"
+        }
+        val winList = runCatching { windows }.getOrNull() ?: return "window_context_changed"
+        try {
+            var target: AccessibilityWindowInfo? = null
+            for (w in winList) {
+                if (w.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    if (target != null) return "window_context_changed"
+                    target = w
+                }
+            }
+            val appWin = target ?: return "window_context_changed"
+            if (!appWin.isFocused || !appWin.isActive) return "window_context_changed"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && appWin.displayId != Display.DEFAULT_DISPLAY) {
+                return "window_context_changed"
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && appWin.isInPictureInPictureMode) {
+                return "window_context_changed"
+            }
+            for (w in winList) {
+                if (w.id == appWin.id) continue
+                if (w.isFocused || w.isActive) return "window_context_changed"
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && w.isInPictureInPictureMode) {
+                    return "window_context_changed"
+                }
+            }
+            val root = runCatching { appWin.root }.getOrNull()
+            val rootPkg = try {
+                root?.packageName?.toString()?.trim().orEmpty()
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { root?.recycle() }
+            }
+            if (rootPkg.isBlank() || (livePkg.isNotBlank() && rootPkg != livePkg)) {
+                return "window_context_changed"
+            }
+            if (rootPkg in SafetyGate.PASSWORD_MANAGER_PACKAGES || rootPkg == OWN_PACKAGE) {
+                return "protected_package"
+            }
+
+            val focused = findFocusedEditableNode()
+            if (focused != null) {
+                try {
+                    if (focused.isPassword || isPasswordInputType(focused.inputType)) return "a11y_password_field"
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && focused.isAccessibilityDataSensitive) {
+                        return "a11y_sensitive_field"
+                    }
+                    if (!focused.isEnabled || !focused.isVisibleToUser || !focused.isFocused || !focused.isEditable) {
+                        return "editor_not_ready"
+                    }
+                    val nodePkg = focused.packageName?.toString()?.trim().orEmpty()
+                    if (nodePkg != rootPkg || focused.windowId != appWin.id) return "window_context_changed"
+                    val bounds = Rect().also { focused.getBoundsInScreen(it) }
+                    if (bounds.isEmpty) return "editor_not_ready"
+                    val otherRect = Rect()
+                    for (w in winList) {
+                        if (w.id == appWin.id) continue
+                        if (w.layer > appWin.layer && w.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                            if (w.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY || w.type < 0) {
+                                return "editor_occluded"
+                            }
+                            w.getBoundsInScreen(otherRect)
+                            if (Rect.intersects(otherRect, bounds)) return "editor_occluded"
+                        }
+                    }
+                    if (requireInputConnection &&
+                        !WeChatInAppAccountDetector.isWeChatPackage(nodePkg) &&
+                        !isEditorConnectedForPackage(nodePkg)
+                    ) {
+                        return "restricted_editor_no_connection"
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    runCatching { focused.recycle() }
+                }
+            } else if (requireInputConnection &&
+                !WeChatInAppAccountDetector.isWeChatPackage(rootPkg) &&
+                !isEditorConnectedForPackage(rootPkg)
+            ) {
+                return "restricted_editor_no_connection"
+            }
+            return null
+        } finally {
+            for (w in winList) {
+                @Suppress("DEPRECATION")
+                runCatching { w.recycle() }
+            }
+        }
+    }
+
     /**
      * General third-party app text injection via Android 13+ Accessibility InputMethod (FLAG_INPUT_METHOD_EDITOR).
      * Never writes to WeChat (which uses dedicated verified WeChat input guards) or password managers.
@@ -4860,45 +5033,56 @@ class AgentAccessibilityService : AccessibilityService() {
         text: String,
         clearFirst: Boolean = true,
         submit: Boolean = false,
-    ): Boolean = withContext(Dispatchers.Main) {
+    ): Boolean? = withContext(Dispatchers.Main) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return@withContext false
         val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext false
         if (!im.currentInputStarted) return@withContext false
         val conn = im.currentInputConnection ?: return@withContext false
-        val editorInfo = im.currentInputEditorInfo
-        val pkg = editorInfo?.packageName?.trim().orEmpty()
-        if (WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
-            pkg in com.touchlink.android.exec.SafetyGate.PASSWORD_MANAGER_PACKAGES
-        ) {
-            return@withContext false
-        }
-        return@withContext try {
+        val editor = im.currentInputEditorInfo ?: return@withContext false
+        val pkg = editor.packageName?.trim().orEmpty()
+        if (!isGeneralEditor(pkg, editor.inputType)) return@withContext null
+        val startWinVersion = windowContextVersion
+        if (!hasSingleFocusedAppWindow(pkg)) return@withContext null
+        fun stillFocused() = im.currentInputStarted && im.currentInputEditorInfo === editor &&
+            pkg == _currentPackage.value && windowContextVersion == startWinVersion &&
+            hasSingleFocusedAppWindow(pkg)
+        var attempted = false
+        try {
+            val before = readFocusedSurroundingSliceOrNull(4096, 4096)
             if (clearFirst) {
-                val slice = readFocusedSurroundingSliceOrNull(4096, 4096)
-                val beforeLen = slice?.leftOfCaret?.length ?: 0
-                val afterLen = slice?.rightOfCaret?.length ?: 0
-                if (beforeLen > 0 || afterLen > 0) {
-                    runCatching { conn.deleteSurroundingText(beforeLen.coerceAtLeast(1), afterLen.coerceAtLeast(0)) }
+                if (before == null || !ImeCommitPolicy.sliceCoversFullLeftOfCaret(before) ||
+                    before.rightOfCaret.length >= 4096
+                ) return@withContext false
+                if (before.text.isNotEmpty()) {
+                    if (!stillFocused()) return@withContext null
+                    attempted = true
+                    conn.deleteSurroundingText(before.leftOfCaret.length, before.rightOfCaret.length)
                     delay(60L)
+                    if (!stillFocused() || readFocusedSurroundingSliceOrNull(4096, 4096)?.text != "") {
+                        return@withContext null
+                    }
                 }
             }
+            if (!stillFocused()) return@withContext null
+            attempted = true
             conn.commitText(text, 1, null)
             delay(120L)
-            if (submit) {
-                val actionId = (editorInfo?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
-                if (actionId != EditorInfo.IME_ACTION_NONE && actionId != EditorInfo.IME_ACTION_UNSPECIFIED) {
-                    runCatching { conn.performEditorAction(actionId) }
-                } else {
-                    sendImeKeyToFocusedInput(android.view.KeyEvent.KEYCODE_ENTER)
-                }
-            }
-            true
+            if (!stillFocused()) return@withContext null
+            val after = readFocusedSurroundingSliceOrNull(4096, 4096)
+            val expected = if (clearFirst) text else before?.let { it.leftOfCaret + text + it.rightOfCaret }
+            if (expected == null || after?.text != expected) return@withContext null
+            if (submit && !submitViaInputMethod()) null else true
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            false
+            if (attempted) null else false
         }
     }
+
+    private fun isGeneralEditor(pkg: String, inputType: Int): Boolean =
+        pkg.isNotBlank() && pkg == _currentPackage.value &&
+            !WeChatInAppAccountDetector.isWeChatPackage(pkg) && pkg !in SafetyGate.PASSWORD_MANAGER_PACKAGES &&
+            !isPasswordInputType(inputType)
 
     /** Submits the currently focused non-WeChat editor via Accessibility InputMethod performEditorAction / Enter. */
     suspend fun submitViaInputMethod(): Boolean = withContext(Dispatchers.Main) {
@@ -4908,11 +5092,8 @@ class AgentAccessibilityService : AccessibilityService() {
         val conn = im.currentInputConnection ?: return@withContext false
         val editorInfo = im.currentInputEditorInfo
         val pkg = editorInfo?.packageName?.trim().orEmpty()
-        if (WeChatInAppAccountDetector.isWeChatPackage(pkg) ||
-            pkg in com.touchlink.android.exec.SafetyGate.PASSWORD_MANAGER_PACKAGES
-        ) {
-            return@withContext false
-        }
+        if (editorInfo == null || !isGeneralEditor(pkg, editorInfo.inputType)) return@withContext false
+        if (!hasSingleFocusedAppWindow(pkg)) return@withContext false
         return@withContext try {
             val actionId = (editorInfo?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
             if (actionId != EditorInfo.IME_ACTION_NONE && actionId != EditorInfo.IME_ACTION_UNSPECIFIED) {
@@ -4924,57 +5105,6 @@ class AgentAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             false
         }
-    }
-
-    /**
-     * Sensitive-clipboard ACTION_PASTE fallback for non-WeChat custom inputs that ignore ACTION_SET_TEXT:
-     * Marks clipboard `EXTRA_IS_SENSITIVE` on Android 13+ and scrubs clipboard 120ms after paste.
-     */
-    suspend fun pasteViaSensitiveClipboard(
-        node: AccessibilityNodeInfo,
-        text: String,
-        submit: Boolean = false,
-    ): Boolean {
-        val nodePkg = node.packageName?.toString().orEmpty()
-        if (WeChatInAppAccountDetector.isWeChatPackage(nodePkg) ||
-            WeChatInAppAccountDetector.isWeChatPackage(_currentPackage.value) ||
-            nodePkg in com.touchlink.android.exec.SafetyGate.PASSWORD_MANAGER_PACKAGES
-        ) {
-            return false
-        }
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager ?: return false
-        val clipOk = try {
-            withContext(Dispatchers.Main) {
-                val clip = android.content.ClipData.newPlainText("touchlink", text)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    clip.description.extras = android.os.PersistableBundle().apply {
-                        putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
-                    }
-                }
-                cm.setPrimaryClip(clip)
-            }
-            true
-        } catch (_: Throwable) {
-            false
-        }
-        if (!clipOk) return false
-        delay(60L)
-        val pasted = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_PASTE) }.getOrDefault(false)
-        delay(120L)
-        runCatching {
-            withContext(Dispatchers.Main) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    cm.clearPrimaryClip()
-                } else {
-                    cm.setPrimaryClip(android.content.ClipData.newPlainText("touchlink", ""))
-                }
-            }
-        }
-        if (pasted && submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            delay(80L)
-            runCatching { node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) }
-        }
-        return pasted
     }
 
     private fun scaleBitmap(src: Bitmap, maxDim: Int): Bitmap {

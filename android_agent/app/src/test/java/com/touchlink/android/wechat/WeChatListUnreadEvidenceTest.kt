@@ -556,6 +556,7 @@ class WeChatListUnreadEvidenceTest {
                     mutableEnv = validEnv
                     val gate = CompletableDeferred<Unit>()
                     val rel = AtomicInteger(0)
+                    val released = CompletableDeferred<Unit>()
                     val c = WeChatListUnreadEvidenceCoordinator(
                         scope = scope,
                         clockMs = { currentClock },
@@ -571,7 +572,10 @@ class WeChatListUnreadEvidenceTest {
                                     bottomPixelReader = buildSyntheticBottomPixelReader(),
                                     topOcrBlocksProvider = { emptyList() },
                                     bottomOcrBlocksProvider = { emptyList() },
-                                    release = { rel.incrementAndGet() },
+                                    release = {
+                                        rel.incrementAndGet()
+                                        released.complete(Unit)
+                                    },
                                 )
                             )
                         },
@@ -590,7 +594,7 @@ class WeChatListUnreadEvidenceTest {
                     )
                     assertTrue("$label should start", c.triggerFromUserClick(tapToken))
                     gate.complete(Unit)
-                    delay(40L)
+                    kotlinx.coroutines.withTimeout(1_000L) { released.await() }
                     assertEquals("$label must release bands", 1, rel.get())
                     assertEquals("$label must discard", UnreadListEvidenceOutcome.UNVERIFIED, c.snapshotState().outcome)
                     assertTrue("$label must flag dropped", c.snapshotState().lastDebugRecord?.droppedByStateChange == true)

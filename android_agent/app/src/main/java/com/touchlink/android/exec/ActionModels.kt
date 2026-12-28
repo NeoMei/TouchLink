@@ -345,6 +345,9 @@ internal class ActionIsolationGuard(
     private val visibleWindowsProvider: () -> List<VisibleWindowMeta> = {
         AgentAccessibilityService.instance?.getVisibleAppWindowMetas().orEmpty()
     },
+    private val singleFocusedWindowCheckProvider: (expectedPkg: String, expectedWinId: Int) -> Boolean = { pkg, winId ->
+        AgentAccessibilityService.instance?.hasSingleFocusedAppWindow(pkg, winId) ?: true
+    },
 ) {
     fun begin(action: JSONObject): Pair<ActionExecutionBaseline?, ExecResult?> {
         val blocked = verify(action, baseline = null)
@@ -446,6 +449,35 @@ internal class ActionIsolationGuard(
                     detail = "检测到微信窗口可见但缺少主微信 A 来源证明，已安全拒绝",
                 )
             }
+            if (wechatWins.isEmpty()) {
+                if (visibleWindows.size > 1) {
+                    return blockedResult(
+                        errorCode = "WINDOW_CONTEXT_CHANGED",
+                        detail = "检测到多窗口或附加面板同时可见，已安全停止",
+                    )
+                }
+                if (unknownWins.isNotEmpty()) {
+                    return blockedResult(
+                        errorCode = "WINDOW_CONTEXT_CHANGED",
+                        detail = "检测到身份不明或不可读应用窗口，已安全停止",
+                    )
+                }
+                if (baseline != null) {
+                    val sole = visibleWindows.single()
+                    if (baseline.initialPkg.isNotBlank() && sole.pkg != baseline.initialPkg) {
+                        return blockedResult(
+                            errorCode = "WINDOW_CONTEXT_CHANGED",
+                            detail = "执行期间可见应用窗口已切换，已安全停止",
+                        )
+                    }
+                    if (baseline.initialWindowId > 0 && sole.windowId > 0 && sole.windowId != baseline.initialWindowId) {
+                        return blockedResult(
+                            errorCode = "WINDOW_CONTEXT_CHANGED",
+                            detail = "执行期间前台窗口标识已变更，已安全停止",
+                        )
+                    }
+                }
+            }
         }
 
         if (livePkg.isNotBlank() && WeChatInAppAccountDetector.isWeChatPackage(livePkg)) {
@@ -497,16 +529,27 @@ internal class ActionIsolationGuard(
                     detail = "执行期间微信分身槽位状态已变化，已安全拒绝",
                 )
             }
-            if (baseline.initialPkg.isNotBlank() && livePkg.isNotBlank() && livePkg != baseline.initialPkg) {
+            if (baseline.initialPkg.isNotBlank() && livePkg != baseline.initialPkg) {
                 return blockedResult(
                     errorCode = "WINDOW_CONTEXT_CHANGED",
                     detail = "执行期间前台应用已切换，已安全拒绝",
                 )
             }
-            if (baseline.initialWindowId > 0 && liveWinId > 0 && liveWinId != baseline.initialWindowId) {
+            if (baseline.initialWindowId > 0 && liveWinId != baseline.initialWindowId) {
                 return blockedResult(
                     errorCode = "WINDOW_CONTEXT_CHANGED",
                     detail = "执行期间前台窗口已切换，已安全拒绝",
+                )
+            }
+            if (baseline.initialSource == WeChatWindowSource.NON_WECHAT &&
+                baseline.initialPkg.isNotBlank() &&
+                baseline.initialPkg != "com.android.systemui" &&
+                baseline.initialPkg != "com.touchlink.android" &&
+                !singleFocusedWindowCheckProvider(baseline.initialPkg, baseline.initialWindowId)
+            ) {
+                return blockedResult(
+                    errorCode = "WINDOW_CONTEXT_CHANGED",
+                    detail = "执行期间目标窗口焦点、归属或遮挡状态已变更，已安全停止",
                 )
             }
             if (baseline.initialSource == WeChatWindowSource.PRIMARY_VERIFIED) {
@@ -1245,7 +1288,9 @@ class ObservationCollector internal constructor(
             val evts = bridge.eventsSince(lastEventCursorMs)
             lastEventCursorMs = nowMs
             if (evts.isNotEmpty()) {
-                envelope.put("last_action_events", JSONArray(evts.takeLast(12)))
+                val masked = evts.takeLast(12).map { SafetyGate.maskSensitiveOtpText(it) }
+                if (masked.any { it.second }) envelope.put("safety_redacted", true)
+                envelope.put("last_action_events", JSONArray(masked.map { it.first }))
             }
         }
 

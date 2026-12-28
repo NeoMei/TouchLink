@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from app.core.protocol import ObservationEnvelope, RpcExecutionResult, UiNode
-from app.core.safety_gate import evaluate_action_safety
+from app.core.safety_gate import evaluate_action_safety, pending_safety_action
 from app.handlers.agentic_memory import (
     EXIT_CHECKER_SYSTEM_PROMPT,
     compress_history_into_capsules,
@@ -60,7 +60,7 @@ AGENTIC_SYSTEM_PROMPT = """你是 TouchLink · 灵指（软硬双驱 SOTA Androi
 - `click_node`: `{"type":"click_node","selector":{"node_id":12,"text":"搜索"},"x":500,"y":120}`
 - `long_click_node`: `{"type":"long_click_node","selector":{"node_id":12},"x":500,"y":500,"ms":650}`
 - `double_tap`: `{"type":"double_tap","selector":{"node_id":12},"x":500,"y":500}`
-- `set_text`: `{"type":"set_text","selector":{"node_id":12},"x":500,"y":930,"text":"内容","clear_first":true,"submit":false}`（若目标 App 如微信隐藏无障碍树导致 `node_count=0`，直接给出输入框中心 `(x,y)` 与 `text`，系统会自动精准聚焦并走 ESP32 粘贴中文；**注意：设备连着 ESP32 蓝牙硬件键盘时，Android 默认隐藏屏幕软键盘（`ime_visible=false`），输入框即使不弹软键盘也已获得焦点可直接粘贴！** 聊天类 App 输入后请点击「发送」按钮，不要只靠 `submit=true`）
+- `set_text` 例 `{"type":"set_text","selector":{"node_id":12},"x":500,"y":930,"text":"内容","clear_first":true,"submit":false}`。普通第三方编辑器优先节点写入和无障碍输入法。仅空白、已聚焦且不提交的编辑器可尝试原生拖放。遇到 TEXT_DROP_STOPPED 或 TEXT_EDIT_UNVERIFIED 时停止，不得改用剪贴板、硬件重试或继续提交。微信沿用独立的受控输入流程。
 - `scroll_node`: `{"type":"scroll_node","direction":"down|up|left|right","precise":true}`
 - `read_list`: `{"type":"read_list","direction":"down","max_scrolls":4,"max_items":60,"query":"可选过滤词"}`（长列表/商品比价/会话列表/账单明细一键零惯性翻页、跨页去重采集，免逐页往返推理）
 - `tap_coord`: `{"type":"tap_coord","x":500,"y":500}`
@@ -238,7 +238,7 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         want_som = observe_mode in ("som_hybrid", "ui_tree_first") and has_a11y
 
         existing_state = dict(task.context_state or {})
-        is_resume = bool(existing_state.get("history") or existing_state.get("plan") or existing_state.get("capsules"))
+        is_resume = any(existing_state.get(k) for k in ("_approved_safety_tree_hash", "history", "plan", "capsules"))
         if is_resume:
             # Resuming after human_intervention or reconnect: preserve plan/history/capsules/working_memory and re-observe!
             return HandlerDecision(
@@ -316,6 +316,17 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         obs: ObservationEnvelope,
         last_step: RpcExecutionResult,
     ) -> HandlerDecision:
+        state = dict(task.context_state or {})
+        approved_safety_hash = state.get("_approved_safety_tree_hash")
+        if approved_safety_hash and (
+            approved_safety_hash == "*" or approved_safety_hash != obs.tree_hash or obs.screenshot_blocked
+            or state.get("_preferred_device_id") != task.device_id
+        ):
+            return HandlerDecision(
+                kind="human_intervention",
+                context_patch={"_approved_safety_tree_hash": "", "_approved_safety_action": None},
+                reason="审批期间设备或界面已变化，原批准已失效。请检查后重新观察",
+            )
         if obs.screenshot_blocked:
             return HandlerDecision(
                 kind="human_intervention",
@@ -328,7 +339,6 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                 reason="未配置云端 LLM_API_KEY，无法执行 agentic_mobile 决策",
             )
 
-        state = dict(task.context_state or {})
         history: list[dict[str, Any]] = list(state.get("history") or [])
         capsules: list[dict[str, Any]] = list(state.get("capsules") or [])
         screen_ledger: list[dict[str, Any]] = list(state.get("screen_ledger") or [])
@@ -591,6 +601,10 @@ class AgenticMobileHandler(BaseAppGroupHandler):
             "last_expected_outcome": expected_outcome,
         }
 
+        if approved_safety_hash:
+            # After any new model decision, this grant must never survive into the next step.
+            base_patch.update(_approved_safety_tree_hash="", _approved_safety_action=None)
+
         if dec == "complete":
             # Pro profile / final verification gate: run independent read-only Exit Checker before declaring success
             max_chk_rejects = int(policy.get("max_checker_rejections", 2))
@@ -715,14 +729,12 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         requested_exec = str(parsed.get("executor", "auto")).lower()
         safety_mode = str(task.input_payload.get("safety_mode") or policy.get("safety_mode") or "payments").lower()
         blocked_pkgs = list(policy.get("blocked_packages") or [])
-        approved_safety_hash = str(state.get("_approved_safety_tree_hash") or "").strip() or None
 
         # Fast-Action Burst (`decision == "batch"` or `batch_actions` non-empty) for transient UI controls
         raw_batch = parsed.get("batch_actions")
         if dec == "batch" or (isinstance(raw_batch, list) and len(raw_batch) >= 2):
             batch_items = raw_batch if isinstance(raw_batch, list) else []
             norm_steps: list[dict[str, Any]] = []
-            consumed_approval = False
             for item in batch_items[:5]:
                 if not isinstance(item, dict):
                     continue
@@ -735,27 +747,33 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                     obs,
                     mode=safety_mode,
                     blocked_packages=blocked_pkgs,
-                    approval_tree_hash=approved_safety_hash,
                 )
                 if not s_dec.allowed:
-                    base_patch["_pending_safety_tree_hash"] = s_dec.tree_hash or obs.tree_hash
-                    base_patch["_approved_safety_tree_hash"] = ""
+                    # A grant covers exactly the blocked action, never the rest of a burst.
+                    # Re-observe before deciding on any further steps.
+                    if (approved_safety_hash and not norm_steps
+                            and mapped_act == state.get("_approved_safety_action")
+                            and s_dec.category in {"payment", "destructive", "send_message"}):
+                        parsed["action"] = act_obj
+                        break
+                    base_patch.update(pending_safety_action(mapped_act, s_dec.category, s_dec.tree_hash))
                     return HandlerDecision(
                         kind="human_intervention",
                         context_patch=base_patch,
                         output_result=extracted or ({"working_memory": working_memory} if working_memory else None),
                         reason=s_dec.reason,
                     )
-                if approved_safety_hash and s_dec.category != "safe":
-                    consumed_approval = True
                 step_spec: dict[str, Any] = {"action": mapped_act}
                 if "wait_after_ms" in item:
                     step_spec["wait_after_ms"] = int(item["wait_after_ms"])
                 norm_steps.append(step_spec)
 
+            if norm_steps and approved_safety_hash:
+                return HandlerDecision(
+                    kind="human_intervention", context_patch=base_patch,
+                    reason="审批后动作序列已变化，请检查后重新观察",
+                )
             if norm_steps:
-                if consumed_approval:
-                    base_patch["_approved_safety_tree_hash"] = ""
                 chosen_batch_exec = "esp32" if (observe_mode == "vision_only" or not has_a11y) and has_esp32 else requested_exec
                 batch_record = {"type": "batch", "steps": norm_steps}
                 history.append(
@@ -781,8 +799,6 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                 }
                 if blocked_pkgs:
                     batch_policy["blocked_packages"] = blocked_pkgs
-                if consumed_approval and approved_safety_hash:
-                    batch_policy["approval_tree_hash"] = approved_safety_hash
                 if obs.snapshot_id:
                     batch_policy["snapshot_id"] = obs.snapshot_id
                 return HandlerDecision(
@@ -810,11 +826,20 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                 action = {"type": "wait", "ms": 1000}
         action = _remap_crop_coords_in_place(action, active_crop_box)
 
+        if approved_safety_hash and action != state.get("_approved_safety_action"):
+            return HandlerDecision(kind="human_intervention", context_patch=base_patch,
+                                   reason="待执行动作与批准的动作不同，原批准已失效")
+
         if dec == "read_list" or str(action.get("type") or "").lower() == "read_list":
+            check = evaluate_action_safety({"type": "read_list"}, obs, blocked_packages=blocked_pkgs)
+            if not check.allowed:
+                return HandlerDecision(kind="human_intervention", context_patch=base_patch, reason=check.reason)
             list_directive: dict[str, Any] = {
                 "task_id": task.task_id,
                 "direction": str(action.get("direction") or "down"),
-                "max_scrolls": int(action.get("max_scrolls") or 4),
+                "expected_package": obs.pkg,
+                "max_scrolls": int(action["max_scrolls"]) if action.get("max_scrolls") is not None else 4,
+                "blocked_packages": blocked_pkgs,
                 "max_items": int(action.get("max_items") or 60),
                 "query": str(action.get("query") or ""),
                 "fuse_ocr": obs.pkg != "com.tencent.mm" and bool(action.get("fuse_ocr", True)),
@@ -852,8 +877,7 @@ class AgenticMobileHandler(BaseAppGroupHandler):
             approval_tree_hash=approved_safety_hash,
         )
         if not safety_dec.allowed:
-            base_patch["_pending_safety_tree_hash"] = safety_dec.tree_hash or obs.tree_hash
-            base_patch["_approved_safety_tree_hash"] = ""
+            base_patch.update(pending_safety_action(action, safety_dec.category, safety_dec.tree_hash))
             return HandlerDecision(
                 kind="human_intervention",
                 context_patch=base_patch,
@@ -895,9 +919,6 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         base_patch["last_action_fp"] = act_fp
         base_patch["last_decision_kind"] = "exec"
 
-        if approved_safety_hash:
-            base_patch["_approved_safety_tree_hash"] = ""
-
         directive_payload: dict[str, Any] = {
             "task_id": task.task_id,
             "executor": chosen_exec,
@@ -919,12 +940,12 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         }
         if blocked_pkgs:
             directive_payload["blocked_packages"] = blocked_pkgs
-        if approved_safety_hash:
-            directive_payload["approval_tree_hash"] = approved_safety_hash
         if obs.snapshot_id:
             directive_payload["snapshot_id"] = obs.snapshot_id
         if "idempotent" in parsed:
             directive_payload["idempotent"] = bool(parsed["idempotent"])
+        if approved_safety_hash:
+            directive_payload.update(approval_tree_hash=approved_safety_hash, fallback="none", idempotent=False)
         if isinstance(parsed.get("expect"), dict):
             directive_payload["expect"] = parsed["expect"]
 

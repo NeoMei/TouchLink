@@ -454,13 +454,14 @@ object UiTreeExtractor {
                 var text = boundNodeText(rawText, isPassword, maskPasswords, preserveFullText)
                 val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
                 val desc = boundNodeDesc(rawDesc, preserveFullText)
-                if (text.isEmpty() && desc.isEmpty() && !isPassword && validBounds &&
+                if (text.isEmpty() && desc.isEmpty() && !isPassword && !node.isEditable && validBounds &&
                     (node.isClickable || node.isCheckable) &&
                     !WeChatInAppAccountDetector.isWeChatPackage(nodePkg.ifBlank { entryPkg })
                 ) {
                     val nbLookup = rectToNorm(rect, safeW, safeH)
                     val cachedEvtLabel = AgentAccessibilityService.Companion.EventTextCache.lookup(
                         nodePkg.ifBlank { entryPkg },
+                        node.windowId,
                         nbLookup,
                         now,
                     )

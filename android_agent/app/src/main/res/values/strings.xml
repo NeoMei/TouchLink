@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="a11y_service_desc">TouchLink · 灵指 混合执行无障碍服务：提取精简界面树并执行高效语义点击/输入，受限场景自动降级至 ESP32 硬件触控。</string>
+    <string name="native_text_drop">TouchLink · 拖放输入</string>
 </resources>

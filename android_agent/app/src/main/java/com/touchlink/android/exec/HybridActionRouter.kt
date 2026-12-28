@@ -5,6 +5,7 @@ import com.touchlink.android.a11y.NodeSelector
 import com.touchlink.android.a11y.UiTreeSnapshot
 import com.touchlink.android.agent.AgentRuntime
 import com.touchlink.android.wechat.SOURCE_PROOF_OCR_CONTACT_PROFILE
+import com.touchlink.android.wechat.WeChatInAppAccountDetector
 import com.touchlink.android.wechat.WeChatIsolationController
 import com.touchlink.android.wechat.WeChatVerifiedSendOcr
 import kotlinx.coroutines.delay
@@ -266,7 +267,8 @@ class HybridActionRouter internal constructor(
 
         // Pre-execution Safety Net (target drift self-healing & unexpected dialog/disappearance interception)
         var effectiveAction = action
-        var effectivePolicy = policy
+        val approved = !policy.approvalTreeHash.isNullOrBlank()
+        var effectivePolicy = if (approved) policy.copy(idempotent = false, fallback = "none") else policy
         var healedCenterOverride: Pair<Int, Int>? = null
         var preValidatedLiveSnap: UiTreeSnapshot? = null
         if (!requireVerifiedStable && bridge.hasService() && PreExecutionSafetyNet.shouldValidate(action, policy)) {
@@ -289,7 +291,7 @@ class HybridActionRouter internal constructor(
                     healedCenterOverride = verdict.healedCenter
                     if (verdict.wasShifted) {
                         // Target shifted on live screen: drop stale snapshotId so executors bind against live coordinates/tree
-                        effectivePolicy = policy.copy(snapshotId = null)
+                        effectivePolicy = effectivePolicy.copy(snapshotId = null)
                         AgentRuntime.log("SAFE", "执行前安全网坐标自愈($type): ${verdict.note}")
                     }
                 }
@@ -300,8 +302,9 @@ class HybridActionRouter internal constructor(
         if (!requireVerifiedStable) {
             val safetySnap: UiTreeSnapshot? = if (bridge.hasService() && type !in setOf("wait", "list_packages")) {
                 preValidatedLiveSnap
-                    ?: bridge.getCachedSnapshot(effectivePolicy.snapshotId)
-                    ?: if (effectivePolicy.safetyMode != SafetyGate.Mode.OFF || currentPkg in SafetyGate.PASSWORD_MANAGER_PACKAGES || currentPkg in effectivePolicy.blockedPackages) {
+                    ?: (if (approved || !effectivePolicy.safetyNet || effectivePolicy.snapshotId == null) null
+                        else bridge.getCachedSnapshot(effectivePolicy.snapshotId))
+                    ?: if (approved || effectivePolicy.safetyMode != SafetyGate.Mode.OFF || currentPkg in SafetyGate.PASSWORD_MANAGER_PACKAGES || currentPkg in effectivePolicy.blockedPackages) {
                         bridge.captureUiTree(maxNodes = 120, updateCache = false).also { preValidatedLiveSnap = it }
                     } else {
                         null
@@ -362,7 +365,10 @@ class HybridActionRouter internal constructor(
         }
 
         // Stealth hardware-preferred mode: use ESP32 HID directly when ready
-        if (VerifiedSendRoutingPolicy.canUseStealthEsp32(requireVerifiedStable, humanize, effectivePolicy.executor) &&
+        // Give ordinary third-party editors the verified set-text/IME path before any clipboard write.
+        val preferEditor = type == "set_text" && bridge.hasService() &&
+            !WeChatInAppAccountDetector.isWeChatPackage(currentPkg)
+        if (!approved && !preferEditor && VerifiedSendRoutingPolicy.canUseStealthEsp32(requireVerifiedStable, humanize, effectivePolicy.executor) &&
             esp32Executor.isReady() && canFallbackToEsp32(type)
         ) {
             val pt = healedCenterOverride ?: resolvePointIfA11yAvailable(effectiveAction, humanize, effectivePolicy.snapshotId)
@@ -451,6 +457,7 @@ class HybridActionRouter internal constructor(
             humanize = humanize,
             snapshotId = effectivePolicy.snapshotId,
             guardCheck = dispatchGuard,
+            allowClickFallback = !approved,
         )
         if (!l2Result.ok && ActionIsolationGuard.isBlockedResult(l2Result)) return l2Result
         if (requireVerifiedStable && !l2Result.ok) {
@@ -461,6 +468,9 @@ class HybridActionRouter internal constructor(
                     "${l2Result.fallbackReason ?: l2Result.errorCode ?: "rejected"}); ESP32 fallback forbidden",
             )
         }
+
+        // Even a failed expect after a verified edit must not trigger a second input via HID.
+        if (preferEditor) return attachExpectIfNeeded(l2Result, effectivePolicy, beforeHash)
 
         if (l2Result.ok) {
             // If caller specified an explicit post-condition (`expect`), verify it directly!
