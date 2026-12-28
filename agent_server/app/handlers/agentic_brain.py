@@ -18,7 +18,7 @@ from app.handlers.agentic_memory import (
     update_screen_ledger_and_detect_revisit,
 )
 from app.handlers.base import AppGroupConfig, BaseAppGroupHandler, HandlerDecision, TaskRuntimeContext
-from app.handlers.llm_client import ModelClient, extract_json_object
+from app.handlers.llm_client import ModelClient, extract_json_object, llm_role_scope
 from app.services.app_guides import get_dynamic_app_guide
 
 logger = logging.getLogger("agent_server.agentic_brain")
@@ -530,7 +530,8 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         # Call cloud VLM (when screenshot present) or fast text LLM (with graceful fallback if VLM endpoint rejects images)
         if obs.screenshot_b64 and not vision_disabled:
             try:
-                raw = await self.llm.complete_vision(AGENTIC_SYSTEM_PROMPT, user_prompt, obs.screenshot_b64, expect_json=True)
+                with llm_role_scope("planner"):
+                    raw = await self.llm.complete_vision(AGENTIC_SYSTEM_PROMPT, user_prompt, obs.screenshot_b64, expect_json=True)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in (400, 404, 422):
                     logger.warning(
@@ -539,11 +540,13 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                         exc.response.text[:160],
                     )
                     vision_disabled = True
-                    raw = await self.llm.complete_text(AGENTIC_SYSTEM_PROMPT, user_prompt, expect_json=True)
+                    with llm_role_scope("planner"):
+                        raw = await self.llm.complete_text(AGENTIC_SYSTEM_PROMPT, user_prompt, expect_json=True)
                 else:
                     raise
         else:
-            raw = await self.llm.complete_text(AGENTIC_SYSTEM_PROMPT, user_prompt, expect_json=True)
+            with llm_role_scope("planner"):
+                raw = await self.llm.complete_text(AGENTIC_SYSTEM_PROMPT, user_prompt, expect_json=True)
 
         # Parse LLM JSON with 1 automatic repair retry on malformed output
         try:
@@ -555,7 +558,8 @@ class AgenticMobileHandler(BaseAppGroupHandler):
                 f"{parse_err}\n请仅输出修复后的单个合法 JSON 对象（不要包含 Markdown 代码块或任何解释）。\n"
                 f"原输出片段：{raw[:600]}"
             )
-            repaired_raw = await self.llm.complete_text(AGENTIC_SYSTEM_PROMPT, repair_prompt, expect_json=True)
+            with llm_role_scope("fast"):
+                repaired_raw = await self.llm.complete_text(AGENTIC_SYSTEM_PROMPT, repair_prompt, expect_json=True)
             parsed = extract_json_object(repaired_raw)
         dec = str(parsed.get("decision", "fail")).lower()
         if dec == "act":
@@ -825,6 +829,22 @@ class AgenticMobileHandler(BaseAppGroupHandler):
             else:
                 action = {"type": "wait", "ms": 1000}
         action = _remap_crop_coords_in_place(action, active_crop_box)
+        if (
+            obs.screenshot_b64
+            and not vision_disabled
+            and not active_crop_box
+            and obs.node_count == 0
+            and str(action.get("type") or "").lower() in ("tap_coord", "click_node", "double_tap", "long_click_node")
+            and not (isinstance(action.get("selector"), dict) and action["selector"].get("node_id") is not None)
+            and hasattr(self.llm, "_needs_external_grounder")
+            and self.llm._needs_external_grounder()
+        ):
+            action = await self._refine_unnumbered_coord_with_grounder(
+                action=action,
+                goal=goal,
+                thought=thought,
+                screenshot_b64=obs.screenshot_b64,
+            )
 
         if approved_safety_hash and action != state.get("_approved_safety_action"):
             return HandlerDecision(kind="human_intervention", context_patch=base_patch,
@@ -956,6 +976,46 @@ class AgenticMobileHandler(BaseAppGroupHandler):
             reason=thought or f"执行 {action.get('type')}",
         )
 
+    async def _refine_unnumbered_coord_with_grounder(
+        self,
+        *,
+        action: dict[str, Any],
+        goal: str,
+        thought: str,
+        screenshot_b64: str,
+    ) -> dict[str, Any]:
+        """Refines pure-vision coordinates using the dedicated grounder model when distinct from planner."""
+        target_hint = thought or goal
+        prompt = (
+            "只定位屏幕上当前要点击的目标中心点。使用归一化坐标 0..1000（左上角 0,0，右下角 1000,1000）。\n"
+            f"任务目标：{goal}\n"
+            f"本步意图：{target_hint}\n"
+            '严格只输出 JSON：{"found":true,"point":[nx,ny]}（若无法确定则返回 {"found":false}）。'
+        )
+        try:
+            with llm_role_scope("grounder"):
+                raw = await self.llm.complete_vision(
+                    "你是高精度手机 UI 视觉坐标定位器，只输出合法 JSON。",
+                    prompt,
+                    screenshot_b64,
+                    expect_json=True,
+                    temperature=0.0,
+                )
+            obj = extract_json_object(raw)
+            pt = obj.get("point") or obj.get("point_2d") or obj.get("coordinate")
+            if obj.get("found") is False or not isinstance(pt, list) or len(pt) < 2:
+                return action
+            nx = int(round(float(pt[0])))
+            ny = int(round(float(pt[1])))
+            if 0 <= nx <= 1000 and 0 <= ny <= 1000:
+                refined = dict(action)
+                refined["x"] = nx
+                refined["y"] = ny
+                return refined
+        except Exception as exc:
+            logger.debug("Dedicated grounder refinement skipped: %s", exc)
+        return action
+
     async def _verify_exit_with_checker(
         self,
         *,
@@ -981,21 +1041,22 @@ class AgenticMobileHandler(BaseAppGroupHandler):
         audit_prompt = "\n".join(audit_lines)
 
         try:
-            if obs.screenshot_b64 and not vision_disabled:
-                raw_chk = await self.llm.complete_vision(
-                    EXIT_CHECKER_SYSTEM_PROMPT,
-                    audit_prompt,
-                    obs.screenshot_b64,
-                    expect_json=True,
-                    temperature=0.0,
-                )
-            else:
-                raw_chk = await self.llm.complete_text(
-                    EXIT_CHECKER_SYSTEM_PROMPT,
-                    audit_prompt,
-                    expect_json=True,
-                    temperature=0.0,
-                )
+            with llm_role_scope("fast"):
+                if obs.screenshot_b64 and not vision_disabled:
+                    raw_chk = await self.llm.complete_vision(
+                        EXIT_CHECKER_SYSTEM_PROMPT,
+                        audit_prompt,
+                        obs.screenshot_b64,
+                        expect_json=True,
+                        temperature=0.0,
+                    )
+                else:
+                    raw_chk = await self.llm.complete_text(
+                        EXIT_CHECKER_SYSTEM_PROMPT,
+                        audit_prompt,
+                        expect_json=True,
+                        temperature=0.0,
+                    )
             chk_obj = extract_json_object(raw_chk)
             verdict = str(chk_obj.get("verdict") or "pass").strip().lower()
             reason = str(chk_obj.get("reason") or "").strip()

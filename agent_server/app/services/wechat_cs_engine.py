@@ -30,7 +30,7 @@ from app.db.models import (
     new_id,
     utcnow,
 )
-from app.handlers.llm_client import ModelClient, extract_json_object
+from app.handlers.llm_client import ModelClient, extract_json_object, llm_role_scope
 
 logger = logging.getLogger("agent_server.wechat_cs_engine")
 
@@ -277,12 +277,13 @@ async def match_intent_llm_rule(
         f"客户消息：{message}\n\n候选语义规则：\n{json.dumps(candidates, ensure_ascii=False)}"
     )
     try:
-        raw = await client.complete_text(
-            system_prompt=sys_prompt,
-            user_prompt=user_prompt,
-            expect_json=True,
-            temperature=0.1,
-        )
+        with llm_role_scope("fast"):
+            raw = await client.complete_text(
+                system_prompt=sys_prompt,
+                user_prompt=user_prompt,
+                expect_json=True,
+                temperature=0.1,
+            )
         parsed = extract_json_object(raw)
         if parsed.get("matched") and float(parsed.get("confidence") or 0) >= 0.72:
             rid = str(parsed.get("rule_id") or "").strip()
@@ -442,12 +443,13 @@ async def generate_official_agent_reply(
 
         if llm.is_configured:
             try:
-                ans = await llm.complete_text(
-                    system_prompt=sys_prompt,
-                    user_prompt=user_msg,
-                    expect_json=False,
-                    temperature=0.3,
-                )
+                with llm_role_scope("planner"):
+                    ans = await llm.complete_text(
+                        system_prompt=sys_prompt,
+                        user_prompt=user_msg,
+                        expect_json=False,
+                        temperature=0.3,
+                    )
                 cleaned = (ans or "").strip()
                 if cleaned:
                     return {

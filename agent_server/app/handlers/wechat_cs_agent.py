@@ -15,7 +15,7 @@ from app.db.models import (
 )
 from app.db.session import db_manager
 from app.handlers.base import AppGroupConfig, BaseAppGroupHandler, HandlerDecision, TaskRuntimeContext
-from app.handlers.llm_client import ModelClient, extract_json_object
+from app.handlers.llm_client import ModelClient, extract_json_object, llm_role_scope
 from app.services.wechat_cs_engine import (
     AmbiguousCustomerError,
     CustomerIdentityConflictError,
@@ -974,19 +974,20 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
                 scope_rule = "只识别普通客户私聊（跳过群聊、公众号、服务通知、微信支付、文件传输助手）。"
 
             try:
-                raw = await self.llm.complete_vision(
-                    system_prompt=(
-                        f"你是微信客服视觉助理。检查微信聊天列表截图，找出最靠上的【带红色未读角标】会话。{scope_rule}\n"
-                        f"{skip_hint}。\n"
-                        "如果存在，仅返回 JSON: "
-                        "{\"found\":true,\"customer\":\"昵称或群名\",\"preview\":\"预览文字\",\"is_group\":false,\"x\":500,\"y\":260}"
-                        "（x,y 为 0..1000 归一化坐标）；否则返回 {\"found\":false}。"
-                    ),
-                    user_prompt="请找出最上方需要客服接待且不在跳过列表中的未读会话。",
-                    screenshot_b64=obs.screenshot_b64,
-                    expect_json=True,
-                    temperature=0.1,
-                )
+                with llm_role_scope("fast"):
+                    raw = await self.llm.complete_vision(
+                        system_prompt=(
+                            f"你是微信客服视觉助理。检查微信聊天列表截图，找出最靠上的【带红色未读角标】会话。{scope_rule}\n"
+                            f"{skip_hint}。\n"
+                            "如果存在，仅返回 JSON: "
+                            "{\"found\":true,\"customer\":\"昵称或群名\",\"preview\":\"预览文字\",\"is_group\":false,\"x\":500,\"y\":260}"
+                            "（x,y 为 0..1000 归一化坐标）；否则返回 {\"found\":false}。"
+                        ),
+                        user_prompt="请找出最上方需要客服接待且不在跳过列表中的未读会话。",
+                        screenshot_b64=obs.screenshot_b64,
+                        expect_json=True,
+                        temperature=0.1,
+                    )
                 data = extract_json_object(raw)
                 if isinstance(data, dict) and data.get("found"):
                     cname = str(data.get("customer") or "微信客户").strip()
@@ -1018,21 +1019,22 @@ class WeChatCustomerServiceHandler(BaseAppGroupHandler):
         """
         if obs.screenshot_b64 and self.llm.is_configured:
             try:
-                raw = await self.llm.complete_vision(
-                    system_prompt=(
-                        "你是微信聊天界面视觉解析器。读取当前对话中对方（左侧气泡）最新发来的消息，以及屏幕上可见的最近 2~6 条历史对话。\n"
-                        "若对方发的是图片/截图，请用简短中文概括图片关键内容（如订单号、商品、报错信息）放在 text 里，msg_type='image'；\n"
-                        "若为语音且下方有转文字则提取转文字，否则写'[语音]'，msg_type='voice'；\n"
-                        "若为文件/小程序/商品卡片/引用回复，提取完整标题与正文并标明对应 msg_type。\n"
-                        "仅返回 JSON：\n"
-                        "{\"text\":\"客户最新消息或媒体内容摘要\",\"msg_type\":\"text|image|voice|file|miniprogram|card|quote\","
-                        "\"recent_messages\":[{\"role\":\"user|assistant\",\"content\":\"...\"}]}"
-                    ),
-                    user_prompt="提取对方最新消息、媒体类型以及屏幕内可见上下文。",
-                    screenshot_b64=obs.screenshot_b64,
-                    expect_json=True,
-                    temperature=0.1,
-                )
+                with llm_role_scope("fast"):
+                    raw = await self.llm.complete_vision(
+                        system_prompt=(
+                            "你是微信聊天界面视觉解析器。读取当前对话中对方（左侧气泡）最新发来的消息，以及屏幕上可见的最近 2~6 条历史对话。\n"
+                            "若对方发的是图片/截图，请用简短中文概括图片关键内容（如订单号、商品、报错信息）放在 text 里，msg_type='image'；\n"
+                            "若为语音且下方有转文字则提取转文字，否则写'[语音]'，msg_type='voice'；\n"
+                            "若为文件/小程序/商品卡片/引用回复，提取完整标题与正文并标明对应 msg_type。\n"
+                            "仅返回 JSON：\n"
+                            "{\"text\":\"客户最新消息或媒体内容摘要\",\"msg_type\":\"text|image|voice|file|miniprogram|card|quote\","
+                            "\"recent_messages\":[{\"role\":\"user|assistant\",\"content\":\"...\"}]}"
+                        ),
+                        user_prompt="提取对方最新消息、媒体类型以及屏幕内可见上下文。",
+                        screenshot_b64=obs.screenshot_b64,
+                        expect_json=True,
+                        temperature=0.1,
+                    )
                 data = extract_json_object(raw)
                 if isinstance(data, dict) and str(data.get("text") or "").strip():
                     mtype = str(data.get("msg_type") or "text").strip().lower()

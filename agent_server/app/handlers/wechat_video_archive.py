@@ -13,7 +13,7 @@ from app.handlers.base import (
     HandlerDecision,
     TaskRuntimeContext,
 )
-from app.handlers.llm_client import ModelClient, extract_json_object
+from app.handlers.llm_client import ModelClient, extract_json_object, llm_role_scope
 from app.services.agentwiki_capture import (
     AgentWikiCaptureClient,
     crop_cover_image_b64,
@@ -274,12 +274,13 @@ class WeChatVideoArchiveHandler(BaseAppGroupHandler):
             if not self.llm.is_configured:
                 return HandlerDecision(kind="fail", reason="VLM 未配置（LLM_API_KEY 为空），无法识别微信视频号卡片")
 
-            raw = await self.llm.complete_vision(
-                system_prompt=VISION_SCAN_VIDEOS_PROMPT,
-                user_prompt="请识别当前「文件传输助手」页面中所有的微信视频号视频卡片，输出 JSON。",
-                screenshot_b64=obs.screenshot_b64,
-                expect_json=True,
-            )
+            with llm_role_scope("fast"):
+                raw = await self.llm.complete_vision(
+                    system_prompt=VISION_SCAN_VIDEOS_PROMPT,
+                    user_prompt="请识别当前「文件传输助手」页面中所有的微信视频号视频卡片，输出 JSON。",
+                    screenshot_b64=obs.screenshot_b64,
+                    expect_json=True,
+                )
             parsed = extract_json_object(raw)
             seen_fps = set(state.get("processed_fingerprints") or [])
             queue: list[dict[str, Any]] = []
@@ -326,12 +327,13 @@ class WeChatVideoArchiveHandler(BaseAppGroupHandler):
             current = dict(state.get("current_video") or {})
             tap_x, tap_y = 325, 380
             if obs.screenshot_b64 and self.llm.is_configured:
-                raw = await self.llm.complete_vision(
-                    system_prompt=VISION_FIND_POPUP_FORWARD_PROMPT,
-                    user_prompt="请定位长按弹出菜单中的「转发」按钮坐标。",
-                    screenshot_b64=obs.screenshot_b64,
-                    expect_json=True,
-                )
+                with llm_role_scope("grounder"):
+                    raw = await self.llm.complete_vision(
+                        system_prompt=VISION_FIND_POPUP_FORWARD_PROMPT,
+                        user_prompt="请定位长按弹出菜单中的「转发」按钮坐标。",
+                        screenshot_b64=obs.screenshot_b64,
+                        expect_json=True,
+                    )
                 parsed = extract_json_object(raw)
                 if parsed.get("found"):
                     tap_x = int(parsed.get("tap_x") or tap_x)
@@ -355,12 +357,13 @@ class WeChatVideoArchiveHandler(BaseAppGroupHandler):
         if stage == "pick_yuanbao":
             tap_x, tap_y = 435, 260
             if obs.screenshot_b64 and self.llm.is_configured:
-                raw = await self.llm.complete_vision(
-                    system_prompt=VISION_FIND_YUANBAO_RECIPIENT_PROMPT,
-                    user_prompt="请定位「元宝」联系人的点击坐标。",
-                    screenshot_b64=obs.screenshot_b64,
-                    expect_json=True,
-                )
+                with llm_role_scope("grounder"):
+                    raw = await self.llm.complete_vision(
+                        system_prompt=VISION_FIND_YUANBAO_RECIPIENT_PROMPT,
+                        user_prompt="请定位「元宝」联系人的点击坐标。",
+                        screenshot_b64=obs.screenshot_b64,
+                        expect_json=True,
+                    )
                 parsed = extract_json_object(raw)
                 if parsed.get("found"):
                     tap_x = int(parsed.get("tap_x") or tap_x)
@@ -391,12 +394,13 @@ class WeChatVideoArchiveHandler(BaseAppGroupHandler):
             current = dict(state.get("current_video") or {})
             parsed: dict[str, Any] = {}
             if obs.screenshot_b64 and self.llm.is_configured:
-                raw = await self.llm.complete_vision(
-                    system_prompt=VISION_CHECK_YUANBAO_CARD_PROMPT,
-                    user_prompt="请判断元宝是否已生成最新的视频分析卡片，并返回标题和点击坐标。",
-                    screenshot_b64=obs.screenshot_b64,
-                    expect_json=True,
-                )
+                with llm_role_scope("fast"):
+                    raw = await self.llm.complete_vision(
+                        system_prompt=VISION_CHECK_YUANBAO_CARD_PROMPT,
+                        user_prompt="请判断元宝是否已生成最新的视频分析卡片，并返回标题和点击坐标。",
+                        screenshot_b64=obs.screenshot_b64,
+                        expect_json=True,
+                    )
                 parsed = extract_json_object(raw)
 
             if not parsed.get("is_ready"):
@@ -532,12 +536,13 @@ class WeChatVideoArchiveHandler(BaseAppGroupHandler):
             copy_x, copy_y = 212, 800
             fallback_text = ""
             if obs.screenshot_b64 and self.llm.is_configured:
-                raw = await self.llm.complete_vision(
-                    system_prompt=VISION_FIND_COPY_OR_EXTRACT_PROMPT,
-                    user_prompt="请定位元宝分析卡片底部的复制按钮坐标（避开删除按钮），并抄录可见正文作为兜底。",
-                    screenshot_b64=obs.screenshot_b64,
-                    expect_json=True,
-                )
+                with llm_role_scope("grounder"):
+                    raw = await self.llm.complete_vision(
+                        system_prompt=VISION_FIND_COPY_OR_EXTRACT_PROMPT,
+                        user_prompt="请定位元宝分析卡片底部的复制按钮坐标（避开删除按钮），并抄录可见正文作为兜底。",
+                        screenshot_b64=obs.screenshot_b64,
+                        expect_json=True,
+                    )
                 parsed = extract_json_object(raw)
                 if parsed.get("copy_found"):
                     copy_x = int(parsed.get("copy_x") or copy_x)
