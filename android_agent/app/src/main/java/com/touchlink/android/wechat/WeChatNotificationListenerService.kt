@@ -3,10 +3,13 @@ package com.touchlink.android.wechat
 import android.app.ActivityOptions
 import android.app.Notification
 import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
 import android.os.Build
 import android.os.Process
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import com.touchlink.android.agent.AgentRuntime
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -34,6 +37,18 @@ class WeChatNotificationListenerService : NotificationListenerService() {
 
         private fun normalizeTitleKey(raw: String): String =
             raw.trim().replace(TITLE_COUNT_PREFIX_RE, "").trim()
+
+        fun requestRebindIfEnabled(context: Context): Boolean {
+            if (_connected.value) return false
+            if (!WeChatIsolationController.isNotificationListenerEnabled(context)) return false
+            return runCatching {
+                requestRebind(ComponentName(context, WeChatNotificationListenerService::class.java))
+                AgentRuntime.log("ISO", "已请求系统重新绑定微信通知监听服务")
+                true
+            }.onFailure { err ->
+                AgentRuntime.log("ISO", "请求重新绑定微信通知监听失败: ${err::class.simpleName}")
+            }.getOrDefault(false)
+        }
 
         fun tryOpenRecentPrimaryChatIntent(title: String, maxAgeMs: Long = 45_000L): Boolean {
             val cleanTitle = normalizeTitleKey(title)

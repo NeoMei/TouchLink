@@ -3818,6 +3818,8 @@ class AgentForegroundService : Service() {
     @Volatile
     private var autoDutyStartedAtMs: Long = 0L
     @Volatile
+    private var lastNotifRebindAttemptAtMs: Long = 0L
+    @Volatile
     private var showingPermissionGuidanceBanner: Boolean = false
     @Volatile
     private var showingPrimaryLoginGuidanceBanner: Boolean = false
@@ -4133,6 +4135,12 @@ class AgentForegroundService : Service() {
         if (!WeChatNotificationListenerService.connected.value &&
             System.currentTimeMillis() - autoDutyStartedAtMs >= 4_500L
         ) {
+            val listenerEnabled = WeChatIsolationController.isNotificationListenerEnabled(this)
+            val nowMs = System.currentTimeMillis()
+            if (listenerEnabled && nowMs - lastNotifRebindAttemptAtMs >= 30_000L) {
+                lastNotifRebindAttemptAtMs = nowMs
+                WeChatNotificationListenerService.requestRebindIfEnabled(this)
+            }
             showingPermissionGuidanceBanner = true
             floatingBall.updateGuidanceAction(
                 visible = true,
@@ -4141,8 +4149,12 @@ class AgentForegroundService : Service() {
                 onTap = { openSystemPermissionSettings(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS) },
             )
             val render = overlayCoordinator.onReceptionUpdate(
-                title = "需开启通知读取权限",
-                subtitle = "点「去开启」授权后可捕获后台新消息通知",
+                title = if (listenerEnabled) "通知监听正在重连" else "需开启通知读取权限",
+                subtitle = if (listenerEnabled) {
+                    "已授权但系统未绑定，正在自动重连；久未恢复可点「去开启」重开开关"
+                } else {
+                    "点「去开启」授权后可捕获后台新消息通知"
+                },
                 showBackfillActions = false,
                 liveActive = false,
                 isShow = true,

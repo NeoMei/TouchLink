@@ -1517,4 +1517,57 @@ class WeChatPreparePrivateChatTest {
         assertTrue(switchAllowedRes.errorCode, switchAllowedRes.ok)
         assertEquals("cv_srv_new_b", switchAllowedRes.contactVerificationId)
     }
+
+    @Test
+    fun ocrSoleWindowHelpersDistinguishTransientJitterAndHardStops() {
+        val valid = VisibleWindowMeta(
+            pkg = WECHAT_PACKAGE,
+            windowTitle = "微信",
+            windowId = 42,
+            isFocused = true,
+            isActive = true,
+            isDialog = false,
+            rootReadable = true,
+            osWindowUserMatchPrimary = true,
+        )
+        assertNull(WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(listOf(valid)))
+        assertFalse(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(listOf(valid)))
+
+        // Empty list or momentary focus/active/rootReadable/windowId wobble counts as transient jitter.
+        assertTrue(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(emptyList()))
+        assertEquals("WECHAT_SOURCE_UNKNOWN", WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(emptyList()))
+
+        val unfocused = valid.copy(isFocused = false)
+        assertTrue(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(listOf(unfocused)))
+        assertEquals("WECHAT_SOURCE_UNKNOWN", WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(listOf(unfocused)))
+
+        val unreadable = valid.copy(rootReadable = false)
+        assertTrue(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(listOf(unreadable)))
+        assertEquals("WECHAT_SOURCE_UNKNOWN", WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(listOf(unreadable)))
+
+        val noWinId = valid.copy(windowId = 0)
+        assertTrue(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(listOf(noWinId)))
+        assertEquals("WECHAT_SOURCE_UNKNOWN", WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(listOf(noWinId)))
+
+        // Hard safety stops must NEVER be treated as transient jitter and must return exact codes (not LIVE_RECEPTION_NOT_ACTIVE).
+        val dialog = valid.copy(isDialog = true)
+        assertFalse(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(listOf(dialog)))
+        assertEquals("DIALOG_ACTIVE", WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(listOf(dialog)))
+
+        val cloneUser = valid.copy(osWindowUserMatchPrimary = false)
+        assertFalse(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(listOf(cloneUser)))
+        assertEquals("CLONE_WINDOW_FORBIDDEN", WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(listOf(cloneUser)))
+
+        val cloneTitle = valid.copy(windowTitle = "微信 (分身)")
+        assertFalse(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(listOf(cloneTitle)))
+        assertEquals("CLONE_WINDOW_FORBIDDEN", WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(listOf(cloneTitle)))
+
+        val wrongPkg = valid.copy(pkg = "com.android.settings")
+        assertFalse(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(listOf(wrongPkg)))
+        assertEquals("NOT_IN_WECHAT", WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(listOf(wrongPkg)))
+
+        val multiWin = listOf(valid, valid.copy(windowId = 43))
+        assertFalse(WeChatPrivateChatPreparer.isTransientOcrWindowJitter(multiWin))
+        assertEquals("WECHAT_SOURCE_UNKNOWN", WeChatPrivateChatPreparer.classifyOcrSoleWindowFailure(multiWin))
+    }
 }

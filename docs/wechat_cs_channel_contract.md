@@ -195,6 +195,8 @@ SuperBots 通道接口（`/api/v1/services/wechat-cs/channel/*`）支持两种 B
     "customer_name": "林女士",
     "status": "ui_displayed",
     "delivery_confidence": "ui_verified",
+    "receipt_scope": "sender_ui_only",
+    "recipient_delivery_status": "unknown",
     "retry_allowed": false,
     "verification": {
       "chat_title_verified": true,
@@ -238,3 +240,19 @@ SuperBots 通道接口（`/api/v1/services/wechat-cs/channel/*`）支持两种 B
   - `wechat_cs_get_profile` 返回 `binding_version`、`channel_type`、`event_seq`、`consumer_cursor_seq`、`needs_unread_reconcile`。
   - `wechat_cs_check_unread` / `wechat_cs_open_and_read_chat` / `wechat_cs_send_reply` / `wechat_cs_execute_action` 全部通过真实 `DeviceWsHub.call_rpc` 调用 Android，正确解包嵌套 `observation` 并严格校验动作结果与目标窗口标题，离线不换机。
   - `wechat_cs_send_reply` 支持可选 `client_request_id`、`expected_binding_version`、`expected_takeover_version`、`expected_last_inbound_seq`，返回 `status` (`ui_displayed` / `failed` / `unknown`) 与 `delivery_confidence`。
+
+---
+
+## 7. 真机升级后通知监听重绑（ColorOS 16）
+
+- 现象：在 ColorOS 16（如 OnePlus PJE110）上执行 `adb install --user 0 -r` 保留数据覆盖安装后，`OplusAppStartupManager`（`Type bsfn`）可能拦截系统对 `WeChatNotificationListenerService` 的首次自动绑定，导致设置里显示已授权但 `Live notification listeners` 中缺失该组件、`ServiceRecord` 为 `app=null`，后台通知唤醒失效。
+- 处置：客户端已在 `AgentForegroundService` 中调用官方 `NotificationListenerService.requestRebind(...)`（30 秒冷却，已授权未绑定时文案显示「通知监听正在重连」）；若 ColorOS 仍未恢复绑定，升级拉起托管后需补执行一次开关重绑并回读确认：
+  ```sh
+  COMP="com.touchlink.android/com.touchlink.android.wechat.WeChatNotificationListenerService"
+  adb shell "cmd notification disallow_listener $COMP"
+  sleep 1
+  adb shell "cmd notification allow_listener $COMP"
+  adb shell "dumpsys notification | grep -A 20 'Live notification listeners'"
+  adb shell "dumpsys activity services $COMP | grep -E 'ServiceRecord|app='"
+  ```
+- 验收标准：`Live notification listeners` 包含 `com.touchlink.android/.wechat.WeChatNotificationListenerService`，且 `ServiceRecord` 的 `app=ProcessRecord{...}` 非 `null`。
