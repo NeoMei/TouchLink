@@ -1353,6 +1353,37 @@ async def is_loopback_operator_echo(
         ts = _as_utc(row.created_at)
         if ts is None or ts >= cutoff:
             return True
+
+    # Also suppress wrapped OCR tail fragments of recent outbound operator receipts
+    # (e.g. `(非客户已读回执)` from `[003] 正文已在客服微信界面显示（非客户已读回执）`).
+    def _fold_echo(s: str) -> str:
+        t = (s or "").strip().lstrip("|｜").strip()
+        for a, b in (("（", "("), ("）", ")"), ("，", ","), ("。", "."), ("：", ":"), ("；", ";"), ("！", "!"), ("？", "?")):
+            t = t.replace(a, b)
+        return re.sub(r"\s+", "", t)
+
+    folded_in = _fold_echo(text)
+    if len(folded_in) >= 4:
+        recent_out = list(
+            (
+                await session.execute(
+                    select(WeChatCsOperatorMessage)
+                    .where(
+                        WeChatCsOperatorMessage.subscription_id == subscription_id,
+                        WeChatCsOperatorMessage.direction == "outbound",
+                    )
+                    .order_by(WeChatCsOperatorMessage.created_at.desc())
+                    .limit(10)
+                )
+            ).scalars().all()
+        )
+        for row in recent_out:
+            ts = _as_utc(row.created_at)
+            if ts is not None and ts < cutoff:
+                continue
+            folded_out = _fold_echo(row.content_text or "")
+            if folded_out and folded_in in folded_out:
+                return True
     return False
 
 

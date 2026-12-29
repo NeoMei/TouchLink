@@ -259,6 +259,15 @@ internal object VerifiedOperatorCommand {
         """^\s*\[\d{1,6}\]\s*(?:已交还|已作废|已过期|尚未接管|不可交还|未指定)""",
     )
     private val COMMAND_VERB_PREFIX_RE = Regex("""^\s*(?:接管|交还|记录|回|绑定)""")
+    private val RECEIPT_TAIL_ECHO_RE = Regex(
+        """(?:非客户已读回执|正文已在客服微信界面显示|已处于.{0,12}人工接管|已取消排队AI回复|智能体可恢复接待|已受理经理回复|禁止自动重发)""",
+    )
+
+    fun isLikelyReceiptEchoText(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return false
+        return RECEIPT_TAIL_ECHO_RE.containsMatchIn(t)
+    }
 
     sealed interface PendingEntry {
         val index: Int
@@ -336,7 +345,11 @@ internal object VerifiedOperatorCommand {
                 }
                 continue
             }
-            if (stickyEnabled && rawText.isNotEmpty() && !COMMAND_VERB_PREFIX_RE.containsMatchIn(rawText)) {
+            if (stickyEnabled &&
+                rawText.isNotEmpty() &&
+                !COMMAND_VERB_PREFIX_RE.containsMatchIn(rawText) &&
+                !isLikelyReceiptEchoText(rawText)
+            ) {
                 if (!isAlreadySubmitted(anchorText, rawText)) {
                     return PendingEntry.StickyReply(candIdx, rawText)
                 }

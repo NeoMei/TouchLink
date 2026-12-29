@@ -275,6 +275,14 @@ class VerifiedOperatorCommandTest {
         assertTrue(liveEntry is VerifiedOperatorCommand.PendingEntry.StickyReply)
         assertEquals(3, liveEntry?.index)
         assertEquals("嗯，我已经对接了。", liveEntry?.canonicalText)
+
+        // Wrapped receipt tail `(非客户已读回执)` must NEVER be forwarded as a sticky reply!
+        val echoScreen = liveForwardScreen + item(left, "(非客户已读回执)", 4)
+        assertNull(
+            VerifiedOperatorCommand.selectPendingOperatorEntry(echoScreen, allowStickyReply = true) { a, t ->
+                a == liveForwardScreen[2].text && t == "嗯，我已经对接了。"
+            },
+        )
     }
 
     @Test fun stopsBeforeNonReceiptSelfBubbleToPreventReplay() {
