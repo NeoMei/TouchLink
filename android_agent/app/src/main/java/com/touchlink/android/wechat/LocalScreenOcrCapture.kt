@@ -2013,6 +2013,23 @@ object LocalScreenOcrCapture {
         return c1 == c2
     }
 
+    private fun isSingleNonDigitCjkDiff(orig: String, crop: String): Boolean {
+        val a = canonicalForCropCompare(orig)
+        val b = canonicalForCropCompare(crop)
+        if (a.length != b.length || a.length < 8) return false
+        var diffs = 0
+        var cjkCount = 0
+        for (i in a.indices) {
+            if (a[i].code in 0x4E00..0x9FFF) cjkCount++
+            if (a[i] != b[i]) {
+                if (a[i].isDigit() || b[i].isDigit() || a[i] in 'A'..'Z' || a[i] in 'a'..'z' || b[i] in 'A'..'Z' || b[i] in 'a'..'z') return false
+                diffs++
+                if (diffs > 1) return false
+            }
+        }
+        return diffs == 1 && cjkCount >= 6
+    }
+
     private fun cropDiffDiag(orig: String, crop: String): String {
         val a = canonicalForCropCompare(orig)
         val b = canonicalForCropCompare(crop)
@@ -2095,11 +2112,23 @@ object LocalScreenOcrCapture {
                 val matchRaw = textsRaw.isNotEmpty() &&
                     matchesCropCorroborationText(orig.text, joinedRaw, isWxId = false) &&
                     minConfRaw >= 0.45f
+                val isStrictCmd = VerifiedOperatorCommand.parse(orig.text) != null
+                val cropsAgree = !isStrictCmd && textsRaw.isNotEmpty() &&
+                    matchesCropCorroborationText(joined, joinedRaw, isWxId = false) &&
+                    minCropConf >= 0.45f && minConfRaw >= 0.45f
+                val singleCjkJitter = !isStrictCmd && textsRaw.isNotEmpty() &&
+                    isSingleNonDigitCjkDiff(orig.text, joinedRaw) &&
+                    orig.confidence >= 0.55f && minConfRaw >= 0.55f
                 android.util.Log.i(
                     "TouchLink",
-                    "[OCR] mlkit_op_fb matchRaw=$matchRaw origConf=${"%.3f".format(orig.confidence)} c1=${"%.3f".format(minCropConf)} cRaw=${"%.3f".format(minConfRaw)} origLen=${orig.text.length} rawLen=${joinedRaw.length} ${cropDiffDiag(orig.text, joinedRaw)}",
+                    "[OCR] mlkit_op_fb matchRaw=$matchRaw cropsAgree=$cropsAgree singleCjk=$singleCjkJitter origConf=${"%.3f".format(orig.confidence)} c1=${"%.3f".format(minCropConf)} cRaw=${"%.3f".format(minConfRaw)} origLen=${orig.text.length} rawLen=${joinedRaw.length} ${cropDiffDiag(orig.text, joinedRaw)}",
                 )
                 if (matchRaw) {
+                    updated[entry.index] = orig.copy(mlkitCropCorroborated = true)
+                } else if (cropsAgree) {
+                    // Two independent 2x crops agree verbatim -> trust their consensus over full-frame jitter.
+                    updated[entry.index] = orig.copy(text = joinedRaw, mlkitCropCorroborated = true)
+                } else if (singleCjkJitter) {
                     updated[entry.index] = orig.copy(mlkitCropCorroborated = true)
                 }
                 continue
