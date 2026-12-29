@@ -3212,32 +3212,68 @@ class AgentForegroundService : Service() {
                     it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
                 )
         }
-        val last = visible.lastOrNull() ?: return reject("EMPTY", "未识别到经理聊天消息气泡")
-        if (visible.size < 2 || last.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) {
-            return reject("UNCONFIRMED_TAIL_" + last.side.name, "最新消息不是经理发来的新指令气泡")
+        val latestItem = visible.lastOrNull() ?: return reject("EMPTY", "未识别到经理聊天消息气泡")
+        if (visible.size < 2) {
+            return reject("UNCONFIRMED_TAIL_" + latestItem.side.name, "最新消息气泡不足，无法锚定经理指令")
         }
+        val selectedIdx = VerifiedOperatorCommand.selectPendingOperatorCommandIndex(
+            visible = visible,
+            maxLookback = 6,
+            isAlreadySubmitted = { anchorText, cmd ->
+                val hash = VerifiedOperatorCommand.digest(
+                    "${contact.subscriptionId}|${contact.bindingVersion}|$anchorText|${cmd.canonicalText}"
+                )
+                "op:$hash" in submittedOperatorDedupeKeys
+            },
+        )
+        if (selectedIdx == null) {
+            val code = if (latestItem.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
+                !VerifiedOperatorCommand.isSystemReceiptText(latestItem.text)
+            ) {
+                "UNCONFIRMED_TAIL_" + latestItem.side.name
+            } else {
+                "NOT_OPERATOR_COMMAND"
+            }
+            return reject(code, "未检测到待执行的有效短号指令（支持：记录/接管/回/交还 + 短号）")
+        }
+        val targetItem = visible[selectedIdx]
+        val priorAnchor = visible[selectedIdx - 1]
 
         val overlappingConflict = conflictBlocks.firstOrNull { (bBounds, _) ->
-            bBounds.size == 4 && last.bounds.size == 4 &&
-                bBounds[3] >= last.bounds[1] - 12 && bBounds[1] <= last.bounds[3] + 12
+            bBounds.size == 4 && targetItem.bounds.size == 4 &&
+                bBounds[3] >= targetItem.bounds[1] - 12 && bBounds[1] <= targetItem.bounds[3] + 12
         }?.second
         if (overlappingConflict != null) {
             return reject(overlappingConflict.errorCode, overlappingConflict.reasonZh)
         }
 
-        if (!last.hasCorroboratedConfidence && !WeChatChatBackfillVerifier.hasValidHighConfidence(last.confidence)) {
-            return reject("OCR_LOW_CONFIDENCE", "最新经理指令识字置信度不足")
+        if (!targetItem.hasCorroboratedConfidence && !WeChatChatBackfillVerifier.hasValidHighConfidence(targetItem.confidence)) {
+            return reject("OCR_LOW_CONFIDENCE", "经理指令识字置信度不足")
         }
 
-        val parsedCmd = VerifiedOperatorCommand.parse(last.text)
-            ?: return reject("NOT_OPERATOR_COMMAND", "最新左气泡不是有效短号指令（支持：记录/接管/回/交还 + 短号）")
+        val parsedCmd = VerifiedOperatorCommand.parse(targetItem.text)
+            ?: return reject("NOT_OPERATOR_COMMAND", "目标左气泡不是有效短号指令（支持：记录/接管/回/交还 + 短号）")
         val usedSecondaryRescue = rescuedVerbBlockText != null &&
             VerifiedOperatorCommand.canonical(rescuedVerbBlockText!!) == parsedCmd.canonicalText
 
-        val priorAnchor = visible[visible.lastIndex - 1]
+        if (WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(readings)) {
+            return reject("CHAT_NOT_AT_BOTTOM", "当前会话不在底部最新消息处")
+        }
+        val readingsForTarget = if (selectedIdx < visible.lastIndex && targetItem.bounds.size == 4) {
+            // Preserve header, anchor, target bubble, and bottom input chrome while excluding
+            // newer trailing bubbles/receipts below targetItem so single-command resume verifies cleanly.
+            readings.filter { blk ->
+                blk.boundsNorm.size != 4 ||
+                    blk.boundsNorm[1] <= targetItem.bounds[3] + 4 ||
+                    blk.boundsNorm[1] >= 890
+            }
+        } else {
+            readings
+        }
+
         val reader = com.touchlink.android.wechat.WeChatLiveReceptionEngine()
         val result = reader.resumeInterruptedOcrWithPriorTailAnchor(
-            ocrBlocks = readings,
+            ocrBlocks = readingsForTarget,
             input = input,
             guardDecision = decision,
             contactSession = contact,
@@ -3250,11 +3286,11 @@ class AgentForegroundService : Service() {
         )
         if (result.status != LiveReceptionStatus.ACTIVE || result.pendingCount != 1) {
             val code = result.errorCode.ifBlank { "NO_UNIQUE_NEW_COMMAND" }
-            return reject(code, "未能唯一锚定最新经理指令（$code）")
+            return reject(code, "未能唯一锚定经理指令（$code）")
         }
         val msg = reader.peekAllPending().singleOrNull()
             ?: return reject("QUEUE_CHANGED", "指令提取队列状态变化")
-        if (msg.contentText != last.text ||
+        if (msg.contentText != targetItem.text ||
             msg.roleWire != "operator" ||
             WeChatIsolationController.engine.getActiveVerifiedContact()?.serverVerificationId != msg.contactVerificationId
         ) {

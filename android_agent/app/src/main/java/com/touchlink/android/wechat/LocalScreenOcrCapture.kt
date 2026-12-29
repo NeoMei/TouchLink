@@ -2025,13 +2025,14 @@ object LocalScreenOcrCapture {
             if (isWxId && b.confidence < 0.88f) return@filter true
             b.confidence < WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE &&
                 (b.secondaryText.isBlank() || b.secondaryConfidence < WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE) &&
-                b.boundsNorm[1] in 75..860 &&
+                b.boundsNorm[1] in 75..890 &&
                 b.boundsNorm[2] > b.boundsNorm[0] &&
                 b.boundsNorm[3] > b.boundsNorm[1]
         }.sortedWith(compareBy<IndexedValue<OcrLineBlock>> {
             val t = it.value.text.trim()
             when {
                 t.startsWith("微信号") -> 0
+                VerifiedOperatorCommand.parse(t) != null -> 0
                 t.startsWith("绑定") -> 1
                 it.value.boundsNorm[1] in 95..200 && it.value.text.length <= 10 -> 2
                 it.value.boundsNorm[1] < 460 && it.value.text.length <= 12 -> 3
@@ -2046,6 +2047,7 @@ object LocalScreenOcrCapture {
             if (source.isRecycled) break
             val orig = updated[entry.index]
             val isWxId = orig.text.trim().startsWith("微信号") || orig.text.trim().startsWith("WeChat ID")
+            val isOpCmd = VerifiedOperatorCommand.parse(orig.text) != null
             val lines = withTimeoutOrNull(1800L) {
                 recognizeContrastRowCrop(source, orig.boundsNorm, context)
             }.orEmpty()
@@ -2054,6 +2056,27 @@ object LocalScreenOcrCapture {
             val joined = texts.joinToString("")
             val minCropConf = lines.minOf { it.confidence }
             val matched = canonicalForCropCompare(joined) == canonicalForCropCompare(orig.text) && minCropConf >= 0.45f
+            if (isOpCmd && !matched) {
+                // Contrast matrix (2x - 245) can clip thin CJK/digit strokes on crisp WeChat bubbles.
+                // Confirm with an independent unenhanced 2x crop only when canonical text matches verbatim.
+                val linesRaw = withTimeoutOrNull(1800L) {
+                    recognizeContrastRowCrop(source, orig.boundsNorm, context, tight = false, enhance = false)
+                }.orEmpty()
+                val textsRaw = linesRaw.map { it.text.trim() }.filter { it.isNotEmpty() }
+                val joinedRaw = textsRaw.joinToString("")
+                val minConfRaw = linesRaw.minOfOrNull { it.confidence } ?: 0f
+                val matchRaw = textsRaw.isNotEmpty() &&
+                    canonicalForCropCompare(joinedRaw) == canonicalForCropCompare(orig.text) &&
+                    minConfRaw >= 0.45f
+                android.util.Log.i(
+                    "TouchLink",
+                    "[OCR] mlkit_op_fb matchRaw=$matchRaw origConf=${"%.3f".format(orig.confidence)} c1=${"%.3f".format(minCropConf)} cRaw=${"%.3f".format(minConfRaw)} origLen=${orig.text.length} rawLen=${joinedRaw.length}",
+                )
+                if (matchRaw) {
+                    updated[entry.index] = orig.copy(mlkitCropCorroborated = true)
+                }
+                continue
+            }
             if (isWxId && !matched) {
                 // High-confidence single OCR error on 微信号 (e.g. missing a letter). Try a tighter crop without contrast filter.
                 val lines2 = withTimeoutOrNull(1800L) {

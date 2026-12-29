@@ -248,6 +248,48 @@ internal object VerifiedOperatorCommand {
         )
     }
 
+    private val SYSTEM_RECEIPT_PREFIX_RE = Regex("""^\s*\[\d{1,6}\]\s*""")
+
+    fun isSystemReceiptText(text: String): Boolean = SYSTEM_RECEIPT_PREFIX_RE.containsMatchIn(text)
+
+    /**
+     * Selects the oldest unexecuted valid operator command among trailing LEFT_INBOUND bubbles
+     * (walking backwards up to [maxLookback] bubbles and allowing our own `[NNN]` system receipts,
+     * while stopping strictly at any non-receipt RIGHT_SELF bubble so historical commands behind
+     * manual messages are never replayed).
+     */
+    fun selectPendingOperatorCommandIndex(
+        visible: List<WeChatChatBackfillVerifier.ParsedChatItem>,
+        maxLookback: Int = 6,
+        isAlreadySubmitted: (anchorText: String, parsed: ParsedCommand) -> Boolean,
+    ): Int? {
+        if (visible.size < 2) return null
+        val leftIndices = ArrayList<Int>()
+        var idx = visible.lastIndex
+        var seen = 0
+        while (idx >= 1 && seen < maxLookback) {
+            val item = visible[idx]
+            seen++
+            when (item.side) {
+                WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND -> leftIndices.add(idx)
+                WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF -> {
+                    if (!isSystemReceiptText(item.text)) break
+                }
+                else -> break
+            }
+            idx--
+        }
+        // Scan oldest-to-newest so burst commands execute in FIFO order (e.g. 接管 003 before 回 003 ...)
+        for (candIdx in leftIndices.asReversed()) {
+            val parsed = parse(visible[candIdx].text) ?: continue
+            val anchorText = visible[candIdx - 1].text.trim()
+            if (!isAlreadySubmitted(anchorText, parsed)) {
+                return candIdx
+            }
+        }
+        return null
+    }
+
     data class Pending(
         val message: LiveInboundMessage,
         val customerId: String,
