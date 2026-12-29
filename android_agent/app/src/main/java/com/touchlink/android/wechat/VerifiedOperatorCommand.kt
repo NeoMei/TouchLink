@@ -77,7 +77,7 @@ internal object VerifiedOperatorCommand {
     fun parse(text: String): ParsedCommand? {
         val t = text.trim()
         if (t.isEmpty() || t.any { it.isISOControl() }) return null
-        Regex("""(接管|交还) *(\d{1,6})""").matchEntire(t)?.let { m ->
+        Regex("""(接管|交还) *(\d{1,6})[\s。.！!]*""").matchEntire(t)?.let { m ->
             val verb = m.groupValues[1]
             val code = m.groupValues[2]
             val kind = if (verb == "接管") Kind.TAKEOVER else Kind.RELEASE
@@ -87,7 +87,7 @@ internal object VerifiedOperatorCommand {
                 canonicalText = "$verb $code",
             )
         }
-        Regex("""记录 *(\d{1,6})(?: +(?:第)?(\d{1,4})页?)?""").matchEntire(t)?.let { m ->
+        Regex("""记录 *(\d{1,6})(?: +(?:第)?(\d{1,4})页?)?[\s。.！!]*""").matchEntire(t)?.let { m ->
             val code = m.groupValues[1]
             val rawPage = m.groupValues[2]
             val pageNum = if (rawPage.isEmpty()) 1 else rawPage.toIntOrNull()?.takeIf { it >= 1 } ?: return null
@@ -99,7 +99,7 @@ internal object VerifiedOperatorCommand {
                 page = pageNum,
             )
         }
-        Regex("""回 *(\d{1,6})(?: +|(?=[一-鿿]))(.{1,160})""").matchEntire(t)?.let { m ->
+        Regex("""回 *(\d{1,6})(?:[ \u3000]*[,，:：、][ \u3000]*| +|(?=[一-鿿]))(.{1,160})""").matchEntire(t)?.let { m ->
             val code = m.groupValues[1]
             val body = m.groupValues[2]
             return ParsedCommand(
@@ -249,20 +249,59 @@ internal object VerifiedOperatorCommand {
     }
 
     private val SYSTEM_RECEIPT_PREFIX_RE = Regex("""^\s*\[\d{1,6}\]\s*""")
+    private val TERMINAL_RECEIPT_RE = Regex("""^\s*\[\d{1,6}\]\s*(?:已接管|已交还)""")
+    private val ACTIVE_TAKEOVER_RECEIPT_RE = Regex("""^\s*\[\d{1,6}\]\s*(?:已接管|已发给|已转达|已发送|已记录)""")
+    private val CLOSED_TAKEOVER_RECEIPT_RE = Regex("""^\s*\[\d{1,6}\]\s*(?:已交还|已作废|已过期|未指定)""")
+    private val COMMAND_VERB_PREFIX_RE = Regex("""^\s*(?:接管|交还|记录|回|绑定)""")
+
+    sealed interface PendingEntry {
+        val index: Int
+        val canonicalText: String
+        val summaryLabel: String
+
+        data class Command(
+            override val index: Int,
+            val parsed: ParsedCommand,
+        ) : PendingEntry {
+            override val canonicalText: String get() = parsed.canonicalText
+            override val summaryLabel: String get() = parsed.redactedSummary(false)
+        }
+
+        data class StickyReply(
+            override val index: Int,
+            val text: String,
+        ) : PendingEntry {
+            override val canonicalText: String get() = text
+            override val summaryLabel: String get() = "直发回复（${text.codePointCount(0, text.length)}字）"
+        }
+    }
 
     fun isSystemReceiptText(text: String): Boolean = SYSTEM_RECEIPT_PREFIX_RE.containsMatchIn(text)
 
+    fun isStickyTakeoverActive(visible: List<WeChatChatBackfillVerifier.ParsedChatItem>): Boolean {
+        for (i in visible.lastIndex downTo 0) {
+            val item = visible[i]
+            if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) continue
+            val t = item.text
+            if (CLOSED_TAKEOVER_RECEIPT_RE.containsMatchIn(t)) return false
+            if (ACTIVE_TAKEOVER_RECEIPT_RE.containsMatchIn(t)) return true
+            if (t.contains("等待接管")) return false
+        }
+        return false
+    }
+
     /**
-     * Selects the oldest unexecuted valid operator command among trailing LEFT_INBOUND bubbles
-     * (walking backwards up to [maxLookback] bubbles and allowing our own `[NNN]` system receipts,
-     * while stopping strictly at any non-receipt RIGHT_SELF bubble so historical commands behind
-     * manual messages are never replayed).
+     * Selects the oldest unexecuted operator command or (when a live `[NNN] 已接管` receipt is the
+     * latest receipt on screen) a sticky bare-text reply among trailing LEFT_INBOUND bubbles.
+     * Stops strictly at `[NNN] 已接管` / `[NNN] 已交还` receipts and any non-receipt RIGHT_SELF bubble
+     * so historical `接管` bubbles above a receipt are never re-scanned or replayed.
      */
-    fun selectPendingOperatorCommandIndex(
+    fun selectPendingOperatorEntry(
         visible: List<WeChatChatBackfillVerifier.ParsedChatItem>,
         maxLookback: Int = 6,
-        isAlreadySubmitted: (anchorText: String, parsed: ParsedCommand) -> Boolean,
-    ): Int? {
+        allowStickyReply: Boolean = false,
+        isAlreadySubmitted: (anchorText: String, canonicalText: String) -> Boolean,
+    ): PendingEntry? {
         if (visible.size < 2) return null
         val leftIndices = ArrayList<Int>()
         var idx = visible.lastIndex
@@ -273,21 +312,48 @@ internal object VerifiedOperatorCommand {
             when (item.side) {
                 WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND -> leftIndices.add(idx)
                 WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF -> {
+                    if (TERMINAL_RECEIPT_RE.containsMatchIn(item.text)) break
                     if (!isSystemReceiptText(item.text)) break
                 }
                 else -> break
             }
             idx--
         }
-        // Scan oldest-to-newest so burst commands execute in FIFO order (e.g. 接管 003 before 回 003 ...)
+        val stickyEnabled = allowStickyReply && isStickyTakeoverActive(visible)
         for (candIdx in leftIndices.asReversed()) {
-            val parsed = parse(visible[candIdx].text) ?: continue
+            val rawText = visible[candIdx].text.trim()
             val anchorText = visible[candIdx - 1].text.trim()
-            if (!isAlreadySubmitted(anchorText, parsed)) {
-                return candIdx
+            val parsed = parse(rawText)
+            if (parsed != null) {
+                if (!isAlreadySubmitted(anchorText, parsed.canonicalText)) {
+                    return PendingEntry.Command(candIdx, parsed)
+                }
+                continue
+            }
+            if (stickyEnabled && rawText.isNotEmpty() && !COMMAND_VERB_PREFIX_RE.containsMatchIn(rawText)) {
+                if (!isAlreadySubmitted(anchorText, rawText)) {
+                    return PendingEntry.StickyReply(candIdx, rawText)
+                }
             }
         }
         return null
+    }
+
+    fun selectPendingOperatorCommandIndex(
+        visible: List<WeChatChatBackfillVerifier.ParsedChatItem>,
+        maxLookback: Int = 6,
+        isAlreadySubmitted: (anchorText: String, parsed: ParsedCommand) -> Boolean,
+    ): Int? {
+        val entry = selectPendingOperatorEntry(
+            visible = visible,
+            maxLookback = maxLookback,
+            allowStickyReply = false,
+            isAlreadySubmitted = { anchorText, canonicalText ->
+                val cmd = parse(canonicalText) ?: return@selectPendingOperatorEntry true
+                isAlreadySubmitted(anchorText, cmd)
+            },
+        )
+        return (entry as? PendingEntry.Command)?.index
     }
 
     data class Pending(

@@ -3066,3 +3066,177 @@ async def test_takeover_receipt_stale_heartbeat_no_open_app_chooser_stop_and_sep
             )
     finally:
         await phone.detach()
+
+
+def test_parse_operator_command_voice_punctuation():
+    from app.services.wechat_operator_relay import parse_operator_command
+
+    assert parse_operator_command("回 003，你收到我发的信息了吗？") == {
+        "kind": "reply",
+        "handle_code": "003",
+        "body": "你收到我发的信息了吗？",
+        "error_code": "",
+    }
+    assert parse_operator_command("回003: 您好") == {
+        "kind": "reply",
+        "handle_code": "003",
+        "body": "您好",
+        "error_code": "",
+    }
+    assert parse_operator_command("回 003您好") == {
+        "kind": "reply",
+        "handle_code": "003",
+        "body": "您好",
+        "error_code": "",
+    }
+    assert parse_operator_command("接管 003。")["kind"] == "takeover"
+    assert parse_operator_command("交还003！")["kind"] == "release"
+    assert parse_operator_command("记录 003。")["kind"] == "history"
+    assert parse_operator_command("普通回复文本")["kind"] == "bare_text_blocked"
+
+
+@pytest.mark.asyncio
+async def test_sticky_operator_relay_routes_only_when_single_active_takeover(monkeypatch):
+    from app.config import settings
+    from app.db.models import Device, ServiceSubscription, User, WeChatCsCustomer, WeChatCsRelaySession
+    from app.services.wechat_operator_relay import handle_operator_message_event
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setattr(settings, "wechat_cs_sticky_operator_relay", True)
+    db = DatabaseManager("sqlite+aiosqlite:///:memory:")
+    await db.init_db()
+    now = datetime.now(timezone.utc)
+    try:
+        async with db.session_factory() as s:
+            u = User(id="u_stk", username="stk", role="user")
+            d = Device(id="dev_stk", token_hash="tok", status="offline")
+            sub = ServiceSubscription(
+                id="sub_stk",
+                user_id="u_stk",
+                service_code="wechat_cs",
+                status="active",
+                channel_type="device_wechat",
+                bound_device_id="dev_stk",
+                wechat_id="neomei",
+                wechat_clone_slot="primary",
+                binding_version=2,
+                channel_config_json={
+                    "operator_relay": {
+                        "enabled": True,
+                        "binding_state": "bound",
+                        "operator_id": "op_mgr",
+                        "operator_display_name": "点点",
+                        "operator_wechat_id": "mgr_wx",
+                        "identity_confidence": "verified_device",
+                        "stable_contact_id_verified": True,
+                        "relay_binding_version": 3,
+                    }
+                },
+            )
+            c1 = WeChatCsCustomer(
+                id="c_stk_1",
+                subscription_id="sub_stk",
+                user_id="u_stk",
+                customer_name="酷客",
+                stable_contact_id="quukk2026",
+                stable_contact_verified=True,
+                stable_contact_binding_version=2,
+                human_takeover=True,
+                takeover_version=5,
+                assigned_owner="human:op_mgr",
+            )
+            c2 = WeChatCsCustomer(
+                id="c_stk_2",
+                subscription_id="sub_stk",
+                user_id="u_stk",
+                customer_name="客户二",
+                stable_contact_id="cust2",
+                stable_contact_verified=True,
+                stable_contact_binding_version=2,
+                human_takeover=True,
+                takeover_version=2,
+                assigned_owner="human:op_mgr",
+            )
+            h1 = WeChatCsRelaySession(
+                id="rlh_1",
+                subscription_id="sub_stk",
+                user_id="u_stk",
+                round_seq=1,
+                handle_code="003",
+                client_request_id="req_1",
+                customer_id="c_stk_1",
+                customer_name="酷客",
+                operator_id="op_mgr",
+                binding_version=2,
+                relay_binding_version=3,
+                takeover_version=5,
+                status="active_takeover",
+                identity_confidence="verified_device",
+                expires_at=now + timedelta(hours=4),
+            )
+            s.add_all([u, d, sub, c1, c2, h1])
+            await s.commit()
+
+        fake_hub = type("_FakeHub", (), {"get_session": lambda self, _did: None, "is_connected": lambda self, _did: False})()
+        r1 = await handle_operator_message_event(
+            db,
+            fake_hub,
+            sub_id="sub_stk",
+            text="你好，请问有什么问题？",
+            sender_display_name="点点",
+            sender_wechat_id="mgr_wx",
+            device_id="dev_stk",
+            clone_slot="primary",
+            source_msg_id="stk_1",
+            dedupe_key="op:stk_1",
+            stable_contact_id="mgr_wx",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+        )
+        assert r1["error_code"] != "HANDLE_REQUIRED"
+        assert r1["command"]["command_kind"] == "reply"
+        assert r1["command"]["handle_code"] == "003"
+
+        async with db.session_factory() as s:
+            h2 = WeChatCsRelaySession(
+                id="rlh_2",
+                subscription_id="sub_stk",
+                user_id="u_stk",
+                round_seq=2,
+                handle_code="004",
+                client_request_id="req_2",
+                customer_id="c_stk_2",
+                customer_name="客户二",
+                operator_id="op_mgr",
+                binding_version=2,
+                relay_binding_version=3,
+                takeover_version=2,
+                status="active_takeover",
+                identity_confidence="verified_device",
+                expires_at=now + timedelta(hours=4),
+            )
+            s.add(h2)
+            await s.commit()
+
+        r2 = await handle_operator_message_event(
+            db,
+            fake_hub,
+            sub_id="sub_stk",
+            text="好的马上看",
+            sender_display_name="点点",
+            sender_wechat_id="mgr_wx",
+            device_id="dev_stk",
+            clone_slot="primary",
+            source_msg_id="stk_2",
+            dedupe_key="op:stk_2",
+            stable_contact_id="mgr_wx",
+            stable_contact_id_verified=True,
+            identity_confidence="verified_device",
+            from_authenticated_device_ws=True,
+        )
+        assert r2["ok"] is False
+        assert r2["error_code"] == "AMBIGUOUS_ACTIVE_HANDLES"
+        assert "003" in r2["detail"] and "004" in r2["detail"]
+    finally:
+        await db.close()

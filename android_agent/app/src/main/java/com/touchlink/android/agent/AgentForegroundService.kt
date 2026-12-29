@@ -3216,17 +3216,18 @@ class AgentForegroundService : Service() {
         if (visible.size < 2) {
             return reject("UNCONFIRMED_TAIL_" + latestItem.side.name, "最新消息气泡不足，无法锚定经理指令")
         }
-        val selectedIdx = VerifiedOperatorCommand.selectPendingOperatorCommandIndex(
+        val pendingEntry = VerifiedOperatorCommand.selectPendingOperatorEntry(
             visible = visible,
             maxLookback = 6,
-            isAlreadySubmitted = { anchorText, cmd ->
+            allowStickyReply = true,
+            isAlreadySubmitted = { anchorText, canonicalText ->
                 val hash = VerifiedOperatorCommand.digest(
-                    "${contact.subscriptionId}|${contact.bindingVersion}|$anchorText|${cmd.canonicalText}"
+                    "${contact.subscriptionId}|${contact.bindingVersion}|$anchorText|$canonicalText"
                 )
                 "op:$hash" in submittedOperatorDedupeKeys
             },
         )
-        if (selectedIdx == null) {
+        if (pendingEntry == null) {
             val code = if (latestItem.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND &&
                 !VerifiedOperatorCommand.isSystemReceiptText(latestItem.text)
             ) {
@@ -3234,8 +3235,9 @@ class AgentForegroundService : Service() {
             } else {
                 "NOT_OPERATOR_COMMAND"
             }
-            return reject(code, "未检测到待执行的有效短号指令（支持：记录/接管/回/交还 + 短号）")
+            return reject(code, "未检测到待执行的有效短号指令或接管会话回复")
         }
+        val selectedIdx = pendingEntry.index
         val targetItem = visible[selectedIdx]
         val priorAnchor = visible[selectedIdx - 1]
 
@@ -3248,13 +3250,13 @@ class AgentForegroundService : Service() {
         }
 
         if (!targetItem.hasCorroboratedConfidence && !WeChatChatBackfillVerifier.hasValidHighConfidence(targetItem.confidence)) {
-            return reject("OCR_LOW_CONFIDENCE", "经理指令识字置信度不足")
+            return reject("OCR_LOW_CONFIDENCE", "经理消息识字置信度不足")
         }
 
-        val parsedCmd = VerifiedOperatorCommand.parse(targetItem.text)
-            ?: return reject("NOT_OPERATOR_COMMAND", "目标左气泡不是有效短号指令（支持：记录/接管/回/交还 + 短号）")
-        val usedSecondaryRescue = rescuedVerbBlockText != null &&
-            VerifiedOperatorCommand.canonical(rescuedVerbBlockText!!) == parsedCmd.canonicalText
+        val canonicalOut = pendingEntry.canonicalText
+        val usedSecondaryRescue = pendingEntry is VerifiedOperatorCommand.PendingEntry.Command &&
+            rescuedVerbBlockText != null &&
+            VerifiedOperatorCommand.canonical(rescuedVerbBlockText!!) == canonicalOut
 
         if (WeChatChatBackfillVerifier.hasNotAtBottomOcrEvidence(readings)) {
             return reject("CHAT_NOT_AT_BOTTOM", "当前会话不在底部最新消息处")
@@ -3286,7 +3288,7 @@ class AgentForegroundService : Service() {
         )
         if (result.status != LiveReceptionStatus.ACTIVE || result.pendingCount != 1) {
             val code = result.errorCode.ifBlank { "NO_UNIQUE_NEW_COMMAND" }
-            return reject(code, "未能唯一锚定经理指令（$code）")
+            return reject(code, "未能唯一锚定经理消息（$code）")
         }
         val msg = reader.peekAllPending().singleOrNull()
             ?: return reject("QUEUE_CHANGED", "指令提取队列状态变化")
@@ -3298,14 +3300,14 @@ class AgentForegroundService : Service() {
         }
 
         val idHash = VerifiedOperatorCommand.digest(
-            "${msg.subscriptionId}|${msg.bindingVersion}|${priorAnchor.text.trim()}|${parsedCmd.canonicalText}"
+            "${msg.subscriptionId}|${msg.bindingVersion}|${priorAnchor.text.trim()}|$canonicalOut"
         )
         val dedupeKey = "op:$idHash"
         if (dedupeKey in submittedOperatorDedupeKeys) {
             return reject("DUPLICATE_OPERATOR_COMMAND", "该条经理指令已自动执行过")
         }
         val verifiedMsg = msg.copy(
-            contentText = parsedCmd.canonicalText,
+            contentText = canonicalOut,
             sourceMsgId = "op_$idHash",
             dedupeKey = dedupeKey,
         )
@@ -3317,8 +3319,19 @@ class AgentForegroundService : Service() {
         stagedOperatorCommand.set(null)
         pendingOperatorReply.set(null)
         floatingBall.clearOperatorActionPrompt()
-        val summary = parsedCmd.redactedSummary(usedSecondaryRescue)
-        AgentRuntime.log("RELAY", "auto-executing manager command kind=${parsedCmd.kind.wire} handle=${parsedCmd.handleCode} rescued=$usedSecondaryRescue")
+        val summary = when (pendingEntry) {
+            is VerifiedOperatorCommand.PendingEntry.Command -> pendingEntry.parsed.redactedSummary(usedSecondaryRescue)
+            is VerifiedOperatorCommand.PendingEntry.StickyReply -> pendingEntry.summaryLabel
+        }
+        val logKind = when (pendingEntry) {
+            is VerifiedOperatorCommand.PendingEntry.Command -> pendingEntry.parsed.kind.wire
+            is VerifiedOperatorCommand.PendingEntry.StickyReply -> "sticky_reply"
+        }
+        val logHandle = when (pendingEntry) {
+            is VerifiedOperatorCommand.PendingEntry.Command -> pendingEntry.parsed.handleCode
+            is VerifiedOperatorCommand.PendingEntry.StickyReply -> "auto"
+        }
+        AgentRuntime.log("RELAY", "auto-executing manager command kind=$logKind handle=$logHandle rescued=$usedSecondaryRescue")
         reportOperatorOverlay("正在自动执行经理指令", summary)
         scope.launch {
             try {
