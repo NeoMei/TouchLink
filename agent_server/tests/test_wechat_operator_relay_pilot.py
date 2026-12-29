@@ -3238,5 +3238,34 @@ async def test_sticky_operator_relay_routes_only_when_single_active_takeover(mon
         assert r2["ok"] is False
         assert r2["error_code"] == "AMBIGUOUS_ACTIVE_HANDLES"
         assert "003" in r2["detail"] and "004" in r2["detail"]
+
+        # Wrapped receipt tail echo `(非客户已读回执)` must be loop-suppressed!
+        from app.db.models import WeChatCsOperatorMessage
+        from app.services.wechat_operator_relay import is_loopback_operator_echo
+
+        async with db.session_factory() as s:
+            s.add(
+                WeChatCsOperatorMessage(
+                    id="opmsg_echo_test",
+                    subscription_id="sub_stk",
+                    user_id="u_stk",
+                    direction="outbound",
+                    operator_id="op_mgr",
+                    handle_code="003",
+                    content_text="[003] 正文已在客服微信界面显示（非客户已读回执）",
+                    delivery_status="ui_displayed",
+                )
+            )
+            await s.commit()
+            assert await is_loopback_operator_echo(
+                s,
+                subscription_id="sub_stk",
+                text="(非客户已读回执)",
+            )
+            assert not await is_loopback_operator_echo(
+                s,
+                subscription_id="sub_stk",
+                text="请问还需要什么帮助吗？",
+            )
     finally:
         await db.close()
