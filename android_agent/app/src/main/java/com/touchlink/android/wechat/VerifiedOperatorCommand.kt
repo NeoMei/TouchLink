@@ -260,7 +260,7 @@ internal object VerifiedOperatorCommand {
     )
     private val COMMAND_VERB_PREFIX_RE = Regex("""^\s*(?:接管|交还|记录|回|绑定)""")
     private val RECEIPT_TAIL_ECHO_RE = Regex(
-        """(?:非客户已读回执|正文已在客服微信界面显示|已处于.{0,12}人工接管|已取消排队AI回复|智能体可恢复接待|已受理经理回复|禁止自动重发)""",
+        """(?:已[读讀]回[执執]|非客[户戶]已|客服微信界面[显顯]示|已[处處]于.{0,12}人工接管|已取消排[队隊]AI|智能体可恢复接待|已受理[经經]理回[复復]|禁止自[动動]重[发發])""",
     )
 
     fun isLikelyReceiptEchoText(text: String): Boolean {
