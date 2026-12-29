@@ -2005,6 +2005,29 @@ object LocalScreenOcrCapture {
     private fun canonicalForCropCompare(raw: String): String =
         raw.replace('：', ':').replace(Regex("\\s+"), "").trim()
 
+    private fun matchesCropCorroborationText(orig: String, crop: String, isWxId: Boolean): Boolean {
+        if (canonicalForCropCompare(orig) == canonicalForCropCompare(crop)) return true
+        if (isWxId) return false
+        val c1 = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationLine(orig) ?: return false
+        val c2 = WeChatChatBackfillVerifier.canonicalizeCjkSentencePunctuationLine(crop) ?: return false
+        return c1 == c2
+    }
+
+    private fun cropDiffDiag(orig: String, crop: String): String {
+        val a = canonicalForCropCompare(orig)
+        val b = canonicalForCropCompare(crop)
+        val minLen = minOf(a.length, b.length)
+        var diffs = kotlin.math.abs(a.length - b.length)
+        var digitDiff = false
+        for (i in 0 until minLen) {
+            if (a[i] != b[i]) {
+                diffs++
+                if (a[i].isDigit() || b[i].isDigit()) digitDiff = true
+            }
+        }
+        return "diffs=$diffs digitDiff=$digitDiff"
+    }
+
     /**
      * When the optional PpOcr second-pass model is not packaged in the build, secondaryText stays empty
      * for every line and any line scoring in [0.40, 0.70) would otherwise fail closed forever.
@@ -2059,10 +2082,10 @@ object LocalScreenOcrCapture {
             if (texts.isEmpty()) continue
             val joined = texts.joinToString("")
             val minCropConf = lines.minOf { it.confidence }
-            val matched = canonicalForCropCompare(joined) == canonicalForCropCompare(orig.text) && minCropConf >= 0.45f
+            val matched = matchesCropCorroborationText(orig.text, joined, isWxId) && minCropConf >= 0.45f
             if (isOpCmd && !matched) {
                 // Contrast matrix (2x - 245) can clip thin CJK/digit strokes on crisp WeChat bubbles.
-                // Confirm with an independent unenhanced 2x crop only when canonical text matches verbatim.
+                // Confirm with an independent unenhanced 2x crop using the same CJK punctuation folding.
                 val linesRaw = withTimeoutOrNull(1800L) {
                     recognizeContrastRowCrop(source, orig.boundsNorm, context, tight = false, enhance = false)
                 }.orEmpty()
@@ -2070,11 +2093,11 @@ object LocalScreenOcrCapture {
                 val joinedRaw = textsRaw.joinToString("")
                 val minConfRaw = linesRaw.minOfOrNull { it.confidence } ?: 0f
                 val matchRaw = textsRaw.isNotEmpty() &&
-                    canonicalForCropCompare(joinedRaw) == canonicalForCropCompare(orig.text) &&
+                    matchesCropCorroborationText(orig.text, joinedRaw, isWxId = false) &&
                     minConfRaw >= 0.45f
                 android.util.Log.i(
                     "TouchLink",
-                    "[OCR] mlkit_op_fb matchRaw=$matchRaw origConf=${"%.3f".format(orig.confidence)} c1=${"%.3f".format(minCropConf)} cRaw=${"%.3f".format(minConfRaw)} origLen=${orig.text.length} rawLen=${joinedRaw.length}",
+                    "[OCR] mlkit_op_fb matchRaw=$matchRaw origConf=${"%.3f".format(orig.confidence)} c1=${"%.3f".format(minCropConf)} cRaw=${"%.3f".format(minConfRaw)} origLen=${orig.text.length} rawLen=${joinedRaw.length} ${cropDiffDiag(orig.text, joinedRaw)}",
                 )
                 if (matchRaw) {
                     updated[entry.index] = orig.copy(mlkitCropCorroborated = true)
