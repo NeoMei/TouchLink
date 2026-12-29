@@ -17,6 +17,7 @@ internal object VerifiedSendOcrPolicy {
         val text: String,
         val verifiedAtMs: Long,
         val surroundProven: Boolean = false,
+        val session: VerifiedContactSession? = null,
     )
 
     data class ConfirmedBubbleCredential(
@@ -37,6 +38,7 @@ internal object VerifiedSendOcrPolicy {
         val baselineBottomText: String,
         val baselineMatchCount: Int,
         val createdAtMs: Long,
+        val session: VerifiedContactSession? = null,
     )
 
     data class BubbleGroupView(val text: String, val bounds: IntArray)
@@ -82,7 +84,7 @@ internal object VerifiedSendOcrPolicy {
     // Never treat Chinese/ASCII sentence comma before digits ("好的，100元" -> "好的,100元") as a standalone decimal token;
     // keep internal number separators (1,000 / 10.50), leading decimals (.50), unary signs (+/- before digits), currency, and %.
     private val criticalToken = Regex(
-        """[A-Za-z0-9]+(?:[.,:/_\-][A-Za-z0-9]+)*|(?<![A-Za-z0-9])[+\-](?=\d|\.\d)|[¥$€£%]|(?<![A-Za-z0-9])\.(?=\d)""",
+        """[A-Za-z0-9]+(?:[.,:/_\-][A-Za-z0-9]+)*|[+\-](?=\s*(?:[¥$€£]\s*)?(?:\d|\.\s*\d))|[¥$€£%‰]|(?<![A-Za-z0-9])\.(?=\s*\d)""",
     )
 
     fun criticalTokens(raw: String): List<String> {
@@ -100,7 +102,8 @@ internal object VerifiedSendOcrPolicy {
             expected.primaryWechatId == live.primaryWechatId && expected.role == live.role
 
     private val DIGIT_SEQ_RE = Regex("""\d+(?:\.\d+)?""")
-    private val CRITICAL_NEGATION_CHARS = charArrayOf('不', '无', '未', '非', '勿')
+    // Preserve order too: "一百二十" and "二百一十" have identical character counts.
+    fun criticalHan(raw: String): String = raw.filter { it in "不无未非勿零一二三四五六七八九十百千万亿两" }
 
     /**
      * Strict-but-OCR-tolerant text equivalence. Never uses substring/prefix containment.
@@ -116,9 +119,7 @@ internal object VerifiedSendOcrPolicy {
         val digitsA = DIGIT_SEQ_RE.findAll(ca).map { it.value }.toList()
         val digitsB = DIGIT_SEQ_RE.findAll(cb).map { it.value }.toList()
         if (digitsA != digitsB) return false
-        for (neg in CRITICAL_NEGATION_CHARS) {
-            if (ca.count { it == neg } != cb.count { it == neg }) return false
-        }
+        if (criticalHan(ca) != criticalHan(cb)) return false
         val a = alnumCjkOnly(actual)
         val b = alnumCjkOnly(expected)
         if (a.isEmpty() || b.isEmpty()) return false
@@ -138,7 +139,7 @@ internal object VerifiedSendOcrPolicy {
     fun hasGroupTitleMarker(title: String): Boolean {
         val t = title.trim()
         if (t.isEmpty()) return false
-        if (Regex("\\(\\d+\\)\\s*$").containsMatchIn(t)) return true
+        if (Regex("""[（(]\s*\d+\s*[）)]$""").containsMatchIn(t)) return true
         if (t.contains("群聊") || t.contains("群成员") || t.contains("人已加入群")) return true
         return false
     }
@@ -172,7 +173,7 @@ internal object VerifiedSendOcrPolicy {
 
         if (bottomMatch !== rightGroups.lastOrNull()) return null
         if (baselineBottomBounds == null) return bottomMatch
-        if (bottomMatch.bounds[3] > baselineBottomBounds[3] + 12) return bottomMatch
+        // Hiding the input panel can shift the entire history downward, including the last bubble.
         val bottomTextChanged = !rightBubbleMatchesText(baselineBottomText, expectedReply)
         if (bottomTextChanged) return bottomMatch
         if (matches.size > baselineMatchCount) return bottomMatch
@@ -185,8 +186,10 @@ internal object VerifiedSendOcrPolicy {
         serverVerificationId: String,
         windowId: Int,
         nowMs: Long,
+        live: VerifiedContactSession? = null,
     ): ExactInputCache? {
         cache ?: return null
+        if (cache.session != null && !sameSession(cache.session, live)) return null
         if (cache.stableContactId != stableContactId || cache.serverVerificationId != serverVerificationId ||
             cache.windowId != windowId || windowId <= 0
         ) return null
@@ -218,8 +221,10 @@ internal object VerifiedSendOcrPolicy {
         serverVerificationId: String,
         windowId: Int,
         nowMs: Long,
+        live: VerifiedContactSession? = null,
     ): PendingPostSendVerification? {
         pending ?: return null
+        if (pending.session != null && !sameSession(pending.session, live)) return null
         if (pending.stableContactId != stableContactId ||
             pending.serverVerificationId != serverVerificationId ||
             pending.windowId != windowId

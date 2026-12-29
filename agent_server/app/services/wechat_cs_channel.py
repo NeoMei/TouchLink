@@ -2339,15 +2339,23 @@ async def execute_idempotent_outbound_send(
 
         async with db.session_factory() as session:
             row = await session.get(WeChatCsOutboundMessage, outbound_id)
-            db_sub = await session.get(ServiceSubscription, sub.id)
-            if verification.get("compound_rpc") and final_status == "ui_displayed":
+            # Lock in the same order as relay takeover/release, before changing ownership-sensitive state.
+            db_sub = await session.get(ServiceSubscription, sub.id, with_for_update=True)
+            if final_status == "ui_displayed":
                 # Close the gap between RPC validation and committing its outcome.
                 owner = await session.get(WeChatCsCustomer, cust_id, with_for_update=True)
-                if (owner is None or int(owner.takeover_version or 0) != cur_takeover_ver
-                        or bool(owner.human_takeover) != (relay_authorization is not None)):
+                if (db_sub is None or int(db_sub.binding_version or 1) != cur_binding_ver
+                        or db_sub.bound_device_id != dev_id or owner is None or owner.subscription_id != sub.id
+                        or int(owner.takeover_version or 0) != cur_takeover_ver
+                        or bool(owner.human_takeover) != (relay_authorization is not None)
+                        or (relay_authorization is not None and owner.assigned_owner != f"human:{relay_authorization['operator_id']}")
+                        or (require_verified_contact and (
+                            not owner.stable_contact_verified or owner.stable_contact_id != expected_cust_stable_id
+                            or int(owner.stable_contact_binding_version or 0) != cur_binding_ver
+                        ))):
                     final_status = final_conf = "unknown"
                     err_code = "SEND_RESULT_UNKNOWN"
-                    err_detail = "写入复合发送结果时接管状态已变化，禁止自动重发"
+                    err_detail = "写入发送结果时账号或接管状态已变化，禁止自动重发"
                     verification.update(post_send_ui_verdict="unknown", post_send_ui_visible=None)
             now = utcnow()
             if row is not None:
@@ -2924,11 +2932,12 @@ async def execute_idempotent_outbound_send(
                                             verification["post_send_ui_visible"] = cmp_dict.get("post_send_ui_visible")
                                             verification["post_send_ui_detail"] = str(cmp_dict.get("post_send_ui_detail") or "")
                                             guard_valid, _, guard_error, _ = await _check_in_lock_guards()
-                                            contradictory = any(cmp_dict.get(field) is False for field in (
+                                            contradictory = any(cmp_dict.get(field) is not True for field in (
                                                 "input_ok", "pre_tap_target_verified", "pre_tap_text_verified", "post_send_ui_visible",
                                             ))
                                             if (not guard_valid or contradictory
-                                                    or cmp_dict.get("takeover_version", cur_takeover_ver) != cur_takeover_ver):
+                                                    or type(cmp_dict.get("takeover_version")) is not int
+                                                    or cmp_dict["takeover_version"] != cur_takeover_ver):
                                                 verification["post_send_ui_verdict"] = "unknown"
                                                 verification["post_send_ui_visible"] = None
                                                 verification["post_guard_error"] = guard_error or "CONFLICTING_RECEIPT"
@@ -2945,7 +2954,9 @@ async def execute_idempotent_outbound_send(
                                                 final_conf = "unknown"
                                                 err_code = str(cmp_dict.get("error_code") or "POST_SEND_VERIFY_INCONCLUSIVE")
                                                 err_detail = str(cmp_dict.get("error_detail") or "发送后未能确认新气泡上屏，结果未知（禁止盲目重发）")
-                                        elif raw_tap_ok is False:
+                                        elif (raw_tap_ok is False and cmp_dict.get("ok") is False
+                                              and cmp_dict.get("post_send_ui_verdict") in (None, "not_sent")
+                                              and cmp_dict.get("post_send_ui_visible") in (None, False)):
                                             # Device explicitly confirmed it aborted BEFORE tapping Send
                                             tap_sent = False
                                             final_status = "failed"
@@ -3243,7 +3254,12 @@ async def execute_idempotent_outbound_send(
             err_code = "INTERNAL_SEND_ERROR"
             err_detail = "服务端发送处理异常，请稍后重试"
 
-    serialized = await _persist_final_outbound()
+    persist_task = asyncio.create_task(_persist_final_outbound())
+    try:
+        serialized = await asyncio.shield(persist_task)
+    except asyncio.CancelledError:
+        await persist_task
+        raise
 
     return {
         "ok": final_status in ("ui_displayed", "accepted"),

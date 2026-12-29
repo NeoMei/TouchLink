@@ -328,17 +328,19 @@ internal object VerifiedOperatorCommand {
         SYSTEM_RECEIPT_PREFIX_RE.containsMatchIn(normalizeOperatorCommandInput(text))
 
     fun extractStickyActiveHandleCode(visible: List<WeChatChatBackfillVerifier.ParsedChatItem>): String? {
+        var recentHandle: String? = null
         for (i in visible.lastIndex downTo 0) {
             val item = visible[i]
             if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) continue
             val t = normalizeOperatorCommandInput(item.text)
-            if (CLOSED_TAKEOVER_RECEIPT_RE.containsMatchIn(t)) return null
-            ACTIVE_TAKEOVER_RECEIPT_RE.find(t)?.groupValues?.getOrNull(1)?.takeIf { it.isNotEmpty() }?.let {
-                return it
-            }
-            if (t.contains("等待接管")) return null
+            if (CLOSED_TAKEOVER_RECEIPT_RE.containsMatchIn(t) || t.contains("等待接管")) return null
+            val code = ACTIVE_TAKEOVER_RECEIPT_RE.find(t)?.groupValues?.get(1) ?: continue
+            // A delivery receipt may arrive after release or after a different takeover.
+            if (recentHandle != null && recentHandle != code) return null
+            if (SESSION_BOUNDARY_RECEIPT_RE.containsMatchIn(t)) return code
+            recentHandle = code
         }
-        return null
+        return recentHandle
     }
 
     fun submissionDigest(subscription: String, binding: Int?, anchor: String, text: String, stickyHandle: String): String {

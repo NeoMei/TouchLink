@@ -4786,6 +4786,7 @@ class AgentAccessibilityService : AccessibilityService() {
         text: String,
         clearExisting: Boolean = false,
         requireEmpty: Boolean = false,
+        stillOwned: () -> Boolean = { true },
     ): JSONObject = withContext(Dispatchers.Main) {
         val res = JSONObject()
         if (Build.VERSION.SDK_INT < 33) {
@@ -4813,37 +4814,36 @@ class AgentAccessibilityService : AccessibilityService() {
         var commitInvoked = false
         var clearInvoked = false
         try {
+            val genBefore = im.generation
+            fun sameEditor() = genBefore == im.generation && im.currentInputStarted && stillOwned() &&
+                (!(requireEmpty || clearExisting) || im.currentInputEditorInfo?.packageName == WECHAT_PACKAGE)
+            if (!sameEditor()) return@withContext res.put("ok", false).put("reason", "editor_changed")
             if (requireEmpty) {
-                // Chat input box was visually proven empty by scanBitmap; reject if live surrounding text reveals any hidden characters/selection.
-                if (inspectFocusedInputMatch("") == FocusedInputCheck.MISMATCH) {
-                    return@withContext res.put("ok", false).put("reason", "existing_input_non_empty")
+                // Before BACK we need positive evidence that no hidden draft or selection exists.
+                if (!focusedInputExactlyMatches("")) {
+                    return@withContext res.put("ok", false).put("reason", "existing_input_not_proven_empty")
                 }
             } else if (clearExisting) {
-                // Search box clear: delete exact readable surrounding lengths (never blind 8192 when unreadable).
-                val st = runCatching { conn.getSurroundingText(8192, 8192, 0) }.getOrNull()
-                if (st != null) {
-                    if (st.selectionStart != st.selectionEnd) {
-                        return@withContext res.put("ok", false).put("reason", "existing_selection_active")
-                    }
-                    val pre = ImeCommitPolicy.parseSurroundingSlice(st.text?.toString(), st.offset, st.selectionStart)
-                    if (pre != null && (pre.leftOfCaret.isNotEmpty() || pre.rightOfCaret.isNotEmpty())) {
-                        clearInvoked = true
-                        res.put("clearInvoked", true)
-                        conn.deleteSurroundingText(pre.leftOfCaret.length.coerceAtMost(8192), pre.rightOfCaret.length.coerceAtMost(8192))
-                        delay(200L)
-                        if (inspectFocusedInputMatch("") == FocusedInputCheck.MISMATCH) {
-                            return@withContext res.put("ok", false).put("reason", "clear_existing_incomplete")
-                        }
+                val (left, right) = ImeCommitPolicy.searchClearLengths(readFocusedSurroundingSliceOrNull(8192, 8192))
+                    ?: return@withContext res.put("ok", false).put("reason", "search_input_unreadable")
+                if (left + right > 0) {
+                    if (!sameEditor()) return@withContext res.put("ok", false).put("reason", "editor_changed")
+                    clearInvoked = true
+                    res.put("clearInvoked", true)
+                    conn.deleteSurroundingText(left, right)
+                    delay(200L)
+                    if (!sameEditor() || !focusedInputExactlyMatches("")) {
+                        return@withContext res.put("ok", false).put("reason", "clear_existing_incomplete")
                     }
                 }
             }
-            val genBefore = im.generation
+            if (!sameEditor()) return@withContext res.put("ok", false).put("reason", "editor_changed")
             commitInvoked = true
             res.put("commitInvoked", true).put("committed", true).put("commitStateUnknown", true)
             conn.commitText(text, 1, null)
             delay(450L)
             val slice = readFocusedSurroundingSliceOrNull(8192, 8192)
-            val verified = ImeCommitPolicy.isExactSurroundingMatch(slice, text)
+            val verified = sameEditor() && ImeCommitPolicy.isExactSurroundingMatch(slice, text)
             val leftText = slice?.leftOfCaret
             android.util.Log.i(
                 "TouchLink",
