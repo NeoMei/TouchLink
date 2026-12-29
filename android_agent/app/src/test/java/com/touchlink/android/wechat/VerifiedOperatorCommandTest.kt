@@ -276,7 +276,8 @@ class VerifiedOperatorCommandTest {
         assertEquals(3, liveEntry?.index)
         assertEquals("嗯，我已经对接了。", liveEntry?.canonicalText)
 
-        // Wrapped receipt tail `(非客户已读回执)` must NEVER be forwarded as a sticky reply!
+        // Wrapped receipt tail `(非客户已读回执)` / Traditional OCR `(非客戶已读回执)` must NEVER be forwarded!
+        assertTrue(VerifiedOperatorCommand.isLikelyReceiptEchoText("(非客戶已读回执)"))
         val echoScreen = liveForwardScreen + item(left, "(非客户已读回执)", 4)
         assertNull(
             VerifiedOperatorCommand.selectPendingOperatorEntry(echoScreen, allowStickyReply = true) { a, t ->
