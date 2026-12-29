@@ -614,9 +614,13 @@ internal object WeChatVerifiedSendOcr {
                     for (cand in titleCandidates) {
                         val sec = runCatching { verifier.recognizeLine(w, h, reader, cand.boundsNorm) }.getOrNull()
                         val secTxt = sec?.text?.trim().orEmpty()
-                        if (secTxt.isNotEmpty() && matchesExpectedTitle(secTxt)) {
+                        val secConf = sec?.confidence ?: 0f
+                        if (secTxt.isNotEmpty() &&
+                            secConf >= WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE &&
+                            matchesExpectedTitle(secTxt)
+                        ) {
                             matchedTitle = cand.copy(text = secTxt)
-                            logDiag("header title corroborated by PP-OCR second pass: '${cand.text.trim()}' -> '$secTxt'")
+                            logDiag("header title corroborated by PP-OCR second pass: '${cand.text.trim()}' -> '$secTxt' conf=$secConf")
                             break
                         }
                     }
@@ -730,7 +734,7 @@ internal object WeChatVerifiedSendOcr {
         val w = bmp.width
         val h = bmp.height
         val cell = 12
-        val xStart = (w * 0.28f).toInt()
+        val xStart = (w * 0.12f).toInt()
         val xEnd = (w * 0.88f).toInt()
         val yStart = (h * 0.13f).toInt()
         val yEnd = (h * 0.91f).toInt()
@@ -806,7 +810,10 @@ internal object WeChatVerifiedSendOcr {
                 val maxIntraBubbleGapY = max(20, ((lastH + curH) * 0.65f).toInt())
                 val leftAlignDiff = abs(last.boundsNorm[0] - b.boundsNorm[0])
                 val rightAlignDiff = abs(last.boundsNorm[2] - b.boundsNorm[2])
-                if (gapY in -10..maxIntraBubbleGapY && (leftAlignDiff <= 55 || rightAlignDiff <= 55)) {
+                val containedInWidePrev = (last.boundsNorm[2] - last.boundsNorm[0]) >= 240 &&
+                    b.boundsNorm[0] >= last.boundsNorm[0] - 20 &&
+                    b.boundsNorm[2] <= last.boundsNorm[2] + 20
+                if (gapY in -10..maxIntraBubbleGapY && (leftAlignDiff <= 55 || rightAlignDiff <= 55 || containedInWidePrev)) {
                     lastG.add(b)
                     continue
                 }
@@ -1189,6 +1196,9 @@ internal object WeChatVerifiedSendOcr {
         )
         if (scan == null || !scan.ok || !scan.hasSendButton || scan.sendBoundsNorm == null || !preTapTextOk) {
             logDiag("pre-tap scan rejected ok=${scan?.ok} reason=${scan?.reason} hasSend=${scan?.hasSendButton} inputLen=${scan?.inputText?.length} cachedExact=${cachedExact != null}")
+            if (cachedExact != null) {
+                runCatching { svc.clearFocusedInputAndVerify() }
+            }
             return ExecResult(false, "ocr_verified", errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH", detail = "pre-tap exact committed text or green send button not verified")
         }
         val exactReply = cachedExact.text
@@ -1196,6 +1206,7 @@ internal object WeChatVerifiedSendOcr {
         val scx = (sb[0] + sb[2]) / 2
         val scy = (sb[1] + sb[3]) / 2
         if (reqX in 0..1000 && reqY in 0..1000 && (abs(scx - reqX) > 45 || abs(scy - reqY) > 45)) {
+            runCatching { svc.clearFocusedInputAndVerify() }
             return ExecResult(
                 false, "ocr_verified", errorCode = "SEND_BUTTON_POSITION_CHANGED",
                 detail = "send button moved ($reqX,$reqY -> $scx,$scy)",
@@ -1252,6 +1263,8 @@ internal object WeChatVerifiedSendOcr {
                     resolvedCenterNorm = scx to scy,
                 )
             }
+            // Record immediately on tap dispatch so wrapped self-reply tails are echo-filtered even if post-send UI verification is inconclusive
+            WeChatOcrChatNavigator.recordRecentSelfReply(contact.stableContactId, exactReply)
             delay(450L)
             WeChatIsolationController.engine.refreshOcrVerifiedSendContinuity()
 
@@ -1590,35 +1603,43 @@ internal object WeChatVerifiedSendOcr {
         }
         val sw = scaled.width.coerceAtLeast(1)
         val sh = scaled.height.coerceAtLeast(1)
+        var bitmapsOwnedByCallback = false
         try {
             return withTimeoutOrNull(4500L) {
                 suspendCancellableCoroutine<List<OcrLineBlock>> { cont ->
                     val recognizer = getSharedOcrRecognizer()
                     runCatching {
-                        recognizer.process(InputImage.fromBitmap(scaled, 0)).addOnCompleteListener { task ->
-                            val out = ArrayList<OcrLineBlock>()
-                            if (task.isSuccessful && !task.isCanceled) {
-                                for (b in task.result.textBlocks) {
-                                    for (line in b.lines) {
-                                        val box = line.boundingBox ?: continue
-                                        val left = rx1 + (box.left * rw / sw)
-                                        val right = rx1 + (box.right * rw / sw)
-                                        val top = ry1 + (box.top * rh / sh)
-                                        val bottom = ry1 + (box.bottom * rh / sh)
-                                        LocalScreenOcrCapture.toNormalizedLineBlock(
-                                            rawText = line.text,
-                                            left = left,
-                                            top = top,
-                                            right = right,
-                                            bottom = bottom,
-                                            widthPx = w,
-                                            heightPx = h,
-                                            rawConfidence = line.confidence,
-                                        )?.let { out.add(it) }
+                        val task = recognizer.process(InputImage.fromBitmap(scaled, 0))
+                        bitmapsOwnedByCallback = true
+                        task.addOnCompleteListener { completedTask ->
+                            try {
+                                val out = ArrayList<OcrLineBlock>()
+                                if (completedTask.isSuccessful && !completedTask.isCanceled) {
+                                    for (b in completedTask.result.textBlocks) {
+                                        for (line in b.lines) {
+                                            val box = line.boundingBox ?: continue
+                                            val left = rx1 + (box.left * rw / sw)
+                                            val right = rx1 + (box.right * rw / sw)
+                                            val top = ry1 + (box.top * rh / sh)
+                                            val bottom = ry1 + (box.bottom * rh / sh)
+                                            LocalScreenOcrCapture.toNormalizedLineBlock(
+                                                rawText = line.text,
+                                                left = left,
+                                                top = top,
+                                                right = right,
+                                                bottom = bottom,
+                                                widthPx = w,
+                                                heightPx = h,
+                                                rawConfidence = line.confidence,
+                                            )?.let { out.add(it) }
+                                        }
                                     }
                                 }
+                                if (cont.isActive) cont.resume(out) {}
+                            } finally {
+                                runCatching { if (scaled !== crop && !scaled.isRecycled) scaled.recycle() }
+                                runCatching { if (!crop.isRecycled) crop.recycle() }
                             }
-                            if (cont.isActive) cont.resume(out) {}
                         }
                     }.onFailure {
                         if (cont.isActive) cont.resume(emptyList()) {}
@@ -1626,8 +1647,10 @@ internal object WeChatVerifiedSendOcr {
                 }
             } ?: emptyList()
         } finally {
-            runCatching { if (scaled !== crop && !scaled.isRecycled) scaled.recycle() }
-            runCatching { if (!crop.isRecycled) crop.recycle() }
+            if (!bitmapsOwnedByCallback) {
+                runCatching { if (scaled !== crop && !scaled.isRecycled) scaled.recycle() }
+                runCatching { if (!crop.isRecycled) crop.recycle() }
+            }
         }
     }
 

@@ -152,6 +152,7 @@ internal object WeChatOcrChatNavigator {
                             heightPx = bmp.height,
                             appContext = svc.applicationContext,
                             recheckMeId = recheckMeId,
+                            contrastConflictRecheck = !recheckMeId,
                             recycleBitmapOnExit = false,
                         )
                     }
@@ -317,16 +318,74 @@ internal object WeChatOcrChatNavigator {
         return CLOCK_TIME_HOME_RE.matches(cur)
     }
 
+    private fun foldTraditionalGlyphsForKey(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            sb.append(
+                when (ch) {
+                    '別' -> '别'
+                    '錯' -> '错'
+                    '認' -> '认'
+                    '請' -> '请'
+                    '確' -> '确'
+                    '戶' -> '户'
+                    '讀' -> '读'
+                    '執' -> '执'
+                    '顯' -> '显'
+                    '處' -> '处'
+                    '隊' -> '队'
+                    '復' -> '复'
+                    '發' -> '发'
+                    '動' -> '动'
+                    '經' -> '经'
+                    '著' -> '着'
+                    '於' -> '于'
+                    '臺' -> '台'
+                    '裡' -> '里'
+                    '羣' -> '群'
+                    '門' -> '门'
+                    '個' -> '个'
+                    '見' -> '见'
+                    '問' -> '问'
+                    '說' -> '说'
+                    '還' -> '还'
+                    '這' -> '这'
+                    '會' -> '会'
+                    '時' -> '时'
+                    '過' -> '过'
+                    '長' -> '长'
+                    '開' -> '开'
+                    '關' -> '关'
+                    else -> ch
+                }
+            )
+        }
+        return sb.toString()
+    }
+
     private fun normalizePreviewKey(raw: String): String =
-        raw.replace(NOTIF_COUNT_PREFIX_RE, "")
-            .replace(Regex("""\s+"""), "")
-            .trimEnd('.', '…')
+        foldTraditionalGlyphsForKey(
+            raw.replace(NOTIF_COUNT_PREFIX_RE, "")
+                .replace(Regex("""\s+"""), "")
+                .trimEnd('.', '…')
+        )
 
     private fun stripLeadingOcrEdgeBar(raw: String): String =
         raw.replace(Regex("""^[|｜](?=[\u4E00-\u9FFF])"""), "")
 
     internal fun normalizeBubbleKey(raw: String): String =
-        stripLeadingOcrEdgeBar(raw.replace(Regex("""\s+"""), "").trim())
+        foldTraditionalGlyphsForKey(stripLeadingOcrEdgeBar(raw.replace(Regex("""\s+"""), "").trim()))
+
+    internal fun boundedEditDistanceForOcr(a: String, b: String, maxDist: Int): Int =
+        boundedEditDistance(a, b, maxDist)
+
+    private val POLLUTED_SHORT_WRAP_TAIL_RE = Regex("""^[|｜]?[(\[（【]?[A-Za-z0-9]{1,2}[)\]）】][.。!！?？,，、;；]?$""")
+
+    internal fun isMeaningfulTailAnchor(raw: String): Boolean {
+        val t = raw.trim()
+        if (t.isEmpty()) return false
+        return !POLLUTED_SHORT_WRAP_TAIL_RE.matches(t)
+    }
 
     private fun trailingDigits(s: String): String {
         var i = s.length
@@ -401,8 +460,23 @@ internal object WeChatOcrChatNavigator {
         return synchronized(dq) { dq.toList() }
     }
 
+    private fun canonicalizePunctForShortTailEcho(raw: String): String =
+        foldTraditionalGlyphsForKey(raw.trim())
+            .replace(Regex("""\s+"""), "")
+            .replace('（', '(')
+            .replace('）', ')')
+            .replace('【', '[')
+            .replace('】', ']')
+            .replace('。', '.')
+            .replace('，', ',')
+            .replace('！', '!')
+            .replace('？', '?')
+            .replace('：', ':')
+            .replace('；', ';')
+            .replace('～', '~')
+
     private fun stripForEchoCompare(raw: String): String =
-        stripLeadingOcrEdgeBar(raw)
+        foldTraditionalGlyphsForKey(stripLeadingOcrEdgeBar(raw))
             .replace(Regex("""[\s|｜丨,，.。!！?？;；:：、~～·•\-—_()（）\[\]【】"“”'‘’]+"""), "")
 
     internal fun isLikelyWrappedSelfReplyEcho(
@@ -410,8 +484,22 @@ internal object WeChatOcrChatNavigator {
         recentSelfReplies: List<String>,
     ): Boolean {
         if (recentSelfReplies.isEmpty()) return false
-        val candNorm = stripForEchoCompare(candidateText)
-        if (candNorm.length < 6) return false
+        val trimmedCand = candidateText.trim()
+        val candNorm = stripForEchoCompare(trimmedCand)
+        if (candNorm.isEmpty()) return false
+        if (candNorm.length < 6) {
+            // Short wrapped tail guard: only match parenthesized option/citation tails (e.g. "(A)。") or OCR wrap-bar fragments ("|好的。")
+            val looksLikeWrappedShortFragment = POLLUTED_SHORT_WRAP_TAIL_RE.matches(trimmedCand) ||
+                trimmedCand.startsWith("|") || trimmedCand.startsWith("｜") ||
+                trimmedCand.startsWith(")") || trimmedCand.startsWith("）")
+            if (!looksLikeWrappedShortFragment) return false
+            val candRawCanon = canonicalizePunctForShortTailEcho(trimmedCand.trimStart('|', '｜'))
+            if (candRawCanon.length < 2) return false
+            return recentSelfReplies.any { selfRaw ->
+                val selfRawCanon = canonicalizePunctForShortTailEcho(selfRaw)
+                selfRawCanon.length >= candRawCanon.length + 4 && selfRawCanon.endsWith(candRawCanon)
+            }
+        }
         val candDigits = trailingDigits(candNorm)
         for (selfRaw in recentSelfReplies) {
             val selfNorm = stripForEchoCompare(selfRaw)
@@ -451,6 +539,7 @@ internal object WeChatOcrChatNavigator {
                 clean = clean,
                 validAnchors = validAnchors,
                 deliveredNormKeys = deliveredNormKeys,
+                recentSelfReplies = recentSelfReplies,
             )
         }
 
@@ -505,10 +594,13 @@ internal object WeChatOcrChatNavigator {
         }
 
         // No RIGHT_SELF bubble visible on screen: anchor against deliveredNormKeys / knownAnchors
-        val anchorIdx = clean.indexOfLast { b ->
-            val nk = normalizeBubbleKey(b.text)
-            nk in deliveredNormKeys || validAnchors.any { bubblesMatchFuzzy(b.text, it) }
+        val matchesNoSelfKnown: (String) -> Boolean = { rawText ->
+            val nk = normalizeBubbleKey(rawText)
+            nk in deliveredNormKeys ||
+                deliveredNormKeys.any { bubblesMatchFuzzy(nk, it) } ||
+                validAnchors.any { bubblesMatchFuzzy(rawText, it) }
         }
+        val anchorIdx = clean.indexOfLast { b -> matchesNoSelfKnown(b.text) }
         val slice: List<WeChatChatBackfillVerifier.ParsedChatItem> = when {
             anchorIdx >= 0 -> clean.subList(anchorIdx + 1, clean.size)
             hasExplicitUnreadTrigger -> {
@@ -534,7 +626,9 @@ internal object WeChatOcrChatNavigator {
             if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) return@mapIndexedNotNull null
             val txt = item.text.trim()
             val nk = normalizeBubbleKey(txt)
-            if (nk.isEmpty() || nk in deliveredNormKeys) return@mapIndexedNotNull null
+            if (nk.isEmpty() || matchesNoSelfKnown(txt) || isLikelyWrappedSelfReplyEcho(txt, recentSelfReplies)) {
+                return@mapIndexedNotNull null
+            }
             InboundBubbleCandidate(
                 text = txt,
                 normKey = nk,
@@ -548,8 +642,9 @@ internal object WeChatOcrChatNavigator {
         clean: List<WeChatChatBackfillVerifier.ParsedChatItem>,
         validAnchors: List<String>,
         deliveredNormKeys: Set<String>,
+        recentSelfReplies: List<String> = emptyList(),
     ): List<InboundBubbleCandidate> {
-        if (validAnchors.isEmpty() && deliveredNormKeys.isEmpty()) return emptyList()
+        if (validAnchors.isEmpty() && deliveredNormKeys.isEmpty() && recentSelfReplies.isEmpty()) return emptyList()
         var trailingSelfStart = clean.size
         while (trailingSelfStart > 0 && clean[trailingSelfStart - 1].side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) {
             trailingSelfStart--
@@ -561,27 +656,34 @@ internal object WeChatOcrChatNavigator {
         }
         val between = clean.subList(prevSelfIdx + 1, trailingSelfStart)
         if (between.isEmpty()) return emptyList()
-        // Fail closed unless an already-delivered anchor appears inside this slice,
-        // preventing any replay of older cold-start history.
-        val lastKnownIdx = between.indexOfLast { b ->
-            val nk = normalizeBubbleKey(b.text)
+        val matchesKnownBubble: (String) -> Boolean = { rawText ->
+            val nk = normalizeBubbleKey(rawText)
             nk in deliveredNormKeys ||
-                validAnchors.any { bubblesMatchFuzzy(b.text, it) } ||
+                validAnchors.any { bubblesMatchFuzzy(rawText, it) } ||
                 deliveredNormKeys.any { bubblesMatchFuzzy(nk, it) }
         }
-        if (lastKnownIdx < 0 || lastKnownIdx >= between.lastIndex) return emptyList()
+        // Fail closed unless either an already-delivered anchor appears inside `between`, OR `prevSelfIdx` itself
+        // is a verified known/recent RIGHT_SELF anchor (rescuing single sandwiched customer messages `[R1, M2, R2]`).
+        val lastKnownIdx = between.indexOfLast { b -> matchesKnownBubble(b.text) }
+        val prevSelfIsVerifiedAnchor = prevSelfIdx >= 0 && (
+            validAnchors.any { bubblesMatchFuzzy(clean[prevSelfIdx].text, it) } ||
+                recentSelfReplies.any { bubblesMatchFuzzy(clean[prevSelfIdx].text, it) }
+            )
+        if (lastKnownIdx >= between.lastIndex) return emptyList()
+        if (lastKnownIdx < 0 && !prevSelfIsVerifiedAnchor) return emptyList()
+        val startIdx = if (lastKnownIdx >= 0) lastKnownIdx + 1 else 0
         val prevSelfKey = if (prevSelfIdx >= 0) {
             normalizeBubbleKey(clean[prevSelfIdx].text).take(48)
         } else {
             ""
         }
         val out = ArrayList<InboundBubbleCandidate>()
-        for (idx in (lastKnownIdx + 1) until between.size) {
+        for (idx in startIdx until between.size) {
             val item = between[idx]
             if (item.side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) continue
             val txt = item.text.trim()
             val nk = normalizeBubbleKey(txt)
-            if (nk.isEmpty() || nk in deliveredNormKeys) continue
+            if (nk.isEmpty() || matchesKnownBubble(txt) || isLikelyWrappedSelfReplyEcho(txt, recentSelfReplies)) continue
             out.add(
                 InboundBubbleCandidate(
                     text = txt,
@@ -634,17 +736,29 @@ internal object WeChatOcrChatNavigator {
         return hit.boundsNorm.copyOf()
     }
 
+    private fun candidateTextsForRow(b: OcrLineBlock): List<String> {
+        val pri = b.text.trim()
+        val sec = if (b.secondaryConfidence.isFinite() &&
+            b.secondaryConfidence >= WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE
+        ) {
+            b.secondaryText.trim()
+        } else {
+            ""
+        }
+        return listOf(pri, sec).filter { it.isNotEmpty() }.distinct()
+    }
+
     internal fun hasHomeListTopAnchor(blocks: List<OcrLineBlock>): Boolean =
         blocks.any { b ->
             if (b.boundsNorm.size != 4) return@any false
             val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-            val t = b.text.trim()
-            cy in 90..490 && (
+            cy in 90..490 && candidateTextsForRow(b).any { t ->
                 t.contains("折叠置顶聊天") ||
+                    t.contains("个置顶聊天") ||
                     t.contains("Mac已登录") ||
                     t.contains("Windows已登录") ||
                     t.contains("iPad已登录")
-                )
+            }
         }
 
     fun findFirstUnreadPermanentContactOnHomeList(
@@ -670,8 +784,11 @@ internal object WeChatOcrChatNavigator {
         }.sortedBy { it.boundsNorm[1] }
 
         for (row in rowBlocks) {
-            val title = row.text.trim()
-            val matched = engine.findUniquePermanentContactByDisplayTitle(title, nowMs) ?: continue
+            val matchedPair = candidateTextsForRow(row).firstNotNullOfOrNull { candTitle ->
+                engine.findUniquePermanentContactByDisplayTitle(candTitle, nowMs)?.let { candTitle to it }
+            } ?: continue
+            val title = matchedPair.first
+            val matched = matchedPair.second
             val sid = matched.stableContactId
             val hasRedBadge = frame.redBadgeTitles.any { WeChatInAppAccountDetector.titlesMatch(it, title) }
             val preview = frame.homePreviewByTitle.entries
@@ -785,8 +902,7 @@ internal object WeChatOcrChatNavigator {
             }
             .sortedBy { kotlin.math.abs(((it.boundsNorm[0] + it.boundsNorm[2]) / 2) - 500) }
         val permanentMatchedHeader = topActionBarCandidates.firstNotNullOfOrNull { b ->
-            val candidates = listOf(b.text.trim(), b.secondaryText.trim()).filter { it.isNotEmpty() }
-            candidates.firstOrNull { cand ->
+            candidateTextsForRow(b).firstOrNull { cand ->
                 val perm = WeChatIsolationController.engine.findUniquePermanentContactByDisplayTitle(cand)
                 perm != null && (hintClean.isEmpty() || WeChatInAppAccountDetector.titlesMatch(cand, hintClean))
             }
@@ -892,12 +1008,13 @@ internal object WeChatOcrChatNavigator {
                 if (b.boundsNorm.size != 4) return@filter false
                 val cx = (b.boundsNorm[0] + b.boundsNorm[2]) / 2
                 val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-                val txt = b.text.trim()
                 cy in 125..875 &&
                     b.boundsNorm[0] in 110..520 &&
                     cx in 140..680 &&
-                    !GROUP_SUFFIX_RE.matches(txt) &&
-                    WeChatInAppAccountDetector.titlesMatch(txt, cleanName)
+                    candidateTextsForRow(b).any { txt ->
+                        !GROUP_SUFFIX_RE.matches(txt) &&
+                            WeChatInAppAccountDetector.titlesMatch(txt, cleanName)
+                    }
             }
             if (matchingRows.size == 1) {
                 val row = matchingRows.single()
@@ -931,11 +1048,18 @@ internal object WeChatOcrChatNavigator {
         }
         val searchEntryXCandidates = intArrayOf(840, 862)
         var inSearch = false
-        for (sx in searchEntryXCandidates) {
+        for ((attemptIdx, sx) in searchEntryXCandidates.withIndex()) {
+            if (attemptIdx > 0) {
+                val recheck = captureSilentPrimaryWindowOcr(svc)
+                if (recheck != null && (classifyScreen(recheck) is PrimaryScreenKind.SearchPage || svc.inspectImeVisibleForReconcile())) {
+                    inSearch = true
+                    break
+                }
+            }
             val curWin = findSolePrimaryWeChatMeta(svc)?.first?.windowId ?: preSearchFrame.windowId
             engine.authorizePrepareWindowTransition(curWin)
             svc.dispatchNormTap(sx, 78, durationMs = 75L)
-            delay(700L)
+            delay(850L)
             val sf = captureSilentPrimaryWindowOcr(svc)
             if (sf != null && (classifyScreen(sf) is PrimaryScreenKind.SearchPage || svc.inspectImeVisibleForReconcile())) {
                 inSearch = true
@@ -956,17 +1080,21 @@ internal object WeChatOcrChatNavigator {
             svc.performGlobalNamedAction("back")
             delay(550L)
         }
-        val searchFrame = captureSilentPrimaryWindowOcr(svc) ?: return NavigationOutcome(false, errorCode = "SEARCH_OCR_EMPTY")
+        val searchFrame = captureSilentPrimaryWindowOcr(svc)
+        if (searchFrame == null) {
+            svc.performGlobalNamedAction("back")
+            return NavigationOutcome(false, errorCode = "SEARCH_OCR_EMPTY")
+        }
         val contactCandidates = searchFrame.blocks.filter { b ->
             if (b.boundsNorm.size != 4) return@filter false
             val cy = (b.boundsNorm[1] + b.boundsNorm[3]) / 2
-            val txt = b.text.trim()
             cy in 165..780 &&
-                txt.isNotEmpty() &&
-                !GROUP_SUFFIX_RE.matches(txt) &&
-                WEB_SEARCH_ROW_MARKERS.none { kw -> txt.contains(kw) } &&
-                (WeChatInAppAccountDetector.titlesMatch(txt, cleanName) ||
-                    txt.contains(cleanStableId, ignoreCase = true))
+                candidateTextsForRow(b).any { txt ->
+                    !GROUP_SUFFIX_RE.matches(txt) &&
+                        WEB_SEARCH_ROW_MARKERS.none { kw -> txt.contains(kw) } &&
+                        (WeChatInAppAccountDetector.titlesMatch(txt, cleanName) ||
+                            txt.contains(cleanStableId, ignoreCase = true))
+                }
         }.sortedBy { it.boundsNorm[1] }
 
         val targetResult = contactCandidates.firstOrNull()
@@ -981,13 +1109,19 @@ internal object WeChatOcrChatNavigator {
         svc.dispatchNormTap(rx, ry, durationMs = 75L)
         delay(800L)
         checkStop()?.let { return NavigationOutcome(false, errorCode = it) }
-        val finalFrame = captureSilentPrimaryWindowOcr(svc) ?: return NavigationOutcome(false, errorCode = "POST_SEARCH_OCR_EMPTY")
+        val finalFrame = captureSilentPrimaryWindowOcr(svc)
+        if (finalFrame == null) {
+            svc.performGlobalNamedAction("back")
+            return NavigationOutcome(false, errorCode = "POST_SEARCH_OCR_EMPTY")
+        }
         val finalKind = classifyScreen(finalFrame, expectedTitleHint = cleanName)
         return if (finalKind is PrimaryScreenKind.PrivateChat &&
             WeChatInAppAccountDetector.titlesMatch(finalKind.chatTitle, cleanName)
         ) {
             NavigationOutcome(true, windowId = finalFrame.windowId, frame = finalFrame)
         } else {
+            engine.authorizePrepareWindowTransition(finalFrame.windowId)
+            svc.performGlobalNamedAction("back")
             NavigationOutcome(false, errorCode = "POST_SEARCH_CHAT_MISMATCH")
         }
     }

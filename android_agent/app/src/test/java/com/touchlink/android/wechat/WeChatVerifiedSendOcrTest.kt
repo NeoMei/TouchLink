@@ -46,4 +46,22 @@ class WeChatVerifiedSendOcrTest {
         assertTrue(VerifiedSendOcrPolicy.isRightBubbleGroup(groups[2].bounds))
         assertTrue(WeChatVerifiedSendOcr.rightBubbleMatchesText(groups[2].text, expected))
     }
+
+    @Test
+    fun clusterRightBubbleGroupsMergesOffsetShortWrappedTailInsideWideBubble() {
+        fun line(text: String, left: Int, top: Int, right: Int, bottom: Int) = OcrLineBlock(
+            text = text,
+            boundsNorm = intArrayOf(left, top, right, bottom),
+            confidence = 0.9f,
+        )
+        val blocks = listOf(
+            line("您刚发的几条消息都收到了，最新这句确认没有其他问题，选项为", 171, 665, 819, 784),
+            line("(A)。", 275, 802, 286, 807),
+        )
+        val groups = WeChatVerifiedSendOcr.clusterRightBubbleGroups(blocks)
+        assertEquals(1, groups.size)
+        val expected = "您刚发的几条消息都收到了，最新这句确认没有其他问题，选项为（A）。"
+        assertTrue(VerifiedSendOcrPolicy.isRightBubbleGroup(groups[0].bounds))
+        assertTrue(WeChatVerifiedSendOcr.rightBubbleMatchesText(groups[0].text, expected))
+    }
 }

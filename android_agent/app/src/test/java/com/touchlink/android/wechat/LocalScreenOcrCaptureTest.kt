@@ -4819,4 +4819,104 @@ class LocalScreenOcrCaptureTest {
         )
         assertTrue(LocalScreenOcrCapture.shouldRunContrastConflictMlKitRecheck(block))
     }
+
+    @Test
+    fun canAdoptHighConfidenceSecondaryOnLowPrimaryRescuesKaomojiTypoAndBlocksDigitsOrCommands() {
+        assertTrue(
+            LocalScreenOcrCapture.canAdoptHighConfidenceSecondaryOnLowPrimary(
+                primaryRaw = "请确认设有错別字、(A)",
+                primaryConf = 0.465f,
+                secondaryRaw = "请确认没有错别字ヽ(ˋД´)ノ",
+                secondaryConf = 0.914f,
+                contrastRawSamples = emptyList(),
+            )
+        )
+        assertTrue(
+            LocalScreenOcrCapture.canAdoptHighConfidenceSecondaryOnLowPrimary(
+                primaryRaw = "请确认设有错別字、(A)",
+                primaryConf = 0.63f,
+                secondaryRaw = "请确认没有错别字ヽ(ˋД´)ノ",
+                secondaryConf = 0.914f,
+                contrastRawSamples = listOf("请确认没有错別字、(A)"),
+            )
+        )
+        // Digit mismatch must never be rewritten
+        assertFalse(
+            LocalScreenOcrCapture.canAdoptHighConfidenceSecondaryOnLowPrimary(
+                primaryRaw = "订单编号1234请帮我查一下",
+                primaryConf = 0.48f,
+                secondaryRaw = "订单编号1235请帮我查一下",
+                secondaryConf = 0.96f,
+                contrastRawSamples = emptyList(),
+            )
+        )
+        // Operator commands and WeChat ID lines must never bypass strict command/ID corroboration
+        assertFalse(
+            LocalScreenOcrCapture.canAdoptHighConfidenceSecondaryOnLowPrimary(
+                primaryRaw = "接管 003 请马上处理",
+                primaryConf = 0.50f,
+                secondaryRaw = "接管 003 请立刻处理",
+                secondaryConf = 0.96f,
+                contrastRawSamples = listOf("接管 003 请立刻处理"),
+            )
+        )
+        assertFalse(
+            LocalScreenOcrCapture.canAdoptHighConfidenceSecondaryOnLowPrimary(
+                primaryRaw = "微信号: neomei",
+                primaryConf = 0.50f,
+                secondaryRaw = "微信号: neome1",
+                secondaryConf = 0.96f,
+                contrastRawSamples = emptyList(),
+            )
+        )
+    }
+
+    @Test
+    fun greenOutgoingBubbleWrappedShortTailMergesAsRightSelfNotLeftInbound() = kotlinx.coroutines.runBlocking {
+        val w = 1080
+        val h = 2376
+        val canvasColor = 0xFFEDEDED.toInt()
+        val greenFill = 0xFF95EC69.toInt()
+        val avatarColor = 0xFF4A6B82.toInt()
+        val inputBlocks = listOf(
+            OcrLineBlock("酷客", intArrayOf(460, 58, 540, 96), confidence = 0.96f),
+            OcrLineBlock(
+                "您刚发的几条消息都收到了，最新这句确认没有其他问题，选项为",
+                intArrayOf(171, 665, 819, 784),
+                confidence = 0.92f,
+            ),
+            OcrLineBlock(
+                "(A)。",
+                intArrayOf(275, 802, 286, 807),
+                confidence = 0.85f,
+            ),
+        )
+        val out = LocalScreenOcrCapture.recognizeWithDriver(
+            widthPx = w,
+            heightPx = h,
+            pixelReader = { px, py ->
+                val nx = (px * 1000) / w
+                val ny = (py * 1000) / h
+                when {
+                    nx in 148..842 && ny in 652..822 -> greenFill
+                    nx in 882..962 && ny in 652..715 -> avatarColor
+                    else -> canvasColor
+                }
+            },
+            recycleBitmap = {},
+            meRowReader = null,
+            secondPassFactory = { null },
+            startRecognition = { _, done -> done(Result.success(inputBlocks)) {} },
+        )
+        val parsed = WeChatChatBackfillVerifier.parseVisiblePrivateChatFromOcr(
+            blocks = out,
+            requiredTargetName = "酷客",
+        )
+        assertTrue("Expected parsed ok, got error=${parsed.errorCode}", parsed.ok)
+        val inbound = parsed.items.filter { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND }
+        val selfBubbles = parsed.items.filter { it.side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF }
+        assertTrue("Expected zero fake LEFT_INBOUND items from wrapped green bubble tail, got $inbound", inbound.isEmpty())
+        assertEquals(1, selfBubbles.size)
+        assertTrue(selfBubbles.single().text.contains("(A)。"))
+    }
 }

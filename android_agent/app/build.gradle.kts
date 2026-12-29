@@ -28,8 +28,8 @@ android {
         applicationId = "com.touchlink.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 34
-        versionName = "0.6.20"
+        versionCode = 35
+        versionName = "0.6.21"
         if (requestedAbiFilters.isNotEmpty()) {
             ndk {
                 abiFilters.addAll(requestedAbiFilters)

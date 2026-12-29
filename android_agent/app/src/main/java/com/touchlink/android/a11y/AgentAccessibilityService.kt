@@ -2041,8 +2041,11 @@ class AgentAccessibilityService : AccessibilityService() {
                                     var hwBitmap: Bitmap? = null
                                     var softBitmap: Bitmap? = null
                                     try {
-                                        hwBitmap = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
-                                        runCatching { screenshot.hardwareBuffer.close() }
+                                        hwBitmap = try {
+                                            Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                                        } finally {
+                                            runCatching { screenshot.hardwareBuffer.close() }
+                                        }
                                         val hw = hwBitmap
                                         if (hw == null) {
                                             if (cont.isActive) cont.resume(null) {}
@@ -2152,8 +2155,11 @@ class AgentAccessibilityService : AccessibilityService() {
                             var hwBitmap: Bitmap? = null
                             var softBitmap: Bitmap? = null
                             try {
-                                hwBitmap = Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
-                                runCatching { screenshot.hardwareBuffer.close() }
+                                hwBitmap = try {
+                                    Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, screenshot.colorSpace)
+                                } finally {
+                                    runCatching { screenshot.hardwareBuffer.close() }
+                                }
                                 val hw = hwBitmap
                                 if (hw == null) {
                                     if (cont.isActive) cont.resume(null) {}
@@ -5357,11 +5363,14 @@ class AgentAccessibilityService : AccessibilityService() {
                         var topCrop: Bitmap? = null
                         var bottomCrop: Bitmap? = null
                         val outcome = runCatching {
-                            hwBitmap = Bitmap.wrapHardwareBuffer(
-                                screenshot.hardwareBuffer,
-                                screenshot.colorSpace,
-                            )
-                            runCatching { screenshot.hardwareBuffer.close() }
+                            hwBitmap = try {
+                                Bitmap.wrapHardwareBuffer(
+                                    screenshot.hardwareBuffer,
+                                    screenshot.colorSpace,
+                                )
+                            } finally {
+                                runCatching { screenshot.hardwareBuffer.close() }
+                            }
                             val hw = hwBitmap
                                 ?: return@runCatching WeChatListUnreadEvidenceAnalyzer.UnreadListEvidenceReason.SCREENSHOT_UNAVAILABLE to null
                             val soft = hw.copy(Bitmap.Config.ARGB_8888, false)
