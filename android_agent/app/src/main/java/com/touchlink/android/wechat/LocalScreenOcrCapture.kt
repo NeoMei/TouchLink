@@ -65,6 +65,49 @@ object LocalScreenOcrCapture {
     internal const val COLD_SECOND_PASS_INIT_TIMEOUT_MS = 3000L
     private const val LOG_TAG = "TouchLinkOcr"
 
+    internal class SecondPassHealth {
+        var timeouts = 0L
+            private set
+        var skips = 0L
+            private set
+        var budgetCaps = 0L
+            private set
+        var consecutiveFailures = 0
+            private set
+
+        @Synchronized
+        fun record(state: String): Boolean {
+            when (state) {
+                "TIMEOUT_INFERENCE", "PARTIAL_TIMEOUT_INFERENCE", "TIMEOUT_INIT" -> timeouts++
+                "SKIPPED_IN_FLIGHT" -> skips++
+                "VERIFIER_UNAVAILABLE" -> {
+                    skips++
+                    return consecutiveFailures >= 3
+                }
+                "LINE_BUDGET_CAP" -> {
+                    // LINE_BUDGET_CAP means PP-OCRv4 ran healthy and verified all priority lines up to MAX_SECOND_PASS_LINES!
+                    budgetCaps++
+                    consecutiveFailures = 0
+                    return false
+                }
+                "COMPLETED" -> { consecutiveFailures = 0; return false }
+                else -> return consecutiveFailures >= 3
+            }
+            consecutiveFailures++
+            return consecutiveFailures >= 3
+        }
+
+        fun requiresRetry(blocks: List<OcrLineBlock>): Boolean =
+            record(blocks.firstOrNull { it.secondPassDiagState.isNotEmpty() }?.secondPassDiagState.orEmpty()) &&
+                blocks.any {
+                    it.text.isNotBlank() &&
+                        !WeChatChatBackfillVerifier.hasValidHighConfidence(it.confidence) &&
+                        !WeChatChatBackfillVerifier.hasValidHighConfidence(it.secondaryConfidence)
+                }
+    }
+
+    private val secondPassHealth = SecondPassHealth()
+
     internal data class SecondaryLineResult(
         val text: String,
         val confidence: Float,
@@ -1494,6 +1537,11 @@ object LocalScreenOcrCapture {
         },
         )
 
+        // Reject the whole ambiguous frame. Dropping individual bubbles could advance the cursor past them.
+        if (secondPassHealth.requiresRetry(baseRecognized)) {
+            Log.w(LOG_TAG, "OCR retry: timeouts=${secondPassHealth.timeouts} skips=${secondPassHealth.skips}")
+            throw OcrCaptureException("OCR_SECOND_PASS_DEGRADED", "二次识字连续未完成，低置信度画面须重新核验")
+        }
         val contrastChecked = if (contrastConflictRecheck && !recheckMeId) {
             runContrastConflictMlKitRecheck(bitmap, widthPx, heightPx, baseRecognized)
         } else {
@@ -1598,30 +1646,15 @@ object LocalScreenOcrCapture {
         return sb.toString()
     }
 
-    private val OCR_ALNUM_NUMBER_TOKEN_RE = Regex("""[A-Za-z0-9]+(?:[.,:/%\-][A-Za-z0-9]+)*""")
-    private val TRAILING_KAOMOJI_MISREAD_ASCII_RE = Regex("""[、,，]?\([A-Za-z]\)\s*$""")
-    private val TRAILING_NON_ASCII_KAOMOJI_RE = Regex("""[^\u4E00-\u9FFFA-Za-z0-9\s]{3,}\s*$""")
     private val SEMANTIC_CRITICAL_HAN_CHARS = setOf(
         '不', '无', '未', '非', '勿', '吗', '呢',
         '零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '亿', '两',
     )
 
-    private fun extractAsciiAndNumericTokensForOcrGuard(raw: String, allowStripTrailingKaomojiArtifact: Boolean): List<String> {
-        var norm = normalizeFullWidthAsciiForOcrCompare(raw.trim())
-        if (allowStripTrailingKaomojiArtifact) {
-            norm = norm.replace(TRAILING_KAOMOJI_MISREAD_ASCII_RE, "")
-        }
-        return OCR_ALNUM_NUMBER_TOKEN_RE.findAll(norm).map { it.value }.toList()
-    }
-
     internal fun hasSemanticOrTokenConflictForOcrAdoption(primaryRaw: String, secondaryRaw: String): Boolean {
         val pTrim = primaryRaw.trim()
         val sTrim = secondaryRaw.trim()
-        val secondaryHasTrailingKaomoji = TRAILING_NON_ASCII_KAOMOJI_RE.containsMatchIn(sTrim) &&
-            (sTrim.contains('(') || sTrim.contains('（') || sTrim.contains(')'))
-        val pTokens = extractAsciiAndNumericTokensForOcrGuard(pTrim, allowStripTrailingKaomojiArtifact = secondaryHasTrailingKaomoji)
-        val sTokens = extractAsciiAndNumericTokensForOcrGuard(sTrim, allowStripTrailingKaomojiArtifact = false)
-        if (pTokens != sTokens) return true
+        if (VerifiedSendOcrPolicy.criticalTokens(pTrim) != VerifiedSendOcrPolicy.criticalTokens(sTrim)) return true
 
         val pFolded = pTrim.map { foldCommonTraditionalHan(it) }.joinToString("")
         val sFolded = sTrim.map { foldCommonTraditionalHan(it) }.joinToString("")
@@ -1702,6 +1735,11 @@ object LocalScreenOcrCapture {
         val allowedDist = if (maxLen >= 7) 2 else 1
         return WeChatOcrChatNavigator.boundedEditDistanceForOcr(priCore, secCore, allowedDist) <= allowedDist
     }
+
+    internal fun canWriteContrastResult(primary: String, secondary: String, contrast: String): Boolean =
+        !hasSemanticOrTokenConflictForOcrAdoption(primary, secondary) &&
+            !hasSemanticOrTokenConflictForOcrAdoption(contrast, secondary) &&
+            extractFoldedHanAndDigits(primary).first.length == extractFoldedHanAndDigits(secondary).first.length
 
     private suspend fun runContrastConflictMlKitRecheck(
         sourceBitmap: Bitmap,
@@ -1785,7 +1823,7 @@ object LocalScreenOcrCapture {
                 )
                 Log.i(LOG_TAG, "[LIVE_OCR_RECHECK] adopted high-conf PP-OCRv4 secondary on weak primary pConf=${blk.confidence} secConf=${blk.secondaryConfidence}")
             }
-            if (best != null) {
+            if (best != null && canWriteContrastResult(blk.text, blk.secondaryText, best.text)) {
                 out[idx] = blk.copy(
                     text = blk.secondaryText.trim(),
                     confidence = best.confidence.coerceIn(0.7f, 1.0f),

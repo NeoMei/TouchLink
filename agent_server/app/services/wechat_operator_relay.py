@@ -12,7 +12,7 @@ import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -555,6 +555,7 @@ async def invalidate_relay_handles_for_binding(
         row.status = "invalidated_binding"
         row.updated_at = now
         row.closed_at = now
+    await cancel_customer_forwards(session, subscription_id)
     await session.flush()
     return len(rows)
 
@@ -2596,6 +2597,8 @@ async def _check_operator_receipt_guard(
     expected_pairing_id: str = "",
     handle_code: str = "",
     reject_cancelled_pending: bool = False,
+    forward_customer_id: str = "",
+    forward_version: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     from app.services.wechat_cs_channel import (
         device_has_contact_profile_capability,
@@ -2623,6 +2626,10 @@ async def _check_operator_receipt_guard(
         return "RELAY_BINDING_MISMATCH", {}
     if expected_device_id and (fresh_sub.bound_device_id or "").strip() != expected_device_id.strip():
         return "DEVICE_MISMATCH", {}
+    if forward_customer_id:
+        active = await find_active_relay_handle_for_customer(session, sub=fresh_sub, customer_id=forward_customer_id)
+        if active is None or active.handle_code != handle_code or active.takeover_version != forward_version:
+            return "STALE_HANDLE", {}
     if reject_cancelled_pending and (handle_code or "").strip():
         clean_guard_hc = handle_code.strip()
         hc_row = (
@@ -2871,9 +2878,11 @@ async def _find_existing_outbound_receipt(
     *,
     sub_id: str,
     source_msg_id: str,
+    include_failed: bool = False,
 ) -> WeChatCsOperatorMessage | None:
     if not source_msg_id:
         return None
+    statuses = (*_IDEMPOTENT_OUTBOUND_STATUSES, "failed") if include_failed else _IDEMPOTENT_OUTBOUND_STATUSES
     return (
         await session.execute(
             select(WeChatCsOperatorMessage)
@@ -2881,9 +2890,12 @@ async def _find_existing_outbound_receipt(
                 WeChatCsOperatorMessage.subscription_id == sub_id,
                 WeChatCsOperatorMessage.direction == "outbound",
                 WeChatCsOperatorMessage.source_msg_id == source_msg_id,
-                WeChatCsOperatorMessage.delivery_status.in_(_IDEMPOTENT_OUTBOUND_STATUSES),
+                WeChatCsOperatorMessage.delivery_status.in_(statuses),
             )
-            .order_by(WeChatCsOperatorMessage.created_at.desc())
+            .order_by(
+                case((WeChatCsOperatorMessage.delivery_status == "failed", 1), else_=0).asc(),
+                WeChatCsOperatorMessage.created_at.desc(),
+            )
             .limit(1)
         )
     ).scalar_one_or_none()
@@ -2906,6 +2918,9 @@ async def send_operator_receipt(
     allow_device_verified_pairing: bool = False,
     reject_cancelled_pending: bool = False,
     upgrade_recorded_msg_id: str = "",
+    allow_retry_failed: bool = False,
+    forward_customer_id: str = "",
+    forward_version: int | None = None,
 ) -> dict[str, Any]:
     """
     Records an internal system receipt / forwarded customer notice addressed to the bound
@@ -2921,20 +2936,31 @@ async def send_operator_receipt(
     digest = normalize_message_digest(text)
 
     async with _receipt_serial_lock(sub.id, clean_src):
+        retryable_existing_id: str | None = None
         if clean_src:
             async with db.session_factory() as session:
                 existing = await _find_existing_outbound_receipt(
                     session,
                     sub_id=sub.id,
                     source_msg_id=clean_src,
+                    include_failed=allow_retry_failed,
                 )
-                if existing is not None and not (
-                    upgrade_recorded_msg_id
-                    and deliver_to_device
-                    and existing.id == upgrade_recorded_msg_id
-                    and existing.delivery_status == "recorded"
-                ):
-                    return _serialize_idempotent_receipt(existing)
+                if existing is not None:
+                    can_upgrade_recorded = (
+                        upgrade_recorded_msg_id
+                        and deliver_to_device
+                        and existing.id == upgrade_recorded_msg_id
+                        and existing.delivery_status == "recorded"
+                    )
+                    can_retry_failed = (
+                        allow_retry_failed
+                        and deliver_to_device
+                        and existing.delivery_status in ("recorded", "failed")
+                    )
+                    if can_upgrade_recorded or can_retry_failed:
+                        retryable_existing_id = existing.id
+                    else:
+                        return _serialize_idempotent_receipt(existing)
 
         delivery_status = "recorded"
         error_code = ""
@@ -2964,15 +2990,20 @@ async def send_operator_receipt(
                     allow_device_verified_pairing=allow_device_verified_pairing,
                     handle_code=clean_handle,
                     reject_cancelled_pending=reject_cancelled_pending,
+                    forward_customer_id=forward_customer_id, forward_version=forward_version,
                 )
             if guard_err == "HANDLE_CANCELLED_PENDING":
                 raise ValueError(f"HANDLE_CANCELLED_PENDING: 短号 {clean_handle} 已撤销，不可再发送提醒")
             if guard_err:
                 delivery_status = "failed"
                 error_code = guard_err
+                if retryable_existing_id is not None:
+                    reserved_msg_id = retryable_existing_id
             elif _utf16_unit_len(redacted) >= _UI_TREE_MAX_UTF16_UNITS:
                 delivery_status = "failed"
                 error_code = "OP_RECEIPT_TOO_LONG_UNVERIFIABLE"
+                if retryable_existing_id is not None:
+                    reserved_msg_id = retryable_existing_id
             else:
                 op_tap_sent = False
                 op_outcome_verified = False
@@ -3010,6 +3041,7 @@ async def send_operator_receipt(
                             expected_pairing_id=eff_expected_pairing_id,
                             handle_code=clean_handle,
                             reject_cancelled_pending=reject_cancelled_pending,
+                            forward_customer_id=forward_customer_id, forward_version=forward_version,
                         )
 
                 try:
@@ -3021,15 +3053,24 @@ async def send_operator_receipt(
                                 session,
                                 sub_id=sub.id,
                                 source_msg_id=clean_src,
+                                include_failed=allow_retry_failed,
                             )
                             upgrading_existing: WeChatCsOperatorMessage | None = None
                             if existing_locked is not None:
-                                if (
-                                    upgrade_recorded_msg_id
-                                    and deliver_to_device
-                                    and existing_locked.id == upgrade_recorded_msg_id
-                                    and existing_locked.delivery_status == "recorded"
-                                ):
+                                can_upgrade_locked = (
+                                    (
+                                        upgrade_recorded_msg_id
+                                        and deliver_to_device
+                                        and existing_locked.id == upgrade_recorded_msg_id
+                                        and existing_locked.delivery_status == "recorded"
+                                    )
+                                    or (
+                                        allow_retry_failed
+                                        and deliver_to_device
+                                        and existing_locked.delivery_status in ("recorded", "failed")
+                                    )
+                                )
+                                if can_upgrade_locked:
                                     upgrading_existing = existing_locked
                                 else:
                                     return _serialize_idempotent_receipt(existing_locked)
@@ -3046,6 +3087,7 @@ async def send_operator_receipt(
                                 expected_pairing_id=eff_expected_pairing_id,
                                 handle_code=clean_handle,
                                 reject_cancelled_pending=reject_cancelled_pending,
+                                forward_customer_id=forward_customer_id, forward_version=forward_version,
                             )
                             if pre_open_err == "HANDLE_CANCELLED_PENDING":
                                 raise ValueError(
@@ -3412,12 +3454,17 @@ async def send_operator_receipt(
                         await persist_task
                     raise
                 except RuntimeError as exc:
-                    delivery_status = "failed"
+                    delivery_status = "unknown" if op_tap_sent else "failed"
                     msg_err = str(exc)
                     error_code = msg_err.split(":", 1)[0].strip() if ":" in msg_err else "DEVICE_BUSY"
                 except RpcCallError:
                     delivery_status = "unknown" if op_tap_sent else "failed"
                     error_code = "OP_RECEIPT_SEND_UNKNOWN" if op_tap_sent else "DEVICE_RPC_ERROR"
+                except Exception as exc:
+                    if isinstance(exc, ValueError) and str(exc).startswith("HANDLE_CANCELLED_PENDING:"):
+                        raise
+                    delivery_status = "unknown" if op_tap_sent else "failed"
+                    error_code = "OP_RECEIPT_SEND_UNKNOWN" if op_tap_sent else "DEVICE_EXEC_ERROR"
 
         meta_payload: dict[str, Any] = {
             "error_code": error_code,
@@ -3573,6 +3620,78 @@ def _format_operator_inbound_notice(
     return _fit_redacted_utf16_text(f"{prefix}{suffix}")
 
 
+def _pending_forwards():
+    event = WeChatCsInboundEvent
+    return select(event).where(
+        event.event_type == "inbound_message",
+        event.meta_json["forward_status"].as_string() == "pending",
+    )
+
+
+async def cancel_customer_forwards(session, sub_id: str, customer_id: str = "") -> None:
+    query = _pending_forwards().where(WeChatCsInboundEvent.subscription_id == sub_id)
+    if customer_id:
+        query = query.where(WeChatCsInboundEvent.customer_id == customer_id)
+    for ev in (await session.scalars(query.with_for_update())).all():
+        ev.meta_json = {**ev.meta_json, "forward_status": "cancelled"}
+
+
+async def retry_customer_forward(db, ws_hub, event_id: str) -> None:
+    # Both duplicate reports and the background loop can wake the same pending event.
+    async with _receipt_serial_lock("forward-event", event_id):
+        await _deliver_pending_forward(db, ws_hub, event_id)
+
+
+async def _deliver_pending_forward(db, ws_hub, event_id: str) -> None:
+    """Recover from a lost ACK or interrupted worker using the original event, never a replay payload."""
+    async with db.session_factory() as session:
+        ev = await session.get(WeChatCsInboundEvent, event_id)
+        if ev is None or ev.meta_json.get("forward_status") != "pending":
+            return
+        meta = ev.meta_json
+    try:
+        receipt = await forward_customer_inbound_to_operator(
+            db, ws_hub, sub_id=ev.subscription_id, customer_id=ev.customer_id,
+            customer_name=ev.customer_name, incoming_text=ev.content_text, inbound_seq=ev.seq,
+            deliver_to_device=True, expected_handle=meta["forward_handle"],
+            expected_takeover=meta["takeover_version"], expected_binding=ev.binding_version,
+            expected_relay=meta["forward_relay_version"],
+        )
+    except Exception as exc:
+        logger.warning("Operator forward interrupted event=%s type=%s", event_id, type(exc).__name__)
+        receipt = None
+    outcome = (receipt or {}).get("delivery_status")
+    # The durable pending_delivery reservation is made before any device RPC.
+    # A crash at that point requires review, never a second tap.
+    status = "unknown" if outcome == "pending_delivery" else outcome
+    if status not in ("ui_displayed", "unknown", "needs_review", "cancelled"):
+        status = "pending"
+    async with db.session_factory() as session:
+        current = await session.scalar(_pending_forwards().where(
+            WeChatCsInboundEvent.id == event_id
+        ).with_for_update())
+        if current is not None:
+            attempts = int(current.meta_json.get("forward_attempts", 0)) + 1
+            current.meta_json = {
+                **current.meta_json, "forward_status": status, "forward_attempts": attempts,
+                "forward_retry_at": int(utcnow().timestamp()) + min(300, 10 * attempts),
+            }
+            await session.commit()
+
+
+async def retry_pending_customer_forwards(db, ws_hub) -> None:
+    event = WeChatCsInboundEvent
+    due = event.meta_json["forward_retry_at"].as_integer()
+    async with db.session_factory() as session:
+        ids = (await session.scalars(
+            _pending_forwards().with_only_columns(event.id)
+            .where(or_(due.is_(None), due <= int(utcnow().timestamp())))
+            .order_by(event.created_at).limit(8)
+        )).all()
+    for event_id in ids:
+        await retry_customer_forward(db, ws_hub, event_id)
+
+
 async def forward_customer_inbound_to_operator(
     db,
     ws_hub,
@@ -3583,18 +3702,27 @@ async def forward_customer_inbound_to_operator(
     incoming_text: str,
     inbound_seq: int,
     deliver_to_device: bool = False,
+    expected_handle: str = "",
+    expected_takeover: int | None = None,
+    expected_binding: int | None = None,
+    expected_relay: int | None = None,
 ) -> dict[str, Any] | None:
     """Forwards a newly captured message from a taken-over customer to the bound operator."""
     async with db.session_factory() as session:
         sub = await session.get(ServiceSubscription, sub_id)
-        if sub is None:
-            return None
+        if sub is None or sub.status != "active":
+            return {"delivery_status": "cancelled"} if expected_handle else None
         cfg = get_operator_relay_config(sub)
         if not cfg["enabled"] or cfg["binding_state"] != "bound":
-            return None
+            return {"delivery_status": "cancelled"} if expected_handle else None
         handle = await find_active_relay_handle_for_customer(session, sub=sub, customer_id=customer_id)
         if handle is None:
-            return None
+            return {"delivery_status": "cancelled"} if expected_handle else None
+        if expected_handle and (
+            handle.handle_code != expected_handle or handle.takeover_version != expected_takeover
+            or handle.binding_version != expected_binding or handle.relay_binding_version != expected_relay
+        ):
+            return {"delivery_status": "cancelled"}
         relay_text = _format_operator_inbound_notice(
             handle.handle_code,
             customer_name,
@@ -3619,6 +3747,9 @@ async def forward_customer_inbound_to_operator(
         expected_binding_version=exp_bv,
         expected_relay_binding_version=exp_rv,
         expected_device_id=exp_dev,
+        allow_retry_failed=bool(deliver_to_device and expected_handle),
+        forward_customer_id=customer_id,
+        forward_version=handle.takeover_version,
     )
 
 
@@ -4110,7 +4241,9 @@ async def handle_operator_message_event(
                 ]
                 if len(live_active) == 1:
                     live_code = str(live_active[0].handle_code)
-                    if clean_expected_sticky and clean_expected_sticky != live_code:
+                    if not clean_expected_sticky:
+                        sticky_mismatch_resp = f"未识别画面短号，已阻断自动发送，请使用「回 {live_code} 正文」确认。"
+                    elif clean_expected_sticky != live_code:
                         sticky_mismatch_resp = (
                             f"当前活动接管短号已变更为 {live_code}（与画面短号 {clean_expected_sticky} 不一致），"
                             f"为防串单已阻断自动发送，请使用「回 {live_code} 正文」确认。"
@@ -4190,10 +4323,21 @@ async def handle_operator_message_event(
                 if exp is not None and exp < utcnow() and handle.status in ("pending_takeover", "active_takeover"):
                     handle.status = "expired"
                     handle.closed_at = utcnow()
+                # A pending pause also increments takeover_version. Only an executed takeover
+                # for this exact handle and binding proves prior acceptance after expiry.
+                if kind == "release" and handle.status == "expired" and not was_active_before_expiry:
+                    cmd = WeChatCsOperatorCommand
+                    was_active_before_expiry = (await session.scalar(select(cmd.id).where(
+                        cmd.subscription_id == sub.id, cmd.customer_id == handle.customer_id,
+                        cmd.handle_code == handle.handle_code, cmd.command_kind == "takeover",
+                        cmd.status == "executed", cmd.binding_version == handle.binding_version,
+                        cmd.relay_binding_version == handle.relay_binding_version,
+                        cmd.takeover_version == handle.takeover_version,
+                    ).limit(1))) is not None
                 allow_expired_active_release = (
                     kind == "release"
                     and handle.status == "expired"
-                    and (was_active_before_expiry or int(handle.takeover_version or 0) > 0)
+                    and was_active_before_expiry
                     and (handle.operator_id or "").strip() == cfg["operator_id"]
                 )
                 if handle.status not in ("pending_takeover", "active_takeover") and not allow_expired_active_release:
@@ -4435,7 +4579,7 @@ async def handle_operator_message_event(
                     if (
                         handle.status not in ("active_takeover", "expired")
                         or not cust.human_takeover
-                        or (releasing_expired_active and not was_active_before_expiry and int(handle.takeover_version or 0) <= 0)
+                        or cust.assigned_owner != f"human:{cfg['operator_id']}"
                         or int(handle.takeover_version or 0) != int(cust.takeover_version or 0)
                     ):
                         resp = f"[{handle_code}] 当前未处于匹配的人工接管状态，不可交还"

@@ -615,6 +615,10 @@ async def apply_customer_takeover_or_release(
             customer_id=cust.id,
         )
 
+    if not enabled:
+        from app.services.wechat_operator_relay import cancel_customer_forwards
+        await cancel_customer_forwards(session, sub.id, cust.id)
+
     ev_meta = {
         "human_takeover": bool(enabled),
         "takeover_version": int(cust.takeover_version or 0),
@@ -720,7 +724,7 @@ async def record_device_home_patrol_clean(
     raw = payload or {}
     # Require top_header_clean == True (`微信` with zero unread count) before lifting unread-reconcile protection,
     # preventing premature clearance when unread chats sit inside collapsed `16个置顶聊天` or off-screen rows (P1-03).
-    if raw.get("top_header_clean") is not True:
+    if raw.get("top_header_clean") is not True or raw.get("verified_contacts_clean") is not True:
         return False
     if str(raw.get("wechat_clone_slot") or "").strip().lower() != "primary" or raw.get("android_user_id") != 0:
         return False
@@ -2319,6 +2323,7 @@ async def execute_idempotent_outbound_send(
     safety_pause_needed = False
 
     async def _persist_final_outbound() -> dict[str, Any] | None:
+        nonlocal final_status, final_conf, err_code, err_detail
         if safety_pause_needed:
             await _escalate_safety_pause(
                 db,
@@ -2335,6 +2340,15 @@ async def execute_idempotent_outbound_send(
         async with db.session_factory() as session:
             row = await session.get(WeChatCsOutboundMessage, outbound_id)
             db_sub = await session.get(ServiceSubscription, sub.id)
+            if verification.get("compound_rpc") and final_status == "ui_displayed":
+                # Close the gap between RPC validation and committing its outcome.
+                owner = await session.get(WeChatCsCustomer, cust_id, with_for_update=True)
+                if (owner is None or int(owner.takeover_version or 0) != cur_takeover_ver
+                        or bool(owner.human_takeover) != (relay_authorization is not None)):
+                    final_status = final_conf = "unknown"
+                    err_code = "SEND_RESULT_UNKNOWN"
+                    err_detail = "写入复合发送结果时接管状态已变化，禁止自动重发"
+                    verification.update(post_send_ui_verdict="unknown", post_send_ui_visible=None)
             now = utcnow()
             if row is not None:
                 row.status = final_status
@@ -2872,6 +2886,7 @@ async def execute_idempotent_outbound_send(
                                 else:
                                     # Mark may-have-dispatched BEFORE awaiting compound RPC so mid-flight task cancellation
                                     # or WS drop never persists `failed` (which could trigger duplicate auto-resend in SuperBots)!
+                                    verification["expected_takeover_version"] = cur_takeover_ver
                                     tap_sent = True
                                     try:
                                         cmp_res = await ws_hub.call_rpc(
@@ -2880,6 +2895,8 @@ async def execute_idempotent_outbound_send(
                                             {
                                                 "expected_stable_contact_id": expected_cust_stable_id,
                                                 "target_text": reply,
+                                                "expected_takeover_version": cur_takeover_ver,
+                                                "expected_binding_version": cur_binding_ver,
                                                 "require_verified_stable_contact": True,
                                             },
                                             timeout=35.0,
@@ -2906,7 +2923,19 @@ async def execute_idempotent_outbound_send(
                                             verification["post_send_ui_verdict"] = verdict
                                             verification["post_send_ui_visible"] = cmp_dict.get("post_send_ui_visible")
                                             verification["post_send_ui_detail"] = str(cmp_dict.get("post_send_ui_detail") or "")
-                                            if verdict == "ui_displayed":
+                                            guard_valid, _, guard_error, _ = await _check_in_lock_guards()
+                                            contradictory = any(cmp_dict.get(field) is False for field in (
+                                                "input_ok", "pre_tap_target_verified", "pre_tap_text_verified", "post_send_ui_visible",
+                                            ))
+                                            if (not guard_valid or contradictory
+                                                    or cmp_dict.get("takeover_version", cur_takeover_ver) != cur_takeover_ver):
+                                                verification["post_send_ui_verdict"] = "unknown"
+                                                verification["post_send_ui_visible"] = None
+                                                verification["post_guard_error"] = guard_error or "CONFLICTING_RECEIPT"
+                                                final_status = final_conf = "unknown"
+                                                err_code = "SEND_RESULT_UNKNOWN"
+                                                err_detail = "复合回执矛盾或发送期间会话状态变更，禁止自动重发"
+                                            elif verdict == "ui_displayed":
                                                 final_status = "ui_displayed"
                                                 final_conf = "ui_verified"
                                                 err_code = ""
@@ -4477,7 +4506,7 @@ async def record_device_chat_live_event(
 ) -> dict[str, Any]:
     from sqlalchemy import and_, or_
     from app.services.wechat_operator_relay import (
-        forward_customer_inbound_to_operator,
+        retry_customer_forward,
         get_operator_relay_config,
         handle_operator_message_event,
     )
@@ -4618,7 +4647,7 @@ async def record_device_chat_live_event(
         )
 
     live_ack_res: dict[str, Any] | None = None
-    live_forward_ctx: dict[str, Any] | None = None
+    forward_event_id = None
     async with _live_chat_lock(sub_id, stable_id):
         async with db.session_factory() as session:
             dev_row = await session.get(Device, device_id)
@@ -4734,6 +4763,8 @@ async def record_device_chat_live_event(
                             "SOURCE_PROOF_MISMATCH",
                             "重复实时消息证据类型与原记录不匹配，已拒绝",
                         )
+                    if existing.customer_id == cust.id and existing_meta.get("forward_status") == "pending":
+                        forward_event_id = existing.id
                     ws_hub.refresh_wechat_login_verification(device_id, sub.id)
                     live_ack_res = {
                         "ok": True,
@@ -4825,7 +4856,6 @@ async def record_device_chat_live_event(
                             action_detail="客户处于人工接管期间，实时消息已留痕采集(collect_only=true, auto_reply_allowed=false)，禁止自动草稿或回复",
                             status="skipped_takeover",
                         )
-                    should_forward = False
                     if (
                         created
                         and is_takeover
@@ -4845,7 +4875,13 @@ async def record_device_chat_live_event(
                             and cur_owner == expected_owner
                             and int(active_handle.takeover_version or 0) == cur_takeover_ver
                         ):
-                            should_forward = True
+                            # Commit the retry intent before acknowledging the phone.
+                            ev.meta_json = {
+                                **ev.meta_json, "forward_status": "pending",
+                                "forward_handle": active_handle.handle_code,
+                                "forward_relay_version": active_handle.relay_binding_version,
+                            }
+                            forward_event_id = ev.id
                     sub.last_notification_at = now
                     await session.commit()
                     ws_hub.refresh_wechat_login_verification(device_id, sub.id)
@@ -4867,14 +4903,6 @@ async def record_device_chat_live_event(
                         "seq": int(ev.seq),
                         "event": serialize_inbound_event(ev),
                     }
-                    if should_forward:
-                        live_forward_ctx = {
-                            "sub_id": sub.id,
-                            "customer_id": cust.id,
-                            "customer_name": cust.customer_name,
-                            "incoming_text": content_text,
-                            "inbound_seq": int(ev.seq),
-                        }
             else:
                 if (
                     not cfg["enabled"]
@@ -4892,20 +4920,8 @@ async def record_device_chat_live_event(
     if live_ack_res is not None:
         if ack_sender is not None:
             await ack_sender(live_ack_res)
-        if live_forward_ctx is not None:
-            try:
-                await forward_customer_inbound_to_operator(
-                    db,
-                    ws_hub,
-                    **live_forward_ctx,
-                    deliver_to_device=True,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Forward customer inbound to operator failed sub=%s error_code=OPERATOR_FORWARD_ERROR exc_type=%s",
-                    live_forward_ctx["sub_id"],
-                    type(exc).__name__,
-                )
+        if forward_event_id:
+            await retry_customer_forward(db, ws_hub, forward_event_id)
         return live_ack_res
 
     op_acked = False

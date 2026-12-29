@@ -4709,6 +4709,7 @@ class AgentAccessibilityService : AccessibilityService() {
         val conn = im.currentInputConnection ?: return null
         return try {
             val st = conn.getSurroundingText(beforeLen, afterLen, 0) ?: return null
+            if (st.selectionStart != st.selectionEnd) return null
             ImeCommitPolicy.parseSurroundingSlice(st.text?.toString(), st.offset, st.selectionStart)
         } catch (_: Throwable) {
             null
@@ -4734,63 +4735,58 @@ class AgentAccessibilityService : AccessibilityService() {
         return@withContext slice.leftOfCaret
     }
 
-    suspend fun clearFocusedInputAndVerify(): Boolean = withContext(Dispatchers.Main) {
-        if (Build.VERSION.SDK_INT < 33) return@withContext false
-        val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext false
-        if (!im.currentInputStarted) return@withContext false
-        val conn = im.currentInputConnection ?: return@withContext false
+    enum class FocusedInputCheck {
+        EXACT_MATCH,
+        MISMATCH,
+        UNAVAILABLE,
+    }
+
+    suspend fun inspectFocusedInputMatch(expected: String): FocusedInputCheck = withContext(Dispatchers.Main) {
+        if (Build.VERSION.SDK_INT < 33) return@withContext FocusedInputCheck.UNAVAILABLE
+        val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext FocusedInputCheck.UNAVAILABLE
+        if (!im.currentInputStarted) return@withContext FocusedInputCheck.UNAVAILABLE
+        val conn = im.currentInputConnection ?: return@withContext FocusedInputCheck.UNAVAILABLE
         val pkg = im.currentInputEditorInfo?.packageName
-        if (!pkg.isNullOrBlank() && pkg != WECHAT_PACKAGE) return@withContext false
-
-        fun sliceIsEmpty(s: ImeCommitPolicy.SurroundingSlice?): Boolean =
-            s != null && ImeCommitPolicy.sliceCoversFullLeftOfCaret(s, maxTrustedLength = 8192) &&
-                s.leftOfCaret.isEmpty() && s.rightOfCaret.isEmpty()
-
+        if (!pkg.isNullOrBlank() && pkg != WECHAT_PACKAGE) return@withContext FocusedInputCheck.MISMATCH
         return@withContext try {
-            val beforeSlice = readFocusedSurroundingSliceOrNull(16384, 16384)
-                ?: return@withContext false
-            val beforeLeftLen = beforeSlice.leftOfCaret.length
-            val beforeRightLen = beforeSlice.rightOfCaret.length
-            if (!sliceIsEmpty(beforeSlice)) {
-                // 1) Delete exact surrounding character counts around cursor (never blindly delete 8192 when unreadable).
-                val delBefore = beforeLeftLen.coerceIn(0, 16384)
-                val delAfter = beforeRightLen.coerceIn(0, 16384)
-                if (delBefore > 0 || delAfter > 0) {
-                    runCatching { conn.deleteSurroundingText(delBefore, delAfter) }
-                    delay(250L)
-                }
-
-                // 2) Verify; if still non-empty, move caret to HOME and delete forward via IME key events.
-                val mid = readFocusedSurroundingSliceOrNull(16384, 16384)
-                if (!sliceIsEmpty(mid)) {
-                    sendImeKeyToFocusedInput(android.view.KeyEvent.KEYCODE_MOVE_HOME)
-                    delay(120L)
-                    runCatching { conn.deleteSurroundingText(8192, 8192) }
-                    delay(200L)
-                    val remain = (readFocusedSurroundingSliceOrNull(16384, 16384)?.rightOfCaret?.length ?: 128)
-                        .coerceIn(1, 512)
-                    repeat(remain) { sendImeKeyToFocusedInput(android.view.KeyEvent.KEYCODE_FORWARD_DEL) }
-                    delay(350L)
-                }
+            val st = conn.getSurroundingText(16384, 16384, 0)
+                ?: return@withContext FocusedInputCheck.UNAVAILABLE
+            if (st.selectionStart != st.selectionEnd) return@withContext FocusedInputCheck.MISMATCH
+            val slice = ImeCommitPolicy.parseSurroundingSlice(st.text?.toString(), st.offset, st.selectionStart)
+                ?: return@withContext FocusedInputCheck.MISMATCH
+            if (ImeCommitPolicy.isExactSurroundingMatch(slice, expected)) {
+                FocusedInputCheck.EXACT_MATCH
+            } else {
+                FocusedInputCheck.MISMATCH
             }
-            val after = readFocusedSurroundingSliceOrNull(16384, 16384)
-            val ok = sliceIsEmpty(after)
-            android.util.Log.i(
-                "TouchLink",
-                "[A11Y_IME] clearFocusedInput beforeLen=" + (beforeLeftLen + beforeRightLen) +
-                    " afterLen=" + (after?.let { it.leftOfCaret.length + it.rightOfCaret.length } ?: -1) +
-                    " ok=" + ok,
-            )
-            ok
-        } catch (ce: kotlinx.coroutines.CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            android.util.Log.w("TouchLink", "[A11Y_IME] clearFocusedInput failed: " + t.message)
-            false
+        } catch (_: Throwable) {
+            FocusedInputCheck.UNAVAILABLE
         }
     }
 
-    suspend fun commitTextToFocusedInput(text: String, clearExisting: Boolean = false): JSONObject = withContext(Dispatchers.Main) {
+    suspend fun focusedInputExactlyMatches(expected: String): Boolean =
+        inspectFocusedInputMatch(expected) == FocusedInputCheck.EXACT_MATCH
+
+    suspend fun clearFocusedInputAndVerify(expected: String, stillOwned: () -> Boolean): Boolean =
+        withContext(Dispatchers.Main) {
+            if (Build.VERSION.SDK_INT < 33 || expected.isBlank()) return@withContext false
+            val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext false
+            val generation = im.generation
+            val conn = im.currentInputConnection ?: return@withContext false
+            if (!focusedInputExactlyMatches(expected) || !stillOwned() || generation != im.generation) {
+                return@withContext false
+            }
+            // A failed or unreadable recheck must never trigger another delete.
+            conn.deleteSurroundingText(expected.length, 0)
+            delay(250L)
+            generation == im.generation && stillOwned() && focusedInputExactlyMatches("")
+        }
+
+    suspend fun commitTextToFocusedInput(
+        text: String,
+        clearExisting: Boolean = false,
+        requireEmpty: Boolean = false,
+    ): JSONObject = withContext(Dispatchers.Main) {
         val res = JSONObject()
         if (Build.VERSION.SDK_INT < 33) {
             return@withContext res.put("ok", false).put("reason", "api_below_33")
@@ -4817,13 +4813,28 @@ class AgentAccessibilityService : AccessibilityService() {
         var commitInvoked = false
         var clearInvoked = false
         try {
-            if (clearExisting) {
-                val pre = readFocusedSurroundingSliceOrNull(8192, 8192)
-                val preNonEmpty = pre != null && (pre.leftOfCaret.isNotEmpty() || pre.rightOfCaret.isNotEmpty())
-                if (preNonEmpty) {
-                    clearInvoked = true
-                    res.put("clearInvoked", true)
-                    clearFocusedInputAndVerify()
+            if (requireEmpty) {
+                // Chat input box was visually proven empty by scanBitmap; reject if live surrounding text reveals any hidden characters/selection.
+                if (inspectFocusedInputMatch("") == FocusedInputCheck.MISMATCH) {
+                    return@withContext res.put("ok", false).put("reason", "existing_input_non_empty")
+                }
+            } else if (clearExisting) {
+                // Search box clear: delete exact readable surrounding lengths (never blind 8192 when unreadable).
+                val st = runCatching { conn.getSurroundingText(8192, 8192, 0) }.getOrNull()
+                if (st != null) {
+                    if (st.selectionStart != st.selectionEnd) {
+                        return@withContext res.put("ok", false).put("reason", "existing_selection_active")
+                    }
+                    val pre = ImeCommitPolicy.parseSurroundingSlice(st.text?.toString(), st.offset, st.selectionStart)
+                    if (pre != null && (pre.leftOfCaret.isNotEmpty() || pre.rightOfCaret.isNotEmpty())) {
+                        clearInvoked = true
+                        res.put("clearInvoked", true)
+                        conn.deleteSurroundingText(pre.leftOfCaret.length.coerceAtMost(8192), pre.rightOfCaret.length.coerceAtMost(8192))
+                        delay(200L)
+                        if (inspectFocusedInputMatch("") == FocusedInputCheck.MISMATCH) {
+                            return@withContext res.put("ok", false).put("reason", "clear_existing_incomplete")
+                        }
+                    }
                 }
             }
             val genBefore = im.generation

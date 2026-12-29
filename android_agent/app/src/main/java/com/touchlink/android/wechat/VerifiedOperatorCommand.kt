@@ -341,6 +341,11 @@ internal object VerifiedOperatorCommand {
         return null
     }
 
+    fun submissionDigest(subscription: String, binding: Int?, anchor: String, text: String, stickyHandle: String): String {
+        val scope = if (stickyHandle.isBlank()) "" else "sticky:$stickyHandle|"
+        return digest("$subscription|$binding|$scope${anchor.trim()}|$text")
+    }
+
     fun isStickyTakeoverActive(visible: List<WeChatChatBackfillVerifier.ParsedChatItem>): Boolean =
         extractStickyActiveHandleCode(visible) != null
 
@@ -360,6 +365,7 @@ internal object VerifiedOperatorCommand {
         if (visible.size < 2) return null
         val leftIndices = ArrayList<Int>()
         var latestMidSessionReceiptIdx = -1
+        var boundaryHandle: String? = null
         var idx = visible.lastIndex
         var seen = 0
         while (idx >= 1 && seen < maxLookback) {
@@ -369,7 +375,10 @@ internal object VerifiedOperatorCommand {
                 WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND -> leftIndices.add(idx)
                 WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF -> {
                     val normRight = normalizeOperatorCommandInput(item.text)
-                    if (SESSION_BOUNDARY_RECEIPT_RE.containsMatchIn(normRight) || normRight.contains("等待接管")) break
+                    if (SESSION_BOUNDARY_RECEIPT_RE.containsMatchIn(normRight) || normRight.contains("等待接管")) {
+                        boundaryHandle = ACTIVE_TAKEOVER_RECEIPT_RE.find(normRight)?.groupValues?.get(1)
+                        break
+                    }
                     if (!isSystemReceiptText(normRight)) break
                     if (latestMidSessionReceiptIdx < 0 && MID_SESSION_RECEIPT_RE.containsMatchIn(normRight)) {
                         latestMidSessionReceiptIdx = idx
@@ -380,7 +389,14 @@ internal object VerifiedOperatorCommand {
             idx--
         }
         val activeStickyHandle = if (allowStickyReply) extractStickyActiveHandleCode(visible) else null
-        val stickyEnabled = activeStickyHandle != null
+        if (idx == 0 && visible.first().side == WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF) {
+            val first = normalizeOperatorCommandInput(visible.first().text)
+            if (SESSION_BOUNDARY_RECEIPT_RE.containsMatchIn(first)) {
+                boundaryHandle = ACTIVE_TAKEOVER_RECEIPT_RE.find(first)?.groupValues?.get(1)
+            }
+        }
+        val stickyEnabled = activeStickyHandle != null && (boundaryHandle == null || activeStickyHandle == boundaryHandle)
+        var hasSubmittedSticky = false
         for (candIdx in leftIndices.asReversed()) {
             val rawText = visible[candIdx].text.trim()
             val normText = normalizeOperatorCommandInput(rawText)
@@ -393,12 +409,15 @@ internal object VerifiedOperatorCommand {
                 continue
             }
             if (stickyEnabled &&
-                candIdx > latestMidSessionReceiptIdx &&
                 rawText.isNotEmpty() &&
                 !COMMAND_VERB_PREFIX_RE.containsMatchIn(normText) &&
                 !isLikelyReceiptEchoText(rawText)
             ) {
-                if (!isAlreadySubmitted(anchorText, rawText)) {
+                if (isAlreadySubmitted(anchorText, rawText)) {
+                    hasSubmittedSticky = true
+                } else if (candIdx > latestMidSessionReceiptIdx || hasSubmittedSticky) {
+                    // A delayed receipt can belong to an earlier submitted reply. Without
+                    // a submission record keep the conservative cold-start boundary.
                     return PendingEntry.StickyReply(
                         index = candIdx,
                         text = rawText,

@@ -60,6 +60,8 @@ class WeChatCsAutoPatrolScheduler:
         while not self._stop_event.is_set():
             try:
                 await self.tick_once()
+                from app.services.wechat_operator_relay import retry_pending_customer_forwards
+                await retry_pending_customer_forwards(self.db, self.ws_hub)
             except Exception as exc:
                 logger.exception("WeChat CS auto-patrol tick error: %s", exc)
             try:

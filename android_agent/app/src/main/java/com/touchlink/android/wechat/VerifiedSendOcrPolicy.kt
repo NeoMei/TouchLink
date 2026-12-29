@@ -78,6 +78,27 @@ internal object VerifiedSendOcrPolicy {
         return prev[b.length]
     }
 
+    private val ALNUM_SPACED_HYPHEN_RE = Regex("""(?<=[A-Za-z0-9])\s*-\s*(?=[A-Za-z0-9])""")
+    // Never treat Chinese/ASCII sentence comma before digits ("好的，100元" -> "好的,100元") as a standalone decimal token;
+    // keep internal number separators (1,000 / 10.50), leading decimals (.50), unary signs (+/- before digits), currency, and %.
+    private val criticalToken = Regex(
+        """[A-Za-z0-9]+(?:[.,:/_\-][A-Za-z0-9]+)*|(?<![A-Za-z0-9])[+\-](?=\d|\.\d)|[¥$€£%]|(?<![A-Za-z0-9])\.(?=\d)""",
+    )
+
+    fun criticalTokens(raw: String): List<String> {
+        val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC)
+            .replace('−', '-')
+            .let { ALNUM_SPACED_HYPHEN_RE.replace(it, "-") }
+        return criticalToken.findAll(normalized).map { it.value }.toList()
+    }
+
+    fun sameSession(expected: VerifiedContactSession, live: VerifiedContactSession?): Boolean =
+        live != null && expected.windowId > 0 && expected.windowId == live.windowId &&
+            expected.stableContactId == live.stableContactId && expected.verificationId == live.verificationId &&
+            expected.serverVerificationId.isNotBlank() && expected.serverVerificationId == live.serverVerificationId &&
+            expected.subscriptionId == live.subscriptionId && expected.bindingVersion == live.bindingVersion &&
+            expected.primaryWechatId == live.primaryWechatId && expected.role == live.role
+
     private val DIGIT_SEQ_RE = Regex("""\d+(?:\.\d+)?""")
     private val CRITICAL_NEGATION_CHARS = charArrayOf('不', '无', '未', '非', '勿')
 
@@ -88,6 +109,7 @@ internal object VerifiedSendOcrPolicy {
      */
     fun inputTextSufficientlyMatches(actual: String, expected: String): Boolean {
         if (actual.isBlank() || expected.isBlank()) return false
+        if (criticalTokens(actual) != criticalTokens(expected)) return false
         val ca = canonicalForCompare(actual)
         val cb = canonicalForCompare(expected)
         if (ca == cb) return true
@@ -148,13 +170,10 @@ internal object VerifiedSendOcrPolicy {
         val matches = matchingRightBubbles(rightGroups, expectedReply)
         val bottomMatch = matches.lastOrNull() ?: return null
 
-        if (baselineBottomBounds == null) {
-            // Only accept "previously no right bubble" when the match IS the current bottom-most right bubble!
-            return if (rightGroups.isNotEmpty() && bottomMatch === rightGroups.last()) bottomMatch else null
-        }
+        if (bottomMatch !== rightGroups.lastOrNull()) return null
+        if (baselineBottomBounds == null) return bottomMatch
         if (bottomMatch.bounds[3] > baselineBottomBounds[3] + 12) return bottomMatch
-        val bottomTextChanged = !rightBubbleMatchesText(baselineBottomText, expectedReply) &&
-            rightGroups.isNotEmpty() && bottomMatch === rightGroups.last()
+        val bottomTextChanged = !rightBubbleMatchesText(baselineBottomText, expectedReply)
         if (bottomTextChanged) return bottomMatch
         if (matches.size > baselineMatchCount) return bottomMatch
         return null

@@ -204,15 +204,7 @@ internal object WeChatOcrChatNavigator {
         if (w <= 0 || h <= 0 || blocks.isEmpty()) {
             return HomeUnreadSignals(emptySet(), emptyMap(), emptyMap(), false)
         }
-        val topHeaderTexts = blocks.filter { b ->
-            b.boundsNorm.size == 4 && ((b.boundsNorm[1] + b.boundsNorm[3]) / 2) in 30..135
-        }.map { it.text.trim() }
-        val hasCleanWeChatTop = topHeaderTexts.any { it == "微信" || it.equals("WeChat", ignoreCase = true) }
-        val hasParenTopUnread = topHeaderTexts.any {
-            (it.startsWith("微信") || it.startsWith("WeChat", ignoreCase = true)) &&
-                (it.contains("(") || it.contains("（"))
-        }
-        val topClean = hasCleanWeChatTop && !hasParenTopUnread
+        val topClean = parseTopWeChatUnreadCount(blocks) == 0
 
         val redTitles = LinkedHashSet<String>()
         val previews = LinkedHashMap<String, String>()
@@ -433,6 +425,7 @@ internal object WeChatOcrChatNavigator {
         val na = stripLeadingOcrEdgeBar(normalizePreviewKey(a))
         val nb = stripLeadingOcrEdgeBar(normalizePreviewKey(b))
         if (na.isEmpty() || nb.isEmpty()) return false
+        if (VerifiedSendOcrPolicy.criticalTokens(a) != VerifiedSendOcrPolicy.criticalTokens(b)) return false
         if (na == nb) return true
         val digitsA = extractDigitRuns(na)
         val digitsB = extractDigitRuns(nb)
@@ -455,6 +448,41 @@ internal object WeChatOcrChatNavigator {
     )
 
     private val recentSelfRepliesByContact = java.util.concurrent.ConcurrentHashMap<String, java.util.ArrayDeque<String>>()
+
+    private data class SentProof(
+        val session: VerifiedContactSession, val text: String, val atMs: Long, val epoch: Long,
+    )
+    private val confirmedTails = LinkedHashMap<String, SentProof>()
+
+    internal fun recordConfirmedReply(contact: VerifiedContactSession, text: String, now: Long = System.currentTimeMillis()) {
+        val proof = SentProof(contact, text, now, WeChatIsolationController.currentSessionEpoch())
+        synchronized(confirmedTails) {
+            confirmedTails.entries.removeAll { now - it.value.atMs !in 0L..60_000L }
+            confirmedTails[contact.stableContactId] = proof
+        }
+    }
+
+    internal fun verifiedTail(contact: VerifiedContactSession, now: Long = System.currentTimeMillis()): List<String> {
+        val proof = synchronized(confirmedTails) { confirmedTails[contact.stableContactId] } ?: return emptyList()
+        if (now - proof.atMs !in 0L..60_000L || proof.epoch != WeChatIsolationController.currentSessionEpoch() ||
+            !VerifiedSendOcrPolicy.sameSession(proof.session, contact)
+        ) return emptyList()
+        return listOf(proof.text)
+    }
+
+    internal fun matchesVerifiedTail(text: String, confirmed: List<String>): Boolean {
+        if (text.isBlank()) return false
+        val expected = confirmed.lastOrNull()?.takeIf { it.isNotBlank() } ?: return false
+        if (VerifiedSendOcrPolicy.criticalTokens(text) != VerifiedSendOcrPolicy.criticalTokens(expected)) return false
+        val normObs = VerifiedSendOcrPolicy.canonicalForCompare(normalizeBubbleKey(text))
+        val normExp = VerifiedSendOcrPolicy.canonicalForCompare(normalizeBubbleKey(expected))
+        if (normObs.isEmpty() || normExp.isEmpty()) return false
+        if (normObs == normExp) return true
+        // Short generic phrases (<6 normalized chars, e.g. "收到", "好的", "已处理") require exact punctuation-canonical equality;
+        // longer replies tolerate ML Kit punctuation/1-char OCR jitter while preserving strict criticalTokens & negation checks.
+        if (normExp.length < 6) return false
+        return VerifiedSendOcrPolicy.rightBubbleMatchesText(text, expected) || bubblesMatchFuzzy(text, expected)
+    }
 
     internal fun recordRecentSelfReply(stableContactId: String, replyText: String) {
         val sid = stableContactId.trim()
@@ -542,7 +570,7 @@ internal object WeChatOcrChatNavigator {
         recentSelfReplies: List<String> = emptyList(),
         verifiedSentSelfReplies: List<String>? = null,
     ): List<InboundBubbleCandidate> {
-        val trustedSentSelfReplies = verifiedSentSelfReplies ?: recentSelfReplies
+        val trustedSentSelfReplies = verifiedSentSelfReplies.orEmpty()
         val clean = visibleBubbles.filter { item ->
             !item.isSystemNotice &&
                 item.text.trim().isNotEmpty() &&
@@ -579,7 +607,7 @@ internal object WeChatOcrChatNavigator {
             }
             val rightSelfIsVerifiedSessionAnchor =
                 (lastDeliveredRightSelfPair != null && bubblesMatchFuzzy(lastDeliveredRightSelfPair.first, rightSelfKey)) ||
-                    trustedSentSelfReplies.any { bubblesMatchFuzzy(rightSelfRaw, it) }
+                    matchesVerifiedTail(rightSelfRaw, trustedSentSelfReplies)
 
             val matchesDeliveredOrAnchor: (String) -> Boolean = { rawText ->
                 val nk = normalizeBubbleKey(rawText)
@@ -603,7 +631,9 @@ internal object WeChatOcrChatNavigator {
             val out = ArrayList<InboundBubbleCandidate>()
             // Rescue any earlier undelivered gap bubbles after a live-session verified RIGHT_SELF reply (P1-02)
             if (rightSelfIsVerifiedSessionAnchor && startIdxInAfter > 0) {
-                for (gapIdx in 0 until minOf(startIdxInAfter, afterSelf.size)) {
+                // The contiguous ACK cursor already covers these positions, even when OCR
+                // changes a Latin glyph. Rescue only gaps outside the proven prefix.
+                for (gapIdx in trackedCount.coerceAtLeast(0) until minOf(startIdxInAfter, afterSelf.size)) {
                     if (afterSelf[gapIdx].side != WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND) continue
                     val gapTxt = afterSelf[gapIdx].text.trim()
                     val gapNk = normalizeBubbleKey(gapTxt)
@@ -711,15 +741,10 @@ internal object WeChatOcrChatNavigator {
                 validAnchors.any { bubblesMatchFuzzy(rawText, it) } ||
                 deliveredNormKeys.any { bubblesMatchFuzzy(nk, it) }
         }
-        // Fail closed unless either an already-delivered customer anchor appears inside `between`, OR BOTH:
-        // 1) the trailing RIGHT_SELF bubble was actually sent in this session (`verifiedSentSelfReplies`), AND
-        // 2) `prevSelfIdx` matches the current live tail anchor (`validAnchors` or `lastDeliveredRightSelfPair`).
-        // Never self-authenticate historical `prevSelfIdx` from passive screen bubbles or stale repeated short replies!
+        // Even a matching customer anchor may be a common historical phrase.
+        if (!matchesVerifiedTail(clean.last().text, verifiedSentSelfReplies)) return emptyList()
         val lastKnownIdx = between.indexOfLast { b -> matchesKnownBubble(b.text) }
-        val trailingSelfWasSentLive = verifiedSentSelfReplies.any { sent ->
-            (trailingSelfStart until clean.size).any { tIdx -> bubblesMatchFuzzy(clean[tIdx].text, sent) }
-        }
-        val prevSelfIsVerifiedAnchor = prevSelfIdx >= 0 && trailingSelfWasSentLive && (
+        val prevSelfIsVerifiedAnchor = prevSelfIdx >= 0 && (
             validAnchors.any { bubblesMatchFuzzy(clean[prevSelfIdx].text, it) } ||
                 (lastDeliveredRightSelfPair != null && bubblesMatchFuzzy(clean[prevSelfIdx].text, lastDeliveredRightSelfPair.first))
             )
@@ -773,8 +798,64 @@ internal object WeChatOcrChatNavigator {
             val t = b.text.trim()
             TOP_WECHAT_UNREAD_RE.find(t)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { return it }
         }
-        if (header.any { TOP_WECHAT_CLEAN_RE.matches(it.text.trim()) }) return 0
-        return null
+        var clean = false
+        for (title in header.filter { TOP_WECHAT_CLEAN_RE.matches(it.text.trim()) }) {
+            val cy = (title.boundsNorm[1] + title.boundsNorm[3]) / 2
+            val suffix = header.filter {
+                it.boundsNorm[0] >= title.boundsNorm[2] - 10 && it !== title &&
+                    kotlin.math.abs((it.boundsNorm[1] + it.boundsNorm[3]) / 2 - cy) <= 16
+            }.sortedBy { it.boundsNorm[0] }.joinToString("") { it.text.trim() }
+            val count = Regex("""[（(]\s*(\d+)\s*[）)]""").find(suffix)?.groupValues?.get(1)?.toIntOrNull()
+            if (count != null) return count
+            if (suffix.any { it in "()（）" }) return null
+            clean = true
+        }
+        return if (clean) 0 else null
+    }
+
+    internal fun canReportClean(frame: WindowOcrFrame, verifiedContactsClean: Boolean): Boolean =
+        frame.topHeaderCleanZeroUnread && verifiedContactsClean && frame.redBadgeTitles.isEmpty()
+
+    internal fun unreadJumpBudget(previous: Int?, current: Int, remaining: Int): Int = when {
+        current == 0 -> 0
+        previous == null || current > previous -> 4
+        else -> remaining
+    }
+
+    internal fun pinnedControl(blocks: List<OcrLineBlock>, expand: Boolean): IntArray? {
+        val label = if (expand) {
+            Regex("""^\d+个置顶聊天(?:[>＞vV∨⌄^∧⌃•·.]+)?$""")
+        } else {
+            Regex("""^(?:[>＞vV∨⌄^∧⌃•·.]+)?折叠置顶聊天(?:[>＞vV∨⌄^∧⌃•·.]+)?$""")
+        }
+        return blocks.singleOrNull {
+            val b = it.boundsNorm
+            b.size == 4 && (b[1] + b[3]) / 2 in 135..895 && b[0] in 80..620 && (b[0] + b[2]) / 2 in 160..820 &&
+                label.matches(it.text.filterNot(Char::isWhitespace))
+        }?.boundsNorm
+    }
+
+    internal fun canBackAfterIme(
+        before: PrimaryScreenKind, after: PrimaryScreenKind?, originalWindow: Int,
+        observedWindow: Int?, focusedWindow: Int?, paused: Boolean,
+    ): Boolean = !paused && originalWindow > 0 && observedWindow == originalWindow && focusedWindow == originalWindow &&
+        when (before) {
+            is PrimaryScreenKind.GroupChat -> after is PrimaryScreenKind.GroupChat && before.chatTitle == after.chatTitle
+            is PrimaryScreenKind.SearchPage -> after is PrimaryScreenKind.SearchPage
+            is PrimaryScreenKind.SubPage -> after is PrimaryScreenKind.SubPage
+            else -> false
+        }
+
+    internal fun canMergeCard(items: List<InboundBubbleCandidate>): Boolean =
+        items.singleOrNull()?.text?.length?.let { it <= 240 } == true
+
+    internal suspend fun withQueuedContact(requeue: () -> Unit, navigate: suspend () -> Boolean) {
+        var completed = false
+        try {
+            completed = navigate()
+        } finally {
+            if (!completed) requeue()
+        }
     }
 
     /**
