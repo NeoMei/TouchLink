@@ -469,17 +469,19 @@ internal object WeChatOcrChatNavigator {
                 0
             }
 
+            val matchesDeliveredOrAnchor: (String) -> Boolean = { rawText ->
+                val nk = normalizeBubbleKey(rawText)
+                nk in deliveredNormKeys ||
+                    deliveredNormKeys.any { bubblesMatchFuzzy(nk, it) } ||
+                    validAnchors.any { bubblesMatchFuzzy(rawText, it) }
+            }
+
             val startIdxInAfter = when {
                 trackedCount in 1 until afterSelf.size -> trackedCount
-                trackedCount >= afterSelf.size && afterSelf.all { b ->
-                    val nk = normalizeBubbleKey(b.text)
-                    nk in deliveredNormKeys || validAnchors.any { bubblesMatchFuzzy(b.text, it) }
-                } -> return emptyList()
+                trackedCount >= afterSelf.size && afterSelf.all { b -> matchesDeliveredOrAnchor(b.text) } -> return emptyList()
+                trackedCount >= afterSelf.size && !hasExplicitUnreadTrigger && matchesDeliveredOrAnchor(afterSelf.last().text) -> return emptyList()
                 else -> {
-                    val lastKnownInAfter = afterSelf.indexOfLast { b ->
-                        val nk = normalizeBubbleKey(b.text)
-                        nk in deliveredNormKeys || validAnchors.any { bubblesMatchFuzzy(b.text, it) }
-                    }
+                    val lastKnownInAfter = afterSelf.indexOfLast { b -> matchesDeliveredOrAnchor(b.text) }
                     lastKnownInAfter + 1
                 }
             }

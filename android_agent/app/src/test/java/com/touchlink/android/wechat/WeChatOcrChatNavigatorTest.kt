@@ -384,4 +384,48 @@ class WeChatOcrChatNavigatorTest {
         assertFalse(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("测试一下 2", recentSelf))
         assertFalse(WeChatOcrChatNavigator.isLikelyWrappedSelfReplyEcho("就是想看看你的连续对话的能力", recentSelf))
     }
+
+    @Test
+    fun collectNewInboundBubblesDoesNotReplayOnSingleCharOcrJitterAfterSelfAnchor() {
+        val visible = listOf(
+            WeChatChatBackfillVerifier.ParsedChatItem(
+                side = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF,
+                text = "收到，请继续发测试消息",
+                msgType = "text",
+                sectionTimeHint = "",
+                bounds = intArrayOf(400, 300, 880, 350),
+                isSystemNotice = false,
+            ),
+            WeChatChatBackfillVerifier.ParsedChatItem(
+                side = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND,
+                text = "W蒂蒂不想谈恋爱",
+                msgType = "text",
+                sectionTimeHint = "",
+                bounds = intArrayOf(170, 500, 500, 540),
+                isSystemNotice = false,
+            ),
+            WeChatChatBackfillVerifier.ParsedChatItem(
+                side = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND,
+                text = "请确认没有错别字",
+                msgType = "text",
+                sectionTimeHint = "",
+                bounds = intArrayOf(189, 870, 675, 890),
+                isSystemNotice = false,
+            ),
+        )
+        val delivered = setOf(
+            WeChatOcrChatNavigator.normalizeBubbleKey("X蒂蒂不想谈恋爱"),
+            WeChatOcrChatNavigator.normalizeBubbleKey("请确认没有错别字"),
+        )
+        val selfKey = WeChatOcrChatNavigator.normalizeBubbleKey("收到，请继续发测试消息").take(48)
+        val out = WeChatOcrChatNavigator.collectNewInboundBubblesFromPrivateChat(
+            visibleBubbles = visible,
+            knownAnchors = listOf("请确认没有错别字"),
+            deliveredNormKeys = delivered,
+            lastDeliveredRightSelfPair = selfKey to 2,
+            hasExplicitUnreadTrigger = false,
+            unreadCountHint = 0,
+        )
+        assertTrue("Expected no replayed bubbles on 1-char OCR jitter, got $out", out.isEmpty())
+    }
 }
