@@ -81,10 +81,13 @@ DEFAULT_OPERATOR_RELAY_CONFIG: dict[str, Any] = {
     "quote_routing_enabled": False,
 }
 
-_CMD_TAKEOVER_RE = re.compile(r"^\s*接管[\s\u3000]+(\d{1,6})\s*$")
-_CMD_HISTORY_RE = re.compile(r"^\s*记录[\s\u3000]+(\d{1,6})(?:[\s\u3000]+(?:第)?(\d{1,4})页?)?\s*$")
-_CMD_RELEASE_RE = re.compile(r"^\s*交还[\s\u3000]+(\d{1,6})\s*$")
-_CMD_REPLY_RE = re.compile(r"^\s*回[\s\u3000]+(\d{1,6})[\s\u3000]+(.+?)\s*$", re.DOTALL)
+_CMD_TAKEOVER_RE = re.compile(r"^\s*接管[\s\u3000]*(\d{1,6})[\s\u3000。.！!]*$")
+_CMD_HISTORY_RE = re.compile(r"^\s*记录[\s\u3000]*(\d{1,6})(?:[\s\u3000]+(?:第)?(\d{1,4})页?)?[\s\u3000。.！!]*$")
+_CMD_RELEASE_RE = re.compile(r"^\s*交还[\s\u3000]*(\d{1,6})[\s\u3000。.！!]*$")
+_CMD_REPLY_RE = re.compile(
+    r"^\s*回[\s\u3000]*(\d{1,6})(?:[\s\u3000]*[,，:：、][\s\u3000]*|[\s\u3000]+|(?=[\u4e00-\u9fff]))(.+?)\s*$",
+    re.DOTALL,
+)
 _CMD_PAIRING_RE = re.compile(r"^\s*绑定[\s\u3000]+([A-Za-z0-9]{4,16})\s*$")
 _LOOP_SUPPRESSION_WINDOW_SEC = 300
 _OPERATOR_RECEIPT_MAX_UTF16_UNITS = _UI_TREE_MAX_UTF16_UNITS - 1
@@ -3988,18 +3991,57 @@ async def handle_operator_message_event(
                 receipt_source_suffix="quote_blocked",
             )
         else:
-            # 5. Strict short-code command parsing (never defaults to most recent customer!)
+            # 5. Strict short-code command parsing (optional sticky single-active-handle reply when enabled)
             parsed = parse_operator_command(clean_text)
             kind = parsed["kind"]
             handle_code = parsed["handle_code"]
             body = parsed["body"]
-            if kind in ("bare_text_blocked", "unknown_command"):
-                err_code = parsed["error_code"]
-                resp = (
-                    "未指定会话短号，已阻断发送（不会默认发给最近客户）。请使用：「接管 037」「记录 037」「回 037 正文」「交还 037」"
-                    if kind == "bare_text_blocked"
-                    else "指令格式无效，支持：「接管 037」「记录 037」「回 037 正文」「交还 037」"
+            implicit_active_handle = False
+            ambiguous_active_codes: list[str] = []
+            if (
+                kind == "bare_text_blocked"
+                and settings.wechat_cs_sticky_operator_relay
+                and eff_conf == "verified_device"
+                and clean_text.strip()
+            ):
+                active_rows = list(
+                    (
+                        await session.execute(
+                            select(WeChatCsRelaySession).where(
+                                WeChatCsRelaySession.subscription_id == sub.id,
+                                WeChatCsRelaySession.operator_id == cfg["operator_id"],
+                                WeChatCsRelaySession.status == "active_takeover",
+                                WeChatCsRelaySession.binding_version == int(sub.binding_version or 1),
+                                WeChatCsRelaySession.relay_binding_version == int(cfg["relay_binding_version"]),
+                            )
+                        )
+                    ).scalars().all()
                 )
+                now_sticky = utcnow()
+                live_active = [
+                    r for r in active_rows
+                    if _as_utc(r.expires_at) is None or _as_utc(r.expires_at) >= now_sticky
+                ]
+                if len(live_active) == 1:
+                    kind = "reply"
+                    handle_code = str(live_active[0].handle_code)
+                    body = clean_text.strip()
+                    implicit_active_handle = True
+                elif len(live_active) >= 2:
+                    ambiguous_active_codes = sorted({str(r.handle_code) for r in live_active})
+
+            if kind in ("bare_text_blocked", "unknown_command"):
+                if ambiguous_active_codes:
+                    err_code = "AMBIGUOUS_ACTIVE_HANDLES"
+                    codes_label = "、".join(ambiguous_active_codes)
+                    resp = f"当前您同时接管了多个会话（{codes_label}），请用「回 {ambiguous_active_codes[0]} 正文」指定回复对象，避免发错客户。"
+                else:
+                    err_code = parsed["error_code"]
+                    resp = (
+                        "未指定会话短号，已阻断发送（不会默认发给最近客户）。请使用：「接管 037」「记录 037」「回 037 正文」「交还 037」"
+                        if kind == "bare_text_blocked"
+                        else "指令格式无效，支持：「接管 037」「记录 037」「回 037 正文」「交还 037」"
+                    )
                 cmd_row = await _save_cmd(
                     command_kind=kind,
                     status="blocked",

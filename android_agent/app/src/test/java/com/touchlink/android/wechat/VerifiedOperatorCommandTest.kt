@@ -199,12 +199,12 @@ class VerifiedOperatorCommandTest {
             VerifiedOperatorCommand.selectPendingOperatorCommandIndex(visibleMalformedTail) { _, _ -> false },
         )
 
-        // Burst of 接管 003 + 回 003 你好 executes in FIFO order, even after [003] receipt lands below.
+        // Burst of 接管 003 + 回 003 你好 executes in FIFO order, even after a non-terminal [003] receipt lands below.
         val visibleBurstWithReceipt = listOf(
             item(right, "梅雪峰·003·酷客，等待接管。回复 接管 003", 0),
             item(left, "接管 003", 1),
             item(left, "回 003 你好", 2),
-            item(right, "[003] 已接管客户「酷客」", 3),
+            item(right, "[003] 「酷客」记录（第 1/1 页）", 3),
         )
         val submitted = mutableSetOf<String>()
         val first = VerifiedOperatorCommand.selectPendingOperatorCommandIndex(visibleBurstWithReceipt) { a, c ->
@@ -223,6 +223,43 @@ class VerifiedOperatorCommandTest {
             VerifiedOperatorCommand.selectPendingOperatorCommandIndex(visibleBurstWithReceipt) { a, c ->
                 "$a|${c.canonicalText}" in submitted
             },
+        )
+    }
+
+    @Test fun parsesVoicePunctuationAndHandlesStickyRepliesAfterTakeover() {
+        val left = WeChatChatBackfillVerifier.ChatBubbleSide.LEFT_INBOUND
+        val right = WeChatChatBackfillVerifier.ChatBubbleSide.RIGHT_SELF
+
+        assertEquals(
+            "回 003 你收到我发的信息了吗？",
+            VerifiedOperatorCommand.parse("回 003，你收到我发的信息了吗？")?.canonicalText,
+        )
+        assertEquals(
+            "回 003 你好",
+            VerifiedOperatorCommand.parse("回003: 你好")?.canonicalText,
+        )
+        assertEquals("接管 003", VerifiedOperatorCommand.parse("接管 003。")?.canonicalText)
+        assertEquals("交还 003", VerifiedOperatorCommand.parse("交还003！")?.canonicalText)
+
+        // Does NOT re-scan old 接管 003 above `[003] 已接管`, and DOES accept bare-text sticky reply below it!
+        val afterTakeover = listOf(
+            item(right, "梅雪峰·003·酷客，等待接管。回复 接管 003", 0),
+            item(left, "接管 003", 1),
+            item(right, "[003] 已接管客户「酷客」", 2),
+        )
+        assertNull(
+            VerifiedOperatorCommand.selectPendingOperatorEntry(afterTakeover, allowStickyReply = true) { _, _ -> false },
+        )
+        val stickyScreen = afterTakeover + item(left, "你好，请问有什么问题？", 3)
+        val entry = VerifiedOperatorCommand.selectPendingOperatorEntry(stickyScreen, allowStickyReply = true) { _, _ -> false }
+        assertTrue(entry is VerifiedOperatorCommand.PendingEntry.StickyReply)
+        assertEquals("你好，请问有什么问题？", entry?.canonicalText)
+
+        // After `[003] 已交还`, sticky mode is OFF again!
+        val afterRelease = stickyScreen + item(right, "[003] 已交还客户「酷客」", 4) + item(left, "随便一句话", 5)
+        assertFalse(VerifiedOperatorCommand.isStickyTakeoverActive(afterRelease))
+        assertNull(
+            VerifiedOperatorCommand.selectPendingOperatorEntry(afterRelease, allowStickyReply = true) { _, _ -> false },
         )
     }
 
