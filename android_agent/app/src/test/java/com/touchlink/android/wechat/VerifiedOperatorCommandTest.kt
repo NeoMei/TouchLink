@@ -261,6 +261,20 @@ class VerifiedOperatorCommandTest {
         assertNull(
             VerifiedOperatorCommand.selectPendingOperatorEntry(afterRelease, allowStickyReply = true) { _, _ -> false },
         )
+
+        // Real live receipts: `已处于您的人工接管中` and `新消息(#2307)` keep sticky mode ON
+        // and stop backward scanning so older messages above the receipt are NOT re-sent.
+        val liveForwardScreen = listOf(
+            item(left, "酷客，你接到看到我说话了吗？", 0),
+            item(right, "[003] 客户「酷客」已处于您的人工接管中 (v8)", 1),
+            item(right, "[003] 客户「酷客」新消息(#2307): 我要转人工", 2),
+            item(left, "嗯，我已经对接了。", 3),
+        )
+        assertTrue(VerifiedOperatorCommand.isStickyTakeoverActive(liveForwardScreen))
+        val liveEntry = VerifiedOperatorCommand.selectPendingOperatorEntry(liveForwardScreen, allowStickyReply = true) { _, _ -> false }
+        assertTrue(liveEntry is VerifiedOperatorCommand.PendingEntry.StickyReply)
+        assertEquals(3, liveEntry?.index)
+        assertEquals("嗯，我已经对接了。", liveEntry?.canonicalText)
     }
 
     @Test fun stopsBeforeNonReceiptSelfBubbleToPreventReplay() {
