@@ -147,13 +147,14 @@ class RpcDispatcher(
             method == "action.batch" ||
             method == "action.read_list" ||
             method == "wechat.preparePrivateChat" ||
+            method == "wechat.verifiedSendReply" ||
             method == "wechat.esp32PinyinDraft" ||
             method == "wechat.esp32PinyinApproveSend" ||
             method == "wechat.esp32PinyinCancel"
         if (isSerializedExec && activeExecJob?.isActive == true) {
             AgentRuntime.log("RPC", "拒绝并发 $method：已有动作正在执行")
             if (reqId != null) {
-                if (method == "wechat.preparePrivateChat" || method.startsWith("wechat.esp32Pinyin")) {
+                if (method == "wechat.preparePrivateChat" || method == "wechat.verifiedSendReply" || method.startsWith("wechat.esp32Pinyin")) {
                     sendReply(rpcSuccess(reqId, JSONObject().put("ok", false).put("error_code", "BUSY")))
                 } else {
                     sendReply(rpcError(reqId, -32012, "BUSY: another action is already in flight"))
@@ -179,6 +180,7 @@ class RpcDispatcher(
                 "action.read_list",
                 "env.reset",
                 "wechat.preparePrivateChat",
+                "wechat.verifiedSendReply",
                 "wechat.esp32PinyinDraft",
                 "wechat.esp32PinyinApproveSend",
                 "wechat.esp32PinyinCancel",
@@ -202,6 +204,7 @@ class RpcDispatcher(
                     "action.read_list" -> handleReadList(params)
                     "env.reset" -> handleEnvReset(params)
                     "wechat.preparePrivateChat" -> handlePreparePrivateChat(params)
+                    "wechat.verifiedSendReply",
                     "wechat.esp32PinyinDraft",
                     "wechat.esp32PinyinApproveSend",
                     "wechat.esp32PinyinCancel",

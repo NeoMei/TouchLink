@@ -3627,6 +3627,29 @@ class AgentForegroundService : Service() {
         val svc = AgentAccessibilityService.instance
             ?: return JSONObject().put("ok", false).put("error_code", "A11Y_DISABLED")
         return when (method) {
+            "wechat.verifiedSendReply" -> {
+                val guardFn: () -> com.touchlink.android.exec.ExecResult? = {
+                    val actObj = JSONObject()
+                        .put("type", "set_text")
+                        .put("text", params.optString("target_text", ""))
+                        .put("expected_stable_contact_id", params.optString("expected_stable_contact_id", ""))
+                        .put("require_verified_stable_contact", params.optBoolean("require_verified_stable_contact", true))
+                    val gd = WeChatIsolationController.engine.checkActionAllowed(actObj)
+                    if (!gd.allowed) {
+                        com.touchlink.android.exec.ExecResult(
+                            false, "ocr_verified",
+                            errorCode = gd.errorCode.ifBlank { "GUARD_BLOCKED" },
+                            detail = gd.reasonZh,
+                        )
+                    } else null
+                }
+                WeChatVerifiedSendOcr.executeVerifiedSendReplyCompound(
+                    svc = svc,
+                    overlayGate = floatingBall,
+                    params = params,
+                    verifyGuard = guardFn,
+                )
+            }
             "wechat.esp32PinyinCancel" -> {
                 hardwareDraftCancelled.set(true)
                 val old = stagedHardwareDraft.getAndSet(null)
