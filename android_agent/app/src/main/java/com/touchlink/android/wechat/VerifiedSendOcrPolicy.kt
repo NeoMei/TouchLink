@@ -78,11 +78,17 @@ internal object VerifiedSendOcrPolicy {
         return prev[b.length]
     }
 
-    private val criticalToken = Regex("""[A-Za-z0-9]+(?:[.,:/_\-][A-Za-z0-9]+)*|[+\-¥$€£%]|[.,](?=\d)""")
+    private val ALNUM_SPACED_HYPHEN_RE = Regex("""(?<=[A-Za-z0-9])\s*-\s*(?=[A-Za-z0-9])""")
+    // Never treat Chinese/ASCII sentence comma before digits ("好的，100元" -> "好的,100元") as a standalone decimal token;
+    // keep internal number separators (1,000 / 10.50), leading decimals (.50), unary signs (+/- before digits), currency, and %.
+    private val criticalToken = Regex(
+        """[A-Za-z0-9]+(?:[.,:/_\-][A-Za-z0-9]+)*|(?<![A-Za-z0-9])[+\-](?=\d|\.\d)|[¥$€£%]|(?<![A-Za-z0-9])\.(?=\d)""",
+    )
 
     fun criticalTokens(raw: String): List<String> {
         val normalized = java.text.Normalizer.normalize(raw, java.text.Normalizer.Form.NFKC)
             .replace('−', '-')
+            .let { ALNUM_SPACED_HYPHEN_RE.replace(it, "-") }
         return criticalToken.findAll(normalized).map { it.value }.toList()
     }
 

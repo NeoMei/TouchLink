@@ -482,5 +482,167 @@ async def test_codex_audit_round1_operator_relay_patrol_clean_and_cancel_races(m
                 else:
                     assert out_row.status == "unknown"
                     assert out_row.error_code == "SEND_RESULT_UNKNOWN"
+
+        # Round-2.5 real-DB regression (NO monkeypatch on send_operator_receipt!):
+        # When device is offline on attempt #1, send_operator_receipt persists a real `WeChatCsOperatorMessage`
+        # with `delivery_status == "failed"`; retry_customer_forward with `allow_retry_failed=True` MUST upgrade
+        # that exact row in-place rather than caching `"failed"` forever or duplicating rows!
+        monkeypatch.undo()
+        monkeypatch.setattr(settings, "wechat_cs_sticky_operator_relay", True)
+        async with db.session_factory() as s:
+            c_fk = await s.get(WeChatCsCustomer, "c_aud_1")
+            c_fk.human_takeover = True
+            c_fk.takeover_version = 9
+            c_fk.assigned_owner = "human:op_mgr"
+            h_fk = WeChatCsRelaySession(
+                id="rlh_aud_real_fwd",
+                subscription_id="sub_aud",
+                user_id="u_aud",
+                round_seq=2,
+                handle_code="009",
+                client_request_id="req_aud_real_fwd",
+                customer_id="c_aud_1",
+                customer_name="酷客",
+                operator_id="op_mgr",
+                binding_version=2,
+                relay_binding_version=3,
+                takeover_version=9,
+                status="active_takeover",
+                identity_confidence="verified_device",
+                expires_at=now + timedelta(hours=4),
+            )
+            ev_fk = WeChatCsInboundEvent(
+                id="ev_real_fwd_1",
+                subscription_id="sub_aud",
+                user_id="u_aud",
+                seq=999,
+                event_type="inbound_message",
+                binding_version=2,
+                customer_id="c_aud_1",
+                customer_name="酷客",
+                direction="inbound",
+                content_text="真实离线后恢复补投追问",
+                meta_json={
+                    "forward_status": "pending",
+                    "forward_handle": "009",
+                    "takeover_version": 9,
+                    "forward_relay_version": 3,
+                },
+            )
+            s.add_all([h_fk, ev_fk])
+            await s.commit()
+
+        from app.db.models import WeChatCsOperatorMessage
+        from app.services import wechat_operator_relay as real_relay
+
+        offline_hub = SimpleNamespace(get_session=lambda _did: None, is_connected=lambda _did: False)
+        await real_relay.retry_customer_forward(db, offline_hub, "ev_real_fwd_1")
+        await real_relay.retry_customer_forward(db, offline_hub, "ev_real_fwd_1")
+        async with db.session_factory() as s:
+            ev_after_1 = await s.get(WeChatCsInboundEvent, "ev_real_fwd_1")
+            assert ev_after_1.meta_json["forward_status"] == "pending"
+            assert ev_after_1.meta_json["forward_attempts"] == 2
+            op_rows_1 = list(
+                (
+                    await s.execute(
+                        select(WeChatCsOperatorMessage).where(
+                            WeChatCsOperatorMessage.source_msg_id == "fwd:sub_aud:009:999"
+                        )
+                    )
+                ).scalars().all()
+            )
+            assert len(op_rows_1) == 1
+            assert op_rows_1[0].delivery_status == "failed"
+            failed_row_id = op_rows_1[0].id
+
+        # Now device comes online and step-by-step operator receipt send succeeds -> MUST upgrade the same row to ui_displayed!
+        typed_holder = {"text": ""}
+
+        async def _sim_receipt_rpc(_did, method, params, **_kw):
+            if method == "action.exec" and params.get("action", {}).get("type") == "set_text":
+                typed_holder["text"] = params["action"]["text"]
+                return {"ok": True}
+            if method == "observe.snapshot":
+                return {
+                    "ok": True,
+                    "observation": {
+                        "pkg": "com.tencent.mm",
+                        "screen_w": 1080,
+                        "screen_h": 2400,
+                        "nodes": [
+                            {"cls": "android.widget.TextView", "text": "点点", "bounds": [300, 40, 700, 110]},
+                            {"cls": "android.widget.EditText", "hint": "输入消息", "text": typed_holder["text"], "bounds": [120, 880, 760, 960]},
+                            {"cls": "android.widget.Button", "text": "发送", "bounds": [800, 880, 960, 960]},
+                        ],
+                    },
+                }
+            if method == "action.exec" and params.get("action", {}).get("type") == "tap":
+                return {
+                    "ok": True,
+                    "observation": {
+                        "pkg": "com.tencent.mm",
+                        "screen_w": 1080,
+                        "screen_h": 2400,
+                        "nodes": [
+                            {"cls": "android.widget.TextView", "text": "点点", "bounds": [300, 40, 700, 110]},
+                            {"cls": "android.widget.EditText", "hint": "输入消息", "text": "", "bounds": [120, 880, 760, 960]},
+                            {"cls": "android.widget.TextView", "text": typed_holder["text"], "bounds": [400, 600, 950, 700]},
+                        ],
+                    },
+                }
+            return {"ok": True}
+
+        online_hub = SimpleNamespace(
+            get_session=lambda _did: SimpleNamespace(
+                registered=True,
+                ws_session_id="ws_sess_online",
+                capabilities=["wechat_contact_profile_verify", "wechat_verified_chat_prepare"],
+                supported_methods=[],
+            ),
+            is_connected=lambda _did: True,
+            get_wechat_login_verification=lambda *_a, **_kw: {"verified_wechat_id": "neomei", "clone_slot": "primary"},
+            call_rpc=_sim_receipt_rpc,
+        )
+        with monkeypatch.context() as mp2:
+            mp2.setattr(channel, "validate_bound_device_for_sub", AsyncMock(return_value=(True, "", "")))
+            mp2.setattr(real_relay, "should_prepare_operator_chat", AsyncMock(return_value=True))
+            mp2.setattr(
+                real_relay,
+                "prepare_verified_private_chat",
+                AsyncMock(
+                    return_value=(
+                        True,
+                        "",
+                        "",
+                        {
+                            "pkg": "com.tencent.mm",
+                            "screen_w": 1080,
+                            "screen_h": 2400,
+                            "nodes": [
+                                {"cls": "android.widget.EditText", "hint": "输入消息", "text": "", "bounds": [120, 880, 760, 960]},
+                                {"cls": "android.widget.Button", "text": "发送", "bounds": [800, 880, 960, 960]},
+                            ],
+                        },
+                    )
+                ),
+            )
+            mp2.setattr(real_relay, "_verify_operator_pre_tap_snapshot", lambda *_a, **_kw: "")
+            await real_relay.retry_customer_forward(db, online_hub, "ev_real_fwd_1")
+
+        async with db.session_factory() as s:
+            ev_after_2 = await s.get(WeChatCsInboundEvent, "ev_real_fwd_1")
+            assert ev_after_2.meta_json["forward_status"] == "ui_displayed"
+            op_rows_2 = list(
+                (
+                    await s.execute(
+                        select(WeChatCsOperatorMessage).where(
+                            WeChatCsOperatorMessage.source_msg_id == "fwd:sub_aud:009:999"
+                        )
+                    )
+                ).scalars().all()
+            )
+            assert len(op_rows_2) == 1
+            assert op_rows_2[0].id == failed_row_id
+            assert op_rows_2[0].delivery_status == "ui_displayed"
     finally:
         await db.close()

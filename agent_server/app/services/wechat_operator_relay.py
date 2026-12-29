@@ -12,7 +12,7 @@ import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -2878,9 +2878,11 @@ async def _find_existing_outbound_receipt(
     *,
     sub_id: str,
     source_msg_id: str,
+    include_failed: bool = False,
 ) -> WeChatCsOperatorMessage | None:
     if not source_msg_id:
         return None
+    statuses = (*_IDEMPOTENT_OUTBOUND_STATUSES, "failed") if include_failed else _IDEMPOTENT_OUTBOUND_STATUSES
     return (
         await session.execute(
             select(WeChatCsOperatorMessage)
@@ -2888,9 +2890,12 @@ async def _find_existing_outbound_receipt(
                 WeChatCsOperatorMessage.subscription_id == sub_id,
                 WeChatCsOperatorMessage.direction == "outbound",
                 WeChatCsOperatorMessage.source_msg_id == source_msg_id,
-                WeChatCsOperatorMessage.delivery_status.in_(_IDEMPOTENT_OUTBOUND_STATUSES),
+                WeChatCsOperatorMessage.delivery_status.in_(statuses),
             )
-            .order_by(WeChatCsOperatorMessage.created_at.desc())
+            .order_by(
+                case((WeChatCsOperatorMessage.delivery_status == "failed", 1), else_=0).asc(),
+                WeChatCsOperatorMessage.created_at.desc(),
+            )
             .limit(1)
         )
     ).scalar_one_or_none()
@@ -2913,6 +2918,7 @@ async def send_operator_receipt(
     allow_device_verified_pairing: bool = False,
     reject_cancelled_pending: bool = False,
     upgrade_recorded_msg_id: str = "",
+    allow_retry_failed: bool = False,
     forward_customer_id: str = "",
     forward_version: int | None = None,
 ) -> dict[str, Any]:
@@ -2930,20 +2936,31 @@ async def send_operator_receipt(
     digest = normalize_message_digest(text)
 
     async with _receipt_serial_lock(sub.id, clean_src):
+        retryable_existing_id: str | None = None
         if clean_src:
             async with db.session_factory() as session:
                 existing = await _find_existing_outbound_receipt(
                     session,
                     sub_id=sub.id,
                     source_msg_id=clean_src,
+                    include_failed=allow_retry_failed,
                 )
-                if existing is not None and not (
-                    upgrade_recorded_msg_id
-                    and deliver_to_device
-                    and existing.id == upgrade_recorded_msg_id
-                    and existing.delivery_status == "recorded"
-                ):
-                    return _serialize_idempotent_receipt(existing)
+                if existing is not None:
+                    can_upgrade_recorded = (
+                        upgrade_recorded_msg_id
+                        and deliver_to_device
+                        and existing.id == upgrade_recorded_msg_id
+                        and existing.delivery_status == "recorded"
+                    )
+                    can_retry_failed = (
+                        allow_retry_failed
+                        and deliver_to_device
+                        and existing.delivery_status in ("recorded", "failed")
+                    )
+                    if can_upgrade_recorded or can_retry_failed:
+                        retryable_existing_id = existing.id
+                    else:
+                        return _serialize_idempotent_receipt(existing)
 
         delivery_status = "recorded"
         error_code = ""
@@ -2980,9 +2997,13 @@ async def send_operator_receipt(
             if guard_err:
                 delivery_status = "failed"
                 error_code = guard_err
+                if retryable_existing_id is not None:
+                    reserved_msg_id = retryable_existing_id
             elif _utf16_unit_len(redacted) >= _UI_TREE_MAX_UTF16_UNITS:
                 delivery_status = "failed"
                 error_code = "OP_RECEIPT_TOO_LONG_UNVERIFIABLE"
+                if retryable_existing_id is not None:
+                    reserved_msg_id = retryable_existing_id
             else:
                 op_tap_sent = False
                 op_outcome_verified = False
@@ -3032,15 +3053,24 @@ async def send_operator_receipt(
                                 session,
                                 sub_id=sub.id,
                                 source_msg_id=clean_src,
+                                include_failed=allow_retry_failed,
                             )
                             upgrading_existing: WeChatCsOperatorMessage | None = None
                             if existing_locked is not None:
-                                if (
-                                    upgrade_recorded_msg_id
-                                    and deliver_to_device
-                                    and existing_locked.id == upgrade_recorded_msg_id
-                                    and existing_locked.delivery_status == "recorded"
-                                ):
+                                can_upgrade_locked = (
+                                    (
+                                        upgrade_recorded_msg_id
+                                        and deliver_to_device
+                                        and existing_locked.id == upgrade_recorded_msg_id
+                                        and existing_locked.delivery_status == "recorded"
+                                    )
+                                    or (
+                                        allow_retry_failed
+                                        and deliver_to_device
+                                        and existing_locked.delivery_status in ("recorded", "failed")
+                                    )
+                                )
+                                if can_upgrade_locked:
                                     upgrading_existing = existing_locked
                                 else:
                                     return _serialize_idempotent_receipt(existing_locked)
@@ -3430,6 +3460,11 @@ async def send_operator_receipt(
                 except RpcCallError:
                     delivery_status = "unknown" if op_tap_sent else "failed"
                     error_code = "OP_RECEIPT_SEND_UNKNOWN" if op_tap_sent else "DEVICE_RPC_ERROR"
+                except Exception as exc:
+                    if isinstance(exc, ValueError) and str(exc).startswith("HANDLE_CANCELLED_PENDING:"):
+                        raise
+                    delivery_status = "unknown" if op_tap_sent else "failed"
+                    error_code = "OP_RECEIPT_SEND_UNKNOWN" if op_tap_sent else "DEVICE_EXEC_ERROR"
 
         meta_payload: dict[str, Any] = {
             "error_code": error_code,
@@ -3675,7 +3710,7 @@ async def forward_customer_inbound_to_operator(
     """Forwards a newly captured message from a taken-over customer to the bound operator."""
     async with db.session_factory() as session:
         sub = await session.get(ServiceSubscription, sub_id)
-        if sub is None:
+        if sub is None or sub.status != "active":
             return {"delivery_status": "cancelled"} if expected_handle else None
         cfg = get_operator_relay_config(sub)
         if not cfg["enabled"] or cfg["binding_state"] != "bound":
@@ -3712,6 +3747,7 @@ async def forward_customer_inbound_to_operator(
         expected_binding_version=exp_bv,
         expected_relay_binding_version=exp_rv,
         expected_device_id=exp_dev,
+        allow_retry_failed=bool(deliver_to_device and expected_handle),
         forward_customer_id=customer_id,
         forward_version=handle.takeover_version,
     )

@@ -4735,12 +4735,37 @@ class AgentAccessibilityService : AccessibilityService() {
         return@withContext slice.leftOfCaret
     }
 
-    suspend fun focusedInputExactlyMatches(expected: String): Boolean = withContext(Dispatchers.Main) {
-        if (Build.VERSION.SDK_INT < 33) return@withContext false
-        val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext false
-        im.currentInputEditorInfo?.packageName == WECHAT_PACKAGE &&
-            ImeCommitPolicy.isExactSurroundingMatch(readFocusedSurroundingSliceOrNull(16384, 16384), expected)
+    enum class FocusedInputCheck {
+        EXACT_MATCH,
+        MISMATCH,
+        UNAVAILABLE,
     }
+
+    suspend fun inspectFocusedInputMatch(expected: String): FocusedInputCheck = withContext(Dispatchers.Main) {
+        if (Build.VERSION.SDK_INT < 33) return@withContext FocusedInputCheck.UNAVAILABLE
+        val im = inputMethod as? TouchLinkEditorInputMethod ?: return@withContext FocusedInputCheck.UNAVAILABLE
+        if (!im.currentInputStarted) return@withContext FocusedInputCheck.UNAVAILABLE
+        val conn = im.currentInputConnection ?: return@withContext FocusedInputCheck.UNAVAILABLE
+        val pkg = im.currentInputEditorInfo?.packageName
+        if (!pkg.isNullOrBlank() && pkg != WECHAT_PACKAGE) return@withContext FocusedInputCheck.MISMATCH
+        return@withContext try {
+            val st = conn.getSurroundingText(16384, 16384, 0)
+                ?: return@withContext FocusedInputCheck.UNAVAILABLE
+            if (st.selectionStart != st.selectionEnd) return@withContext FocusedInputCheck.MISMATCH
+            val slice = ImeCommitPolicy.parseSurroundingSlice(st.text?.toString(), st.offset, st.selectionStart)
+                ?: return@withContext FocusedInputCheck.MISMATCH
+            if (ImeCommitPolicy.isExactSurroundingMatch(slice, expected)) {
+                FocusedInputCheck.EXACT_MATCH
+            } else {
+                FocusedInputCheck.MISMATCH
+            }
+        } catch (_: Throwable) {
+            FocusedInputCheck.UNAVAILABLE
+        }
+    }
+
+    suspend fun focusedInputExactlyMatches(expected: String): Boolean =
+        inspectFocusedInputMatch(expected) == FocusedInputCheck.EXACT_MATCH
 
     suspend fun clearFocusedInputAndVerify(expected: String, stillOwned: () -> Boolean): Boolean =
         withContext(Dispatchers.Main) {
@@ -4786,12 +4811,30 @@ class AgentAccessibilityService : AccessibilityService() {
         res.put("commitInvoked", false).put("committed", false).put("commitStateUnknown", false)
             .put("clearInvoked", false).put("verifiedBySurrounding", false)
         var commitInvoked = false
-        val clearInvoked = false
+        var clearInvoked = false
         try {
-            if (clearExisting || requireEmpty) {
-                // Search and diagnostic input have no ownership proof for pre-existing text.
-                if (!focusedInputExactlyMatches("")) {
-                    return@withContext res.put("ok", false).put("reason", "existing_input_unverified")
+            if (requireEmpty) {
+                // Chat input box was visually proven empty by scanBitmap; reject if live surrounding text reveals any hidden characters/selection.
+                if (inspectFocusedInputMatch("") == FocusedInputCheck.MISMATCH) {
+                    return@withContext res.put("ok", false).put("reason", "existing_input_non_empty")
+                }
+            } else if (clearExisting) {
+                // Search box clear: delete exact readable surrounding lengths (never blind 8192 when unreadable).
+                val st = runCatching { conn.getSurroundingText(8192, 8192, 0) }.getOrNull()
+                if (st != null) {
+                    if (st.selectionStart != st.selectionEnd) {
+                        return@withContext res.put("ok", false).put("reason", "existing_selection_active")
+                    }
+                    val pre = ImeCommitPolicy.parseSurroundingSlice(st.text?.toString(), st.offset, st.selectionStart)
+                    if (pre != null && (pre.leftOfCaret.isNotEmpty() || pre.rightOfCaret.isNotEmpty())) {
+                        clearInvoked = true
+                        res.put("clearInvoked", true)
+                        conn.deleteSurroundingText(pre.leftOfCaret.length.coerceAtMost(8192), pre.rightOfCaret.length.coerceAtMost(8192))
+                        delay(200L)
+                        if (inspectFocusedInputMatch("") == FocusedInputCheck.MISMATCH) {
+                            return@withContext res.put("ok", false).put("reason", "clear_existing_incomplete")
+                        }
+                    }
                 }
             }
             val genBefore = im.generation

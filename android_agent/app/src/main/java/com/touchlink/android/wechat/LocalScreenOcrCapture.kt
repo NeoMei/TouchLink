@@ -70,6 +70,8 @@ object LocalScreenOcrCapture {
             private set
         var skips = 0L
             private set
+        var budgetCaps = 0L
+            private set
         var consecutiveFailures = 0
             private set
 
@@ -77,7 +79,17 @@ object LocalScreenOcrCapture {
         fun record(state: String): Boolean {
             when (state) {
                 "TIMEOUT_INFERENCE", "PARTIAL_TIMEOUT_INFERENCE", "TIMEOUT_INIT" -> timeouts++
-                "SKIPPED_IN_FLIGHT", "VERIFIER_UNAVAILABLE", "LINE_BUDGET_CAP" -> skips++
+                "SKIPPED_IN_FLIGHT" -> skips++
+                "VERIFIER_UNAVAILABLE" -> {
+                    skips++
+                    return consecutiveFailures >= 3
+                }
+                "LINE_BUDGET_CAP" -> {
+                    // LINE_BUDGET_CAP means PP-OCRv4 ran healthy and verified all priority lines up to MAX_SECOND_PASS_LINES!
+                    budgetCaps++
+                    consecutiveFailures = 0
+                    return false
+                }
                 "COMPLETED" -> { consecutiveFailures = 0; return false }
                 else -> return consecutiveFailures >= 3
             }
@@ -87,8 +99,11 @@ object LocalScreenOcrCapture {
 
         fun requiresRetry(blocks: List<OcrLineBlock>): Boolean =
             record(blocks.firstOrNull { it.secondPassDiagState.isNotEmpty() }?.secondPassDiagState.orEmpty()) &&
-                blocks.any { it.text.isNotBlank() && (!it.confidence.isFinite() ||
-                    it.confidence < WeChatChatBackfillVerifier.MIN_OCR_CONFIDENCE) }
+                blocks.any {
+                    it.text.isNotBlank() &&
+                        !WeChatChatBackfillVerifier.hasValidHighConfidence(it.confidence) &&
+                        !WeChatChatBackfillVerifier.hasValidHighConfidence(it.secondaryConfidence)
+                }
     }
 
     private val secondPassHealth = SecondPassHealth()

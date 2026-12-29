@@ -470,8 +470,19 @@ internal object WeChatOcrChatNavigator {
         return listOf(proof.text)
     }
 
-    internal fun matchesVerifiedTail(text: String, confirmed: List<String>): Boolean =
-        text.isNotBlank() && confirmed.lastOrNull()?.let { normalizeBubbleKey(text) == normalizeBubbleKey(it) } == true
+    internal fun matchesVerifiedTail(text: String, confirmed: List<String>): Boolean {
+        if (text.isBlank()) return false
+        val expected = confirmed.lastOrNull()?.takeIf { it.isNotBlank() } ?: return false
+        if (VerifiedSendOcrPolicy.criticalTokens(text) != VerifiedSendOcrPolicy.criticalTokens(expected)) return false
+        val normObs = VerifiedSendOcrPolicy.canonicalForCompare(normalizeBubbleKey(text))
+        val normExp = VerifiedSendOcrPolicy.canonicalForCompare(normalizeBubbleKey(expected))
+        if (normObs.isEmpty() || normExp.isEmpty()) return false
+        if (normObs == normExp) return true
+        // Short generic phrases (<6 normalized chars, e.g. "收到", "好的", "已处理") require exact punctuation-canonical equality;
+        // longer replies tolerate ML Kit punctuation/1-char OCR jitter while preserving strict criticalTokens & negation checks.
+        if (normExp.length < 6) return false
+        return VerifiedSendOcrPolicy.rightBubbleMatchesText(text, expected) || bubblesMatchFuzzy(text, expected)
+    }
 
     internal fun recordRecentSelfReply(stableContactId: String, replyText: String) {
         val sid = stableContactId.trim()
@@ -812,10 +823,14 @@ internal object WeChatOcrChatNavigator {
     }
 
     internal fun pinnedControl(blocks: List<OcrLineBlock>, expand: Boolean): IntArray? {
-        val label = if (expand) Regex("""\d+个置顶聊天""") else Regex("折叠置顶聊天")
+        val label = if (expand) {
+            Regex("""^\d+个置顶聊天(?:[>＞vV∨⌄^∧⌃•·.]+)?$""")
+        } else {
+            Regex("""^(?:[>＞vV∨⌄^∧⌃•·.]+)?折叠置顶聊天(?:[>＞vV∨⌄^∧⌃•·.]+)?$""")
+        }
         return blocks.singleOrNull {
             val b = it.boundsNorm
-            b.size == 4 && (b[1] + b[3]) / 2 in 135..895 && (b[0] + b[2]) / 2 in 250..750 &&
+            b.size == 4 && (b[1] + b[3]) / 2 in 135..895 && b[0] in 80..620 && (b[0] + b[2]) / 2 in 160..820 &&
                 label.matches(it.text.filterNot(Char::isWhitespace))
         }?.boundsNorm
     }

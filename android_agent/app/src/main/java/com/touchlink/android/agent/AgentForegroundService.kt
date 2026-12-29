@@ -4744,6 +4744,12 @@ class AgentForegroundService : Service() {
                             svc.dispatchNormSwipe(500, 800, 500, 360, durationMs = 300L)
                             lastPrivateChatAutoOcrAtMs = 0L
                         }
+                        restore -> {
+                            // Exhausted expanded-pinned swipes without finding fold bar: pull back to top and release restore lock so unread-tab jumps are never starved.
+                            expandedByPatrolWindow = null
+                            svc.dispatchNormSwipe(500, 420, 500, 860, durationMs = 240L)
+                            lastPrivateChatAutoOcrAtMs = 0L
+                        }
                         // 2. When unread count increased and no visible row matched, double-tap bottom-left 微信(N)
                         // to cycle WeChat natively to the next off-screen unread row (never opens unrelated chats).
                         homeUnreadJumpHopsRemaining > 0 && patrolNow - lastHomeUnreadJumpAtMs >= 4_000L -> {

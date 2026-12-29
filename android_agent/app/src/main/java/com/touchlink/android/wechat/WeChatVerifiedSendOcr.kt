@@ -1109,8 +1109,12 @@ internal object WeChatVerifiedSendOcr {
                 scanBitmap(bmp, preContact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
             }
             val hasSend = postScan != null && postScan.ok && postScan.hasSendButton && postScan.sendBoundsNorm != null
-            val textOk = postScan != null && postScan.inputText.isNotEmpty() && (
-                postScan.inputText == text || svc.focusedInputExactlyMatches(text)
+            val postImeCheck = svc.inspectFocusedInputMatch(text)
+            val textOk = postScan != null && isPostHideInputVerified(
+                imeCheck = postImeCheck,
+                ocrInputText = postScan.inputText,
+                expectedText = text,
+                surroundProvenAtCommit = surroundVerified,
             )
             logDiag("IME commit post-hide scan ok=${postScan?.ok} reason=${postScan?.reason} hasSend=$hasSend textOk=$textOk inputLen=${postScan?.inputText?.length}")
             if (!hasSend || !textOk) {
@@ -1198,8 +1202,14 @@ internal object WeChatVerifiedSendOcr {
                 lastVerifiedExactInput, contact.stableContactId, contact.serverVerificationId, winId, nowMsProvider(),
             )
         }
-        val preTapTextOk = cachedExact != null && scan != null &&
-            (scan.inputText == cachedExact.text || svc.focusedInputExactlyMatches(cachedExact.text))
+        val initialImeCheck = cachedExact?.let { svc.inspectFocusedInputMatch(it.text) }
+            ?: AgentAccessibilityService.FocusedInputCheck.MISMATCH
+        val preTapTextOk = cachedExact != null && scan != null && isPostHideInputVerified(
+            imeCheck = initialImeCheck,
+            ocrInputText = scan.inputText,
+            expectedText = cachedExact.text,
+            surroundProvenAtCommit = cachedExact.surroundProven,
+        )
         if (scan == null || !scan.ok || !scan.hasSendButton || scan.sendBoundsNorm == null || !preTapTextOk) {
             logDiag("pre-tap scan rejected ok=${scan?.ok} reason=${scan?.reason} hasSend=${scan?.hasSendButton} inputLen=${scan?.inputText?.length} cachedExact=${cachedExact != null}")
             if (cachedExact != null) {
@@ -1247,9 +1257,14 @@ internal object WeChatVerifiedSendOcr {
                     scanBitmap(bmp, contact.displayTitle, includeBubbles = true, includeMessageBubbles = true)
                 }
                 val rescanSendBounds = rescanAfterIme?.sendBoundsNorm
+                val rescanImeCheck = svc.inspectFocusedInputMatch(exactReply)
                 val rescanTextOk = rescanAfterIme != null && rescanAfterIme.ok && rescanAfterIme.hasSendButton &&
-                    rescanSendBounds != null &&
-                    (rescanAfterIme.inputText == exactReply || svc.focusedInputExactlyMatches(exactReply))
+                    rescanSendBounds != null && isPostHideInputVerified(
+                        imeCheck = rescanImeCheck,
+                        ocrInputText = rescanAfterIme.inputText,
+                        expectedText = exactReply,
+                        surroundProvenAtCommit = cachedExact.surroundProven,
+                    )
                 if (!rescanTextOk) {
                     synchronized(sendStateLock) { lastVerifiedExactInput = null }
                     return ExecResult(
@@ -1269,7 +1284,14 @@ internal object WeChatVerifiedSendOcr {
             }
             verifyGuard()?.let { return it }
 
-            if (!svc.focusedInputExactlyMatches(exactReply)) {
+            val finalImeCheck = svc.inspectFocusedInputMatch(exactReply)
+            if (!isPostHideInputVerified(
+                    imeCheck = finalImeCheck,
+                    ocrInputText = activeScan.inputText,
+                    expectedText = exactReply,
+                    surroundProvenAtCommit = cachedExact.surroundProven,
+                )
+            ) {
                 synchronized(sendStateLock) { lastVerifiedExactInput = null }
                 return ExecResult(false, "ocr_verified", errorCode = "PRE_SEND_INPUT_TEXT_MISMATCH", detail = "完整输入内容不可读或已变化")
             }
@@ -1410,8 +1432,21 @@ internal object WeChatVerifiedSendOcr {
         )
     }
 
-    internal fun inputTextSufficientlyMatches(actual: String, expected: String): Boolean {
-        return VerifiedSendOcrPolicy.inputTextSufficientlyMatches(actual, expected)
+    internal fun isPostHideInputVerified(
+        imeCheck: AgentAccessibilityService.FocusedInputCheck,
+        ocrInputText: String,
+        expectedText: String,
+        surroundProvenAtCommit: Boolean,
+    ): Boolean = when (imeCheck) {
+        AgentAccessibilityService.FocusedInputCheck.MISMATCH -> false
+        AgentAccessibilityService.FocusedInputCheck.EXACT_MATCH -> ocrInputText.isNotEmpty()
+        AgentAccessibilityService.FocusedInputCheck.UNAVAILABLE ->
+            // Hiding IME via BACK on Android/ColorOS ends currentInputStarted (UNAVAILABLE); rely on fresh OCR
+            // strict criticalTokens + negation + similarity check ONLY when commit was surround-proven or exact!
+            ocrInputText.isNotEmpty() && (
+                ocrInputText == expectedText ||
+                    (surroundProvenAtCommit && VerifiedSendOcrPolicy.inputTextSufficientlyMatches(ocrInputText, expectedText))
+                )
     }
 
     /**
@@ -1968,7 +2003,9 @@ internal object WeChatVerifiedSendOcr {
                         .put("x", sendCenterNorm.first)
                         .put("y", sendCenterNorm.second)
                         .toString()
-                    if (!preScan.ok || !preScan.hasSendButton || !svc.focusedInputExactlyMatches(expectedText) ||
+                    val hwImeCheck = svc.inspectFocusedInputMatch(expectedText)
+                    if (!preScan.ok || !preScan.hasSendButton ||
+                        !isPostHideInputVerified(hwImeCheck, preScan.inputText, expectedText, surroundProvenAtCommit = true) ||
                         AgentRuntime.devicePaused.value || currentSinglePrimaryWinId(svc) != contact.windowId ||
                         !VerifiedSendOcrPolicy.sameSession(contact, WeChatIsolationController.engine.getActiveVerifiedContact())
                     ) return false to "PRE_SEND_INPUT_TEXT_MISMATCH"

@@ -161,4 +161,66 @@ class CodexAuditRound2RegressionTest {
         assertEquals(1, dispatched)
         assertTrue(pending.isEmpty())
     }
+
+    @Test fun round2_5_postHideImeCheckCommaNumberTokensBudgetCapAndLeftPinnedRow() {
+        // 1. Chinese sentence comma before digits must not mismatch when wrapped line inserts a space
+        assertEquals(policy.criticalTokens("好的，100元已帮您登记"), policy.criticalTokens("好的， 100元已帮您登记"))
+        assertTrue(policy.inputTextSufficientlyMatches("好的, 100元已帮您登记!", "好的，100元已帮您登记！"))
+        assertEquals(policy.criticalTokens("型号A-1确认"), policy.criticalTokens("型号A - 1确认"))
+        assertEquals(listOf(".", "50"), policy.criticalTokens("折扣.50"))
+        assertNotEquals(policy.criticalTokens("折扣.50"), policy.criticalTokens("折扣50"))
+
+        // 2. Post-hide IME 3-state verification: MISMATCH always rejects; UNAVAILABLE after BACK allows surround-proven OCR match
+        val check = com.touchlink.android.a11y.AgentAccessibilityService.FocusedInputCheck::class
+        assertNotNull(check)
+        assertFalse(
+            WeChatVerifiedSendOcr.isPostHideInputVerified(
+                imeCheck = com.touchlink.android.a11y.AgentAccessibilityService.FocusedInputCheck.MISMATCH,
+                ocrInputText = "好的，100元",
+                expectedText = "好的，100元",
+                surroundProvenAtCommit = true,
+            )
+        )
+        assertTrue(
+            WeChatVerifiedSendOcr.isPostHideInputVerified(
+                imeCheck = com.touchlink.android.a11y.AgentAccessibilityService.FocusedInputCheck.UNAVAILABLE,
+                ocrInputText = "好的, 100元!",
+                expectedText = "好的，100元！",
+                surroundProvenAtCommit = true,
+            )
+        )
+        assertFalse(
+            WeChatVerifiedSendOcr.isPostHideInputVerified(
+                imeCheck = com.touchlink.android.a11y.AgentAccessibilityService.FocusedInputCheck.UNAVAILABLE,
+                ocrInputText = "好的, 900元!",
+                expectedText = "好的，100元！",
+                surroundProvenAtCommit = true,
+            )
+        )
+
+        // 3. LINE_BUDGET_CAP and VERIFIER_UNAVAILABLE must never trip SecondPassHealth into permanent self-DOS
+        val health = LocalScreenOcrCapture.SecondPassHealth()
+        fun lowBlk(state: String, secConf: Float = Float.NaN) =
+            OcrLineBlock("低置信", intArrayOf(180, 500, 620, 540), confidence = .42f, secondaryConfidence = secConf, secondPassDiagState = state)
+        repeat(5) {
+            assertFalse(health.requiresRetry(listOf(lowBlk("LINE_BUDGET_CAP"))))
+            assertFalse(health.requiresRetry(listOf(lowBlk("VERIFIER_UNAVAILABLE"))))
+        }
+        assertEquals(5L, health.budgetCaps)
+        assertEquals(0, health.consecutiveFailures)
+        // If all blocks already have high secondary confidence, even 3 skips do not discard a corroborated frame
+        val health2 = LocalScreenOcrCapture.SecondPassHealth()
+        repeat(3) {
+            assertFalse(health2.requiresRetry(listOf(lowBlk("SKIPPED_IN_FLIGHT", secConf = .96f))))
+        }
+
+        // 4. matchesVerifiedTail tolerates ML Kit punctuation normalization on long replies while keeping <6-char phrases strict
+        assertTrue(nav.matchesVerifiedTail("您好,订单100元已经帮您确认!", listOf("您好，订单 100 元已经帮您确认！")))
+        assertFalse(nav.matchesVerifiedTail("您好,订单900元已经帮您确认!", listOf("您好，订单 100 元已经帮您确认！")))
+        assertFalse(nav.matchesVerifiedTail("已处理好", listOf("已处理完")))
+
+        // 5. Left-aligned pinned row (`cx = 240 < 250`) and chevron suffix are recognized
+        assertNotNull(nav.pinnedControl(listOf(OcrLineBlock("16个置顶聊天 >", intArrayOf(145, 220, 335, 255), .95f)), expand = true))
+        assertNotNull(nav.pinnedControl(listOf(OcrLineBlock("^ 折叠置顶聊天", intArrayOf(150, 720, 360, 755), .95f)), expand = false))
+    }
 }
